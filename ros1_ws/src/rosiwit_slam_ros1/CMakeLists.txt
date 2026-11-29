@@ -125,6 +125,12 @@ target_link_libraries(map_cleanup rosiwit_slam_ros1_lib)
 add_dependencies(map_cleanup ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
 install(TARGETS map_cleanup RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 
+# 工作图格式迁移: 旧图 intensity=w -> 新图 intensity=反射率 + w/flags 独立字段
+add_executable(map_convert src/tools/map_convert.cpp)
+target_link_libraries(map_convert rosiwit_slam_ros1_lib)
+add_dependencies(map_convert ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+install(TARGETS map_convert RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
+
 # 离线拼图: 用 bag 内已知轨迹把点云拼成地图 (pcd/xzmap/pgm/yaml), 供无 SLAM 源码复建
 add_executable(bag_stitch_map src/tools/bag_stitch_map.cpp)
 target_link_libraries(bag_stitch_map rosiwit_slam_ros1_lib ${catkin_LIBRARIES} ${OpenCV_LIBS})
