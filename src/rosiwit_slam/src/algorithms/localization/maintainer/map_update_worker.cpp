@@ -57,9 +57,6 @@ void MapUpdateWorker::submit(Job job) {
 void MapUpdateWorker::flush() {
     std::unique_lock<std::mutex> lk(m_mu);
     m_stats.dropped += m_obs;
-    for (const auto& j : m_q) {
-        if (j.kind != Kind::Localized) ++m_stats.dropped_settle;   // 换图时结算任务属于旧图
-    }
     m_q.clear();
     m_obs = 0;
     // 等本线程回到"等任务": 手里的任务 / 维护回调做完, 之后队列保持为空

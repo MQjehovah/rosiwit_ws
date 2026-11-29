@@ -43,7 +43,6 @@ public:
     struct Stats {
         size_t done = 0;               // 完成的任务数 (全部类型)
         size_t dropped = 0;            // 丢掉的观测任务数 (队列满丢最旧 / flush 清空; 只有 Localized 会被丢)
-        size_t dropped_settle = 0;     // flush 时被丢掉的结算任务 (Merge/Lifelong; 换图时属于旧图)
         size_t failed = 0;             // 执行中抛异常的任务数
         size_t queued = 0;             // 当前排队
         double last_ms = 0.0;          // 最近一次任务的墙钟耗时
