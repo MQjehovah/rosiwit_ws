@@ -3048,7 +3048,13 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 push_global = true;
             }
         }
-        if (push_global) m_global_cv.notify_one();
+        if (push_global) {
+            // ★必须走 kickGlobalReloc(): 注入了 executor 时 (ROS1 节点就会注入) 全局重定位
+            //   是提交到线程池跑的, 后台没有线程在 m_global_cv 上等; 只 notify 的话
+            //   冷启动重定位永远不会执行 —— 表现为一直 relocating=1 / matching=0 /
+            //   /lio_odom 无输出, 且日志里连 "global reloc: ..." 都没有 (2026-11-29 实机)。
+            kickGlobalReloc();
+        }
     }
     if (!m_initialized.load()) return;
 
