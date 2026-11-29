@@ -244,6 +244,8 @@ private:
     pnh_.param<std::string>("map_frame", map_frame_, "map");
     pnh_.param<std::string>("planner_name", planner_name_, "astar");
     pnh_.param<std::string>("controller_name", controller_name_, "pure_pursuit");
+    // 沿清洁路径 (navi_cmd=3) 用的控制器; 空 = 与 controller_name 相同.
+    pnh_.param<std::string>("path_controller_name", path_controller_name_, "lqr");
     pnh_.param<std::string>("odom_topic", odom_topic_, "/odom");
     pnh_.param<std::string>("map_topic", map_topic_, "/map");
     pnh_.param<std::string>("scan_topic", scan_topic_, "/scan");
@@ -816,6 +818,8 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     controller_strategy_.reset();
     if (!initController(controller_name_, controller_strategy_, true)) {
       ROS_WARN("[rosiwit_navigation_ros1] controller '%s' not found", controller_name_.c_str());
+    } else {
+      active_controller_name_ = controller_name_;
     }
     if (footprint_aware_control_ && controller_name_ == "dwa" && !dwa_use_footprint_) {
       ROS_WARN("[rosiwit_navigation_ros1] DWA 关闭 footprint (dwa_use_footprint=false), "
@@ -977,6 +981,33 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
   // ---- 运动 profile / 控制器运行时切换 ----
   // clean: 后面挂清洁组件, 只允许前进 (倒车只在 recovery);
   // free : 自由导航, 允许前进/倒车灵活走位.
+  // 任务开始时按需切换控制器 (控制器无跨任务状态, 每次任务都会重新 setPath,
+  // 重建成本微秒级; 单 spinner 线程, 不存在并发使用).
+  // 分工: 单点导航用 controller_name (MPPI, 避障/绕行强);
+  //       沿清洁路径用 path_controller_name (LQR, 贴线精度高, 支持倒车段).
+  void ensureController(const std::string & name)
+  {
+    if (name.empty() || name == active_controller_name_) return;
+    std::unique_ptr<core::IControllerStrategy> next;
+    if (!initController(name, next, /*allow_reverse=*/true)) {
+      ROS_WARN("[nav] controller '%s' not found, keep '%s'", name.c_str(),
+               active_controller_name_.c_str());
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> cl(controller_mu_);
+      if (!current_core_path_.points.empty()) {
+        next->setPath(current_core_path_);
+      } else if (!current_path_.poses.empty()) {
+        next->setPath(toCorePath(current_path_));
+      }
+      next->setVelocityLimit(max_velocity_x_, max_velocity_theta_);
+      controller_strategy_ = std::move(next);
+    }
+    active_controller_name_ = name;
+    ROS_INFO("[nav] controller -> %s", name.c_str());
+  }
+
   bool switchController(const std::string & name)
   {
     if (name.empty()) return true;
@@ -994,6 +1025,7 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     next->setVelocityLimit(max_velocity_x_, max_velocity_theta_);
     controller_strategy_ = std::move(next);
     controller_name_ = name;
+    active_controller_name_ = name;
     ROS_WARN("[rosiwit_navigation_ros1] controller -> %s (profile=%s)",
              controller_name_.c_str(), motion_profile_.c_str());
     controller_strategy_->setVelocityLimit(max_velocity_x_, max_velocity_theta_);
@@ -1084,6 +1116,7 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
         next_ctrl->setPath(toCorePath(current_path_));
       }
       controller_strategy_ = std::move(next_ctrl);
+      active_controller_name_ = controller_name_;
     }    ROS_WARN("[rosiwit_navigation_ros1] profile -> %s (allow_reverse=%d planner=%s)",
              motion_profile_.c_str(), static_cast<int>(allow_reverse), planner_name_.c_str());
     return true;
@@ -2197,6 +2230,8 @@ private:
 
   void startActionFollowPath()
   {
+    // 沿清洁路径用 path_controller_name (LQR): 贴线精度高, 支持倒车段.
+    ensureController(path_controller_name_);
     if (!controller_strategy_) {
       failTask(movebase::RESULT_LOCAL_MAP_ERROR, "FAILED_CONTROLLER");
       return;
@@ -4001,6 +4036,8 @@ private:
   {
     // restart=true: 新目标, 先停旧路径; false: 周期重规划, 继续沿旧路径控制.
     planning_is_replan_ = !restart;
+    // 单点导航用 controller_name (MPPI): 如果上一单是沿清洁路径 (LQR), 这里切回来.
+    ensureController(controller_name_);
     if (restart) {
       safety_monitor_.reset();
       replan_blocked_count_ = 0;
@@ -6129,6 +6166,8 @@ private:
   std::string map_frame_;
   std::string planner_name_;
   std::string controller_name_;
+  std::string path_controller_name_;   // 沿清洁路径用 (默认 lqr)
+  std::string active_controller_name_; // 当前 controller_strategy_ 对应的名字
   std::string odom_topic_;
   std::string map_topic_ = "/map";
   std::string scan_topic_ = "/scan";
