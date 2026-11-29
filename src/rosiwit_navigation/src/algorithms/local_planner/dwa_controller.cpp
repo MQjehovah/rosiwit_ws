@@ -332,6 +332,9 @@ size_t DwaController::findClosest(const core::Pose2D& pose) const {
 bool DwaController::isGoalReached(const core::Pose2D& pose) const {
     // 路径被清空表示导航失败/等待重规划, 不是到达目标.
     if (path_.points.empty()) return false;
+    // 与 MPPI/LQR 一致: 往返式路径终点就在起点旁边, 只看欧氏距离会在起步
+    // 阶段判到达. 必须同时要求沿路径进度到末端.
+    if (idx_ + 3 < path_.points.size()) return false;
     double dx = path_.points.back().pose.x - pose.x;
     double dy = path_.points.back().pose.y - pose.y;
     return std::sqrt(dx * dx + dy * dy) < goal_tol_;

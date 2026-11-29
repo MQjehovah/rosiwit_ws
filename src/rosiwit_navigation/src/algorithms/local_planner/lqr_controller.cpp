@@ -108,6 +108,10 @@ void LqrController::setPath(const core::Path& path) {
   path_ = path;
   idx_ = 0;
   goal_reached_ = false;
+  // 新路径不能沿用上一条路径的加速度状态: 否则第一条命令会被
+  // max_accel*dt 卡住 (从旧速度慢慢爬), 起步发肉.
+  last_v_ = 0.0;
+  last_w_ = 0.0;
 }
 
 void LqrController::reset() {
@@ -181,10 +185,10 @@ double LqrController::pathTangent(size_t i) const {
 
 double LqrController::pathCurvature(size_t i) const {
   const size_t n = path_.points.size();
-  if (n < 5) return 0.0;
-  const size_t a = i > 2 ? i - 2 : 0;
+  if (n < 9) return 0.0;
+  const size_t a = i > 4 ? i - 4 : 0;
   const size_t b = i;
-  const size_t c = std::min(n - 1, i + 2);
+  const size_t c = std::min(n - 1, i + 4);
   const auto & pa = path_.points[a].pose;
   const auto & pb = path_.points[b].pose;
   const auto & pc = path_.points[c].pose;
@@ -210,14 +214,23 @@ core::VelocityCommand LqrController::computeVelocityCommand(
   const size_t la = lookaheadIndex(idx_, L);
   const core::Pose2D ref = path_.points[la].pose;
   const double ref_yaw = pathTangent(la);
-  const double kappa = pathCurvature(la);
+  // 曲率用 ±4 点拟合 (0.05~0.06m 间距 -> ~0.5m 跨度): ±2 点只有 0.1m,
+  // 地图栅格抖动会让 kappa 尖峰, 直接变成角速度噪声. 并限幅到 |k|<=2
+  // (最小半径 0.5m), 否则掉头处 kappa≈10 会把前馈打满.
+  double kappa = pathCurvature(la);
+  kappa = std::max(-2.0, std::min(2.0, kappa));
   last_kappa_ = kappa;
 
-  // 3) 误差状态 (全局系, 与参考实现一致)
-  const double e_lat_x = pose.x - ref.x;
-  const double e_lat_y = pose.y - ref.y;
+  // 3) 误差状态: 只取【横向 + 航向】. 沿路径方向的分量就是前视距离 L,
+  //    如果把它当速度误差, u_v = v_ref + K00*(-L) 会恒饱和到 max_vx,
+  //    末端减速和"航向偏差大时降速"就永远不生效 (实测 K00=-2, L=0.6 ->
+  //    u_v = v_ref + 1.2, 直接顶到 0.3m/s).
+  const double e_lat = -std::sin(ref_yaw) * (pose.x - ref.x) +
+                        std::cos(ref_yaw) * (pose.y - ref.y);
   const double e_theta = normAngle(pose.theta - ref_yaw);
-  last_lateral_ = std::hypot(e_lat_x, e_lat_y);
+  const double e_lat_x = -std::sin(ref_yaw) * e_lat;
+  const double e_lat_y = std::cos(ref_yaw) * e_lat;
+  last_lateral_ = std::fabs(e_lat);
   last_heading_ = e_theta;
 
   // 4) 参考输入: 速度 + 曲率前馈
