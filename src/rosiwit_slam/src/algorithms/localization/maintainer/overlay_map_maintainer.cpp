@@ -44,7 +44,7 @@ int64_t OverlayMapMaintainer::voxelKey(int cx, int cy, int cz) {
     return (ox << 42) | (oy << 21) | oz;
 }
 
-void OverlayMapMaintainer::setBaseMap(const std::string& map_path, const CloudType::Ptr& base) {
+void OverlayMapMaintainer::setBaseMap(const std::string& map_path, const MapModelPtr& base) {
     // 换图期间地图更新线程可能正在一次写入里: 入口加锁串行化 (调用方会先 flush 掉排队的任务)。
     std::lock_guard<std::recursive_mutex> lk(m_mu);
     // 换图必须清空上一张图的叠加层/体素去重/增量缓存。否则旧 overlay 会
@@ -69,7 +69,8 @@ void OverlayMapMaintainer::setBaseMap(const std::string& map_path, const CloudTy
     // 就不成立了 —— 每次运行第一次 onLocalized 都要建, 实测在**跟踪线程**上卡 3.1s (真实数据回放, 首个
     // 100 帧窗口 post 最大 3133ms)。行驶中重启/切图之后来这么一下足以把跟丢。放到装图/切图这条本来就
     // 阻塞的非实时路径上, 代价相同, 时机对了。
-    m_base_raw = base;
+    m_base_model = base;
+    if (m_base_model) m_base_model->syncMeta();   // 不变式: points 与 meta 等长
     m_base.reset();
     m_has_base = false;
     m_base_voxels.clear();
@@ -82,13 +83,16 @@ void OverlayMapMaintainer::setBaseMap(const std::string& map_path, const CloudTy
     //   (墙挪了/拆了会被自由空间证据自然吸收 = 方案 §3 的"底图小错可修")
     //   被观测命中 -> w 累积 (固定结构权重随时间变大 = T2 的"固定物体权重更大")
     // 底图与 overlay 同一体素网格 (都是 0.3m), 账本 ≈ 1:1 对应底图点, 不是额外一份几何。
-    // 工作图文件 (map.overlay.pcd) 里 intensity 就是 w (w==0 的点落盘时已丢弃);
-    // 原图 map.pcd 的 intensity 是反射率, 不能当 w -> 此时全部按 base_voxel_w 播种。
-    if (m_base_raw && !m_base_raw->empty()) {
+    // 工作图文件 (map.overlay.pcd) 里 w 在 meta 里, intensity 是反射率;
+    // 原图 map.pcd 没有 w -> 此时全部按 base_voxel_w 播种。
+    if (m_base_model && !m_base_model->empty()) {
         const int w0 = std::min(255, m_cfg.base_voxel_w > 0 ? m_cfg.base_voxel_w : 128);
         const double v = m_voxel;
         size_t seeded = 0, dead = 0;
-        for (const auto& p : m_base_raw->points) {
+        const auto& pts = m_base_model->points->points;
+        const auto& meta = m_base_model->meta;
+        for (size_t i = 0; i < pts.size(); ++i) {
+            const auto& p = pts[i];
             if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
             const int vx = static_cast<int>(std::floor(p.x / v));
             const int vy = static_cast<int>(std::floor(p.y / v));
@@ -98,7 +102,8 @@ void OverlayMapMaintainer::setBaseMap(const std::string& map_path, const CloudTy
             PersistencyVoxel pv;
             pv.from_base = true;
             if (m_base_embedded) {
-                const int w = static_cast<int>(std::min(255.0f, std::max(0.0f, p.intensity)));
+                const float wf = (i < meta.size()) ? meta[i].w : 0.0f;
+                const int w = static_cast<int>(std::min(255.0f, std::max(0.0f, wf)));
                 if (w <= 0) { ++dead; continue; }   // 理论上不会: 落盘已剔除
                 pv.w = static_cast<uint8_t>(w);
             } else {
@@ -171,13 +176,13 @@ void OverlayMapMaintainer::addPoint(const Eigen::Vector3d& p) {
     m_pending_store->push_back(q);   // 供 store 增量插入
     ++m_overlay_count;
     ++m_revision;                    // 目标缓存失效信号
-    // ★w-map (2026-11-26): 提交即升格进工作图云 (intensity=当前 w) —— 目标从
+    // ★w-map (2026-11-26): 提交即升格进工作图 (meta 里带当前 w) —— 目标从
     // 工作图分块生成, 新结构当帧即可参与匹配; 不再有"增量层"与"全量图"的时差。
-    if (m_base_raw) {
+    if (m_base_model) {
         PointType bp;
         bp.x = q.x; bp.y = q.y; bp.z = q.z;
-        bp.intensity = static_cast<float>(m_persistency[vk].w);
-        m_base_raw->push_back(bp);
+        bp.intensity = 0.0f;   // 扫描端点没带反射率: 留 0, 不拿 w 冒充
+        m_base_model->push(bp, static_cast<float>(m_persistency[vk].w));
     }
     if (m_commit_sink) m_commit_sink(p, static_cast<float>(m_persistency[vk].w));
 }
@@ -407,7 +412,7 @@ void OverlayMapMaintainer::applyFreeVotes() {
             occClear(signExtend21(k >> 42), signExtend21((k >> 21) & 0x1FFFFF), signExtend21(k & 0x1FFFFF));
             // 判死 = 工作图里这个体素上的点不再参与匹配、落盘时丢弃。底图点和
             // "提交时升格进工作图"的点都要记: 后者除了在 m_cells 里回收, 还有一份
-            // 拷贝已经追加进工作图云 (addPoint -> m_base_raw), 不记就会在落盘时
+            // 拷贝已经追加进工作图 (addPoint -> m_base_model), 不记就会在落盘时
             // 按 base_voxel_w 复活 (见 annotateBaseWeightsRange)。
             m_dead_base.insert(kv.first);
             m_dead_dirty = true;
@@ -621,9 +626,9 @@ void OverlayMapMaintainer::onLocalizedLocked(const PoseStamped& pose, const Clou
 void OverlayMapMaintainer::ensureBaseIndex() {
     if (m_base_indexed) return;
     m_base_indexed = true;
-    if (!m_base_raw || m_base_raw->empty()) return;
+    if (!m_base_model || m_base_model->empty()) return;
     if (!m_base) {
-        m_base = downsampleCloud(filterFinite(m_base_raw), m_voxel);
+        m_base = downsampleCloud(filterFinite(m_base_model->points), m_voxel);
         m_base_kdtree.setInputCloud(m_base);
     }
     if (!m_base || m_base->empty()) return;
@@ -930,6 +935,26 @@ CloudType::Ptr OverlayMapMaintainer::snapshotOverlayLocked() {
     return out;
 }
 
+void OverlayMapMaintainer::snapshotOverlayWeighted(CloudType::Ptr& out,
+                                                   std::vector<float>& w) {
+    std::lock_guard<std::recursive_mutex> lk(m_mu);
+    out.reset(new CloudType());
+    w.clear();
+    for (const auto& kv : m_cells) {
+        if (!kv.second) continue;
+        for (const auto& p : kv.second->points) {
+            const int64_t vk = voxelKey(static_cast<int>(std::floor(p.x / m_voxel)),
+                                        static_cast<int>(std::floor(p.y / m_voxel)),
+                                        static_cast<int>(std::floor(p.z / m_voxel)));
+            if (!m_voxel_seen.count(vk)) continue;
+            out->push_back(p);          // intensity 保持点自己的值 (扫描端点 = 0)
+            auto it = m_persistency.find(vk);
+            w.push_back(it == m_persistency.end() ? 0.0f
+                                                  : static_cast<float>(it->second.w));
+        }
+    }
+}
+
 bool OverlayMapMaintainer::saveLocked(const std::string& path) {
     CloudType::Ptr all = snapshotOverlay();
     if (!all || all->empty()) return false;
@@ -980,34 +1005,39 @@ bool OverlayMapMaintainer::loadLocked(const std::string& path) {
     return m_overlay_count > 0;
 }
 
-CloudType::Ptr OverlayMapMaintainer::snapshotBaseCloud() const {
-    // ★必须在账本锁内拷贝: addPoint() 会把新提交的结构直接 push_back 到
-    //   m_base_raw (与管道 m_map 是同一 CloudType), 落在证据/提交计数里。
-    //   落盘线程若直接对 m_map 做 voxelDownsample, 会与地图更新线程的 vector
+MapModelPtr OverlayMapMaintainer::snapshotBaseModel() const {
+    // ★必须在账本锁内拷贝: addPoint() 会把新提交的结构直接 push 到
+    //   m_base_model (与管道同一个 MapModel), 落在证据/提交计数里。
+    //   落盘线程若直接对工作图做 voxelDownsample, 会与地图更新线程的 vector
     //   重新分配并发 -> 迭代器失效 -> SIGSEGV (2026-11-28 实车, 行驶中第二次落盘)。
     std::lock_guard<std::recursive_mutex> lk(m_mu);
-    if (!m_base_raw) return CloudType::Ptr();
-    return CloudType::Ptr(new CloudType(*m_base_raw));
+    if (!m_base_model) return MapModelPtr();
+    auto snap = std::make_shared<MapModel>();
+    snap->points.reset(new CloudType(*m_base_model->points));
+    snap->meta = m_base_model->meta;
+    return snap;
 }
 
-// ---- 统一工作图: 一个文件同时装几何和权重 (intensity = w) ----
-// 落盘前调用: 给底图点写上它所在体素的 w, 丢弃 w==0 的点 -> 跨会话"删除"生效,
-// 不需要额外的 sidecar 文件 (w 就在 PCD 里, 和 overlay 的表示完全一致)。
-// 判死体素已经不在账本里 (key 在 m_dead_base), 这里按判死集合打删除标记, 见下面注释。
-void OverlayMapMaintainer::annotateBaseWeightsRange(CloudType& cloud, size_t begin,
+// ---- 统一工作图: 一个文件同时装几何和权重 (meta 里的 w, intensity 只留反射率) ----
+// 落盘前调用: 给底图点写上它所在体素的 w, 标出 w==0 的点 -> 跨会话"删除"生效,
+// 不需要额外的 sidecar 文件 (w 就在 PCD 的独立字段里)。
+// 判死体素已经不在账本里 (key 在 m_dead_base), 这里按判死集合打 drop 标记, 见下面注释。
+void OverlayMapMaintainer::annotateBaseWeightsRange(MapModel& model, size_t begin,
                                                     size_t end) const {
-    // 只写 intensity, 不改点数: 调用方可以把它切成有界的小片分多次调用 (工作图落盘:
-    // 账本只有跟踪线程在写, 需要账本的这一步就由跟踪线程在自己的帧预算内分片完成,
-    // 见 localization_pipeline.cpp mapSaveWorker 上方注释)。持锁范围 = 调用方给的这一片。
-    if (m_voxel <= 0.0) return;
-    const int w_default = m_cfg.base_voxel_w > 0 ? m_cfg.base_voxel_w : 128;
+    // 只写 meta, 不改点数/不改 intensity: 调用方可以把它切成有界的小片分多次调用
+    // (工作图落盘: 账本只有跟踪线程在写, 需要账本的这一步就由跟踪线程在自己的帧预算内
+    // 分片完成, 见 localization_pipeline.cpp mapSaveWorker 上方注释)。持锁范围 = 这一片。
+    if (m_voxel <= 0.0 || !model.points) return;
+    const float w_default = static_cast<float>(m_cfg.base_voxel_w > 0 ? m_cfg.base_voxel_w : 128);
     std::lock_guard<std::recursive_mutex> lk(m_mu);
-    auto& pts = cloud.points;
+    auto& pts = model.points->points;
+    if (model.meta.size() < pts.size()) model.meta.resize(pts.size());
     end = std::min(end, pts.size());
     for (size_t i = begin; i < end; ++i) {
-        PointType& p = pts[i];
+        const PointType& p = pts[i];
+        VoxelMeta& m = model.meta[i];
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
-            p.intensity = kAnnotateDrop;
+            m.flags |= VoxelMeta::kDrop;
             continue;
         }
         const int64_t vk = voxelKey(static_cast<int>(std::floor(p.x / m_voxel)),
@@ -1019,14 +1049,20 @@ void OverlayMapMaintainer::annotateBaseWeightsRange(CloudType& cloud, size_t beg
         //   (2026-11-28 实机: 账本判死 25,592 个体素, 整点落盘 0 点被丢弃、文件里
         //    一个 w<=0 都没有, 重启后这些点全部以 128 复活。)
         if (m_dead_base.count(vk) != 0) {
-            p.intensity = kAnnotateDrop;
+            m.flags |= VoxelMeta::kDrop;
             continue;
         }
-        int w = w_default;
+        float w = w_default;
         auto it = m_persistency.find(vk);
-        if (it != m_persistency.end()) w = it->second.w;
-        p.intensity = (w <= 0) ? kAnnotateDrop                      // 已删除: 不写进工作图
-                               : static_cast<float>(std::min(255, w));
+        if (it != m_persistency.end()) w = static_cast<float>(it->second.w);
+        if (w <= 0.0f) {
+            m.flags |= VoxelMeta::kDrop;            // 已删除: 不写进工作图
+        } else {
+            m.flags &= static_cast<uint8_t>(~VoxelMeta::kDrop);
+            m.w = w;
+            if (w >= 128.0f) m.flags |= VoxelMeta::kStatic;
+            else             m.flags &= static_cast<uint8_t>(~VoxelMeta::kStatic);
+        }
     }
 }
 

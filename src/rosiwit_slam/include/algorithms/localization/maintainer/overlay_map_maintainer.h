@@ -25,7 +25,7 @@ public:
     using DeadSet = std::unordered_set<int64_t>;   // 判死体素集 (底图里 w 降到 0 的体素)
     std::string name() const override { return "overlay"; }
     void configure(const MaintainerConfig& cfg) override { m_cfg = cfg; resolveSigmas(); }
-    void setBaseMap(const std::string& map_path, const CloudType::Ptr& base) override;
+    void setBaseMap(const std::string& map_path, const MapModelPtr& base) override;
     void onLocalized(const PoseStamped& pose, const CloudType::Ptr& scan_body,
                      const MatchResult& match, bool pose_confident) override {
         std::lock_guard<std::recursive_mutex> lk(m_mu);
@@ -94,18 +94,20 @@ public:
     std::shared_ptr<const DeadSet> deadBaseVoxels() const { return deadBaseSnapshot(); }
     double voxelSize() const { return m_voxel; }
     static int64_t voxelKeyOf(int cx, int cy, int cz) { return voxelKey(cx, cy, cz); }
-    // 统一工作图: 工作图文件里 intensity = w
-    /// 底图云是否已是"工作图"(intensity = w, 已烘焙之前的 overlay)。
+    // 统一工作图: 工作图文件里 w 在 meta 里 (FLOAT32), intensity 只表示反射率
+    /// 底图是否已是"工作图"(带 w, 已烘焙之前的 overlay)。
     /// 原子量: 跟踪线程在 tryBoundedRecovery 里要读它, 不能为此拿主锁。
     bool baseEmbedded() const override { return m_base_embedded.load(); }
     void setBaseEmbeddedWeights(bool on) override {
         std::lock_guard<std::recursive_mutex> lk(m_mu);
         m_base_embedded = on;
     }
-    void annotateBaseWeightsRange(CloudType& cloud, size_t begin, size_t end) const override;
-    /// 工作图云快照: m_base_raw 会被 addPoint 追加 (与管道 m_map 同指针), 落盘/导出
-    /// 必须拿这份稳定拷贝, 否则并发 push_back 会 segfault (2026-11-28)。
-    CloudType::Ptr snapshotBaseCloud() const override;
+    void annotateBaseWeightsRange(MapModel& model, size_t begin, size_t end) const override;
+    /// 工作图模型快照: m_base_model 会被 addPoint 追加 (与管道同一份), 落盘/导出
+    /// 必须拿这份稳定拷贝 (points + meta 一起拷), 否则并发 push 会 segfault (2026-11-28)。
+    MapModelPtr snapshotBaseModel() const override;
+    /// overlay 快照 + 旁路 w (intensity 不再兼职 w)
+    void snapshotOverlayWeighted(CloudType::Ptr& out, std::vector<float>& w) override;
     CloudType::Ptr filterDeadBase(const CloudType::Ptr& cloud) const override {
         // 判死体素集的快照 (写时复制): 读方 (目标裁剪 / 覆盖率重裁剪, 可能在定位线程上) 不拿主锁,
         // 不会卡在地图更新线程的一次写入上 (实车实测每次 30~550ms)。
@@ -169,7 +171,7 @@ private:
 
     MaintainerConfig m_cfg;
     std::string m_map_path;
-    CloudType::Ptr m_base_raw;                  // setBaseMap 原始指针(懒建用)
+    MapModelPtr m_base_model;                   // 工作图模型 (points + meta), 与管道共享
     CloudType::Ptr m_base;                       // 冻结原图(降采样), 用于增量/雕刻
     pcl::KdTreeFLANN<PointType> m_base_kdtree;
     bool m_has_base = false;

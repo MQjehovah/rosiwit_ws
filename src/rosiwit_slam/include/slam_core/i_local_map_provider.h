@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 #include "slam_core/localization_stage_types.h"
+#include "slam_core/map_model.h"
 
 namespace rosiwit_slam {
 
@@ -20,6 +21,12 @@ public:
 
     /// 载入全局地图 (构建索引/缓存); map_path 供需要读取伴生文件(如 .xzmap)的实现使用
     virtual void setMap(const std::string& map_path, const CloudType::Ptr& global_map) = 0;
+
+    /// 载入**统一地图模型** (点云 + 下标对齐 meta[w])。需要 w 的实现覆写它
+    /// (例如关键帧兜底按 w 过滤); 默认退化成 setMap(map_path, model->points)。
+    virtual void setModel(const std::string& map_path, const MapModelPtr& model) {
+        setMap(map_path, model ? model->points : CloudType::Ptr());
+    }
 
     /// 注入关键帧 (body->world 位姿 + 机体系点云); 默认无操作
     virtual void setKeyframes(const std::vector<LocalKeyframe>& /*keyframes*/) {}

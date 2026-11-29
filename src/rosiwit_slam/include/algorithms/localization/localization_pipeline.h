@@ -1,4 +1,4 @@
-// include/algorithms/localization/localization_pipeline.h
+﻿// include/algorithms/localization/localization_pipeline.h
 #pragma once
 #include <memory>
 #include <string>
@@ -194,11 +194,12 @@ private:
     bool m_save_abort = false;        // 换图 / 析构: 放弃在途落盘 (不写盘)
     SaveStage m_save_stage = SaveStage::Idle;
     std::atomic<bool> m_save_annotating{false};   // 快路径: 地图更新线程是否要推进分片 (无任务时零开销)
-    CloudType::Ptr m_save_req_map;    // 请求时刻的底图指针 (定位期间内容不变)
+    MapModelPtr m_save_req_model;     // 请求时刻的底图指针 (定位期间内容不变)
     std::string m_save_req_path;      // 请求时刻的工作图路径
     double m_save_req_vox = 0.3;
-    CloudType::Ptr m_save_snap;       // 底图快照: Annotate 阶段归地图更新线程, Write 阶段归落盘线程
+    MapModelPtr m_save_snap;          // 底图快照: Annotate 阶段归地图更新线程, Write 阶段归落盘线程
     size_t m_save_next = 0;           // 下一个待标注点
+    std::vector<float> m_save_overlay_w;   // overlay 旁路 w (与 m_save_overlay 对齐)
     CloudType::Ptr m_save_overlay;    // 标注完成时拍的 overlay 快照 (地图更新线程拍, 交接给落盘线程)
     int m_save_slice_frames = 0;      // 诊断: 标注用了多少片
     double m_save_slice_ms = 0.0;     // 诊断: 分片累计耗时
@@ -431,7 +432,8 @@ private:
     MatchResult m_snapshot_match;
     bool m_snapshot_valid = false;
     double m_snapshot_confidence = 0.0;
-    CloudType::Ptr m_map;
+    CloudType::Ptr m_map;             // 别名 = m_model->points (运行期消费者用它)
+    MapModelPtr m_model;              // 权威地图: points + 下标对齐 meta (w/flags)
     std::string m_map_path;
     PoseStamped m_pose;
     /// localization.odom_mode: fuse 时为 true. 单一开关: 同时决定运动先验

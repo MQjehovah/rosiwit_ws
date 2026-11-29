@@ -13,11 +13,11 @@ namespace rosiwit_slam {
 /// 排队的观测任务拖久, 从 begin 起按 sub_chunk 点一段一段调用 IMapMaintainer::annotateBaseWeightsRange,
 /// 每段之后看表, 累计耗时达到 budget_ms 即停 —— 下次调用从返回值处继续。
 ///
-/// 返回本次推进到的位置 (== cloud.size() 表示已标完)。
+/// 返回本次推进到的位置 (== model.size() 表示已标完)。
 /// 单次调用的持锁范围 = 一段 (<= sub_chunk 点); 总耗时 <= budget_ms + 一段。
-inline size_t annotateWithinBudget(const IMapMaintainer& maintainer, CloudType& cloud,
+inline size_t annotateWithinBudget(const IMapMaintainer& maintainer, MapModel& model,
                                    size_t begin, double budget_ms, size_t sub_chunk = 8192) {
-    const size_t n = cloud.size();
+    const size_t n = model.size();
     if (begin >= n || sub_chunk == 0) return n;
     using clk = std::chrono::steady_clock;
     const auto t0 = clk::now();
@@ -25,7 +25,7 @@ inline size_t annotateWithinBudget(const IMapMaintainer& maintainer, CloudType& 
     size_t next = begin;
     while (next < n) {
         const size_t end = std::min(n, next + sub_chunk);
-        maintainer.annotateBaseWeightsRange(cloud, next, end);
+        maintainer.annotateBaseWeightsRange(model, next, end);
         next = end;
         if (clk::now() - t0 >= budget) break;
     }

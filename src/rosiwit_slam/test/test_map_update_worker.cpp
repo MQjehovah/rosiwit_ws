@@ -358,10 +358,11 @@ TEST(OverlayMaintainerLockFreeViews, ReadersDoNotWaitForMainLock)
     std::atomic<bool> holding(false);
     std::atomic<bool> holder_done(false);
     double holder_ms = 0.0;
+    MapModel big_model(big);
     std::thread holder([&] {
         holding.store(true);
         const auto t0 = clk::now();
-        m.annotateBaseWeights(*big);
+        m.annotateBaseWeights(big_model);
         holder_ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
         holder_done.store(true);
     });

@@ -1017,7 +1017,7 @@ void LocalizationPipeline::mapSaveWorker() {
         //   system_error(operation_not_permitted), 那一行在 try 外面 -> std::terminate -> 节点 abort。
         //   (journal 06:47:52: "terminate called after throwing an instance of 'std::system_error'
         //    what(): Operation not permitted"; 回归测试: test_working_map_save 连续三次落盘)
-        CloudType::Ptr map;
+        MapModelPtr map;
         std::string working_map;
         double vox = 0.3;
         {
@@ -1027,8 +1027,8 @@ void LocalizationPipeline::mapSaveWorker() {
             m_save_req = false;
             m_save_busy = true;
             m_save_stage = SaveStage::Downsample;
-            map = m_save_req_map;
-            m_save_req_map.reset();
+            map = m_save_req_model;
+            m_save_req_model.reset();
             working_map = m_save_req_path;
             vox = m_save_req_vox;
         }
@@ -1050,8 +1050,9 @@ void LocalizationPipeline::mapSaveWorker() {
         try {
             try {
                 if (!map || map->empty()) throw std::runtime_error("map missing");
-                // (1) 底图降采样到 voxel: 与 overlay 同网格、与匹配口径一致 (只读, 无锁)
-                CloudType::Ptr base_snap = voxelDownsample(map, static_cast<float>(vox));
+                // (1) 底图降采样到 voxel: 与 overlay 同网格、与匹配口径一致 (只读, 无锁)。
+                //     points 与 meta 一起降采样, 下标仍对齐。
+                MapModelPtr base_snap = map->downsampleVoxel(static_cast<float>(vox));
                 ms_vox = ms_between(t_start, clk::now());
                 // 交接给地图更新线程: 它在队列空的间隙分片查账本 (见 advanceSaveAnnotation)
                 {
@@ -1066,6 +1067,7 @@ void LocalizationPipeline::mapSaveWorker() {
                 }
                 stage = "annotate";
                 CloudType::Ptr ov;
+                std::vector<float> ov_w;
                 bool handover = false;
                 {
                     std::unique_lock<std::mutex> lk(m_save_mu);
@@ -1081,7 +1083,9 @@ void LocalizationPipeline::mapSaveWorker() {
                         base_snap = m_save_snap;
                         m_save_snap.reset();
                         ov = m_save_overlay;
+                        ov_w = m_save_overlay_w;
                         m_save_overlay.reset();
+                        m_save_overlay_w.clear();
                     }
                 }
                 if (!handover) throw std::runtime_error("aborted");
@@ -1091,8 +1095,13 @@ void LocalizationPipeline::mapSaveWorker() {
                 IMapMaintainer::compactAnnotated(*base_snap);
                 n_drop = n_base_before_compact - base_snap->size();
                 if (ov && !ov->empty()) {
-                    suppressBaseByOverlay(base_snap, ov, vox);   // 叠加处由 overlay 点取代底图点
-                    *base_snap += *ov;
+                    base_snap->suppressNear(*ov, vox);   // 叠加处由 overlay 点取代底图点
+                    base_snap->reserve(base_snap->size() + ov->size());
+                    for (size_t i = 0; i < ov->size(); ++i) {
+                        VoxelMeta m;
+                        m.w = (i < ov_w.size()) ? ov_w[i] : 0.0f;
+                        base_snap->push(ov->points[i], m);
+                    }
                 }
                 n_total = base_snap->size();
                 n_ov = ov ? ov->size() : 0;
@@ -1102,7 +1111,7 @@ void LocalizationPipeline::mapSaveWorker() {
                 // 临时文件 + rename: 工作图文件要么是旧的完整版, 要么是新的完整版
                 const std::string tmp = working_map + ".tmp";
                 try {
-                    pcl::io::savePCDFileBinary(tmp, *base_snap);
+                    if (!base_snap->save(tmp)) throw std::runtime_error("write failed");
                     if (std::rename(tmp.c_str(), working_map.c_str()) != 0)
                         throw std::runtime_error(std::string("rename: ") + std::strerror(errno));
                 } catch (...) {
@@ -1135,6 +1144,7 @@ void LocalizationPipeline::mapSaveWorker() {
             std::lock_guard<std::mutex> g(m_save_mu);
             m_save_snap.reset();
             m_save_overlay.reset();
+            m_save_overlay_w.clear();
             m_save_next = 0;
             m_save_stage = SaveStage::Idle;
             m_save_annotating.store(false);
@@ -1154,7 +1164,7 @@ void LocalizationPipeline::mapSaveWorker() {
 void LocalizationPipeline::advanceSaveAnnotation() {
     if (!m_save_annotating.load(std::memory_order_acquire)) return;   // 无在途任务: 一次原子读
     using clk = std::chrono::steady_clock;
-    CloudType::Ptr snap;
+    MapModelPtr snap;
     size_t next = 0;
     {
         std::lock_guard<std::mutex> lk(m_save_mu);
@@ -1174,6 +1184,7 @@ void LocalizationPipeline::advanceSaveAnnotation() {
     const double used_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     const bool finished = (next >= n);
     CloudType::Ptr ov;
+    std::vector<float> ov_w;
     double extra_ms = 0.0;
     if (finished) {
         {
@@ -1186,7 +1197,7 @@ void LocalizationPipeline::advanceSaveAnnotation() {
         }
         // 账本相关的收尾同样只在本线程做: 回收已删除体素的点 + overlay 快照 (overlay 分块小)
         m_maintainer->reclaim();
-        ov = m_maintainer->snapshotOverlay();
+        m_maintainer->snapshotOverlayWeighted(ov, ov_w);
         extra_ms = std::chrono::duration<double, std::milli>(clk::now() - t1).count();
     }
     std::lock_guard<std::mutex> lk(m_save_mu);
@@ -1195,6 +1206,7 @@ void LocalizationPipeline::advanceSaveAnnotation() {
     m_save_slice_ms += used_ms + extra_ms;
     if (finished && m_save_stage == SaveStage::Annotate && !m_save_abort) {   // 没被换图 / 析构作废
         m_save_overlay = ov;
+        m_save_overlay_w = std::move(ov_w);
         m_save_stage = SaveStage::Write;                     // 交接: 快照归落盘线程
         m_save_annotating.store(false);
         m_save_cv.notify_all();
@@ -1214,7 +1226,7 @@ void LocalizationPipeline::abortMapSaveAndWait() {
     {
         std::lock_guard<std::mutex> lk(m_save_mu);
         m_save_req = false;
-        m_save_req_map.reset();
+        m_save_req_model.reset();
         m_save_abort = true;
         m_save_annotating.store(false);
     }
@@ -1554,7 +1566,7 @@ void LocalizationPipeline::setMapImpl(const std::string& map_name) {
     resetSessionMap();
     m_map_path = map_name;
     ++m_global_generation;
-    // ---- 工作图 = map.overlay.pcd (底图 0.3 + overlay, 点 + intensity=w) ----
+    // ---- 工作图 = map.overlay.pcd (底图 0.3 + overlay, points + meta[w/flags]) ----
     //   首次载入: 把 map.pcd 降采样到 0.3 + 赋 w 初值 -> 生成工作图;
     //   之后每次只加载工作图 (0.3 体素 + w), 不再碰稠密的 map.pcd。
     //   map.pcd 只做原图备份, 永不修改 —— 回滚随时可行。
@@ -1577,6 +1589,8 @@ void LocalizationPipeline::setMapImpl(const std::string& map_name) {
         m_global_scan_valid = false;
     }
     m_map.reset(new CloudType());
+    m_model.reset();             // 载图失败时不能留着上一张图的模型
+    MapModelPtr model;
     bool loaded_working = false;
     {
         // 工作图比原图旧 (同名地图被重新导入) -> 工作图作废, 从原图重新生成。
@@ -1584,25 +1598,37 @@ void LocalizationPipeline::setMapImpl(const std::string& map_name) {
         const bool has_map = (stat(map_name.c_str(), &sb_map) == 0);
         const bool has_work = (stat(working_map.c_str(), &sb_work) == 0);
         const bool work_fresh = has_work && (!has_map || sb_work.st_mtime >= sb_map.st_mtime);
-        if (work_fresh && pcl::io::loadPCDFile(working_map, *m_map) >= 0) {
-            loaded_working = true;
-            std::cout << "[LocPipeline] loaded WORKING map: " << working_map << " ("
-                      << m_map->size() << " pts)" << std::endl;
+        if (work_fresh) {
+            model = std::make_shared<MapModel>();
+            bool legacy = false;
+            if (model->load(working_map, &legacy) && !model->empty()) {
+                loaded_working = true;
+                std::cout << "[LocPipeline] loaded WORKING map: " << working_map << " ("
+                          << model->size() << " pts, w in meta"
+                          << (legacy ? ", LEGACY format -> rewritten on next save" : "")
+                          << ")" << std::endl;
+            } else {
+                model.reset();
+            }
         } else if (has_work) {
             std::cout << "[LocPipeline] working map older than original map -> regenerate"
                       << std::endl;
         }
     }
     if (!loaded_working) {
-        if (pcl::io::loadPCDFile(map_name, *m_map) == -1) {
+        CloudType::Ptr raw(new CloudType());
+        if (pcl::io::loadPCDFile(map_name, *raw) == -1) {
             std::cerr << "[LocPipeline] failed to load PCD map: " << map_name << std::endl;
             m_map.reset();
             return;
         }
+        model = std::make_shared<MapModel>(raw);   // 原图: 没有 w, meta 全 0
     }
+    m_model = model;
+    m_map = m_model->points;      // 别名: 运行期消费者仍按点云用
     mark("parse");
     if (m_cancel_set_map.load()) { std::cout << "[LocPipeline] setMap canceled after parse" << std::endl; return; }
-    if (m_local_map) m_local_map->setMap(map_name, m_map);
+    if (m_local_map) m_local_map->setModel(map_name, m_model);
     m_planar.setMap(m_map);
     mark("locmap_planar");
     if (m_store) {
@@ -1614,18 +1640,22 @@ void LocalizationPipeline::setMapImpl(const std::string& map_name) {
     mark("store");
     if (m_maintainer) {
         m_maintainer->setBaseEmbeddedWeights(loaded_working);
-        m_maintainer->setBaseMap(map_name, m_map);
+        m_maintainer->setBaseMap(map_name, m_model);
         GicpMatcher::clearTargetCovarianceCache();     // 换图: 目标协方差缓存按点位置索引, 位置相同不代表几何相同
         if (!loaded_working) {
-            // 首次载入: 生成工作图 = 底图降采样到 0.3 + w 初值 (intensity=w)。
+            // 首次载入: 生成工作图 = 底图降采样到 0.3 + w 初值 (meta)。
             // 之后所有会话只加载这个 0.3 文件, 不再碰稠密的 map.pcd。
             const double vox = m_maintainer_cfg.voxel > 0 ? m_maintainer_cfg.voxel : 0.3;
-            CloudType::Ptr wm = voxelDownsample(m_map, static_cast<float>(vox));
+            MapModelPtr wm = m_model->downsampleVoxel(static_cast<float>(vox));
             m_maintainer->annotateBaseWeights(*wm);
-            pcl::io::savePCDFileBinary(working_map, *wm);
+            wm->save(working_map);
             std::cout << "[LocPipeline] working map generated: " << working_map << " ("
-                      << wm->size() << " pts @ " << vox << "m, intensity=w)" << std::endl;
-            m_map = wm;   // 本次会话也用 0.3, 与下次加载的完全一致
+                      << wm->size() << " pts @ " << vox << "m, w in meta)" << std::endl;
+            m_model = wm;             // 本次会话也用 0.3, 与下次加载的完全一致
+            m_map = m_model->points;
+            // 兜底分块按 meta.w 过滤新结构: 换了模型必须让 provider 跟上,
+            // 否则它拿的是"map.pcd 原始点 (meta 全 0)" -> 目标被全部滤掉。
+            if (m_local_map) m_local_map->setModel(map_name, m_model);
         }
     }
     mark("maintainer");
@@ -1691,9 +1721,10 @@ void LocalizationPipeline::setMapData(const MapData& data) {
     }
     // ★先探工作图 (2026-11-29 内存优化): 工作图存在且不比底图旧就直接用它,
     //   不再"先 exportCloud 拷一份底图、再被工作图覆盖" —— 那是一次 124 MB 的白拷。
-    //   (工作图文件语义见下方 setBaseEmbeddedWeights: intensity = w)
+    //   (工作图文件语义: points + meta[w], intensity 只表示反射率)
     bool using_working_map = false;
     m_map.reset();
+    m_model.reset();
     {
         const std::string working_map = workingMapPath(m_map_path);
         struct stat sb_map{}, sb_work{};
@@ -1701,18 +1732,23 @@ void LocalizationPipeline::setMapData(const MapData& data) {
         const bool has_work = (stat(working_map.c_str(), &sb_work) == 0);
         const bool work_fresh = has_work && (!has_map || sb_work.st_mtime >= sb_map.st_mtime);
         if (work_fresh) {
-            CloudType::Ptr wm(new CloudType());
-            if (pcl::io::loadPCDFile(working_map, *wm) >= 0 && !wm->empty()) {
-                m_map = wm;
+            MapModelPtr wm = std::make_shared<MapModel>();
+            bool legacy = false;
+            if (wm->load(working_map, &legacy) && !wm->empty()) {
+                m_model = wm;
+                m_map = m_model->points;
                 using_working_map = true;
                 std::cout << "[LocPipeline] setMapData: using WORKING map " << working_map
-                          << " (" << m_map->size() << " pts, intensity=w)" << std::endl;
+                          << " (" << m_map->size() << " pts, w in meta"
+                          << (legacy ? ", LEGACY format -> rewritten on next save" : "")
+                          << ")" << std::endl;
             }
         }
     }
     if (!m_map) {
         if (data.points) m_map = data.points->exportCloud();
         if (!m_map) m_map.reset(new CloudType());
+        m_model = std::make_shared<MapModel>(m_map);
     }
 
     std::vector<LocalKeyframe> lkfs;
@@ -1750,27 +1786,30 @@ void LocalizationPipeline::setMapData(const MapData& data) {
         m_map.reset();
         return;
     }
+    // 关键帧拼装路径会直接往 m_map 里 append (points 与 meta 必须重新对齐)
+    m_model->syncMeta();
     // ★统一工作图消费 (w-map P1, 2026-11-25): 工作图已在函数开头探测/加载,
     //   这里只处理"首次载入 (xzmap/MapData 路径)"的内存生成。
-    //   内存内生成工作图 = 0.3 降采样 + w 初值, 本次会话直接用它 (intensity=w);
+    //   内存内生成工作图 = 0.3 降采样 + w 初值 (meta), 本次会话直接用它;
     //   不在这里写盘, 由 mapSaveWorker 按 working_map_save_min 周期统一落盘。
-    //   否则底图点 intensity=0 -> w_support=0 -> anchorOk 永远不过 -> 写图死锁
+    //   否则底图点没有 w -> w_support=0 -> anchorOk 永远不过 -> 写图死锁
     //   (2026-11-29 14004361 实机)。
     if (!using_working_map && m_maintainer) {
         const double vox = m_maintainer_cfg.voxel > 0 ? m_maintainer_cfg.voxel : 0.3;
-        CloudType::Ptr gen = voxelDownsample(m_map, static_cast<float>(vox));
+        MapModelPtr gen = m_model->downsampleVoxel(static_cast<float>(vox));
         m_maintainer->annotateBaseWeights(*gen);
-        m_map = gen;
+        m_model = gen;
+        m_map = m_model->points;
         using_working_map = true;
         std::cout << "[LocPipeline] setMapData: working map generated in memory ("
                   << m_map->size() << " pts @ " << vox
-                  << "m, intensity=w), saved later by mapSaveWorker" << std::endl;
+                  << "m, w in meta), saved later by mapSaveWorker" << std::endl;
     }
     std::cout << "[LocPipeline] setMapData: " << m_map->size() << " pts, "
               << lkfs.size() << " keyframes" << std::endl;
 
     if (m_cancel_set_map.load()) return;
-    if (m_local_map) m_local_map->setMap(m_map_path, m_map);
+    if (m_local_map) m_local_map->setModel(m_map_path, m_model);
     m_planar.setMap(m_map);
     if (m_store) {
         m_store->buildFromCloud(m_map);
@@ -1781,7 +1820,7 @@ void LocalizationPipeline::setMapData(const MapData& data) {
     }
     if (m_maintainer) {
         m_maintainer->setBaseEmbeddedWeights(using_working_map);
-        m_maintainer->setBaseMap(m_map_path, m_map);
+        m_maintainer->setBaseMap(m_map_path, m_model);
         GicpMatcher::clearTargetCovarianceCache();     // 换图: 同上
         // ★w-map: 新结构升格回调 —— 提交的点当场进工作图云 + 分块缓存 (当帧参与匹配)
         m_maintainer->setCommitHook([this](const Eigen::Vector3d& pt, float w) {
@@ -1845,23 +1884,39 @@ bool LocalizationPipeline::getOverlayCloud(PointVec& out) {
 
 bool LocalizationPipeline::getWorkingMapCloud(PointVec& out) {
     if (!m_map || m_map->empty()) return false;
-    // 走稳定快照: 工作图云在 addPoint 里会被追加 (与 m_map 同指针), 直接拷贝
-    // *m_map 会与地图更新线程的 push_back 并发 (调试整图导出也踩过同一竞态)。
-    CloudType::Ptr base = m_maintainer ? m_maintainer->snapshotBaseCloud() : CloudType::Ptr();
-    if (!base) base.reset(new CloudType(*m_map));
-    CloudType c = std::move(*base);             // 注 w 用, 不动加载原图
-    if (m_maintainer) m_maintainer->annotateBaseWeights(c);   // 刷新成**当前** w
-    out.assign(c.begin(), c.end());
+    // 走稳定快照: 工作图在 addPoint 里会被追加 (与 m_map 同指针), 直接拷贝
+    // *m_map 会与地图更新线程的 push 并发 (调试整图导出也踩过同一竞态)。
+    MapModelPtr base = m_maintainer ? m_maintainer->snapshotBaseModel() : MapModelPtr();
+    MapModel model;
+    if (base) {
+        model.points = base->points;
+        model.meta = base->meta;
+    } else {
+        model.points.reset(new CloudType(*m_map));
+        model.syncMeta();
+    }
+    if (m_maintainer) m_maintainer->annotateBaseWeights(model);   // 刷新成**当前** w
+    // 调试话题按 w 上色: 派生视图里 intensity = w (本模型仍保留反射率)
+    CloudType::Ptr wv = model.toWeightedCloud();
+    out.assign(wv->begin(), wv->end());
     return true;
 }
 
 bool LocalizationPipeline::getWorkingMapCloud(CloudType& out) {
     if (!m_map || m_map->empty()) return false;
-    // 稳定快照 (addPoint 会追加 m_map): 直接搬进 out, 不再经过 PointVec 的第二次拷贝。
-    CloudType::Ptr base = m_maintainer ? m_maintainer->snapshotBaseCloud() : CloudType::Ptr();
-    if (base) out = std::move(*base);
-    else      out = *m_map;
-    if (m_maintainer) m_maintainer->annotateBaseWeights(out);   // 刷新成**当前** w
+    // 稳定快照 (addPoint 会追加 m_map): 点与 meta 成对搬进 out 的派生视图。
+    MapModelPtr base = m_maintainer ? m_maintainer->snapshotBaseModel() : MapModelPtr();
+    MapModel model;
+    if (base) {
+        model.points = std::move(base->points);
+        model.meta = std::move(base->meta);
+    } else {
+        model.points.reset(new CloudType(*m_map));
+        model.syncMeta();
+    }
+    if (m_maintainer) m_maintainer->annotateBaseWeights(model);   // 刷新成**当前** w
+    CloudType::Ptr wv = model.toWeightedCloud();
+    out = std::move(*wv);
     return !out.empty();
 }
 
@@ -4691,7 +4746,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
 
                 // ---- 工作图定期落盘 (后台线程): working_map_save_min 周期, 没变化不写盘 ----
                 // 只有一张全量工作图: 底图(0.3) + overlay → map.overlay.pcd,
-                // 每点 intensity = w (w==0 的点不写)。没有增量日志。
+                // 每点带 meta[w] (w==0 的点不写), intensity 只存反射率。没有增量日志。
                 // map.pcd 只做原图备份, 永不修改。
                 // 变化判据 = maintainer revision() (几何/权重有增删才 +1)。
                 // (需要账本的分片标注在地图更新线程上做, 见 advanceSaveAnnotation; 跟踪线程只投递请求。)
@@ -4720,12 +4775,18 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                         if (m_save_thread.joinable() && !m_save_busy && !m_save_req) {
                             wm_last = now;            // 先占位, 防止重复触发
                             wm_last_rev = rev;
-                            // ★深拷贝给落盘线程 (账本锁内): 工作图云会被 addPoint 追加
+                            // ★深拷贝给落盘线程 (账本锁内): 工作图会被 addPoint 追加
                             //   (与 m_map 同一指针), 落盘线程直接做 voxelDownsample 会与
-                            //   地图更新线程的 push_back 并发 -> SIGSEGV (2026-11-28 实车,
+                            //   地图更新线程的 push 并发 -> SIGSEGV (2026-11-28 实车,
                             //   行驶中第二次落盘)。路径同理 —— 执行时 m_map_path 可能已换图。
-                            CloudType::Ptr stable = m_maintainer->snapshotBaseCloud();
-                            m_save_req_map = stable ? stable : m_map;
+                            MapModelPtr stable = m_maintainer->snapshotBaseModel();
+                            if (stable) {
+                                m_save_req_model = stable;
+                            } else if (m_model) {
+                                m_save_req_model = m_model->clone();
+                            } else {
+                                m_save_req_model.reset(new MapModel(m_map));
+                            }
                             m_save_req_path = workingMapPath(m_map_path);
                             m_save_req_vox =
                                 m_maintainer_cfg.voxel > 0 ? m_maintainer_cfg.voxel : 0.3;

@@ -7,6 +7,7 @@
 #include <memory>
 #include <unordered_set>
 #include "slam_core/localization_stage_types.h"
+#include "slam_core/map_model.h"
 
 #include <functional>
 
@@ -15,6 +16,9 @@ namespace rosiwit_slam {
 /// 地图维护阶段 (第6阶段): 长期运行时吸收环境变化.
 /// 采用"非破坏性叠加": 原始地图保持冻结, 检测到的变化以叠加层(overlay)形式累积;
 /// 配准目标 = 原局部地图 + overlay, 从而原图文件与索引永不被改写.
+///
+/// ★2026-11-30 统一地图模型: 底图以 MapModel (points + 下标对齐 meta) 形式持有,
+///   w 走 meta[i].w, intensity 只表示反射率 —— 不再"intensity 兼职 w"。
 class IMapMaintainer {
 public:
     using DeadSet = std::unordered_set<int64_t>;   // 判死体素集 (w 降到 0)
@@ -29,8 +33,10 @@ public:
     virtual bool init(const std::string& /*config_path*/) { return true; }
     virtual void configure(const MaintainerConfig& /*cfg*/) {}
 
-    /// 载入原始地图(冻结) 与可选关键帧
-    virtual void setBaseMap(const std::string& /*map_path*/, const CloudType::Ptr& /*base*/) {}
+    /// 载入原始地图(冻结) 与可选关键帧。
+    /// base 是**共享**的 MapModel: 维护器把新提交的结构 append 进同一个模型
+    /// (points 与 meta 一起长), 所以调用方看到的点云与 w 始终一致。
+    virtual void setBaseMap(const std::string& /*map_path*/, const MapModelPtr& /*base*/) {}
     virtual void setKeyframes(const std::vector<LocalKeyframe>& /*keyframes*/) {}
 
     /// 每帧定位完成后调用.
@@ -44,6 +50,13 @@ public:
 
     /// 返回全部 overlay 点云(世界系), 供刷新全局重定位器 (lifelong)
     virtual CloudType::Ptr snapshotOverlay() { return nullptr; }
+
+    /// 同 snapshotOverlay, 但 w 走**旁路数组**而不是 intensity (intensity 只留反射率)。
+    /// 落盘时用它把 overlay 点按 (点, w) 一起并进工作图。
+    virtual void snapshotOverlayWeighted(CloudType::Ptr& out, std::vector<float>& w) {
+        out.reset();
+        w.clear();
+    }
 
     /// 叠加层内容版本号: 任何点写入/删除/载入时自增。
     /// 配准目标缓存用它判断失效 —— 静态环境下 overlay 不增长, 目标(降采样+KD树)
@@ -62,47 +75,54 @@ public:
     virtual bool load(const std::string& /*path*/) { return false; }
 
     // ---- 统一工作图 (Phase A): 底图也进同一套 w 账本 ----
-    /// 载入的底图云是否是"工作图"(map.overlay.pcd): 是则 intensity 就是 w。
-    /// 必须在 setBaseMap 之前调用 (setBaseMap 用它解释 intensity)。
+    /// 载入的底图是否已带 w (工作图文件): 是则账本从 meta[i].w 播种,
+    /// 否则(原图 map.pcd) 全部按 base_voxel_w 播种。
+    /// 必须在 setBaseMap 之前调用。
     virtual void setBaseEmbeddedWeights(bool /*on*/) {}
-  /// 底图是否已是"工作图"(intensity = w, overlay 已烘焙进去): 跟踪线程用它决定
-  /// 是否还需要单独叠加 overlay (拿主锁). 非 overlay 实现返回 false.
-  virtual bool baseEmbedded() const { return false; }
-    /// 分片标注时给"要丢弃的点"打的标记 (合法 w >= 1, 所以 <0 不会与合法值混淆)。
-    static constexpr float kAnnotateDrop = -1.0f;
-    /// 把 w 写进 intensity 并丢弃 w==0 的点 (整云一次完成: 分片标注 + 压缩)。
+    /// 底图是否已是"工作图"(带 w, overlay 已烘焙进去): 跟踪线程用它决定
+    /// 是否还需要单独叠加 overlay (拿主锁). 非 overlay 实现返回 false.
+    virtual bool baseEmbedded() const { return false; }
+
+    /// 把账本的 w 写进模型 meta 并标出要丢弃的点 (整模型一次完成: 分片标注 + 压缩)。
     /// 需要账本 —— 只在账本的写者线程 (跟踪线程 / 换图线程) 上调用。
-    virtual void annotateBaseWeights(CloudType& cloud) const {
-        annotateBaseWeightsRange(cloud, 0, cloud.size());
-        compactAnnotated(cloud);
+    virtual void annotateBaseWeights(MapModel& model) const {
+        annotateBaseWeightsRange(model, 0, model.size());
+        compactAnnotated(model);
     }
-    /// 分片标注: 对 points[begin, end) 逐点写 intensity = min(255, w); w<=0 或非有限点打
-    /// kAnnotateDrop 标记。**不压缩、不改点数** —— 调用方可以在自己的时间预算内分多次
-    /// 调用 (每片的持锁范围就是这一片), 最后再 compactAnnotated()。
+    /// 分片标注: 对 [begin, end) 逐点写 meta[i].w; w<=0 / 非有限点打 VoxelMeta::kDrop。
+    /// **不压缩、不改点数** —— 调用方可以在自己的时间预算内分多次调用
+    /// (每片的持锁范围就是这一片), 最后再 compactAnnotated()。
     /// 线程安全: 段内持锁。
-    virtual void annotateBaseWeightsRange(CloudType& /*cloud*/, size_t /*begin*/,
+    virtual void annotateBaseWeightsRange(MapModel& /*model*/, size_t /*begin*/,
                                           size_t /*end*/) const {}
-    /// 压缩: 去掉带 kAnnotateDrop 标记的点 (原地, 写指针恒不超过读指针)。
+    /// 压缩: 去掉带 kDrop 标记的点 (原地, 写指针恒不超过读指针, meta 同步移动)。
     /// 不需要账本, 不持锁 —— 可以放在后台线程 / 任意时刻做。
-    static void compactAnnotated(CloudType& cloud) {
-        auto& pts = cloud.points;
+    static void compactAnnotated(MapModel& model) {
+        if (!model.points) return;
+        auto& pts = model.points->points;
+        auto& meta = model.meta;
+        const size_t n = std::min(pts.size(), meta.size());
         size_t keep = 0;
-        for (size_t i = 0; i < pts.size(); ++i) {
-            if (pts[i].intensity < 0.0f) continue;
-            if (keep != i) pts[keep] = pts[i];
+        for (size_t i = 0; i < n; ++i) {
+            if (meta[i].flags & VoxelMeta::kDrop) continue;
+            if (keep != i) {
+                pts[keep] = pts[i];
+                meta[keep] = meta[i];
+            }
             ++keep;
         }
         pts.resize(keep);
-        cloud.width = static_cast<uint32_t>(keep);
-        cloud.height = 1;
+        meta.resize(keep);
+        model.points->width = static_cast<uint32_t>(keep);
+        model.points->height = 1;
     }
     /// 剔除 w 已降到 0 的底图点 (匹配目标用); 无死亡体素时原样返回。
     virtual CloudType::Ptr filterDeadBase(const CloudType::Ptr& cloud) const { return cloud; }
-    /// 稳定的工作图底图快照 (深拷贝, 账本锁内完成)。addPoint 会把新提交的结构
-    /// 追加到工作图云尾部 (与管道 m_map 同一指针), 落盘/调试导出直接读它会与
-    /// 地图更新线程的 push_back 并发 (2026-11-28 实车 SIGSEGV: 行驶中 map save 的
-    /// voxelDownsample 撞上 append)。需要在后台线程使用底图的地方都走这个快照。
-    virtual CloudType::Ptr snapshotBaseCloud() const { return CloudType::Ptr(); }
+    /// 稳定的工作图模型快照 (深拷贝, 账本锁内完成)。addPoint 会把新提交的结构
+    /// 追加到工作图 (与管道同一个 MapModel), 落盘/调试导出直接读它会与地图更新线程
+    /// 的 push 并发 (2026-11-28 实车 SIGSEGV: 行驶中 map save 的 voxelDownsample 撞上 append)。
+    /// 需要在后台线程使用底图的地方都走这个快照。
+    virtual MapModelPtr snapshotBaseModel() const { return MapModelPtr(); }
     /// 回收已删除体素的点 (落盘时刻调用一次, 批量压缩)。
     virtual void reclaim() {}
     /// w-map: 新结构升格回调 (管道用它同步分块缓存; 默认无操作)

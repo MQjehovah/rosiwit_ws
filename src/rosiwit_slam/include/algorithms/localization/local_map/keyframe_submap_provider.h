@@ -15,6 +15,8 @@ public:
     std::string name() const override { return "keyframe_submap"; }
     void configure(const LocalMapConfig& cfg) override { m_cfg = cfg; }
     void setMap(const std::string& map_path, const CloudType::Ptr& global_map) override;
+    /// 统一地图模型: 兜底分块要知道每个点的 w (过滤未确认的新结构)
+    void setModel(const std::string& map_path, const MapModelPtr& model) override;
     void setKeyframes(const std::vector<LocalKeyframe>& keyframes) override;
     CloudType::Ptr getLocalMap(const PoseStamped& pose) override;
     /// w-map: 提交的新结构直接进分块缓存 (当帧即可参与匹配)
@@ -32,6 +34,7 @@ private:
 
     LocalMapConfig m_cfg;
     CloudType::Ptr m_map;
+    MapModelPtr m_model;   // setModel 注入: 兜底分块按 meta[i].w 过滤
     std::vector<Kf> m_kfs;
     CloudType::Ptr m_pose_cloud;
     pcl::KdTreeFLANN<PointType> m_pose_kdtree;

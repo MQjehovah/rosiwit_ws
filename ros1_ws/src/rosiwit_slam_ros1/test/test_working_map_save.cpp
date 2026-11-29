@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "algorithms/localization/localization_pipeline.h"
+#include "slam_core/map_model.h"
 
 using namespace rosiwit_slam;
 
@@ -205,20 +206,23 @@ TEST(WorkingMapSaveTest, PeriodicSaveRewritesWorkingMapViaSlicedAnnotation)
             if (probe.good()) {
                 // rename 是原子的: 文件存在即完整。读一遍内容, 再删掉, 等下一次落盘把它重新写出来。
                 probe.close();
-                CloudType::Ptr got(new CloudType());
-                ASSERT_EQ(pcl::io::loadPCDFile(work, *got), 0) << "第 " << saves + 1 << " 次落盘: 工作图读不回";
+                // 工作图是新格式: intensity = 反射率, w 在独立字段里 (MapModel 读它)
+                MapModel got;
+                ASSERT_TRUE(got.load(work)) << "第 " << saves + 1 << " 次落盘: 工作图读不回";
+                ASSERT_TRUE(got.aligned()) << "第 " << saves + 1 << " 次落盘: points/meta 下标错位";
                 int bad = 0;
-                for (const PointType& p : got->points) {
+                for (size_t k = 0; k < got.size(); ++k) {
+                    const PointType& p = got.points->points[k];
                     if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
-                        !(p.intensity >= 1.0f)) ++bad;
+                        !(got.meta[k].w >= 1.0f)) ++bad;
                 }
                 EXPECT_EQ(bad, 0) << "第 " << saves + 1 << " 次落盘: 工作图里有非有限点或 w<=0 的点";
                 // 内容 = 底图体素 (+ 若有 overlay 则更多)
-                EXPECT_GE(got->size(), n_vox) << "第 " << saves + 1 << " 次落盘: 点数少于底图体素数";
-                EXPECT_LT(got->size(), n_vox + map->size()) << "第 " << saves + 1 << " 次落盘: 写成了整幅原始底图";
+                EXPECT_GE(got.size(), n_vox) << "第 " << saves + 1 << " 次落盘: 点数少于底图体素数";
+                EXPECT_LT(got.size(), n_vox + map->size()) << "第 " << saves + 1 << " 次落盘: 写成了整幅原始底图";
                 std::cout << "[wm_save] 第 " << saves + 1 << " 次落盘 (帧 " << i << "): 底图 " << map->size()
-                          << " pts / " << n_vox << " 体素 -> 工作图 " << got->size() << " pts" << std::endl;
-                last_pts = got->size();
+                          << " pts / " << n_vox << " 体素 -> 工作图 " << got.size() << " pts" << std::endl;
+                last_pts = got.size();
                 ++saves;
                 ASSERT_EQ(std::remove(work.c_str()), 0);
             }

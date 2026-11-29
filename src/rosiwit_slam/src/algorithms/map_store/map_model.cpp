@@ -3,8 +3,12 @@
 
 #include "algorithms/map_store/working_map_io.h"
 
+#include <pcl/kdtree/kdtree_flann.h>
+
 #include <algorithm>
+#include <cmath>
 #include <iostream>
+#include <unordered_set>
 
 namespace rosiwit_slam {
 
@@ -45,6 +49,13 @@ CloudType::Ptr MapModel::toWeightedCloud() const {
     return out;
 }
 
+MapModelPtr MapModel::clone() const {
+    auto out = std::make_shared<MapModel>();
+    if (points) out->points.reset(new CloudType(*points));
+    out->meta = meta;
+    return out;
+}
+
 std::shared_ptr<MapModel> MapModel::filterMinWeight(float min_w) const {
     auto out = std::make_shared<MapModel>();
     const size_t n = size();
@@ -55,6 +66,56 @@ std::shared_ptr<MapModel> MapModel::filterMinWeight(float min_w) const {
         out->push(points->points[i], meta[i]);
     }
     return out;
+}
+
+MapModelPtr MapModel::downsampleVoxel(float voxel) const {
+    auto out = std::make_shared<MapModel>();
+    if (!points) return out;
+    const float inv = 1.0f / std::max(0.05f, voxel);
+    std::unordered_set<uint64_t> seen;
+    seen.reserve(size() / 4 + 8);
+    out->reserve(size() / 4 + 8);
+    for (size_t i = 0; i < size(); ++i) {
+        const PointType& p = points->points[i];
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+        const int32_t ix = static_cast<int32_t>(std::floor(p.x * inv));
+        const int32_t iy = static_cast<int32_t>(std::floor(p.y * inv));
+        const int32_t iz = static_cast<int32_t>(std::floor(p.z * inv));
+        // 与 localization_pipeline.cpp 里既有的 voxelDownsample 同一套哈希:
+        // 换哈希会改变工作图内容 (切图/落盘的点集), 不做"顺手优化"。
+        const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(ix)) * 73856093ull) ^
+                             (static_cast<uint64_t>(static_cast<uint32_t>(iy)) * 19349663ull) ^
+                             (static_cast<uint64_t>(static_cast<uint32_t>(iz)) * 83492791ull);
+        if (!seen.insert(key).second) continue;
+        out->push(p, (i < meta.size()) ? meta[i] : VoxelMeta{});
+    }
+    return out;
+}
+
+void MapModel::suppressNear(const CloudType& overlay, double radius) {
+    if (!points || points->empty() || overlay.empty() || radius <= 0.0) return;
+    pcl::KdTreeFLANN<PointType> kd;
+    kd.setInputCloud(overlay.makeShared());
+    const double r2 = radius * radius;
+    std::vector<int> idx(1);
+    std::vector<float> sq(1);
+    size_t keep = 0;
+    for (size_t i = 0; i < size(); ++i) {
+        const PointType& p = points->points[i];
+        const bool near = (kd.nearestKSearch(p, 1, idx, sq) > 0 && sq[0] <= r2);
+        if (near) continue;
+        if (keep != i && i < meta.size()) {
+            points->points[keep] = p;
+            meta[keep] = meta[i];
+        }
+        ++keep;
+    }
+    if (keep < size()) {
+        points->points.resize(keep);
+        if (meta.size() > keep) meta.resize(keep);
+        points->width = static_cast<uint32_t>(keep);
+        points->height = 1;
+    }
 }
 
 bool MapModel::load(const std::string& path, bool* legacy) {

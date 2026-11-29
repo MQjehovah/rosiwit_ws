@@ -12,9 +12,16 @@ void KeyframeSubmapProvider::setMap(const std::string& map_path, const CloudType
     // 不再 filterFinite 整图拷贝 (把 124 MB 的图再拷一份) —— 只有"无关键帧注入"
     // 的兜底路径会遍历它, 有限性检查放在遍历循环里做, 代价可以忽略。
     m_map = global_map;
+    m_model.reset();
     m_kfs.clear();
     m_pose_tree_ready = false;
     m_have_injected = false;
+}
+
+void KeyframeSubmapProvider::setModel(const std::string& map_path,
+                                      const MapModelPtr& model) {
+    setMap(map_path, model ? model->points : CloudType::Ptr());
+    m_model = model;   // 兜底分块用 meta[i].w 过滤 (intensity 不再是 w)
 }
 
 void KeyframeSubmapProvider::setKeyframes(const std::vector<LocalKeyframe>& keyframes) {
@@ -79,12 +86,15 @@ void KeyframeSubmapProvider::buildFromMapFallback() {
                                       static_cast<unsigned int>(cy));
     };
 
-    // w-map (2026-11-25): 工作图 intensity = 持久度 w。目标只收 w>=64 的点 ——
-    // 2026-11-25 现场口径: w<64 都是未确认点 (提交 w=8, 每 view +8, 8 个 view 确认),
-    // 瞬态 (人/临时物) 不进匹配目标。原图 map.pcd 的 intensity 是反射率 (也可能落在
-    // 圈内), 由调用方保证: 只有工作图模式下才走本兜底 (见 pipeline setMapData)。
-    for (const auto& p : m_map->points) {
-        if (p.intensity < 64.0f) continue;
+    // w-map (2026-11-25): 目标只收 w>=64 的点 —— 2026-11-25 现场口径:
+    // w<64 都是未确认点 (提交 w=8, 每 view +8, 8 个 view 确认), 瞬态 (人/临时物)
+    // 不进匹配目标。w 来自模型的 meta (intensity 只表示反射率)。
+    // 没有 model (旧调用方注入的是裸点云) 时退回 intensity 语义。
+    const bool use_meta = (m_model && m_model->aligned());
+    for (size_t i = 0; i < m_map->points.size(); ++i) {
+        const auto& p = m_map->points[i];
+        const float w = use_meta ? m_model->meta[i].w : p.intensity;
+        if (w < 64.0f) continue;
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
         const long long cx = static_cast<long long>(std::floor(p.x / cell));
         const long long cy = static_cast<long long>(std::floor(p.y / cell));
