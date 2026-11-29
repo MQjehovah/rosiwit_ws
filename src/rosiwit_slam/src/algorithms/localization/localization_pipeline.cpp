@@ -3009,13 +3009,12 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     // 空帧 (自滤波剪掉全部点 / 驱动丢一帧 / 地图正在重建) **不能立刻判丢**:
     // 那会绕过 lost_patience 直接触发全局重定位, 在重复货架环境里很容易锁到
     // 错误假设 (实车 2026-11-04 15:06 位姿在 11.6m 外来回跳 -> 判丢).
-    // 连续 lost_patience 帧拿不到有效数据才降级; m_map 读取必须持 m_state_mu.
+    // 连续 lost_patience 帧拿不到有效数据才降级.
+    // ★onLidar 开头已经持 m_state_mu (state_lk), 这里**不能**再锁一次:
+    //   std::mutex 不可重入, 同一线程再 lock 一次 = 永久自锁, 整个定位管线停摆
+    //   (2026-11-29 实机: slam_loc 卡在 onLidar, 帧队列积压, /lio_odom 无输出)。
     {
-        CloudType::Ptr map_snap;
-        {
-            std::lock_guard<std::mutex> lk(m_state_mu);
-            map_snap = m_map;
-        }
+        CloudType::Ptr map_snap = m_map;   // state_lk 已持有
         if (!map_snap || !f.cloud || f.cloud->empty()) {
             ++m_unhealthy_streak;
             if (m_unhealthy_streak >= std::max(1, m_monitor_cfg.lost_patience)) {
