@@ -53,26 +53,36 @@ SlamMode Ros1SlamInterface::updateModeFromCore() {
     return slam_mode_;
 }
 
-void Ros1SlamInterface::applyModeToCore(SlamMode m) {
+bool Ros1SlamInterface::applyModeToCore(SlamMode m, int wait_ms) {
     const char* core_mode = (m == SlamMode::MAPPING)      ? "mapping"
                           : (m == SlamMode::LOCALIZATION) ? "localization"
                                                           : "idle";
-    // 改模式是结构操作: 走持锁入口, 拿不到 (正在装载地图/重建) 就明确失败
-    if (!engine_.setCorePipelineMode(core_mode)) {
+    // 改模式是结构操作: 走持锁入口; wait_ms>0 时允许有界等待.
+    if (!engine_.setCorePipelineMode(core_mode, wait_ms)) {
         ROS_WARN_STREAM("[ros1_slam] core rejected/deferred pipeline mode '" << core_mode
                         << "' (busy with map load?)");
+        return false;
     }
+    return true;
 }
 
-void Ros1SlamInterface::setModeFromConfig(SlamMode m) {
+bool Ros1SlamInterface::setModeFromConfig(SlamMode m, int wait_ms) {
+    // 核心是模式的唯一权威: 只有核心真的切过去了, 本层才改 slam_mode_.
+    // 以前先改本层再调核心 (失败只 WARN), 下一拍 updateModeFromCore() 发现核心
+    // 还是 idle -> 把模式改回 FREE 并清空地图名/静态图 (一次锁竞争 = 界面状态全丢).
+    const bool core_ok = applyModeToCore(m, wait_ms);
     const bool changed = (slam_mode_ != m);
-    slam_mode_ = m;
-    applyModeToCore(m);
-    if (changed) {
-        debug_map_published_ = false;   // 旧实现每进模式重置
-        relocating_ = false;
-        std::cout << "[ros1_slam] mode -> " << modeName(m) << std::endl;
+    if (core_ok) {
+        slam_mode_ = m;
+        if (changed) {
+            debug_map_published_ = false;   // 旧实现每进模式重置
+            std::cout << "[ros1_slam] mode -> " << modeName(m) << std::endl;
+        }
+    } else {
+        ROS_WARN_STREAM("[ros1_slam] mode -> " << modeName(m)
+                        << " NOT applied (core busy); keep " << modeName(slam_mode_.load()));
     }
+    return core_ok;
 }
 
 bool Ros1SlamInterface::resetCoreAndCaches() {
@@ -120,7 +130,8 @@ bool Ros1SlamInterface::resetCoreAndCaches() {
 }
 
 void Ros1SlamInterface::resetLocalizationLatch() {
-    relocating_ = true;
+    // relocating_ 由 tick 根据核心状态派生 (publishLocationInfo), 这里不再写,
+    // 否则会在 100ms 内被覆盖, 只会造成"两个写者"的假象.
     requestPublishReset(kPubResetLocStatus | kPubResetOdomMon);
 }
 

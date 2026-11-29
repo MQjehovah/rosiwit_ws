@@ -156,6 +156,10 @@ void SlamAlgorithm::onOdomMsg(const nav_msgs::Odometry::ConstPtr& msg) {
 }
 
 void SlamAlgorithm::voCB(const nav_msgs::Odometry::ConstPtr& msg) {
+    // 与 onImu/onLidar/onOdom 一致: 核心输入热路径统一走 core_mu_.
+    // 少了这把锁, onVisualOdometry 会与 resetCore()/loadLocalizationMapData()
+    // 替换核心模块的写操作并发 (它们是持锁替换指针的).
+    std::lock_guard<std::mutex> core_lk(core_mu_);
     if (!algo_) return;
     PoseStamped p;
     p.time = getSec(msg->header.stamp);
@@ -169,6 +173,8 @@ void SlamAlgorithm::voCB(const nav_msgs::Odometry::ConstPtr& msg) {
 }
 
 void SlamAlgorithm::absoluteCB(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg) {
+    // 同 voCB: 核心输入热路径必须持 core_mu_ (absolute.enabled=true 时是活的).
+    std::lock_guard<std::mutex> core_lk(core_mu_);
     if (!algo_) return;
     PoseStamped p;
     p.time = getSec(msg->header.stamp);

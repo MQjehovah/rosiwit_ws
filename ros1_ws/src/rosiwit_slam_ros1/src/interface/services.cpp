@@ -137,11 +137,11 @@ bool Ros1SlamInterface::applyModeSwitch(int mode) {
         // **要求成功** —— 失败就 result=0 + return false。
         // 旧实现同时 DELETE_PTR 掉了建图/定位实例 -> 我们在这里也重建核心(丢上一轮地图)。
         const bool rebuilt = resetCoreAndCaches();
-        setModeFromConfig(SlamMode::FREE);
+        const bool mode_ok = setModeFromConfig(SlamMode::FREE, /*wait_ms=*/1000);
         // 不短路: 即使核心重建失败也要把检测模式切回 0, 否则 SLAM 侧状态与
         // 本层 FREE 不一致 (外层只关心整体成败)。
         const bool detect_ok = callSetDetectMode(0);
-        return rebuilt && detect_ok;
+        return rebuilt && mode_ok && detect_ok;
     }
     if (mode == 1) {
         // 旧 switchToMapping (legacy.cpp:1974-2058): 也调 /set_detect_mode(1), 但
@@ -151,10 +151,11 @@ bool Ros1SlamInterface::applyModeSwitch(int mode) {
         // 进建图**不会残留上一轮地图**; 我们单核心实例, 必须显式重建。
         const bool rebuilt = resetCoreAndCaches();
         callSetDetectMode(1);
-        setModeFromConfig(SlamMode::MAPPING);
+        const bool mode_ok = setModeFromConfig(SlamMode::MAPPING, /*wait_ms=*/1000);
         setWarningSuppression(true);
-        // 核心没重建成功时不能对外报 MAPPING: 否则"新一帧在旧图上配准"会静默发生。
-        return rebuilt;
+        // 核心没重建成功 / 模式没切过去时不能对外报 MAPPING: 否则"新一帧在旧图上配准"
+        // 会静默发生.
+        return rebuilt && mode_ok;
     }
     return false;
 }
@@ -173,9 +174,11 @@ bool Ros1SlamInterface::handleModeSwitch(
     const bool done = control_.postAndWait(
         [this, mode, ok] { ok->store(applyModeSwitch(mode)); }, /*timeout_ms=*/15000);
     if (!done) {
+        // 超时 = 模式没有切过去. 以前这里返回 result=1 (accepted), App 会以为切了,
+        // 后续按错误模式发指令. 现在如实返回失败, 让 App 重试/告警.
         ROS_WARN_STREAM("[ros1_slam] /slam/mode_switch: control thread busy > 15s, "
-                        "returning accepted (mode " << mode << ")");
-        res.result = 1;
+                        "mode " << mode << " NOT applied");
+        res.result = 0;
         return true;
     }
     const bool switched = ok->load();
@@ -193,10 +196,14 @@ Ros1SlamInterface::MapSwitchContext Ros1SlamInterface::beginMapSwitch(
     // 1. 停用旧定位：核心 idle + 丢弃旧输出，之后任何残留输出都不能进入界面。
     // 结构操作一律走 SlamAlgorithm 的持锁入口 (不能直接拿 algo() 裸指针)
     engine_.cancelCoreMapLoad();
-    engine_.setCorePipelineMode("idle");
+    // 有界等待: 抢不到结构锁说明有别的结构操作在跑, 此时**不能**继续切图
+    // (否则核心还在旧模式, 本层却把模式/地图换掉). 失败由调用方返回 false.
+    ctx.core_idle_ok = engine_.setCorePipelineMode("idle", /*wait_ms=*/2000);
+    if (!ctx.core_idle_ok) {
+        ROS_ERROR_STREAM("[ros1_slam] /switch_map: core busy, cannot enter idle -> abort switch");
+    }
     engine_.clearLatestOutput();
 
-    relocating_ = true;
     map_switch_busy_.store(true);
     ctx.detect_ok = callSetDetectMode(0);
 
@@ -256,21 +263,26 @@ bool Ros1SlamInterface::runMapLoadInline(
     const bool parsed = map_adapter::loadMapData(ctx.base, map_data);
     if (!parsed) {
         ROS_ERROR_STREAM("[ros1_slam] /switch_map: parse failed: " << ctx.base);
-        relocating_ = false;
         map_switch_busy_.store(false);
         return false;
     }
     if (!engine_.loadLocalizationMapData(map_data, core_gen)) {
         ROS_ERROR_STREAM("[ros1_slam] /switch_map: loadMap failed: " << ctx.base);
-        relocating_ = false;
         map_switch_busy_.store(false);
         return false;
     }
-    if (!engine_.setCorePipelineMode("localization", /*wait_ms=*/1000)) {
+    // pipeline 切不过去 = 地图装了但不会定位. 必须返回失败, 否则 App 以为已定位.
+    bool mode_ok = engine_.setCorePipelineMode("localization", /*wait_ms=*/3000);
+    if (!mode_ok) {
+        ROS_WARN_STREAM("[ros1_slam] /switch_map: setPipelineMode(localization) failed, retry once");
+        mode_ok = engine_.setCorePipelineMode("localization", /*wait_ms=*/3000);
+    }
+    if (!mode_ok) {
         ROS_ERROR_STREAM("[ros1_slam] /switch_map: setPipelineMode(localization) FAILED");
+        map_switch_busy_.store(false);
+        return false;
     }
     applyInitPose(init_pose, true);
-    relocating_ = false;
     map_switch_busy_.store(false);
     std::cout << "[ros1_slam] /switch_map: localization map ready: " << ctx.base
               << std::endl;
@@ -337,12 +349,19 @@ bool Ros1SlamInterface::handleSwitchMap(
                     ? static_cast<double>(st.st_mtime) : 0.0);
             }
             MapSwitchContext ctx = beginMapSwitch(xzMapBase(cmd.map_dir), cmd);
+            if (!ctx.core_idle_ok) {
+                // 核心没进 idle: 不能继续 (本层会停发位姿, 但核心还在旧模式跑)
+                map_switch_busy_.store(false);
+                ok->store(false);
+                return;
+            }
             // 先把 nav 的全局地图切过去 (nav 载图 ~2s), 再做 SLAM 侧 xzmap 重解析,
             // 这样 App 12s 超时返回"已受理"后马上发目标时 nav 已经有图。
             notifyNavSwitchMap(ctx.base, cmd);
             const bool loaded = runMapLoadInline(ctx, cmd.initial_pose);
-            // 与旧行为一致: PGM 发布成功即算"换图受理", 完整装载失败另看日志
-            ok->store(loaded || ctx.pgm_ok);
+            // 以前是 loaded || ctx.pgm_ok: PGM 发出去就算成功, xzmap 装载失败也返回
+            // success -> App 不会重试, 机器人"有图但不定定位". 现在只有真正装载成功才算.
+            ok->store(loaded);
             if (!loaded) {
                 ROS_ERROR_STREAM("[ros1_slam] /switch_map: load FAILED: " << ctx.base);
             }
@@ -368,12 +387,13 @@ bool Ros1SlamInterface::handleRelocation(
 bool Ros1SlamInterface::applyRelocation(
     xzrobot_ros_dependency::Relocation::Request& req,
     xzrobot_ros_dependency::Relocation::Response& res, bool count_as_jump) {
-    // 旧 relocate (legacy.cpp:2394-2418): relocating_ 置真又立刻置假;
+    // 旧 relocate (legacy.cpp:2394-2418): relocating_ 置真又立刻置假 (空操作);
     // setInitPose 的 **z 强制 0**; success 恒 true。
     // 注意这里**没有** |x|,|y| > 1e4 归零 —— 那只在 /switch_map 里。
-    relocating_ = true;
+    // relocating_ 现在由 tick 从核心状态派生, 这里不再写; 只开一个 3s 展示窗口,
+    // 让手动重定位后界面显示"定位中"而不是立刻回到旧的 LOCALIZED.
+    relocating_until_ = ros::WallTime::now().toSec() + 3.0;
     applyInitPose(req.initial_pose, false, count_as_jump);
-    relocating_ = false;
     // 契约字段 relocalize_count 由 SlamAlgorithm::poseJumpSeq() 单源提供
     // (applyInitPose 里 +1), 这里不再自己计数。
     // [T11] 进入重定位 -> 清 latch (下次真的定位上之前报 1, 不报 0)
@@ -558,7 +578,9 @@ bool Ros1SlamInterface::handleGlobalLocalization(std_srvs::Empty::Request&,
     if (!engine_.algo()) return false;
     engine_.requestRelocalization();
     requestPublishReset(kPubResetOdomMon);
-    relocating_ = true;
+    // 展示窗口: 核心在重定位期间会短暂报 LOST, 用 5s 窗口让界面显示"定位中"(1)
+    // 而不是"丢失"(2). 由 tick 读取, 服务线程不再直接写 relocating_.
+    relocating_until_ = ros::WallTime::now().toSec() + 5.0;
     std::cout << "[ros1_slam] /global_localization -> relocalization requested" << std::endl;
     return true;
 }

@@ -68,7 +68,7 @@ Ros1SlamInterface::Ros1SlamInterface(ros::NodeHandle& nh, ros::NodeHandle& pnh,
     SlamMode m = SlamMode::FREE;
     if (init == "mapping")           m = SlamMode::MAPPING;
     else if (init == "localization") m = SlamMode::LOCALIZATION;
-    setModeFromConfig(m);
+    setModeFromConfig(m, /*wait_ms=*/2000);
     std::cout << "[ros1_slam] slam_init_type=" << init << " -> mode=" << modeName(m)
               << " debug_publish=" << (debug_publish_ ? 1 : 0)
               << " is_debug=" << (is_debug_ ? 1 : 0)

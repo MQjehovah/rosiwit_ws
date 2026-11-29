@@ -30,6 +30,15 @@ public:
                 std::function<void()> body, std::function<void()> on_finish = nullptr) {
         if (closed_.load()) return false;
         inflight_.fetch_add(1, std::memory_order_acq_rel);
+        // 再检查一次: 若 shutdown() 在上面两行之间把计数读到 0 并返回, 这次提交
+        // 就不能再投递 (任务体捕获的 this 已经/即将析构). 回滚计数并放弃.
+        if (closed_.load()) {
+            if (inflight_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard<std::mutex> lk(mu_);
+                cv_.notify_all();
+            }
+            return false;
+        }
         const bool ok = engine.runOnLaneWithDone(
             lane, name,
             [body](rosiwit_common::CancelToken token) {

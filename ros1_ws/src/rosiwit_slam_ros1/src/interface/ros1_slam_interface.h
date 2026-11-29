@@ -85,7 +85,9 @@ public:
     // ---- [T8] 服务侧改模式 ----
     /// 旧实现改模式就是给 slam_mode_ 赋值, 然后靠 localiza_ptr_/mapping_ptr_ 是否为空决定行为。
     /// 我们只有**一个核心**, 所以这里同时把模式同步给核心 (FREE -> "idle")。
-    void setModeFromConfig(SlamMode m);
+    /// 切换模式: 核心接受后才更新本层 slam_mode_ (核心是唯一权威).
+    /// wait_ms > 0 时允许有界等待结构锁; 返回 false 表示核心没切过去.
+    bool setModeFromConfig(SlamMode m, int wait_ms = 0);
     SlamMode slamMode() const { return slam_mode_; }
     /// 服务专用回调队列 (main.cpp 里单独起一个 AsyncSpinner 消费)
     ros::CallbackQueue* serviceQueue() { return &srv_queue_; }
@@ -190,7 +192,7 @@ private:
     void publishZeroPoseInfo();
 
     SlamMode updateModeFromCore();   // 核心 pipeline mode -> 旧 SLAMMODE
-    void applyModeToCore(SlamMode m);
+    bool applyModeToCore(SlamMode m, int wait_ms = 0);
 
     // ---- [T6] 订阅回调 ----
     void laserScanCB(const sensor_msgs::LaserScan::ConstPtr& msg);   // 只做频率统计
@@ -208,6 +210,7 @@ private:
                           xzrobot_ros_dependency::SlamModeSwitchService::Response& res);
     struct MapSwitchContext {
         std::string base;
+        bool core_idle_ok = false;   // 核心真的进了 idle 才继续 (否则不能假装切图)
         bool detect_ok = false;
         bool pgm_ok = false;
     };
@@ -255,8 +258,8 @@ private:
     /// 重建核心 + 同步清掉**本层**的缓存。
     /// 只重建核心是不够的: 我们的 RealtimeGrid 与 /map 的常驻对象/面积都还留着上一轮,
     /// 核心清空后 worker 取不到新栅格就会继续发旧的那张 -> 表现为"切回来还有残留"。
-    /// ⚠ **默认关闭**: 实测重建会让建图停摆 (见 .cpp 里的注释), 用
-    /// `_reset_on_mode_switch:=true` 打开以便复现/排查。
+    /// **默认开启** (与旧实现语义一致): 旧 xz_3d_slam 每次切建图都重建实例, 不清会
+    /// 在上一轮的旧图上做配准 -> 地图越跑越糊。`reset_on_mode_switch:=false` 仅用于 A/B。
     /// 返回 false 表示"核心没重建成功": 调用方必须把服务结果置 0, 不能对外报成功。
     bool resetCoreAndCaches();
     /// 模式切换的执行体 (在 disk_write lane 上跑, 不再占用 ROS 服务线程)
@@ -299,7 +302,10 @@ private:
     bool have_map_odom_ = false;
     double next_debug_map_try_ = 0.0;   // global_map 失败重试节流 (墙钟秒)
     ros::Time last_map_odom_pub_;
-    std::atomic<bool> relocating_{false};           // 旧 relocating_ (legacy.cpp:1843-1853)
+    // 只由 tick 派生: relocating_ = (核心状态 == INIT) || (服务请求的重定位还在窗口内).
+    // 服务线程**不要**直接写 relocating_ (会被 tick 100ms 内覆盖); 用 relocating_until_.
+    std::atomic<bool> relocating_{false};
+    std::atomic<double> relocating_until_{0.0};   // 墙钟秒; 请求重定位后的展示窗口
     bool reset_on_mode_switch_ = true;              // 默认开: 与旧实现一致, 切建图即清空上一轮地图
     double grid_resolution_ = 0.05;                 // 存 pgm/yaml 用的分辨率 (= mapping.grid.resolution)
     double realtime_grid_resolution_ = 0.05;        // 实时 /map 分辨率 (= mapping.grid.realtime_resolution)

@@ -7,6 +7,7 @@
 // ============================================================================
 #include "outputs.h"
 #include "map_adapter.h"
+#include "internal.h"   // kMapFrame
 
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
@@ -31,6 +32,16 @@ Ros1OutputsInterface::Ros1OutputsInterface(ros::NodeHandle& nh, ros::NodeHandle&
     // /lio_odom 是小消息, 20ms 定时器 (io 线程) 足够; 重活都在线程池里。
     tick_timer_ = nh_.createTimer(
         ros::Duration(0.02), &Ros1OutputsInterface::timerTick, this);
+
+    // 位姿输出平滑 (alpha-beta). **注意**: yaml 里 localization.matcher.output_filter
+    // 是核心 GICP 的滤波参数, 不是这里; 本层用独立参数, 默认关闭.
+    pnh_.param<double>("output_filter_alpha", out_filter_alpha_, 0.0);
+    pnh_.param<double>("output_filter_beta", out_filter_beta_, 0.2);
+    pnh_.param<double>("output_filter_extrap_s", out_filter_extrap_s_, 0.3);
+    if (out_filter_alpha_ > 1e-6) {
+        ROS_INFO("[ros1_slam] /lio_odom alpha-beta filter: alpha=%.2f beta=%.2f extrap=%.2fs",
+                 out_filter_alpha_, out_filter_beta_, out_filter_extrap_s_);
+    }
 }
 
 void Ros1OutputsInterface::timerTick(const ros::TimerEvent&) { onTick(); }
@@ -49,6 +60,13 @@ void Ros1OutputsInterface::publishPose(const SlamOutput& out) {
 
 Ros1OutputsInterface::PreparedPose Ros1OutputsInterface::preparePose(const SlamOutput& out) {
     PreparedPose p;
+    // 时钟回跳 (NTP 步进 / bag 回放): 基准不重置的话, 下面那个"> last + eps"
+    // 会永远为假 -> /lio_odom 一直不发, 直到时钟追平原来的最大值.
+    if (out.pose.time < last_pose_time_ - 1.0) {
+        ROS_WARN("[ros1_slam] /lio_odom: pose time went backwards (%.3f -> %.3f), reset latch",
+                 last_pose_time_, out.pose.time);
+        last_pose_time_ = -1.0;
+    }
     p.new_pose = out.pose.time > last_pose_time_ + 1e-6;
     if (p.new_pose) last_pose_time_ = out.pose.time;
 
@@ -86,7 +104,10 @@ void Ros1OutputsInterface::publishOdometry(const PreparedPose& p) {
     const Eigen::Quaterniond q(p.pose.rot);
 
     nav_msgs::Odometry odom;
-    odom.header.frame_id = engine_.worldFrame();
+    // 位姿是**全局地图系** (与 /curr_localization_pose、TF、/map 同源),
+    // 以前用 world_frame="odom" 标在这里 -> 消费者会把它当局部里程计, 与 TF
+    // 差一个 map->odom 偏移. 统一标 map.
+    odom.header.frame_id = interface_internal::kMapFrame;
     odom.child_frame_id = engine_.bodyFrame();
     odom.header.stamp = p.stamp;
     odom.pose.pose.position.x = p.pose.trans.x();

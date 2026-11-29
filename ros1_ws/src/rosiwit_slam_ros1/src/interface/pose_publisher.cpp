@@ -158,8 +158,10 @@ Ros1SlamInterface::PoseTickResult Ros1SlamInterface::publishLocalizationPose(
         return PoseTickResult::DropTick;
     }
 
+    double cx = 0.0, cy = 0.0, cz = 0.0, cyaw = 0.0;
+    Eigen::Quaterniond cq = Eigen::Quaterniond::Identity();
     {
-        // tick 线程写; 存图服务等其它线程通过 currentPoseSnapshot() 读
+        // tick 线程写; 存图服务等其它线程通过 currentPoseSnapshot() 读.
         std::lock_guard<std::mutex> lk(pose_mu_);
         curr_pose_.x = out.pose.trans.x();
         curr_pose_.y = out.pose.trans.y();
@@ -167,18 +169,24 @@ Ros1SlamInterface::PoseTickResult Ros1SlamInterface::publishLocalizationPose(
         curr_pose_.yaw = yaw;
         curr_pose_.q = Eigen::Quaterniond(out.pose.rot);
         curr_pose_.q.normalize();
+        // 发布用本地副本: 锁外读 curr_pose_ 会与切图/重建线程的写入撕裂
+        // (Eigen::Quaterniond 是 4 个 double, 赋值不是原子的).
+        cx = curr_pose_.x;
+        cy = curr_pose_.y;
+        cz = curr_pose_.z;
+        cq = curr_pose_.q;
     }
 
     geometry_msgs::PoseStamped ps;
     ps.header.frame_id = kMapFrame;
     ps.header.stamp = (t > 0) ? ros::Time(t) : ros::Time::now();
-    ps.pose.position.x = curr_pose_.x;
-    ps.pose.position.y = curr_pose_.y;
-    ps.pose.position.z = curr_pose_.z;
-    ps.pose.orientation.x = curr_pose_.q.x();
-    ps.pose.orientation.y = curr_pose_.q.y();
-    ps.pose.orientation.z = curr_pose_.q.z();
-    ps.pose.orientation.w = curr_pose_.q.w();
+    ps.pose.position.x = cx;
+    ps.pose.position.y = cy;
+    ps.pose.position.z = cz;
+    ps.pose.orientation.x = cq.x();
+    ps.pose.orientation.y = cq.y();
+    ps.pose.orientation.z = cq.z();
+    ps.pose.orientation.w = cq.w();
     pose_puber_.publish(ps);
 
     // LOST 的 loose output 只用于保持最后位置，不算“定位成功”。
@@ -385,7 +393,8 @@ void Ros1SlamInterface::publishLocationInfo() {
                 case rosiwit_slam::ILocalization::INIT:       location_status = 1; break;
                 case rosiwit_slam::ILocalization::LOST:        location_status = 2; break;
             }
-            relocating_ = (st == rosiwit_slam::ILocalization::INIT);
+            relocating_ = (st == rosiwit_slam::ILocalization::INIT) ||
+                          (ros::WallTime::now().toSec() < relocating_until_.load());
             // 定位模式下的任何状态（正常 / 初始化 / 丢失）都输出核心当前或最后一次
             // fitness，HMI 才能在定位丢失或恢复过程中继续显示位置和置信度。
             matching_degree = static_cast<float>(engine_.getMatchingDegree());
