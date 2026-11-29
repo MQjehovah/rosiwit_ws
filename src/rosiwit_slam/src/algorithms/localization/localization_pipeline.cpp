@@ -1609,6 +1609,7 @@ void LocalizationPipeline::setMapImpl(const std::string& map_name) {
         m_store->buildFromCloud(m_map);
         if (m_matcher) m_matcher->setStore(m_store.get());
         m_planar.setStore(m_store.get());
+        if (m_local_map) m_local_map->setStore(m_store.get());
     }
     mark("store");
     if (m_maintainer) {
@@ -1722,7 +1723,14 @@ void LocalizationPipeline::setMapData(const MapData& data) {
             std::cout << "[LocPipeline] setMapData canceled during keyframes" << std::endl;
             return;
         }
-        if (!kf.cloud || kf.cloud->empty()) continue;
+        if (!kf.cloud || kf.cloud->empty()) {
+            // 2026-11-29: 载图侧可以只给位姿 (关键帧点云不再常驻); 位姿仍要保留,
+            // 全局重定位建库只用到关键帧位置 (见 ScanContextGlobalLocalizer::setMapWithKeyframes)。
+            LocalKeyframe lk;
+            lk.pose = kf.pose;
+            lkfs.push_back(std::move(lk));
+            continue;
+        }
         LocalKeyframe lk;
         lk.pose = kf.pose;
         lk.cloud = kf.cloud;
@@ -1768,6 +1776,8 @@ void LocalizationPipeline::setMapData(const MapData& data) {
         m_store->buildFromCloud(m_map);
         if (m_matcher) m_matcher->setStore(m_store.get());
         m_planar.setStore(m_store.get());
+        // 半径子图直接从存储查询 (零拷贝全图); 见 RadiusSubmapProvider::getLocalMap
+        if (m_local_map) m_local_map->setStore(m_store.get());
     }
     if (m_maintainer) {
         m_maintainer->setBaseEmbeddedWeights(using_working_map);

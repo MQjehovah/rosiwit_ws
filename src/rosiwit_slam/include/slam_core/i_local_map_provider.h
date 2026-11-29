@@ -6,6 +6,8 @@
 
 namespace rosiwit_slam {
 
+class IMapStore;
+
 /// 局部地图提供者: 依据当前位姿给出用于配准的目标点云.
 /// 全图(global) / 半径子图(radius_submap) / 关键帧子图(keyframe_submap) 等.
 class ILocalMapProvider {
@@ -24,6 +26,8 @@ public:
 
     /// 返回位姿附近的局部地图
     virtual CloudType::Ptr getLocalMap(const PoseStamped& pose) = 0;
+    /// 注入点云存储 (radius_submap 等实现直接按半径查询, 不再自己拷贝一份全图)
+    virtual void setStore(IMapStore* /*store*/) {}
     /// w-map: 提交的新结构直接进分块缓存 (当帧参与匹配; 默认无操作)
     virtual void addWorldPoint(float /*x*/, float /*y*/, float /*z*/, float /*w*/) {}
 

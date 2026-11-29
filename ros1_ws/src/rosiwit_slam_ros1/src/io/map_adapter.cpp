@@ -58,7 +58,7 @@ bool loadPcdMapData(const std::string& pcd_path, const std::string& base,
     kf.pose.time = -1.0;
     kf.pose.trans = Eigen::Vector3d::Zero();
     kf.pose.rot = Eigen::Matrix3d::Identity();
-    kf.cloud = cloud;
+    // 2026-11-29: 关键帧点云不再常驻, 只保留位姿 (点云由 store 统一持有)
     out.keyframes.push_back(kf);
 
     // 单块连续点云 + 懒建 KD 树: 不再把 6M 点拆成几百万个体素小对象.
@@ -130,6 +130,9 @@ bool loadMapData(const std::string& path, rosiwit_slam::MapData& out) {
         world->clear();
         pcl::transformPointCloud(*kf.cloud, *world, T);
         *global += *world;
+        // 关键帧点云只用于累加全球图, 之后不再常驻 (2026-11-29 内存优化)
+        out.keyframes.back().cloud.reset();
+        kf.cloud.reset();
     }
     // 单块连续点云 + 懒建 KD 树: 不再把 6M 点拆成几百万个体素小对象.
     auto store = std::make_shared<rosiwit_slam::PcdMapStore>(0.3);
