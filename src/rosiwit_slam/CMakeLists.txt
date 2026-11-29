@@ -80,6 +80,16 @@ if(fast_gicp_FOUND)
     # 否则可执行文件链接期找不到符号 (共享库允许未定义符号, 错误推迟到 exe 才暴露)。
     find_library(FAST_GICP_LIB NAMES fast_gicp HINTS ${fast_gicp_LIBRARY_DIRS}
                  ${CATKIN_DEVEL_PREFIX}/lib NO_DEFAULT_PATH)
+    if(NOT FAST_GICP_LIB)
+        # 全新工作区: fast_gicp 与本次 catkin_make 一起构建, 配置阶段 devel/lib 里还没有
+        # .so, find_library 必然 NOTFOUND, 而把这个 NOTFOUND 塞进 target_link_libraries
+        # 会让 cmake 直接报错。这里退化成"链接期路径", 并显式依赖 fast_gicp 目标保证先构建。
+        set(FAST_GICP_LIB ${CATKIN_DEVEL_PREFIX}/lib/libfast_gicp.so)
+        if(TARGET fast_gicp)
+            add_dependencies(rosiwit_slam fast_gicp)
+        endif()
+        message(STATUS "fast_gicp: 工作区同批构建 -> 链接期使用 ${FAST_GICP_LIB}")
+    endif()
     target_link_libraries(rosiwit_slam PUBLIC ${FAST_GICP_LIB})
     message(STATUS "fast_gicp: found -> matcher 'fast_gicp' available")
 else()
