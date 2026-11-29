@@ -95,6 +95,9 @@ public:
     double voxelSize() const { return m_voxel; }
     static int64_t voxelKeyOf(int cx, int cy, int cz) { return voxelKey(cx, cy, cz); }
     // 统一工作图: 工作图文件里 intensity = w
+    /// 底图云是否已是"工作图"(intensity = w, 已烘焙之前的 overlay)。
+    /// 原子量: 跟踪线程在 tryBoundedRecovery 里要读它, 不能为此拿主锁。
+    bool baseEmbedded() const override { return m_base_embedded.load(); }
     void setBaseEmbeddedWeights(bool on) override {
         std::lock_guard<std::recursive_mutex> lk(m_mu);
         m_base_embedded = on;
@@ -242,7 +245,7 @@ private:
     void applyFreeVotes();
     double m_sigma_hit = 0.25, m_sigma_free = 0.05, m_r_hit = 0.3, m_r_free = 0.06;
     /// 底图云是否已是"工作图"(intensity = w, 已烘焙之前的 overlay)
-    bool m_base_embedded = false;
+    std::atomic<bool> m_base_embedded{false};
     /// 工作图里 w 衰减到 0 的体素集合 (底图点 + 后来升格进工作图的提交点):
     /// 匹配目标里剔除这些体素里的点 (墙挪了/拆了 = 射线穿过 -> w 递减为 0),
     /// 落盘时同样按它丢弃 -> 跨会话持久。

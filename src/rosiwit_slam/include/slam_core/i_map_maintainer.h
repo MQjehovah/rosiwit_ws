@@ -65,6 +65,9 @@ public:
     /// 载入的底图云是否是"工作图"(map.overlay.pcd): 是则 intensity 就是 w。
     /// 必须在 setBaseMap 之前调用 (setBaseMap 用它解释 intensity)。
     virtual void setBaseEmbeddedWeights(bool /*on*/) {}
+  /// 底图是否已是"工作图"(intensity = w, overlay 已烘焙进去): 跟踪线程用它决定
+  /// 是否还需要单独叠加 overlay (拿主锁). 非 overlay 实现返回 false.
+  virtual bool baseEmbedded() const { return false; }
     /// 分片标注时给"要丢弃的点"打的标记 (合法 w >= 1, 所以 <0 不会与合法值混淆)。
     static constexpr float kAnnotateDrop = -1.0f;
     /// 把 w 写进 intensity 并丢弃 w==0 的点 (整云一次完成: 分片标注 + 压缩)。

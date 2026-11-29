@@ -2386,7 +2386,10 @@ bool LocalizationPipeline::tryBoundedRecovery(const CloudType::Ptr& scan) {
         target = m_local_map->getLocalMap(m_pose);
     }
     if (m_maintainer) target = m_maintainer->filterDeadBase(target);
-    if (m_maintainer) {
+    // w-map 模式: overlay 点已经通过 commit sink 并进工作图 (getLocalMap 里就有),
+    // 不能再单独取一遍 —— getOverlay() 会拿维护器主锁, 而写账本实测 30~550ms;
+    // 跟踪线程 (本函数) 在"判丢恢复"时最不能等这把锁.
+    if (m_maintainer && !m_maintainer->baseEmbedded()) {
         CloudType::Ptr ov = m_maintainer->getOverlay(m_pose);
         if (ov && !ov->empty()) *target += *ov;
     }
