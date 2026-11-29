@@ -1,4 +1,4 @@
-﻿// src/algorithms/localization/localization_pipeline.cpp
+// src/algorithms/localization/localization_pipeline.cpp
 #include "algorithms/localization/localization_pipeline.h"
 
 #include <malloc.h>
@@ -1220,7 +1220,15 @@ void LocalizationPipeline::abortMapSaveAndWait() {
     m_save_cv.notify_all();
     if (m_map_update) m_map_update->flush();
     std::unique_lock<std::mutex> lk(m_save_mu);
-    m_save_cv.wait(lk, [this] { return !m_save_busy; });
+    // 有界等待: 这一步在 setMapImpl/setMapData 里是持 m_state_mu 的 (跟踪线程会一起停),
+    // 无限等 = 落盘线程一旦卡住, 换图/装载地图永久挂死 (表现"切图后没反应").
+    // 超时后强制释放 busy: 写盘阶段只持有自己的 cloud 快照, 不会再碰维护器.
+    if (!m_save_cv.wait_for(lk, std::chrono::seconds(10),
+                            [this] { return !m_save_busy; })) {
+        std::cerr << "[LocPipeline] abortMapSaveAndWait: save thread busy > 10s, "
+                     "force release (map switch continues)" << std::endl;
+        m_save_busy = false;
+    }
     m_save_abort = false;
 }
 
@@ -1912,6 +1920,7 @@ void LocalizationPipeline::setInitPose(const PoseStamped& pose) {
         std::lock_guard<std::mutex> lk(m_cmd_mu);
         m_pending_init = pose;
         m_pending_init_valid = true;
+        m_pending_init_manual = true;    // 手动/服务下发: 允许立即跳到位姿
         m_pending_reloc = false;
     }
     {
@@ -2794,9 +2803,10 @@ bool LocalizationPipeline::runGlobalRelocOnce() {
                 } else if (r.fitness > second_fit) {
                     second_fit = r.fitness;
                 }
-                // 提前收敛: 已经拿到"够好且和次优分得开"的两个候选时不再继续精配.
-                // (候选是按粗分降序的, 后面的只会更差; 这能把最坏耗时从 N 次精配压到 2~3 次)
-                if (refined >= 2 && best_fit >= m_global_cfg.relocation_fitness &&
+                // 提前收敛: 已经拿到"够好且和次优分得开"的候选时不再继续精配.
+                // 至少精配 3 个: 候选是按**粗分**降序的, 粗分噪声大, 第 3 名精配后
+                // 可能反超 (重复货架环境里这正是锁错通道的来源).
+                if (refined >= 3 && best_fit >= m_global_cfg.relocation_fitness &&
                     (second_fit < m_global_cfg.relocation_fitness ||
                      best_fit - second_fit >= m_ambiguity_margin)) {
                     break;
@@ -2834,6 +2844,7 @@ bool LocalizationPipeline::runGlobalRelocOnce() {
             std::lock_guard<std::mutex> lk(m_cmd_mu);
             m_pending_init = best_pose;
             m_pending_init_valid = true;
+            m_pending_init_manual = false;   // 自动候选: 走输出限速, 不瞬移
             m_pending_reloc = false;
         }
         {
@@ -2895,11 +2906,13 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     {
         bool pending_init = false;
         bool pending_reloc = false;
+        bool pending_manual = true;
         PoseStamped pending_pose;
         {
             std::lock_guard<std::mutex> lk(m_cmd_mu);
             pending_init = m_pending_init_valid;
             pending_reloc = m_pending_reloc;
+            pending_manual = m_pending_init_manual;
             if (pending_init) pending_pose = m_pending_init;
             m_pending_init_valid = false;
             m_pending_reloc = false;
@@ -2913,7 +2926,10 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             m_status = INIT;
         }
         if (pending_init) {
-            m_out_lim_bypass = true;
+            // 手动重定位 (App/服务) 可以立刻跳到目标位姿; 全局重定位线程自己找到的
+            // 候选只是**假设** —— 在重复货架环境里可能是隔壁通道 (差十几米).
+            // 那种注入必须走输出限速, 不能瞬移给导航 (否则导航看到位姿瞬移会急停/窜车).
+            m_out_lim_bypass = pending_manual;
             // ★时间戳修复 (2026-11-26 根因): App/服务的 initial_pose 不带 stamp
             //   (t=0)。以 t=0 重锚先验/融合后, 它们的预测/历史插值从 0 基准外推,
             //   在"注入 -> 第一帧"之间凭空产生 0.5~4.5° 的 yaw 偏差 (随停留时间变化),
@@ -2984,6 +3000,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             m_seed_pending = true;
             m_smoother.reset(m_pose);
             m_hyp.reset(m_pose);
+            m_hyp_ambiguous_prev = false;
         }
     }
     // 空帧 (自滤波剪掉全部点 / 驱动丢一帧 / 地图正在重建) **不能立刻判丢**:
@@ -3176,6 +3193,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 m_initialized = true;
                 m_seed_pending = false;
                 m_hyp.reset(m_pose);
+                m_hyp_ambiguous_prev = false;
             }
         }
     }
@@ -3186,6 +3204,13 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     PoseStamped out_pose = guess;
 
     if (m_hyp.ambiguous()) {
+        // 进入多假设的那一帧清一次会话图/子图锚 (位姿可能属于错误假设, 不能写图).
+        // 以前**每帧**都清: 每帧拿 m_reanchor_mu + m_session_map_mu, 还会把
+        // 桥接目标每帧打回 base, 和写图线程抢锁.
+        if (!m_hyp_ambiguous_prev) {
+            resetSessionMap();
+            m_hyp_ambiguous_prev = true;
+        }
         // L6 多假设: 逐假设局部配准并评分, 取最优, 淘汰落后
         const int nh = m_hyp.size();
         for (int i = 0; i < nh; ++i) {
@@ -3211,10 +3236,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             reject_reason = accepted ? "accepted" : "coverage";
         }
         m_has_cached_target = false;
-        // 多假设期间不写会话地图/不开桥接: 位姿可能属于错误假设, 写进去会污染地图.
-        // (每帧调用: deactivate/清锚, 幂等; 与 map update worker 有锁竞争, 见评审记录)
-        resetSessionMap();
     } else {
+        m_hyp_ambiguous_prev = false;
         // 局部地图缓存: 位姿小幅移动(或全图)且**叠加层未变**时复用, 避免每帧重建
         // 降采样+KD-tree。之前配了维护层(m_maintainer)就直接放弃缓存 —— 但 overlay
         // 只在真正写入新点时变(revision 自增), 静态环境基本不增长; 而每帧重建 10k 目标
@@ -4058,7 +4081,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         FlightRecorder::instance().record(fr);
     }
     // 单假设模式下同步假设容器
-    if (!m_hyp.ambiguous()) m_hyp.reset(m_pose);
+    if (!m_hyp.ambiguous()) { m_hyp.reset(m_pose); m_hyp_ambiguous_prev = false; }
 
     // 地图维护: 只在"位姿可信 + 本帧被接受 + 两路来源不矛盾"时写入/雕刻叠加层。
     // 插入比定位更严格: 错误位姿写进先验地图后会变成"地图的一部分", 更难恢复。

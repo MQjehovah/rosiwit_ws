@@ -8,7 +8,6 @@ namespace rosiwit_slam {
 
 struct PoseHypothesis {
     PoseStamped pose;
-    double weight = 1.0;
     double fitness = -1.0;
     int stale = 0;
 };

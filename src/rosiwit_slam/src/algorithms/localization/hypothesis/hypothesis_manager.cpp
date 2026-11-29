@@ -7,7 +7,6 @@ void HypothesisManager::reset(const PoseStamped& p) {
     m_h.clear();
     PoseHypothesis h;
     h.pose = p;
-    h.weight = 1.0;
     m_h.push_back(h);
 }
 
@@ -23,11 +22,10 @@ int HypothesisManager::seed(const std::vector<PoseStamped>& poses,
         if (dup) continue;
         PoseHypothesis h;
         h.pose = poses[i];
-        h.weight = scores[i];
         h.fitness = scores[i];
         m_h.push_back(h);
     }
-    if (m_h.empty() && n > 0) { PoseHypothesis h; h.pose = poses[0]; h.weight = scores[0]; m_h.push_back(h); }
+    if (m_h.empty() && n > 0) { PoseHypothesis h; h.pose = poses[0]; m_h.push_back(h); }
     return static_cast<int>(m_h.size());
 }
 

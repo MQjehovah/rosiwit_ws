@@ -422,6 +422,7 @@ private:
     mutable std::mutex m_cmd_mu;
     PoseStamped m_pending_init;
     bool m_pending_init_valid = false;
+    bool m_pending_init_manual = true;   // true=手动/服务 (可瞬移), false=全局重定位自动候选 (走限速)
     bool m_pending_reloc = false;
     PoseStamped m_snapshot_pose;
     Eigen::Matrix<double, 6, 6> m_snapshot_cov = Eigen::Matrix<double, 6, 6>::Identity();
@@ -546,6 +547,7 @@ private:
     PlanarConstraint m_planar;   // 地面/平面约束 (第7层视觉约束, 可选)
 
     HypothesisManager m_hyp;     // 多假设跟踪 (aliasing)
+    bool m_hyp_ambiguous_prev = false;   // 上一帧是否多假设 (只在进入时清一次会话图)
     int m_max_hypotheses = 4;
     double m_hyp_margin = 0.25;
     int m_hyp_stale = 10;
