@@ -280,7 +280,7 @@ localization:
     #       scan_context 要真正可用, 下一步是把描述子库改成"按关键帧位姿从全局图切视野"来建.
     relocalizer: fpfh_ransac   # 2026-11-26 现场: none 时判丢后无法全局恢复 (死代码); 本机俯装 41.67°, BBS 不适用
     motion_prior: imu_ekf   # odom+IMU 误差状态EKF (2026-10-17); 退回旧版改 imu
-    local_map: radius_submap   # 2026-11-29: 关键帧点云不再常驻, 直接按半径从存储裁剪
+    local_map: keyframe_submap   # 关键帧点云常驻 (PointXYZI 32B, 保留 w); radius_submap 为可选零拷贝模式
     matcher: fast_gicp   # 2026-11-27 03:1x: gicp -> fast_gicp. 20:5x 回退是怀疑匹配器导致静止自转;
                         #   根因已确认在零偏学习/融合层坐标系 (23c790f), 与匹配器无关. 离线基准: 结果一致
                         #   (0.9cm/0.0°), 单帧 117ms -> 66ms; 实机行驶帧耗时 p50 194ms (PCL gicp).

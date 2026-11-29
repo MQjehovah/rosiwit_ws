@@ -208,13 +208,15 @@ void Ros1SlamInterface::buildGlobalMapMessage() {
 // 含本会话新提交的持久度)。触发 = 首次进定位模式 + revision 变化, 限频 1min (见 startPub)。
 void Ros1SlamInterface::buildOverlayMapMessage() {
     try {
-    // 复用缓冲 (同 global_map): 工作图快照直接落进 overlay_map_buf_。
-    if (!overlay_map_buf_) overlay_map_buf_.reset(new CloudType());
+    // 与 /global_map 共用同一个整图缓冲 (2026-11-29): 两份常驻就是 2x124 MB。
+    // 两个发布任务都跑在 pool 线程上, 用一把锁串行化 (各自 busy 标志只防同类重入)。
+    std::lock_guard<std::mutex> pub_lk(map_pub_mu_);
+    if (!global_map_buf_) global_map_buf_.reset(new CloudType());
     if (!overlay_map_ds_) overlay_map_ds_.reset(new CloudType());
-    if (!engine_.getWorkingMapCloud(*overlay_map_buf_) || overlay_map_buf_->empty()) return;
+    if (!engine_.getWorkingMapCloud(*global_map_buf_) || global_map_buf_->empty()) return;
     pcl::VoxelGrid<PointType> vg;
     vg.setLeafSize(0.3f, 0.3f, 0.3f);
-    vg.setInputCloud(overlay_map_buf_);
+    vg.setInputCloud(global_map_buf_);
     vg.filter(*overlay_map_ds_);
     ensureCloudDims(*overlay_map_ds_);
     overlay_map_puber_.publish(toPointCloud2(*overlay_map_ds_, kMapFrame, ros::Time::now()));

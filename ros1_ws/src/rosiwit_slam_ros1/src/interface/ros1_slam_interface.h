@@ -371,6 +371,7 @@ private:
     rosiwit_slam::CloudType::Ptr global_map_ds_;
     rosiwit_slam::CloudType::Ptr overlay_map_buf_;
     rosiwit_slam::CloudType::Ptr overlay_map_ds_;
+    std::mutex map_pub_mu_;   // /global_map 与 /slam/debug/overlay_map 共用整图缓冲
     ros::Publisher grip_map_puber_;
     ros::Publisher overlay_map_puber_;        // debug/overlay_map  地图自更新叠加层 (latched, 1Hz)
     ros::Publisher loc_stats_puber_;          // debug/loc_stats   定位状态 JSON (1Hz)

@@ -23,7 +23,9 @@ public:
 private:
     struct Kf {
         PoseStamped pose;      // world
-        CloudType::Ptr world;  // 世界系点云
+        // 2026-11-29 内存: 关键帧世界系点云改用 PointXYZ (16B/点, 只存 xyz);
+        // 关键帧不需要 w, intensity 也不再被权重占用 (w 单独维护)。
+        pcl::PointCloud<pcl::PointXYZ>::Ptr world;
     };
     void buildFromMapFallback();
     void buildPoseTree();

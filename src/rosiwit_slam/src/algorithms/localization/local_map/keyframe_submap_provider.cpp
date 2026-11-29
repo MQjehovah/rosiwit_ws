@@ -24,20 +24,29 @@ void KeyframeSubmapProvider::setKeyframes(const std::vector<LocalKeyframe>& keyf
         if (!kf.cloud || kf.cloud->empty()) continue;
         Kf k;
         k.pose = kf.pose;
-        k.world.reset(new CloudType());
-        k.world->reserve(kf.cloud->size());
+        CloudType::Ptr tmp(new CloudType());
+        tmp->reserve(kf.cloud->size());
         for (const auto& p : kf.cloud->points) {
             const Eigen::Vector3d q = kf.pose.rot * Eigen::Vector3d(p.x, p.y, p.z) + kf.pose.trans;
             PointType w;
             w.x = static_cast<float>(q.x());
             w.y = static_cast<float>(q.y());
             w.z = static_cast<float>(q.z());
-            k.world->push_back(w);
+            tmp->push_back(w);
         }
         // 先按 voxel 降采样再存: 1607 个关键帧原样存世界系副本会吃掉 ~2GB,
         // 而 getLocalMap 合并后本来就要降采样到同一体素 —— 提前做一次, 内存和建目标都省.
-        if (m_cfg.voxel_resolution > 0 && !k.world->empty())
-            k.world = downsampleCloud(k.world, m_cfg.voxel_resolution);
+        if (m_cfg.voxel_resolution > 0 && !tmp->empty())
+            tmp = downsampleCloud(tmp, m_cfg.voxel_resolution);
+        // 2026-11-29: 压成 PointXYZ (16B/点) 常驻 —— 拼装目标只用 xyz;
+        // 关键帧不需要 w, intensity 保持原意 (反射率), 不再塞权重。
+        k.world.reset(new pcl::PointCloud<pcl::PointXYZ>());
+        k.world->reserve(tmp->size());
+        for (const auto& p : tmp->points) {
+            pcl::PointXYZ q;
+            q.x = p.x; q.y = p.y; q.z = p.z;
+            k.world->push_back(q);
+        }
         m_kfs.push_back(std::move(k));
     }
     m_have_injected = true;
@@ -94,7 +103,13 @@ void KeyframeSubmapProvider::buildFromMapFallback() {
         Kf k;
         k.pose.trans = a.sum / static_cast<double>(a.n);
         k.pose.rot = M3D::Identity();
-        k.world = a.cloud;
+        k.world.reset(new pcl::PointCloud<pcl::PointXYZ>());
+        k.world->reserve(a.cloud->size());
+        for (const auto& p : a.cloud->points) {
+            pcl::PointXYZ q;
+            q.x = p.x; q.y = p.y; q.z = p.z;
+            k.world->push_back(q);
+        }
         m_kfs.push_back(std::move(k));
     }
     buildPoseTree();
@@ -109,10 +124,10 @@ void KeyframeSubmapProvider::addWorldPoint(float x, float y, float z, float w) {
         const double d = dx * dx + dy * dy;
         if (d < bd) { bd = d; best = i; }
     }
-    PointType q;
-    q.x = x; q.y = y; q.z = z;
-    q.intensity = w;
-    m_kfs[best].world->push_back(q);
+    pcl::PointXYZ qi;
+    qi.x = x; qi.y = y; qi.z = z;
+    (void)w;   // 关键帧不维护 w (w 在账本里单独维护)
+    m_kfs[best].world->push_back(qi);
 }
 
 CloudType::Ptr KeyframeSubmapProvider::getLocalMap(const PoseStamped& pose) {
@@ -134,7 +149,14 @@ CloudType::Ptr KeyframeSubmapProvider::getLocalMap(const PoseStamped& pose) {
     const int found = m_pose_kdtree.nearestKSearch(q, k, idx, sq);
     for (int i = 0; i < found; ++i) {
         if (sq[i] > r2) break;  // 升序, 后续更远
-        if (m_kfs[idx[i]].world) *out += *m_kfs[idx[i]].world;
+        const auto& wsrc = m_kfs[idx[i]].world;
+        if (!wsrc || wsrc->empty()) continue;
+        out->reserve(out->size() + wsrc->size());
+        for (const auto& p : wsrc->points) {
+            PointType t;
+            t.x = p.x; t.y = p.y; t.z = p.z;
+            out->push_back(t);
+        }
     }
     if (m_cfg.voxel_resolution > 0 && !out->empty())
         out = downsampleCloud(out, m_cfg.voxel_resolution);
