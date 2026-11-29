@@ -3,6 +3,7 @@
 // 喂给 PCL GICP, computeCovariances 报 "points (16) < k_correspondences_ (20)"
 // 后进程直接消失(无 core dump)。matcher 必须在进入 GICP 之前拒绝退化输入。
 #include <gtest/gtest.h>
+#include <pcl/registration/gicp.h>
 #include "algorithms/localization/matcher/gicp_matcher.h"
 
 using namespace rosiwit_slam;
@@ -50,7 +51,7 @@ ScanMatcherConfig fastCfg() {
 // 崩溃现场复刻: 16 点扫描(4x4)进 GICP 必须被拒绝 (guard 不存在时 PCL 打印
 // k_correspondences 警告且可能崩掉测试进程)
 TEST(GicpMatcherGuard, TinyScanRejected) {
-    GicpMatcher m;
+    GicpMatcher m(std::make_unique<pcl::GeneralizedIterativeClosestPoint<PointType, PointType>>());
     m.configure(fastCfg());
     m.setTarget(makeRoom(0.5, 30, 30));
     MatchResult r;
@@ -59,7 +60,7 @@ TEST(GicpMatcherGuard, TinyScanRejected) {
 
 // 16 点目标同样必须拒绝
 TEST(GicpMatcherGuard, TinyTargetRejected) {
-    GicpMatcher m;
+    GicpMatcher m(std::make_unique<pcl::GeneralizedIterativeClosestPoint<PointType, PointType>>());
     m.configure(fastCfg());
     m.setTarget(makeLayer(0.5, 4, 4, 0.0));
     MatchResult r;
@@ -68,7 +69,7 @@ TEST(GicpMatcherGuard, TinyTargetRejected) {
 
 // 守卫不得误伤正常规模点云
 TEST(GicpMatcherGuard, NormalCloudsStillMatch) {
-    GicpMatcher m;
+    GicpMatcher m(std::make_unique<pcl::GeneralizedIterativeClosestPoint<PointType, PointType>>());
     m.configure(fastCfg());
     m.setTarget(makeRoom(0.5, 30, 30));
     MatchResult r;
