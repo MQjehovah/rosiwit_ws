@@ -2986,7 +2986,29 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             m_hyp.reset(m_pose);
         }
     }
-    if (!m_map || !f.cloud || f.cloud->empty()) { m_status = LOST; return; }
+    // 空帧 (自滤波剪掉全部点 / 驱动丢一帧 / 地图正在重建) **不能立刻判丢**:
+    // 那会绕过 lost_patience 直接触发全局重定位, 在重复货架环境里很容易锁到
+    // 错误假设 (实车 2026-11-04 15:06 位姿在 11.6m 外来回跳 -> 判丢).
+    // 连续 lost_patience 帧拿不到有效数据才降级; m_map 读取必须持 m_state_mu.
+    {
+        CloudType::Ptr map_snap;
+        {
+            std::lock_guard<std::mutex> lk(m_state_mu);
+            map_snap = m_map;
+        }
+        if (!map_snap || !f.cloud || f.cloud->empty()) {
+            ++m_unhealthy_streak;
+            if (m_unhealthy_streak >= std::max(1, m_monitor_cfg.lost_patience)) {
+                if (m_status != LOST) {
+                    diag::log('W', "LocPipeline",
+                              "no valid scan/map for " + std::to_string(m_unhealthy_streak) +
+                              " frames -> LOST");
+                }
+                m_status = LOST;
+            }
+            return;
+        }
+    }
 
     // 全局重定位不再在本地 tracking 路径里执行：由 globalRelocWorker 后台搜索，
     // 命中后通过 m_pending_init 注入；本帧继续做局部 GICP/状态机。
@@ -3173,18 +3195,25 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             if (m_matcher_aux->match(scan, g, r)) m_hyp.update(i, r);   // aux: 不碰跟踪目标
         }
         const int bi = m_hyp.best();
+        // prune() 会删除"落在最优后面"的假设并重建 vector —— 先按值保存最优,
+        // 否则 prune 之后 m_hyp.all()[bi] 可能指向**另一个**假设, 甚至越界
+        // (越界时 res.converged 保持 false, 这一帧被当成"匹配失败"计入丢失计数).
+        PoseHypothesis best_h;
+        const bool have_best = (bi >= 0 && bi < static_cast<int>(m_hyp.size()));
+        if (have_best) best_h = m_hyp.all()[bi];
         m_hyp.prune(m_hyp_margin, m_hyp_stale);
-        if (bi >= 0 && bi < static_cast<int>(m_hyp.size())) {
-            const PoseHypothesis& h = m_hyp.all()[bi];
+        if (have_best) {
             res.converged = true;
-            res.fitness = h.fitness;
-            res.pose = h.pose;
-            out_pose = h.pose;
-            accepted = h.fitness >= m_accept_cfg.min_coverage;
+            res.fitness = best_h.fitness;
+            res.pose = best_h.pose;
+            out_pose = best_h.pose;
+            accepted = best_h.fitness >= m_accept_cfg.min_coverage;
             reject_reason = accepted ? "accepted" : "coverage";
         }
         m_has_cached_target = false;
-    resetSessionMap();
+        // 多假设期间不写会话地图/不开桥接: 位姿可能属于错误假设, 写进去会污染地图.
+        // (每帧调用: deactivate/清锚, 幂等; 与 map update worker 有锁竞争, 见评审记录)
+        resetSessionMap();
     } else {
         // 局部地图缓存: 位姿小幅移动(或全图)且**叠加层未变**时复用, 避免每帧重建
         // 降采样+KD-tree。之前配了维护层(m_maintainer)就直接放弃缓存 —— 但 overlay
