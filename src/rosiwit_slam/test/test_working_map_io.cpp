@@ -104,3 +104,8 @@ TEST(WorkingMapIo, RefusesMismatchedMeta) {
     std::vector<rosiwit_slam::VoxelMeta> meta(cloud.size() - 1);   // 故意少一条
     EXPECT_FALSE(rosiwit_slam::saveWorkingMap(tmpPath("bad"), cloud, meta));
 }
+
+int main(int argc, char** argv) {
+    ::testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
+}
