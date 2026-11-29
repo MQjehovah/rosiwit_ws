@@ -159,6 +159,9 @@ struct ControllerConfig
   double lqr_q_theta = 1.0;  // heading error weight
   double lqr_r_v = 1.0;      // linear velocity control weight
   double lqr_r_w = 1.0;      // angular velocity control weight
+  /// 控制周期 (s): 模型型控制器 (LQR) 的离散 dt, 由 controller_frequency 决定.
+  /// 不要再在控制器里硬编码 0.1 —— 改频率会让增益和实际周期不匹配.
+  double control_dt = 0.1;
   // MPPI tuning (ignored by other controllers).
   int mppi_horizon = 20;
   int mppi_samples = 160;

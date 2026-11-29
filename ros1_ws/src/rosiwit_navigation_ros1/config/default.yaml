@@ -298,3 +298,15 @@ final_yaw_from_next_point: true
 plan_goal_yaw_from_bearing: true
 
 final_rotate_timeout: 3.0  # 末端对齐超时: 窄处转不动时按位置到达收尾
+
+# ---- 沿清洁路径跟踪 (navi_cmd=3) ----
+# 折返处理: true=沿原线倒车 (推荐: 车长 0.906m, 原地转需 1.45m, 走廊只有 1.5m)
+back_and_forth_enabled: true
+# 旧的"折返点插入原地掉头"方案, 默认关
+cusp_rotate_enabled: false
+# LQR 权重 (只对 controller_name=lqr 生效)
+lqr_q_x: 5.0
+lqr_q_y: 5.0
+lqr_q_theta: 1.0
+lqr_r_v: 1.0
+lqr_r_w: 1.0

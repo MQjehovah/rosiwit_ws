@@ -41,6 +41,8 @@ public:
   std::string getVersion() const override;
   std::string getDiagnostics() const override;
   void setObstacles(const core::ObstacleArray& obstacles) override { (void)obstacles; }
+  void setLocalCostmap(const core::CostmapGrid& costmap) override;
+  bool supportsFootprint() const override { return true; }
 
 private:
   size_t findNearest(const core::Pose2D& pose) const;
@@ -48,6 +50,8 @@ private:
   double pathCurvature(size_t i) const;
   double pathTangent(size_t i) const;
   double normAngle(double a) const;
+  /// 行进方向 (车头前方 0.35m) 的车体轮廓最大代价: >=100 撞, >60 贴边.
+  int aheadCost(const core::Pose2D& pose, bool reverse) const;
 
   std::string name_;
   core::Logger logger_;
@@ -68,6 +72,11 @@ private:
   double last_v_ = 0.0, last_w_ = 0.0;
   bool initialized_ = false;
   bool goal_reached_ = false;
+  bool reverse_ = false;            // 当前段是否倒车跟随 (velocity_x < 0)
+  core::CostmapGrid local_costmap_;
+  bool has_local_costmap_ = false;
+  core::Footprint footprint_;
+  std::vector<std::pair<double, double>> footprint_samples_;
   // diagnostics
   double last_lateral_ = 0.0, last_heading_ = 0.0, last_kappa_ = 0.0;
 };

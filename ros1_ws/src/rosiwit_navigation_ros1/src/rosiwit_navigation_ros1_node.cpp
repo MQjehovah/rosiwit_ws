@@ -504,6 +504,8 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     pnh_.param<bool>("footprint_aware_control", footprint_aware_control_, false);
     pnh_.param<bool>("dwa_use_footprint", dwa_use_footprint_, true);
     pnh_.param<bool>("cusp_rotate_enabled", cusp_rotate_enabled_, false);
+    // 往返路径的折返改为"原路倒车" (默认开; 关掉回退到 cusp_rotate/直线跟踪)
+    pnh_.param<bool>("back_and_forth_enabled", back_and_forth_enabled_, true);
     // 起步原地旋转默认关: 车头离墙 15cm 时转 30° 就把前角扫进墙里
     // (实车 2026-11-04 12:59 "起步旋转撞墙"). 直接交给控制器边走边纠向.
     pnh_.param<bool>("initial_rotate_enabled", initial_rotate_enabled_, false);
@@ -934,6 +936,8 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     cfg.kinematics.max_velocity_x = max_velocity_x_;
     cfg.kinematics.max_velocity_theta = max_velocity_theta_;
     cfg.footprint = controller_footprint_;
+    // 模型型控制器 (LQR) 的离散 dt 由控制频率决定, 不在控制器里硬编码
+    cfg.control_dt = 1.0 / std::max(1.0, controller_frequency_);
     // ---- TEB 参数 (从 yaml 同名键读取; 未配置时用 ControllerConfig 的默认值) ----
     cfg.teb_weight_path = pnh_.param<double>("teb_weight_path", cfg.teb_weight_path);
     cfg.teb_weight_obstacle = pnh_.param<double>("teb_weight_obstacle", cfg.teb_weight_obstacle);
@@ -2125,6 +2129,72 @@ private:
     path.swap(out);
   }
 
+  // 往返式清洁路径的 180° 折返执行方式: **沿原线倒车**.
+  // 取第一段直线到折返点, 再把这段原样倒着走回去 (几何不变, 只是顺序相反)。
+  // 返回每个点是否倒车; path 的 theta 统一是【车头朝向】(倒车段也保持原朝向)。
+  //
+  // 为什么不是原地掉头: 车长 0.906m, 外接圆 1.454m; 走廊 1.52m, 居中余量仅 3cm,
+  // 物理上不可行 (2026-11-04 实车: 原地转把前角扫进墙 -> 定位丢失)。
+  // 为什么不是三点掉头: 需要额外一整套状态机, 且 0.46m 车道间距下收益有限。
+  static std::vector<char> buildBackAndForthPath(std::vector<core::Pose2D> & path)
+  {
+    const size_t n = path.size();
+    std::vector<char> reverse(n, 0);
+    if (n < 6) { return reverse; }
+
+    // 1) 按几何方向重算每点朝向 (App 的 theta 不可靠)
+    for (size_t i = 0; i + 1 < n; ++i) {
+      const double dx = path[i + 1].x - path[i].x;
+      const double dy = path[i + 1].y - path[i].y;
+      if (std::hypot(dx, dy) > 1e-4) { path[i].theta = std::atan2(dy, dx); }
+    }
+    path[n - 1].theta = path[n - 2].theta;
+
+    // 2) 找第一个折返: 0.8m 弧长内航向变化 > 150°
+    size_t apex = 0;
+    {
+      size_t i = 0;
+      while (i + 1 < n) {
+        size_t j = i + 1;
+        double acc = 0.0;
+        while (j + 1 < n && acc < 0.8) {
+          acc += std::hypot(path[j + 1].x - path[j].x, path[j + 1].y - path[j].y);
+          ++j;
+        }
+        const double turn = normalizeAngle(path[j].theta - path[i].theta);
+        if (j > i + 1 && std::fabs(turn) > 2.6) { apex = j; break; }
+        ++i;
+      }
+    }
+    if (apex == 0) { return reverse; }   // 没有折返: 原样前进
+
+    // 3) 0..apex 前进, 然后原路倒回 (车头保持在切线 + 180°)
+    double leg_len = 0.0;
+    for (size_t k = 1; k <= apex; ++k) {
+      leg_len += std::hypot(path[k].x - path[k - 1].x, path[k].y - path[k - 1].y);
+    }
+    std::vector<core::Pose2D> out;
+    out.reserve(apex * 2 + 2);
+    std::vector<char> rev_out;
+    rev_out.reserve(apex * 2 + 2);
+    for (size_t k = 0; k <= apex; ++k) {
+      out.push_back(path[k]);
+      rev_out.push_back(0);
+    }
+    for (size_t k = apex; k-- > 0; ) {
+      core::Pose2D q = path[k];
+      // 倒车段的 theta = **车头朝向** = 原去程切线 (车没转过, 一直朝这个方向).
+      // 索引顺序的切线在倒车段是它的反方向, LQR 里 ref_yaw = tangent + π 正好还原.
+      q.theta = path[k].theta;
+      out.push_back(q);
+      rev_out.push_back(1);
+    }
+    ROS_INFO("[movebase_iface] 折返点 (%.2f,%.2f): 改为原路倒车 (去程 %.1fm)",
+             path[apex].x, path[apex].y, leg_len);
+    path.swap(out);
+    return rev_out;
+  }
+
   void startActionFollowPath()
   {
     if (!controller_strategy_) {
@@ -2154,8 +2224,13 @@ private:
       failTask(movebase::RESULT_POSE_ERROR, "FAILED_POSE");
       return;
     }
-    // 折返点插入原地旋转段, 交给 executeRotationSegment() 执行.
-    if (cusp_rotate_enabled_) { insertCuspRotationSegments(path); }
+    // 折返处理: 默认"原路倒车" (物理可行); cusp_rotate 是旧的原地掉头方案, 默认关.
+    std::vector<char> reverse_flags;
+    if (back_and_forth_enabled_) {
+      reverse_flags = buildBackAndForthPath(path);
+    } else if (cusp_rotate_enabled_) {
+      insertCuspRotationSegments(path);
+    }
 
     nav_msgs::Path ros_path;
     ros_path.header.frame_id = map_frame_;
@@ -2174,7 +2249,21 @@ private:
     // 控制器收到旧路径后 isGoalReached() 立刻为真 -> navi_cmd=3 一步都不跟、
     // 直接报 "goal reached"（实测 2026-11-03 20:34:45）。
     current_path_ = ros_path;
-    current_core_path_ = toCorePath(current_path_);
+    // 用**带方向**的核心路径 (velocity_x<0 = 倒车段): 不能走 toCorePath(ROS Path),
+    // ROS Path 没有速度方向字段, 会把倒车段全变成前进 (机器人车头朝向反了).
+    {
+      core::Path core_path;
+      core_path.points.reserve(path.size());
+      const double v_nom = std::max(0.05, max_velocity_x_);
+      for (size_t i = 0; i < path.size(); ++i) {
+        core::PathPoint pp;
+        pp.pose = path[i];
+        const bool rev = i < reverse_flags.size() && reverse_flags[i] != 0;
+        pp.velocity_x = rev ? -v_nom : v_nom;
+        core_path.points.push_back(pp);
+      }
+      current_core_path_ = core_path;
+    }
 
     core::ActionTaskCommand task_command;
     task_command.kind = core::ActionKind::FOLLOW_PATH;
@@ -6076,6 +6165,7 @@ private:
   bool dwa_use_footprint_ = true;
   // 折返点插入原地旋转段 (往返式清洁路径的 180° 掉头)
   bool cusp_rotate_enabled_ = false;
+  bool back_and_forth_enabled_ = true;
   bool initial_rotate_enabled_ = false;
   double footprint_sample_spacing_ = 0.05;
   double footprint_shrink_ = 0.0;   // 轮廓内缩(负余量), 窄道通过用

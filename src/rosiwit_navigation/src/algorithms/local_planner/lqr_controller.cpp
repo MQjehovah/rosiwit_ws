@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <limits>
 
+#include "rosiwit_navigation/nav_core/footprint.hpp"
+
 namespace rosiwit_navigation {
 namespace controllers {
 
@@ -98,9 +100,15 @@ bool LqrController::initialize(const core::ControllerConfig& config) {
   q_theta_ = config.lqr_q_theta > 0 ? config.lqr_q_theta : 1.0;
   r_v_ = config.lqr_r_v > 0 ? config.lqr_r_v : 1.0;
   r_w_ = config.lqr_r_w > 0 ? config.lqr_r_w : 1.0;
+  // dt 由 controller_frequency 决定 (节点注入), 不再硬编码 0.1
+  control_dt_ = config.control_dt > 1e-4 ? config.control_dt : 0.1;
+  footprint_ = config.footprint;
+  footprint_samples_ = core::sampleFootprint(footprint_, config.footprint_sample_spacing);
   initialized_ = true;
-  LOG_INFO(logger_, "LQR initialized: vmax=%.2f wmax=%.2f lookahead %.2f..%.2f Q(%.1f,%.1f,%.1f) R(%.1f,%.1f)",
-           max_vx_, max_vw_, min_lookahead_, max_lookahead_, q_x_, q_y_, q_theta_, r_v_, r_w_);
+  LOG_INFO(logger_, "LQR initialized: vmax=%.2f wmax=%.2f dt=%.3f lookahead %.2f..%.2f "
+           "Q(%.1f,%.1f,%.1f) R(%.1f,%.1f) footprint=%zu samples=%zu",
+           max_vx_, max_vw_, control_dt_, min_lookahead_, max_lookahead_,
+           q_x_, q_y_, q_theta_, r_v_, r_w_, footprint_.size(), footprint_samples_.size());
   return true;
 }
 
@@ -108,10 +116,27 @@ void LqrController::setPath(const core::Path& path) {
   path_ = path;
   idx_ = 0;
   goal_reached_ = false;
+  reverse_ = false;
   // 新路径不能沿用上一条路径的加速度状态: 否则第一条命令会被
   // max_accel*dt 卡住 (从旧速度慢慢爬), 起步发肉.
   last_v_ = 0.0;
   last_w_ = 0.0;
+}
+
+void LqrController::setLocalCostmap(const core::CostmapGrid& costmap) {
+  local_costmap_ = costmap;
+  has_local_costmap_ = !local_costmap_.data.empty() &&
+                       local_costmap_.info.width > 0 && local_costmap_.info.height > 0;
+}
+
+int LqrController::aheadCost(const core::Pose2D& pose, bool reverse) const {
+  if (!has_local_costmap_ || footprint_samples_.empty()) return 0;
+  core::Pose2D p = pose;
+  const double d = 0.35;   // 前视 35cm: 覆盖车身长度的一半左右
+  const double s = reverse ? -1.0 : 1.0;
+  p.x += s * d * std::cos(pose.theta);
+  p.y += s * d * std::sin(pose.theta);
+  return core::footprintCost(local_costmap_, p, footprint_samples_);
 }
 
 void LqrController::reset() {
@@ -156,7 +181,11 @@ size_t LqrController::lookaheadIndex(size_t from, double dist) const {
   if (path_.points.empty()) return 0;
   size_t i = std::min(from, path_.points.size() - 1);
   double acc = 0.0;
+  // 不跨"方向段": 往返路径的折返点处, 前视点如果跨到倒车段, 参考航向会突然
+  // 反 180°, LQR 会先在原地转一圈 (正是我们要避免的)。到方向切换就停.
+  const bool rev0 = path_.points[i].velocity_x < -0.1;
   while (i + 1 < path_.points.size() && acc < dist) {
+    if ((path_.points[i + 1].velocity_x < -0.1) != rev0) break;
     acc += std::hypot(path_.points[i + 1].pose.x - path_.points[i].pose.x,
                       path_.points[i + 1].pose.y - path_.points[i].pose.y);
     ++i;
@@ -213,7 +242,7 @@ core::VelocityCommand LqrController::computeVelocityCommand(
                       std::max(min_lookahead_, v_now * lookahead_time_));
   const size_t la = lookaheadIndex(idx_, L);
   const core::Pose2D ref = path_.points[la].pose;
-  const double ref_yaw = pathTangent(la);
+  const double tangent = pathTangent(la);
   // 曲率用 ±4 点拟合 (0.05~0.06m 间距 -> ~0.5m 跨度): ±2 点只有 0.1m,
   // 地图栅格抖动会让 kappa 尖峰, 直接变成角速度噪声. 并限幅到 |k|<=2
   // (最小半径 0.5m), 否则掉头处 kappa≈10 会把前馈打满.
@@ -221,30 +250,84 @@ core::VelocityCommand LqrController::computeVelocityCommand(
   kappa = std::max(-2.0, std::min(2.0, kappa));
   last_kappa_ = kappa;
 
-  // 3) 误差状态: 只取【横向 + 航向】. 沿路径方向的分量就是前视距离 L,
+  // 3) 方向: 节点把"原路返回"的段标成 velocity_x < 0 (折返改倒车).
+  //    倒车时车头保持原朝向 = 切线 + π, 所以参考航向要加 π.
+  reverse_ = path_.points[idx_].velocity_x < -0.1;
+  const double ref_yaw = reverse_ ? normAngle(tangent + M_PI) : tangent;
+
+  // 4) 误差状态: 只取【横向 + 航向】. 沿路径方向的分量就是前视距离 L,
   //    如果把它当速度误差, u_v = v_ref + K00*(-L) 会恒饱和到 max_vx,
   //    末端减速和"航向偏差大时降速"就永远不生效 (实测 K00=-2, L=0.6 ->
   //    u_v = v_ref + 1.2, 直接顶到 0.3m/s).
-  const double e_lat = -std::sin(ref_yaw) * (pose.x - ref.x) +
-                        std::cos(ref_yaw) * (pose.y - ref.y);
+  //    e_lat 用**行进切线**算 (左正), 倒车时方向不翻转, 便于统一符号.
+  const double e_lat = -std::sin(tangent) * (pose.x - ref.x) +
+                        std::cos(tangent) * (pose.y - ref.y);
   const double e_theta = normAngle(pose.theta - ref_yaw);
   const double e_lat_x = -std::sin(ref_yaw) * e_lat;
   const double e_lat_y = std::cos(ref_yaw) * e_lat;
   last_lateral_ = std::fabs(e_lat);
   last_heading_ = e_theta;
 
-  // 4) 参考输入: 速度 + 曲率前馈
+  const double dt = control_dt_;
+  const double dv_max = max_ax_ * dt;
+  const double dw_max = max_aw_ * dt;
+  auto clamp_w = [&](double w) {
+    w = std::max(-max_vw_, std::min(max_vw_, w));
+    return std::max(last_w_ - dw_max, std::min(last_w_ + dw_max, w));
+  };
+
+  // 5) 航向差太大: 先原地对准, 不前进.
+  //    长方形车"边转边拱"会用车头前角扫墙 (0.906m 车长, 前角回转半径 0.727m),
+  //    MPPI 早就有同样的 turn_first, LQR 之前没有.
+  if (std::fabs(e_theta) > 1.2) {
+    const double w = clamp_w((e_theta > 0.0 ? -1.0 : 1.0) * std::min(max_vw_, 0.45));
+    last_v_ = 0.0;
+    last_w_ = w;
+    return core::VelocityCommand(0.0, 0.0, w);
+  }
+
+  // 6) 参考速度 + 障碍预检 (LQR 本身不看代价地图, 这里补一次前视轮廓检查)
   double v_ref = max_vx_;
-  // 航向偏差大时降速 (不原地转, 边走边纠)
-  v_ref *= std::max(0.25, 1.0 - std::fabs(e_theta) / 1.2);
+  // 曲率大 (半径 <1m) 限速: 弧线扫掠宽度随 1/r 增长
+  if (std::fabs(kappa) > 1.0) v_ref = std::min(v_ref, 0.15);
+  // 航向偏差降速
+  v_ref *= std::max(0.35, 1.0 - std::fabs(e_theta) / 1.2);
   // 末端减速
   const auto & end = path_.points.back().pose;
   const double d_end = std::hypot(end.x - pose.x, end.y - pose.y);
   if (d_end < 1.0) v_ref = std::min(v_ref, std::max(0.06, d_end));
+  // 段末减速 (折返点): 方向即将翻转的那个点之前 0.6m 线性降速,
+  // 否则会以 0.3m/s 冲过折返点 ~15cm 才开始倒车 (窄走廊里就是贴墙).
+  {
+    size_t k = idx_;
+    while (k + 1 < path_.points.size() &&
+           ((path_.points[k + 1].velocity_x < -0.1) == reverse_)) { ++k; }
+    const double d_leg = std::hypot(path_.points[k].pose.x - pose.x,
+                                    path_.points[k].pose.y - pose.y);
+    if (d_leg < 0.6) v_ref = std::min(v_ref, std::max(0.06, d_leg));
+  }
+  // 前方 0.35m 的车体轮廓代价: >=100 撞 -> 停; >60 贴边 -> 半速
+  const int cost_ahead = aheadCost(pose, reverse_);
+  if (cost_ahead >= 100) {
+    v_ref = 0.0;
+  } else if (cost_ahead > 60) {
+    v_ref *= 0.5;
+  }
+
+  // 7) 倒车跟踪: 用固定 P 律 (和 LQR 同符号), 不走 Riccati ——
+  //    离散模型是按"v>0 沿参考航向"推的, 倒车时纵向符号相反, 直接套会翻增益.
+  if (reverse_) {
+    double w = -1.2 * e_theta - 2.0 * e_lat + kappa * v_ref;
+    w = clamp_w(w);
+    const double v = std::max(last_v_ - dv_max, std::min(last_v_ + dv_max, -v_ref));
+    last_v_ = v;
+    last_w_ = w;
+    return core::VelocityCommand(v, 0.0, w);
+  }
+
   const double u_r[2] = {v_ref, v_ref * kappa};
 
-  // 5) 离散 Riccati 迭代 (A, B 随参考航向变化)
-  const double dt = control_dt_;
+  // 8) 离散 Riccati 迭代 (A, B 随参考航向变化)
   Mat3 A = zero3();
   A.m[0][0] = 1.0; A.m[1][1] = 1.0; A.m[2][2] = 1.0;
   A.m[0][2] = -u_r[0] * std::sin(ref_yaw) * dt;
@@ -338,13 +421,10 @@ core::VelocityCommand LqrController::computeVelocityCommand(
     u_w += K[1][j] * e[j];
   }
 
-  // 8) 限幅 + 加速度限幅
+  // 9) 限幅 + 加速度限幅
   u_v = std::max(0.0, std::min(max_vx_, u_v));
-  u_w = std::max(-max_vw_, std::min(max_vw_, u_w));
-  const double dv_max = max_ax_ * dt;
-  const double dw_max = max_aw_ * dt;
+  u_w = clamp_w(u_w);
   u_v = std::max(last_v_ - dv_max, std::min(last_v_ + dv_max, u_v));
-  u_w = std::max(last_w_ - dw_max, std::min(last_w_ + dw_max, u_w));
   last_v_ = u_v;
   last_w_ = u_w;
 
@@ -377,8 +457,8 @@ std::string LqrController::getVersion() const { return "1.0.0"; }
 std::string LqrController::getDiagnostics() const {
   char buf[256];
   std::snprintf(buf, sizeof(buf),
-                "controller=lqr idx=%zu lateral=%.3f heading=%.3f kappa=%.3f v=%.3f w=%.3f",
-                idx_, last_lateral_, last_heading_, last_kappa_, last_v_, last_w_);
+                "controller=lqr idx=%zu rev=%d lateral=%.3f heading=%.3f kappa=%.3f v=%.3f w=%.3f",
+                idx_, reverse_ ? 1 : 0, last_lateral_, last_heading_, last_kappa_, last_v_, last_w_);
   return std::string(buf);
 }
 
