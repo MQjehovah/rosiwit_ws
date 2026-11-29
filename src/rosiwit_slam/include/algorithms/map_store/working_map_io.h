@@ -4,15 +4,10 @@
 #include <string>
 #include <vector>
 
+#include "slam_core/map_model.h"
 #include "slam_core/slam_types.h"
 
 namespace rosiwit_slam {
-
-/// 工作图元数据: 与点下标一一对齐 (meta[i] ↔ points[i])
-struct VoxelMeta {
-    float   w = 0.0f;   // 持久度
-    uint8_t flags = 0;  // static / dead / dynamic / novel
-};
 
 /// 工作图文件格式 (2026-11-30):
 ///   x y z intensity normal_x normal_y normal_z curvature w flags
