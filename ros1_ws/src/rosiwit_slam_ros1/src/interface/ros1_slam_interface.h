@@ -364,6 +364,13 @@ private:
 
     // ---- 发布器 (legacy.cpp:282-297 的名字/类型/queue/latch 逐字照抄) ----
     ros::Publisher point_map_puber_;          // global_map        PointCloud2  1  latch
+    // 整图发布复用缓冲 (2026-11-29): 原来每次发布要 3 份整图临时拷贝 (PointVec ->
+    // CloudType -> makeShared), 2.6M 点约 370 MB churn, 是 glibc arena 膨胀的主因。
+    // 这两个缓冲只在发布 worker 上访问 (AuxJobGuard 串行化), 不需要加锁。
+    rosiwit_slam::CloudType::Ptr global_map_buf_;
+    rosiwit_slam::CloudType::Ptr global_map_ds_;
+    rosiwit_slam::CloudType::Ptr overlay_map_buf_;
+    rosiwit_slam::CloudType::Ptr overlay_map_ds_;
     ros::Publisher grip_map_puber_;
     ros::Publisher overlay_map_puber_;        // debug/overlay_map  地图自更新叠加层 (latched, 1Hz)
     ros::Publisher loc_stats_puber_;          // debug/loc_stats   定位状态 JSON (1Hz)

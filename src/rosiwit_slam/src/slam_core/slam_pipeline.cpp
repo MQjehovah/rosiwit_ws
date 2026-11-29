@@ -1072,6 +1072,27 @@ bool SlamPipeline::getWorkingMapCloud(PointVec& out) {
     return m_localization->getWorkingMapCloud(out);
 }
 
+bool SlamPipeline::getGlobalMap(CloudType& out) {
+    // 定位模式: 直接拷进调用方复用的 CloudType (省 PointVec 中转 + makeShared 拷贝)
+    if (m_mode.load() == PipelineMode::LOCALIZATION && m_localization &&
+        m_localization->getMapCloud(out) && !out.empty()) {
+        return true;
+    }
+    // 建图模式 / 不支持共享出口: 退回 PointVec 路径 (一次性, 建图期本来就在变)
+    PointVec pts;
+    if (!getGlobalMap(pts) || pts.empty()) return false;
+    out.points = std::move(pts);
+    out.width = static_cast<uint32_t>(out.points.size());
+    out.height = 1;
+    out.is_dense = true;
+    return !out.empty();
+}
+
+bool SlamPipeline::getWorkingMapCloud(CloudType& out) {
+    if (m_mode.load() != PipelineMode::LOCALIZATION || !m_localization) return false;
+    return m_localization->getWorkingMapCloud(out);
+}
+
 uint64_t SlamPipeline::workingMapRevision() const {
     return m_localization ? m_localization->workingMapRevision() : 0;
 }

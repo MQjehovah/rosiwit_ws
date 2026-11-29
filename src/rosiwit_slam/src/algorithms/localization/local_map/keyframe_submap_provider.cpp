@@ -9,7 +9,9 @@ namespace rosiwit_slam {
 
 void KeyframeSubmapProvider::setMap(const std::string& map_path, const CloudType::Ptr& global_map) {
     (void)map_path;
-    m_map = filterFinite(global_map);
+    // 不再 filterFinite 整图拷贝 (把 124 MB 的图再拷一份) —— 只有"无关键帧注入"
+    // 的兜底路径会遍历它, 有限性检查放在遍历循环里做, 代价可以忽略。
+    m_map = global_map;
     m_kfs.clear();
     m_pose_tree_ready = false;
     m_have_injected = false;
@@ -74,6 +76,7 @@ void KeyframeSubmapProvider::buildFromMapFallback() {
     // 圈内), 由调用方保证: 只有工作图模式下才走本兜底 (见 pipeline setMapData)。
     for (const auto& p : m_map->points) {
         if (p.intensity < 64.0f) continue;
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
         const long long cx = static_cast<long long>(std::floor(p.x / cell));
         const long long cy = static_cast<long long>(std::floor(p.y / cell));
         Acc& a = cells[key(cx, cy)];

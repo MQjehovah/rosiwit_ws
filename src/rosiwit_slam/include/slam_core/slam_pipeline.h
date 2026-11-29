@@ -110,8 +110,10 @@ public:
     void onImage(const ImageFrame& f) override;
     std::string name() const override { return m_pipeline_name; }
     bool getGlobalMap(PointVec& out) override;
+    bool getGlobalMap(CloudType& out) override;
     bool getOverlayCloud(PointVec& out) override;
     bool getWorkingMapCloud(PointVec& out) override;
+    bool getWorkingMapCloud(CloudType& out) override;
     uint64_t workingMapRevision() const override;
     bool getSessionMapCloud(PointVec& out) override;
     std::string debugStatsJson() override;

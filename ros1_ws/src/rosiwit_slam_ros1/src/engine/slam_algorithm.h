@@ -113,6 +113,8 @@ public:
     /// 注意: getGlobalMap() 是**无锁只读**(旧行为, 给诊断用);
     /// 结构操作/JIT 重建期间要读整图, 用 getCoreGlobalMap() (持结构锁)。
     bool getGlobalMap(rosiwit_slam::PointVec& out) const;
+    /// 同上, 直接写进调用方复用的 CloudType (省整图中转拷贝)。
+    bool getGlobalMap(rosiwit_slam::CloudType& out) const;
     bool getCoreGlobalMap(rosiwit_slam::PointVec& out);
     /// 实时栅格: 走核心 generateGridMap (逐帧观测 + 地面处理), 与存 pgm 同一条路径。
     bool getRealtimeGrid(double resolution, rosiwit_slam::GridInfo& out);
@@ -142,6 +144,8 @@ public:
     std::string debugStatsJson();
     /// 统一工作图 (底图 0.3 + overlay, intensity=当前 w) 与 revision (调试话题限频重发)
     bool getWorkingMapCloud(rosiwit_slam::PointVec& out);
+    /// 同上, 直接写进调用方复用的 CloudType。
+    bool getWorkingMapCloud(rosiwit_slam::CloudType& out);
     uint64_t workingMapRevision() const;
 
     // ==================== 核心结构操作 (线程安全入口) ====================

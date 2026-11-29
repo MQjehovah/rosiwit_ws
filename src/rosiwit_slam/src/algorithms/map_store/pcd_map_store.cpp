@@ -17,9 +17,18 @@ bool PcdMapStore::buildFromCloud(const CloudType::Ptr& cloud) {
     m_cloud.reset(new CloudType());
     if (cloud) {
         m_cloud->reserve(cloud->size());
-        for (const auto& p : cloud->points)
+        for (const auto& p : *cloud)
             if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z)) m_cloud->push_back(p);
     }
+    m_dirty = true;
+    ++m_rev;
+    return !m_cloud->empty();
+}
+
+bool PcdMapStore::adoptCloud(const CloudType::Ptr& cloud) {
+    // 接管指针, 不拷贝: 载图时点云刚由 PCD/xzmap 读入, 已经是有限点 (PCD 的
+    // NaN 在读取时被 PCL 丢弃; xzmap 路径由调用方保证)。省一次整图拷贝。
+    m_cloud = cloud ? cloud : CloudType::Ptr(new CloudType());
     m_dirty = true;
     ++m_rev;
     return !m_cloud->empty();

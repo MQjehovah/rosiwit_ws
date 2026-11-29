@@ -185,21 +185,17 @@ void Ros1SlamInterface::buildGridMessage() {
 
 void Ros1SlamInterface::buildGlobalMapMessage() {
     try {
-    PointVec pts;
-    if (!engine_.getGlobalMap(pts) || pts.empty()) return;
-    CloudType cloud;
-    cloud.reserve(pts.size());
-    for (auto& p : pts) cloud.push_back(p);
-    cloud.width = static_cast<uint32_t>(cloud.size());
-    cloud.height = 1;
-    // debug 出口: 600 万点直接发会把 RViz(WSLg 软渲染) 拖死, 先按 0.3 m 抽稀
-    CloudType::Ptr ds(new CloudType());
+    // 复用缓冲: 整图直接拷进 global_map_buf_, VoxelGrid 直接吃它, 不再经过
+    // PointVec 中转 + CloudType 二次拷贝 + makeShared 三次拷贝 (2026-11-29)。
+    if (!global_map_buf_) global_map_buf_.reset(new CloudType());
+    if (!global_map_ds_) global_map_ds_.reset(new CloudType());
+    if (!engine_.getGlobalMap(*global_map_buf_) || global_map_buf_->empty()) return;
     pcl::VoxelGrid<PointType> vg;
     vg.setLeafSize(0.3f, 0.3f, 0.3f);
-    vg.setInputCloud(cloud.makeShared());
-    vg.filter(*ds);
-    ensureCloudDims(*ds);
-    point_map_puber_.publish(toPointCloud2(*ds, kMapFrame, ros::Time::now()));
+    vg.setInputCloud(global_map_buf_);
+    vg.filter(*global_map_ds_);
+    ensureCloudDims(*global_map_ds_);
+    point_map_puber_.publish(toPointCloud2(*global_map_ds_, kMapFrame, ros::Time::now()));
     debug_map_published_.store(true);   // 只有真正发出去才算完成, 失败留给 startPub 重试
     } catch (const std::exception& e) {
         std::cerr << "[global_map] publish FAILED: " << e.what() << std::endl;
@@ -212,20 +208,16 @@ void Ros1SlamInterface::buildGlobalMapMessage() {
 // 含本会话新提交的持久度)。触发 = 首次进定位模式 + revision 变化, 限频 1min (见 startPub)。
 void Ros1SlamInterface::buildOverlayMapMessage() {
     try {
-    PointVec pts;
-    if (!engine_.getWorkingMapCloud(pts) || pts.empty()) return;
-    CloudType cloud;
-    cloud.reserve(pts.size());
-    for (auto& p : pts) cloud.push_back(p);
-    cloud.width = static_cast<uint32_t>(cloud.size());
-    cloud.height = 1;
-    CloudType::Ptr ds(new CloudType());
+    // 复用缓冲 (同 global_map): 工作图快照直接落进 overlay_map_buf_。
+    if (!overlay_map_buf_) overlay_map_buf_.reset(new CloudType());
+    if (!overlay_map_ds_) overlay_map_ds_.reset(new CloudType());
+    if (!engine_.getWorkingMapCloud(*overlay_map_buf_) || overlay_map_buf_->empty()) return;
     pcl::VoxelGrid<PointType> vg;
     vg.setLeafSize(0.3f, 0.3f, 0.3f);
-    vg.setInputCloud(cloud.makeShared());
-    vg.filter(*ds);
-    ensureCloudDims(*ds);
-    overlay_map_puber_.publish(toPointCloud2(*ds, kMapFrame, ros::Time::now()));
+    vg.setInputCloud(overlay_map_buf_);
+    vg.filter(*overlay_map_ds_);
+    ensureCloudDims(*overlay_map_ds_);
+    overlay_map_puber_.publish(toPointCloud2(*overlay_map_ds_, kMapFrame, ros::Time::now()));
     overlay_map_last_rev_.store(engine_.workingMapRevision());
     overlay_map_have_rev_.store(true);
     overlay_map_last_pub_wall_.store(ros::WallTime::now().toSec());

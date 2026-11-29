@@ -1688,10 +1688,31 @@ void LocalizationPipeline::setMapData(const MapData& data) {
         m_global_request = false;
         m_global_scan_valid = false;
     }
-    m_map.reset(new CloudType());
-
-    if (data.points) m_map = data.points->exportCloud();
-    if (!m_map) m_map.reset(new CloudType());
+    // ★先探工作图 (2026-11-29 内存优化): 工作图存在且不比底图旧就直接用它,
+    //   不再"先 exportCloud 拷一份底图、再被工作图覆盖" —— 那是一次 124 MB 的白拷。
+    //   (工作图文件语义见下方 setBaseEmbeddedWeights: intensity = w)
+    bool using_working_map = false;
+    m_map.reset();
+    {
+        const std::string working_map = workingMapPath(m_map_path);
+        struct stat sb_map{}, sb_work{};
+        const bool has_map = (stat(m_map_path.c_str(), &sb_map) == 0);
+        const bool has_work = (stat(working_map.c_str(), &sb_work) == 0);
+        const bool work_fresh = has_work && (!has_map || sb_work.st_mtime >= sb_map.st_mtime);
+        if (work_fresh) {
+            CloudType::Ptr wm(new CloudType());
+            if (pcl::io::loadPCDFile(working_map, *wm) >= 0 && !wm->empty()) {
+                m_map = wm;
+                using_working_map = true;
+                std::cout << "[LocPipeline] setMapData: using WORKING map " << working_map
+                          << " (" << m_map->size() << " pts, intensity=w)" << std::endl;
+            }
+        }
+    }
+    if (!m_map) {
+        if (data.points) m_map = data.points->exportCloud();
+        if (!m_map) m_map.reset(new CloudType());
+    }
 
     std::vector<LocalKeyframe> lkfs;
     lkfs.reserve(data.keyframes.size());
@@ -1707,7 +1728,7 @@ void LocalizationPipeline::setMapData(const MapData& data) {
         lk.cloud = kf.cloud;
         lkfs.push_back(std::move(lk));
 
-        if (!data.points) {
+        if (!data.points && !using_working_map) {
             CloudType::Ptr world(new CloudType());
             Eigen::Matrix4f T = Eigen::Matrix4f::Identity();
             T.block<3,3>(0,0) = kf.pose.rot.cast<float>();
@@ -1721,39 +1742,21 @@ void LocalizationPipeline::setMapData(const MapData& data) {
         m_map.reset();
         return;
     }
-    // ★统一工作图消费 (w-map P1, 2026-11-25): xzmap/MapData 路径此前只写不读
-    // map.overlay.pcd —— 落盘每小时在写, 加载却从不读回 -> 每次重启 w 全部回到
-    // base_voxel_w (HMI 全绿), 已提交的 overlay 几何随内存清零 ("变动丢失"根因)。
-    // fresh 工作图存在时用它替换底图云: intensity 就是 w,
-    // 账本按文件播种 (见下方 setBaseEmbeddedWeights), 重启后持久度/雕刻状态延续。
-    bool using_working_map = false;
-    {
-        const std::string working_map = workingMapPath(m_map_path);
-        struct stat sb_map{}, sb_work{};
-        const bool has_map = (stat(m_map_path.c_str(), &sb_map) == 0);
-        const bool has_work = (stat(working_map.c_str(), &sb_work) == 0);
-        const bool work_fresh = has_work && (!has_map || sb_work.st_mtime >= sb_map.st_mtime);
-        CloudType::Ptr wm(new CloudType());
-        if (work_fresh && pcl::io::loadPCDFile(working_map, *wm) >= 0 && !wm->empty()) {
-            m_map = wm;
-            using_working_map = true;
-            std::cout << "[LocPipeline] setMapData: using WORKING map " << working_map
-                      << " (" << m_map->size() << " pts, intensity=w)" << std::endl;
-        }
-        // ★首次载入 (xzmap/MapData 路径): 内存内生成工作图 = 0.3 降采样 + w 初值,
-        //   本次会话直接用它 (intensity=w); 不在这里写盘, 由 mapSaveWorker 按
-        //   working_map_save_min 周期统一落盘。否则底图点 intensity=0 -> w_support=0
-        //   -> anchorOk 永远不过 -> 写图死锁 (2026-11-29 14004361 实机)。
-        if (!using_working_map && m_maintainer) {
-            const double vox = m_maintainer_cfg.voxel > 0 ? m_maintainer_cfg.voxel : 0.3;
-            CloudType::Ptr gen = voxelDownsample(m_map, static_cast<float>(vox));
-            m_maintainer->annotateBaseWeights(*gen);
-            m_map = gen;
-            using_working_map = true;
-            std::cout << "[LocPipeline] setMapData: working map generated in memory ("
-                      << m_map->size() << " pts @ " << vox
-                      << "m, intensity=w), saved later by mapSaveWorker" << std::endl;
-        }
+    // ★统一工作图消费 (w-map P1, 2026-11-25): 工作图已在函数开头探测/加载,
+    //   这里只处理"首次载入 (xzmap/MapData 路径)"的内存生成。
+    //   内存内生成工作图 = 0.3 降采样 + w 初值, 本次会话直接用它 (intensity=w);
+    //   不在这里写盘, 由 mapSaveWorker 按 working_map_save_min 周期统一落盘。
+    //   否则底图点 intensity=0 -> w_support=0 -> anchorOk 永远不过 -> 写图死锁
+    //   (2026-11-29 14004361 实机)。
+    if (!using_working_map && m_maintainer) {
+        const double vox = m_maintainer_cfg.voxel > 0 ? m_maintainer_cfg.voxel : 0.3;
+        CloudType::Ptr gen = voxelDownsample(m_map, static_cast<float>(vox));
+        m_maintainer->annotateBaseWeights(*gen);
+        m_map = gen;
+        using_working_map = true;
+        std::cout << "[LocPipeline] setMapData: working map generated in memory ("
+                  << m_map->size() << " pts @ " << vox
+                  << "m, intensity=w), saved later by mapSaveWorker" << std::endl;
     }
     std::cout << "[LocPipeline] setMapData: " << m_map->size() << " pts, "
               << lkfs.size() << " keyframes" << std::endl;
@@ -1815,6 +1818,13 @@ bool LocalizationPipeline::getMapCloud(PointVec& out) {
     return true;
 }
 
+bool LocalizationPipeline::getMapCloud(CloudType& out) {
+    std::lock_guard<std::mutex> lk(m_state_mu);
+    if (!m_map || m_map->empty()) return false;
+    out = *m_map;                    // 一次整图拷贝, 不再经 PointVec 中转
+    return !out.empty();
+}
+
 bool LocalizationPipeline::getOverlayCloud(PointVec& out) {
     if (!m_maintainer) return false;
     const CloudType::Ptr c = m_maintainer->snapshotOverlay();
@@ -1833,6 +1843,16 @@ bool LocalizationPipeline::getWorkingMapCloud(PointVec& out) {
     if (m_maintainer) m_maintainer->annotateBaseWeights(c);   // 刷新成**当前** w
     out.assign(c.begin(), c.end());
     return true;
+}
+
+bool LocalizationPipeline::getWorkingMapCloud(CloudType& out) {
+    if (!m_map || m_map->empty()) return false;
+    // 稳定快照 (addPoint 会追加 m_map): 直接搬进 out, 不再经过 PointVec 的第二次拷贝。
+    CloudType::Ptr base = m_maintainer ? m_maintainer->snapshotBaseCloud() : CloudType::Ptr();
+    if (base) out = std::move(*base);
+    else      out = *m_map;
+    if (m_maintainer) m_maintainer->annotateBaseWeights(out);   // 刷新成**当前** w
+    return !out.empty();
 }
 
 uint64_t LocalizationPipeline::workingMapRevision() const {

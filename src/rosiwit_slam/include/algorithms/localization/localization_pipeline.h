@@ -41,11 +41,13 @@ public:
     void setMapData(const MapData& data) override;
     /// 先验地图快照 (定位模式下 /global_map 的数据源)
     bool getMapCloud(PointVec& out) override;
+    bool getMapCloud(CloudType& out) override;
     bool getOverlayCloud(PointVec& out) override;
     bool getSessionMapCloud(PointVec& out) override;
     /// 1Hz 调试状态 JSON (是否桥接/目标构成/点数/fitness_base/拒绝原因等)
     std::string debugStatsJson() override;
     bool getWorkingMapCloud(PointVec& out) override;
+    bool getWorkingMapCloud(CloudType& out) override;
     uint64_t workingMapRevision() const override;
     /// 运行时注入安装外参 (来自 URDF/TF/启动参数); 统一驱动扫描变换与偏航轴 up_body.
     void setMountExtrinsic(const Eigen::Matrix3d& r_base_lidar,

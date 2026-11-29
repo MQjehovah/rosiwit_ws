@@ -63,7 +63,7 @@ bool loadPcdMapData(const std::string& pcd_path, const std::string& base,
 
     // 单块连续点云 + 懒建 KD 树: 不再把 6M 点拆成几百万个体素小对象.
     auto store = std::make_shared<rosiwit_slam::PcdMapStore>(0.3);
-    store->buildFromCloud(cloud);
+    store->adoptCloud(cloud);   // 接管, 不再整图拷贝
     out.points = store;
 
     std::cout << "[map_adapter] loaded PCD " << pcd_path << " ("
@@ -98,6 +98,12 @@ bool loadMapData(const std::string& path, rosiwit_slam::MapData& out) {
 
     rosiwit_slam::CloudType::Ptr global(new rosiwit_slam::CloudType());
     out.keyframes.reserve(kfs.size());
+    // 一次算好总点数并 reserve: PCL 的 operator+= 每次 resize 会整段搬移,
+    // 1607 个关键帧累加是 O(n²) 的拷贝 (载图峰值的主要来源之一)。
+    size_t total_pts = 0;
+    for (const auto& src : kfs) total_pts += src.points.size();
+    global->reserve(total_pts);
+    rosiwit_slam::CloudType::Ptr world(new rosiwit_slam::CloudType());   // 复用, 不再每帧新建
     for (const auto& src : kfs) {
         rosiwit_slam::PoseStamped pose;
         pose.trans = Eigen::Vector3d(src.pose.x, src.pose.y, src.pose.z);
@@ -121,13 +127,13 @@ bool loadMapData(const std::string& path, rosiwit_slam::MapData& out) {
         Eigen::Matrix4f T = Eigen::Matrix4f::Identity();
         T.block<3,3>(0,0) = pose.rot.cast<float>();
         T.block<3,1>(0,3) = pose.trans.cast<float>();
-        rosiwit_slam::CloudType::Ptr world(new rosiwit_slam::CloudType());
+        world->clear();
         pcl::transformPointCloud(*kf.cloud, *world, T);
         *global += *world;
     }
     // 单块连续点云 + 懒建 KD 树: 不再把 6M 点拆成几百万个体素小对象.
     auto store = std::make_shared<rosiwit_slam::PcdMapStore>(0.3);
-    store->buildFromCloud(global);
+    store->adoptCloud(global);   // 接管, 不再整图拷贝
     out.points = store;
     std::cout << "[map_adapter] loaded " << out.keyframes.size() << " kfs, "
               << global->size() << " pts from " << base << ".xzmap" << std::endl;

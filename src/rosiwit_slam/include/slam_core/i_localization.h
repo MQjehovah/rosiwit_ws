@@ -57,6 +57,9 @@ public:
     /// 先验地图点云快照 (只读). 供 /global_map 等调试出口在定位模式下使用.
     /// 默认不支持; 支持的实现返回 false 时调用方应自行降级.
     virtual bool getMapCloud(PointVec& /*out*/) { return false; }
+    /// 同上, 直接写进调用方复用的 CloudType (省 PointVec 中转 + makeShared 拷贝,
+    /// 整图 124 MB 级的临时分配是堆碎片主因, 2026-11-29)。
+    virtual bool getMapCloud(CloudType& /*out*/) { return false; }
 
     /// 地图自更新的 overlay 快照 / 会话地图快照 (调试出口, 默认不支持).
     virtual bool getOverlayCloud(PointVec& /*out*/) { return false; }
@@ -66,6 +69,8 @@ public:
     virtual std::string debugStatsJson() { return ""; }
     /// 统一工作图 (底图 0.3 体素 + overlay), intensity = **当前** w (含本会话提交)
     virtual bool getWorkingMapCloud(PointVec& /*out*/) { return false; }
+    /// 同上, 直接写进调用方复用的 CloudType (零中间拷贝)。
+    virtual bool getWorkingMapCloud(CloudType& /*out*/) { return false; }
     /// 工作图 revision: overlay 几何/权重有增删才 +1 (供调试话题限频重发)
     virtual uint64_t workingMapRevision() const { return 0; }
 

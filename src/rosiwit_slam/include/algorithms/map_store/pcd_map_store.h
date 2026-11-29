@@ -13,6 +13,10 @@ public:
 
     std::string name() const override { return "pcd"; }
     bool buildFromCloud(const CloudType::Ptr& cloud) override;
+    /// 接管一份**已经过滤好**的点云 (不拷贝). 载图路径专用: map_adapter 刚建好的
+    /// 点云直接交给 store, 省掉一次整图 124 MB 的拷贝 (2026-11-29 内存优化)。
+    /// 调用方交出所有权后不得再写这份点云。
+    bool adoptCloud(const CloudType::Ptr& cloud);
     CloudType::Ptr queryRadius(const Eigen::Vector3d& center, double radius) const override;
     int nearestK(const PointType& query, int k,
                  std::vector<PointType>& points, std::vector<float>& sqdists) const override;

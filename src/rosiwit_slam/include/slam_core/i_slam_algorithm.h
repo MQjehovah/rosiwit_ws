@@ -41,6 +41,8 @@ public:
 
     // 可选:周期性提取全局地图点(供 Node 发布 cloud_map)
     virtual bool getGlobalMap(PointVec& out_points) { (void)out_points; return false; }
+    /// 同上, 直接写进调用方复用的 CloudType (省整图临时分配)。
+    virtual bool getGlobalMap(CloudType& /*out*/) { return false; }
 
     // 管线控制接口 (默认空实现, 仅 SlamPipeline 覆写)
     /// 保存地图
@@ -99,6 +101,8 @@ public:
     virtual bool getOverlayCloud(PointVec& /*out*/) { return false; }
     /// 统一工作图 (底图 0.3 体素 + overlay), intensity = **当前** w (含本会话提交)
     virtual bool getWorkingMapCloud(PointVec& /*out*/) { return false; }
+    /// 同上, 直接写进调用方复用的 CloudType (零中间拷贝)。
+    virtual bool getWorkingMapCloud(CloudType& /*out*/) { return false; }
     /// 工作图 revision: overlay 几何/权重有增删才 +1 (供调试话题限频重发)
     virtual uint64_t workingMapRevision() const { return 0; }
     virtual bool getSessionMapCloud(PointVec& /*out*/) { return false; }
