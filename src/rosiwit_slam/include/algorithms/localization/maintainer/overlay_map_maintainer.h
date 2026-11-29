@@ -45,6 +45,9 @@ public:
     //   **跟踪线程不再拿主锁**: 它只读下面这些不加锁的视图 —— revision / lastNovel* (原子量),
     //   filterDeadBase (判死体素集的写时复制快照), cachedPersistencyCoverage (每次写入后算好的缓存)。
     //   持主锁的一次写入实测 30~550ms, 跟踪线程每帧都要读账本, 等这把锁 = 账本开销原样回到帧预算里。
+    // ★锁序 (只有这一个方向, 违反会死锁):  m_mu  ->  m_local_map_mu
+    //   commit sink 在持 m_mu 时回调管道把点写进工作图分块缓存 (拿 m_local_map_mu);
+    //   任何代码都不能先拿 m_local_map_mu 再调本类的加锁入口。
     CloudType::Ptr snapshotOverlay() override {
         std::lock_guard<std::recursive_mutex> lk(m_mu);
         return snapshotOverlayLocked();
@@ -264,20 +267,28 @@ private:
 
     // 一次写入之后 (持 m_mu) 调用: 把诊断覆盖率算好缓存起来 (定位线程的 1Hz 状态日志只读缓存),
     // 判死体素集有变化就发布一份新快照。写账本的线程 = 地图更新线程 (MapUpdateWorker)。
+    // 两者都限频到 1Hz: 覆盖率是 O(本帧点数) 次哈希查询, 判死快照是一次整表拷贝
+    // (跨会话累积可达数万~数十万条); 每帧都做会把写账本的 30~550ms 再拉长.
     void refreshDiagLocked(const PoseStamped& pose) {
-        double cov = -1.0;
-        int age = 0;
-        size_t pts = 0;
-        if (m_last_world && !m_last_world->empty()) cov = persistencyCoverageLocked(pose, &age, &pts);
-        {
+        const double now = pose.time > 0.0 ? pose.time : m_diag_last_s;
+        if (now - m_diag_last_s >= 1.0 || m_diag_last_s < 0.0) {
+            m_diag_last_s = now;
+            double cov = -1.0;
+            int age = 0;
+            size_t pts = 0;
+            if (m_last_world && !m_last_world->empty()) {
+                cov = persistencyCoverageLocked(pose, &age, &pts);
+            }
             std::lock_guard<std::mutex> lk(m_diag_mu);
             m_diag.cov = cov;
             m_diag.age = age;
             m_diag.pts = pts;
         }
-        if (m_dead_dirty) {
+        if (m_dead_dirty && (now - m_dead_last_pub_s >= 1.0 || m_dead_last_pub_s < 0.0)) {
+            m_dead_last_pub_s = now;
             m_dead_dirty = false;
-            std::shared_ptr<const DeadSet> fresh = std::make_shared<const DeadSet>(m_dead_base);   // 拷贝在锁外做
+            // 拷贝无法移到锁外: m_dead_base 由 m_mu 保护. 限频后代价可接受.
+            std::shared_ptr<const DeadSet> fresh = std::make_shared<const DeadSet>(m_dead_base);
             std::lock_guard<std::mutex> lk(m_dead_mu);
             m_dead_snap.swap(fresh);
         }
@@ -289,6 +300,8 @@ private:
     mutable std::mutex m_dead_mu;                // 只保护 m_dead_snap 指针的读写; 从不在写账本时持有
     std::shared_ptr<const DeadSet> m_dead_snap;   // 写时复制快照
     bool m_dead_dirty = true;                    // m_dead_base 变过, 下次写入后要发布快照 (持 m_mu)
+    double m_dead_last_pub_s = -1.0;             // 上次发布判死快照的位姿时间 (限频 1Hz, 持 m_mu)
+    double m_diag_last_s = -1.0;                 // 上次算覆盖率的位姿时间 (限频 1Hz, 持 m_mu)
     mutable std::recursive_mutex m_mu;   // 全对象递归锁 (见公开入口说明)
     uint32_t m_view_id = 1;
     PoseStamped m_view_pose;
