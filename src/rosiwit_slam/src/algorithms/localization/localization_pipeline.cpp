@@ -237,6 +237,7 @@ bool LocalizationPipeline::init(const std::string& config_path) {
         m_matcher_cfg.match_z_filter          = getv<bool>(mc, "match_z_filter", m_matcher_cfg.match_z_filter);
         m_matcher_cfg.match_z_min             = getv<double>(mc, "match_z_min", m_matcher_cfg.match_z_min);
         m_matcher_cfg.match_z_max             = getv<double>(mc, "match_z_max", m_matcher_cfg.match_z_max);
+        m_matcher_cfg.trans_cov_floor_ratio   = getv<double>(mc, "trans_cov_floor_ratio", m_matcher_cfg.trans_cov_floor_ratio);
         m_matcher_cfg.min_coverage_points     = getv<int>(mc, "min_coverage_points", m_matcher_cfg.min_coverage_points);
         m_matcher_cfg.min_inliers_full_score  = getv<int>(mc, "min_inliers_full_score", m_matcher_cfg.min_inliers_full_score);
         m_matcher_cfg.ndt2d_z_min             = getv<double>(mc, "ndt2d_z_min", m_matcher_cfg.ndt2d_z_min);
@@ -1738,6 +1739,20 @@ void LocalizationPipeline::setMapData(const MapData& data) {
             using_working_map = true;
             std::cout << "[LocPipeline] setMapData: using WORKING map " << working_map
                       << " (" << m_map->size() << " pts, intensity=w)" << std::endl;
+        }
+        // ★首次载入 (xzmap/MapData 路径): 内存内生成工作图 = 0.3 降采样 + w 初值,
+        //   本次会话直接用它 (intensity=w); 不在这里写盘, 由 mapSaveWorker 按
+        //   working_map_save_min 周期统一落盘。否则底图点 intensity=0 -> w_support=0
+        //   -> anchorOk 永远不过 -> 写图死锁 (2026-11-29 14004361 实机)。
+        if (!using_working_map && m_maintainer) {
+            const double vox = m_maintainer_cfg.voxel > 0 ? m_maintainer_cfg.voxel : 0.3;
+            CloudType::Ptr gen = voxelDownsample(m_map, static_cast<float>(vox));
+            m_maintainer->annotateBaseWeights(*gen);
+            m_map = gen;
+            using_working_map = true;
+            std::cout << "[LocPipeline] setMapData: working map generated in memory ("
+                      << m_map->size() << " pts @ " << vox
+                      << "m, intensity=w), saved later by mapSaveWorker" << std::endl;
         }
     }
     std::cout << "[LocPipeline] setMapData: " << m_map->size() << " pts, "

@@ -310,6 +310,33 @@ bool GicpMatcher::match(const CloudType::Ptr& scan, const PoseStamped& guess,
                 }
             }
         }
+        // ---- 平移方向协方差 (2026-11-29): 长走廊沿廊方向不可观测, 与旋转同理.
+        //   用 H_obs 平移块的特征值把弱方向协方差放大 -> ESKF 降权 -> 交给 odom 先验,
+        //   避免"沿墙滑动 2mm 也算修正"的假对齐. trans_cov_floor_ratio=0 关闭.
+        if (m_cfg.trans_cov_floor_ratio > 0.0) {
+            const Eigen::Matrix3d H_tr = H_obs.block<3, 3>(3, 3);
+            if (obs_used >= 30 && H_tr.allFinite()) {
+                Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es_tr(H_tr);
+                if (es_tr.info() == Eigen::Success) {
+                    const Eigen::Vector3d lv = es_tr.eigenvalues();   // 升序
+                    const double lm = lv(2);
+                    if (lm > 1e-12) {
+                        const double fl = std::max(1e-6, std::min(1.0, m_cfg.trans_cov_floor_ratio));
+                        Eigen::Vector3d cv;
+                        for (int i = 0; i < 3; ++i) {
+                            const double li = std::max(lv(i), lm * fl);
+                            cv(i) = (s / static_cast<double>(obs_used)) / li;
+                        }
+                        const Eigen::Matrix3d C =
+                            es_tr.eigenvectors() * cv.asDiagonal() *
+                            es_tr.eigenvectors().transpose();
+                        for (int i = 0; i < 3; ++i) {
+                            out.cov(3 + i, 3 + i) = std::max(C(i, i), s);
+                        }
+                    }
+                }
+            }
+        }
     }
     out.converged = true;
     return true;

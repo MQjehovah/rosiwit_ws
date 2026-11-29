@@ -164,6 +164,13 @@ struct ScanMatcherConfig {
     bool   match_z_filter = true;
     double match_z_min = 0.15;              // 下界(m, 相对地面)
     double match_z_max = 10000.0;           // 上界(m), 默认不裁天花板
+    // 平移协方差的退化方向处理 (2026-11-29): 长走廊里沿廊平移不可观测.
+    // gicp 已用内点法向补算 6x6 信息矩阵 H_obs (前 3 旋转 / 后 3 平移):
+    //   - 旋转块此前已按 λi 放大弱方向协方差;
+    //   - 这里对平移块做同样处理: cov_t = (residual²/N)·H_t⁻¹, 弱方向自动放大,
+    //     ESKF 随之降权, 由 odom/IMU 先验承担该方向, 不再"假装"匹配修正.
+    // 0 = 关闭 (保持各向同性). 1e-2 ≈ 信息量差 100 倍以内不额外放大.
+    double trans_cov_floor_ratio = 0.01;
     // 裁剪坐标系: 由安装外参 (URDF/TF/参数) 注入 lidar->base_footprint 的**旋转+平移**.
     // 地面在 base_footprint 系 z=0, 因此裁剪**与位姿 z 无关** —— 重定位/位姿 z 漂了也不会裁错.
     // valid=false 时才退回用 guess 投到 map 系 (不推荐, 依赖位姿 z).
