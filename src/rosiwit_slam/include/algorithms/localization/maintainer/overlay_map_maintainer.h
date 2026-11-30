@@ -106,6 +106,8 @@ public:
     /// 工作图模型快照: m_base_model 会被 addPoint 追加 (与管道同一份), 落盘/导出
     /// 必须拿这份稳定拷贝 (points + meta 一起拷), 否则并发 push 会 segfault (2026-11-28)。
     MapModelPtr snapshotBaseModel() const override;
+    /// 快照 + 体素降采样一趟完成 (调试整图发布用, 省一份整图拷贝)
+    MapModelPtr snapshotBaseModelVoxel(float leaf) const override;
     /// overlay 快照 + 旁路 w (intensity 不再兼职 w)
     void snapshotOverlayWeighted(CloudType::Ptr& out, std::vector<float>& w) override;
     CloudType::Ptr filterDeadBase(const CloudType::Ptr& cloud) const override {

@@ -1070,6 +1070,37 @@ bool OverlayMapMaintainer::isBaseVoxel(int64_t vk) const {
     return m_dead_base.count(vk) != 0;
 }
 
+MapModelPtr OverlayMapMaintainer::snapshotBaseModelVoxel(float leaf) const {
+    // ★一趟做三件事 (2026-11-30): 拷贝 + 体素去重 + 带 meta。
+    //   调试整图发布曾经是"整图快照(124MB) -> annotate -> 再拷一份 -> ROS 再 VoxelGrid(124MB)",
+    //   2.59M 点上一次发布churn 约 390 MB, glibc 不归还 arena, RSS 就上去了。
+    //   这里直接产出降采样后的模型 (0.5m 时约 1/3 点数), 后面只剩"写 intensity + 序列化"。
+    std::lock_guard<std::recursive_mutex> lk(m_mu);
+    auto out = std::make_shared<MapModel>();
+    if (!m_base_model || !m_base_model->points) return out;
+    const auto& pts = m_base_model->points->points;
+    const auto& meta = m_base_model->meta;
+    const float v = leaf > 0.0f ? leaf : static_cast<float>(m_voxel);
+    const float inv = 1.0f / std::max(0.05f, v);
+    std::unordered_set<uint64_t> seen;
+    seen.reserve(pts.size() / 2 + 8);
+    out->reserve(pts.size() / 2 + 8);
+    for (size_t i = 0; i < pts.size(); ++i) {
+        const PointType& p = pts[i];
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+        const int32_t ix = static_cast<int32_t>(std::floor(p.x * inv));
+        const int32_t iy = static_cast<int32_t>(std::floor(p.y * inv));
+        const int32_t iz = static_cast<int32_t>(std::floor(p.z * inv));
+        // 与 MapModel::downsampleVoxel 同一套哈希 (换哈希会改变可见点集)
+        const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(ix)) * 73856093ull) ^
+                             (static_cast<uint64_t>(static_cast<uint32_t>(iy)) * 19349663ull) ^
+                             (static_cast<uint64_t>(static_cast<uint32_t>(iz)) * 83492791ull);
+        if (!seen.insert(key).second) continue;
+        out->push(p, i < meta.size() ? meta[i] : VoxelMeta{});
+    }
+    return out;
+}
+
 // 内存归因 (诊断, 2026-11-30): 账本与索引的实际条目数 + 估算占用。// 用法: 通过 /slam/debug/loc_stats 的 "mem" 字段读出, 不需要额外通道。
 // 估算按"条目数 x 单条开销(含 unordered_map 节点与桶数组摊分)"，只求量级正确。
 std::string OverlayMapMaintainer::memStatsJson() const {

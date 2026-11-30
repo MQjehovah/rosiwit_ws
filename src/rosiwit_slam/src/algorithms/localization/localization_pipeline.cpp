@@ -1892,10 +1892,17 @@ bool LocalizationPipeline::getWorkingMapCloud(PointVec& out) {
 
 bool LocalizationPipeline::getWorkingMapCloud(CloudType& out) {
     if (!m_map || m_map->empty()) return false;
-    // 稳定快照 (addPoint 会追加 m_map): 点与 meta 成对搬进本地模型。
-    MapModelPtr base = m_maintainer ? m_maintainer->snapshotBaseModel() : MapModelPtr();
+    // 稳定快照 + 体素降采样一趟完成 (addPoint 会追加 m_map, 不能直接读)。
+    // 调试话题不需要 0.3m 的整图: 0.5m 已经够看, 点数降到约 1/3,
+    // 顺带把"快照 -> annotate -> 再拷一份 -> ROS VoxelGrid"的 390 MB churn 砍掉。
+    // 兼容路径 (没有维护器) 保持原来的整图拷贝 + ROS 侧 VoxelGrid。
+    constexpr float kDebugMapLeaf = 0.5f;
+    MapModelPtr base;
+    if (m_maintainer) {
+        base = m_maintainer->snapshotBaseModelVoxel(kDebugMapLeaf);
+    }
     MapModel model;
-    if (base) {
+    if (base && !base->empty()) {
         model.points = std::move(base->points);
         model.meta = std::move(base->meta);
     } else {
@@ -1904,9 +1911,7 @@ bool LocalizationPipeline::getWorkingMapCloud(CloudType& out) {
     }
     if (m_maintainer) m_maintainer->annotateBaseWeights(model);   // 刷新成**当前** w (压掉死点)
     // ★单缓冲导出 (2026-11-30): 快照本身就是一次性副本, 直接把 w 就地写进它的
-    //   intensity, 然后整个 buffer 交给 out —— 不再"快照 + toWeightedCloud 再拷一份"。
-    //   旧写法在 1.17M 点的图上每次发布要多 56 MB 的临时拷贝, glibc 还不归还
-    //   (/slam/debug/overlay_map 被 debug_bridge 常驻订阅, 每次 revision 变化都走这里)。
+    //   intensity, 然后整个 buffer 交给 out。
     const size_t n = model.size();
     if (n == 0) return false;
     if (model.meta.size() < n) model.meta.resize(n);

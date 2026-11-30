@@ -209,22 +209,19 @@ void Ros1SlamInterface::buildGlobalMapMessage() {
     }
 }
 
-// /slam/debug/overlay_map: 统一工作图 (底图 0.3 体素 + overlay, intensity=**当前** w,
-// 含本会话新提交的持久度)。触发 = 首次进定位模式 + revision 变化, 限频 1min (见 startPub)。
+// /slam/debug/overlay_map: 统一工作图 (intensity=**当前** w, 含本会话新提交的持久度)。
+// 触发 = 首次进定位模式 + revision 变化, 限频 1min (见 startPub)。
+// ★2026-11-30: 核心侧已按 0.5m 体素+带 w 直接产出 (getWorkingMapCloud), 这里
+//   不再自己 VoxelGrid —— 之前那一步在 259 万点上就是 124 MB 的额外分配。
 void Ros1SlamInterface::buildOverlayMapMessage() {
     try {
     // 与 /global_map 共用同一个整图缓冲 (2026-11-29): 两份常驻就是 2x124 MB。
     // 两个发布任务都跑在 pool 线程上, 用一把锁串行化 (各自 busy 标志只防同类重入)。
     std::lock_guard<std::mutex> pub_lk(map_pub_mu_);
     if (!global_map_buf_) global_map_buf_.reset(new CloudType());
-    if (!map_ds_) map_ds_.reset(new CloudType());
     if (!engine_.getWorkingMapCloud(*global_map_buf_) || global_map_buf_->empty()) return;
-    pcl::VoxelGrid<PointType> vg;
-    vg.setLeafSize(0.3f, 0.3f, 0.3f);
-    vg.setInputCloud(global_map_buf_);
-    vg.filter(*map_ds_);
-    ensureCloudDims(*map_ds_);
-    overlay_map_puber_.publish(toPointCloud2(*map_ds_, kMapFrame, ros::Time::now()));
+    ensureCloudDims(*global_map_buf_);
+    overlay_map_puber_.publish(toPointCloud2(*global_map_buf_, kMapFrame, ros::Time::now()));
     overlay_map_last_rev_.store(engine_.workingMapRevision());
     overlay_map_have_rev_.store(true);
     overlay_map_last_pub_wall_.store(ros::WallTime::now().toSec());

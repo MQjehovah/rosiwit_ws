@@ -123,6 +123,10 @@ public:
     /// 的 push 并发 (2026-11-28 实车 SIGSEGV: 行驶中 map save 的 voxelDownsample 撞上 append)。
     /// 需要在后台线程使用底图的地方都走这个快照。
     virtual MapModelPtr snapshotBaseModel() const { return MapModelPtr(); }
+    /// 快照 + 体素降采样**一趟完成** (2026-11-30): 调试整图发布专用。
+    /// 先拷贝再降采样会多占一份整图 (259 万点 = 124 MB), 而这份数据只是给人看的。
+    /// leaf<=0 时退回 m_voxel。
+    virtual MapModelPtr snapshotBaseModelVoxel(float /*leaf*/) const { return snapshotBaseModel(); }
     /// 内存归因 (诊断, 2026-11-30): 账本/索引的条目数与估算占用 (JSON 片段, 不带外层花括号)。
     /// 读方在 1Hz 诊断线程上, 只做 size() 级别的读取, 持锁时间可忽略。
     virtual std::string memStatsJson() const { return "{}"; }
