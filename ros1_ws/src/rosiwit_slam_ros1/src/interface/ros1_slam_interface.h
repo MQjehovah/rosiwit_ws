@@ -371,6 +371,8 @@ private:
     //   2.6M 点的整图 DS 一份就是 124 MB, 合并省掉的正是这个。
     rosiwit_slam::CloudType::Ptr global_map_buf_;
     rosiwit_slam::CloudType::Ptr map_ds_;      // 降采样后要发的图 (/global_map 与 debug 共用)
+    /// 调试话题复用的轻量云 (x/y/z/intensity=w, 16 B/点, 0.3m)
+    std::shared_ptr<pcl::PointCloud<pcl::PointXYZI>> overlay_xi_buf_;
     std::mutex map_pub_mu_;   // /global_map 与 /slam/debug/overlay_map 共用整图缓冲
     ros::Publisher grip_map_puber_;
     ros::Publisher overlay_map_puber_;        // debug/overlay_map  地图自更新叠加层 (latched, 1Hz)

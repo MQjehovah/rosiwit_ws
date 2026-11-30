@@ -71,6 +71,11 @@ public:
     virtual bool getWorkingMapCloud(PointVec& /*out*/) { return false; }
     /// 同上, 直接写进调用方复用的 CloudType (零中间拷贝)。
     virtual bool getWorkingMapCloud(CloudType& /*out*/) { return false; }
+    /// 调试发布用的轻量版: 只出 x/y/z/intensity(=当前 w), 16 B/点。
+    /// 统一工作图 (259 万点) 的 48 B 全字段云一次就 124 MB, 而调试端只用得到 4 个字段。
+    virtual bool getWorkingMapCloudXI(pcl::PointCloud<pcl::PointXYZI>& /*out*/, float /*leaf*/ = 0.3f) {
+        return false;
+    }
     /// 工作图 revision: overlay 几何/权重有增删才 +1 (供调试话题限频重发)
     virtual uint64_t workingMapRevision() const { return 0; }
 

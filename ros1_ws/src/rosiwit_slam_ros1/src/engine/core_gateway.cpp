@@ -244,6 +244,11 @@ bool SlamAlgorithm::getWorkingMapCloud(rosiwit_slam::CloudType& out) {
     return false;
 }
 
+bool SlamAlgorithm::getWorkingMapCloudXI(pcl::PointCloud<pcl::PointXYZI>& out, float leaf) {
+    if (algo_raw_) return algo_raw_->getWorkingMapCloudXI(out, leaf);
+    return false;
+}
+
 uint64_t SlamAlgorithm::workingMapRevision() const {
     if (algo_raw_) return algo_raw_->workingMapRevision();
     return 0;

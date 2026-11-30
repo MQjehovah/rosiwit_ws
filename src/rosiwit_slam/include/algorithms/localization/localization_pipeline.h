@@ -48,6 +48,7 @@ public:
     std::string debugStatsJson() override;
     bool getWorkingMapCloud(PointVec& out) override;
     bool getWorkingMapCloud(CloudType& out) override;
+    bool getWorkingMapCloudXI(pcl::PointCloud<pcl::PointXYZI>& out, float leaf = 0.3f) override;
     uint64_t workingMapRevision() const override;
     /// 运行时注入安装外参 (来自 URDF/TF/启动参数); 统一驱动扫描变换与偏航轴 up_body.
     void setMountExtrinsic(const Eigen::Matrix3d& r_base_lidar,

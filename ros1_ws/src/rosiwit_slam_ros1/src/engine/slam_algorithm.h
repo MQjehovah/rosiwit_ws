@@ -146,6 +146,8 @@ public:
     bool getWorkingMapCloud(rosiwit_slam::PointVec& out);
     /// 同上, 直接写进调用方复用的 CloudType。
     bool getWorkingMapCloud(rosiwit_slam::CloudType& out);
+    /// 调试发布用轻量版 (x/y/z/intensity=w, 16 B/点)
+    bool getWorkingMapCloudXI(pcl::PointCloud<pcl::PointXYZI>& out, float leaf = 0.3f);
     uint64_t workingMapRevision() const;
 
     // ==================== 核心结构操作 (线程安全入口) ====================

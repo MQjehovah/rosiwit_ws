@@ -127,6 +127,12 @@ public:
     /// 先拷贝再降采样会多占一份整图 (259 万点 = 124 MB), 而这份数据只是给人看的。
     /// leaf<=0 时退回 m_voxel。
     virtual MapModelPtr snapshotBaseModelVoxel(float /*leaf*/) const { return snapshotBaseModel(); }
+    /// 直接产出"发布用"的点云 (x,y,z,intensity=当前 w), 一趟完成、只分配输出缓冲。
+    /// 调试整图发布专用: 不拷贝整图、不动 model 的 intensity、不产生中间 CloudType。
+    /// out 会被 clear; 调用方可复用同一个 buffer (避免每 60s 重新分配 40MB)。
+    virtual bool buildWeightedXI(pcl::PointCloud<pcl::PointXYZI>& /*out*/, float /*leaf*/) const {
+        return false;
+    }
     /// 内存归因 (诊断, 2026-11-30): 账本/索引的条目数与估算占用 (JSON 片段, 不带外层花括号)。
     /// 读方在 1Hz 诊断线程上, 只做 size() 级别的读取, 持锁时间可忽略。
     virtual std::string memStatsJson() const { return "{}"; }

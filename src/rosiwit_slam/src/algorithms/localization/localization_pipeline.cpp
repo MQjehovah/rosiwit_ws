@@ -1892,15 +1892,9 @@ bool LocalizationPipeline::getWorkingMapCloud(PointVec& out) {
 
 bool LocalizationPipeline::getWorkingMapCloud(CloudType& out) {
     if (!m_map || m_map->empty()) return false;
-    // 稳定快照 + 体素降采样一趟完成 (addPoint 会追加 m_map, 不能直接读)。
-    // 调试话题不需要 0.3m 的整图: 0.5m 已经够看, 点数降到约 1/3,
-    // 顺带把"快照 -> annotate -> 再拷一份 -> ROS VoxelGrid"的 390 MB churn 砍掉。
-    // 兼容路径 (没有维护器) 保持原来的整图拷贝 + ROS 侧 VoxelGrid。
-    constexpr float kDebugMapLeaf = 0.5f;
-    MapModelPtr base;
-    if (m_maintainer) {
-        base = m_maintainer->snapshotBaseModelVoxel(kDebugMapLeaf);
-    }
+    // 兼容路径: 整图快照 (点 + meta), 供需要完整字段的调用方 (导出/离线工具)。
+    // 调试话题走 getWorkingMapCloudXI —— 只出 x/y/z/intensity, 省 3/4 内存。
+    MapModelPtr base = m_maintainer ? m_maintainer->snapshotBaseModel() : MapModelPtr();
     MapModel model;
     if (base && !base->empty()) {
         model.points = std::move(base->points);
@@ -1910,8 +1904,6 @@ bool LocalizationPipeline::getWorkingMapCloud(CloudType& out) {
         model.syncMeta();
     }
     if (m_maintainer) m_maintainer->annotateBaseWeights(model);   // 刷新成**当前** w (压掉死点)
-    // ★单缓冲导出 (2026-11-30): 快照本身就是一次性副本, 直接把 w 就地写进它的
-    //   intensity, 然后整个 buffer 交给 out。
     const size_t n = model.size();
     if (n == 0) return false;
     if (model.meta.size() < n) model.meta.resize(n);
@@ -1919,6 +1911,24 @@ bool LocalizationPipeline::getWorkingMapCloud(CloudType& out) {
         model.points->points[i].intensity = model.meta[i].w;   // 调试话题按 w 上色
     }
     out = std::move(*model.points);
+    return !out.empty();
+}
+
+bool LocalizationPipeline::getWorkingMapCloudXI(pcl::PointCloud<pcl::PointXYZI>& out,
+                                                float leaf) {
+    if (!m_map || m_map->empty()) return false;
+    // 2026-11-30: 发布路径直出轻量云。维护器在账本锁内一趟遍历 model,
+    //   只写 x/y/z/intensity(=当前 w) —— 不拷整图、不改 model、不产生中间 CloudType。
+    //   259 万点 x 16 B = 41 MB (原"快照 144MB + 再拷 124MB"的 1/6), 且保持 0.3m 密度。
+    if (m_maintainer && m_maintainer->buildWeightedXI(out, leaf)) return true;
+    // 兜底 (没有维护器): 整图拷贝, intensity 用点自己的值
+    out.clear();
+    out.reserve(m_map->size());
+    for (const auto& p : m_map->points) {
+        pcl::PointXYZI q;
+        q.x = p.x; q.y = p.y; q.z = p.z; q.intensity = p.intensity;
+        out.push_back(q);
+    }
     return !out.empty();
 }
 

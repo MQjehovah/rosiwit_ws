@@ -108,6 +108,7 @@ public:
     MapModelPtr snapshotBaseModel() const override;
     /// 快照 + 体素降采样一趟完成 (调试整图发布用, 省一份整图拷贝)
     MapModelPtr snapshotBaseModelVoxel(float leaf) const override;
+    bool buildWeightedXI(pcl::PointCloud<pcl::PointXYZI>& out, float leaf) const override;
     /// overlay 快照 + 旁路 w (intensity 不再兼职 w)
     void snapshotOverlayWeighted(CloudType::Ptr& out, std::vector<float>& w) override;
     CloudType::Ptr filterDeadBase(const CloudType::Ptr& cloud) const override {

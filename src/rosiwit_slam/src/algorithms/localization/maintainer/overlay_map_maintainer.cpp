@@ -1070,8 +1070,50 @@ bool OverlayMapMaintainer::isBaseVoxel(int64_t vk) const {
     return m_dead_base.count(vk) != 0;
 }
 
-MapModelPtr OverlayMapMaintainer::snapshotBaseModelVoxel(float leaf) const {
-    // ★一趟做三件事 (2026-11-30): 拷贝 + 体素去重 + 带 meta。
+// 调试发布用: 直接产出 x/y/z + intensity(=当前 w) 的轻量云, 一趟完成。
+// 与 annotateBaseWeightsRange 同一套 w 判定 (判死/无记录/<=0), 但**不**改 model 的
+// intensity, 也不分配整图中间副本 —— 259 万点 × 16 B = 41 MB, 只有 48 B 全字段的 1/3。
+// 调用方通常复用同一个 buffer, 所以稳态下每次发布只剩这一份 + ROS 序列化那一份。
+bool OverlayMapMaintainer::buildWeightedXI(pcl::PointCloud<pcl::PointXYZI>& out,
+                                           float leaf) const {
+    std::lock_guard<std::recursive_mutex> lk(m_mu);
+    out.clear();
+    if (!m_base_model || !m_base_model->points || m_voxel <= 0.0) return false;
+    const auto& pts = m_base_model->points->points;
+    if (pts.empty()) return false;
+    const float v = leaf > 0.0f ? leaf : static_cast<float>(m_voxel);
+    const float inv = 1.0f / std::max(0.05f, v);
+    const float w_default = static_cast<float>(m_cfg.base_voxel_w > 0 ? m_cfg.base_voxel_w : 128);
+    std::unordered_set<uint64_t> seen;
+    seen.reserve(pts.size() / 2 + 8);
+    out.reserve(pts.size());
+    for (const auto& p : pts) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+        const int32_t ix = static_cast<int32_t>(std::floor(p.x * inv));
+        const int32_t iy = static_cast<int32_t>(std::floor(p.y * inv));
+        const int32_t iz = static_cast<int32_t>(std::floor(p.z * inv));
+        // 与 MapModel::downsampleVoxel 同一套哈希
+        const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(ix)) * 73856093ull) ^
+                             (static_cast<uint64_t>(static_cast<uint32_t>(iy)) * 19349663ull) ^
+                             (static_cast<uint64_t>(static_cast<uint32_t>(iz)) * 83492791ull);
+        if (!seen.insert(key).second) continue;
+        const int64_t vk = voxelKey(static_cast<int>(std::floor(p.x / m_voxel)),
+                                    static_cast<int>(std::floor(p.y / m_voxel)),
+                                    static_cast<int>(std::floor(p.z / m_voxel)));
+        if (m_dead_base.count(vk) != 0) continue;
+        float w = w_default;
+        auto it = m_persistency.find(vk);
+        if (it != m_persistency.end()) w = static_cast<float>(it->second.w);
+        if (w <= 0.0f) continue;            // 已删除: 不发给调试端
+        pcl::PointXYZI q;
+        q.x = p.x; q.y = p.y; q.z = p.z;
+        q.intensity = w;
+        out.push_back(q);
+    }
+    return !out.empty();
+}
+
+MapModelPtr OverlayMapMaintainer::snapshotBaseModelVoxel(float leaf) const {    // ★一趟做三件事 (2026-11-30): 拷贝 + 体素去重 + 带 meta。
     //   调试整图发布曾经是"整图快照(124MB) -> annotate -> 再拷一份 -> ROS 再 VoxelGrid(124MB)",
     //   2.59M 点上一次发布churn 约 390 MB, glibc 不归还 arena, RSS 就上去了。
     //   这里直接产出降采样后的模型 (0.5m 时约 1/3 点数), 后面只剩"写 intensity + 序列化"。
