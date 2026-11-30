@@ -241,6 +241,7 @@ private:
     CorridorMonitor     m_corridor;
     CorridorOutput      m_corridor_out;
     bool                m_corridor_block_write = true;
+    bool                m_corridor_base_only = true;   // 走廊内匹配目标排除会话子图
     // 沿轴重锁 (Step 3): 后台 worker + 单槽结果; 只做一维搜索, 输出修正量。
     std::unique_ptr<CorridorRelockWorker> m_corridor_worker;
     CorridorRelockConfig m_corridor_relock_cfg;

@@ -572,6 +572,9 @@ localization:
     ratio_exit: 0.15         # 高于此算恢复可观
     exit_frames: 10          # 连续恢复帧数 -> Normal
     max_step_m: 3.0          # 单帧位移上限: 超过按跳变/换图处理, 不累计
+    # 走廊退化帧的匹配目标**排除会话子图**, 只用工作图 (底图+已提交静态结构)。
+    # 子图是"自己刚走过时写的点", 沿廊不可观测时会自证并把位姿往回拉 (回撤)。
+    base_only_target: true
     # 沿轴重锁 (后台 worker, 只做一维搜索): Corridor 内每 period / 每走 min_travel
     # 提交一次; 要求粗筛单峰 + 精配 fitness 比当前高 gain 才采纳; 结果是修正量。
     relock_enabled: true

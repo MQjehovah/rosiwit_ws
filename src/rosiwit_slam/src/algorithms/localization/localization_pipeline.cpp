@@ -417,6 +417,7 @@ bool LocalizationPipeline::init(const std::string& config_path) {
                 ccfg.exit_frames      = getv<int>(cc, "exit_frames", ccfg.exit_frames);
                 ccfg.max_step_m       = getv<double>(cc, "max_step_m", ccfg.max_step_m);
                 m_corridor_block_write = getv<bool>(cc, "block_map_write", m_corridor_block_write);
+                m_corridor_base_only = getv<bool>(cc, "base_only_target", m_corridor_base_only);
                 m_corridor_relock_cfg.enabled        = getv<bool>(cc, "relock_enabled", m_corridor_relock_cfg.enabled);
                 m_corridor_relock_cfg.period_s       = getv<double>(cc, "relock_period_s", m_corridor_relock_cfg.period_s);
                 m_corridor_relock_cfg.min_travel_m   = getv<double>(cc, "relock_min_travel_m", m_corridor_relock_cfg.min_travel_m);
@@ -2492,8 +2493,12 @@ CloudType::Ptr LocalizationPipeline::buildJointTarget(const PoseStamped& pose) {
 }
 
 CloudType::Ptr LocalizationPipeline::buildTarget(const PoseStamped& pose) {
-    // 桥接且仍 LOCALIZED: 联合目标; 其它 (OPEN/LOST/INIT): 只锚工作图。
-    if (m_on_submap && m_status.load() == LOCALIZED) return buildJointTarget(pose);
+    // 走廊退化帧: 只用工作图 (底图 + 已提交的静态结构), **不把会话子图放进目标**。
+    // 子图是"自己刚走过时写进去的点": 沿廊不可观测时, 它会把位姿往回对齐 (自证),
+    // 表现为一直回撤。禁写 (block_map_write) 只挡了写, 挡不住读。
+    const bool base_only =
+        m_corridor_base_only && m_corridor.state() == CorridorState::Corridor;
+    if (!base_only && m_on_submap && m_status.load() == LOCALIZED) return buildJointTarget(pose);
     return buildAnchoredTarget(pose);
 }
 
@@ -3528,9 +3533,12 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         // 1) 帧边界切换 (OPEN / BRIDGING 共用): 只接受与当前模式一致的目标。
         //    模式已变 (进/出桥接) -> 丢弃 spare, 继续用旧目标, 本帧按新模式重新请求;
         //    这样切换永远不阻塞跟踪线程。
+        //    走廊模式 (base_only): 联合目标一律不接 (spare 里也不接 joint)。
+        const bool base_only =
+            m_corridor_base_only && m_corridor.state() == CorridorState::Corridor;
         if (m_target_ready) {
             std::lock_guard<std::mutex> lk(m_target_mu);
-            if (m_spare_joint == m_on_submap) {
+            if (m_spare_joint == m_on_submap && !(base_only && m_spare_joint)) {
                 m_matcher.swap(m_matcher_spare);
                 m_cached_target = m_spare_target;
                 m_cached_target_pose = m_spare_center;
@@ -3542,7 +3550,17 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         }
 
         // 2) 请求新目标 (后台建, 帧边界切)
-        if (m_on_submap) {
+        if (base_only) {
+            // 走廊: 只用工作图。目标模式切过来时同步重建一次; 之后按 cache_move /
+            // 账本版本滚动 (子图不参与, 所以不会被"自己刚走过的点"往回拉)。
+            const bool far = m_has_cached_target &&
+                (target_center.trans - m_cached_target_pose.trans).norm() >=
+                    m_local_map_cfg.cache_move;
+            const bool stale = m_has_cached_target && (maint_rev != m_cached_target_rev);
+            if (!m_has_cached_target || m_cached_target_joint || far || stale) {
+                rebuild_target = true;
+            }
+        } else if (m_on_submap) {
             // 桥接: 联合目标 = 底图∪子图。★绝不在这里同步建 (2026-11-29 实车:
             //   每 5 帧同步重建 400~800ms -> 丢帧率 15~50%)。子图是局部补丁,
             //   目标滞后 1~2s 完全够用, 后台按 m_submap_target_refresh_s 周期重建。
@@ -3605,7 +3623,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             m_cached_target_pose = target_center;
             m_cached_target_rev = m_maintainer ? m_maintainer->revision() : 0;
             m_has_cached_target = true;
-            m_cached_target_joint = (m_on_submap && m_status.load() == LOCALIZED);
+            m_cached_target_joint =
+                base_only ? false : (m_on_submap && m_status.load() == LOCALIZED);
             m_matcher->setTarget(target);
         }
         {
@@ -4317,6 +4336,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         ci.pos = out_pose.trans;
         ci.abs_anchor = false;   // TODO(Step 4): 反光板绝对位姿到达时置 true
         m_corridor_out = m_corridor.update(ci);
+        if (m_corridor_out.entered || m_corridor_out.exited) {
+            m_has_cached_target = false;   // 目标模式变了: 下一帧按新模式重建
+        }
         if (m_corridor_out.entered) {
             diag::log('I', "LocPipeline",
                       "corridor mode ON tratio=" + std::to_string(res.trans_ratio) +
@@ -5082,6 +5104,7 @@ std::string LocalizationPipeline::debugStatsJson() {
     }
     size_t tgt_pts = 0;
     if (m_cached_target) tgt_pts = m_cached_target->size();
+    const FusionDiag fd = fusionDiag();   // 方向性更新诊断 (shadow 模式观察用)
     bool reanchor_valid = false;
     {
         std::lock_guard<std::mutex> lk(m_reanchor_mu);
@@ -5107,8 +5130,14 @@ std::string LocalizationPipeline::debugStatsJson() {
         << ",\"tweak_y\":" << m_last_match.trans_weak_dir.y()
         << ",\"sigma_axis\":" << m_last_match.trans_sigma_axis
         << ",\"corridor\":" << static_cast<int>(m_corridor_out.state)
+        << ",\"tgt_base_only\":"
+        << ((m_corridor_base_only && m_corridor_out.state == CorridorState::Corridor) ? 1 : 0)
         << ",\"ctravel\":" << m_corridor_out.axis_travel
         << ",\"canchor\":" << m_corridor_out.since_anchor_m
+        << ",\"dir_gain_weak\":" << fd.dir_gain_weak
+        << ",\"dir_gain_strong\":" << fd.dir_gain_strong
+        << ",\"dir_chi2_trans\":" << fd.dir_chi2_trans
+        << ",\"shadow_trans_diff\":" << fd.shadow_trans_diff
        << ",\"pose_x\":" << m_pose.trans.x()
        << ",\"pose_y\":" << m_pose.trans.y()
        << ",\"pose_yaw\":" << std::atan2(m_pose.rot(1, 0), m_pose.rot(0, 0)) * 57.2957795
@@ -5218,7 +5247,11 @@ std::string LocalizationPipeline::poseFusionDiagnostics() const {
        << ",\"gain_trans\":" << d.last_gain_trans
        << ",\"gain_rot\":" << d.last_gain_rot
        << ",\"applied_trans\":" << d.applied_trans
-       << ",\"applied_rot_deg\":" << d.applied_rot_deg << "}";
+       << ",\"applied_rot_deg\":" << d.applied_rot_deg
+       << ",\"dir_gain_weak\":" << d.dir_gain_weak
+       << ",\"dir_gain_strong\":" << d.dir_gain_strong
+       << ",\"dir_chi2_trans\":" << d.dir_chi2_trans
+       << ",\"shadow_trans_diff\":" << d.shadow_trans_diff << "}";
     return os.str();
 }
 
