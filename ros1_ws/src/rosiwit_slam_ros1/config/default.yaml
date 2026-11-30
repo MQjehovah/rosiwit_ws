@@ -1,6 +1,19 @@
 # rosiwit_slam - Default Configuration (2026-10-18 分层重构)
 # 默认 mapping 模式, 可通过 service (set_slam_mode) 切换到 localization / idle
 #
+# ★★ 参数修改纪律 (2026-11-30 用户口径) ★★
+#   仓库里的 default.yaml = **出厂/通用默认值**。
+#   现场调参一律只改**设备端**配置, 不回写仓库:
+#       /opt/ros/melodic/share/rosiwit_slam_ros1/config/default.yaml
+#       (运行实例实际读的就是这个文件, 见 rosparam get /xz_3d_slam/config_file)
+#   只有用户**明确说"在仓库调整"**时才改这里。
+#   已知的设备端特调 (仓库保持默认, 别拿默认值去覆盖设备):
+#       14004361: matcher.inlier_dist = 0.4   (607fff5 现场: 对齐 sqrt(scan_res)≈0.447)
+#       14004361: matcher.match_z_min = -10   (该图带地面点云, 地面参与配准提高覆盖度)
+#       14003AO7: matcher.match_z_min = 0.15  (裁掉地面/贴地点; A/B: -10 时 fit 0.69 判丢,
+#                                              0.15 时 fit 0.81 已定位)
+#   换机/重刷部署时, 覆盖 default.yaml 之前先核对上面这张表。
+#
 # 分层导航:
 #   ① 全局(共享)  —— 算法选择 / 话题 / 坐标系 / 雷达输入 / 分辨率
 #   ② 建图        —— LIO 前端 / 回环 / 2D 栅格生成
@@ -354,16 +367,12 @@ localization:
     # 账本每提交一次目标就重建一次, 提交密集区后台线程因此连续满载、和求解器抢 CPU —— 这是那些
     # 区域窗口 p90 到 280ms 的主因。false = 关闭, 每次全量重算 (原行为)。
     target_cov_reuse: true
-    inlier_dist: 0.4               # 算"配上"的距离(m), 比上面更严。
-    # ★按设备取值 (2026-11-30):
-    #   14004361 = 0.4 (607fff5 现场调参: 对齐厂商 sqrt(scan_res)≈0.447 口径)
-    #   14003AO7 = 0.3 (现场指定; 同时与 persistency_sigma_hit*1.2 = 0.30 对齐,
-    #                   w 账本的"命中"窗口与匹配内点窗口同宽)
-    #   换机部署时不要直接覆盖这一行 —— 见 docs 部署清单。
-                                   # 2026-11-29 14004361 现场: 0.3 -> 0.4 (对齐厂商
-                                   # sqrt(vf_scan_res)≈0.447 的口径)。注意: accept/lost/
-                                   # credible 0.85 等阈值是按 0.3 标定的, 放宽后 fitness
-                                   # 整体上移、门限等效变松, 需现场观察是否出现假锁。
+    inlier_dist: 0.3               # 算"配上"的距离(m), 比上面更严。
+    # 出厂默认 0.3: 与 persistency_sigma_hit(0.25)*1.2 = 0.30 对齐 —— w 账本的"命中"
+    # 窗口与匹配内点窗口同宽; accept/lost/credible 阈值也是按 0.3 标定的。
+    # 设备端特调 (只在设备上改, 见文件头"参数修改纪律"):
+    #   14004361 = 0.4 (2026-11-29 现场, 对齐厂商 sqrt(vf_scan_res)≈0.447) —— 放宽后
+    #              fitness 整体上移、门限等效变松, 该机需观察是否假锁。
     # 平移退化方向 (2026-11-29): 长走廊沿廊方向不可观测时, 用内点法向的信息矩阵
     # 把该方向协方差放大, ESKF 降权、交给 odom/IMU 先验 (软 solution remapping)。
     # 0=关闭 (各向同性, 原行为)。实测走廊里弱方向 λ/λmax ~0.03~0.1。
@@ -618,7 +627,7 @@ localization:
   accept:
     mode: 0    # 0=只认覆盖率(严格); 1=低覆盖率还会用残差+多帧一致性仲裁(会放行错帧)
     # min_coverage = 单帧配准的**重叠率下限**（不是"可信度"，也不是"健康线"）:
-    #   coverage = 扫描点中"离地图最近点 <= matcher.inlier_dist(0.4m)"的比例
+    #   coverage = 扫描点中"离地图最近点 <= matcher.inlier_dist(0.3m)"的比例
     #   （registration_metrics: evaluateCoverage, 最多采样 3000 点）
     #   低于它 -> 本帧配准结果**不采纳**，位姿靠 odom/预测顶（不报丢失，但也不更新）
     # 实测覆盖率典型 0.43（范围 0.43~0.99）。0.5 就会拒掉有效匹配 -> 保持 0.35。
@@ -724,7 +733,7 @@ localization:
     # inlier_dist 内的体素不再叠加自由证据 (占据优先)。旧实现是"落在体素里就记满票": free 票对掠过
     # 墙面 30cm 内的射线全记满, 命中票却只认与地图点同体素 —— 实机沿走廊跑 3 分钟判死 1.06 万个
     # 底图点, 23 分钟 1.6 万个, fitness 越跑越低。
-    persistency_sigma_hit: 0.25     # 占据证据 (扫描端点): 1.2σ = 0.40 = matcher.inlier_dist。账本的"命中"
+    persistency_sigma_hit: 0.25     # 占据证据 (扫描端点): 1.2σ = 0.30 = matcher.inlier_dist。账本的"命中"
                                      # 与匹配器的"内点"是同一个距离判据 —— 地图点不再支撑任何扫描点
                                      # (= 不再是内点) 时才开始衰减。
     persistency_sigma_free: 0.05    # 自由证据 (射线采样点): voxel/6。只有贴着地图点 6cm 内经过的射线才算。
