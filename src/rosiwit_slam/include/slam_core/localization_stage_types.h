@@ -537,9 +537,6 @@ struct AbsoluteConfig {
 // ==================== 地图维护 (map_maintainer) ====================
 // 非破坏性: 冻结原始地图, 将"变化"以叠加层(overlay)形式记录, 配准目标=原图+叠加层.
 struct MaintainerConfig {
-    // 自更新总开关: false = 维护器仍在 (底图读取/目标裁剪照常), 但不再处理
-    // 新的自更新 (onLocalized 直接返回)。要连维护器一起去掉: map_maintainer: none。
-    bool   enabled = true;
     double fitness_trigger = 0.5;    // fitness 低于此判为环境变化
     double min_keyframe_dist = 1.0;  // 叠加关键帧最小间距(m)
     int    min_confirm = 2;          // 连续确认帧数(抑制误检)

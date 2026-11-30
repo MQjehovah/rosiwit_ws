@@ -769,9 +769,6 @@ localization:
 
   # ---- 地图维护 (map_maintainer: overlay) —— 非破坏性: 原图冻结, 变化存为叠加层 ----
   maintainer:
-    # 自更新总开关: false = 维护器仍在 (底图/目标照常), 但不再写入/雕刻/提交新结构。
-    # 要连维护器一起去掉: localization.map_maintainer: none。
-    enabled: true
     # w 的计票单位: frame(每帧, 与扫描频率耦合, 仅 A/B) | view(每次重新进入视野)
     #              | session(每个任务会话) | day(每个自然日)
     persistency_unit: view      # 2026-11-24: session -> view (要写进去, 不能等 3 个会话)

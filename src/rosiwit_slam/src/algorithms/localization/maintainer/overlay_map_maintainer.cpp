@@ -547,7 +547,7 @@ void OverlayMapMaintainer::observeHits(const PoseStamped& pose, const CloudType:
 
 void OverlayMapMaintainer::onLocalizedLocked(const PoseStamped& pose, const CloudType::Ptr& scan_body,
                                        const MatchResult& match, bool pose_confident) {
-    if (!m_cfg.enabled || !scan_body || scan_body->empty()) return;
+    if (!scan_body || scan_body->empty()) return;
     ++m_frame;
     // 内存回收 (#6) 交给落盘时刻 (1h 一次, 全量扫一遍): 逐条回收太贵 (见 reclaim())。
     // 这里只留一个极大上限的安全阀, 防止长期不落盘时清单无限增长 (只有 key, 很小)。
