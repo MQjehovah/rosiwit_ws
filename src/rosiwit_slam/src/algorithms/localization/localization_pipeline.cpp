@@ -417,6 +417,7 @@ bool LocalizationPipeline::init(const std::string& config_path) {
                 ccfg.ratio_exit       = getv<double>(cc, "ratio_exit", ccfg.ratio_exit);
                 ccfg.exit_frames      = getv<int>(cc, "exit_frames", ccfg.exit_frames);
                 ccfg.max_step_m       = getv<double>(cc, "max_step_m", ccfg.max_step_m);
+                ccfg.sigma_axis_enter = getv<double>(cc, "sigma_axis_enter", ccfg.sigma_axis_enter);
                 m_corridor_block_write = getv<bool>(cc, "block_map_write", m_corridor_block_write);
                 m_corridor_base_only = getv<bool>(cc, "base_only_target", m_corridor_base_only);
                 m_corridor_relock_cfg.enabled        = getv<bool>(cc, "relock_enabled", m_corridor_relock_cfg.enabled);
@@ -1754,8 +1755,7 @@ void LocalizationPipeline::setMapData(const MapData& data) {
     }
     m_has_cached_target = false;
     resetSessionMap();
-    m_corridor.reset();                    // 换图: 走廊累计量/状态清零
-    m_corridor_out = CorridorOutput{};
+    resetCorridorState();                  // 换图: 走廊累计量/状态/重锁节流清零
     m_map_path = data.meta.map_id;
     ++m_global_generation;
     {
@@ -1967,10 +1967,13 @@ bool LocalizationPipeline::getWorkingMapCloudXI(pcl::PointCloud<pcl::PointXYZI>&
     //   只写 x/y/z/intensity(=当前 w) —— 不拷整图、不改 model、不产生中间 CloudType。
     //   259 万点 x 16 B = 41 MB (原"快照 144MB + 再拷 124MB"的 1/6), 且保持 0.3m 密度。
     if (m_maintainer && m_maintainer->buildWeightedXI(out, leaf)) return true;
-    // 兜底 (没有维护器): 整图拷贝, intensity 用点自己的值
+    // 兜底 (没有维护器): 同样按 leaf 体素去重。否则 map_maintainer:none 的现场
+    // 会把全分辨率底图整张发出去 (可能几百 MB), 比优化前还重。
+    CloudType::Ptr ds = voxelDownsample(m_map, leaf > 0.0f ? leaf : 0.3f);
+    if (!ds || ds->empty()) return false;
     out.clear();
-    out.reserve(m_map->size());
-    for (const auto& p : m_map->points) {
+    out.reserve(ds->size());
+    for (const auto& p : ds->points) {
         pcl::PointXYZI q;
         q.x = p.x; q.y = p.y; q.z = p.z; q.intensity = p.intensity;
         out.push_back(q);
@@ -2769,10 +2772,23 @@ void LocalizationPipeline::tryApplyCorridorRelock(double now) {
     np.trans = r.R_corr * m_pose.trans + r.t_corr;
     np.rot = Eigen::Quaterniond(r.R_corr * m_pose.rot).normalized().toRotationMatrix();
     adoptPoseRelock(np, "corridor-relock");
+    // 重锁算一次锚, 但机器大概率仍在走廊里: 保留 Corridor 状态, 只清累计量。
+    // 若像绝对重锚那样整体 reset 成 Normal, 随后 ~10 帧 + 2m 的退化段会重新
+    // 打开写图/联合目标, 自证问题又回来 (2026-11-30 复核)。
+    m_corridor.onAnchor();
+    m_last_corridor_submit_t = now;
+    m_last_corridor_submit_travel = 0.0;
     diag::log('I', "LocPipeline",
               "corridor relock applied: offset=" + std::to_string(r.offset_along) +
                   " yaw=" + std::to_string(r.yaw_deg) +
                   " fit=" + std::to_string(r.fitness_refined));
+}
+
+void LocalizationPipeline::resetCorridorState() {
+    m_corridor.reset();
+    m_corridor_out = CorridorOutput{};
+    m_last_corridor_submit_t = -1.0e9;
+    m_last_corridor_submit_travel = 0.0;
 }
 
 void LocalizationPipeline::adoptPoseRelock(const PoseStamped& pose, const char* tag) {
@@ -2804,7 +2820,8 @@ void LocalizationPipeline::adoptPoseRelock(const PoseStamped& pose, const char* 
     m_smoother.reset(m_pose);
     m_hyp.reset(m_pose);
     m_hyp_ambiguous_prev = false;
-    m_corridor.reset();   // 这次修正算一次锚: 沿轴累计清零
+    // 这里不动走廊状态: 调用方决定是"保留走廊只清累计" (沿轴重锁, onAnchor)
+    // 还是"完整重置" (绝对重锚/换图, resetCorridorState)。
     m_healthy_streak = 0;
     m_unhealthy_streak = 0;
     diag::log('I', "LocPipeline",
@@ -2818,6 +2835,10 @@ void LocalizationPipeline::maybeSubmitCorridorRelock(const CloudType::Ptr& scan,
     if (!m_initialized.load() || m_status.load() != LOCALIZED) return;
     if (m_corridor_out.state != CorridorState::Corridor) return;
     if (!scan || scan->empty()) return;
+    // 目标必须是当前有效缓存, 且走廊里只能是底图目标 (base_only)。
+    // 进入走廊那一帧 m_has_cached_target 刚被置 false, 但 m_cached_target 指针仍是
+    // 旧的 joint 目标 —— 不挡的话第一次重锁会拿"自己刚写过的子图"打分 (自证)。
+    if (!m_has_cached_target || m_cached_target_joint) return;
     if (!m_cached_target || m_cached_target->empty()) return;
     if (m_corridor_worker->busy()) return;
     if (now - m_last_corridor_submit_t < m_corridor_relock_cfg.period_s) return;
@@ -3217,6 +3238,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             m_escape_prev_valid = false;
             m_have_submap_anchor = false;   // 子图窗口锚一起失效
             m_has_cached_target = false;   // 旧缓存目标建在旧位姿附近
+            // 注入是"换了个位置"的锚: 走廊状态/累计量/重锁节流必须一起清,
+            // 否则新位置还在 Corridor 里, base_only + 禁写要等 10 帧才退。
+            resetCorridorState();
             m_deskew_prev_valid = false;   // 旧解的位姿不能当新解的去畸变起点
             m_yaw_trace_n = 0;             // 诊断: 逐帧 yaw 轨迹 250 帧
             if (kYawInjectDiag) {
@@ -4045,7 +4069,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             }
         }
         m_has_abs = false;    // 一次性消费
-        m_corridor.reset();   // 绝对锚: 沿轴累计清零
+        resetCorridorState(); // 绝对锚: 走廊状态/累计量/重锁节流全部清零
     }
     // ★YawTransProbe (2026-11-26 现场): 静止时 yaw 自转的链路定位 —— 分辨
     //   "匹配解在转" 还是 "后处理把输出拉走"。 1.5Hz, 仅 LocProbe。
@@ -4336,7 +4360,10 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         ci.weak_dir = res.trans_weak_dir;
         ci.time = f.end_time;
         ci.pos = out_pose.trans;
-        ci.abs_anchor = false;   // TODO(Step 4): 反光板绝对位姿到达时置 true
+        ci.sigma_axis = res.trans_sigma_axis;
+        // 绝对锚 (反光板/大修正) 在上面的 absolute 块里已经 resetCorridorState(),
+        // 走到这里状态必然是 Normal, 不需要再标记 abs_anchor。
+        ci.abs_anchor = false;
         m_corridor_out = m_corridor.update(ci);
         if (m_corridor_out.entered || m_corridor_out.exited) {
             m_has_cached_target = false;   // 目标模式变了: 下一帧按新模式重建

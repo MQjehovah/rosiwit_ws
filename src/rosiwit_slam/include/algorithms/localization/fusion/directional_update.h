@@ -54,12 +54,22 @@ inline DirectionalTransResult directionalTransUpdate(const Eigen::Vector3d& err,
     Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es(Rs);
     if (es.info() != Eigen::Success) return out;
 
-    const double floor = std::max(0.0, cov_floor);
     out.eigvecs = es.eigenvectors();
     out.eigvals = es.eigenvalues();
     for (int i = 0; i < 3; ++i) {
-        out.eigvals(i) = std::max(out.eigvals(i), floor);
         if (out.eigvals(i) < 1e-12) out.eigvals(i) = 1e-12;   // 全零 R 的保护
+    }
+    // 方差下限要**保留特征值比例**, 不能逐方向取 max:
+    //   max(λ_i, floor) 会把强弱方向一起抬到 floor, R 变成 floor·I,
+    //   方向性增益退化成各向同性 (2026-11-30 长走廊复核)。
+    // 做法: 先把各向异性限制在 kMaxAniso 倍内, 再整体放大到"最小方差 = floor"。
+    {
+        constexpr double kMaxAniso = 1.0e6;   // 只截断数值上的极端各向异性 (原有测试用到 1e4)
+        const double lo = out.eigvals.minCoeff();
+        out.eigvals = out.eigvals.array().max(lo).min(lo * kMaxAniso).matrix();
+        const double emin = out.eigvals.minCoeff();
+        const double floor = std::max(0.0, cov_floor);
+        if (floor > 0.0 && emin < floor) out.eigvals *= (floor / emin);
     }
 
     const Eigen::Vector3d e_hat = out.eigvecs.transpose() * err;
@@ -87,9 +97,9 @@ inline DirectionalTransResult directionalTransUpdate(const Eigen::Vector3d& err,
     return out;
 }
 
-/// 方向性更新后的协方差 (对角近似): p_j' = Σ_i V(j,i)²·(1-k_i)·p_i + floor_rot? 
-/// 只更新平移块 (3..5), 旋转块原样保留; 更新的方向性随增益分布,
-/// 再对角化 (丢掉新产生的交叉项, 与 R1 的"对角 P"约定一致)。
+/// 方向性更新后的协方差 (对角近似): p_j' = Σ_i V(j,i)²·(1-k_i)·p_i, 其中
+/// p_i = Σ_m V(m,i)²·P_m 是**先验投影到该特征方向**的方差; 只更新平移块 (3..5),
+/// 旋转块原样保留, 再对角化 (丢掉新产生的交叉项, 与 R1 的"对角 P"约定一致)。
 inline Eigen::Matrix<double, 6, 1> directionalTransCovUpdate(const Eigen::Matrix<double, 6, 1>& P,
                                                             const Eigen::Vector3d& gain,
                                                             const Eigen::Matrix3d& eigvecs,
@@ -99,9 +109,17 @@ inline Eigen::Matrix<double, 6, 1> directionalTransCovUpdate(const Eigen::Matrix
     double p_new[3] = {0.0, 0.0, 0.0};
     for (int i = 0; i < 3; ++i) {
         const double k = std::min(std::max(gain(i), 0.0), 1.0);
+        // 先验对角阵投影到该特征方向: p_i = Σ_m V(m,i)²·P_m。
+        // 旧实现这里误用了 P(3+i) (世界轴 i 的方差), 只有 V≈单位阵时才等价;
+        // 斜走廊 + P 各向异性时会把后验协方差算偏 (2026-11-30 复核)。
+        double p_i = 0.0;
+        for (int m = 0; m < 3; ++m) {
+            const double vm = eigvecs(m, i);
+            p_i += vm * vm * std::max(P(3 + m), 0.0);
+        }
         for (int j = 0; j < 3; ++j) {
             const double v = eigvecs(j, i);
-            p_new[j] += v * v * (1.0 - k) * std::max(P(3 + i), 0.0);
+            p_new[j] += v * v * (1.0 - k) * p_i;
         }
     }
     for (int j = 0; j < 3; ++j) {

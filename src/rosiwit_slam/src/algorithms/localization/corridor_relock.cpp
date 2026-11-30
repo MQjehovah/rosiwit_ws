@@ -60,11 +60,8 @@ public:
         return false;
     }
 
-    Eigen::Vector2d center() const { return m_center; }
-
 private:
     double m_cell = 0.3;
-    Eigen::Vector2d m_center = Eigen::Vector2d::Zero();
     std::unordered_map<int64_t, uint8_t> m_cells;
 };
 

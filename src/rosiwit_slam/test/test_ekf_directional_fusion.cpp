@@ -124,3 +124,30 @@ TEST(EkfFusionDirectional, LargeWeakAxisInnovationIsNotRejected) {
     // 也不会被"拉过去": 一帧限幅 0.15 m 以内, 且弱方向增益≈0
     EXPECT_LT(f.predict(0.1).trans.dot(weak), 0.01);
 }
+
+// 原地旋转帧: 平移观测被丢弃, 平移协方差也不能跟着收缩。
+TEST(EkfFusionDirectional, InPlaceDoesNotShrinkTranslationCov) {
+    auto cfg = makeCfg(1);
+    cfg.reject_in_place_trans = true;
+    cfg.in_place_yaw_step_deg = 1.0;
+    cfg.chi2_gate = 1e9;
+    EkfPoseFusion f;
+    f.configure(cfg);
+    f.reset(makePose(0, 0, 0, 0));
+
+    Eigen::Matrix<double, 6, 6> cov = Eigen::Matrix<double, 6, 6>::Zero();
+    cov.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity() * 1e-4;
+    cov.block<3, 3>(3, 3) = Eigen::Matrix3d::Identity() * 0.1;
+
+    f.onMatch(makePose(0, 0, 0, 0.0), cov, MatchResult{});
+    Eigen::Matrix<double, 6, 6> before;
+    ASSERT_TRUE(f.getCov(before));
+
+    // 静止 + yaw 转 5° -> in_place
+    f.onMatch(makePose(0, 0, 5.0 * M_PI / 180.0, 0.1), cov, MatchResult{});
+    Eigen::Matrix<double, 6, 6> after;
+    ASSERT_TRUE(f.getCov(after));
+    for (int i = 3; i < 6; ++i) {
+        EXPECT_NEAR(after(i, i), before(i, i), 1e-12);
+    }
+}

@@ -1074,6 +1074,8 @@ bool OverlayMapMaintainer::isBaseVoxel(int64_t vk) const {
 // 与 annotateBaseWeightsRange 同一套 w 判定 (判死/无记录/<=0), 但**不**改 model 的
 // intensity, 也不分配整图中间副本 —— 259 万点 × 16 B = 41 MB, 只有 48 B 全字段的 1/3。
 // 调用方通常复用同一个 buffer, 所以稳态下每次发布只剩这一份 + ROS 序列化那一份。
+// 注意: 整趟遍历在账本锁 (m_mu) 内 —— 每 60s 一次, 阻塞的是地图更新/落盘线程,
+// 不是跟踪线程 (跟踪只读 revision / 判死快照 / w 覆盖率缓存)。
 bool OverlayMapMaintainer::buildWeightedXI(pcl::PointCloud<pcl::PointXYZI>& out,
                                            float leaf) const {
     std::lock_guard<std::recursive_mutex> lk(m_mu);

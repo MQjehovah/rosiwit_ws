@@ -392,7 +392,8 @@ localization:
     #              fitness 整体上移、门限等效变松, 该机需观察是否假锁。
     # 平移退化方向 (2026-11-29): 长走廊沿廊方向不可观测时, 用内点法向的信息矩阵
     # 把该方向协方差放大, ESKF 降权、交给 odom/IMU 先验 (软 solution remapping)。
-    # 0=关闭 (各向同性, 原行为)。实测走廊里弱方向 λ/λmax ~0.03~0.1。
+    # 弱方向信息量下限: λ_weak 不低于 λmax·此值 (防 λ≈0 方差爆掉)。
+    # 0=关闭各向异性 (λ 统一取 λmax -> 各向同性, 原行为)。实测走廊里弱方向 λ/λmax ~0.03~0.1。
     trans_cov_floor_ratio: 0.01
     # 注: 平移"方向性"更新在 localization.fusion.trans_update_mode (0/1/2)。
     # pp_icp 专用
@@ -575,6 +576,9 @@ localization:
     ratio_exit: 0.15         # 高于此算恢复可观
     exit_frames: 10          # 连续恢复帧数 -> Normal
     max_step_m: 3.0          # 单帧位移上限: 超过按跳变/换图处理, 不累计
+    # 弱方向绝对不确定度 (m) 下限: >0 时, 除 ratio 低之外还要求沿轴确实不确定
+    # (matcher 的 sigma_axis 大) 才判退化, 避免墙密的小房间误入走廊。0=只看 ratio。
+    sigma_axis_enter: 0.0
     # 走廊退化帧的匹配目标**排除会话子图**, 只用工作图 (底图+已提交静态结构)。
     # 子图是"自己刚走过时写的点", 沿廊不可观测时会自证并把位姿往回拉 (回撤)。
     base_only_target: true

@@ -169,3 +169,53 @@ TEST(CorridorMonitor, NonFiniteInputIsIgnored) {
     EXPECT_EQ(out.state, CorridorState::Normal);
     EXPECT_NEAR(out.axis_travel, 0.0, 1e-12);
 }
+
+// 绝对不确定度门: ratio 低但 sigma_axis 很小 (墙很密) 不算退化;
+// sigma 未知 (-1) 时回退到只看 ratio。
+TEST(CorridorMonitor, SigmaAxisGateSuppressesFalseCorridor) {
+    auto c = makeCfg();
+    c.sigma_axis_enter = 0.15;
+
+    CorridorMonitor m;
+    m.configure(c);
+    m.reset();
+    CorridorOutput out;
+    for (int i = 0; i <= 10; ++i) {
+        auto in = makeIn(0.02, 0.5 * i, 0.0, 0.1 * i);
+        in.sigma_axis = 0.05;   // 很确定
+        out = m.update(in);
+    }
+    EXPECT_EQ(out.state, CorridorState::Normal);
+    EXPECT_NEAR(out.axis_travel, 0.0, 1e-12);
+
+    CorridorMonitor m2;
+    m2.configure(c);
+    m2.reset();
+    m2.update(makeIn(0.02, 0.0, 0.0, 0.0));
+    for (int i = 1; i <= 5; ++i) {
+        auto in = makeIn(0.02, 0.2 * i, 0.0, 0.1 * i);
+        in.sigma_axis = -1.0;   // 未计算 -> 只看 ratio
+        out = m2.update(in);
+    }
+    EXPECT_EQ(out.state, CorridorState::Corridor);
+}
+
+// onAnchor 只清累计, 保留 Corridor (避免重锁后重新打开写图)。
+TEST(CorridorMonitor, OnAnchorKeepsCorridorState) {
+    CorridorMonitor m;
+    m.configure(makeCfg());
+    m.reset();
+    m.update(makeIn(0.02, 0.0, 0.0, 0.0));
+    CorridorOutput out;
+    for (int i = 1; i <= 5; ++i) out = m.update(makeIn(0.02, 0.2 * i, 0.0, 0.1 * i));
+    ASSERT_EQ(out.state, CorridorState::Corridor);
+
+    m.onAnchor();
+    EXPECT_EQ(m.state(), CorridorState::Corridor);
+    EXPECT_NEAR(m.axisTravel(), 0.0, 1e-12);
+
+    // 下一帧重新建立参考点: 重锁那一下的位移不算累计。
+    out = m.update(makeIn(0.02, 1.0, 0.0, 1.0));
+    EXPECT_EQ(out.state, CorridorState::Corridor);
+    EXPECT_NEAR(out.axis_travel, 0.0, 1e-12);
+}

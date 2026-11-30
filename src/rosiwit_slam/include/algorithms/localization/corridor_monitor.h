@@ -34,6 +34,10 @@ struct CorridorConfig {
     int    exit_frames = 10;       // 连续恢复帧数 -> Normal
     double max_step_m = 3.0;       // 单帧位移超过此值按"跳变/换图"处理, 不累计
     double min_dir_xy = 0.2;       // 弱方向投到地面后的最小模长, 否则沿用上一次
+    // 弱方向绝对不确定度 (m) 下限: >0 时, 除 trans_ratio 低之外还要求沿轴确实
+    // "不知道自己在哪" (sigma_axis 大) 才判退化 —— 避免墙密的小房间里 ratio 低
+    // 但绝对精度仍然很好时误入走廊模式。<=0 = 只看 ratio (旧行为)。
+    double sigma_axis_enter = 0.0;
 };
 
 struct CorridorInput {
@@ -43,6 +47,7 @@ struct CorridorInput {
     double time = 0.0;
     Eigen::Vector3d pos = Eigen::Vector3d::Zero();  // 世界系位姿 (累计位移用)
     bool   abs_anchor = false;                   // 本帧拿到绝对观测 (反光板/重定位)
+    double sigma_axis = -1.0;                    // 弱方向标准差 (m); <0 = 未计算
 };
 
 struct CorridorOutput {
@@ -65,6 +70,17 @@ public:
         m_have_prev = false;
         m_prev_pos.setZero();
         m_dir = Eigen::Vector2d(1.0, 0.0);
+        m_travel = 0.0;
+        m_since_anchor = 0.0;
+        m_deg_frames = 0;
+        m_good_frames = 0;
+    }
+
+    /// 拿到一次锚 (走廊沿轴重锁 / 大绝对修正) 但**不退出**走廊:
+    /// 只清累计量与计数, 保留当前状态 —— 仍处在退化区时不要因为一次重锁
+    /// 就重新打开写图/联合目标 (否则随后 2m 的退化段又会被自证写进去)。
+    void onAnchor() {
+        m_have_prev = false;
         m_travel = 0.0;
         m_since_anchor = 0.0;
         m_deg_frames = 0;
@@ -98,7 +114,9 @@ public:
         m_prev_pos = in.pos;
         m_have_prev = true;
 
-        const bool degenerate = in.converged && in.trans_ratio < m_cfg.ratio_enter;
+        const bool degenerate = in.converged && in.trans_ratio < m_cfg.ratio_enter &&
+                                (m_cfg.sigma_axis_enter <= 0.0 || in.sigma_axis < 0.0 ||
+                                 in.sigma_axis >= m_cfg.sigma_axis_enter);
         const bool recovered = in.converged && in.trans_ratio >= m_cfg.ratio_exit;
         out.degenerate = degenerate;
 

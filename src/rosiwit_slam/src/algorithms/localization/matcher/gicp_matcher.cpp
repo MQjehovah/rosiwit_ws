@@ -6,6 +6,7 @@
 #include <Eigen/LU>
 #include <chrono>
 #include <cstdlib>
+#include <limits>
 
 namespace rosiwit_slam {
 
@@ -324,14 +325,23 @@ bool GicpMatcher::match(const CloudType::Ptr& scan, const PoseStamped& guess,
                     if (lm > 1e-12) {
                         out.trans_ratio = std::max(0.0, lv(0) / lm);
                         out.trans_weak_dir = es_tr.eigenvectors().col(0).normalized();
-                        const double fl =
-                            std::max(1e-6, std::min(1.0, m_cfg.trans_cov_floor_ratio));
+                        // 弱方向信息量下限 (λ 不低于 λmax·fl), 防止 λ≈0 方差爆掉。
+                        // <=0 = 关闭各向异性 (λ 统一取 λmax -> 各向同性, 与旧注释一致)。
+                        const double fl = (m_cfg.trans_cov_floor_ratio > 0.0)
+                            ? std::max(1e-6, std::min(1.0, m_cfg.trans_cov_floor_ratio))
+                            : 1.0;
                         Eigen::Vector3d cv;
+                        double cv_min = std::numeric_limits<double>::max();
                         for (int i = 0; i < 3; ++i) {
                             const double li = std::max(lv(i), lm * fl);
-                            // 方差 = (残差方差/点数)/λ; 再按旧口径以 s 为方差下限
-                            cv(i) = std::max((s / static_cast<double>(obs_used)) / li, s);
+                            // 方差 = (残差方差/点数)/λ
+                            cv(i) = (s / static_cast<double>(obs_used)) / li;
+                            cv_min = std::min(cv_min, cv(i));
                         }
+                        // 以 s 为"最小方差"下限, 但**按比例**抬高所有方向,
+                        // 保留强弱方向的比值; 逐方向 max(cv_i, s) 会把二者都压到 s,
+                        // 3×3 各向异性被抹平 -> 方向性增益退化成各向同性 (2026-11-30)。
+                        if (cv_min > 0.0 && cv_min < s) cv *= (s / cv_min);
                         const Eigen::Matrix3d C =
                             es_tr.eigenvectors() * cv.asDiagonal() *
                             es_tr.eigenvectors().transpose();

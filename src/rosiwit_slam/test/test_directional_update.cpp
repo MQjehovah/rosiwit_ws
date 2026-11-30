@@ -114,3 +114,34 @@ TEST(DirectionalTransCovUpdate, ShrinksOnlyObservedDirections) {
     // 旋转块不动
     EXPECT_NEAR(Pn(0), 0.5, 1e-12);
 }
+
+// 斜特征基 + 各向异性 P: 后验方差必须用"投影到该特征方向的先验方差"。
+// 旧实现误用 P(3+i), 45° 时会把结果算成 4.75 (正确 3.85)。
+TEST(DirectionalTransCovUpdate, RotatedBasisUsesProjectedPriorVariance) {
+    const double a = M_PI / 4.0;
+    Eigen::Matrix3d V;
+    V << std::cos(a), -std::sin(a), 0.0,
+         std::sin(a),  std::cos(a), 0.0,
+         0.0,          0.0,         1.0;
+    const auto P = makeP(0.5, 10.0, 1.0, 1.0);
+    const Eigen::Vector3d gain(0.1, 0.5, 0.5);
+    const auto Pn = directionalTransCovUpdate(P, gain, V, 0.02);
+    // q0=q1=(10+1)/2=5.5 -> 后验 4.95 / 2.75 -> 世界轴 3.85。
+    EXPECT_NEAR(Pn(3), 3.85, 1e-9);
+    EXPECT_NEAR(Pn(4), 3.85, 1e-9);
+    EXPECT_NEAR(Pn(5), 0.5, 1e-9);
+}
+
+// 方差下限要保留各向异性比例, 不能把强弱方向一起抬到 floor。
+TEST(DirectionalTransUpdate, FloorPreservesAnisotropy) {
+    const auto P = makeP(0.5, 1.0, 1.0, 1.0);
+    Eigen::Matrix3d R = Eigen::Matrix3d::Zero();
+    R(0, 0) = 1e-6;
+    R(1, 1) = 1e-6;
+    R(2, 2) = 0.01;   // 强各向异性
+    const auto r = directionalTransUpdate(Eigen::Vector3d(1, 1, 1), P, R, 0.6, 0.02, false);
+    ASSERT_TRUE(r.ok);
+    // 只抬最小方差: 弱方向仍应比地板大一个数量级以上。
+    EXPECT_GT(r.eigvals.maxCoeff(), 10.0 * r.eigvals.minCoeff());
+    EXPECT_NEAR(r.eigvals.minCoeff(), 0.02, 1e-9);
+}

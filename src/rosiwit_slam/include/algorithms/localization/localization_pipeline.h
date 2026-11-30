@@ -249,8 +249,11 @@ private:
     double m_last_corridor_submit_travel = 0.0;
     void tryApplyCorridorRelock(double now);
     void maybeSubmitCorridorRelock(const CloudType::Ptr& scan, double now);
-    /// 重锚到给定位姿 (走廊重锁 / 大绝对修正共用): 重置先验/融合/子图/监控,
-    /// 并把走廊累计量清零 (算一次锚)。tag 用于日志。
+    /// 重置走廊状态机 + relock 提交节流 (换图 / 位姿注入 / 绝对重锚时调用)。
+    void resetCorridorState();
+    /// 重锚到给定位姿 (走廊重锁 / 大绝对修正共用): 重置先验/融合/子图/平滑器/
+    /// 多假设。走廊状态不由这里改: 沿轴重锁调用 onAnchor() 保留走廊, 绝对重锚
+    /// 调用 resetCorridorState() 完整重置。tag 用于日志。
     void adoptPoseRelock(const PoseStamped& pose, const char* tag);
 
     // 雷达 -> IMU 外参 (ROS1 override YAML 顶层的 r_il/t_il)。

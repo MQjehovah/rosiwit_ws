@@ -420,16 +420,20 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
         }
     }
     // ---- 协方差更新 ----
-    if (use_dir) {
-        for (int i = 0; i < 3; ++i) {
-            m_P(i) = (1.0 - gain(i)) * m_P(i) + m_cfg.rot_cov_floor;
-        }
-        // 平移块按方向性增益收缩 (对角近似, 见 directional_update.h)
-        m_P = directionalTransCovUpdate(m_P, dres.gain, dres.eigvecs, m_cfg.trans_cov_floor);
-    } else {
-        for (int i = 0; i < 6; ++i) {
-            m_P(i) = (1.0 - gain(i)) * m_P(i);
-            m_P(i) += (i < 3 ? m_cfg.rot_cov_floor : m_cfg.trans_cov_floor);
+    // 原地旋转帧 (in_place): 平移修正已被置零, 这里也不能收缩平移协方差 ——
+    // 否则"没做平移观测"却降低了不确定度, 下一帧匹配增益被高估。
+    for (int i = 0; i < 3; ++i) {
+        m_P(i) = (1.0 - gain(i)) * m_P(i) + m_cfg.rot_cov_floor;
+    }
+    if (!in_place) {
+        if (use_dir) {
+            // 平移块按方向性增益收缩 (对角近似, 见 directional_update.h)
+            m_P = directionalTransCovUpdate(m_P, dres.gain, dres.eigvecs,
+                                            m_cfg.trans_cov_floor);
+        } else {
+            for (int i = 3; i < 6; ++i) {
+                m_P(i) = (1.0 - gain(i)) * m_P(i) + m_cfg.trans_cov_floor;
+            }
         }
     }
     m_time = pose.time;

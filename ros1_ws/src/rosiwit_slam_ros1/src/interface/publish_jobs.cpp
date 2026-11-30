@@ -211,7 +211,7 @@ void Ros1SlamInterface::buildGlobalMapMessage() {
 }
 
 // /slam/debug/overlay_map: 统一工作图 (intensity=**当前** w, 含本会话新提交的持久度)。
-// 触发 = 首次进定位模式 + revision 变化, 限频 1min (见 startPub)。
+// 触发 = 首次进定位模式 + 固定 60s 兜底重发 (见 startPub)。
 // 2026-11-30: 核心侧直接产出 0.3m 的轻量云 (x/y/z/intensity=当前 w, 16 B/点),
 //   这里不再拷整图、不再本地 VoxelGrid。buffer 复用, 稳态下每次发布只剩序列化那一份。
 void Ros1SlamInterface::buildOverlayMapMessage() {
