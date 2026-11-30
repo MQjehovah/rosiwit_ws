@@ -755,6 +755,10 @@ localization:
     window: 0.5               # 观测有效窗口(s)
     alpha: 0.5                # 融合权重
     max_trans: 2.0            # 创新门限(m)
+    # 方向性采纳 (2026-11-30): 只跟随 σ<=sigma_max 的平移方向; 大修正直接重锚。
+    sigma_max: 0.4            # 平移方向采纳上限 (m)
+    yaw_sigma_max: 0.10       # yaw 采纳上限 (rad)
+    reset_trans: 0.5          # 修正量超过此值: 完整重锚 (reset 先验/融合/子图)
     max_yaw_deg: 30.0
 
   # ---- 地图维护 (map_maintainer: overlay) —— 非破坏性: 原图冻结, 变化存为叠加层 ----

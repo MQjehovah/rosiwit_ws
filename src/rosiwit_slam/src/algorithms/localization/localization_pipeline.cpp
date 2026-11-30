@@ -627,6 +627,9 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         m_abs_cfg.alpha     = getv<double>(abc, "alpha", m_abs_cfg.alpha);
         m_abs_cfg.max_trans = getv<double>(abc, "max_trans", m_abs_cfg.max_trans);
         m_abs_cfg.max_yaw_deg = getv<double>(abc, "max_yaw_deg", m_abs_cfg.max_yaw_deg);
+        m_abs_cfg.sigma_max = getv<double>(abc, "sigma_max", m_abs_cfg.sigma_max);
+        m_abs_cfg.yaw_sigma_max = getv<double>(abc, "yaw_sigma_max", m_abs_cfg.yaw_sigma_max);
+        m_abs_cfg.reset_trans = getv<double>(abc, "reset_trans", m_abs_cfg.reset_trans);
     }
     m_store_name = getv<std::string>(loc, "map_store", m_store_name);
     m_store_leaf = getv<double>(loc, "map_store_leaf", m_store_leaf);
@@ -2758,10 +2761,18 @@ void LocalizationPipeline::tryApplyCorridorRelock(double now) {
     np.time = now;
     np.trans = r.R_corr * m_pose.trans + r.t_corr;
     np.rot = Eigen::Quaterniond(r.R_corr * m_pose.rot).normalized().toRotationMatrix();
+    adoptPoseRelock(np, "corridor-relock");
+    diag::log('I', "LocPipeline",
+              "corridor relock applied: offset=" + std::to_string(r.offset_along) +
+                  " yaw=" + std::to_string(r.yaw_deg) +
+                  " fit=" + std::to_string(r.fitness_refined));
+}
+
+void LocalizationPipeline::adoptPoseRelock(const PoseStamped& pose, const char* tag) {
+    // 重锚公共路径 (走廊沿轴重锁 / 大绝对修正): 位姿与它依赖的所有状态一起换掉。
     m_out_lim_bypass = true;
-    m_pose = np;
-    m_pose.time = now;
-    m_last_accepted = np;
+    m_pose = pose;
+    m_last_accepted = pose;
     m_have_last_accepted = true;
     m_coast_count = 0;
     m_escape_cnt = 0;
@@ -2790,9 +2801,9 @@ void LocalizationPipeline::tryApplyCorridorRelock(double now) {
     m_healthy_streak = 0;
     m_unhealthy_streak = 0;
     diag::log('I', "LocPipeline",
-              "corridor relock applied: offset=" + std::to_string(r.offset_along) +
-                  " yaw=" + std::to_string(r.yaw_deg) +
-                  " fit=" + std::to_string(r.fitness_refined));
+              std::string("adopt relock (") + tag + ") pos=(" +
+                  std::to_string(m_pose.trans.x()) + "," + std::to_string(m_pose.trans.y()) +
+                  ")");
 }
 
 void LocalizationPipeline::maybeSubmitCorridorRelock(const CloudType::Ptr& scan, double now) {
@@ -3966,21 +3977,54 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     }
 
     out_pose.time = f.end_time;
-    // L19 绝对约束融合 (门控互补): 新鲜且创新在门限内才采纳
+    // L19 绝对约束 (2026-11-30): 按协方差的主方向采纳 —— 只跟随可信方向。
+    // 反光板/2D 约束常各向异性 (同一横截面的反光板: 横向准、沿视线方向弱),
+    // 各向同性混合会把沿廊位置一起拽偏; 修正量大时直接重锚, 而不是"慢慢混"。
     if (m_abs_cfg.enabled && m_has_abs &&
         std::fabs(f.end_time - m_abs_time) < m_abs_cfg.window) {
-        const V3D dt = m_abs_pose.trans - out_pose.trans;
-        Eigen::Quaterniond qe(Eigen::Quaterniond(out_pose.rot).conjugate() *
-                              Eigen::Quaterniond(m_abs_pose.rot));
-        const double dyaw_deg = std::fabs(2.0 * std::atan2(qe.vec().norm(), std::fabs(qe.w()))) * 57.2957795;
-        if (dt.norm() <= m_abs_cfg.max_trans && dyaw_deg <= m_abs_cfg.max_yaw_deg) {
-            const double a = m_abs_cfg.alpha;
-            out_pose.trans = (1.0 - a) * out_pose.trans + a * m_abs_pose.trans;
-            Eigen::Quaterniond q_cur(out_pose.rot);
-            out_pose.rot = q_cur.slerp(a, Eigen::Quaterniond(m_abs_pose.rot).normalized())
-                               .normalized().toRotationMatrix();
+        const Eigen::Vector3d e = m_abs_pose.trans - out_pose.trans;
+        Eigen::Matrix3d C = m_abs_cov.block<3, 3>(3, 3);
+        if (!C.allFinite() || C.cwiseAbs().maxCoeff() < 1e-12) {
+            C = Eigen::Matrix3d::Identity() * 0.01;
         }
-        m_has_abs = false;   // 一次性消费
+        Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es(0.5 * (C + C.transpose()));
+        Eigen::Vector3d d = Eigen::Vector3d::Zero();
+        if (es.info() == Eigen::Success) {
+            const Eigen::Vector3d e_hat = es.eigenvectors().transpose() * e;
+            Eigen::Vector3d g = Eigen::Vector3d::Zero();
+            for (int i = 0; i < 3; ++i) {
+                const double sigma = std::sqrt(std::max(0.0, es.eigenvalues()(i)));
+                if (sigma <= m_abs_cfg.sigma_max) {
+                    g(i) = m_abs_cfg.alpha *
+                           std::max(0.5, 1.0 - 0.5 * sigma /
+                                              std::max(1e-6, m_abs_cfg.sigma_max));
+                }
+            }
+            d = es.eigenvectors() * (g.asDiagonal() * e_hat);
+        }
+        const double yaw_sigma = std::sqrt(std::max(0.0, m_abs_cov(2, 2)));
+        Eigen::Quaterniond q_cur(out_pose.rot);
+        const Eigen::Quaterniond q_abs(Eigen::Quaterniond(m_abs_pose.rot).normalized());
+        const Eigen::Quaterniond qe(q_cur.conjugate() * q_abs);
+        const double dyaw_deg =
+            std::fabs(2.0 * std::atan2(qe.vec().norm(), std::fabs(qe.w()))) * 57.2957795;
+        if (dyaw_deg <= m_abs_cfg.max_yaw_deg) {
+            if (d.norm() > m_abs_cfg.reset_trans) {
+                // 大修正: 完整重锚, 避免"这一帧混合、下一帧被先验拉回"。
+                PoseStamped np = m_abs_pose;
+                np.time = f.end_time;
+                adoptPoseRelock(np, "absolute");
+                out_pose = m_pose;
+            } else {
+                out_pose.trans += d;
+                if (yaw_sigma <= m_abs_cfg.yaw_sigma_max) {
+                    out_pose.rot =
+                        q_cur.slerp(m_abs_cfg.alpha, q_abs).normalized().toRotationMatrix();
+                }
+            }
+        }
+        m_has_abs = false;    // 一次性消费
+        m_corridor.reset();   // 绝对锚: 沿轴累计清零
     }
     // ★YawTransProbe (2026-11-26 现场): 静止时 yaw 自转的链路定位 —— 分辨
     //   "匹配解在转" 还是 "后处理把输出拉走"。 1.5Hz, 仅 LocProbe。
@@ -5182,8 +5226,8 @@ void LocalizationPipeline::onAbsolute(const PoseStamped& pose,
                                       const Eigen::Matrix<double, 6, 6>& cov) {
     std::lock_guard<std::mutex> lk(m_state_mu);
     if (!m_abs_cfg.enabled) return;
-    (void)cov;   // 门控互补融合暂只用位姿; 协方差供后续因子图
     m_abs_pose = pose;
+    m_abs_cov = cov;
     m_abs_time = pose.time;
     m_has_abs = true;
 }

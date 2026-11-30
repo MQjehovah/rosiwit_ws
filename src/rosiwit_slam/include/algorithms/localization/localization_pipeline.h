@@ -248,6 +248,9 @@ private:
     double m_last_corridor_submit_travel = 0.0;
     void tryApplyCorridorRelock(double now);
     void maybeSubmitCorridorRelock(const CloudType::Ptr& scan, double now);
+    /// 重锚到给定位姿 (走廊重锁 / 大绝对修正共用): 重置先验/融合/子图/监控,
+    /// 并把走廊累计量清零 (算一次锚)。tag 用于日志。
+    void adoptPoseRelock(const PoseStamped& pose, const char* tag);
 
     // 雷达 -> IMU 外参 (ROS1 override YAML 顶层的 r_il/t_il)。
     // 建图前端在内部做了这个变换, 定位路径没有; 实机雷达前倾 43 度时,
@@ -579,6 +582,7 @@ private:
     // L19 绝对约束融合
     AbsoluteConfig m_abs_cfg;
     PoseStamped m_abs_pose;
+    Eigen::Matrix<double, 6, 6> m_abs_cov = Eigen::Matrix<double, 6, 6>::Identity();
     double m_abs_time = -1.0;
     bool m_has_abs = false;
 

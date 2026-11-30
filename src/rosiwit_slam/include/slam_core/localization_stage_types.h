@@ -522,6 +522,12 @@ struct AbsoluteConfig {
     double alpha = 0.5;          // 融合权重 (0~1; 有平滑器时由平滑器统一)
     double max_trans = 2.0;      // 创新门限: 平移超此丢弃(m)
     double max_yaw_deg = 30.0;   // 创新门限: 航向超此丢弃(deg)
+    // 方向性采纳 (2026-11-30 长走廊/反光板): 绝对观测的协方差可能各向异性
+    // (同一横截面的反光板: 横向很准, 沿视线方向很弱)。只跟随 σ<=sigma_max 的方向,
+    // 弱方向交给其它源 —— 否则一次绝对观测会把沿廊位置也拽过去。
+    double sigma_max = 0.4;      // 平移方向采纳上限 (m)
+    double yaw_sigma_max = 0.10; // yaw 采纳上限 (rad ≈ 5.7°)
+    double reset_trans = 0.5;    // 修正量超过此值: 完整重锚 (reset 先验/融合/子图)
 };
 
 // ==================== 地图维护 (map_maintainer) ====================

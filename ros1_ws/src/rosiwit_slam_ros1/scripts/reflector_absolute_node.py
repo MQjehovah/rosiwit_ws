@@ -58,8 +58,9 @@ class ReflectorNode(object):
         self.max_pts = int(p.get('cluster_max_pts', 300))
         self.min_reflectors = int(p.get('min_reflectors', 2))
         self.residual_max = float(p.get('residual_max', 0.20))
-        self.cov_xy = float(p.get('cov_xy', 0.05))
-        self.cov_yaw = float(p.get('cov_yaw', 0.03))
+        self.sigma_xy = float(p.get('sigma_xy', 0.05))       # 横向 (垂直视线) 标准差 m
+        self.sigma_range = float(p.get('sigma_range', 0.15)) # 沿视线 (距离) 标准差 m
+        self.sigma_yaw = float(p.get('sigma_yaw', 0.02))     # yaw 标准差 rad
         self.pose_timeout = float(p.get('pose_timeout', 1.0))
 
         # ---- lidar -> base_footprint 静态外参 (URDF: base_link->lidar + base_footprint z=0.07) ----
@@ -180,11 +181,14 @@ class ReflectorNode(object):
         return rx, ry, yaw, math.sqrt(res / max(1, n))
 
     def match(self, det_map):
-        """穷举关联, 返回把**检测点对齐到已知点**的最优 C (rx, ry, yaw, rms) 或 None
+        """穷举关联, 返回把**检测点对齐到已知点**的最优 C (rx, ry, yaw, rms, bearing) 或 None
 
         方向约定: 检测点是用"当前位姿"搬到 map 系的, 带着当前位姿的误差 E;
-        C = E^-1, 所以绝对位姿 = C ∘ 当前位姿。"""
+        C = E^-1, 所以绝对位姿 = C ∘ 当前位姿。
+        bearing: 估计位姿 (rx,ry) 到匹配反光板均值的视线方向 (map 系) —— 该方向
+        靠距离约束, 比横向弱, 用于输出各向异性协方差。"""
         best, nk = None, len(self.known)
+        best_pts = None
         for r in range(self.min_reflectors, min(len(det_map), nk) + 1):
             for kc in itertools.combinations(range(nk), r):
                 for dc in itertools.combinations(range(len(det_map)), r):
@@ -194,9 +198,17 @@ class ReflectorNode(object):
                         x, y, yaw, res = self.solve(dd, kk)
                         if best is None or res < best[3]:
                             best = (x, y, yaw, res)
+                            best_pts = kk
         if best is None or best[3] > self.residual_max:
             return None
-        return best
+        x, y, yaw, res = best
+        bearing = 0.0
+        if best_pts:
+            mx = sum(p[0] for p in best_pts) / len(best_pts)
+            my = sum(p[1] for p in best_pts) / len(best_pts)
+            if math.hypot(mx - x, my - y) > 1e-3:
+                bearing = math.atan2(my - y, mx - x)
+        return (x, y, yaw, res, bearing)
 
     # ---------- 主回调 ----------
     def cloud_cb(self, msg):
@@ -217,16 +229,16 @@ class ReflectorNode(object):
         m = self.match(det_map)
         if m is None:
             return
-        rx, ry, yaw_c, rms = m
+        rx, ry, yaw_c, rms, bearing = m
         # 绝对位姿 = C ∘ 当前位姿
         c, s = math.cos(yaw_c), math.sin(yaw_c)
         px, py, pyaw, _ = self.pose
         out_x = c * px - s * py + rx
         out_y = s * px + c * py + ry
         out_yaw = pyaw + yaw_c
-        self.publish(out_x, out_y, out_yaw, msg.header.stamp, rms)
+        self.publish(out_x, out_y, out_yaw, msg.header.stamp, rms, bearing)
 
-    def publish(self, x, y, yaw, stamp, rms):
+    def publish(self, x, y, yaw, stamp, rms, bearing=0.0):
         m = PoseWithCovarianceStamped()
         m.header.stamp = stamp
         m.header.frame_id = self.frame
@@ -236,8 +248,16 @@ class ReflectorNode(object):
         m.pose.pose.orientation.z = math.sin(yaw / 2.0)
         m.pose.pose.orientation.w = math.cos(yaw / 2.0)
         cov = 36 * [0.0]
-        cov[0] = cov[7] = self.cov_xy
-        cov[35] = self.cov_yaw
+        # 各向异性 (2026-11-30): 视线方向 (bearing) 靠距离约束, 比横向弱。
+        # 融合层只跟随 σ<=sigma_max 的方向, 所以这里把弱方向如实标出来,
+        # 避免一次绝对观测把沿廊位置也拽过去。
+        var_strong = self.sigma_xy * self.sigma_xy
+        var_weak = self.sigma_range * self.sigma_range
+        cb, sb = math.cos(bearing), math.sin(bearing)
+        cov[0] = var_strong * sb * sb + var_weak * cb * cb
+        cov[7] = var_strong * cb * cb + var_weak * sb * sb
+        cov[1] = cov[6] = (var_weak - var_strong) * cb * sb
+        cov[35] = self.sigma_yaw * self.sigma_yaw
         m.pose.covariance = cov
         self.pub.publish(m)
         rospy.loginfo_throttle(2.0, '[reflector] absolute x=%.3f y=%.3f yaw=%.1fdeg rms=%.3fm',
