@@ -220,7 +220,17 @@ void Ros1SlamInterface::buildOverlayMapMessage() {
     constexpr float kOverlayLeaf = 0.3f;   // 与改造前的发布密度一致
     if (!overlay_xi_buf_) overlay_xi_buf_.reset(new pcl::PointCloud<pcl::PointXYZI>());
     if (!engine_.getWorkingMapCloudXI(*overlay_xi_buf_, kOverlayLeaf) ||
-        overlay_xi_buf_->empty()) return;
+        overlay_xi_buf_->empty()) {
+        static ros::WallTime last_warn;
+        const ros::WallTime now_w = ros::WallTime::now();
+        if (last_warn.isZero() || (now_w - last_warn).toSec() > 10.0) {
+            last_warn = now_w;
+            std::cerr << "[overlay_map] empty working map (skip publish)" << std::endl;
+        }
+        // 空也计一次"尝试", 否则 10Hz 定时器会每帧重排 (2.5M 点遍历) -> CPU 抖动
+        overlay_map_last_pub_wall_.store(now_w.toSec());
+        return;
+    }
     {
         sensor_msgs::PointCloud2 msg;
         pcl::toROSMsg(*overlay_xi_buf_, msg);
@@ -228,8 +238,6 @@ void Ros1SlamInterface::buildOverlayMapMessage() {
         msg.header.stamp = ros::Time::now();
         overlay_map_puber_.publish(msg);
     }
-    overlay_map_last_rev_.store(engine_.workingMapRevision());
-    overlay_map_have_rev_.store(true);
     overlay_map_last_pub_wall_.store(ros::WallTime::now().toSec());
     } catch (const std::exception& e) {
         std::cerr << "[overlay_map] publish FAILED: " << e.what() << std::endl;
