@@ -187,15 +187,20 @@ void Ros1SlamInterface::buildGlobalMapMessage() {
     try {
     // 复用缓冲: 整图直接拷进 global_map_buf_, VoxelGrid 直接吃它, 不再经过
     // PointVec 中转 + CloudType 二次拷贝 + makeShared 三次拷贝 (2026-11-29)。
+    // ★2026-11-30 内存: 与 /slam/debug/overlay_map 共用**同一份**降采样缓冲 map_ds_
+    //   (两份整图 DS 在 259 万点上就是 2x124 MB)。两个发布任务都在 pool 线程上,
+    //   用 map_pub_mu_ 串行化 —— 之前只有 overlay 那条加锁, 这里补上 (顺带修了
+    //   global_map_buf_ 的并发读写)。
+    std::lock_guard<std::mutex> pub_lk(map_pub_mu_);
     if (!global_map_buf_) global_map_buf_.reset(new CloudType());
-    if (!global_map_ds_) global_map_ds_.reset(new CloudType());
+    if (!map_ds_) map_ds_.reset(new CloudType());
     if (!engine_.getGlobalMap(*global_map_buf_) || global_map_buf_->empty()) return;
     pcl::VoxelGrid<PointType> vg;
     vg.setLeafSize(0.3f, 0.3f, 0.3f);
     vg.setInputCloud(global_map_buf_);
-    vg.filter(*global_map_ds_);
-    ensureCloudDims(*global_map_ds_);
-    point_map_puber_.publish(toPointCloud2(*global_map_ds_, kMapFrame, ros::Time::now()));
+    vg.filter(*map_ds_);
+    ensureCloudDims(*map_ds_);
+    point_map_puber_.publish(toPointCloud2(*map_ds_, kMapFrame, ros::Time::now()));
     debug_map_published_.store(true);   // 只有真正发出去才算完成, 失败留给 startPub 重试
     } catch (const std::exception& e) {
         std::cerr << "[global_map] publish FAILED: " << e.what() << std::endl;
@@ -212,14 +217,14 @@ void Ros1SlamInterface::buildOverlayMapMessage() {
     // 两个发布任务都跑在 pool 线程上, 用一把锁串行化 (各自 busy 标志只防同类重入)。
     std::lock_guard<std::mutex> pub_lk(map_pub_mu_);
     if (!global_map_buf_) global_map_buf_.reset(new CloudType());
-    if (!overlay_map_ds_) overlay_map_ds_.reset(new CloudType());
+    if (!map_ds_) map_ds_.reset(new CloudType());
     if (!engine_.getWorkingMapCloud(*global_map_buf_) || global_map_buf_->empty()) return;
     pcl::VoxelGrid<PointType> vg;
     vg.setLeafSize(0.3f, 0.3f, 0.3f);
     vg.setInputCloud(global_map_buf_);
-    vg.filter(*overlay_map_ds_);
-    ensureCloudDims(*overlay_map_ds_);
-    overlay_map_puber_.publish(toPointCloud2(*overlay_map_ds_, kMapFrame, ros::Time::now()));
+    vg.filter(*map_ds_);
+    ensureCloudDims(*map_ds_);
+    overlay_map_puber_.publish(toPointCloud2(*map_ds_, kMapFrame, ros::Time::now()));
     overlay_map_last_rev_.store(engine_.workingMapRevision());
     overlay_map_have_rev_.store(true);
     overlay_map_last_pub_wall_.store(ros::WallTime::now().toSec());

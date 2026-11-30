@@ -74,7 +74,6 @@ void OverlayMapMaintainer::setBaseMap(const std::string& map_path, const MapMode
     if (m_base_model) m_base_model->syncMeta();   // 不变式: points 与 meta 等长
     m_base.reset();
     m_has_base = false;
-    m_base_voxels.clear();
     m_base_indexed = false;
     m_dead_base.clear();
     m_dead_dirty = true;        // 换图: 函数末尾发布一份空快照
@@ -634,14 +633,9 @@ void OverlayMapMaintainer::ensureBaseIndex() {
     }
     if (!m_base || m_base->empty()) return;
     m_has_base = true;
-    m_base_voxels.clear();
-    m_base_voxels.reserve(m_base->size());
-    for (const auto& p : m_base->points) {
-        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
-        m_base_voxels.insert(voxelKey(static_cast<int>(std::floor(p.x / m_voxel)),
-                                      static_cast<int>(std::floor(p.y / m_voxel)),
-                                      static_cast<int>(std::floor(p.z / m_voxel))));
-    }
+    // ★2026-11-30 内存: 不再单独维护 m_base_voxels (259 万条 = 79 MB)。
+    //   "是否底图体素"在账本里本来就记着 (PersistencyVoxel::from_base),
+    //   判死的底图体素被 erase 后 key 留在 m_dead_base —— 见 isBaseVoxel()。
 }
 
 // 新结构沉淀: 与 fitness 解耦.
@@ -691,7 +685,7 @@ void OverlayMapMaintainer::collectNovel(const PoseStamped& pose, const CloudType
         auto sit = m_voxel_seen.find(vk);
         if (sit != m_voxel_seen.end()) { sit->second = m_frame; ++m_dbg_seen; continue; }  // 已沉淀: 刷新存活
         if (novel.find(vk) != novel.end()) continue;                         // 同帧同体素只留一个点
-        if (m_base_voxels.count(vk)) { ++m_dbg_base; continue; }   // 底图同一体素已有观测: 不是新结构
+        if (isBaseVoxel(vk)) { ++m_dbg_base; continue; }   // 底图同一体素已有观测: 不是新结构
         PointType q;
         q.x = static_cast<float>(w.x());
         q.y = static_cast<float>(w.y());
@@ -1067,8 +1061,16 @@ void OverlayMapMaintainer::annotateBaseWeightsRange(MapModel& model, size_t begi
     }
 }
 
-// 内存归因 (诊断, 2026-11-30): 账本与索引的实际条目数 + 估算占用。
-// 用法: 通过 /slam/debug/loc_stats 的 "mem" 字段读出, 不需要额外通道。
+// 该体素是否属于底图 (collectNovel 用来排除"底图已有的结构")。
+// 替代原 m_base_voxels 集合 (2026-11-30, -79 MB): 底图体素在账本里 from_base=true;
+// 判死的底图体素已被 applyFreeVotes erase, 但 key 仍留在 m_dead_base —— 两者都算底图。
+bool OverlayMapMaintainer::isBaseVoxel(int64_t vk) const {
+    auto it = m_persistency.find(vk);
+    if (it != m_persistency.end() && it->second.from_base) return true;
+    return m_dead_base.count(vk) != 0;
+}
+
+// 内存归因 (诊断, 2026-11-30): 账本与索引的实际条目数 + 估算占用。// 用法: 通过 /slam/debug/loc_stats 的 "mem" 字段读出, 不需要额外通道。
 // 估算按"条目数 x 单条开销(含 unordered_map 节点与桶数组摊分)"，只求量级正确。
 std::string OverlayMapMaintainer::memStatsJson() const {
     std::lock_guard<std::recursive_mutex> lk(m_mu);
@@ -1083,8 +1085,6 @@ std::string OverlayMapMaintainer::memStatsJson() const {
        << ",\"ledger_mb\":" << static_cast<double>(m_persistency.size() * (sizeof(PersistencyVoxel) + 12)) / MB
        << ",\"occ\":" << m_occ.size()
        << ",\"occ_mb\":" << static_cast<double>(m_occ.size() * (sizeof(int64_t) + sizeof(std::array<uint64_t, 8>) + 12)) / MB
-       << ",\"base_voxels\":" << m_base_voxels.size()
-       << ",\"base_voxels_mb\":" << static_cast<double>(m_base_voxels.size() * 32) / MB
        << ",\"voxel_seen\":" << m_voxel_seen.size()
        << ",\"voxel_seen_mb\":" << static_cast<double>(m_voxel_seen.size() * 28) / MB
        << ",\"dead_base\":" << m_dead_base.size()

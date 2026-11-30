@@ -366,11 +366,11 @@ private:
     ros::Publisher point_map_puber_;          // global_map        PointCloud2  1  latch
     // 整图发布复用缓冲 (2026-11-29): 原来每次发布要 3 份整图临时拷贝 (PointVec ->
     // CloudType -> makeShared), 2.6M 点约 370 MB churn, 是 glibc arena 膨胀的主因。
-    // 这两个缓冲只在发布 worker 上访问 (AuxJobGuard 串行化), 不需要加锁。
+    // 2026-11-30: 两份降采样缓冲 (global_map_ds_ / overlay_map_ds_) 合成一份 map_ds_ ——
+    //   两条发布都在 pool 线程上, 由 map_pub_mu_ 串行化, 同一时刻只有一条在用。
+    //   2.6M 点的整图 DS 一份就是 124 MB, 合并省掉的正是这个。
     rosiwit_slam::CloudType::Ptr global_map_buf_;
-    rosiwit_slam::CloudType::Ptr global_map_ds_;
-    rosiwit_slam::CloudType::Ptr overlay_map_buf_;
-    rosiwit_slam::CloudType::Ptr overlay_map_ds_;
+    rosiwit_slam::CloudType::Ptr map_ds_;      // 降采样后要发的图 (/global_map 与 debug 共用)
     std::mutex map_pub_mu_;   // /global_map 与 /slam/debug/overlay_map 共用整图缓冲
     ros::Publisher grip_map_puber_;
     ros::Publisher overlay_map_puber_;        // debug/overlay_map  地图自更新叠加层 (latched, 1Hz)

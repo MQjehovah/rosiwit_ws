@@ -166,6 +166,8 @@ private:
     void rebuildCells();
     /// 懒建底图索引(降采样点云 + KD树 + 体素粗筛表)
     void ensureBaseIndex();
+    /// 该体素是否属于底图 (替代原 m_base_voxels 集合, 见 .cpp 说明)
+    bool isBaseVoxel(int64_t vk) const;
     /// 新结构沉淀: 与 fitness 解耦, 只看"离底图 > delta_min" + 计票单位 + 最小簇
     void collectNovel(const PoseStamped& pose, const CloudType::Ptr& body);
     void flushBuffer();
