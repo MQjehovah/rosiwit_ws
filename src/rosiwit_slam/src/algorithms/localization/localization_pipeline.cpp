@@ -180,6 +180,7 @@ bool LocalizationPipeline::init(const std::string& config_path) {
             m_fusion_cfg.max_correction_trans    = getv<double>(fc, "max_correction_trans", m_fusion_cfg.max_correction_trans);
             m_fusion_cfg.max_correction_rot_deg  = getv<double>(fc, "max_correction_rot_deg", m_fusion_cfg.max_correction_rot_deg);
             m_fusion_cfg.trans_cov_floor         = getv<double>(fc, "trans_cov_floor", m_fusion_cfg.trans_cov_floor);
+        m_fusion_cfg.trans_update_mode       = getv<int>(fc, "trans_update_mode", m_fusion_cfg.trans_update_mode);
             m_fusion_cfg.rot_cov_floor           = getv<double>(fc, "rot_cov_floor", m_fusion_cfg.rot_cov_floor);
             m_fusion_cfg.process_trans           = getv<double>(fc, "process_trans", m_fusion_cfg.process_trans);
             m_fusion_cfg.process_rot             = getv<double>(fc, "process_rot", m_fusion_cfg.process_rot);
@@ -404,6 +405,21 @@ bool LocalizationPipeline::init(const std::string& config_path) {
         m_global_cfg.grid_yaw_step_deg  = getv<double>(gc, "grid_recovery_yaw_step_deg", m_global_cfg.grid_yaw_step_deg);
         m_global_cfg.grid_candidates    = getv<int>(gc, "grid_recovery_candidates", m_global_cfg.grid_candidates);
         m_global_cfg.grid_min_score     = getv<double>(gc, "grid_recovery_min_score", m_global_cfg.grid_min_score);
+        // ---- 长走廊模式 (2026-11-30): 只观察 + 禁写图; 搜索在后台 worker (Step 3) ----
+        {
+            CorridorConfig ccfg;
+            if (auto cc = loc["corridor"]) {
+                ccfg.enabled          = getv<bool>(cc, "enabled", ccfg.enabled);
+                ccfg.ratio_enter      = getv<double>(cc, "ratio_enter", ccfg.ratio_enter);
+                ccfg.suspect_frames   = getv<int>(cc, "suspect_frames", ccfg.suspect_frames);
+                ccfg.enter_travel_m   = getv<double>(cc, "enter_travel_m", ccfg.enter_travel_m);
+                ccfg.ratio_exit       = getv<double>(cc, "ratio_exit", ccfg.ratio_exit);
+                ccfg.exit_frames      = getv<int>(cc, "exit_frames", ccfg.exit_frames);
+                ccfg.max_step_m       = getv<double>(cc, "max_step_m", ccfg.max_step_m);
+                m_corridor_block_write = getv<bool>(cc, "block_map_write", m_corridor_block_write);
+            }
+            m_corridor.configure(ccfg);
+        }
         m_global_cfg.voxel_resolution   = getv<double>(gc, "voxel_resolution", m_global_cfg.voxel_resolution);
         m_global_cfg.icp_max_corr_dist  = getv<double>(gc, "icp_max_corr_dist", m_global_cfg.icp_max_corr_dist);
         m_global_cfg.icp_fitness_thresh = getv<double>(gc, "icp_fitness_thresh", m_global_cfg.icp_fitness_thresh);
@@ -1712,6 +1728,8 @@ void LocalizationPipeline::setMapData(const MapData& data) {
     }
     m_has_cached_target = false;
     resetSessionMap();
+    m_corridor.reset();                    // 换图: 走廊累计量/状态清零
+    m_corridor_out = CorridorOutput{};
     m_map_path = data.meta.map_id;
     ++m_global_generation;
     {
@@ -2489,7 +2507,8 @@ CloudType::Ptr LocalizationPipeline::buildAnchoredTarget(const PoseStamped& pose
     return target;
 }
 
-bool LocalizationPipeline::tryBoundedRecovery(const CloudType::Ptr& scan) {
+bool LocalizationPipeline::tryBoundedRecovery(const CloudType::Ptr& scan, double radius_override,
+                                              double yaw_limit_deg, double bar_override) {
     // 出口重锁: 在推算位姿附近做有界局部多起点配准(优于全局检索; 叠加层帮助在新货环境重锁)
     if (!m_local_map || !m_matcher) return false;
     CloudType::Ptr target;
@@ -2514,15 +2533,19 @@ bool LocalizationPipeline::tryBoundedRecovery(const CloudType::Ptr& scan) {
     //   跑不完, 且搜不到 2~3m 级的位姿误差 —— 实机"判丢后永远恢复不了"的根因。
     //   接受线 = global.relocation_fitness (与二阶段全局重定位同一条线)。
     const auto t0 = std::chrono::steady_clock::now();
-    const double bar = m_global_cfg.relocation_fitness;
+    const double bar = (bar_override > 0.0) ? bar_override : m_global_cfg.relocation_fitness;
     PoseStamped best;
     double best_fit = -1.0;
     bool found = false;
 
-    const double R = std::max(1.0, m_global_cfg.grid_radius);
+    const double R = (radius_override > 0.0) ? radius_override
+                                             : std::max(1.0, m_global_cfg.grid_radius);
     const double cell = std::max(0.1, m_global_cfg.grid_cell);
     const double step_xy = std::max(0.1, m_global_cfg.grid_step_xy);
     const double yaw_step = std::max(1.0, m_global_cfg.grid_yaw_step_deg);
+    const double yaw_lim = (yaw_limit_deg > 0.0) ? yaw_limit_deg : 180.0;
+    // 窄窗时步长不要大于窗口, 否则只剩单个负向候选 (沿廊重锁需要 -lim/0/+lim 三个)
+    const double yaw_step_eff = std::min(yaw_step, std::max(1.0, yaw_lim));
     const int K = std::max(1, m_global_cfg.grid_candidates);
     const double min_score = m_global_cfg.grid_min_score;
 
@@ -2591,7 +2614,7 @@ bool LocalizationPipeline::tryBoundedRecovery(const CloudType::Ptr& scan) {
     };
     std::vector<Cand> cands;
     const int nxy = static_cast<int>(std::ceil(R / step_xy));
-    for (double dyaw = -180.0; dyaw < 180.0; dyaw += yaw_step) {
+    for (double dyaw = -yaw_lim; dyaw <= yaw_lim + 1e-9; dyaw += yaw_step_eff) {
         const double a = dyaw * M_PI / 180.0;
         const double ca = std::cos(a), sa = std::sin(a);
         for (int ix = -nxy; ix <= nxy; ++ix) {
@@ -3282,6 +3305,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             ++turn_n;
         }
     }
+
+    // 长走廊: 观察性判定与"禁止退化帧写图"在走廊模式里做 (见 post 阶段 m_corridor.update);
+    // 沿轴搜索 (Step 3) 移到后台 worker, 不在跟踪线程里跑 —— 这里不再有窄窗网格补丁。
 
     // ★一阶段恢复 (2026-11-26): LOST 后先在 tracking 线程里跑网格搜索恢复
     // (以当前位姿为中心 ±radius × ±180°, 粗栅格打分 + 前K个GICP精配; 与 tracking
@@ -4121,6 +4147,32 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     m_pose = out_pose;
     m_last_match = res;
     m_last_match.pose = out_pose;
+    // ---- 长走廊模式 (2026-11-30): 方向性退化 + 沿弱轴累计 ----
+    // 只观察并禁写图; 沿轴搜索在后台 worker (Step 3)。fit 高不代表纵向可信,
+    // 所以判据用 trans_ratio/累计位移, 不用 fitness。
+    {
+        CorridorInput ci;
+        ci.converged = res.converged;
+        ci.trans_ratio = res.trans_ratio;
+        ci.weak_dir = res.trans_weak_dir;
+        ci.fitness = res.fitness;
+        ci.time = f.end_time;
+        ci.pos = out_pose.trans;
+        ci.abs_anchor = false;   // TODO(Step 4): 反光板绝对位姿到达时置 true
+        m_corridor_out = m_corridor.update(ci);
+        if (m_corridor_out.entered) {
+            diag::log('I', "LocPipeline",
+                      "corridor mode ON tratio=" + std::to_string(res.trans_ratio) +
+                          " dir=(" + std::to_string(m_corridor_out.dir_x) + "," +
+                          std::to_string(m_corridor_out.dir_y) + ") travel=" +
+                          std::to_string(m_corridor_out.axis_travel));
+        } else if (m_corridor_out.exited) {
+            diag::log('I', "LocPipeline", "corridor mode OFF (observability recovered / anchor)");
+        }
+    }
+    // 退化帧禁止自更新写图: 错位姿的扫描会把"错走廊"固化成自洽错图, 比漂移更危险。
+    const bool corridor_write_ok =
+        !(m_corridor_block_write && m_corridor_out.state == CorridorState::Corridor);
     m_frame_perf->mark(2);     // post 子阶段: 输出限速 之后
     // ---- 子图窗口锚 (2026-11-25) ----
     // 判据都不看点数(对接工位只有 ~200 点但位姿是对的):
@@ -4333,7 +4385,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         // ★写入门槛全部在这里 (跟踪线程) 判定, 语义不变; 账本写入本身交给地图更新线程 (2026-11-27):
         // 入队永不阻塞, 账本跟不上时丢最旧的观测 (账本证据是累积的), 定位不再为账本耗时。
         if (base_anchored && !m_maintainer_cfg.shadow &&
-            m_coast_count == 0 && pose_stable &&
+            m_coast_count == 0 && pose_stable && corridor_write_ok &&
             allowMapInsert(tracking, accepted, divergence, m_maintainer_cfg) &&
             anchorOk(res, accepted)) {
             submitMapUpdate(MapUpdateWorker::Job{MapUpdateWorker::Kind::Localized, out_pose, scan_map,
@@ -4713,7 +4765,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                                                      ? m_monitor_cfg.lost_fitness
                                                      : m_sm_write_fitness;
                         if (!m_session_map.active() && m_status.load() == LOCALIZED &&
-                            res.fitness >= m_monitor_cfg.credible_fitness) {
+                            res.fitness >= m_monitor_cfg.credible_fitness &&
+                            corridor_write_ok) {
                             m_session_map.reset(m_pose, now_s);
                             std::cout << "[submap_state] CLOSED->OPEN fitness=" << res.fitness
                                       << " (credible, building ahead)" << std::endl;
@@ -4731,7 +4784,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                         // 错位姿的扫描污染子图, 联合目标随即自证错位姿 (高 fitness
                         // 锁死在错误位置)。恢复 accepted+fitness 门; 重新引入需
                         // 改用 LIO 位姿注册 + 可靠性判据 (ROLL 原设计)。
-                        if (accepted && res.converged && pose_stable_sm &&
+                        if (accepted && res.converged && pose_stable_sm && corridor_write_ok &&
                             res.fitness >= write_bar && scan_map && !scan_map->empty()) {
                             m_session_map.update(*scan_map, out_pose);
                         }
@@ -4890,6 +4943,13 @@ std::string LocalizationPipeline::debugStatsJson() {
        << ",\"correspondences\":" << m_last_match.correspondences
        << ",\"w_support\":" << m_last_match.w_support
        << ",\"degenerate\":" << (m_last_match.degenerate ? 1 : 0)
+        << ",\"tratio\":" << m_last_match.trans_ratio
+        << ",\"tweak_x\":" << m_last_match.trans_weak_dir.x()
+        << ",\"tweak_y\":" << m_last_match.trans_weak_dir.y()
+        << ",\"sigma_axis\":" << m_last_match.trans_sigma_axis
+        << ",\"corridor\":" << static_cast<int>(m_corridor_out.state)
+        << ",\"ctravel\":" << m_corridor_out.axis_travel
+        << ",\"canchor\":" << m_corridor_out.since_anchor_m
        << ",\"pose_x\":" << m_pose.trans.x()
        << ",\"pose_y\":" << m_pose.trans.y()
        << ",\"pose_yaw\":" << std::atan2(m_pose.rot(1, 0), m_pose.rot(0, 0)) * 57.2957795

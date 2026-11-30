@@ -25,6 +25,11 @@ struct FusionDiag {
     double last_rel_time = -1.0;       // 最近一次被采用的相对观测时间 (s); <0=无
     // ---- odom 打滑门控 ----
     double odom_weight = 1.0;          // 最近一次 odom 速度观测的权重 [0,1]
+    // ---- 方向性平移更新 (2026-11-30 长走廊) ----
+    double dir_gain_weak = -1.0;       // 弱方向平移增益 (≈0 = 沿廊不跟)
+    double dir_gain_strong = -1.0;     // 强方向平移增益
+    double dir_chi2_trans = -1.0;      // 方向性卡方 (仅平移)
+    double shadow_trans_diff = -1.0;   // shadow 模式: |d_dir - d_legacy| (m)
 };
 
 /// 位姿融合层: 把"配准结果(观测)"变成"位姿(状态)".

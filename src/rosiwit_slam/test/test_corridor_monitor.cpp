@@ -1,0 +1,172 @@
+#include <gtest/gtest.h>
+
+#include <cmath>
+
+#include "algorithms/localization/corridor_monitor.h"
+
+using namespace rosiwit_slam;
+
+namespace {
+CorridorInput makeIn(double ratio, double x, double y = 0.0, double t = 0.0) {
+    CorridorInput in;
+    in.converged = true;
+    in.trans_ratio = ratio;
+    in.fitness = 0.9;
+    in.time = t;
+    in.pos = Eigen::Vector3d(x, y, 0.0);
+    in.weak_dir = Eigen::Vector3d(1.0, 0.0, 0.0);
+    return in;
+}
+CorridorConfig makeCfg() {
+    CorridorConfig c;
+    c.enabled = true;
+    c.ratio_enter = 0.06;
+    c.suspect_frames = 3;
+    c.enter_travel_m = 0.5;
+    c.ratio_exit = 0.15;
+    c.exit_frames = 3;
+    return c;
+}
+}  // namespace
+
+// 退化帧连续出现后才进 Suspect；沿弱轴走够距离才进 Corridor。
+TEST(CorridorMonitor, EntersAfterSuspectFramesAndTravel) {
+    CorridorMonitor m;
+    m.configure(makeCfg());
+    m.reset();
+    // 第 1 帧只建立参考点, 不累计
+    m.update(makeIn(0.02, 0.0, 0.0, 0.0));
+    EXPECT_EQ(m.state(), CorridorState::Normal);
+
+    CorridorOutput out;
+    bool ever_entered = false;
+    for (int i = 1; i <= 5; ++i) {
+        out = m.update(makeIn(0.02, 0.2 * i, 0.0, 0.1 * i));
+        ever_entered = ever_entered || out.entered;
+    }
+    EXPECT_EQ(out.state, CorridorState::Corridor);
+    EXPECT_TRUE(ever_entered);
+    EXPECT_NEAR(out.axis_travel, 1.0, 1e-9);
+}
+
+// 退化但不沿弱轴移动: 只到 Suspect, 不进 Corridor。
+TEST(CorridorMonitor, StaticDegenerateStaysSuspect) {
+    CorridorMonitor m;
+    m.configure(makeCfg());
+    m.reset();
+    CorridorOutput out;
+    for (int i = 0; i <= 20; ++i) out = m.update(makeIn(0.02, 0.0, 0.0, 0.1 * i));
+    EXPECT_EQ(out.state, CorridorState::Suspect);
+    EXPECT_NEAR(out.axis_travel, 0.0, 1e-12);
+}
+
+// 退出滞回: 连续足够多帧非退化才回 Normal, 并清掉累计量。
+TEST(CorridorMonitor, ExitNeedsConsecutiveGoodFrames) {
+    CorridorMonitor m;
+    m.configure(makeCfg());
+    m.reset();
+    m.update(makeIn(0.02, 0.0, 0.0, 0.0));
+    CorridorOutput out;
+    for (int i = 1; i <= 5; ++i) out = m.update(makeIn(0.02, 0.2 * i, 0.0, 0.1 * i));
+    ASSERT_EQ(out.state, CorridorState::Corridor);
+
+    out = m.update(makeIn(0.50, 1.0, 0.0, 1.0));
+    EXPECT_EQ(out.state, CorridorState::Corridor);   // 1 帧不够
+    m.update(makeIn(0.50, 1.1, 0.0, 1.1));
+    out = m.update(makeIn(0.50, 1.2, 0.0, 1.2));
+    EXPECT_EQ(out.state, CorridorState::Normal);
+    EXPECT_TRUE(out.exited);
+    EXPECT_NEAR(out.axis_travel, 0.0, 1e-12);
+    EXPECT_NEAR(out.since_anchor_m, 0.0, 1e-12);
+}
+
+// 中间地带 (ratio 在 enter 与 exit 之间): 既不累计退化位移, 也不算恢复,
+// 状态保持不变 —— 避免在阈值附近抖动。
+TEST(CorridorMonitor, MidRatioHoldsStateWithoutAccumulating) {
+    CorridorMonitor m;
+    m.configure(makeCfg());
+    m.reset();
+    m.update(makeIn(0.02, 0.0, 0.0, 0.0));
+    CorridorOutput out;
+    for (int i = 1; i <= 5; ++i) out = m.update(makeIn(0.02, 0.2 * i, 0.0, 0.1 * i));
+    ASSERT_EQ(out.state, CorridorState::Corridor);
+    const double travel = out.axis_travel;
+
+    for (int i = 0; i < 10; ++i) {
+        out = m.update(makeIn(0.10, 1.0 + 0.1 * i, 0.0, 2.0 + 0.1 * i));
+    }
+    EXPECT_EQ(out.state, CorridorState::Corridor);
+    EXPECT_NEAR(out.axis_travel, travel, 1e-12);
+}
+
+// 绝对锚 (反光板/重定位): 累计量清零。
+TEST(CorridorMonitor, AbsoluteAnchorResetsTravel) {
+    CorridorMonitor m;
+    m.configure(makeCfg());
+    m.reset();
+    m.update(makeIn(0.02, 0.0, 0.0, 0.0));
+    CorridorOutput out;
+    for (int i = 1; i <= 5; ++i) out = m.update(makeIn(0.02, 0.2 * i, 0.0, 0.1 * i));
+    ASSERT_GT(out.axis_travel, 0.5);
+
+    auto in = makeIn(0.02, 1.0, 0.0, 0.6);
+    in.abs_anchor = true;
+    out = m.update(in);
+    EXPECT_NEAR(out.axis_travel, 0.0, 1e-12);
+    EXPECT_NEAR(out.since_anchor_m, 0.0, 1e-12);
+}
+
+// 位姿跳变 (重定位/换图): 不把跳变量当成"走了这么远", 且旧累计作废 (清零)。
+TEST(CorridorMonitor, TeleportDoesNotAccumulateTravel) {
+    CorridorMonitor m;
+    m.configure(makeCfg());
+    m.reset();
+    m.update(makeIn(0.02, 0.0, 0.0, 0.0));
+    m.update(makeIn(0.02, 0.2, 0.0, 0.1));
+    ASSERT_GT(m.axisTravel(), 0.0);
+    CorridorOutput out = m.update(makeIn(0.02, 5.0, 0.0, 0.2));   // 4.8 m 跳变
+    EXPECT_NEAR(out.axis_travel, 0.0, 1e-12);
+    EXPECT_NEAR(out.since_anchor_m, 0.0, 1e-12);
+}
+
+// 弱方向退化 (z 分量占优/无效): 保持上一次有效的地面方向。
+TEST(CorridorMonitor, WeakDirProjectsToGroundAndHolds) {
+    CorridorMonitor m;
+    m.configure(makeCfg());
+    m.reset();
+    auto in = makeIn(0.02, 0.0, 0.0, 0.0);
+    in.weak_dir = Eigen::Vector3d(0.0, 1.0, 0.0);
+    m.update(in);
+
+    auto in2 = makeIn(0.02, 0.0, 0.3, 0.1);
+    in2.weak_dir = Eigen::Vector3d(0.0, 0.0, 1.0);   // 纯竖直, 不可用
+    CorridorOutput out = m.update(in2);
+    EXPECT_NEAR(out.dir_y, 1.0, 1e-9);
+    EXPECT_NEAR(out.axis_travel, 0.3, 1e-9);         // 仍按 y 累计
+}
+
+// 关闭时: 永远 Normal, 不累计。
+TEST(CorridorMonitor, DisabledStaysNormal) {
+    CorridorMonitor m;
+    auto c = makeCfg();
+    c.enabled = false;
+    m.configure(c);
+    m.reset();
+    CorridorOutput out;
+    for (int i = 0; i <= 10; ++i) out = m.update(makeIn(0.01, 0.5 * i, 0.0, 0.1 * i));
+    EXPECT_EQ(out.state, CorridorState::Normal);
+    EXPECT_NEAR(out.axis_travel, 0.0, 1e-12);
+}
+
+// 非有限输入: 不改状态、不累计、不崩。
+TEST(CorridorMonitor, NonFiniteInputIsIgnored) {
+    CorridorMonitor m;
+    m.configure(makeCfg());
+    m.reset();
+    m.update(makeIn(0.02, 0.0, 0.0, 0.0));
+    auto bad = makeIn(0.02, 0.2, 0.0, 0.1);
+    bad.pos.x() = std::numeric_limits<double>::quiet_NaN();
+    CorridorOutput out = m.update(bad);
+    EXPECT_EQ(out.state, CorridorState::Normal);
+    EXPECT_NEAR(out.axis_travel, 0.0, 1e-12);
+}

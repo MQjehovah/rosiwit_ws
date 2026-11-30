@@ -22,6 +22,7 @@
 #include "algorithms/localization/frame_perf.h"   // 成员是不完整类型时 make_unique 里的 unique_ptr 移动赋值编不过
 #include "algorithms/localization/hypothesis/hypothesis_manager.h"
 #include "algorithms/localization/smoother/fixed_lag_smoother.h"
+#include "algorithms/localization/corridor_monitor.h"
 #include "slam_core/i_map_store.h"
 
 namespace rosiwit_slam {
@@ -102,7 +103,10 @@ private:
     bool anchorOk(const MatchResult& res, bool accepted) const;
     /// 按逐点时间戳把一帧扫描补偿到帧末位姿; 旋转时避免点云在时间上被拉斜.
     CloudType::Ptr deskewScan(const LidarFrame& f, const PoseStamped& end_pose);
-    bool tryBoundedRecovery(const CloudType::Ptr& scan);   // 出口重锁(有界局部重定位)
+    bool tryBoundedRecovery(const CloudType::Ptr& scan,
+                            double radius = -1.0,
+                            double yaw_limit_deg = -1.0,
+                            double bar = -1.0);   // 出口重锁(有界局部重定位); 参数<0=默认
     CloudType::Ptr buildTarget(const PoseStamped& pose);
     /// 锚定模式目标: 底图 crop + overlay (压制同区域旧点) —— 探测重锚/正常锚定用
     CloudType::Ptr buildAnchoredTarget(const PoseStamped& pose);   // 局部地图 + 叠加层(含压制)
@@ -234,6 +238,11 @@ private:
     GlobalLocalizeConfig m_global_cfg;
     MonitorConfig       m_monitor_cfg;
     AcceptConfig        m_accept_cfg;
+    // 长走廊模式 (2026-11-30): 方向性退化 + 沿弱轴累计位移 -> Corridor.
+    // Step 2 阶段只观察/记录并禁止退化帧写图; 沿轴搜索 (Step 3) 在后台 worker.
+    CorridorMonitor     m_corridor;
+    CorridorOutput      m_corridor_out;
+    bool                m_corridor_block_write = true;
 
     // 雷达 -> IMU 外参 (ROS1 override YAML 顶层的 r_il/t_il)。
     // 建图前端在内部做了这个变换, 定位路径没有; 实机雷达前倾 43 度时,

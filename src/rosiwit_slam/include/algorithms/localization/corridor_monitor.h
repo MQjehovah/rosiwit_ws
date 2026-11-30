@@ -1,0 +1,181 @@
+// include/algorithms/localization/corridor_monitor.h
+//
+// 长走廊"模式"判定 (2026-11-30).
+//
+// 为什么不是"fit 掉了就判丢": 长走廊里两面平行墙始终对得上, fitness 一直 0.9+,
+// 节点一直 LOCALIZED, 但纵向自由度没有任何约束 —— 误差静默累积。
+// 这里用匹配信息矩阵给出的方向性退化 (trans_ratio + 弱方向) 与"沿弱轴累计位移"
+// 共同判定进入走廊模式; 进入后上层才允许做沿轴搜索、并禁止退化帧写图。
+//
+// 本文件是纯逻辑 (Eigen + std), 不含 PCL/ROS, 便于离线单测与回放。
+//
+// 语义:
+//   Normal   —— 几何可观
+//   Suspect  —— 连续 N 帧方向性退化
+//   Corridor —— Suspect 且沿弱轴已累计走够 enter_travel_m
+// 退出: 连续 exit_frames 帧 trans_ratio >= ratio_exit (滞回, 防阈值抖动);
+//       或拿到绝对锚 (反光板/重定位) 时把累计量清零。
+#pragma once
+
+#include <Eigen/Eigen>
+#include <algorithm>
+#include <cmath>
+
+namespace rosiwit_slam {
+
+enum class CorridorState { Normal = 0, Suspect = 1, Corridor = 2 };
+
+struct CorridorConfig {
+    bool   enabled = true;
+    double ratio_enter = 0.06;     // trans_ratio 低于此判"方向性退化"
+    int    suspect_frames = 10;    // 连续退化帧数 -> Suspect
+    double enter_travel_m = 2.0;   // 退化期间沿弱轴累计位移 -> Corridor
+    double ratio_exit = 0.15;      // trans_ratio 高于此算"恢复可观"
+    int    exit_frames = 10;       // 连续恢复帧数 -> Normal
+    double max_step_m = 3.0;       // 单帧位移超过此值按"跳变/换图"处理, 不累计
+    double min_dir_xy = 0.2;       // 弱方向投到地面后的最小模长, 否则沿用上一次
+};
+
+struct CorridorInput {
+    bool   converged = false;
+    double trans_ratio = 1.0;                    // λmin/λmax (平移块); 1=各向同性/未算
+    Eigen::Vector3d weak_dir = Eigen::Vector3d::UnitX();   // 弱方向 (世界系, 3D)
+    double fitness = 0.0;                        // 仅诊断/上层用, 不参与判定
+    double time = 0.0;
+    Eigen::Vector3d pos = Eigen::Vector3d::Zero();  // 世界系位姿 (累计位移用)
+    bool   abs_anchor = false;                   // 本帧拿到绝对观测 (反光板/重定位)
+};
+
+struct CorridorOutput {
+    CorridorState state = CorridorState::Normal;
+    bool   entered = false;        // 本次 update 刚进入 Corridor
+    bool   exited = false;         // 本次 update 刚回到 Normal
+    bool   degenerate = false;     // 本帧方向性退化
+    int    degenerate_frames = 0;  // 连续退化帧数
+    double axis_travel = 0.0;      // 退化期间沿弱轴累计位移 (m, 单调)
+    double since_anchor_m = 0.0;   // 距上次"可观帧/绝对锚"的累计位移 (m)
+    double dir_x = 1.0, dir_y = 0.0;   // 弱轴地面方向 (单位向量)
+};
+
+class CorridorMonitor {
+public:
+    void configure(const CorridorConfig& cfg) { m_cfg = cfg; }
+
+    void reset() {
+        m_state = CorridorState::Normal;
+        m_have_prev = false;
+        m_prev_pos.setZero();
+        m_dir = Eigen::Vector2d(1.0, 0.0);
+        m_travel = 0.0;
+        m_since_anchor = 0.0;
+        m_deg_frames = 0;
+        m_good_frames = 0;
+    }
+
+    CorridorOutput update(const CorridorInput& in) {
+        CorridorOutput out;
+        out.state = m_state;
+        out.dir_x = m_dir.x();
+        out.dir_y = m_dir.y();
+        out.axis_travel = m_travel;
+        out.since_anchor_m = m_since_anchor;
+
+        if (!m_cfg.enabled) return out;
+        // 非有限输入: 整帧忽略 (状态/累计都不动), 不猜。
+        if (!in.pos.allFinite() || !in.weak_dir.allFinite() || !std::isfinite(in.trans_ratio)) {
+            return out;
+        }
+
+        // ---- 弱轴: 投到地面; 竖直/无效时沿用上一次有效方向 ----
+        const Eigen::Vector2d wd(in.weak_dir.x(), in.weak_dir.y());
+        if (wd.norm() >= m_cfg.min_dir_xy) m_dir = wd.normalized();
+
+        // ---- 单帧位移 ----
+        Eigen::Vector3d dp = Eigen::Vector3d::Zero();
+        if (m_have_prev) dp = in.pos - m_prev_pos;
+        const double step = dp.head<2>().norm();
+        const bool teleport =
+            m_have_prev && (!std::isfinite(step) || step > m_cfg.max_step_m);
+        m_prev_pos = in.pos;
+        m_have_prev = true;
+
+        const bool degenerate = in.converged && in.trans_ratio < m_cfg.ratio_enter;
+        const bool recovered = in.converged && in.trans_ratio >= m_cfg.ratio_exit;
+        out.degenerate = degenerate;
+
+        if (teleport) {
+            // 跳变 (重定位/换图/丢帧后恢复): 之前的累计不再代表连续行驶。
+            m_travel = 0.0;
+            m_since_anchor = 0.0;
+            m_deg_frames = 0;
+            m_good_frames = 0;
+        } else if (degenerate) {
+            ++m_deg_frames;
+            m_good_frames = 0;
+            // 沿弱轴的有向位移取绝对值: 往返走也算走过 (里程碑间距不分方向)。
+            m_travel += std::fabs(dp.head<2>().dot(m_dir));
+            m_since_anchor += step;
+        } else if (recovered) {
+            ++m_good_frames;
+            m_deg_frames = 0;
+            m_since_anchor = 0.0;   // 可观帧 = 一次"锚机会"
+        } else {
+            // 中间地带: 不累计、不计数, 保持状态 (防阈值抖动)。
+            if (in.converged) m_good_frames = 0;
+        }
+
+        if (in.abs_anchor) {
+            m_travel = 0.0;
+            m_since_anchor = 0.0;
+            m_deg_frames = 0;
+            m_good_frames = 0;
+            if (m_state != CorridorState::Normal) {
+                m_state = CorridorState::Normal;
+                out.exited = true;
+            }
+        }
+
+        // ---- 状态迁移 ----
+        if (m_state == CorridorState::Normal) {
+            if (m_deg_frames >= m_cfg.suspect_frames) m_state = CorridorState::Suspect;
+        } else if (m_state == CorridorState::Suspect) {
+            if (m_travel >= m_cfg.enter_travel_m) {
+                m_state = CorridorState::Corridor;
+                out.entered = true;
+            }
+        }
+        if (m_state != CorridorState::Normal && m_good_frames >= m_cfg.exit_frames) {
+            m_state = CorridorState::Normal;
+            m_travel = 0.0;
+            m_since_anchor = 0.0;
+            m_deg_frames = 0;
+            m_good_frames = 0;
+            out.exited = true;
+        }
+
+        out.state = m_state;
+        out.degenerate_frames = m_deg_frames;
+        out.axis_travel = m_travel;
+        out.since_anchor_m = m_since_anchor;
+        out.dir_x = m_dir.x();
+        out.dir_y = m_dir.y();
+        return out;
+    }
+
+    CorridorState state() const { return m_state; }
+    double axisTravel() const { return m_travel; }
+    double sinceAnchor() const { return m_since_anchor; }
+
+private:
+    CorridorConfig m_cfg{};
+    CorridorState m_state = CorridorState::Normal;
+    bool m_have_prev = false;
+    Eigen::Vector3d m_prev_pos = Eigen::Vector3d::Zero();
+    Eigen::Vector2d m_dir = Eigen::Vector2d(1.0, 0.0);
+    double m_travel = 0.0;
+    double m_since_anchor = 0.0;
+    int m_deg_frames = 0;
+    int m_good_frames = 0;
+};
+
+}  // namespace rosiwit_slam

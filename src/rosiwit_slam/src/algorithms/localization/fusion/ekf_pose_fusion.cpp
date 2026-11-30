@@ -1,5 +1,6 @@
 // src/algorithms/localization/fusion/ekf_pose_fusion.cpp
 #include "algorithms/localization/fusion/ekf_pose_fusion.h"
+#include "algorithms/localization/fusion/directional_update.h"
 #include <algorithm>
 #include <cmath>
 
@@ -276,23 +277,19 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
     // ---- 新息 (与匹配同时刻) ----
     const Eigen::Vector3d e_rot = rotLog(pose.rot * S_a.rot.transpose());
     const Eigen::Vector3d e_trans = pose.trans - S_a.trans;
-    // ---- 观测噪声 (rot 在前, trans 在后) + 下限 ----
+    // ---- 观测噪声: 旋转取对角; 平移优先用完整 3×3 块 (各向异性) ----
     Eigen::Matrix<double, 6, 1> Rdiag;
     for (int i = 0; i < 3; ++i) {
         Rdiag(i) = std::max(cov(i, i), m_cfg.rot_cov_floor);
-        Rdiag(3 + i) = std::max(cov(3 + i, 3 + i), m_cfg.trans_cov_floor);
     }
-    // ---- 卡方门控 ----
-    double chi2 = 0.0;
-    for (int i = 0; i < 3; ++i) chi2 += e_rot(i) * e_rot(i) / (m_P(i) + Rdiag(i));
-    for (int i = 0; i < 3; ++i) chi2 += e_trans(i) * e_trans(i) / (m_P(3 + i) + Rdiag(3 + i));
-    m_diag.last_chi2 = chi2;
-    if (m_cfg.chi2_gate > 0.0 && chi2 > m_cfg.chi2_gate) {
-        ++m_diag.rejected_chi2;
-        m_P.tail<3>().array() += 0.02;   // 拒收后放宽, 让下一帧更容易通过
-        m_P.head<3>().array() += 0.005;
-        m_time = pose.time;
-        return;
+    // matcher 把平移信息矩阵的特征基协方差写进 cov 的 3×3 块 (2026-11-30)。
+    // 只填对角线的旧匹配器这里得到对角阵, 与 legacy 行为一致。
+    Eigen::Matrix3d R_trans = cov.block<3, 3>(3, 3);
+    if (!R_trans.allFinite() || R_trans.cwiseAbs().maxCoeff() < 1e-12) {
+        R_trans.setZero();
+        for (int i = 0; i < 3; ++i) {
+            R_trans(i, i) = std::max(cov(3 + i, 3 + i), m_cfg.trans_cov_floor);
+        }
     }
     // ---- 原地旋转: 丢弃平移分量 (旋转时车体位置不应变化) ----
     bool in_place = false;
@@ -307,13 +304,40 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
         m_last_match_yaw = yaw_now;
         m_have_last_match = true;
     }
+    // ---- 方向性平移更新 (2026-11-30 长走廊; 0=legacy 1=directional 2=shadow) ----
+    const bool dir_mode = (m_cfg.trans_update_mode == 1 || m_cfg.trans_update_mode == 2);
+    DirectionalTransResult dres;
+    if (dir_mode) {
+        dres = directionalTransUpdate(e_trans, m_P, R_trans, m_cfg.gain_trans,
+                                      m_cfg.trans_cov_floor, in_place);
+    }
+    const bool use_dir = (m_cfg.trans_update_mode == 1) && dres.ok;
+    // ---- 卡方门控 ----
+    double chi2 = 0.0;
+    for (int i = 0; i < 3; ++i) chi2 += e_rot(i) * e_rot(i) / (m_P(i) + Rdiag(i));
+    if (use_dir) {
+        chi2 += dres.chi2;   // 方向性方差 (弱方向的大方差会把新息吃掉)
+    } else {
+        for (int i = 0; i < 3; ++i) {
+            const double r = std::max(R_trans(i, i), m_cfg.trans_cov_floor);
+            chi2 += e_trans(i) * e_trans(i) / (m_P(3 + i) + r);
+        }
+    }
+    m_diag.last_chi2 = chi2;
+    if (m_cfg.chi2_gate > 0.0 && chi2 > m_cfg.chi2_gate) {
+        ++m_diag.rejected_chi2;
+        m_P.tail<3>().array() += 0.02;   // 拒收后放宽, 让下一帧更容易通过
+        m_P.head<3>().array() += 0.005;
+        m_time = pose.time;
+        return;
+    }
     // ---- 增益 (协方差决定, 上限 gain_*) ----
     Eigen::Matrix<double, 6, 1> gain;
     for (int i = 0; i < 3; ++i) {
         gain(i) = std::min(m_cfg.gain_rot, m_P(i) / (m_P(i) + Rdiag(i)));
-    }
-    for (int i = 0; i < 3; ++i) {
-        gain(3 + i) = std::min(m_cfg.gain_trans, m_P(3 + i) / (m_P(3 + i) + Rdiag(3 + i)));
+        gain(3 + i) = std::min(m_cfg.gain_trans,
+                               m_P(3 + i) /
+                                   (m_P(3 + i) + std::max(R_trans(i, i), m_cfg.trans_cov_floor)));
     }
     Eigen::Vector3d d_rot = gain.head<3>().asDiagonal() * e_rot;
     // yaw: 注入后的第一帧高匹配全量采纳 (地图一致解), 之后互补滤波小增益。
@@ -326,6 +350,19 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
     }
 
     Eigen::Vector3d d_trans = gain.tail<3>().asDiagonal() * e_trans;
+    // 方向性修正 (或 shadow 对照)
+    if (dir_mode && dres.ok) {
+        m_diag.shadow_trans_diff = (dres.delta - d_trans).norm();
+        m_diag.dir_gain_weak = dres.gain.minCoeff();
+        m_diag.dir_gain_strong = dres.gain.maxCoeff();
+        m_diag.dir_chi2_trans = dres.chi2;
+        if (use_dir) d_trans = dres.delta;
+    } else {
+        m_diag.shadow_trans_diff = -1.0;
+        m_diag.dir_gain_weak = -1.0;
+        m_diag.dir_gain_strong = -1.0;
+        m_diag.dir_chi2_trans = -1.0;
+    }
     // ---- 单帧修正限幅 (核心: 一次错配不可能瞬移) ----
     const double max_rot = m_cfg.max_correction_rot_deg * M_PI / 180.0;
     if (d_rot.norm() > max_rot && d_rot.norm() > 1e-12) {
@@ -383,13 +420,21 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
         }
     }
     // ---- 协方差更新 ----
-    for (int i = 0; i < 6; ++i) {
-        m_P(i) = (1.0 - gain(i)) * m_P(i);
-        m_P(i) += (i < 3 ? m_cfg.rot_cov_floor : m_cfg.trans_cov_floor);
+    if (use_dir) {
+        for (int i = 0; i < 3; ++i) {
+            m_P(i) = (1.0 - gain(i)) * m_P(i) + m_cfg.rot_cov_floor;
+        }
+        // 平移块按方向性增益收缩 (对角近似, 见 directional_update.h)
+        m_P = directionalTransCovUpdate(m_P, dres.gain, dres.eigvecs, m_cfg.trans_cov_floor);
+    } else {
+        for (int i = 0; i < 6; ++i) {
+            m_P(i) = (1.0 - gain(i)) * m_P(i);
+            m_P(i) += (i < 3 ? m_cfg.rot_cov_floor : m_cfg.trans_cov_floor);
+        }
     }
     m_time = pose.time;
     ++m_diag.accepted;
-    m_diag.last_gain_trans = gain(3);
+    m_diag.last_gain_trans = use_dir ? dres.gain.minCoeff() : gain(3);   // 方向性: 弱方向有效增益
     m_diag.last_gain_rot = gain(0);
     m_diag.applied_trans = d_trans.norm();
     m_diag.applied_rot_deg = d_rot.norm() * 180.0 / M_PI;

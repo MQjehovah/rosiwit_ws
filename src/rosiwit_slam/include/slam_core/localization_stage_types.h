@@ -99,6 +99,14 @@ struct MatchResult {
     bool   has_hessian = false;
     Eigen::Matrix<double, 6, 1> hess_eigvals = Eigen::Matrix<double, 6, 1>::Zero();
     Eigen::Matrix<double, 6, 6> hess_eigvecs = Eigen::Matrix<double, 6, 6>::Identity();
+    // 平移可观测性 (2026-11-30 长走廊): 3x3 平移信息矩阵的最小特征向量 (世界系)
+    // 和该方向的 λmin/λmax。长走廊里弱方向≈沿廊方向, 上层据此做"沿廊重锁"。
+    // trans_ratio=1 表示各向同性/未计算; 越小越退化。
+    Eigen::Vector3d trans_weak_dir = Eigen::Vector3d::UnitX();
+    double trans_ratio = 1.0;
+    // 沿弱轴的绝对不确定度 (m): sqrt(弱方向方差)。<0 = 未计算。
+    // ratio 是无量纲比值, 墙很密时 λmin 也不小; 判"还知不知道自己在哪"必须看这个。
+    double trans_sigma_axis = -1.0;
     // 位姿协方差 (order: [rot(3), trans(3)]); 默认大不确定度
     Eigen::Matrix<double, 6, 6> cov = Eigen::Matrix<double, 6, 6>::Identity() * 1e3;
     // 匹配姿态里绕地图水平轴两个分量的边缘协方差 (rad²): 雷达中心参数化, 偏航/位置都边缘化掉, 取自求解器
@@ -272,6 +280,8 @@ struct GlobalLocalizeConfig {
     double grid_yaw_step_deg = 8.0;   // yaw 搜索步长 (deg), 覆盖 ±180°
     int    grid_candidates = 6;       // 粗筛后做 GICP 精配的候选数
     double grid_min_score = 0.35;     // 粗筛最低命中率 (低于此不进精配)
+    // 长走廊退化处理见 corridor_monitor (CorridorConfig): 状态机 + 后台沿轴搜索,
+    // 不再用"窄窗网格"补丁. 见 include/algorithms/localization/corridor_monitor.h.
     int    retry_interval = 30;      // 丢失后重定位尝试间隔(帧, 节流)
     double voxel_resolution = 0.3;   // 精配准降采样
     double icp_max_corr_dist = 2.0;
@@ -360,6 +370,12 @@ struct GlobalLocalizeConfig {
 struct PoseFusionConfig {
     double gain_trans = 0.6;              // 位置增益上限 (0~1)
     double gain_rot = 0.8;                // 旋转增益上限
+    // 平移观测更新方式 (2026-11-30 长走廊):
+    //   0 = legacy: 按世界轴取 cov 对角线 (旧行为)
+    //   1 = directional: 在平移协方差的特征基里逐方向做增益 —— 沿廊弱方向自动降权,
+    //       横向照常修正; 不需要 trans_cov_floor_ratio 那套"放大协方差"的间接手段
+    //   2 = shadow: 两种都算, 只用 legacy, 差异写诊断 (上线前的对照观察)
+    int    trans_update_mode = 0;
     // 互补滤波 yaw 增益 (2026-11-26 现场根因): 匹配在长墙/对称区几乎不含 yaw
     // 信息 (ICP 对应沿墙滑动, 固定对应关系的信息矩阵谎报可观), GICP 会稳定地
     // 返回 "输入+0.3°" 的侧偏。单位增益反馈会把这个偏置积分成无界棘轮

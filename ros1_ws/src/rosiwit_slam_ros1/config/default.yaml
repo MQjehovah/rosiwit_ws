@@ -337,6 +337,12 @@ localization:
     # yaw 互补滤波增益 (2026-11-26): 匹配 yaw 在长墙/对称区无可观信息且带恒定
     # 侧偏, 单位增益反馈会积分成自转棘轮; 0.05/帧 ≈ 1.3s 时间常数, 陀螺负责快速转向。
     yaw_gain: 0.05
+    # 平移观测更新方式 (2026-11-30 长走廊):
+    #   0 = legacy (按世界轴取协方差对角线; 出厂默认, 与历史行为一致)
+    #   1 = directional (在平移协方差特征基里逐方向增益: 沿廊弱方向自动不跟)
+    #   2 = shadow (两种都算, 只用 legacy, 差异进诊断: 上线前的对照观察)
+    # 现场先跑 2 观察, 确认后再切 1。
+    trans_update_mode: 0
 
   # ---- 配准器 (matcher: gicp | pp_icp | p2p_icp | vgicp) ----
   matcher:
@@ -385,6 +391,7 @@ localization:
     # 把该方向协方差放大, ESKF 降权、交给 odom/IMU 先验 (软 solution remapping)。
     # 0=关闭 (各向同性, 原行为)。实测走廊里弱方向 λ/λmax ~0.03~0.1。
     trans_cov_floor_ratio: 0.01
+    # 注: 平移"方向性"更新在 localization.fusion.trans_update_mode (0/1/2)。
     # pp_icp 专用
     use_corr_decay: true
     corr_dist_init: 4.0
@@ -552,6 +559,21 @@ localization:
 
   # ---- 健康监测 (monitor: threshold | windowed) —— ★联动(阈值链)见文件头 ----
     min_radius: 2.0 # 重定位候选最小半径(m)
+  # ---- 长走廊模式 (2026-11-30) ----
+  # fit 高不代表纵向可信 (两面平行墙一直对得上, 误差静默累积), 判据用
+  # 方向性退化 (trans_ratio) + 退化期间沿弱轴累计位移, 不看 fitness。
+  # Corridor 状态下禁止退化帧写图: 错位姿的扫描会把"错走廊"固化成自洽错图。
+  # 沿轴搜索在后台 worker (Step 3), 不在跟踪线程。
+  corridor:
+    enabled: true
+    ratio_enter: 0.06        # trans_ratio (λmin/λmax, 平移块) 低于此判退化
+    suspect_frames: 10       # 连续退化帧数 -> Suspect
+    enter_travel_m: 2.0      # 退化期间沿弱轴累计位移 (m) -> Corridor
+    ratio_exit: 0.15         # 高于此算恢复可观
+    exit_frames: 10          # 连续恢复帧数 -> Normal
+    max_step_m: 3.0          # 单帧位移上限: 超过按跳变/换图处理, 不累计
+    block_map_write: true    # Corridor 内禁止 overlay / session map 写入
+
   # ---- B 阶段: 突变场景滚动子图 ----
   # 状态机 (2026-11-29 最终版):
   #   OPEN:   首次 status==LOCALIZED && fitness >= monitor.credible_fitness 才开图, 之后常驻自更新。

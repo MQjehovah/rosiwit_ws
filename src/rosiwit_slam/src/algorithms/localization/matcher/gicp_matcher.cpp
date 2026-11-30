@@ -310,10 +310,11 @@ bool GicpMatcher::match(const CloudType::Ptr& scan, const PoseStamped& guess,
                 }
             }
         }
-        // ---- 平移方向协方差 (2026-11-29): 长走廊沿廊方向不可观测, 与旋转同理.
-        //   用 H_obs 平移块的特征值把弱方向协方差放大 -> ESKF 降权 -> 交给 odom 先验,
-        //   避免"沿墙滑动 2mm 也算修正"的假对齐. trans_cov_floor_ratio=0 关闭.
-        if (m_cfg.trans_cov_floor_ratio > 0.0) {
+        // ---- 平移可观测性 / 方向协方差 (2026-11-29/30): 长走廊沿廊方向不可观测.
+        //   总是算 trans_ratio / trans_weak_dir / sigma_axis (供上层走廊模式与沿轴搜索);
+        //   并把**完整 3×3 协方差**写进 cov 的平移块: 融合层在它的特征基里逐方向做增益,
+        //   沿廊弱方向自动不跟。trans_cov_floor_ratio 只用于给弱方向方差封顶 (防止 λ≈0 爆掉)。
+        {
             const Eigen::Matrix3d H_tr = H_obs.block<3, 3>(3, 3);
             if (obs_used >= 30 && H_tr.allFinite()) {
                 Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es_tr(H_tr);
@@ -321,18 +322,24 @@ bool GicpMatcher::match(const CloudType::Ptr& scan, const PoseStamped& guess,
                     const Eigen::Vector3d lv = es_tr.eigenvalues();   // 升序
                     const double lm = lv(2);
                     if (lm > 1e-12) {
-                        const double fl = std::max(1e-6, std::min(1.0, m_cfg.trans_cov_floor_ratio));
+                        out.trans_ratio = std::max(0.0, lv(0) / lm);
+                        out.trans_weak_dir = es_tr.eigenvectors().col(0).normalized();
+                        const double fl =
+                            std::max(1e-6, std::min(1.0, m_cfg.trans_cov_floor_ratio));
                         Eigen::Vector3d cv;
                         for (int i = 0; i < 3; ++i) {
                             const double li = std::max(lv(i), lm * fl);
-                            cv(i) = (s / static_cast<double>(obs_used)) / li;
+                            // 方差 = (残差方差/点数)/λ; 再按旧口径以 s 为方差下限
+                            cv(i) = std::max((s / static_cast<double>(obs_used)) / li, s);
                         }
                         const Eigen::Matrix3d C =
                             es_tr.eigenvectors() * cv.asDiagonal() *
                             es_tr.eigenvectors().transpose();
+                        out.cov.block<3, 3>(3, 3) = C;
                         for (int i = 0; i < 3; ++i) {
-                            out.cov(3 + i, 3 + i) = std::max(C(i, i), s);
+                            out.cov(3 + i, 3 + i) = C(i, i);   // 旧消费者仍读对角线
                         }
+                        out.trans_sigma_axis = std::sqrt(cv(0));   // 弱方向标准差 (m)
                     }
                 }
             }
