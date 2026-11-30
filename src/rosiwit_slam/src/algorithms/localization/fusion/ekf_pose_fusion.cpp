@@ -252,7 +252,7 @@ void EkfPoseFusion::onOdom(const PoseStamped& odom) {
 
 void EkfPoseFusion::onMatch(const PoseStamped& pose,
                             const Eigen::Matrix<double, 6, 6>& cov,
-                            const MatchResult& /*res*/) {
+                            const MatchResult& res) {
     if (!m_valid) {
         reset(pose);
         return;
@@ -443,7 +443,10 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
     // (0.15 m/帧 ≈ 0.75 m/s), 1~2 m/s 的推行必然落后, 再被马氏门限拒掉 (实车复现).
     // 与 EkfMotionPrior::onMatch 同款: 去杆臂 (雷达绕 base 划弧不是平移), 用 base yaw
     // 转回体系. 原地旋转时杆臂误差会伪装成速度, 跳过. 有 odom 时它的权重自然较低.
-    if (m_cfg.match_vel_r > 0.0) {
+    // 退化方向不喂速度: 沿廊滑动时相邻匹配的位移不是真速度, 喂进去会形成
+    // "匹配滑移 -> 速度偏大 -> 先验冲出去 -> 匹配再滑" 的正反馈 (2026-11-30 现场:
+    // 30s 内 odom 10.5m, 位姿 path 22m/净位移 1.9m, 表现为持续回撤)。
+    if (m_cfg.match_vel_r > 0.0 && res.trans_ratio >= m_cfg.match_vel_min_ratio) {
         if (m_lv_have_prev && !in_place && pose.time > m_lv_prev_pose.time &&
             pose.time - m_lv_prev_pose.time < 1.0) {
             const double dtv = pose.time - m_lv_prev_pose.time;

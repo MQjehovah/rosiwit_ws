@@ -195,6 +195,7 @@ bool LocalizationPipeline::init(const std::string& config_path) {
             m_fusion_cfg.rel_max_gap             = getv<double>(fc, "rel_max_gap", m_fusion_cfg.rel_max_gap);
             m_fusion_cfg.rel_max_step            = getv<double>(fc, "rel_max_step", m_fusion_cfg.rel_max_step);
             m_fusion_cfg.match_vel_r             = getv<double>(fc, "match_vel_r", m_fusion_cfg.match_vel_r);
+        m_fusion_cfg.match_vel_min_ratio     = getv<double>(fc, "match_vel_min_ratio", m_fusion_cfg.match_vel_min_ratio);
         }
     }
 
