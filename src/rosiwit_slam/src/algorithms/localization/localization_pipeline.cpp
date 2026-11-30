@@ -1884,27 +1884,15 @@ bool LocalizationPipeline::getOverlayCloud(PointVec& out) {
 
 bool LocalizationPipeline::getWorkingMapCloud(PointVec& out) {
     if (!m_map || m_map->empty()) return false;
-    // 走稳定快照: 工作图在 addPoint 里会被追加 (与 m_map 同指针), 直接拷贝
-    // *m_map 会与地图更新线程的 push 并发 (调试整图导出也踩过同一竞态)。
-    MapModelPtr base = m_maintainer ? m_maintainer->snapshotBaseModel() : MapModelPtr();
-    MapModel model;
-    if (base) {
-        model.points = base->points;
-        model.meta = base->meta;
-    } else {
-        model.points.reset(new CloudType(*m_map));
-        model.syncMeta();
-    }
-    if (m_maintainer) m_maintainer->annotateBaseWeights(model);   // 刷新成**当前** w
-    // 调试话题按 w 上色: 派生视图里 intensity = w (本模型仍保留反射率)
-    CloudType::Ptr wv = model.toWeightedCloud();
-    out.assign(wv->begin(), wv->end());
+    CloudType c;
+    if (!getWorkingMapCloud(c)) return false;
+    out.assign(c.begin(), c.end());
     return true;
 }
 
 bool LocalizationPipeline::getWorkingMapCloud(CloudType& out) {
     if (!m_map || m_map->empty()) return false;
-    // 稳定快照 (addPoint 会追加 m_map): 点与 meta 成对搬进 out 的派生视图。
+    // 稳定快照 (addPoint 会追加 m_map): 点与 meta 成对搬进本地模型。
     MapModelPtr base = m_maintainer ? m_maintainer->snapshotBaseModel() : MapModelPtr();
     MapModel model;
     if (base) {
@@ -1914,9 +1902,18 @@ bool LocalizationPipeline::getWorkingMapCloud(CloudType& out) {
         model.points.reset(new CloudType(*m_map));
         model.syncMeta();
     }
-    if (m_maintainer) m_maintainer->annotateBaseWeights(model);   // 刷新成**当前** w
-    CloudType::Ptr wv = model.toWeightedCloud();
-    out = std::move(*wv);
+    if (m_maintainer) m_maintainer->annotateBaseWeights(model);   // 刷新成**当前** w (压掉死点)
+    // ★单缓冲导出 (2026-11-30): 快照本身就是一次性副本, 直接把 w 就地写进它的
+    //   intensity, 然后整个 buffer 交给 out —— 不再"快照 + toWeightedCloud 再拷一份"。
+    //   旧写法在 1.17M 点的图上每次发布要多 56 MB 的临时拷贝, glibc 还不归还
+    //   (/slam/debug/overlay_map 被 debug_bridge 常驻订阅, 每次 revision 变化都走这里)。
+    const size_t n = model.size();
+    if (n == 0) return false;
+    if (model.meta.size() < n) model.meta.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        model.points->points[i].intensity = model.meta[i].w;   // 调试话题按 w 上色
+    }
+    out = std::move(*model.points);
     return !out.empty();
 }
 
