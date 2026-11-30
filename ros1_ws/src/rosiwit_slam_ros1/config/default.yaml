@@ -355,6 +355,11 @@ localization:
     # 区域窗口 p90 到 280ms 的主因。false = 关闭, 每次全量重算 (原行为)。
     target_cov_reuse: true
     inlier_dist: 0.4               # 算"配上"的距离(m), 比上面更严。
+    # ★按设备取值 (2026-11-30):
+    #   14004361 = 0.4 (607fff5 现场调参: 对齐厂商 sqrt(scan_res)≈0.447 口径)
+    #   14003AO7 = 0.3 (现场指定; 同时与 persistency_sigma_hit*1.2 = 0.30 对齐,
+    #                   w 账本的"命中"窗口与匹配内点窗口同宽)
+    #   换机部署时不要直接覆盖这一行 —— 见 docs 部署清单。
                                    # 2026-11-29 14004361 现场: 0.3 -> 0.4 (对齐厂商
                                    # sqrt(vf_scan_res)≈0.447 的口径)。注意: accept/lost/
                                    # credible 0.85 等阈值是按 0.3 标定的, 放宽后 fitness
