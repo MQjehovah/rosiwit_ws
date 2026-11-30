@@ -422,6 +422,14 @@ TEST(OverlayMaintainerLockFreeViews, ConcurrentWritesAndLockFreeReads)
                 w.submit(j);
             }
         }
+        // ★flush() 的语义是"丢弃排队任务 + 等线程回到空闲"(换图用), 不是排空队列。
+        //   直接 flush 有可能把 300 个任务全丢掉, done 仍为 0 —— 这是本用例过去
+        //   ~40% 概率红的根因 (2026-11-30)。先等至少一份任务真的被执行。
+        const auto t_wait = std::chrono::steady_clock::now();
+        while (w.stats().done == 0 &&
+               std::chrono::steady_clock::now() - t_wait < std::chrono::seconds(5)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
         w.flush();
         stop.store(true);
         reader.join();

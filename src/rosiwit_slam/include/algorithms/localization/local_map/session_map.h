@@ -55,7 +55,11 @@ public:
   bool active() const { return active_; }
   const PoseStamped& anchor() const { return anchor_; }
   double ageS(double now_s) const { return active_ ? (now_s - created_s_) : 0.0; }
-  size_t size() const { return view_ ? view_->size() : 0; }
+  /// 会话点图当前点数 (体素合并后的视图)。
+  /// ★2026-11-30: 之前只读 view_, 而视图是惰性构建的 —— update() 之后若还没人调
+  ///   pointsWorld(), size() 恒返回 0 (loc_stats 的 session_map_size 一直是 0)。
+  ///   现在与 pointsWorld() 同源: 脏了就先构建, 不脏直接返回缓存。
+  size_t size() const { return pointsWorld()->size(); }
   size_t keyframes() const { return m_kfs.size(); }
 
   /// 桥接注册: 一帧机体系点云 + 当时的估计位姿。

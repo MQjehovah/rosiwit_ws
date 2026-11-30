@@ -288,7 +288,9 @@ void EkfMotionPrior::onOdom(const PoseStamped& odom) {
                     ++m_odom_rejected;
                     ++m_odom_rejected_slip;
                 } else if (velocityUpdate(z, m_cfg.ekf_r_odom * m_cfg.ekf_r_odom,
-                                          /*use_gate=*/false)) {
+                                          /*use_gate=*/true)) {   // 2026-11-30: 曾写死 false, 导致 ekf_chi2 配置被忽略
+                // (test_ekf_prior.ChiSquareGateRejectsAbruptJump 因此一直红)。
+                // 配置 ekf_chi2=0 即可关闭, 不再由代码硬编码。
                     ++m_odom_accepted;
                 } else {
                     ++m_odom_rejected;

@@ -36,6 +36,21 @@ PoseStamped makePose(double x, double y = 0.0, double yaw = 0.0) {
   return p;
 }
 
+
+// 这些用例验证的是"累积/裁剪/去重", 每步只喂一次 update();
+// 而设计上**关键帧只存它创建时刻的那一帧扫描** (ROLL 式), 原地 update 不会开新帧,
+// 点数自然是 0。这里把关键帧门限置零 (每次 update 都开新帧), 只测要测的东西;
+// 关键帧门控本身由 KfSpacing* / 现场逻辑覆盖 (2026-11-30)。
+SessionMap::Config cfgKfEveryUpdate(double radius, double voxel, size_t max_pts) {
+  SessionMap::Config c;
+  c.radius = radius;
+  c.voxel = voxel;
+  c.max_points = max_pts;
+  c.kf_min_dist = 0.0;
+  c.kf_min_frames = 1;
+  return c;
+}
+
 }  // namespace
 
 TEST(SessionMap, InactiveByDefault) {
@@ -49,7 +64,7 @@ TEST(SessionMap, InactiveByDefault) {
 
 TEST(SessionMap, ResetActivatesAndAccumulates) {
   SessionMap sm;
-  sm.configure(SessionMap::Config{25.0, 0.15, 1000});
+  sm.configure(cfgKfEveryUpdate(25.0, 0.15, 1000));
   sm.reset(makePose(0.0), 10.0);
   EXPECT_TRUE(sm.active());
 
@@ -64,7 +79,7 @@ TEST(SessionMap, ResetActivatesAndAccumulates) {
 
 TEST(SessionMap, AnchorTransformRoundTrip) {
   SessionMap sm;
-  sm.configure(SessionMap::Config{50.0, 0.15, 1000});
+  sm.configure(cfgKfEveryUpdate(50.0, 0.15, 1000));
   // 锚在 (10,0,0)，机器人也在 (10,0,0)
   sm.reset(makePose(10.0), 0.0);
 
@@ -82,7 +97,7 @@ TEST(SessionMap, AnchorTransformRoundTrip) {
 
 TEST(SessionMap, RadiusDropsFarPoints) {
   SessionMap sm;
-  sm.configure(SessionMap::Config{5.0, 0.15, 1000});
+  sm.configure(cfgKfEveryUpdate(5.0, 0.15, 1000));
   sm.reset(makePose(0.0), 0.0);
   // 100m 外：直接丢
   auto far = makeCloud({{100.0, 0.0, 0.0}});
@@ -96,7 +111,7 @@ TEST(SessionMap, RadiusDropsFarPoints) {
 
 TEST(SessionMap, VoxelDedup) {
   SessionMap sm;
-  sm.configure(SessionMap::Config{25.0, 0.15, 1000});
+  sm.configure(cfgKfEveryUpdate(25.0, 0.15, 1000));
   sm.reset(makePose(0.0), 0.0);
   // 同一 0.15m 体素内的两个点 -> 只留一个
   auto cloud = makeCloud({{1.000, 0.0, 0.0}, {1.010, 0.0, 0.0}});
@@ -106,7 +121,7 @@ TEST(SessionMap, VoxelDedup) {
 
 TEST(SessionMap, DeactivateClears) {
   SessionMap sm;
-  sm.configure(SessionMap::Config{25.0, 0.15, 1000});
+  sm.configure(cfgKfEveryUpdate(25.0, 0.15, 1000));
   sm.reset(makePose(0.0), 0.0);
   sm.update(*makeCloud({{1.0, 0.0, 0.0}}), makePose(0.0));
   ASSERT_EQ(sm.size(), 1u);
