@@ -146,6 +146,8 @@ public:
         m_commit_sink = std::move(hook);
     }
     uint64_t revision() const override { return m_revision.load(); }   // 原子量: 目标缓存判失效在定位线程上
+    /// 内存归因 (诊断): 账本/索引的条目数与估算占用 (JSON 片段, 不带外层花括号)
+    std::string memStatsJson() const override;
     // ---- 加锁实现 (原函数体改名, 由上面的公开入口统一加锁) ----
     CloudType::Ptr snapshotOverlayLocked();
     void popOverlayDeltaLocked(CloudType::Ptr& out);

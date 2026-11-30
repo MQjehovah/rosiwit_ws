@@ -10,6 +10,7 @@
 #include <numeric>
 #include <chrono>
 #include <cmath>
+#include <sstream>
 #include <iostream>
 
 namespace rosiwit_slam {
@@ -92,6 +93,22 @@ bool FpfhRansacGlobalLocalizer::setMap(const std::string& map_path,
               << " threads=" << threads
               << " ms=" << ms << std::endl;
     return true;
+}
+
+std::string FpfhRansacGlobalLocalizer::memStatsJson() const {
+    const double MB = 1024.0 * 1024.0;
+    const size_t down_n = m_map_down ? m_map_down->size() : 0;
+    const size_t xyz_n = m_map_xyz ? m_map_xyz->size() : 0;
+    const size_t fpfh_n = m_map_fpfh ? m_map_fpfh->size() : 0;
+    std::ostringstream os;
+    os.setf(std::ios::fixed);
+    os.precision(1);
+    os << "{\"down_pts\":" << down_n
+       << ",\"xyz_pts\":" << xyz_n
+       << ",\"fpfh_pts\":" << fpfh_n
+       << ",\"total_mb\":" << static_cast<double>(down_n * sizeof(PointType) + xyz_n * 16 + fpfh_n * 132) / MB
+       << "}";
+    return os.str();
 }
 
 bool FpfhRansacGlobalLocalizer::localize(const CloudType::Ptr& scan, GlobalCandidate& out) {

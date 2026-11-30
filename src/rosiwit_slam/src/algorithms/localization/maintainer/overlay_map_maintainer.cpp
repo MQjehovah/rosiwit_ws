@@ -4,6 +4,7 @@
 #include <cmath>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <pcl/io/pcd_io.h>
 #include <pcl/common/transforms.h>
 
@@ -1064,6 +1065,36 @@ void OverlayMapMaintainer::annotateBaseWeightsRange(MapModel& model, size_t begi
             else             m.flags &= static_cast<uint8_t>(~VoxelMeta::kStatic);
         }
     }
+}
+
+// 内存归因 (诊断, 2026-11-30): 账本与索引的实际条目数 + 估算占用。
+// 用法: 通过 /slam/debug/loc_stats 的 "mem" 字段读出, 不需要额外通道。
+// 估算按"条目数 x 单条开销(含 unordered_map 节点与桶数组摊分)"，只求量级正确。
+std::string OverlayMapMaintainer::memStatsJson() const {
+    std::lock_guard<std::recursive_mutex> lk(m_mu);
+    const double MB = 1024.0 * 1024.0;
+    const size_t base_pts = m_base ? m_base->size() : 0;
+    size_t cell_pts = 0;
+    for (const auto& kv : m_cells) if (kv.second) cell_pts += kv.second->size();
+    std::ostringstream os;
+    os.setf(std::ios::fixed);
+    os.precision(1);
+    os << "{\"ledger\":" << m_persistency.size()
+       << ",\"ledger_mb\":" << static_cast<double>(m_persistency.size() * (sizeof(PersistencyVoxel) + 12)) / MB
+       << ",\"occ\":" << m_occ.size()
+       << ",\"occ_mb\":" << static_cast<double>(m_occ.size() * (sizeof(int64_t) + sizeof(std::array<uint64_t, 8>) + 12)) / MB
+       << ",\"base_voxels\":" << m_base_voxels.size()
+       << ",\"base_voxels_mb\":" << static_cast<double>(m_base_voxels.size() * 32) / MB
+       << ",\"voxel_seen\":" << m_voxel_seen.size()
+       << ",\"voxel_seen_mb\":" << static_cast<double>(m_voxel_seen.size() * 28) / MB
+       << ",\"dead_base\":" << m_dead_base.size()
+       << ",\"cells\":" << m_cells.size()
+       << ",\"cell_pts\":" << cell_pts
+       << ",\"cell_mb\":" << static_cast<double>(cell_pts * sizeof(PointType)) / MB
+       << ",\"base_pts\":" << base_pts
+       << ",\"base_mb\":" << static_cast<double>(base_pts * sizeof(PointType)) / MB
+       << "}";
+    return os.str();
 }
 
 // 匹配目标用: 剔除 w 已降到 0 的底图点 (墙挪了/拆了 -> 射线证据判死)。

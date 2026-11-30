@@ -50,6 +50,9 @@ public:
     virtual void updateEnvironment(const CloudType::Ptr& /*overlay*/) {}
 
     virtual void configure(const GlobalLocalizeConfig& /*cfg*/) {}
+
+    /// 内存归因 (诊断, 2026-11-30): JSON 片段, 不带外层花括号
+    virtual std::string memStatsJson() const { return "{}"; }
 };
 
 } // namespace rosiwit_slam

@@ -17,6 +17,7 @@ public:
     void setMap(const std::string& map_path, const CloudType::Ptr& global_map) override;
     /// 统一地图模型: 兜底分块要知道每个点的 w (过滤未确认的新结构)
     void setModel(const std::string& map_path, const MapModelPtr& model) override;
+    std::string memStatsJson() const override;
     void setKeyframes(const std::vector<LocalKeyframe>& keyframes) override;
     CloudType::Ptr getLocalMap(const PoseStamped& pose) override;
     /// w-map: 提交的新结构直接进分块缓存 (当帧即可参与匹配)

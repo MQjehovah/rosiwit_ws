@@ -26,6 +26,8 @@ public:
     int localizeTopK(const CloudType::Ptr& scan, int max_k,
                      std::vector<GlobalCandidate>& out) override;
 
+    std::string memStatsJson() const override;
+
 private:
     GlobalLocalizeConfig m_cfg;
     CloudType::Ptr m_map_down;                              // 供 GICP 精配准

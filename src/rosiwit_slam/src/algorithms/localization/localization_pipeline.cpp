@@ -4878,6 +4878,19 @@ std::string LocalizationPipeline::debugStatsJson() {
        << ",\"pose_x\":" << m_pose.trans.x()
        << ",\"pose_y\":" << m_pose.trans.y()
        << ",\"pose_yaw\":" << std::atan2(m_pose.rot(1, 0), m_pose.rot(0, 0)) * 57.2957795
+       // ★内存归因 (2026-11-30): 每个子系统的实际条目数/估算占用, 用于回答
+       //   "内存到底在哪"。数值只求量级正确, 变化趋势比绝对值更有用。
+       << ",\"mem\":{\"model\":{\"pts\":" << (m_model ? m_model->size() : 0)
+       << ",\"meta_mb\":"
+       << static_cast<double>((m_model ? m_model->meta.size() : 0) * sizeof(VoxelMeta)) / (1024.0 * 1024.0)
+       << ",\"pts_mb\":"
+       << static_cast<double>((m_model ? m_model->size() : 0) * sizeof(PointType)) / (1024.0 * 1024.0)
+       << "},\"store\":{\"pts\":" << (m_store ? m_store->size() : 0)
+       << ",\"pts_mb\":"
+       << static_cast<double>((m_store ? m_store->size() : 0) * sizeof(PointType)) / (1024.0 * 1024.0)
+       << "},\"maintainer\":" << (m_maintainer ? m_maintainer->memStatsJson() : "{}")
+       << ",\"provider\":" << (m_local_map ? m_local_map->memStatsJson() : "{}")
+       << ",\"reloc\":" << (m_relocalizer ? m_relocalizer->memStatsJson() : "{}")
        << "}";
     return os.str();
 }

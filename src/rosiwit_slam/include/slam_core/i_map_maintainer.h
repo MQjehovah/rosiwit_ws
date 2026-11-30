@@ -123,6 +123,9 @@ public:
     /// 的 push 并发 (2026-11-28 实车 SIGSEGV: 行驶中 map save 的 voxelDownsample 撞上 append)。
     /// 需要在后台线程使用底图的地方都走这个快照。
     virtual MapModelPtr snapshotBaseModel() const { return MapModelPtr(); }
+    /// 内存归因 (诊断, 2026-11-30): 账本/索引的条目数与估算占用 (JSON 片段, 不带外层花括号)。
+    /// 读方在 1Hz 诊断线程上, 只做 size() 级别的读取, 持锁时间可忽略。
+    virtual std::string memStatsJson() const { return "{}"; }
     /// 回收已删除体素的点 (落盘时刻调用一次, 批量压缩)。
     virtual void reclaim() {}
     /// w-map: 新结构升格回调 (管道用它同步分块缓存; 默认无操作)

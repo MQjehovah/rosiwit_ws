@@ -2,6 +2,7 @@
 #include "algorithms/localization/local_map/keyframe_submap_provider.h"
 #include "algorithms/localization/localization_utils.h"
 #include <cmath>
+#include <sstream>
 #include <unordered_map>
 #include <algorithm>
 
@@ -22,6 +23,20 @@ void KeyframeSubmapProvider::setModel(const std::string& map_path,
                                       const MapModelPtr& model) {
     setMap(map_path, model ? model->points : CloudType::Ptr());
     m_model = model;   // 兜底分块用 meta[i].w 过滤 (intensity 不再是 w)
+}
+
+std::string KeyframeSubmapProvider::memStatsJson() const {
+    const double MB = 1024.0 * 1024.0;
+    size_t kf_pts = 0;
+    for (const auto& k : m_kfs) if (k.world) kf_pts += k.world->size();
+    std::ostringstream os;
+    os.setf(std::ios::fixed);
+    os.precision(1);
+    os << "{\"kfs\":" << m_kfs.size()
+       << ",\"kf_pts\":" << kf_pts
+       << ",\"kf_mb\":" << static_cast<double>(kf_pts * 16) / MB   // PointXYZ(16B)
+       << "}";
+    return os.str();
 }
 
 void KeyframeSubmapProvider::setKeyframes(const std::vector<LocalKeyframe>& keyframes) {

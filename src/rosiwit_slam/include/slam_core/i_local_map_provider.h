@@ -39,6 +39,9 @@ public:
     virtual void addWorldPoint(float /*x*/, float /*y*/, float /*z*/, float /*w*/) {}
 
     virtual void configure(const LocalMapConfig& /*cfg*/) {}
+
+    /// 内存归因 (诊断, 2026-11-30): JSON 片段, 不带外层花括号
+    virtual std::string memStatsJson() const { return "{}"; }
 };
 
 } // namespace rosiwit_slam
