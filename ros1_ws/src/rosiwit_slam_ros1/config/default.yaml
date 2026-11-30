@@ -572,6 +572,17 @@ localization:
     ratio_exit: 0.15         # 高于此算恢复可观
     exit_frames: 10          # 连续恢复帧数 -> Normal
     max_step_m: 3.0          # 单帧位移上限: 超过按跳变/换图处理, 不累计
+    # 沿轴重锁 (后台 worker, 只做一维搜索): Corridor 内每 period / 每走 min_travel
+    # 提交一次; 要求粗筛单峰 + 精配 fitness 比当前高 gain 才采纳; 结果是修正量。
+    relock_enabled: true
+    relock_period_s: 3.0
+    relock_min_travel_m: 2.0
+    relock_radius_m: 3.0
+    relock_step_m: 0.2
+    relock_yaw_deg: 3.0
+    relock_candidates: 2
+    relock_gain: 0.05
+    relock_max_age_s: 2.0
     block_map_write: true    # Corridor 内禁止 overlay / session map 写入
 
   # ---- B 阶段: 突变场景滚动子图 ----

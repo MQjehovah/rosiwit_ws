@@ -11,7 +11,6 @@ CorridorInput makeIn(double ratio, double x, double y = 0.0, double t = 0.0) {
     CorridorInput in;
     in.converged = true;
     in.trans_ratio = ratio;
-    in.fitness = 0.9;
     in.time = t;
     in.pos = Eigen::Vector3d(x, y, 0.0);
     in.weak_dir = Eigen::Vector3d(1.0, 0.0, 0.0);

@@ -40,7 +40,6 @@ struct CorridorInput {
     bool   converged = false;
     double trans_ratio = 1.0;                    // λmin/λmax (平移块); 1=各向同性/未算
     Eigen::Vector3d weak_dir = Eigen::Vector3d::UnitX();   // 弱方向 (世界系, 3D)
-    double fitness = 0.0;                        // 仅诊断/上层用, 不参与判定
     double time = 0.0;
     Eigen::Vector3d pos = Eigen::Vector3d::Zero();  // 世界系位姿 (累计位移用)
     bool   abs_anchor = false;                   // 本帧拿到绝对观测 (反光板/重定位)

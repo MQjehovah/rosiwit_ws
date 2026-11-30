@@ -417,6 +417,15 @@ bool LocalizationPipeline::init(const std::string& config_path) {
                 ccfg.exit_frames      = getv<int>(cc, "exit_frames", ccfg.exit_frames);
                 ccfg.max_step_m       = getv<double>(cc, "max_step_m", ccfg.max_step_m);
                 m_corridor_block_write = getv<bool>(cc, "block_map_write", m_corridor_block_write);
+                m_corridor_relock_cfg.enabled        = getv<bool>(cc, "relock_enabled", m_corridor_relock_cfg.enabled);
+                m_corridor_relock_cfg.period_s       = getv<double>(cc, "relock_period_s", m_corridor_relock_cfg.period_s);
+                m_corridor_relock_cfg.min_travel_m   = getv<double>(cc, "relock_min_travel_m", m_corridor_relock_cfg.min_travel_m);
+                m_corridor_relock_cfg.radius_m       = getv<double>(cc, "relock_radius_m", m_corridor_relock_cfg.radius_m);
+                m_corridor_relock_cfg.step_m         = getv<double>(cc, "relock_step_m", m_corridor_relock_cfg.step_m);
+                m_corridor_relock_cfg.yaw_deg        = getv<double>(cc, "relock_yaw_deg", m_corridor_relock_cfg.yaw_deg);
+                m_corridor_relock_cfg.candidates     = getv<int>(cc, "relock_candidates", m_corridor_relock_cfg.candidates);
+                m_corridor_relock_cfg.gain           = getv<double>(cc, "relock_gain", m_corridor_relock_cfg.gain);
+                m_corridor_relock_cfg.max_age_s      = getv<double>(cc, "relock_max_age_s", m_corridor_relock_cfg.max_age_s);
             }
             m_corridor.configure(ccfg);
         }
@@ -683,6 +692,14 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         m_target_ready = false;
     }
     m_prior->configure(m_motion_cfg);
+    // 沿轴重锁 worker (Step 3): 独立 matcher, 只在走廊模式里收任务。
+    if (m_corridor_relock_cfg.enabled) {
+        m_corridor_worker = std::make_unique<CorridorRelockWorker>(
+            LocalizationFactory::createMatcher(m_matcher_name), m_matcher_cfg,
+            m_corridor_relock_cfg);
+        m_corridor_worker->start();
+        diag::log('I', "LocPipeline", "corridor relock worker started");
+    }
     m_local_map->configure(m_local_map_cfg);
     m_monitor->configure(m_monitor_cfg);
     m_relocalizer->configure(m_global_cfg);
@@ -758,6 +775,11 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
 }
 
 LocalizationPipeline::~LocalizationPipeline() {
+    // 走廊重锁 worker 只用自己的 matcher + 共享点云快照, 最先停。
+    if (m_corridor_worker) {
+        m_corridor_worker->stop();
+        m_corridor_worker.reset();
+    }
     // fitness_base 后台探测: 先停兼容线程, 再等执行器里的在途任务 (任务体捕获 this,
     // 会读 m_local_map 的 crop; 必须在本对象成员析构前收干净)。
     {
@@ -2507,8 +2529,7 @@ CloudType::Ptr LocalizationPipeline::buildAnchoredTarget(const PoseStamped& pose
     return target;
 }
 
-bool LocalizationPipeline::tryBoundedRecovery(const CloudType::Ptr& scan, double radius_override,
-                                              double yaw_limit_deg, double bar_override) {
+bool LocalizationPipeline::tryBoundedRecovery(const CloudType::Ptr& scan) {
     // 出口重锁: 在推算位姿附近做有界局部多起点配准(优于全局检索; 叠加层帮助在新货环境重锁)
     if (!m_local_map || !m_matcher) return false;
     CloudType::Ptr target;
@@ -2533,19 +2554,15 @@ bool LocalizationPipeline::tryBoundedRecovery(const CloudType::Ptr& scan, double
     //   跑不完, 且搜不到 2~3m 级的位姿误差 —— 实机"判丢后永远恢复不了"的根因。
     //   接受线 = global.relocation_fitness (与二阶段全局重定位同一条线)。
     const auto t0 = std::chrono::steady_clock::now();
-    const double bar = (bar_override > 0.0) ? bar_override : m_global_cfg.relocation_fitness;
+    const double bar = m_global_cfg.relocation_fitness;
     PoseStamped best;
     double best_fit = -1.0;
     bool found = false;
 
-    const double R = (radius_override > 0.0) ? radius_override
-                                             : std::max(1.0, m_global_cfg.grid_radius);
+    const double R = std::max(1.0, m_global_cfg.grid_radius);
     const double cell = std::max(0.1, m_global_cfg.grid_cell);
     const double step_xy = std::max(0.1, m_global_cfg.grid_step_xy);
     const double yaw_step = std::max(1.0, m_global_cfg.grid_yaw_step_deg);
-    const double yaw_lim = (yaw_limit_deg > 0.0) ? yaw_limit_deg : 180.0;
-    // 窄窗时步长不要大于窗口, 否则只剩单个负向候选 (沿廊重锁需要 -lim/0/+lim 三个)
-    const double yaw_step_eff = std::min(yaw_step, std::max(1.0, yaw_lim));
     const int K = std::max(1, m_global_cfg.grid_candidates);
     const double min_score = m_global_cfg.grid_min_score;
 
@@ -2614,7 +2631,7 @@ bool LocalizationPipeline::tryBoundedRecovery(const CloudType::Ptr& scan, double
     };
     std::vector<Cand> cands;
     const int nxy = static_cast<int>(std::ceil(R / step_xy));
-    for (double dyaw = -yaw_lim; dyaw <= yaw_lim + 1e-9; dyaw += yaw_step_eff) {
+    for (double dyaw = -180.0; dyaw < 180.0; dyaw += yaw_step) {
         const double a = dyaw * M_PI / 180.0;
         const double ca = std::cos(a), sa = std::sin(a);
         for (int ix = -nxy; ix <= nxy; ++ix) {
@@ -2709,6 +2726,100 @@ bool LocalizationPipeline::tryBoundedRecovery(const CloudType::Ptr& scan, double
     FlightRecorder::instance().event("RECOVERY", "bounded recovery fitness=" +
                                       std::to_string(best_fit));
     return true;
+}
+
+void LocalizationPipeline::tryApplyCorridorRelock(double now) {
+    if (!m_corridor_worker) return;
+    if (!m_initialized.load() || m_status.load() != LOCALIZED) return;
+    CorridorRelockResult r;
+    if (!m_corridor_worker->take(r)) return;
+    if (!r.ok || !r.peak_ok) return;   // 平坦/双峰: 不猜
+    const double age = now - r.stamp;
+    if (!(age >= 0.0) || age > m_corridor_relock_cfg.max_age_s) return;
+    const double bar =
+        std::max(m_global_cfg.relocation_fitness, r.fitness_now + m_corridor_relock_cfg.gain);
+    if (r.fitness_refined < bar) {
+        diag::log('I', "LocPipeline",
+                  "corridor relock rejected: fit=" + std::to_string(r.fitness_refined) +
+                      " < bar=" + std::to_string(bar));
+        return;
+    }
+    // 合理性: 只接受"沿轴小修正", 不接受大跳/大转角 (那是重定位的活)。
+    if (std::fabs(r.offset_along) > m_corridor_relock_cfg.radius_m + 0.5 ||
+        std::fabs(r.yaw_deg) > 10.0 ||
+        r.t_corr.norm() > m_corridor_relock_cfg.radius_m + 1.0) {
+        diag::log('I', "LocPipeline",
+                  "corridor relock rejected: offset=" + std::to_string(r.offset_along) +
+                      " yaw=" + std::to_string(r.yaw_deg));
+        return;
+    }
+    // 修正量作用到**当前位姿** (结果提交后车还在动, 不能用它覆盖绝对位姿)。
+    PoseStamped np;
+    np.time = now;
+    np.trans = r.R_corr * m_pose.trans + r.t_corr;
+    np.rot = Eigen::Quaterniond(r.R_corr * m_pose.rot).normalized().toRotationMatrix();
+    m_out_lim_bypass = true;
+    m_pose = np;
+    m_pose.time = now;
+    m_last_accepted = np;
+    m_have_last_accepted = true;
+    m_coast_count = 0;
+    m_escape_cnt = 0;
+    m_escape_prev_valid = false;
+    m_has_cached_target = false;
+    m_deskew_prev_valid = false;
+    m_maha_bypass_frames = 5;
+    m_corr_prev_valid = false;
+    m_consistent_cnt = 0;
+    {
+        std::lock_guard<std::mutex> prior_lk(m_prior_mu);
+        if (m_prior) m_prior->resetPose(m_pose);
+    }
+    {
+        std::lock_guard<std::mutex> fk(m_fusion_mu);
+        if (m_fusion) m_fusion->reset(m_pose);
+    }
+    {
+        std::lock_guard<std::mutex> lk(m_session_map_mu);
+        if (m_session_map.active()) m_session_map.deactivate();
+    }
+    m_smoother.reset(m_pose);
+    m_hyp.reset(m_pose);
+    m_hyp_ambiguous_prev = false;
+    m_corridor.reset();   // 这次修正算一次锚: 沿轴累计清零
+    m_healthy_streak = 0;
+    m_unhealthy_streak = 0;
+    diag::log('I', "LocPipeline",
+              "corridor relock applied: offset=" + std::to_string(r.offset_along) +
+                  " yaw=" + std::to_string(r.yaw_deg) +
+                  " fit=" + std::to_string(r.fitness_refined));
+}
+
+void LocalizationPipeline::maybeSubmitCorridorRelock(const CloudType::Ptr& scan, double now) {
+    if (!m_corridor_worker || !m_corridor_relock_cfg.enabled) return;
+    if (!m_initialized.load() || m_status.load() != LOCALIZED) return;
+    if (m_corridor_out.state != CorridorState::Corridor) return;
+    if (!scan || scan->empty()) return;
+    if (!m_cached_target || m_cached_target->empty()) return;
+    if (m_corridor_worker->busy()) return;
+    if (now - m_last_corridor_submit_t < m_corridor_relock_cfg.period_s) return;
+    if (m_last_corridor_submit_t > 0.0 &&
+        m_corridor_out.axis_travel - m_last_corridor_submit_travel <
+            m_corridor_relock_cfg.min_travel_m) {
+        return;
+    }
+    CorridorRelockJob job;
+    job.scan = scan;
+    job.target = m_cached_target;   // tracking 线程持有, worker 只读快照
+    job.guess = m_pose;
+    job.guess.time = now;
+    job.weak_dir = m_last_match.trans_weak_dir;
+    job.fitness_now = m_last_match.fitness;
+    job.stamp = now;
+    if (m_corridor_worker->submit(std::move(job))) {
+        m_last_corridor_submit_t = now;
+        m_last_corridor_submit_travel = m_corridor_out.axis_travel;
+    }
 }
 
 bool LocalizationPipeline::acceptMatch(const MatchResult& res, const CloudType::Ptr& scan,
@@ -3191,6 +3302,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         }
     }
     if (!m_initialized.load()) return;
+
+    // 走廊模式: 先看后台沿轴搜索有没有新结果 (修正量作用到当前位姿, 再算 guess)。
+    tryApplyCorridorRelock(f.end_time);
 
     PoseStamped guess;
     {
@@ -4155,7 +4269,6 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         ci.converged = res.converged;
         ci.trans_ratio = res.trans_ratio;
         ci.weak_dir = res.trans_weak_dir;
-        ci.fitness = res.fitness;
         ci.time = f.end_time;
         ci.pos = out_pose.trans;
         ci.abs_anchor = false;   // TODO(Step 4): 反光板绝对位姿到达时置 true
@@ -4169,6 +4282,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         } else if (m_corridor_out.exited) {
             diag::log('I', "LocPipeline", "corridor mode OFF (observability recovered / anchor)");
         }
+        // 走廊里每 period / 每 min_travel 提交一次后台沿轴搜索 (只做一维)
+        maybeSubmitCorridorRelock(scan, f.end_time);
     }
     // 退化帧禁止自更新写图: 错位姿的扫描会把"错走廊"固化成自洽错图, 比漂移更危险。
     const bool corridor_write_ok =

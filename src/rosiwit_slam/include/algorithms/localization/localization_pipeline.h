@@ -23,6 +23,7 @@
 #include "algorithms/localization/hypothesis/hypothesis_manager.h"
 #include "algorithms/localization/smoother/fixed_lag_smoother.h"
 #include "algorithms/localization/corridor_monitor.h"
+#include "algorithms/localization/corridor_relock.h"
 #include "slam_core/i_map_store.h"
 
 namespace rosiwit_slam {
@@ -103,10 +104,7 @@ private:
     bool anchorOk(const MatchResult& res, bool accepted) const;
     /// 按逐点时间戳把一帧扫描补偿到帧末位姿; 旋转时避免点云在时间上被拉斜.
     CloudType::Ptr deskewScan(const LidarFrame& f, const PoseStamped& end_pose);
-    bool tryBoundedRecovery(const CloudType::Ptr& scan,
-                            double radius = -1.0,
-                            double yaw_limit_deg = -1.0,
-                            double bar = -1.0);   // 出口重锁(有界局部重定位); 参数<0=默认
+    bool tryBoundedRecovery(const CloudType::Ptr& scan);   // 出口重锁(有界局部重定位)
     CloudType::Ptr buildTarget(const PoseStamped& pose);
     /// 锚定模式目标: 底图 crop + overlay (压制同区域旧点) —— 探测重锚/正常锚定用
     CloudType::Ptr buildAnchoredTarget(const PoseStamped& pose);   // 局部地图 + 叠加层(含压制)
@@ -243,6 +241,13 @@ private:
     CorridorMonitor     m_corridor;
     CorridorOutput      m_corridor_out;
     bool                m_corridor_block_write = true;
+    // 沿轴重锁 (Step 3): 后台 worker + 单槽结果; 只做一维搜索, 输出修正量。
+    std::unique_ptr<CorridorRelockWorker> m_corridor_worker;
+    CorridorRelockConfig m_corridor_relock_cfg;
+    double m_last_corridor_submit_t = -1.0e9;
+    double m_last_corridor_submit_travel = 0.0;
+    void tryApplyCorridorRelock(double now);
+    void maybeSubmitCorridorRelock(const CloudType::Ptr& scan, double now);
 
     // 雷达 -> IMU 外参 (ROS1 override YAML 顶层的 r_il/t_il)。
     // 建图前端在内部做了这个变换, 定位路径没有; 实机雷达前倾 43 度时,
