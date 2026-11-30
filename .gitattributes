@@ -1,0 +1,40 @@
+# Line endings: repo-wide LF.
+#   Build/run target is Linux (aarch64 Ubuntu 18.04); LF is the only correct EOL.
+#   Windows side only edits files -- core.autocrlf rewriting whole files caused
+#   "change one line, diff 5000 lines" noise (2026-11-30). Keep this file ASCII:
+#   git's attribute parser rejected a BOM/non-ASCII variant silently.
+* text=auto eol=lf
+
+# Binary / large files: no EOL or text conversion at all.
+*.pcd     binary
+*.ply     binary
+*.pgm     binary
+*.png     binary
+*.jpg     binary
+*.jpeg    binary
+*.bmp     binary
+*.gif     binary
+*.tif     binary
+*.tiff    binary
+*.pdf     binary
+*.tgz     binary
+*.tar     binary
+*.gz      binary
+*.zip     binary
+*.xz      binary
+*.so      binary
+*.a       binary
+*.o       binary
+*.deb     binary
+*.bag     binary
+*.xzmap   binary
+*.db      binary
+*.sqlite  binary
+*.stl     binary
+
+# Plain-text models (some exporters emit CRLF); normalize to LF explicitly.
+*.dae     text eol=lf
+*.urdf    text eol=lf
+*.xacro   text eol=lf
+*.obj     text eol=lf
+*.mtl     text eol=lf
