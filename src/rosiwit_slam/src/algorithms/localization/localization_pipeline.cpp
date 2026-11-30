@@ -528,7 +528,6 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
     }
     auto mtc = loc["maintainer"];
     if (mtc) {
-        m_maintainer_cfg.enabled          = getv<bool>(mtc, "enabled", m_maintainer_cfg.enabled);
         m_maintainer_cfg.fitness_trigger  = getv<double>(mtc, "fitness_trigger", m_maintainer_cfg.fitness_trigger);
         m_maintainer_cfg.min_keyframe_dist = getv<double>(mtc, "min_keyframe_dist", m_maintainer_cfg.min_keyframe_dist);
         m_maintainer_cfg.min_confirm      = getv<int>(mtc, "min_confirm", m_maintainer_cfg.min_confirm);
@@ -1839,16 +1838,18 @@ void LocalizationPipeline::setMapData(const MapData& data) {
     //   不在这里写盘, 由 mapSaveWorker 按 working_map_save_min 周期统一落盘。
     //   否则底图点没有 w -> w_support=0 -> anchorOk 永远不过 -> 写图死锁
     //   (2026-11-29 14004361 实机)。
-    if (!using_working_map && m_maintainer) {
+    if (!using_working_map) {
         const double vox = m_maintainer_cfg.voxel > 0 ? m_maintainer_cfg.voxel : 0.3;
         MapModelPtr gen = m_model->downsampleVoxel(static_cast<float>(vox));
-        m_maintainer->annotateBaseWeights(*gen);
+        // 有维护器: 同时写入 w 初值; 关闭自更新时只做 0.3m 降采样 (匹配口径一致)。
+        if (m_maintainer) m_maintainer->annotateBaseWeights(*gen);
         m_model = gen;
         m_map = m_model->points;
         using_working_map = true;
         std::cout << "[LocPipeline] setMapData: working map generated in memory ("
-                  << m_map->size() << " pts @ " << vox
-                  << "m, w in meta), saved later by mapSaveWorker" << std::endl;
+                  << m_map->size() << " pts @ " << vox << "m, "
+                  << (m_maintainer ? "w in meta" : "no maintainer")
+                  << "), saved later by mapSaveWorker" << std::endl;
     }
     std::cout << "[LocPipeline] setMapData: " << m_map->size() << " pts, "
               << lkfs.size() << " keyframes" << std::endl;
