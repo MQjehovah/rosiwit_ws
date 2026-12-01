@@ -111,9 +111,14 @@ public:
     std::string name() const override { return m_pipeline_name; }
     bool getGlobalMap(PointVec& out) override;
     bool getGlobalMap(CloudType& out) override;
+
     bool getOverlayCloud(PointVec& out) override;
     bool getWorkingMapCloud(PointVec& out) override;
     bool getWorkingMapCloud(CloudType& out) override;
+    /// 2026-12-01 修复: w 轻量云的转发一直缺失, ROS1 接口得到基类默认 false
+    /// -> /slam/debug/overlay_map 永远走 fallback。
+    bool getWorkingMapCloudXI(pcl::PointCloud<pcl::PointXYZI>& out, float leaf = 0.3f) override;
+
     uint64_t workingMapRevision() const override;
     bool getSessionMapCloud(PointVec& out) override;
     std::string debugStatsJson() override;

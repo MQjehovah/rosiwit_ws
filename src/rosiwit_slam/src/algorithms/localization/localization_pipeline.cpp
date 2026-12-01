@@ -2085,7 +2085,7 @@ bool LocalizationPipeline::getMapCloud(PointVec& out) {
             std::chrono::duration_cast<std::chrono::seconds>(now - xi_last_log).count() < 10)
             return;
         xi_last_log = now;
-        std::cerr << "[working_map_xi] fail: " << why
+        std::cout << "[working_map_xi] fail: " << why
                   << " (map_pts=" << (m_map ? m_map->size() : 0)
                   << " model_pts=" << (m_model ? m_model->size() : 0)
                   << " maintainer=" << (m_maintainer ? 1 : 0) << ")" << std::endl;

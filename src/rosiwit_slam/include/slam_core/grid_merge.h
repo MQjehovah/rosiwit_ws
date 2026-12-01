@@ -6,6 +6,7 @@
 // 结论 (free/occupied) 一律不覆盖。
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <vector>
@@ -54,6 +55,64 @@ inline size_t overlayGrid(GridInfo& cur, const GridInfo& prior) {
         }
     }
     return copied;
+}
+
+/// 把 cur 的画布扩到 "cur ∪ prior" 的世界范围, 再把 prior 补进 cur 的 unknown 格。
+///
+/// 为什么需要: 扩图存盘时 cur 只由**本会话**的射线证据生成 (画布=新扫区域的点云外框),
+/// 旧图区域整块落在画布外 —— 只 overlay 不扩画布会把一张几百米的图缩成几十米
+/// (实机 2026-12-01: 原图 268x625m, 存出来 40x46m, 旧区域全丢)。
+/// @return 实际填充的格子数 (扩画布复制 cur 的格子不计)
+inline size_t unionGrid(GridInfo& cur, const GridInfo& prior) {
+    if (prior.data.empty() || prior.width <= 0 || prior.height <= 0 || prior.resolution <= 0.0) {
+        return 0;
+    }
+    if (cur.data.empty() || cur.width <= 0 || cur.height <= 0 || cur.resolution <= 0.0) {
+        cur = prior;
+        return static_cast<size_t>(prior.width) * static_cast<size_t>(prior.height);
+    }
+    const double res = cur.resolution;
+    const double cx0 = cur.origin_x;
+    const double cy0 = cur.origin_y;
+    const double cx1 = cx0 + cur.width * res;
+    const double cy1 = cy0 + cur.height * res;
+    const double px0 = prior.origin_x;
+    const double py0 = prior.origin_y;
+    const double px1 = px0 + prior.width * prior.resolution;
+    const double py1 = py0 + prior.height * prior.resolution;
+    const double x0 = std::min(cx0, px0);
+    const double y0 = std::min(cy0, py0);
+    const double x1 = std::max(cx1, px1);
+    const double y1 = std::max(cy1, py1);
+    const int w = static_cast<int>(std::ceil((x1 - x0) / res - 1e-9));
+    const int h = static_cast<int>(std::ceil((y1 - y0) / res - 1e-9));
+    if (w <= 0 || h <= 0) return 0;
+    if (w == cur.width && h == cur.height &&
+        std::fabs(x0 - cx0) < 1e-9 && std::fabs(y0 - cy0) < 1e-9) {
+        return overlayGrid(cur, prior);   // 画布已经够大
+    }
+    GridInfo grown;
+    grown.width = w;
+    grown.height = h;
+    grown.resolution = res;
+    grown.origin_x = x0;
+    grown.origin_y = y0;
+    grown.data.assign(static_cast<size_t>(w) * static_cast<size_t>(h), -1);
+    const int dx = static_cast<int>(std::lround((cx0 - x0) / res));
+    const int dy = static_cast<int>(std::lround((cy0 - y0) / res));
+    for (int y = 0; y < cur.height; ++y) {
+        const int gy = y + dy;
+        if (gy < 0 || gy >= h) continue;
+        const size_t src_row = static_cast<size_t>(y) * static_cast<size_t>(cur.width);
+        const size_t dst_row = static_cast<size_t>(gy) * static_cast<size_t>(w);
+        for (int x = 0; x < cur.width; ++x) {
+            const int gx = x + dx;
+            if (gx < 0 || gx >= w) continue;
+            grown.data[dst_row + static_cast<size_t>(gx)] = cur.data[src_row + static_cast<size_t>(x)];
+        }
+    }
+    cur = std::move(grown);
+    return overlayGrid(cur, prior);
 }
 
 }  // namespace rosiwit_slam

@@ -1078,6 +1078,13 @@ void SlamPipeline::accumulateRgbMap(const pcl::PointCloud<pcl::PointXYZRGB>::Ptr
     }
 }
 
+// 2026-12-01 修复: w 轻量云一直没有转发到定位管线 (基类默认返回 false),
+// 现场后果: /slam/debug/overlay_map 永远走 getGlobalMap fallback, intensity ≠ w。
+bool SlamPipeline::getWorkingMapCloudXI(pcl::PointCloud<pcl::PointXYZI>& out, float leaf) {
+    if (m_localization) return m_localization->getWorkingMapCloudXI(out, leaf);
+    return false;
+}
+
 bool SlamPipeline::getGlobalMap(PointVec& out) {
     // 扩展建图会话中: 旧图 + 变换后的会话图 (未 finalize 时 map_manager 里只有会话图)
     if (m_extending.load()) {
