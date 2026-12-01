@@ -1435,8 +1435,10 @@ bool SlamPipeline::finalizeExtendMapping(MapMergeStats& out) {
         session_cloud->height = 1;
     }
     if (session_cloud->empty()) {
-        std::cerr << "[SlamPipeline] extend mapping: session map is empty" << std::endl;
-        return false;
+        // 车没动 / 前端没出关键帧: 仍然允许保存 (结果就是原图)。因为"没扫到新东西"
+        // 不该让 App 的存图失败, 但要留日志以便现场判断是不是真的没动。
+        std::cout << "[SlamPipeline] extend mapping: session map is empty -> save prior map only"
+                  << std::endl;
     }
     std::vector<KeyFrame> session_kfs;
     if (m_loop) m_loop->getKeyframes(session_kfs);
