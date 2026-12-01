@@ -511,7 +511,9 @@ bool Ros1SlamInterface::doStopMap(
         // 合并后的画布比旧图大很多 (此例 705x440 -> 807x830),
         // 新增的那一小块周围全是"从未观测", 把 unknown 从 34% 拉到 67%。
         // 口径应该一致: 在**旧图范围内**比 unknown。
-        if (extending_.load() && extend_prior_grid_.width > 0 && !extend_prior_grid_.data.empty()) {
+        // 2026-12-01: 只要知道旧图范围就用它算 unknown —— 不依赖 extending_
+        // (实测: 开关会被模式切换清掉, 结果还是用全画布 60% 导致 60.09% 被拒)
+        if (extend_prior_grid_.width > 0 && !extend_prior_grid_.data.empty()) {
             size_t in_n = 0, in_unk = 0;
             for (int yy = 0; yy < gi.height; ++yy) {
                 const double wy = gi.origin_y + (yy + 0.5) * gi.resolution;
@@ -628,6 +630,10 @@ bool Ros1SlamInterface::doStopMap(
         // 旧实现还会从同一张灰度图导出 <base>.jpg 与 <dir>/thumb.png (App 的缩略图)
         writeMapThumbnails(base);
     }
+
+    // 存图完成: 旧图基准只对本次扩展有效, 清掉避免下次误用
+    extend_prior_grid_ = rosiwit_slam::GridInfo();
+    extend_prior_unknown_frac_ = -1.0;
 
     std::string charging_json;
     if (!callTagDetect(charging_json)) {
@@ -805,6 +811,18 @@ bool Ros1SlamInterface::doExpandMap(
                               engine_.latestOutput(last) && last.has_new_pose;
         use_core_pose = have_loc;
         core_pose = last.pose;
+        if (!use_core_pose) {
+            // App 在"已经在建图"状态下重试时, 当前输出是会话系不能用。
+            // 用 120 s 内的最后一次定位位姿 (它已钉在地图上)。
+            std::lock_guard<std::mutex> lk(last_loc_mu_);
+            const double age = ros::WallTime::now().toSec() - last_loc_time_.load();
+            if (last_loc_time_.load() > 0.0 && age < 120.0) {
+                core_pose = last_loc_pose_;
+                use_core_pose = true;
+                std::cout << "[ros1_slam] extend: use cached localized pose (age "
+                          << age << " s)" << std::endl;
+            }
+        }
         if (have_loc) {
             eff_init.pose.pose.position.x = last.pose.trans.x();
             eff_init.pose.pose.position.y = last.pose.trans.y();

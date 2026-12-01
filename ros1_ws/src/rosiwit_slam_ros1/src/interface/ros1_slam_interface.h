@@ -499,6 +499,12 @@ private:
     std::atomic<bool> map_switch_busy_{false};
     /// 扩展建图会话中 (App 的 update_map_operation 之后, 直到切走模式/存图完成)。
     std::atomic<bool> extending_{false};
+    // 2026-12-01: 最后一次 LOCALIZATION 态的位姿 (core 系)。
+    // 扩展建图时 App 常在"re已经在建图"的状态下重试调用, 那时当前输出是会话系,
+    // 不能当初始位姿; 用这份缓存代替 App 传来的 (它的 yaw 会差 90°)。
+    mutable std::mutex last_loc_mu_;
+    rosiwit_slam::PoseStamped last_loc_pose_;
+    std::atomic<double> last_loc_time_{0.0};
     /// 2026-12-01: 扩展建图时保存旧图 2D 栅格 (stop 时用它算"旧图范围内的 unknown")
     rosiwit_slam::GridInfo extend_prior_grid_;
     /// 扩展建图: 旧图 PGM 的 unknown 占比 (<0 = 不在扩图会话)。存图质量门限用它做
