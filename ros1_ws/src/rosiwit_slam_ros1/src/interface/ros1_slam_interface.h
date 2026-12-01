@@ -299,6 +299,7 @@ private:
 
     // 输入钩子在 FrontEnd 线程写, 0.1s 发布定时器在 io 线程读 -> atomic
     std::atomic<bool> have_imu_{false}, have_laser_{false};   // legacy 的 get_imu_data_/get_laser_data_
+    std::atomic<double> global_map_last_pub_wall_{0.0};   // /global_map 最后一次成功发布
     std::atomic<bool> debug_map_published_{false};            // 每进一次模式只发一次 global_map
     std::atomic<double> realtime_grid_map_area_{0.0};   // 主线程写(1Hz), tick 读
     std::atomic<bool> curr_pose_valid_{false};    // 用于定位高频重发

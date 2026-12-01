@@ -1106,10 +1106,34 @@ bool SlamPipeline::getGlobalMap(PointVec& out) {
     if (m_mode == PipelineMode::MAPPING && m_map_mgr) {
         PointVec m;
         if (m_map_mgr->getGlobalMap(m) && !m.empty()) {
+            if (m_extending.load()) {
+                // 扩展建图: map_manager 里只有**会话系**的图, 对外必须变换到地图系,
+                // 否则与 /slam/debug/overlay_map (地图系) 对不上 (2026-12-01 实测)。
+                PoseStamped T;
+                {
+                    std::lock_guard<std::mutex> lk(m_extend_mu);
+                    T = m_extend_have_corr ? m_extend_corr : m_extend_init;
+                }
+                Eigen::Affine3d A = Eigen::Affine3d::Identity();
+                A.rotate(T.rot);
+                A.translate(T.trans);
+                out.clear();
+                out.reserve(m.size());
+                for (const auto& p : m) {
+                    const V3D w = A * V3D(p.x, p.y, p.z);
+                    PointType q;
+                    q.x = static_cast<float>(w.x());
+                    q.y = static_cast<float>(w.y());
+                    q.z = static_cast<float>(w.z());
+                    out.push_back(q);
+                }
+                return true;
+            }
             out = std::move(m);
             return true;
         }
     }
+
     if (m_frontend) return m_frontend->getGlobalMap(out);
     if (m_map_mgr) return m_map_mgr->getGlobalMap(out);
     return false;

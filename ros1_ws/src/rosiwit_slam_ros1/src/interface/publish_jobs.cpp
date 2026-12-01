@@ -211,7 +211,8 @@ void Ros1SlamInterface::buildGlobalMapMessage() {
     vg.filter(*map_ds_);
     ensureCloudDims(*map_ds_);
     point_map_puber_.publish(toPointCloud2(*map_ds_, kMapFrame, ros::Time::now()));
-    debug_map_published_.store(true);   // 只有真正发出去才算完成, 失败留给 startPub 重试
+    debug_map_published_.store(true);
+    global_map_last_pub_wall_.store(ros::WallTime::now().toSec());   // 只有真正发出去才算完成, 失败留给 startPub 重试
     } catch (const std::exception& e) {
         std::cerr << "[global_map] publish FAILED: " << e.what() << std::endl;
     } catch (...) {

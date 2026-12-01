@@ -117,12 +117,17 @@ void Ros1SlamInterface::startPub() {
     }
 
     // 整图只在 debug 打开时发, 每个模式一次 (legacy.cpp:936)
-    if (debug_publish_ && !debug_map_published_.load() &&
+    // 2026-12-01: 之前是"每个模式只发一次", 结果 /global_map 停在会话开始那一帧
+    // (实测看起来像"只有一帧地图", 且与 working_map 坐标系不一致)。
+    // 现在: 首次发 + 每 60s 刷新 (与 /slam/debug/overlay_map 同一节奏)。
+    if (debug_publish_ &&
         (mode == SlamMode::LOCALIZATION ||
          (mode == SlamMode::MAPPING && have_imu_.load() && have_laser_.load()))) {
-        // 失败(取不到图) 不能置位, 否则一次失败就永远不再重试 -> 定位模式下 /global_map 永远为空
         const double now_wall = ros::WallTime::now().toSec();
-        if (now_wall >= next_debug_map_try_) {
+        const bool never = !debug_map_published_.load();
+        const bool stale = (now_wall - global_map_last_pub_wall_.load()) >= 60.0;
+        if ((never || stale) && now_wall >= next_debug_map_try_) {
+        // 失败(取不到图) 不能置位, 否则一次失败就永远不再重试 -> 定位模式下 /global_map 永远为空
             next_debug_map_try_ = now_wall + 2.0;   // 失败每 2s 重试, 成功由 worker 置位
             scheduleGlobalMapJob();
         }
