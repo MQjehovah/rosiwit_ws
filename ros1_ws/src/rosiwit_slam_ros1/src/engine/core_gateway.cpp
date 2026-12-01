@@ -347,6 +347,28 @@ bool SlamAlgorithm::beginExtendMap(const MapData& prior, const GridInfo& prior_g
     return ok;
 }
 
+bool SlamAlgorithm::beginExtendMapCore(const rosiwit_slam::MapData& prior,
+                                     const rosiwit_slam::GridInfo& prior_grid,
+                                     const rosiwit_slam::PoseStamped& core_pose) {
+    if (!resetCore()) {
+        std::cout << "[slam_algo] beginExtendMapCore: resetCore failed" << std::endl;
+        return false;
+    }
+    discardPendingInput();
+    if (!lockExcl(core_excl_mu_, 5000, "beginExtendMap")) return false;
+    std::lock_guard<std::timed_mutex> excl(core_excl_mu_, std::adopt_lock);
+    if (!lockCore(core_mu_, 3000)) {
+        std::cout << "[slam_algo] beginExtendMapCore: core_mu_ busy > 3s -> fail" << std::endl;
+        return false;
+    }
+    std::lock_guard<std::mutex> core_lk(core_mu_, std::adopt_lock);
+    if (!algo_raw_) return false;
+    const bool ok = algo_raw_->beginExtendMapping(prior, prior_grid, core_pose, config_path_);
+    std::cout << "[slam_algo] beginExtendMapCore -> " << (ok ? "ok" : "failed")
+              << " (init " << core_pose.trans.x() << ", " << core_pose.trans.y() << ")" << std::endl;
+    return ok;
+}
+
 bool SlamAlgorithm::finalizeExtendMap(rosiwit_slam::MapMergeStats& out) {
     // 合并是"整图结构操作" (点云/关键帧重排 + 栅格作废), 与存图同一把结构锁。
     std::lock_guard<std::timed_mutex> excl(core_excl_mu_);

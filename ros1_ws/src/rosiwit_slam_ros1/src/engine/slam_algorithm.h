@@ -188,6 +188,11 @@ public:
     // ---- 扩展建图 (App update_map_operation, 对齐厂商 expandMap) ----
     /// 以旧图为先验开一轮建图会话: 重建核心模块 + 记住旧图/初始位姿 (App 给的是
     /// base_footprint 位姿, 这里换算成核心 body), 核心切到 mapping。prior_grid 可为空。
+    /// 2026-12-01: 直接用**核心坐标系的位姿**开始扩展 (App 传来的 yaw 不可信时用它)。
+    /// 与下面 geometry_msgs 重载的区别: **不做** base_footprint -> lidar 安装变换。
+    bool beginExtendMapCore(const rosiwit_slam::MapData& prior,
+                            const rosiwit_slam::GridInfo& prior_grid,
+                            const rosiwit_slam::PoseStamped& core_pose);
     bool beginExtendMap(const rosiwit_slam::MapData& prior,
                         const rosiwit_slam::GridInfo& prior_grid,
                         const geometry_msgs::PoseWithCovarianceStamped& app_pose);

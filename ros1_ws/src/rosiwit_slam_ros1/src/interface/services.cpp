@@ -797,10 +797,14 @@ bool Ros1SlamInterface::doExpandMap(
     //   转了 90° 才并进旧图 (栅格/点云都“对不上”)。
     //   扩展前核心还在定位, 它的位姿已经钉在地图上 -> 优先用它。
     geometry_msgs::PoseWithCovarianceStamped eff_init = init_pose;
+    bool use_core_pose = false;
+    rosiwit_slam::PoseStamped core_pose;
     {
         rosiwit_slam::SlamOutput last;
         const bool have_loc = (slam_mode_ == SlamMode::LOCALIZATION) &&
                               engine_.latestOutput(last) && last.has_new_pose;
+        use_core_pose = have_loc;
+        core_pose = last.pose;
         if (have_loc) {
             eff_init.pose.pose.position.x = last.pose.trans.x();
             eff_init.pose.pose.position.y = last.pose.trans.y();
@@ -836,7 +840,12 @@ bool Ros1SlamInterface::doExpandMap(
     engine_.clearLatestOutput();
 
     // 3) 重建核心 + 注入安装外参 + 挂旧图/初始位姿 -> 切建图 (beginExtendMap 内部)
-    if (!engine_.beginExtendMap(prior, prior_grid, eff_init)) {
+    if (use_core_pose) {
+        if (!engine_.beginExtendMapCore(prior, prior_grid, core_pose)) {
+            err = "EXTEND_BEGIN_FAILED";
+            return false;
+        }
+    } else if (!engine_.beginExtendMap(prior, prior_grid, eff_init)) {
         err = "EXTEND_BEGIN_FAILED";
         return false;
     }
