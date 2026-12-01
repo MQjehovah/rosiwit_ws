@@ -33,6 +33,8 @@ public:
     virtual bool saveGridMap(const std::string& /*pgm_path*/, const std::string& /*yaml_path*/, double /*resolution*/) { return false; }
     virtual bool generateGridMap(double /*resolution*/) { return false; }
     // ---- 2026-12-01 增量实时栅格 (默认不支持 -> 调用方回退到全量生成) ----
+    /// 与最终 map.pgm 完全相同的流程出一张栅格 (不写盘) -- 实时 /map 用
+    virtual bool buildFinalGridLike(double /*resolution*/, GridInfo& /*out*/) { return false; }
     virtual bool getAccumulatedGrid(GridInfo& /*out*/) { return false; }
     virtual void seedRealtimeGrid(const CloudType::Ptr& /*cloud*/) {}
     virtual void resetRealtimeGrid() {}

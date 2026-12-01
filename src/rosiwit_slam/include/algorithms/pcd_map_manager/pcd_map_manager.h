@@ -46,6 +46,10 @@ public:
     bool generateGridMap(double resolution = 0.05) override;
     // ---- 2026-12-01: 增量实时栅格 (每帧只盖本帧点, 发布只拷格子) ----
     /// 用累加器出实时 /map。空时返回 false, 调用方回退到全量生成。
+    /// 2026-12-01: 用**与最终 map.pgm 完全相同的流程**出一张栅格给实时 /map:
+    /// 逐帧观测 (buildFromObservations, 含 free space) + 最终后处理
+    /// (dilate/close/连通域去噪) + 旧图联合。不写盘。
+    bool buildFinalGridLike(double resolution, GridInfo& out) override;
     bool getAccumulatedGrid(GridInfo& out) override;
     /// 把一张已有点云灌进累加器 (载图 / 扩展建图的旧图部分)
     void seedRealtimeGrid(const CloudType::Ptr& cloud) override;

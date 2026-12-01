@@ -850,6 +850,41 @@ bool PcdMapManager::saveGridMap(const std::string& pgm_path, const std::string& 
     return true;
 }
 
+bool PcdMapManager::buildFinalGridLike(double resolution, GridInfo& out) {
+    std::vector<Observation> observations;
+    CloudType::Ptr global_map;
+    GridMapConfig cfg;
+    GridPostConfig post;
+    std::string gen_name;
+    double save_voxel = 0.3;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex_);
+        if (!global_map_ || global_map_->empty()) return false;
+        observations = observations_;
+        global_map = global_map_;
+        cfg = grid_cfg_;
+        post = grid_post_cfg_;          // 与存图同一份后处理
+        gen_name = grid_gen_name_;
+        save_voxel = save_voxel_;
+    }
+    auto gen = GridMapFactory::create(gen_name);
+    if (!gen) gen = GridMapFactory::create("height_projection");
+    if (!gen) return false;
+    cfg.resolution = resolution;
+    cfg.point_spacing = save_voxel;
+    GridInfo info;
+    const bool ok = !observations.empty()
+        ? gen->buildFromObservations(observations, Eigen::Vector3d::Zero(), cfg, info)
+        : gen->build(global_map, Eigen::Vector3d::Zero(), cfg, info);
+    if (!ok) return false;
+    post.resolution = info.resolution;
+    post.point_spacing = save_voxel;
+    applyGridPostProcess(info, post);
+    overlayPriorGrid(info);   // 扩展建图: 与旧图联合 (与存图一致)
+    out = info;
+    return out.width > 0 && out.height > 0;
+}
+
 bool PcdMapManager::generateGridFromCloud(const CloudType::Ptr& cloud, double resolution,
                                           GridInfo& out, bool final_quality,
                                           bool use_prior_grid) {

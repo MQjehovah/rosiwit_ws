@@ -1582,44 +1582,27 @@ void SlamPipeline::requestRelocalization() {
 }
 
 bool SlamPipeline::getRealtimeGrid(double resolution, rosiwit_slam::GridInfo& out) {
-    // 2026-12-01 增量实时栅格: 每帧只盖本帧点, 发布只是拷格子 O(格子数)。
-    // 与构建图的全量重推相比, 它不受画布大小影响 -> 扩展建图也能 0.05m。
-    if (m_map_mgr) {
-        if (resolution > 0.0) {
-            // 累加器按配置分辨率积累; 请求分辨率不同时仍用它 (避免两套账)
-        }
-        rosiwit_slam::GridInfo acc;
-        if (m_map_mgr->getAccumulatedGrid(acc) && acc.width > 0) {
-            out = acc;
-            return true;
-        }
-    }
-    // **必须走 generateGridMap**, 它内部用的是 buildFromObservations(逐帧观测) ——
-    // 和 saveGridMap 完全同一条路径, 有逐帧地面处理。薄层以前是自己拿合并后的全局点云
-    // 调 gen->build(), 没有地面处理 -> 实时 /map 有地面噪点, 而存下来的 pgm 干净。
+    // 2026-12-01: 实时 /map **与最终 map.pgm 同一个流程** (用户要求):
+    //   逐帧观测几何 (含 free space) + 最终后处理 + 旧图联合, 只是不写盘。
+    // 之前扩展预览把 prior+session 拼成巨画布再降采样到 0.4m (看不清),
+    // 现在只对会话点云出栅格, 旧图用 unionGrid 合并 -> 画布小、分辨率完全一致。
     if (!m_map_mgr) return false;
-    // 扩展建图会话中: 会话图还在自身坐标系, 先和旧图叠到旧图系再出栅格,
-    // 否则 /map 与已经叠加过初始位姿的 /curr_localization_pose 对不上。
-    if (m_extending.load()) {
-        CloudType::Ptr merged;
-        if (buildExtendedPreviewCloud(merged) && merged && !merged->empty()) {
-            // 预览代价: 0.05m 下这张图是 5000x10800 = 5400 万格, RANSAC/后处理/旧图
-            // 叠加在 aarch64 上要数秒 —— 会把 core_excl_mu_ 占住, 期间切模式/存图全部
-            // "core busy" 失败 (实机 2026-12-01)。预览用 0.4m + 0.3 体素降采样,
-            // 且不叠旧图栅格 (只显示并集几何), 单次 ~50ms。
-            CloudType::Ptr ds(new CloudType());
-            voxelDownsampleXYZI(*merged, 0.3, *ds);
-            const double preview_res = std::max(resolution, 0.4);
-            if (m_map_mgr->generateGridFromCloud(ds, preview_res, out, /*final_quality=*/false,
-                                                 /*use_prior_grid=*/false)) {
-                return true;
-            }
+    const auto t0 = std::chrono::steady_clock::now();
+    if (m_map_mgr->buildFinalGridLike(resolution, out) && out.width > 0) {
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t0).count();
+        static auto last_log = std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration_cast<std::chrono::seconds>(now - last_log).count() >= 30) {
+            last_log = now;
+            std::cout << "[realtime_grid] " << out.width << "x" << out.height
+                      << " @" << out.resolution << "m  (" << ms << " ms)" << std::endl;
         }
-        // 已 finalize (合并图就在 map_manager 里) / 预览失败: 走下面的常规路径
+        return true;
     }
-    if (!m_map_mgr->generateGridMap(resolution)) return false;
-    out = m_map_mgr->getGridInfo();
-    return out.width > 0 && out.height > 0;
+    // 兜底: 累加器 (未建模/观测为空时)
+    if (m_map_mgr->getAccumulatedGrid(out) && out.width > 0) return true;
+    return false;
 }
 
 bool SlamPipeline::setGridMapGenerator(const std::string& name) {
