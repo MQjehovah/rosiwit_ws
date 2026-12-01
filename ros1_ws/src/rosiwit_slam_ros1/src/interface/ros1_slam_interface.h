@@ -511,6 +511,10 @@ private:
     mutable std::mutex last_loc_mu_;
     rosiwit_slam::PoseStamped last_loc_pose_;
     std::atomic<double> last_loc_time_{0.0};
+    // 2026-12-01: **任意模式**的最后位姿。建图存完后 App 切图时传空位姿,
+    // 定位就从 (0,0,0) 开始 -> "保存完定位丢了/方向反了"。用这份兜底。
+    rosiwit_slam::PoseStamped last_any_pose_;
+    std::atomic<double> last_any_time_{0.0};
     /// 2026-12-01: 扩展建图时保存旧图 2D 栅格 (stop 时用它算"旧图范围内的 unknown")
     rosiwit_slam::GridInfo extend_prior_grid_;
     /// 扩展建图: 旧图 PGM 的 unknown 占比 (<0 = 不在扩图会话)。存图质量门限用它做

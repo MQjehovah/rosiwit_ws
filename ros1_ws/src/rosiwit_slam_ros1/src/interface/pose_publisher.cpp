@@ -169,10 +169,14 @@ Ros1SlamInterface::PoseTickResult Ros1SlamInterface::publishLocalizationPose(
         curr_pose_.yaw = yaw;
         curr_pose_.q = Eigen::Quaterniond(out.pose.rot);
         // …2026-12-01: 记下最后一次定位态位姿 (扩展建图初始位姿用)
-        if (slam_mode_.load() == SlamMode::LOCALIZATION) {
+        {
             std::lock_guard<std::mutex> lk2(last_loc_mu_);
-            last_loc_pose_ = out.pose;
-            last_loc_time_.store(ros::WallTime::now().toSec());
+            last_any_pose_ = out.pose;
+            last_any_time_.store(ros::WallTime::now().toSec());
+            if (slam_mode_.load() == SlamMode::LOCALIZATION) {
+                last_loc_pose_ = out.pose;
+                last_loc_time_.store(ros::WallTime::now().toSec());
+            }
         }
         curr_pose_.q.normalize();
         // 发布用本地副本: 锁外读 curr_pose_ 会与切图/重建线程的写入撕裂

@@ -296,7 +296,30 @@ bool Ros1SlamInterface::runMapLoadInline(
         map_switch_busy_.store(false);
         return false;
     }
-    applyInitPose(init_pose, true);
+    // 2026-12-01: App 传空位姿时, 用最近一次实际位姿兜底。
+    // 否则定位从 (0,0,0) 起步, App 看到就是"位置错+方向反"。
+    geometry_msgs::PoseWithCovarianceStamped eff = init_pose;
+    {
+        const auto& q = init_pose.pose.pose.orientation;
+        const double qn = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+        if (qn < 0.5) {
+            std::lock_guard<std::mutex> lk(last_loc_mu_);
+            const double age = ros::WallTime::now().toSec() - last_any_time_.load();
+            if (last_any_time_.load() > 0.0 && age < 120.0) {
+                eff.pose.pose.position.x = last_any_pose_.trans.x();
+                eff.pose.pose.position.y = last_any_pose_.trans.y();
+                eff.pose.pose.position.z = last_any_pose_.trans.z();
+                const Eigen::Quaterniond qq(last_any_pose_.rot);
+                eff.pose.pose.orientation.x = qq.x();
+                eff.pose.pose.orientation.y = qq.y();
+                eff.pose.pose.orientation.z = qq.z();
+                eff.pose.pose.orientation.w = qq.w();
+                std::cout << "[ros1_slam] /switch_map: no app init pose -> use last pose (age "
+                          << age << " s)" << std::endl;
+            }
+        }
+    }
+    applyInitPose(eff, true);
     map_switch_busy_.store(false);
     std::cout << "[ros1_slam] /switch_map: localization map ready: " << ctx.base
               << std::endl;
