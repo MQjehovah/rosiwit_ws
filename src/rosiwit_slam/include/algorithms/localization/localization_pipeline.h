@@ -433,6 +433,9 @@ private:
     std::string m_grid_last_err;      // m_save_evt_mu 保护
     double m_session_flush_anchor_s = 0.0;
     double m_anchor_since_s = -1.0;       // 连续锚定的起始时刻 (-1 = 未锚定)
+    // S1b 换图代: 每次换图 +1; 队列里带旧代号的任务直接丢弃。
+    std::atomic<uint64_t> m_map_gen{0};
+    std::atomic<size_t> m_stale_jobs{0};
     std::atomic<size_t> m_flush_kfs_n{0}; // 已并回账本的关键帧数 (诊断)
     // ---- 子图结算 (2026-12-01): 唯一入口 settleSubmap(reason) ----
     // 原来"结算"散落两处 (离开覆盖的 25 tick 计数 + 锚定计时), 谁都不负责

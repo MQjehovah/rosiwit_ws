@@ -1,0 +1,167 @@
+// include/slam_core/map_merge.h
+//
+// 扩展建图 (App 的"扩展建图"/update_map_operation) 的纯数据合并.
+//
+// 语义对齐厂商 3d_slam 的 expandMap:
+//   - 增量建图会话在自己的坐标系里跑 (mapping 从原点开始);
+//   - 会话结束后, 用 App 给出的 initial_pose (map <- 新会话) 把新点云/关键帧/
+//     观测变换到旧图坐标系;
+//   - 与旧图的关键帧/点云合并, 由调用方重新生成 2D 栅格并写 xzmap。
+//
+// 本文件只做"变换 + 去重合并", 不依赖地图存储/栅格生成 (调用方负责),
+// 因而可以离线单测。
+#pragma once
+
+#include <Eigen/Eigen>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <unordered_set>
+#include <vector>
+
+#include "slam_core/i_grid_map_generator.h"
+#include "slam_core/map_data.h"
+#include "slam_core/pipeline_types.h"
+#include "slam_core/slam_types.h"
+
+namespace rosiwit_slam {
+
+struct MapMergeStats {
+    bool   ok = false;
+    size_t prior_pts = 0;
+    size_t new_pts = 0;
+    size_t merged_pts = 0;
+    size_t prior_kf = 0;
+    size_t new_kf = 0;
+    size_t dropped_kf = 0;   // 缺少点云/位姿异常被丢掉的关键帧
+};
+
+namespace map_merge_detail {
+
+inline Eigen::Matrix4f poseToMatrix(const PoseStamped& p) {
+    Eigen::Matrix4f T = Eigen::Matrix4f::Identity();
+    T.block<3, 3>(0, 0) = p.rot.cast<float>();
+    T.block<3, 1>(0, 3) = p.trans.cast<float>();
+    return T;
+}
+
+/// 与 pcd_map_manager 的体素去重同一套 21-bit 坐标编码 (碰撞率可忽略)。
+inline int64_t voxelKey(const PointType& p, float inv, int64_t mask) {
+    const int64_t ix = static_cast<int64_t>(std::floor(p.x * inv)) & mask;
+    const int64_t iy = static_cast<int64_t>(std::floor(p.y * inv)) & mask;
+    const int64_t iz = static_cast<int64_t>(std::floor(p.z * inv)) & mask;
+    return (ix << 42) | (iy << 21) | iz;
+}
+
+inline void appendCloud(const CloudType::Ptr& dst,
+                        const CloudType::Ptr& src,
+                        const Eigen::Matrix4f* T,
+                        float voxel,
+                        std::unordered_set<int64_t>* seen) {
+    if (!dst || !src) return;
+    const float inv = 1.0f / std::max(0.02f, voxel);
+    const int64_t mask = 0x1FFFFF;
+    for (const auto& p : src->points) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+        PointType q = p;
+        if (T) {
+            const Eigen::Vector4f v(p.x, p.y, p.z, 1.0f);
+            const Eigen::Vector4f w = (*T) * v;
+            q.x = w.x(); q.y = w.y(); q.z = w.z();
+        }
+        if (seen && !seen->insert(voxelKey(q, inv, mask)).second) continue;
+        dst->push_back(q);
+    }
+}
+
+}  // namespace map_merge_detail
+
+/// 合并扩展建图会话到旧图.
+///
+/// @param merged_cloud  输出: 旧图点云 ∪ 变换后的新会话点云 (体素去重)
+/// @param merged_kfs    输出: 旧图关键帧 + 变换后的新会话关键帧
+/// @param merged_obs    输出: 旧图观测 + 变换后的新会话观测 (可为空)
+/// @param prior_cloud   旧图点云 (可为空)
+/// @param prior_kfs     旧图关键帧
+/// @param prior_obs     旧图观测 (可为空)
+/// @param new_cloud     新会话点云 (自身坐标系)
+/// @param new_kfs       新会话关键帧 (自身坐标系)
+/// @param new_obs       新会话观测 (自身坐标系)
+/// @param init_pose     map <- 新会话 的初始位姿 (App 给的那份)
+/// @param voxel         点云去重体素 (m)
+inline MapMergeStats mergeExtendedMap(CloudType::Ptr& merged_cloud,
+                                      std::vector<KeyFrame>& merged_kfs,
+                                      std::vector<Observation>& merged_obs,
+                                      const CloudType::Ptr& prior_cloud,
+                                      const std::vector<KeyFrame>& prior_kfs,
+                                      const std::vector<Observation>& prior_obs,
+                                      const CloudType::Ptr& new_cloud,
+                                      const std::vector<KeyFrame>& new_kfs,
+                                      const std::vector<Observation>& new_obs,
+                                      const PoseStamped& init_pose,
+                                      float voxel = 0.10f) {
+    using namespace map_merge_detail;
+    MapMergeStats st;
+    merged_cloud.reset(new CloudType());
+    merged_kfs.clear();
+    merged_obs.clear();
+
+    const float v = std::max(0.02f, voxel);
+    std::unordered_set<int64_t> seen;
+    seen.reserve((prior_cloud ? prior_cloud->size() : 0) +
+                 (new_cloud ? new_cloud->size() : 0) + 16);
+
+    // 旧图先入 (重复体素保留旧图的点)
+    appendCloud(merged_cloud, prior_cloud, nullptr, v, &seen);
+    st.prior_pts = merged_cloud->size();
+    appendCloud(merged_cloud, new_cloud, &(const Eigen::Matrix4f&)poseToMatrix(init_pose),
+                v, &seen);
+    st.new_pts = merged_cloud->size() - st.prior_pts;
+    st.merged_pts = merged_cloud->size();
+
+    // 关键帧: 旧图在前; 新会话按 init_pose 变换后追加
+    merged_kfs.reserve(prior_kfs.size() + new_kfs.size());
+    for (const auto& kf : prior_kfs) {
+        if (!kf.cloud || kf.cloud->empty()) { ++st.dropped_kf; continue; }
+        merged_kfs.push_back(kf);
+    }
+    st.prior_kf = merged_kfs.size();
+    const Eigen::Matrix4f T = poseToMatrix(init_pose);
+    for (const auto& kf : new_kfs) {
+        if (!kf.cloud || kf.cloud->empty()) { ++st.dropped_kf; continue; }
+        KeyFrame out = kf;
+        out.pose.trans = init_pose.rot * kf.pose.trans + init_pose.trans;
+        out.pose.rot = init_pose.rot * kf.pose.rot;
+        out.pose.time = kf.pose.time;
+        CloudType::Ptr c(new CloudType());
+        appendCloud(c, kf.cloud, &T, 0.0f, nullptr);   // 0 => 不去重, 只变换
+        out.cloud = c;
+        merged_kfs.push_back(out);
+    }
+    st.new_kf = merged_kfs.size() - st.prior_kf;
+
+    // 观测 (射线证据): 逐帧原点 + 端点一起变换
+    auto append_obs = [&](const std::vector<Observation>& src, bool transform) {
+        for (const auto& ob : src) {
+            Observation o = ob;
+            if (transform) {
+                o.origin = init_pose.rot * ob.origin + init_pose.trans;
+                if (ob.cloud) {
+                    CloudType::Ptr c(new CloudType());
+                    appendCloud(c, ob.cloud, &T, 0.0f, nullptr);
+                    o.cloud = c;
+                }
+            }
+            merged_obs.push_back(o);
+        }
+    };
+    append_obs(prior_obs, false);
+    append_obs(new_obs, true);
+
+    merged_cloud->width = static_cast<uint32_t>(merged_cloud->size());
+    merged_cloud->height = 1;
+    st.ok = !merged_cloud->empty() || !merged_kfs.empty();
+    return st;
+}
+
+}  // namespace rosiwit_slam

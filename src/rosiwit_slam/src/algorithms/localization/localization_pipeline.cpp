@@ -1447,12 +1447,22 @@ void LocalizationPipeline::abortMapSaveAndWait() {
 // ---- 地图更新线程 (见头文件 m_map_update) ----
 void LocalizationPipeline::submitMapUpdate(MapUpdateWorker::Job job) {
     // 跟踪线程调用: 只入队, 永不阻塞 (观测任务满了丢最旧, 结算任务不丢 —— 见 MapUpdateWorker)
+    // S1b: 打上当前图代号。换图不进队列 (换图是一次性护栏: 清空队列 +
+    // 等在途任务 + 原子换 model/store/provider), 但必须保证旧图代的任务
+    // 不会在新图上执行。
+    job.gen = m_map_gen.load();
     if (m_map_update) m_map_update->submit(std::move(job));
 }
 
 // 只在地图更新线程上执行 (MapUpdateWorker::run): 账本 (维护器) 的全部读写在这里串行。
 void LocalizationPipeline::onMapUpdateJob(MapUpdateWorker::Job& job) {
     if (!m_maintainer) return;
+    // S1b: 换图前投递的任务绝不能落到新图上 (两张图的体素格式/坐标系可能不同。
+    // 实机症状: 切图后新图里混着上一张图的点)。
+    if (job.gen != m_map_gen.load()) {
+        ++m_stale_jobs;
+        return;
+    }
     switch (job.kind) {
         case MapUpdateWorker::Kind::Localized:
             // 逐帧写入 (门槛已在跟踪线程判定过, 见 onLidar 帧尾; pose_confident 恒为 true 同旧实现)
@@ -1733,6 +1743,8 @@ void LocalizationPipeline::setMountExtrinsic(const Eigen::Matrix3d& r_base_lidar
 void LocalizationPipeline::setMapImpl(const std::string& map_name) {
     // 换图会替换 local_map/matcher/store/maintainer; 与 onLidar 互斥.
     std::lock_guard<std::mutex> state_lk(m_state_mu);
+    // S1b: 进入新一代地图前先把代号推进一步, 老代任务在 onMapUpdateJob 里直接丢弃。
+    ++m_map_gen;
     abortMapSaveAndWait();   // 让在途落盘离开、作废在途分片 (见 mapSaveWorker)
     resetMapTilt();          // 地图倾斜是地图的属性 (planar.lock_roll_pitch)
     m_cancel_set_map.store(false);
@@ -1889,6 +1901,8 @@ void LocalizationPipeline::setMapImpl(const std::string& map_name) {
 
 void LocalizationPipeline::setMapData(const MapData& data) {
     std::lock_guard<std::mutex> state_lk(m_state_mu);
+    // S1b: 进入新一代地图前先把代号推进一步, 老代任务在 onMapUpdateJob 里直接丢弃。
+    ++m_map_gen;
     abortMapSaveAndWait();   // 让在途落盘离开、作废在途分片 (见 mapSaveWorker)
     resetMapTilt();          // 地图倾斜是地图的属性 (planar.lock_roll_pitch)
     m_out_lim_bypass = true;   // 换图: 输出限速旁路 (新图坐标系)
@@ -5473,6 +5487,8 @@ std::string LocalizationPipeline::debugStatsJson() {
        << ",\"settle_map_switch\":" << m_settle_kfs[3].load()
        << ",\"grid_ok\":" << m_grid_ok_n.load()
        << ",\"grid_fail\":" << m_grid_fail_n.load()
+       << ",\"stale_jobs\":" << m_stale_jobs.load()
+       << ",\"map_gen\":" << m_map_gen.load()
        << ",\"save_err\":\"" << [this]{ std::lock_guard<std::mutex> g(m_save_evt_mu); return m_save_last_err; }() << "\"}"
        << ",\"mem\":{\"model\":{\"pts\":" << (m_model ? m_model->size() : 0)
        << ",\"meta_mb\":"

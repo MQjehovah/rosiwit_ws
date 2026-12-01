@@ -44,6 +44,9 @@ public:
         // 重建类任务一律 droppable=false; 逐帧观测默认可丢。
         // -1 = 按 kind 取默认 (Localized 可丢, 其余不可丢), 保持聚合初始化不变。
         int8_t droppable = -1;
+        // S1b (2026-12-01): 换图属于哪一代地图。队列里的旧代任务
+        // 绝不能落到新图上 (坐标系/体素格式都可能不同)。
+        uint64_t gen = 0;
 
     };
     struct Stats {
