@@ -909,31 +909,6 @@ void PcdMapManager::setGridTransform(const Eigen::Affine3d& T) {
     m_grid_T_ = T;
 }
 
-// 2026-12-02: 估地面高度 (z 的 1% 分位数)。
-// 实测: 地图 z 原点 = 启动时雷达高度, base_footprint 在 z=-1.06,
-// 而配置里的 min_height/max_height=[0.1,2.0] 是**绝对 z** ->
-// 实际只取了"地面以上 1.16~3.06m"的一层, 墙少且地面附近全黑。
-// 这里算出地面 z 后作为 ground_z 传给生成器, 阈值就变成"相对地面"。
-static double estimateGroundZ(const CloudType& cloud) {
-    std::vector<float> zs;
-    zs.reserve(cloud.size());
-    for (const auto& p : cloud.points) {
-        if (std::isfinite(p.z)) zs.push_back(p.z);
-    }
-    if (zs.empty()) return 0.0;
-    // 2026-12-02: 不能用 1% 分位数 (它在地面**下方** ~9cm, 是喵声的下沿),
-    // 否则高度带下沿刚好落在地板平均高度上 -> 地面被涂黑。
-    // 实测 AO3: 地面点 z 分布 -0.09~+0.07, p1=-0.09, p5=-0.01。
-    // 改成: 取最低 10% 点的**中位数** (地板簇的中心), 再加一点余量。
-    const size_t n = zs.size();
-    const size_t k = std::max<size_t>(1, n / 10);
-    std::nth_element(zs.begin(), zs.begin() + (k - 1), zs.end());
-    std::vector<float> low(zs.begin(), zs.begin() + k);
-    std::sort(low.begin(), low.end());
-    const float floor_z = low[k / 2];
-    return static_cast<double>(floor_z);
-}
-
 bool PcdMapManager::buildFinalGridLike(double resolution, GridInfo& out) {
     std::vector<Observation> observations;
     CloudType::Ptr global_map;
@@ -979,14 +954,15 @@ bool PcdMapManager::buildFinalGridLike(double resolution, GridInfo& out) {
             ob.origin = T * ob.origin;
         }
     }
-    // 2026-12-02: 高度带改为"相对地面"
-    if (!std::isfinite(cfg.ground_z)) {
-        cfg.ground_z = estimateGroundZ(*global_map);
-    }
+    // 地面: 保持 cfg.ground_z = NaN -> fitGround() 每帧 "2% 分位先验 + 薄层 RANSAC",
+    // 自适应倾斜/颠簸. (2026-12-02 曾在这里强塞一个全局水平面 -> 颠簸处地面涂黑, 已撤回; ROS2 同一份代码不塞它就没问题)
+    // 2026-12-02: 没有观测就不要出图。
+    // 切图空窗期 (核心 idle + 解析大图几秒~25s) map_manager 里还是定位点云且无观测, 从 origin=(0,0,0)
+    // 向所有点发射线会得到一张以原点为中心、几乎全 unknown 的怪图 -> 用户看到"闪一下全灰"。
+    // 返回 false 让发布层保留上一帧有效栅格。
+    if (observations.empty()) return false;
     GridInfo info;
-    const bool ok = !observations.empty()
-        ? gen->buildFromObservations(observations, Eigen::Vector3d::Zero(), cfg, info)
-        : gen->build(global_map, Eigen::Vector3d::Zero(), cfg, info);
+    const bool ok = gen->buildFromObservations(observations, Eigen::Vector3d::Zero(), cfg, info);
     if (!ok) return false;
     post.resolution = info.resolution;
     post.point_spacing = save_voxel;
