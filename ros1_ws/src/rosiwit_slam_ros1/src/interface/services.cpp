@@ -257,6 +257,7 @@ Ros1SlamInterface::MapSwitchContext Ros1SlamInterface::beginMapSwitch(
     slam_mode_ = SlamMode::LOCALIZATION;
     extending_.store(false);   // 切图 = 结束扩展建图会话
     extend_prior_unknown_frac_ = -1.0;
+    extend_prior_grid_ = rosiwit_slam::GridInfo();
     setCurrentMapPath(req.map_dir);
     setMapName(req.map_name);
     setWarningSuppression(true);
@@ -505,7 +506,33 @@ bool Ros1SlamInterface::doStopMap(
         const double cell = std::max(1e-6, gi.resolution * gi.resolution);
         const double free_area = static_cast<double>(free_n) * cell;
         const double total = static_cast<double>(gi.data.size());
-        const double unknown_frac = total > 0.0 ? static_cast<double>(unk_n) / total : 1.0;
+        double unknown_frac = total > 0.0 ? static_cast<double>(unk_n) / total : 1.0;
+        // 2026-12-01 修复 (现场: 扩展建图合并成功但被 67%>60% 拒绝):
+        // 合并后的画布比旧图大很多 (此例 705x440 -> 807x830),
+        // 新增的那一小块周围全是"从未观测", 把 unknown 从 34% 拉到 67%。
+        // 口径应该一致: 在**旧图范围内**比 unknown。
+        if (extending_.load() && extend_prior_grid_.width > 0 && !extend_prior_grid_.data.empty()) {
+            size_t in_n = 0, in_unk = 0;
+            for (int yy = 0; yy < gi.height; ++yy) {
+                const double wy = gi.origin_y + (yy + 0.5) * gi.resolution;
+                const int py = static_cast<int>((wy - extend_prior_grid_.origin_y) / gi.resolution);
+                if (py < 0 || py >= extend_prior_grid_.height) continue;
+                for (int xx = 0; xx < gi.width; ++xx) {
+                    const double wx = gi.origin_x + (xx + 0.5) * gi.resolution;
+                    const int px = static_cast<int>((wx - extend_prior_grid_.origin_x) / gi.resolution);
+                    if (px < 0 || px >= extend_prior_grid_.width) continue;
+                    ++in_n;
+                    if (gi.data[static_cast<size_t>(yy) * gi.width + xx] < 0) ++in_unk;
+                }
+            }
+            if (in_n > 0) {
+                const double prior_view = static_cast<double>(in_unk) / static_cast<double>(in_n);
+                std::cout << "[ros1_slam] map quality(extend): unknown \u5728\u65e7\u56fe\u8303\u56f4\u5185="
+                          << (prior_view * 100.0) << "% (\u5168\u753b\u5e03 " << (unknown_frac * 100.0) << "%)"
+                          << std::endl;
+                unknown_frac = prior_view;
+            }
+        }
         const double map_quality_free_min_m2 =
           (ros::param::get("~map_quality_free_min_m2", map_quality_free_min_m2_))
             ? map_quality_free_min_m2_ : map_quality_free_min_m2_;
@@ -577,6 +604,23 @@ bool Ros1SlamInterface::doStopMap(
         res.error = "MAP_SAVE_RENAME_FAILED";
         ROS_ERROR_STREAM("[ros1_slam] /stop_map_operation: rename tmp map failed: " << base);
         return true;
+    }
+    // 2026-12-01 修复: saveGridMap 写的 yaml 里 image 是临时名 (map.tmp.pgm),
+    // rename 只改了文件名。导致 map_server / switch_map_pro 找不到图像 ->
+    // 现场 /switch_map_pro FAILED。这里把 image 改回正式文件名。
+    {
+        const std::string yaml_path = base + ".yaml";
+        const size_t slash = base.find_last_of('/');
+        const std::string img = ((slash == std::string::npos) ? base : base.substr(slash + 1)) + ".pgm";
+        std::ifstream fin(yaml_path);
+        std::string text, line;
+        while (std::getline(fin, line)) {
+            if (line.compare(0, 6, "image:") == 0) text += "image: " + img + "\n";
+            else text += line + "\n";
+        }
+        fin.close();
+        std::ofstream fout(yaml_path);
+        fout << text;
     }
     {
         std::cout << "[ros1_slam] saved grid map: " << base << ".pgm / " << base
@@ -737,6 +781,7 @@ bool Ros1SlamInterface::doExpandMap(
             for (const auto v : prior_grid.data) { if (v < 0) ++unk; }
             extend_prior_unknown_frac_ =
               static_cast<double>(unk) / static_cast<double>(prior_grid.data.size());
+            extend_prior_grid_ = prior_grid;   // stop 时用它把 unknown 统计限定在"旧图范围内"
             std::cout << "[ros1_slam] extend: prior pgm unknown="
                       << extend_prior_unknown_frac_ * 100.0 << "% (" << prior_grid.width << "x"
                       << prior_grid.height << ")" << std::endl;

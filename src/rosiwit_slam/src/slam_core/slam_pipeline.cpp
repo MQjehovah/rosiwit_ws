@@ -1411,6 +1411,17 @@ bool SlamPipeline::beginExtendMapping(const MapData& prior, const GridInfo& prio
         std::cerr << "[SlamPipeline] extend mapping: prior map is empty" << std::endl;
         return false;
     }
+    // 2026-12-01 增量实时栅格: 旧图先灌进去 (旧图系), 之后每个关键帧按
+    // initial_pose 变换后再盖进去 -> 预览栅格与旧图同一个坐标系。
+    if (m_map_mgr) {
+        m_map_mgr->resetRealtimeGrid();
+        m_map_mgr->setRealtimeGridTransform(Eigen::Matrix4f::Identity());
+        m_map_mgr->seedRealtimeGrid(prior_cloud);
+        Eigen::Matrix4f T = Eigen::Matrix4f::Identity();
+        T.block<3, 3>(0, 0) = init_pose.rot.cast<float>();
+        T.block<3, 1>(0, 3) = init_pose.trans.cast<float>();
+        m_map_mgr->setRealtimeGridTransform(T);
+    }
 
     // 旧图 2D 栅格: 出栅格时补回旧区域 (射线证据只有本会话的帧)
     if (!prior_grid.data.empty()) m_map_mgr->setPriorGrid(prior_grid);
@@ -1571,6 +1582,18 @@ void SlamPipeline::requestRelocalization() {
 }
 
 bool SlamPipeline::getRealtimeGrid(double resolution, rosiwit_slam::GridInfo& out) {
+    // 2026-12-01 增量实时栅格: 每帧只盖本帧点, 发布只是拷格子 O(格子数)。
+    // 与构建图的全量重推相比, 它不受画布大小影响 -> 扩展建图也能 0.05m。
+    if (m_map_mgr) {
+        if (resolution > 0.0) {
+            // 累加器按配置分辨率积累; 请求分辨率不同时仍用它 (避免两套账)
+        }
+        rosiwit_slam::GridInfo acc;
+        if (m_map_mgr->getAccumulatedGrid(acc) && acc.width > 0) {
+            out = acc;
+            return true;
+        }
+    }
     // **必须走 generateGridMap**, 它内部用的是 buildFromObservations(逐帧观测) ——
     // 和 saveGridMap 完全同一条路径, 有逐帧地面处理。薄层以前是自己拿合并后的全局点云
     // 调 gen->build(), 没有地面处理 -> 实时 /map 有地面噪点, 而存下来的 pgm 干净。
@@ -1613,6 +1636,8 @@ bool SlamPipeline::setPipelineMode(const std::string& mode) {
             clearBuffers();
         }
         setMode(PipelineMode::MAPPING);
+        // 2026-12-01: 新建图会话 -> 实时栅格重建 (扩展会话在 beginExtendMapping 里已灌入旧图)
+        if (m_map_mgr && !m_extending.load()) m_map_mgr->resetRealtimeGrid();
         std::cout << "[SlamPipeline] pipeline mode -> mapping" << std::endl;
         return true;
     }

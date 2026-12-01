@@ -32,6 +32,12 @@ public:
     // 栅格地图操作 (默认空实现, 由 PcdMapManager 覆写)
     virtual bool saveGridMap(const std::string& /*pgm_path*/, const std::string& /*yaml_path*/, double /*resolution*/) { return false; }
     virtual bool generateGridMap(double /*resolution*/) { return false; }
+    // ---- 2026-12-01 增量实时栅格 (默认不支持 -> 调用方回退到全量生成) ----
+    virtual bool getAccumulatedGrid(GridInfo& /*out*/) { return false; }
+    virtual void seedRealtimeGrid(const CloudType::Ptr& /*cloud*/) {}
+    virtual void resetRealtimeGrid() {}
+    virtual void setRealtimeGridTransform(const Eigen::Matrix4f& /*T*/) {}
+    virtual void configureRealtimeGrid() {}
     virtual GridInfo getGridInfo() const { return {}; }
     // 运行时切换栅格生成策略 (GridMapFactory 注册名)
     virtual bool setGridMapGenerator(const std::string& /*name*/) { return false; }

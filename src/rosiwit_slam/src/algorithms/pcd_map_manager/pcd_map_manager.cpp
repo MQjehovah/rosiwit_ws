@@ -256,6 +256,7 @@ bool PcdMapManager::init(const std::string& config_path) {
 
     if (map_dir_.empty()) map_dir_ = ".";
     initialized_ = true;
+    configureRealtimeGrid();   // 2026-12-01 增量实时栅格按 grid 配置装配
     return true;
 }
 
@@ -388,6 +389,8 @@ bool PcdMapManager::saveMap(const std::string& name) {
 }
 
 bool PcdMapManager::loadMap(const std::string& name) {
+    // 2026-12-01: 换图/载图 -> 实时栅格累加器必须重建, 否则新老图混在一张栅格里
+    resetRealtimeGrid();
     const std::string path = (!name.empty() && name[0] == '/')
         ? name : map_dir_ + "/" + name;
     CloudType::Ptr cloud(new CloudType());
@@ -537,6 +540,8 @@ bool PcdMapManager::addSubMap(const KeyFrame& kf) {
     // 增量体素累积: 只处理这一帧的新点, 不再对整张累积图重跑 VoxelGrid。
     // (以前在第 N 个关键帧上要重滤 N 帧的点, 建图越久单帧越慢, 直接拖慢 SLAM 位姿/TF。)
     accumulateCloud(*transformed, save_voxel_);
+    // 2026-12-01: 增量实时栅格 --- 只把本帧新加的点盖进去 (与全量重推相比 O(帧点数) vs O(全图))
+    rt_grid_.addCloudPtr(transformed);
 
     // 保存逐帧观测(原点=修正后位置), 供射线投射类栅格策略使用
     Observation ob;
@@ -679,6 +684,39 @@ bool PcdMapManager::getCorrectionAnchor(PoseStamped& out) {
     return true;
 }
 
+
+// ---------- 2026-12-01: 增量实时栅格 ----------
+// 与 generateGridMap 的区别: 不重推, 只把累加器里的格子拷成 GridInfo。
+// 复杂度 O(格子数) (几十万), 与点云大小无关 -> 0.05m 也能实时。
+void PcdMapManager::configureRealtimeGrid() {
+    RealtimeGridAccumulator::Config c;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex_);
+        c.resolution = grid_cfg_.resolution > 0 ? grid_cfg_.resolution : 0.05;
+        c.min_height = grid_cfg_.min_height;
+        c.max_height = grid_cfg_.max_height;
+        c.min_hits = std::max(1, grid_cfg_.occupied_thresh);
+        c.voxel = std::max(0.05, grid_cfg_.resolution);
+    }
+    rt_grid_.configure(c);
+}
+
+bool PcdMapManager::getAccumulatedGrid(GridInfo& out) {
+    return rt_grid_.build(out);
+}
+
+void PcdMapManager::seedRealtimeGrid(const CloudType::Ptr& cloud) {
+    if (!cloud || cloud->empty()) return;
+    rt_grid_.addCloudPtr(cloud);
+}
+
+void PcdMapManager::resetRealtimeGrid() {
+    rt_grid_.reset();
+}
+
+void PcdMapManager::setRealtimeGridTransform(const Eigen::Matrix4f& T) {
+    rt_grid_.setTransform(T);
+}
 
 bool PcdMapManager::generateGridMap(double resolution) {
     // 地图生成不再全程持有 m_mutex_: 先快照观测/点云, 在锁外重建栅格,
