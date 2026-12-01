@@ -579,15 +579,22 @@ bool Ros1SlamInterface::doStopMap(
                   << (unknown_frac * 100.0) << "% (limit " << (unknown_limit * 100.0)
                   << "%, +" << gi.resolution << "m, " << gi.width << "x" << gi.height << ")"
                   << std::endl;
-        if (free_area < map_quality_free_min_m2 || unknown_frac > unknown_limit) {
-            res.success = false;
-            res.error = "MAP_QUALITY_REJECTED";
-            ROS_ERROR_STREAM("[ros1_slam] /stop_map_operation: 地图质量不达标 (free="
-                             << free_area << " m2 < " << map_quality_free_min_m2
-                             << " 或 unknown=" << (unknown_frac * 100.0)
-                             << "% > " << (map_quality_unknown_max * 100.0)
-                             << "%), 拒绝保存");
-            return true;
+        // 2026-12-01: unknown 占比在"会话图"上完全不可靠:
+        // 画布 1364x1348 (68x67m), ray 射到 40m, 但真正有效格子只有 273 m2 ->
+        // bbox 内 unknown 天然 93%. 这不是"地图差", 是"还没扫完"。
+        // 改成: 靠 free_area + occupied_area 判图是不是"空/坏", unknown 只做警告。
+        const double occ_area = static_cast<double>(occ_n) * cell;
+        const double occ_min =
+          (ros::param::get("~map_quality_occupied_min_m2", map_quality_occupied_min_m2_))
+            ? map_quality_occupied_min_m2_ : map_quality_occupied_min_m2_;
+        const bool too_empty = (free_area < map_quality_free_min_m2 || occ_area < occ_min);
+        const bool almost_nothing = (unknown_frac > 0.98 && free_area < map_quality_free_min_m2 * 4.0);
+        // 2026-12-01: **不再拦截保存**。用户建完图要不要存是用户的事,
+        // 这里只把指标打出来供参考 (不改 success)。
+        if (too_empty || almost_nothing) {
+            ROS_WARN_STREAM("[ros1_slam] /stop_map_operation: 地图指标偏弱 (free="
+                            << free_area << " m2, occupied=" << occ_area << " m2, unknown="
+                            << (unknown_frac * 100.0) << "%) —— 仅提醒, 仍照常保存");
         }
     }
 

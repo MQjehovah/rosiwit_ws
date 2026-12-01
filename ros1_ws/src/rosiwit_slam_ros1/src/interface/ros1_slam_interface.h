@@ -490,7 +490,8 @@ private:
     // 在观测包围盒内就有 72%: ray_casting 只把扫到的区域标 free, 走廊之间
     // 未扫到的大块区域本就是 unknown。用 60% 会把合格图全拒。
     // 防底由 free_area 门负责 (实测 556 m2), unknown 只防几乎全空。
-    double map_quality_unknown_max_ = 0.85;    // 旧 curr_map_path_
+    double map_quality_unknown_max_ = 0.85;
+    double map_quality_occupied_min_m2_ = 1.0;   // 占据面积下限 (防空图/墙全断)    // 旧 curr_map_path_
     std::atomic<uint32_t> pub_reset_mask_{0};   // 见 kPubReset* 位定义 (服务线程置位)
     uint64_t pub_reset_seen_ = 0;               // 仅 slam_pub 线程访问
     // /switch_map 就绪信号 (后台加载任务写, 服务线程读)

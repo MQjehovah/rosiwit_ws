@@ -46,6 +46,9 @@ inline void createDirectoriesPortable(const std::string& path) {
 
 namespace rosiwit_slam {
 
+// 2026-12-01: 画布裁剪 (定义在文件后部, 这里先声明)
+static void cropToKnown(rosiwit_slam::GridInfo& g, int margin = 20);
+
 namespace {
 // SE3 组合/求逆: poseMul(a,b) = 先 b 后 a
 PoseStamped poseMul(const PoseStamped& a, const PoseStamped& b) {
@@ -833,6 +836,7 @@ bool PcdMapManager::saveGridMap(const std::string& pgm_path, const std::string& 
     // 扩展建图: 存盘图同样要和旧图并集 (画布 + free space), 否则 pgm 只有本会话大小
     // (实机 2026-12-01: 只补了质量门限那张图, 存出来的 pgm 是 60m 见方).
     overlayPriorGrid(info);
+    cropToKnown(info);        // 与实时 /map 同一裁剪口径
 
     if (!saveGridMapPGM(info, pgm_path, yaml_path, frame_id)) return false;
 
@@ -848,6 +852,46 @@ bool PcdMapManager::saveGridMap(const std::string& pgm_path, const std::string& 
     std::cout << "[PcdMapManager] Grid map saved (" << gen->name() << "): " << pgm_path
               << " (" << info.width << "x" << info.height << ")" << std::endl;
     return true;
+}
+
+// 2026-12-01: 把栅格画布裁到"已知格子 (自由+占据) 的包围盒 + margin"。
+// 实测: 一次新建图, ray 射到 40m 外但只有几万格有效 ->
+// 画布被拉到 1364x1348 (68x67m), 93.9% 是从未观测的灰格。
+// 裁剪后与 nav 的 map.pgm 形态一致。
+static void cropToKnown(rosiwit_slam::GridInfo& g, int margin) {
+    if (g.width <= 0 || g.height <= 0 || g.data.empty()) return;
+    int x0 = g.width, x1 = -1, y0 = g.height, y1 = -1;
+    for (int y = 0; y < g.height; ++y) {
+        for (int x = 0; x < g.width; ++x) {
+            if (g.data[static_cast<size_t>(y) * g.width + x] >= 0) {
+                if (x < x0) x0 = x;
+                if (x > x1) x1 = x;
+                if (y < y0) y0 = y;
+                if (y > y1) y1 = y;
+            }
+        }
+    }
+    if (x1 < x0 || y1 < y0) return;
+    x0 = std::max(0, x0 - margin);
+    y0 = std::max(0, y0 - margin);
+    x1 = std::min(g.width - 1, x1 + margin);
+    y1 = std::min(g.height - 1, y1 + margin);
+    const int w = x1 - x0 + 1;
+    const int h = y1 - y0 + 1;
+    if (w == g.width && h == g.height) return;
+    rosiwit_slam::GridInfo out;
+    out.width = w;
+    out.height = h;
+    out.resolution = g.resolution;
+    out.origin_x = g.origin_x + x0 * g.resolution;
+    out.origin_y = g.origin_y + y0 * g.resolution;
+    out.data.resize(static_cast<size_t>(w) * h, static_cast<int8_t>(-1));
+    for (int y = 0; y < h; ++y) {
+        const size_t src = static_cast<size_t>(y + y0) * g.width + x0;
+        std::copy(g.data.begin() + src, g.data.begin() + src + w,
+                  out.data.begin() + static_cast<size_t>(y) * w);
+    }
+    g = out;
 }
 
 bool PcdMapManager::buildFinalGridLike(double resolution, GridInfo& out) {
@@ -881,6 +925,7 @@ bool PcdMapManager::buildFinalGridLike(double resolution, GridInfo& out) {
     post.point_spacing = save_voxel;
     applyGridPostProcess(info, post);
     overlayPriorGrid(info);   // 扩展建图: 与旧图联合 (与存图一致)
+    cropToKnown(info);        // 画布裁到已知格子 (2026-12-01)
     out = info;
     return out.width > 0 && out.height > 0;
 }
