@@ -282,6 +282,13 @@ private:
         // 万集 722 内置 IMU 实测间歇性吐 ±8~10 rad/s 尖峰 (静止机器物理不可能),
         // 会积分进航向造成幻影旋转/去畸变涂抹。<=0 关闭。
         double gyro_spike_max = 5.0;
+        // 加速度合理性窗口 (m/s², 会先按 acc_scale 换算): 同一颗 IMU 还会吐 2~3g 尖峰
+        // 甚至瞬时掉零。这种样本进 EKF 会把速度/零偏顶到 200 m/s² 量级, 位姿直接飞
+        // (实机 2026-12-01 建图模式发散: v=1e4 m/s, z=289 km)。窗口外整包丢弃,
+        // 空洞由 SlamBase 对 >30ms 的间隙做线性插值。与 ROS2 vanjee722.yaml 同口径。
+        double imu_acc_min = 5.0;
+        double imu_acc_max = 20.0;
+        double acc_scale = 1.0;   // IMU 加速度单位换算 (g 单位 IMU 填 9.81)
         // 机身自过滤: 在 base_link 下按包围盒删除机体自身回波.
         // ---- 以下原本在 legacy JSON, 现在只从 YAML 读 ----
         double rt_grid_map_publish_hz = 1.0;    // mapping.rt_grid_map_publish_hz
@@ -320,6 +327,7 @@ private:
     /// 真正的帧处理 (只在 FrontEnd 线程上跑)
     void processImu(const sensor_msgs::Imu::ConstPtr& msg);
     unsigned long gyro_spike_dropped_ = 0;   // 陀螺尖峰丢弃计数
+    unsigned long imu_acc_dropped_ = 0;      // 加速度异常 (尖峰/掉零) 丢弃计数
     void processLidar(const sensor_msgs::PointCloud2::ConstPtr& msg);
     /// FrontEnd: 唯一消费帧的线程 (运动先验 + 匹配 + 建图前端)
     void frontendLoop(rosiwit_common::CancelToken token);

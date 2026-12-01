@@ -97,6 +97,26 @@ void SlamAlgorithm::processImu(const sensor_msgs::Imu::ConstPtr& msg) {
     s.acc = V3D(msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z);
     s.gyro = V3D(msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z);
     s.time = getSec(msg->header.stamp) + imu_time_offset_.load();
+    // 加速度合理性窗口 (2026-12-01): 同一颗万集 722 内置 IMU 还会吐 2~3g 尖峰,
+    // 甚至瞬时掉零。尖峰进 EKF 会把速度和加速度零偏顶到 200 m/s² 量级, 位姿直接飞
+    // (实机: 建图模式 v=1e4 m/s, z=289 km, 之后点云全对不上)。
+    // 与 ROS2 接口的 imu_filter_enabled + imu_acc_min/max 同一口径。
+    {
+        const double an = std::sqrt(s.acc.x() * s.acc.x() + s.acc.y() * s.acc.y() +
+                                    s.acc.z() * s.acc.z()) * cfg_.acc_scale;
+        const bool bad_hi = cfg_.imu_acc_max > 0.0 && an > cfg_.imu_acc_max;
+        const bool bad_lo = cfg_.imu_acc_min > 0.0 && an < cfg_.imu_acc_min;
+        if (!std::isfinite(an) || bad_hi || bad_lo) {
+            ++imu_acc_dropped_;
+            if (imu_acc_dropped_ == 1 || imu_acc_dropped_ % 200 == 0) {
+                std::cout << "[ImuGuard] 丢弃加速度异常样本 #" << imu_acc_dropped_
+                          << " |a|=" << an << " m/s^2 (窗口 " << cfg_.imu_acc_min << "~"
+                          << cfg_.imu_acc_max << ", acc_scale " << cfg_.acc_scale << ")"
+                          << std::endl;
+            }
+            return;
+        }
+    }
     // 陀螺尖峰过滤 (2026-11-26): 万集 722 内置 IMU 间歇性输出 ±8~10 rad/s 的
     // 尖峰样本 (静止机器物理不可能; 实测 200 样本 std=6.4)。一帧 200Hz 尖峰
     // 积分 5ms 就是 ~2°/帧的幻影旋转, 会同时污染 ESKF 航向、零偏估计和去畸变。
