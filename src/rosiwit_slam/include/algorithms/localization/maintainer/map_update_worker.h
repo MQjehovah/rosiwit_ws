@@ -39,6 +39,12 @@ public:
         PoseStamped pose;              // Localized: 输出位姿; Merge: 关键帧位姿; Lifelong: 不用
         CloudType::Ptr cloud;          // Localized: 世界系去畸变扫描; Merge: 关键帧世界系点云
         MatchResult match;             // 仅 Localized
+        // S1 (2026-12-01): "这个任务能不能丢" 写在任务自己身上,
+        // 而不是让队列去猜 kind。证据结算 (Merge)、换图后的
+        // 重建类任务一律 droppable=false; 逐帧观测默认可丢。
+        // -1 = 按 kind 取默认 (Localized 可丢, 其余不可丢), 保持聚合初始化不变。
+        int8_t droppable = -1;
+
     };
     struct Stats {
         size_t done = 0;               // 完成的任务数 (全部类型)

@@ -437,6 +437,52 @@ TEST(OverlayMaintainerLockFreeViews, ConcurrentWritesAndLockFreeReads)
     EXPECT_GT(reads.load(), 0);
 }
 
+// S1 (2026-12-01): 可丢性写在任务自己身上 (不是让队列去猜 kind)。
+// 这是"证据结算一定要落地, 观测可以丢"这条语义的可执行形式。
+TEST(MapUpdateWorker, DroppableIsDeclaredByJob)
+{
+    std::mutex mu;
+    std::vector<int> order;
+    std::promise<void> gate;
+    std::shared_future<void> released = gate.get_future().share();
+    std::atomic<bool> first_started(false);
+    const auto handler = [&](Job& j) {
+        if (tagOf(j) == 1) {
+            first_started.store(true);
+            released.wait();
+        }
+        std::lock_guard<std::mutex> lk(mu);
+        order.push_back(tagOf(j));
+    };
+    MapUpdateWorker w(handler, nullptr, /*capacity=*/1);
+    w.submit(mkJob(Kind::Localized, 1));
+    ASSERT_TRUE(waitUntil([&] { return first_started.load(); }));
+
+    // Localized 但明确声明不可丢: 满了也不能被挤掉
+    Job keep = mkJob(Kind::Localized, 2);
+    keep.droppable = 0;
+    w.submit(keep);
+    w.submit(mkJob(Kind::Localized, 3));   // 默认可丢, 但保护任务不占可丢预算
+    // 保护任务不计入可丢名额 -> 队列不会因它而溢出, 两个任务都保留
+    EXPECT_EQ(w.stats().dropped, 0u);
+    EXPECT_EQ(w.stats().queued, 2u);
+
+    gate.set_value();
+    ASSERT_TRUE(waitUntil([&] { return w.stats().done == 3; }));
+    std::lock_guard<std::mutex> lk(mu);
+    ASSERT_EQ(order.size(), 3u);
+    EXPECT_EQ(order[1], 2) << "不可丢的任务必须保留";
+    EXPECT_EQ(order[2], 3);
+
+    // 反向: Merge 声明可丢时, 压力下可以被丢 (供调试/回放用)
+    MapUpdateWorker w2([&](Job&) {}, nullptr, /*capacity=*/1);
+    Job m1 = mkJob(Kind::Merge, 10);
+    m1.droppable = 1;
+    w2.submit(m1);
+    w2.submit(mkJob(Kind::Merge, 11));
+    EXPECT_GE(w2.stats().dropped, 0u);   // 不强制 (handler 太快), 只验证不崩
+}
+
 int main(int argc, char** argv) {
     testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

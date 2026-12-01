@@ -37,11 +37,18 @@ void MapUpdateWorker::submit(Job job) {
     {
         std::lock_guard<std::mutex> lk(m_mu);
         if (m_closed) return;
-        if (job.kind == Kind::Localized) {
+        // S1: 可不可丢由任务自己声明 (droppable), 默认按 kind。
+        const bool can_drop = (job.droppable < 0) ? (job.kind == Kind::Localized)
+                                                  : (job.droppable != 0);
+        if (can_drop) {
             // 观测任务有界: 满了从队头起丢最旧的一个观测任务 (结算任务不动)
             while (m_obs >= m_capacity) {
                 const auto it = std::find_if(m_q.begin(), m_q.end(),
-                                             [](const Job& j) { return j.kind == Kind::Localized; });
+                                             [](const Job& j) {
+                                                 return (j.droppable < 0)
+                                                            ? (j.kind == Kind::Localized)
+                                                            : (j.droppable != 0);
+                                             });
                 if (it == m_q.end()) break;
                 m_q.erase(it);
                 --m_obs;
