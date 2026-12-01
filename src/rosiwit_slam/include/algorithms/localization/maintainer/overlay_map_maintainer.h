@@ -189,8 +189,11 @@ private:
     MaintainerConfig m_cfg;
     std::string m_map_path;
     MapModelPtr m_base_model;                   // 工作图模型 (points + meta), 与管道共享
-    CloudType::Ptr m_base;                       // 冻结原图(降采样), 用于增量/雕刻
-    pcl::KdTreeFLANN<PointType> m_base_kdtree;
+    // 2026-12-01 (S3): 只为"离底图最近距离"服务 -> 只需 xyz。
+    // 原来存 PointXYZINormal (48 B/点), 259 万点 = 124 MB; PointXYZ (16 B) = 41 MB, 省 83 MB。
+    // 必须是**快照**: addPoint 会往 m_base_model 追加点, 直接建树会因 realloc 悬空。
+    pcl::PointCloud<pcl::PointXYZ>::Ptr m_base;
+    pcl::KdTreeFLANN<pcl::PointXYZ> m_base_kdtree;
     bool m_has_base = false;
     std::unordered_set<int64_t> m_base_voxels;   // 底图体素(粗筛: 同体素直接跳过 KD)
     bool m_base_indexed = false;                 // 懒建标志

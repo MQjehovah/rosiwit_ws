@@ -642,7 +642,18 @@ void OverlayMapMaintainer::ensureBaseIndex() {
     m_base_indexed = true;
     if (!m_base_model || m_base_model->empty()) return;
     if (!m_base) {
-        m_base = downsampleCloud(filterFinite(m_base_model->points), m_voxel);
+        // S3 (2026-12-01): 快照只保留 xyz。原来复制整份 PointXYZINormal
+        // (法向/曲率/强度对"最近距离"毫无用处), 259 万点就白占 124 MB。
+        // 快照不再降采样: 工作图本身已按 m_voxel 降采样, 重复降采样不会减点,
+        // 只会多一份中间云 (2.59M 点的临时副本 = 124 MB 峰值)。
+        m_base.reset(new pcl::PointCloud<pcl::PointXYZ>());
+        m_base->reserve(m_base_model->size());
+        for (const auto& p : m_base_model->points->points) {
+            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+            m_base->push_back(pcl::PointXYZ(p.x, p.y, p.z));
+        }
+        m_base->width = static_cast<uint32_t>(m_base->size());
+        m_base->height = 1;
         m_base_kdtree.setInputCloud(m_base);
     }
     if (!m_base || m_base->empty()) return;
@@ -704,7 +715,9 @@ void OverlayMapMaintainer::collectNovel(const PoseStamped& pose, const CloudType
         q.x = static_cast<float>(w.x());
         q.y = static_cast<float>(w.y());
         q.z = static_cast<float>(w.z());
-        if (m_has_base && m_base_kdtree.nearestKSearch(q, 1, idx, sq) > 0 &&
+        // 底图 KD 树存的是 PointXYZ 快照 (S3): 用同类型查询。
+        const pcl::PointXYZ qb(q.x, q.y, q.z);
+        if (m_has_base && m_base_kdtree.nearestKSearch(qb, 1, idx, sq) > 0 &&
             sq[0] <= dmin2) {
             ++m_dbg_kd;
             continue;   // 离底图太近: 位姿误差/重采样差异, 不是新结构
@@ -1209,7 +1222,9 @@ std::string OverlayMapMaintainer::memStatsJson() const {
        << ",\"w_votes\":" << m_w_votes.load()
        << ",\"w_decays\":" << m_w_decays.load()
        << ",\"base_pts\":" << base_pts
-       << ",\"base_mb\":" << static_cast<double>(base_pts * sizeof(PointType)) / MB
+       << ",\"base_mb\":" << static_cast<double>(base_pts * sizeof(pcl::PointXYZ)) / MB
+       << ",\"base_full_mb\":"                   // \u82e5\u8fd8\u5728\u7528\u6574\u4efd PointXYZINormal \u5feb\u7167\u7684\u4ee3\u4ef7 (S3 \u5df2\u53bb\u6389)
+       << static_cast<double>(base_pts * sizeof(PointType)) / MB
        << "}";
     return os.str();
 }
