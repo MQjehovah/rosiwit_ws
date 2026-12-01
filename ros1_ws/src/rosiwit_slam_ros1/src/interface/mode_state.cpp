@@ -85,7 +85,7 @@ bool Ros1SlamInterface::setModeFromConfig(SlamMode m, int wait_ms) {
     return core_ok;
 }
 
-bool Ros1SlamInterface::clearRuntimeCaches() {
+void Ros1SlamInterface::clearRuntimeCaches() {
     // 只清**本层**缓存: 实时栅格/静态图/位姿/latch 掩码。
     realtime_grid_.clear();
     clearStaticMap();
@@ -99,7 +99,6 @@ bool Ros1SlamInterface::clearRuntimeCaches() {
     // 避免服务/lane 线程与 50Hz 发布线程同时写同一批时间戳与状态位。
     requestPublishReset(kPubResetPoseLatch | kPubResetPath | kPubResetLocStatus |
                         kPubResetInfoThrottle | kPubResetDebugFlags);
-    return true;
 }
 
 bool Ros1SlamInterface::resetCoreAndCaches() {
