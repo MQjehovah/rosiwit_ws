@@ -35,6 +35,8 @@ public:
     // ---- 2026-12-01 增量实时栅格 (默认不支持 -> 调用方回退到全量生成) ----
     /// 与最终 map.pgm 完全相同的流程出一张栅格 (不写盘) -- 实时 /map 用
     virtual bool buildFinalGridLike(double /*resolution*/, GridInfo& /*out*/) { return false; }
+    /// 扩展建图: 会话系 -> 地图系 的变换 (出栅格前应用, 否则栅格与 scan/位姿对不上)
+    virtual void setGridTransform(const Eigen::Affine3d& /*T*/) {}
     virtual bool getAccumulatedGrid(GridInfo& /*out*/) { return false; }
     virtual void seedRealtimeGrid(const CloudType::Ptr& /*cloud*/) {}
     virtual void resetRealtimeGrid() {}

@@ -876,7 +876,14 @@ bool SlamPipeline::onSyncedPackage(const SyncPackage& pkg, SlamOutput& out) {
 // ==================== 后端任务入口 ====================
 
 void SlamPipeline::pushBackendTask(BackendTask task, const KeyFrame& kf) {
-    if (m_backend_worker) m_backend_worker->push(task, kf);
+    if (m_backend_worker) { m_backend_worker->push(task, kf); return; }
+    // 2026-12-02 诊断: 后台 worker 不在就会静默丢掉关键帧
+    // -> 地图只有一帧、栅格全灰 (实测 obs=1 横盘)。
+    static std::atomic<int> drop_n{0};
+    const int n = ++drop_n;
+    if (n <= 5 || n % 200 == 0) {
+        std::cerr << "[Map] backend worker NULL -> keyframe dropped (total=" << n << ")" << std::endl;
+    }
 }
 
 // ==================== 建图管线 ====================
@@ -1611,6 +1618,17 @@ bool SlamPipeline::getRealtimeGrid(double resolution, rosiwit_slam::GridInfo& ou
     // 之前扩展预览把 prior+session 拼成巨画布再降采样到 0.4m (看不清),
     // 现在只对会话点云出栅格, 旧图用 unionGrid 合并 -> 画布小、分辨率完全一致。
     if (!m_map_mgr) return false;
+    // 2026-12-02: 扩展建图期间, 会话点云必须按 session->map 变换后再出栅格
+    if (m_extending.load()) {
+        PoseStamped T;
+        { std::lock_guard<std::mutex> lk(m_extend_mu); T = m_extend_have_corr ? m_extend_corr : m_extend_init; }
+        Eigen::Affine3d A = Eigen::Affine3d::Identity();
+        A.rotate(T.rot);
+        A.translate(T.trans);
+        m_map_mgr->setGridTransform(A);
+    } else {
+        m_map_mgr->setGridTransform(Eigen::Affine3d::Identity());
+    }
     const auto t0 = std::chrono::steady_clock::now();
     if (m_map_mgr->buildFinalGridLike(resolution, out) && out.width > 0) {
         const double ms = std::chrono::duration<double, std::milli>(

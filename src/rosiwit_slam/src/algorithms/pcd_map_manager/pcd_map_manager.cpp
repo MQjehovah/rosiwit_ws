@@ -555,6 +555,16 @@ bool PcdMapManager::addSubMap(const KeyFrame& kf) {
     trimObservations();
 
     ++m_revision_;
+    // 2026-12-02 诊断: 每合入一个关键帧打一次 (前 5 次 + 每 20 次),
+    // 用来判断"后端到底有没有在合并关键帧"
+    {
+        static std::atomic<int> kf_n{0};
+        const int n = ++kf_n;
+        if (n <= 5 || n % 20 == 0) {
+            std::cout << "[PcdMapManager] submap #" << n << " pts=" << transformed->size()
+                      << " obs=" << observations_.size() << std::endl;
+        }
+    }
     return true;
 }
 
@@ -894,6 +904,11 @@ static void cropToKnown(rosiwit_slam::GridInfo& g, int margin) {
     g = out;
 }
 
+void PcdMapManager::setGridTransform(const Eigen::Affine3d& T) {
+    std::lock_guard<std::mutex> lock(m_mutex_);
+    m_grid_T_ = T;
+}
+
 bool PcdMapManager::buildFinalGridLike(double resolution, GridInfo& out) {
     std::vector<Observation> observations;
     CloudType::Ptr global_map;
@@ -916,6 +931,29 @@ bool PcdMapManager::buildFinalGridLike(double resolution, GridInfo& out) {
     if (!gen) return false;
     cfg.resolution = resolution;
     cfg.point_spacing = save_voxel;
+    // 2026-12-02: 扩展建图会话的点在"会话系", 而旧图栅格在"地图系"
+    // (两者差一个 initial_pose)。不变换就会出现"栅格里有两座得不到一起的墙" + scan 对不上。
+    Eigen::Affine3d T;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex_);
+        T = m_grid_T_;
+    }
+    if (!T.isApprox(Eigen::Affine3d::Identity(), 1e-9)) {
+        CloudType::Ptr conv(new CloudType());
+        pcl::transformPointCloud(*global_map, *conv, Eigen::Affine3f(T));
+        conv->width = static_cast<uint32_t>(conv->size());
+        conv->height = 1;
+        global_map = conv;
+        for (auto& ob : observations) {
+            if (!ob.cloud || ob.cloud->empty()) continue;
+            CloudType::Ptr c(new CloudType());
+            pcl::transformPointCloud(*ob.cloud, *c, Eigen::Affine3f(T));
+            c->width = static_cast<uint32_t>(c->size());
+            c->height = 1;
+            ob.cloud = c;
+            ob.origin = T * ob.origin;
+        }
+    }
     GridInfo info;
     const bool ok = !observations.empty()
         ? gen->buildFromObservations(observations, Eigen::Vector3d::Zero(), cfg, info)
