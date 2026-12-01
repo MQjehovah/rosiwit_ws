@@ -222,6 +222,16 @@ void BackendWorker::optimizeAndPublishAnchor() {
     }
 }
 
+// 2026-12-02: Eigen .translate() 是**右乘**, `A.rotate(R); A.translate(t)` 得到的是
+// x' = R(x+t) = Rx + Rt —— 平移被多旋一次。雷达安装 +90° 时, 扩展建图
+// 的 initial_pose 平移被转了 90°, 点云/栅格相对位姿整体偏了米级 (AO3 实测 8 m)。
+static Eigen::Affine3d rigidAffine(const Eigen::Matrix3d& R, const Eigen::Vector3d& t) {
+    Eigen::Affine3d A = Eigen::Affine3d::Identity();
+    A.linear() = R;
+    A.translation() = t;
+    return A;
+}
+
 SlamPipeline::~SlamPipeline() {
     if (m_backend_worker) m_backend_worker->stopAsync();
     stopLocalizationWorker();
@@ -974,8 +984,7 @@ bool SlamPipeline::handleMapping(const SyncPackage& pkg, SlamOutput& out) {
     out.has_odom_pose = true;
     if (have_anchor && out.world_cloud && !out.world_cloud->empty()) {
         Eigen::Affine3d T = Eigen::Affine3d::Identity();
-        T.rotate(anchor.rot);
-        T.translate(anchor.trans);
+        T = rigidAffine(anchor.rot, anchor.trans);
         CloudType::Ptr w(new CloudType());
         pcl::transformPointCloud(*out.world_cloud, *w, T);
         out.world_cloud = w;
@@ -1010,8 +1019,7 @@ bool SlamPipeline::handleMapping(const SyncPackage& pkg, SlamOutput& out) {
         out.pose.vel = T.rot * out.pose.vel;
         out.map_T_odom = poseMul(T, out.map_T_odom);
         Eigen::Affine3d A = Eigen::Affine3d::Identity();
-        A.rotate(T.rot);
-        A.translate(T.trans);
+        A = rigidAffine(T.rot, T.trans);
         if (out.world_cloud && !out.world_cloud->empty()) {
             CloudType::Ptr w(new CloudType());
             pcl::transformPointCloud(*out.world_cloud, *w, A);
@@ -1122,8 +1130,7 @@ bool SlamPipeline::getGlobalMap(PointVec& out) {
                     T = m_extend_have_corr ? m_extend_corr : m_extend_init;
                 }
                 Eigen::Affine3d A = Eigen::Affine3d::Identity();
-                A.rotate(T.rot);
-                A.translate(T.trans);
+                A = rigidAffine(T.rot, T.trans);
                 out.clear();
                 out.reserve(m.size());
                 for (const auto& p : m) {
@@ -1623,8 +1630,7 @@ bool SlamPipeline::getRealtimeGrid(double resolution, rosiwit_slam::GridInfo& ou
         PoseStamped T;
         { std::lock_guard<std::mutex> lk(m_extend_mu); T = m_extend_have_corr ? m_extend_corr : m_extend_init; }
         Eigen::Affine3d A = Eigen::Affine3d::Identity();
-        A.rotate(T.rot);
-        A.translate(T.trans);
+        A = rigidAffine(T.rot, T.trans);
         m_map_mgr->setGridTransform(A);
     } else {
         m_map_mgr->setGridTransform(Eigen::Affine3d::Identity());

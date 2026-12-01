@@ -921,9 +921,17 @@ static double estimateGroundZ(const CloudType& cloud) {
         if (std::isfinite(p.z)) zs.push_back(p.z);
     }
     if (zs.empty()) return 0.0;
-    const size_t k = std::min(zs.size() - 1, static_cast<size_t>(zs.size() * 0.01));
-    std::nth_element(zs.begin(), zs.begin() + k, zs.end());
-    return static_cast<double>(zs[k]);
+    // 2026-12-02: 不能用 1% 分位数 (它在地面**下方** ~9cm, 是喵声的下沿),
+    // 否则高度带下沿刚好落在地板平均高度上 -> 地面被涂黑。
+    // 实测 AO3: 地面点 z 分布 -0.09~+0.07, p1=-0.09, p5=-0.01。
+    // 改成: 取最低 10% 点的**中位数** (地板簇的中心), 再加一点余量。
+    const size_t n = zs.size();
+    const size_t k = std::max<size_t>(1, n / 10);
+    std::nth_element(zs.begin(), zs.begin() + (k - 1), zs.end());
+    std::vector<float> low(zs.begin(), zs.begin() + k);
+    std::sort(low.begin(), low.end());
+    const float floor_z = low[k / 2];
+    return static_cast<double>(floor_z);
 }
 
 bool PcdMapManager::buildFinalGridLike(double resolution, GridInfo& out) {
