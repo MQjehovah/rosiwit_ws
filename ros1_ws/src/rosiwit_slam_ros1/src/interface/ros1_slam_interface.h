@@ -249,7 +249,7 @@ private:
     bool handleExpandMap(xzrobot_ros_dependency::UpdateMap::Request& req,
                          xzrobot_ros_dependency::UpdateMap::Response& res);
     /// 扩展建图主体 (跑在控制线程上): 载旧图 -> 开扩图会话 -> 切建图。
-    bool doExpandMap(const std::string& base,
+    bool doExpandMap(const std::string& map_dir, const std::string& base,
                      const geometry_msgs::PoseWithCovarianceStamped& init_pose,
                      std::string& err);
 

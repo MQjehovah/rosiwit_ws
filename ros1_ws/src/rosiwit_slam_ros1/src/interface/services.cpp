@@ -666,7 +666,7 @@ bool Ros1SlamInterface::handleExpandMap(
     auto ok = std::make_shared<std::atomic<bool>>(false);
     auto err = std::make_shared<std::string>();
     const bool done = control_.postAndWait(
-        [this, base, cmd, ok, err] { *ok = doExpandMap(base, cmd.initial_pose, *err); },
+        [this, base, cmd, ok, err] { *ok = doExpandMap(cmd.map_dir, base, cmd.initial_pose, *err); },
         /*timeout_ms=*/90000);
     if (!done) {
         ROS_ERROR_STREAM("[ros1_slam] update_map_operation: control thread busy > 90s, "
@@ -682,6 +682,7 @@ bool Ros1SlamInterface::handleExpandMap(
 }
 
 bool Ros1SlamInterface::doExpandMap(
+    const std::string& map_dir,
     const std::string& base,
     const geometry_msgs::PoseWithCovarianceStamped& init_pose,
     std::string& err) {
@@ -722,7 +723,7 @@ bool Ros1SlamInterface::doExpandMap(
 
     // 4) 本层状态与"进建图"一致
     extending_.store(true);
-    setCurrentMapPath(base);
+    setCurrentMapPath(map_dir);   // 与 /switch_map 存同一份路径语义 (同一张图的快路径判断)
     callSetDetectMode(1);
     setWarningSuppression(true);
     if (!setModeFromConfig(SlamMode::MAPPING, /*wait_ms=*/2000)) {
@@ -731,7 +732,6 @@ bool Ros1SlamInterface::doExpandMap(
         return false;
     }
     clearRuntimeCaches();
-    publishZeroPoseInfo();   // 先发一次零点, 之后由核心输出接管
     std::cout << "[ros1_slam] update_map_operation: 扩展建图就绪 (" << base << "), init=("
               << init_pose.pose.pose.position.x << ", " << init_pose.pose.pose.position.y
               << ")" << std::endl;
