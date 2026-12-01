@@ -224,3 +224,33 @@ save 线程：取 shared_ptr<const MapModel> 快照（写时复制，无锁）
 2. S2 之后 `last_view/last_key` 窄表是否还需要按天衰减（eMMC 写放大 vs 记忆长度）？
 3. `settle(AnchoredIdle)` 的默认周期：30 s 够不够，还是要按"行驶距离阈值"触发？
 4. 是否把 2D 栅格也纳入同一模型/同一结算（现在栅格与点云是两套更新节奏）。
+
+---
+
+## 10. 实施进度 (2026-12-01)
+
+| 步 | 状态 | 提交 |
+|---|---|---|
+| S0 版本号语义化 `MapVersion{geo,weight,evidence}` | 已上线 | `c2349db` |
+| S5 结算唯一入口 `settleSubmap(reason)` | 已上线 | `61235e7` |
+| S3 底图 KD 快照降为 xyz (结构精简, 非目标本身) | 已上线 | `4085f1b` |
+| S7 栅格纳入同一次落盘 (`grid_map_io` + `working_grid`) | 已上线, **默认关** | `4f50858` |
+| S1 唯一写通道 (`Load` 入队 + 任务自带 `droppable`) | 待做 | — |
+| S2 `w` 唯一真源 (账本 → `meta[i]`, 窄表只留计票单位) | 待做 (**架构核心**) | — |
+| S4 provider 兜底 → `MapModelStore` 半径视图 | 待做 | — |
+| S6 `MapPolicy` 集中 + 启动校验 | 待做 | — |
+
+### 已拍板的取舍
+
+1. **栅格默认不随自更新刷新** (`working_grid: false`)。栅格是同一张地图的
+   派生格式, 落盘事务统一, 但"什么时候变"必须由显式操作决定 —— 跑一圈回来
+   导航地图悄悄变了是不可接受的行为。
+2. **S3 的目标不是省内存**, 而是"同一批数据不存多份"。`m_base` 从
+   `PointXYZINormal` 降到 `PointXYZ` 只是顺手; 真正的结构问题是它本该是一个
+   *视图*而不是副本, 这一步留给 S4 的 `MapModelStore` 一起解决。
+3. **S2 的落点**: `meta[i].w` 是唯一可写的 w; 账本退化为
+   `unordered_map<int64, VoteUnit>` (`last_view/last_miss_view/last_key/miss`),
+   **只对非底图体素 + 近期待判死体素存在**。`from_base` 不进线上格式:
+   载入时由 `map.pcd` 与工作图点的体素差集推导一次。
+4. **不改线上 PCD 格式**: `w`(FLOAT32) + `flags`(UINT8) 保持; `from_base` 用
+   `flags` 的保留位在**内存**里表达, 落盘时清零, 不引入新旧文件兼容分支。
