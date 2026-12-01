@@ -506,7 +506,34 @@ bool Ros1SlamInterface::doStopMap(
         const double cell = std::max(1e-6, gi.resolution * gi.resolution);
         const double free_area = static_cast<double>(free_n) * cell;
         const double total = static_cast<double>(gi.data.size());
-        double unknown_frac = total > 0.0 ? static_cast<double>(unk_n) / total : 1.0;
+        const double unknown_all = total > 0.0 ? static_cast<double>(unk_n) / total : 1.0;
+        // 2026-12-01: unknown 口径 -> 只统计"观测过的包围盒"内部。
+        // 会话路径拉长后, 画布周围全是从未观测的空白,
+        // 全画布口径会自然涨到 60%+ 而被拒 (实测 61.5% vs 60%)。
+        int kx0 = gi.width, kx1 = -1, ky0 = gi.height, ky1 = -1;
+        for (int yy = 0; yy < gi.height; ++yy) {
+            for (int xx = 0; xx < gi.width; ++xx) {
+                if (gi.data[static_cast<size_t>(yy) * gi.width + xx] >= 0) {
+                    if (xx < kx0) kx0 = xx;
+                    if (xx > kx1) kx1 = xx;
+                    if (yy < ky0) ky0 = yy;
+                    if (yy > ky1) ky1 = yy;
+                }
+            }
+        }
+        size_t known_unk = 0, known_n = 0;
+        for (int yy = ky0; yy <= ky1 && ky1 >= ky0; ++yy) {
+            for (int xx = kx0; xx <= kx1 && kx1 >= kx0; ++xx) {
+                ++known_n;
+                if (gi.data[static_cast<size_t>(yy) * gi.width + xx] < 0) ++known_unk;
+            }
+        }
+        double unknown_frac = known_n > 0
+                                  ? static_cast<double>(known_unk) / static_cast<double>(known_n)
+                                  : unknown_all;
+        std::cout << "[ros1_slam] map quality(unknown): bbox "
+                  << (unknown_frac * 100.0) << "% (all " << (unknown_all * 100.0) << "%)"
+                  << std::endl;
         // 2026-12-01 修复 (现场: 扩展建图合并成功但被 67%>60% 拒绝):
         // 合并后的画布比旧图大很多 (此例 705x440 -> 807x830),
         // 新增的那一小块周围全是"从未观测", 把 unknown 从 34% 拉到 67%。
