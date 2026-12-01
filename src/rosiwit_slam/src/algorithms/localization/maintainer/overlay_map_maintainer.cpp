@@ -550,6 +550,8 @@ void OverlayMapMaintainer::observeHits(const PoseStamped& pose, const CloudType:
         if (m_cfg.persistency_unit >= 2) v.last_key = currentUnitKey();
         const int nw = static_cast<int>(v.w) + d;
         v.w = static_cast<uint8_t>(nw > 255 ? 255 : nw);
+        ++m_saverev;      // w 变了: 落盘触发 (纯 w 变化不改 m_revision, 见 map_version.h)
+        ++m_w_votes;
         m_voxel_seen[cd.key] = m_frame;   // 被再观测 (含邻近体素): 刷新存活时间
     }
     // Cand 里是指向账本条目的指针: 下一步 rayCarve 可能删掉条目 —— 用完立即清, 不留悬空指针。

@@ -549,6 +549,35 @@ TEST(OverlayNovelStructure, ClusterCountsWholeScanNotOnlyNovel)
 }
 
 // catkin_add_gtest 只链 GTEST_LIBRARIES (不含 gtest_main), 所以这里自带 main
+// 2026-12-01 地图版本号: 三种变化必须可区分 ——
+//   geo   : 点集增删 (唯一可用于目标缓存失效)
+//   weight: w 变化 (落盘触发)
+//   evidence: 投票/衰减累计次数 (诊断)
+// 历史故障: 只改 w 时 revision() 不变 -> 永远不落盘 (AO7 跑 21h 文件停在 11-27)。
+TEST(MapVersion, GeoWeightEvidenceSeparated)
+{
+    OverlayMapMaintainer m;
+    m.configure(testCfg());
+    const PoseStamped pose = mkPose(0.0);
+    auto scan = mkCloud({V3D(1.0, 0.0, 0.0)});
+    const MatchResult mr = lowFitnessMatch();
+
+    m.onLocalized(pose, scan, mr, true);          // 首帧: 提交新结构 + 投票
+    const MapVersion v1 = m.version();
+    EXPECT_GT(v1.geo, 0u) << "第一帧应新增点";
+    EXPECT_GT(v1.weight, 0u) << "第一帧应产生 w 变化";
+    EXPECT_GT(v1.evidence, 0u);
+
+    // 原地重复观测同一体素: 只涨 w, 不应再增点
+    for (int i = 0; i < 5; ++i) m.onLocalized(pose, scan, mr, true);
+    const MapVersion v2 = m.version();
+    EXPECT_EQ(v2.geo, v1.geo) << "重复观测同一体素不应新增点 (否则目标缓存每帧失效)";
+    EXPECT_GT(v2.weight, v1.weight) << "w 变了, weight 版本必须走";
+    EXPECT_GT(v2.evidence, v1.evidence);
+    EXPECT_TRUE(v2.anyChanged(v1));
+    EXPECT_FALSE(v2.anyChanged(v2)) << "同一版本号不应判为变化";
+}
+
 int main(int argc, char** argv) {
     testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

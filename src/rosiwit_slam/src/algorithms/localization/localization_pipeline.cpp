@@ -5198,7 +5198,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 // 只有一张全量工作图: 底图(0.3) + overlay → map.overlay.pcd,
                 // 每点带 meta[w] (w==0 的点不写), intensity 只存反射率。没有增量日志。
                 // map.pcd 只做原图备份, 永不修改。
-                // 变化判据 = maintainer revision() (几何/权重有增删才 +1)。
+                // 变化判据 = maintainer version() (geo: 点增删 / weight: w 变化, 见 map_version.h)。
                 // (需要账本的分片标注在地图更新线程上做, 见 advanceSaveAnnotation; 跟踪线程只投递请求。)
                     m_frame_perf->mark(10);     // post 子阶段: 段级结算 之后 (之后 = 落盘请求 / 状态日志)
                 if (m_maintainer && m_ever_localized && m_map &&
@@ -5211,10 +5211,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                     //   (advanceSaveAnnotation), 其余 (降采样 / 压缩 / 合并 / 写盘) 由 mapSaveWorker 执行。
                     static std::chrono::steady_clock::time_point wm_last =
                         std::chrono::steady_clock::now();
-                    static uint64_t wm_last_rev = 0;
-                    static uint64_t wm_last_saverev = 0;
-                    const uint64_t rev = m_maintainer->revision();
-                    const uint64_t saverev = m_maintainer->saveRevision();
+                    static MapVersion wm_last_ver;
+                    const MapVersion ver = m_maintainer->version();
+                    const uint64_t rev = ver.geo;
                     const auto now = std::chrono::steady_clock::now();
                     const bool due = (m_working_map_save_min > 0.0) &&
                         (now - wm_last) >= std::chrono::duration_cast<std::chrono::seconds>(
@@ -5223,14 +5222,13 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                     // ★2026-12-01: 纯 w 变化 (命中/衰减/判死) 不改 revision(),
                     //   只改 saveRevision(); 不看后者的话"只改了权重"永远不落盘
                     //   (AO7 实测: 跑 21 小时、map.overlay.pcd 停在 11-26)。
-                    const bool changed = (rev != wm_last_rev) || (saverev != wm_last_saverev);
+                    const bool changed = ver.anyChanged(wm_last_ver);
                     bool posted = false;
                     if (due && changed) {
                         std::lock_guard<std::mutex> sk(m_save_mu);
                         if (m_save_thread.joinable() && !m_save_busy && !m_save_req) {
                             wm_last = now;            // 先占位, 防止重复触发
-                            wm_last_rev = rev;
-                            wm_last_saverev = saverev;
+                            wm_last_ver = ver;
                             ++m_save_req_n;
                             // ★深拷贝给落盘线程 (账本锁内): 工作图会被 addPoint 追加
                             //   (与 m_map 同一指针), 落盘线程直接做 voxelDownsample 会与
@@ -5358,6 +5356,9 @@ std::string LocalizationPipeline::debugStatsJson() {
        << ",\"save_ok\":" << m_save_ok_n.load()
        << ",\"save_fail\":" << m_save_fail_n.load()
        << ",\"flush_kfs\":" << m_flush_kfs_n.load()
+       << ",\"ver_geo\":" << (m_maintainer ? m_maintainer->version().geo : 0)
+       << ",\"ver_weight\":" << (m_maintainer ? m_maintainer->version().weight : 0)
+       << ",\"ver_evidence\":" << (m_maintainer ? m_maintainer->version().evidence : 0)
        << ",\"save_err\":\"" << [this]{ std::lock_guard<std::mutex> g(m_save_evt_mu); return m_save_last_err; }() << "\"}"
        << ",\"mem\":{\"model\":{\"pts\":" << (m_model ? m_model->size() : 0)
        << ",\"meta_mb\":"

@@ -8,6 +8,7 @@
 #include <unordered_set>
 #include "slam_core/localization_stage_types.h"
 #include "slam_core/map_model.h"
+#include "slam_core/map_version.h"
 
 #include <functional>
 
@@ -79,6 +80,16 @@ public:
     /// 2026-12-01: 落盘原来只看 revision(), 纯 w 更新永远不会落盘 (AO7 实测
     /// 跑 21h、map.overlay.pcd 停在 11-26)。
     virtual uint64_t saveRevision() const { return 0; }
+
+    /// 统一版本号 (2026-12-01): 语义化三件套, 见 slam_core/map_version.h。
+    /// 默认实现由 revision()/saveRevision() 组合, 老的实现方不用改;
+    /// 新代码只读 version(), 不再各自决定"哪个计数器代表变化"。
+    virtual MapVersion version() const {
+        MapVersion v;
+        v.geo = revision();
+        v.weight = saveRevision();
+        return v;
+    }
 
     /// 诊断: 最近一帧参与"新结构候选"计票的体素数 / 本帧实际沉淀的体素数
     virtual size_t lastNovelVotes() const { return 0; }

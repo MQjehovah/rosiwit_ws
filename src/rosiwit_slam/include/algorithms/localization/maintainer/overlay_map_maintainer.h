@@ -150,6 +150,15 @@ public:
     }
     uint64_t revision() const override { return m_revision.load(); }   // 原子量: 目标缓存判失效在定位线程上
     uint64_t saveRevision() const override { return m_saverev.load(); }  // 原子量: w 版本 (落盘触发用)
+    /// 语义化版本 (2026-12-01): geo = 点增删, weight = w 变化, evidence = 投票/衰减累计次数。
+    /// 读方不加锁 (三个原子量分别 load)。
+    MapVersion version() const override {
+        MapVersion v;
+        v.geo = m_revision.load();
+        v.weight = m_saverev.load();
+        v.evidence = m_w_votes.load() + m_w_decays.load();
+        return v;
+    }
     /// 内存归因 (诊断): 账本/索引的条目数与估算占用 (JSON 片段, 不带外层花括号)
     std::string memStatsJson() const override;
     // ---- 加锁实现 (原函数体改名, 由上面的公开入口统一加锁) ----
