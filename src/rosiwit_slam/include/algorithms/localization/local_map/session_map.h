@@ -22,6 +22,7 @@
 // ============================================================================
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <unordered_map>
@@ -61,6 +62,11 @@ public:
   ///   现在与 pointsWorld() 同源: 脏了就先构建, 不脏直接返回缓存。
   size_t size() const { return pointsWorld()->size(); }
   size_t keyframes() const { return m_kfs.size(); }
+  /// 不触发重建的点数 (上次建成视图时的值)。
+  /// 2026-12-02 审计 I3: size() 会重建视图并写 view_, 不能在 m_session_map_mu 外调;
+  ///   诊断/门控用这个缓存值。
+  mutable std::atomic<size_t> m_cached_size{0};
+  size_t sizeCached() const { return m_cached_size.load(); }
 
   /// 桥接注册: 一帧机体系点云 + 当时的估计位姿。
   /// 内部: 变换到世界系 → 追加到当前关键帧 (按距离/帧数滚动切新关键帧) →
@@ -113,6 +119,10 @@ public:
 private:
   void rebuildView() const;
   void pruneKfs();
+  /// 修正后重建 kf_hits_ (按世界体素键, 刚体变换后键全变)
+  void rebuildKfHits();
+  /// popLeavingKfs 的瞬态过滤段 (两条结算路径共用)
+  void filterTransientInPlace(std::vector<EpKf>& kfs, double voxel, int min_kf_hits);
   /// 该体素是否只被过少的关键帧看到 (动态瞬态)。缺记录时按"支持"处理 (不误删)。
   bool voxelTransient(int64_t vk) const;
   /// 关键帧命中表按机器人位置做距离裁剪 (只在明显超上限时做, 防长时间运行无界增长)。

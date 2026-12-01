@@ -436,11 +436,14 @@ private:
     // S1b 换图代: 每次换图 +1; 队列里带旧代号的任务直接丢弃。
     std::atomic<uint64_t> m_map_gen{0};
     std::atomic<size_t> m_stale_jobs{0};
+    // 2026-12-02 审计 C-I4: fitness_base 的时间戳 (稳态钟, 秒)。后台探测被占满时值会冻结,
+    // 桥接态下冻结在高值 -> 误判"已锚定" -> AnchoredIdle 把联合目标塌成 1 帧。
+    std::atomic<double> m_fitness_base_t{0.0};
     std::atomic<size_t> m_flush_kfs_n{0}; // 已并回账本的关键帧数 (诊断)
     // ---- 子图结算 (2026-12-01): 唯一入口 settleSubmap(reason) ----
     // 原来"结算"散落两处 (离开覆盖的 25 tick 计数 + 锚定计时), 谁都不负责
     // "回桩/切图时把剩余证据落地"。现在所有理由走同一个函数, 并按理由计数。
-    enum class SettleReason { LeavingCoverage = 0, AnchoredIdle, SessionEnd, MapSwitch, Manual, kCount };
+    enum class SettleReason { LeavingCoverage = 0, AnchoredIdle, SessionEnd, MapSwitch, Manual, Untrusted, kCount };
     size_t settleSubmap(SettleReason why, const PoseStamped& at);
     std::atomic<size_t> m_settle_kfs[static_cast<int>(SettleReason::kCount)] = {};   // 每个理由并回的关键帧数
     std::atomic<size_t> m_settle_calls[static_cast<int>(SettleReason::kCount)] = {}; // 每个理由触发次数

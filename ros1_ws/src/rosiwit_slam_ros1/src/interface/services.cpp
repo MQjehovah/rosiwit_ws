@@ -302,7 +302,11 @@ bool Ros1SlamInterface::runMapLoadInline(
     {
         const auto& q = init_pose.pose.pose.orientation;
         const double qn = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
-        if (qn < 0.5) {
+        const bool app_pose_ok = std::isfinite(qn) && qn >= 0.5 &&
+                                 std::isfinite(init_pose.pose.pose.position.x) &&
+                                 std::isfinite(init_pose.pose.pose.position.y);
+        if (!app_pose_ok) {   // 2026-12-02 B-I7: NaN 位姿不能当有效 (之前 NaN 四元数 qn<0.5 为 false -> 当有效)
+
             std::lock_guard<std::mutex> lk(last_loc_mu_);
             const double age = ros::WallTime::now().toSec() - last_any_time_.load();
             if (last_any_time_.load() > 0.0 && age < 120.0) {
@@ -512,13 +516,10 @@ bool Ros1SlamInterface::doStopMap(
     // "保存成功", 下一次定位直接对不上. 这里先用同一条栅格生成路径体检.
     {
         rosiwit_slam::GridInfo gi;
+        // 2026-12-02 审计 B-I4: 拿不到栅格只是算不出质量指标, 不是不能保存 (saveGridMap 走点云路径照样能存)
         if (!engine_.getCoreGridMap(grid_resolution_, gi) || gi.data.empty()) {
-            res.success = false;
-            res.error = "MAP_QUALITY_NO_GRID";
-            ROS_ERROR_STREAM("[ros1_slam] /stop_map_operation: 栅格生成失败, 拒绝保存");
-            return true;
-        }
-        size_t free_n = 0;
+            ROS_WARN_STREAM("[ros1_slam] /stop_map_operation: \u65e0\u6cd5\u751f\u6210\u8d28\u91cf\u6307\u6807\u56fe, \u8df3\u8fc7\u8d28\u91cf\u7edf\u8ba1 (\u4ecd\u4fdd\u5b58)");
+        } else {        size_t free_n = 0;
         size_t occ_n = 0;
         size_t unk_n = 0;
         for (const auto v : gi.data) {
@@ -619,6 +620,7 @@ bool Ros1SlamInterface::doStopMap(
                             << free_area << " m2, occupied=" << occ_area << " m2, unknown="
                             << (unknown_frac * 100.0) << "%) —— 仅提醒, 仍照常保存");
         }
+        }   // end quality-metrics else (2026-12-02 B-I4)
     }
 
     // 整段写盘 (xzmap + pgm/yaml + 缩略图) 与载图/并发写盘互斥:
@@ -691,6 +693,7 @@ bool Ros1SlamInterface::doStopMap(
     // 存图完成: 旧图基准只对本次扩展有效, 清掉避免下次误用
     extend_prior_grid_ = rosiwit_slam::GridInfo();
     extend_prior_unknown_frac_ = -1.0;
+    extending_.store(false);   // 2026-12-02 B-I2: 存完图扩展会话结束, 下次 mode_switch(1) 必须重建核心
 
     std::string charging_json;
     if (!callTagDetect(charging_json)) {

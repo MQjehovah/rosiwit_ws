@@ -36,7 +36,7 @@ TEST(MapMerge, TransformsNewSessionAndKeepsPrior) {
     kf_prior.cloud = makeCloud({{0, 0, 0}});
     KeyFrame kf_new;
     kf_new.pose = makePose(10, 0, 0);      // 新会话自身坐标系
-    kf_new.cloud = makeCloud({{10, 0, 0}});
+    kf_new.cloud = makeCloud({{1, 0, 0}});    // 机体系点: 世界系 = pose ∘ cloud = (11,0,0)
 
     CloudType::Ptr merged;
     std::vector<KeyFrame> kfs;
@@ -57,10 +57,16 @@ TEST(MapMerge, TransformsNewSessionAndKeepsPrior) {
     EXPECT_NEAR(kfs[1].pose.trans.y(), 210.0, 1e-4);
     const double yaw = std::atan2(kfs[1].pose.rot(1, 0), kfs[1].pose.rot(0, 0));
     EXPECT_NEAR(yaw, M_PI / 2.0, 1e-4);
-    // 关键帧点云也变换到旧图坐标系
-    EXPECT_NEAR(kfs[1].cloud->points[0].x, 100.0, 1e-4);
-    EXPECT_NEAR(kfs[1].cloud->points[0].y, 210.0, 1e-4);
-
+    // 2026-12-02 审计 C2: 关键帧点云是机体系, 合并时不动; 变换后的世界系点 = pose ∘ cloud
+    //   = init ∘ (P ∘ C) = (100,200) + R(90°)·(11,0) = (100, 211)。
+    //   之前的断言把 cloud 当世界系点又乘一次 init (二次变换), 已纠正。
+    EXPECT_NEAR(kfs[1].cloud->points[0].x, 1.0, 1e-5) << "机体系点不应被改写";
+    EXPECT_NEAR(kfs[1].cloud->points[0].y, 0.0, 1e-5);
+    const Eigen::Vector3d w = kfs[1].pose.rot * Eigen::Vector3d(kfs[1].cloud->points[0].x,
+                                                                kfs[1].cloud->points[0].y, 0.0)
+                            + kfs[1].pose.trans;
+    EXPECT_NEAR(w.x(), 100.0, 1e-4);
+    EXPECT_NEAR(w.y(), 211.0, 1e-4);
     // 点云并集: 新点 (2,0) -> (100,202)
     bool found_new = false;
     for (const auto& p : merged->points) {

@@ -1090,6 +1090,7 @@ void LocalizationPipeline::runBaseProbeJob(const BaseProbeJob& job) {
         const CoverageStats cs = evaluateCoverage(kdtree, *ds, T, inlier, 1 << 30);
         if (job.generation != m_global_generation.load()) return;
         m_fitness_base.store(cs.total > 0 ? cs.coverage : -1.0);
+        m_fitness_base_t.store(std::chrono::steady_clock::now().time_since_epoch().count());
         return;
     }
 
@@ -1188,6 +1189,16 @@ void LocalizationPipeline::mapSaveWorker() {
             m_save_req_model.reset();
             working_map = m_save_req_path;
             vox = m_save_req_vox;
+        }
+        // 2026-12-02 A-9: 快照在这里做 (后台线程, 可以等账本锁)。
+        //   换图前的 abortMapSaveAndWait 会等 m_save_busy 回落, 所以这里拿的维护器不会被换掉。
+        if (!map) {
+            map = m_maintainer ? m_maintainer->snapshotBaseModel() : MapModelPtr();
+            if (!map) {
+                std::lock_guard<std::mutex> st(m_state_mu);
+                if (m_model) map = m_model->clone();
+                else if (m_map) map.reset(new MapModel(m_map));
+            }
         }
 
         using clk = std::chrono::steady_clock;
@@ -2174,13 +2185,28 @@ bool LocalizationPipeline::getWorkingMapCloudXI(pcl::PointCloud<pcl::PointXYZI>&
     }
     xi_fail("buildWeightedXI=false", out.size());
     // 兜底 (没有维护器): 同样按 leaf 体素去重。
-    CloudType::Ptr ds = voxelDownsample(m_map, leaf > 0.0f ? leaf : 0.3f);
-    if (!ds || ds->empty()) return false;
+    // 2026-12-02 审计 A-6: 没有维护器 (map_maintainer: none) 时的兜底也必须发 **w**。
+    //   原来发 p.intensity (反射率) -> 这个话题存在的唯一目的就是看 w, 现场"强度一直没变"被它掩盖。
+    //   按 meta[i].w 与点同下标去重: 直接遍历模型, 体素去重, intensity=w。
+    if (!m_model || m_model->empty()) return false;
+    const float v = leaf > 0.0f ? leaf : 0.3f;
+    const double inv = 1.0 / std::max(0.05f, v);
+    std::unordered_set<uint64_t> seen;
+    seen.reserve(m_model->size() / 2 + 8);
     out.clear();
-    out.reserve(ds->size());
-    for (const auto& p : ds->points) {
+    out.reserve(m_model->size());
+    const auto& pts = m_model->points->points;
+    const auto& meta = m_model->meta;
+    for (size_t i = 0; i < pts.size(); ++i) {
+        const auto& p = pts[i];
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+        const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(std::floor(p.x * inv)))) * 73856093ull) ^
+                             (static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(std::floor(p.y * inv)))) * 19349663ull) ^
+                             (static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(std::floor(p.z * inv)))) * 83492791ull);
+        if (!seen.insert(key).second) continue;
         pcl::PointXYZI q;
-        q.x = p.x; q.y = p.y; q.z = p.z; q.intensity = p.intensity;
+        q.x = p.x; q.y = p.y; q.z = p.z;
+        q.intensity = (i < meta.size()) ? meta[i].w : 0.0f;
         out.push_back(q);
     }
     out.width = static_cast<uint32_t>(out.size());
@@ -3023,7 +3049,7 @@ void LocalizationPipeline::adoptPoseRelock(const PoseStamped& pose, const char* 
     {
         std::lock_guard<std::mutex> lk(m_session_map_mu);
         if (m_session_map.active()) {
-            settleSubmap(SettleReason::SessionEnd, m_pose);   // 回桩/重置: 先把子图证据归账, 再关图
+            settleSubmap(SettleReason::Untrusted, m_pose);   // 回桩/重置: 先把子图证据归账, 再关图
             m_session_map.deactivate();
         }
     }
@@ -3405,10 +3431,14 @@ size_t LocalizationPipeline::settleSubmap(SettleReason why, const PoseStamped& a
             kfs = m_session_map.popAllKfs(/*keep_newest=*/true);
             break;
         case SettleReason::SessionEnd:
-        case SettleReason::MapSwitch:
-            // 会话收尾/换图: 全清, 剩余证据必须落地
             kfs = m_session_map.popAllKfs(/*keep_newest=*/false);
             break;
+        case SettleReason::MapSwitch:
+        case SettleReason::Untrusted:
+            // 2026-12-02 审计: 换图时旧图证据不跨图合并; LOST/INIT 注入与绝对重锚时帧在漂移系。
+            //   两者都丢弃 (只计数不进账本), 避免 ghost 墙。
+            m_session_map.popAllKfs(/*keep_newest=*/false);
+            return 0;
         default:
             return 0;
     }
@@ -3520,7 +3550,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             {
                 std::lock_guard<std::mutex> lk(m_session_map_mu);
                 if (m_session_map.active()) {
-                    settleSubmap(SettleReason::SessionEnd, m_pose);   // 重定位/重置前先结算
+                    settleSubmap(SettleReason::Untrusted, m_pose);   // 重定位/重置前先结算
                     m_session_map.deactivate();
                 }
             }
@@ -5267,9 +5297,10 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                     //   切桥接 = 目标变成空云, 匹配直接失效 (overlay-only 模式的灾难)。
                     if (m_session_map_enabled && !m_on_submap && m_ever_localized &&
                         m_anchor_weak_streak >= m_anchor_patience &&
-                        m_session_map.size() > 3000 &&   // 空子图不接管 (目标会被空云顶替)
+                        m_session_map.sizeCached() > 3000 &&   // 空子图不接管 (目标会被空云顶替)
                         m_status.load() != LOST) {
                         m_on_submap = true;
+                        m_fitness_base.store(-1.0);   // 2026-12-02 C-I4: 进桥接时作废旧口径的探测值
                         m_bridge_correction_done = false;
                         m_last_joint_target_req = -1.0e9;   // 下一帧立刻请求联合目标
                         {
@@ -5281,9 +5312,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                         m_have_submap_anchor = false;  // 子图窗口锚按联合目标重来
                         std::cout << "[submap_state] OPEN->BRIDGING cause=low_base_support fit="
                                   << res.fitness << " streak=" << m_anchor_weak_streak
-                                  << " pts=" << m_session_map.size() << std::endl;
+                                  << " pts=" << m_session_map.sizeCached() << std::endl;
                         std::cout << "[anchor] switch to submap (bridging, pts="
-                                  << m_session_map.size() << ")" << std::endl;
+                                  << m_session_map.sizeCached() << ")" << std::endl;
                     }
                 }
 
@@ -5335,6 +5366,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                         // 错位姿的扫描污染子图, 联合目标随即自证错位姿 (高 fitness
                         // 锁死在错误位置)。恢复 accepted+fitness 门; 重新引入需
                         // 改用 LIO 位姿注册 + 可靠性判据 (ROLL 原设计)。
+                        settleSubmap(SettleReason::LeavingCoverage, out_pose);   // 2026-12-02 C4: 先交出离开覆盖的帧
                         if (accepted && res.converged && pose_stable_sm && corridor_write_ok &&
                             res.fitness >= write_bar && scan_map && !scan_map->empty()) {
                             m_session_map.update(*scan_map, out_pose);
@@ -5345,9 +5377,6 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                         // 结算是整段证据的一次性记账, 不能丢: 地图更新线程对这类任务不设丢弃
                         // (MapUpdateWorker, 2026-11-27); 这里只投递。
                         m_frame_perf->mark(8);     // post 子阶段: 会话地图写入 之后
-                        if (++m_seg_merge_tick % 25 == 0) {
-                            settleSubmap(SettleReason::LeavingCoverage, out_pose);
-                        }
                         // ★2026-12-01: 锚回底图后**周期性**把子图证据并进账本。
                         //   原逻辑只有"关键帧走出覆盖区"才 mergeChunk —— 桩上/小范围活动
                         //   永远不触发: AO7 实测跑 21h、session_map 攒了 3.6 万点、
@@ -5357,7 +5386,13 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                         // ★"锚回底图"的准确判据: 桥接态 (m_on_submap) 下 res.fitness 是
                         //   **联合目标**的支撑度, 不代表底图锚定, 不能拿它结算。优先用
                         //   后台底图探测 fitness_base; 没有探测值时退回"非桥接 + 联合即底图"。
-                        const double fb = m_fitness_base.load();
+                        double fb = m_fitness_base.load();
+                        {   // 2026-12-02 C-I4: 探测值超过 3 s 未更新 -> 视为无效
+                            const double age_s = std::chrono::duration<double>(
+                                std::chrono::steady_clock::now().time_since_epoch() -
+                                std::chrono::steady_clock::duration(static_cast<int64_t>(m_fitness_base_t.load()))).count();
+                            if (fb >= 0.0 && age_s > 3.0) fb = -1.0;
+                        }
                         // 结算用判据: 优先后台底图探测 (桥接态下联合 fitness 是自证)
                         const bool anchor_settle = m_policy.baseAnchored(
                             m_status.load() == LOCALIZED, corridor_write_ok, m_on_submap,
@@ -5376,7 +5411,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                                 m_frame_perf->mark(9);     // post 子阶段: 走出子图的关键帧段级结算 (popLeavingKfs + 投递 mergeChunk) 之后
                     }
                     session_map_active = m_session_map.active() ? 1 : 0;
-                    session_map_size = m_session_map.size();
+                    session_map_size = m_session_map.sizeCached();
                     session_map_age = static_cast<int>(m_session_map.ageS(now_s));
                 }
 
@@ -5420,14 +5455,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                             //   (与 m_map 同一指针), 落盘线程直接做 voxelDownsample 会与
                             //   地图更新线程的 push 并发 -> SIGSEGV (2026-11-28 实车,
                             //   行驶中第二次落盘)。路径同理 —— 执行时 m_map_path 可能已换图。
-                            MapModelPtr stable = m_maintainer->snapshotBaseModel();
-                            if (stable) {
-                                m_save_req_model = stable;
-                            } else if (m_model) {
-                                m_save_req_model = m_model->clone();
-                            } else {
-                                m_save_req_model.reset(new MapModel(m_map));
-                            }
+                            // 2026-12-02 审计 A-9: 快照改在落盘线程开头做 (账本锁内拷 ~140MB,
+                            //   原来在跟踪线程上持 m_mu 拷 100~200ms = "每小时卡一下"的同一路径)。
                             m_save_req_path = workingMapPath(m_map_path);
                             m_save_req_vox =
                                 m_maintainer_cfg.voxel > 0 ? m_maintainer_cfg.voxel : 0.3;

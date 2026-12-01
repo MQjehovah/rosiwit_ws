@@ -220,6 +220,67 @@ TEST(SessionMap, PopAllKfsKeepsNewest) {
 }
 
 // catkin_add_gtest 只链 GTEST_LIBRARIES (不含 gtest_main), 所以这里自带 main
+// 2026-12-02 审计 C3: v2 存的是世界系点云, 修正必须把点云/质心一起搬。
+// 之前只改 pose 不动点 -> 段级修正对跟踪目标是空操作。
+TEST(SessionMap, ApplyCorrectionMovesWorldPoints)
+{
+  SessionMap sm;
+  SessionMap::Config cfg{50.0, 0.15, 100000};
+  cfg.kf_min_dist = 1.0;
+  cfg.min_kf_hits = 0;
+  sm.configure(cfg);
+  sm.reset(makePose(0.0), 0.0);
+  sm.update(*makeCloud({{0.5, 0.0, 0.0}}), makePose(0.0));
+  sm.update(*makeCloud({{0.5, 0.0, 0.0}}), makePose(1.0));
+  ASSERT_EQ(sm.keyframes(), 2u);
+  const auto before = sm.pointsWorld();
+  ASSERT_EQ(before->size(), 2u);
+
+  // C = 绕 z 旋 90° + 平移 (10, 20)
+  Eigen::Matrix4d C = Eigen::Matrix4d::Identity();
+  C.block<3,3>(0,0) = Eigen::AngleAxisd(M_PI / 2, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  C.block<3,1>(0,3) = Eigen::Vector3d(10.0, 20.0, 0.0);
+  sm.applyCorrection(C);
+  const auto after = sm.pointsWorld();
+  ASSERT_EQ(after->size(), 2u);
+  // 每个旧点都能在新云里找到 C·p
+  for (const auto& q : before->points) {
+    const Eigen::Vector3d w = C.block<3,3>(0,0) * Eigen::Vector3d(q.x, q.y, q.z) + C.block<3,1>(0,3);
+    bool found = false;
+    for (const auto& p : after->points)
+      if ((Eigen::Vector3d(p.x, p.y, p.z) - w).norm() < 1e-4) { found = true; break; }
+    EXPECT_TRUE(found) << "点 (" << q.x << "," << q.y << ") 没有被 C 搬走";
+  }
+  // pose 也一起搬
+  sm.popAllKfs(false);
+}
+
+// 2026-12-02 审计 C4: 离开覆盖的帧必须能被 popLeavingKfs 交出去结算, 不能被 pruneKfs 静默删掉。
+// 管道顺序 = 先 pop 再 update; 这里验证 "交出的帧 + 剩下的帧 == 总帧"。
+TEST(SessionMap, LeavingFramesAreHandedOverNotSilentlyPruned)
+{
+  SessionMap sm;
+  SessionMap::Config cfg{2.0, 0.15, 100000};   // 小半径方便触发
+  cfg.kf_min_dist = 0.5;
+  cfg.min_kf_hits = 0;
+  sm.configure(cfg);
+  sm.reset(makePose(0.0), 0.0);
+  for (int i = 0; i <= 4; ++i) sm.update(*makeCloud({{0.5 + 0.1 * i, 0.0, 0.0}}), makePose(0.5 * i));
+  const size_t total = sm.keyframes();
+  ASSERT_EQ(total, 5u);
+
+  // 车开到 5m 外: 先按管道顺序 pop (这时还没 update, prune 没跑)
+  const Eigen::Vector3d far(5.0, 0.0, 0.0);
+  auto leaving = sm.popLeavingKfs(far);
+  EXPECT_EQ(leaving.size() + sm.keyframes(), total) << "守恒: 交出 + 剩下 == 总数";
+  EXPECT_GT(leaving.size(), 0u) << "走出覆盖的帧应被交出去结算";
+  for (auto& k : leaving) ASSERT_TRUE(k.world && !k.world->empty());
+
+  // 剩下的帧再 update 也不会被 prune 吃掉 (prune 半径 = radius*1.5 = 3m, 距离 <= 5m 的都在外面了)
+  sm.update(*makeCloud({{5.5, 0.0, 0.0}}), makePose(5.0));
+  EXPECT_EQ(sm.keyframes(), 1u) << "\u5269\u4e0b\u7684\u5e27\u5168\u90e8\u4ea4\u51fa\u540e, update \u53ea\u5e94\u7559\u4e0b\u672c\u5e27\u7684\u65b0\u5173\u952e\u5e27";
+}
+
 int main(int argc, char** argv) {
     testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

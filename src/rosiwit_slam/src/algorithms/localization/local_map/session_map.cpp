@@ -2,6 +2,7 @@
 // session_map.cpp — v2 (ROLL 式段级临时建图), 见 session_map.h 顶部说明
 // ============================================================================
 #include "algorithms/localization/local_map/session_map.h"
+#include <pcl/common/transforms.h>
 
 #include <cmath>
 #include <iostream>
@@ -53,8 +54,11 @@ void SessionMap::deactivate() {
 }
 
 void SessionMap::pruneKfs() {
-    // 关键帧级裁剪: 质心超出 radius×1.2 的关键帧整体丢弃 (内存恒定)
-    const double r = cfg_.radius * 1.2;
+    // 关键帧级裁剪: 质心超出 radius×1.5 的关键帧整体丢弃 (内存恒定的最后兜底)。
+    // 2026-12-02 审计 C4: 原来是 x1.2 且每帧 update() 末尾都跑, 比 popLeavingKfs (同半径, 每 25 tick 且在 update 之后)
+    //   先把离开的帧删掉了 -> "走出覆盖 = 融合+雕刻一次" 行驶时几乎永不触发 (AO7 21h 账本零变化的根因)。
+    //   现在: 管道每 tick 先 popLeavingKfs (x1.2) 结算, 这里只做 x1.5 兜底。
+    const double r = cfg_.radius * 1.5;
     const double r2 = r * r;
     Eigen::Vector3d ref = m_kfs.back().centroid;   // 以最新关键帧为参考
     if (have_robot_) ref = robot_trans_;
@@ -90,12 +94,19 @@ void SessionMap::update(const CloudType& scan_body, const PoseStamped& pose_worl
     ++m_frame;
 
     // 当前关键帧: 不存在/移动超距/帧数超限 → 新建
+    // 2026-12-02 审计 I1: m_frames_since_kf_ 从来不自增 -> kf_min_frames 是死路径;
+    //   静止/慢速时子图永远为空。这里每次 update 自增 (1Hz 下单位即秒)。
+    ++m_frames_since_kf_;
+    // 最新关键帧还没有点 (刚 reset/flush 后) -> 本帧就写进去
+    // 最新关键帧还没有点 (reset 刚建的空帧 / flush 后) -> 本帧直接写进它, 不新建
+    const bool back_empty = m_kfs.empty() || !m_kfs.back().world || m_kfs.back().world->empty();
     bool new_kf = m_kfs.empty();
-    if (!new_kf) {
+    if (!m_kfs.empty() && !back_empty) {
         const Eigen::Vector3d dp = pose_world.trans - m_kfs.back().pose.trans;
         new_kf = (dp.norm() >= cfg_.kf_min_dist) ||
                  (m_frames_since_kf_ >= cfg_.kf_min_frames);
     }
+    const bool store_scan = new_kf || back_empty;
     if (new_kf) {
         EpKf k;
         k.pose = pose_world;
@@ -110,7 +121,7 @@ void SessionMap::update(const CloudType& scan_body, const PoseStamped& pose_worl
     //   厚度随距离放大 —— 子图作为匹配目标完全不可用。
     //   ROLL 式临时建图: 关键帧只在其创建时记录一帧扫描, 帧间不再堆积;
     //   子图 = 少量关键帧扫描的并集, 每个关键帧内部自洽 (无跨帧位姿抖动)。
-    if (new_kf) {
+    if (store_scan) {
         EpKf& kf = m_kfs.back();
         Eigen::Vector3d acc = Eigen::Vector3d::Zero();
         size_t npts = 0;
@@ -158,11 +169,70 @@ std::vector<SessionMap::EpKf> SessionMap::popAllKfs(bool keep_newest) {
   } else {
     out.swap(m_kfs);
   }
+  // 2026-12-02 审计 A-4: 送出的帧也要过瞬态过滤 (与 popLeavingKfs 同一段),
+  //   否则 AnchoredIdle/SessionEnd 把 min_kf_hits 整个跳过。
+  if (cfg_.min_kf_hits > 1) filterTransientInPlace(out, cfg_.voxel, cfg_.min_kf_hits);
   view_.reset();
   view_dirty_ = true;
-  kf_hits_.clear();
+  // 保留最新帧时不能清 kf_hits_: 缺记录 = "按支持处理", 那帧里的行人会永久免过滤。
+  //   只有全清时才清表。
+  if (!keep_newest) kf_hits_.clear();
   m_frames_since_kf_ = 0;
   return out;
+}
+
+void SessionMap::filterTransientInPlace(std::vector<EpKf>& kfs, double voxel, int min_kf_hits) {
+    size_t dropped = 0;
+    for (auto& k : kfs) {
+        if (!k.world || k.world->empty()) continue;
+        CloudType::Ptr kept(new CloudType());
+        kept->reserve(k.world->size());
+        for (const auto& p : k.world->points) {
+            if (voxelTransient(vkey(p.x, p.y, p.z, voxel))) { ++dropped; continue; }
+            kept->push_back(p);
+        }
+        kept->width = static_cast<uint32_t>(kept->size());
+        kept->height = 1;
+        k.world.swap(kept);
+    }
+    if (dropped)
+        std::cout << "[submap] drop " << dropped << " transient pts before merge" << std::endl;
+}
+
+namespace {
+// 把一个刚体变换作用到一帧世界系点云 + 质心上
+void transformKfCloud(SessionMap::EpKf& k, const Eigen::Matrix3d& R, const Eigen::Vector3d& t) {
+    if (k.world && !k.world->empty()) {
+        Eigen::Affine3d A = Eigen::Affine3d::Identity();
+        A.linear() = R;        // x' = R x + t (不用 .translate() 右乘: 平移会被旋转)
+        A.translation() = t;
+        CloudType::Ptr w(new CloudType());
+        pcl::transformPointCloud(*k.world, *w, A);
+        const Eigen::Vector4f dims(k.world->width, k.world->height, 1.0f, 1.0f);
+        k.world = w;
+        k.world->width = static_cast<uint32_t>(dims.x());
+        k.world->height = static_cast<uint32_t>(dims.y());
+    }
+    k.centroid = R * k.centroid + t;
+}
+}  // namespace
+
+void SessionMap::rebuildKfHits() {
+    kf_hits_.clear();
+    // 刚体变换后所有世界体素键都变了: 按现有关键帧重新计票
+    //   (同一关键帧内同体素只算一次, 与 update() 的计票规则一致)
+    if (cfg_.min_kf_hits <= 1) return;
+    kf_hits_.reserve(m_kfs.size() * 64 + 16);
+    std::unordered_set<int64_t> seen;
+    for (const auto& k : m_kfs) {
+        if (!k.world) continue;
+        seen.clear();
+        for (const auto& p : k.world->points) {
+            if (!seen.insert(vkey(p.x, p.y, p.z, cfg_.voxel)).second) continue;
+            uint8_t& h = kf_hits_[vkey(p.x, p.y, p.z, cfg_.voxel)];
+            if (h < 255) ++h;
+        }
+    }
 }
 
 size_t SessionMap::applyExitCorrection(const PoseStamped& reliable) {
@@ -170,6 +240,8 @@ size_t SessionMap::applyExitCorrection(const PoseStamped& reliable) {
     // ROLL Fig.3 简化闭式解: 里程计因子把关键帧串联, 两端各一个全局匹配因子。
     // 当只有末端一个可靠位姿时, 最优解 = 把末端残差按序号线性分摊到全部关键帧
     // (漂移平滑假设下的线性摊平 ≈ GTSAM 解, 免依赖)。
+    // ★ 2026-12-02 审计 C3: v2 存的是世界系点云, 只改 pose 不动点 = 对跟踪目标/结算空操作。
+    //   每帧用 T_i = pose_new_i ∘ pose_old_i⁻¹ 刚体搬点云和质心, 再重建 kf_hits_。
     const size_t n = m_kfs.size();
     const Eigen::Vector3d d_last = reliable.trans - m_kfs.back().pose.trans;
     const Eigen::Matrix3d dR_last = reliable.rot * m_kfs.back().pose.rot.transpose();
@@ -177,21 +249,31 @@ size_t SessionMap::applyExitCorrection(const PoseStamped& reliable) {
     qd.normalize();
     for (size_t i = 0; i < n; ++i) {
         const double a = (n > 1) ? static_cast<double>(i) / static_cast<double>(n - 1) : 1.0;
+        const PoseStamped old = m_kfs[i].pose;
         m_kfs[i].pose.trans += a * d_last;
         Eigen::Quaterniond q0(m_kfs[i].pose.rot);
         q0 = q0.slerp(a, qd).normalized();   // Eigen 3.3: a.slerp(t, b)
         m_kfs[i].pose.rot = q0.toRotationMatrix();
+        const Eigen::Matrix3d R = m_kfs[i].pose.rot * old.rot.transpose();
+        const Eigen::Vector3d t = m_kfs[i].pose.trans - R * old.trans;
+        transformKfCloud(m_kfs[i], R, t);
     }
+    rebuildKfHits();
     view_dirty_ = true;
     return n;
 }
 
 void SessionMap::applyCorrection(const Eigen::Matrix4d& C) {
     if (!active_) return;
+    // 2026-12-02 审计 C3: 点云/质心一起搬, kf_hits_ 重建 (v1 是逐点变换的, v2 丢了这半截)
+    const Eigen::Matrix3d R = C.block<3, 3>(0, 0);
+    const Eigen::Vector3d t = C.block<3, 1>(0, 3);
     for (auto& k : m_kfs) {
-        k.pose.rot = C.block<3, 3>(0, 0) * k.pose.rot;
-        k.pose.trans = C.block<3, 3>(0, 0) * k.pose.trans + C.block<3, 1>(0, 3);
+        k.pose.rot = R * k.pose.rot;
+        k.pose.trans = R * k.pose.trans + t;
+        transformKfCloud(k, R, t);
     }
+    rebuildKfHits();
     view_dirty_ = true;
 }
 
@@ -220,25 +302,7 @@ std::vector<SessionMap::EpKf> SessionMap::popLeavingKfs(const Eigen::Vector3d& c
     }
     m_kfs.swap(keep);
     view_dirty_ = true;
-    // 动态点剔除: 送出融合前剔掉"只被 1 个关键帧看到"的瞬态点, 否则行人/门会被
-    // mergeChunk 当成新结构写进 w 账本 (先污染再靠雕刻慢慢删)。
-    if (cfg_.min_kf_hits > 1) {
-        size_t dropped = 0;
-        for (auto& k : out) {
-            if (!k.world || k.world->empty()) continue;
-            CloudType::Ptr kept(new CloudType());
-            kept->reserve(k.world->size());
-            for (const auto& p : k.world->points) {
-                if (voxelTransient(vkey(p.x, p.y, p.z, cfg_.voxel))) { ++dropped; continue; }
-                kept->push_back(p);
-            }
-            kept->width = static_cast<uint32_t>(kept->size());
-            kept->height = 1;
-            k.world.swap(kept);
-        }
-        if (dropped)
-            std::cout << "[submap] drop " << dropped << " transient pts before merge" << std::endl;
-    }
+    if (cfg_.min_kf_hits > 1) filterTransientInPlace(out, cfg_.voxel, cfg_.min_kf_hits);
     std::cout << "[submap] leaving chunk: " << out.size() << " kfs merged out (remained "
               << m_kfs.size() << ")" << std::endl;
     return out;
@@ -247,7 +311,10 @@ std::vector<SessionMap::EpKf> SessionMap::popLeavingKfs(const Eigen::Vector3d& c
 CloudType::Ptr SessionMap::pointsWorld() const {
     CloudType::Ptr out(new CloudType());
     if (!active_ || m_kfs.empty()) return out;
-    if (view_ && !view_dirty_) return view_;
+    if (view_ && !view_dirty_) {
+        m_cached_size.store(view_->size());   // 不重建也能报出准确数
+        return view_;
+    }
     // 合并视图: 全体关键帧点 → 体素去重 → 动态瞬态体素跳过 (最新关键帧例外)
     const double vv = std::max(0.05, cfg_.voxel);
     const bool filter_transient = (cfg_.min_kf_hits > 1);
@@ -273,6 +340,7 @@ CloudType::Ptr SessionMap::pointsWorld() const {
     out->width = static_cast<uint32_t>(out->size());
     out->height = 1;
     out->is_dense = false;
+    m_cached_size.store(out->size());
     if (out->size() > cfg_.max_points) {
         if (!capacity_warned_) {
             std::cout << "[submap] view cap reached (" << cfg_.max_points
@@ -284,6 +352,7 @@ CloudType::Ptr SessionMap::pointsWorld() const {
         const size_t st = std::max<size_t>(1, total / cfg_.max_points);
         for (size_t i = 0; i < total; i += st) keep->push_back(out->points[i]);
         out = keep;
+        m_cached_size.store(out->size());
     }
     view_ = out;
     view_dirty_ = false;

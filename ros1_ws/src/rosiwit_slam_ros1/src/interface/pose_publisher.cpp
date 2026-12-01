@@ -168,16 +168,6 @@ Ros1SlamInterface::PoseTickResult Ros1SlamInterface::publishLocalizationPose(
         curr_pose_.z = out.pose.trans.z();
         curr_pose_.yaw = yaw;
         curr_pose_.q = Eigen::Quaterniond(out.pose.rot);
-        // …2026-12-01: 记下最后一次定位态位姿 (扩展建图初始位姿用)
-        {
-            std::lock_guard<std::mutex> lk2(last_loc_mu_);
-            last_any_pose_ = out.pose;
-            last_any_time_.store(ros::WallTime::now().toSec());
-            if (slam_mode_.load() == SlamMode::LOCALIZATION) {
-                last_loc_pose_ = out.pose;
-                last_loc_time_.store(ros::WallTime::now().toSec());
-            }
-        }
         curr_pose_.q.normalize();
         // 发布用本地副本: 锁外读 curr_pose_ 会与切图/重建线程的写入撕裂
         // (Eigen::Quaterniond 是 4 个 double, 赋值不是原子的).
@@ -203,6 +193,15 @@ Ros1SlamInterface::PoseTickResult Ros1SlamInterface::publishLocalizationPose(
     if (out.state != rosiwit_slam::SlamState::LOST) {
         curr_pose_valid_ = true;
         last_new_pose_ros_ = ros::Time::now();
+        // 2026-12-01 记下最后一次定位态位姿; 2026-12-02 审计 B-I8:
+        //   挪到 LOST 判断之后 —— LOST 的松散位姿不能当"最近一次定位位姿"被扩展建图拿去当初值。
+        {
+            std::lock_guard<std::mutex> lk2(last_loc_mu_);
+            last_any_pose_ = out.pose;
+            last_any_time_.store(ros::WallTime::now().toSec());
+            last_loc_pose_ = out.pose;          // 定位态: 扩展初值的首选来源
+            last_loc_time_.store(ros::WallTime::now().toSec());
+        }
     }
 
     // confidently-wrong 防线：匹配分高但位姿锁错时，激光位移 vs 轮速位移是唯一信号。
@@ -238,6 +237,10 @@ void Ros1SlamInterface::publishMappingPose(const SlamOutput& out, bool have_out)
         curr_pose_.z = pz;
         curr_pose_.yaw = pyaw;
         curr_pose_.q = pq;
+        // 2026-12-02 审计 B-I3: 建图态的 base 位姿 (新图系) 也要缓存 —— "存完图切图"的兜底靠它
+        std::lock_guard<std::mutex> lk2(last_loc_mu_);
+        last_any_pose_ = out.pose;
+        last_any_time_.store(ros::WallTime::now().toSec());
     }
 
     geometry_msgs::PoseStamped ps;

@@ -56,6 +56,18 @@ void OverlayMapMaintainer::setBaseMap(const std::string& map_path, const MapMode
     m_last_world.reset();
     m_pending_store.reset();
     m_overlay_count = 0;
+    // 2026-12-02 审计 A-15: 这些也是按图的状态, 不清会跳图带票/带动态黑名单/版本号漂移
+    m_hits.clear();
+    m_pending_remove.clear();
+    m_dynamic_keys.clear();
+    m_saverev.store(0);
+    m_w_votes.store(0);
+    m_w_decays.store(0);
+    m_view_id = 1;
+    m_view_valid = false;
+    m_frame = 0;
+    m_low_count = 0;
+    m_have_last = false;
     ++m_revision;
 
     m_occ.clear();                 // 账本的派生索引, 随账本一起清
@@ -137,19 +149,27 @@ void OverlayMapMaintainer::addPoint(const Eigen::Vector3d& p) {
     // 容量上限: 叠加层长期运行会无限增长 (实体素/单点只增不减). 超过上限时
     // 整体重置叠加层并告警 —— 底图不动, 叠加层只是"变化缓存", 重建代价可控,
     // 比无界内存增长/OOM 安全. yaml: maintainer.max_voxels
-    if (m_cfg.max_voxels > 0 &&
-        static_cast<int>(m_voxel_seen.size()) >= m_cfg.max_voxels) {
-        m_cells.clear();
-        m_voxel_seen.clear();
-        m_persistency.clear();
+    // 2026-12-02 审计 A-8: 原来按 m_voxel_seen.size() 计数, 而它对每个命中的**底图**体素也写
+    //   -> 259 万点底图跑一圈就能触发, 一旦触发把整个底图账本清空, 自更新死到重启。
+    //   改成: 只看非底图体素数 (本会话新提交的结构), 且重置只丢 overlay 部分。
+    if (m_cfg.max_voxels > 0 && m_overlay_count >= static_cast<size_t>(m_cfg.max_voxels)) {
+        for (auto it = m_persistency.begin(); it != m_persistency.end();) {
+            if (it->second.from_base) { ++it; continue; }
+            it = m_persistency.erase(it);
+        }
+        for (auto it = m_voxel_seen.begin(); it != m_voxel_seen.end();) {
+            if (m_persistency.count(it->first)) { ++it; continue; }
+            it = m_voxel_seen.erase(it);
+        }
         m_occ.clear();
         m_occ_cache_key = -1;
         m_occ_cache_words = nullptr;
+        m_cells.clear();
         m_last_world.reset();
         m_pending_store.reset();
         m_hits.clear();
+        m_pending_remove.clear();
         m_overlay_count = 0;
-        m_frame = 0;
         ++m_revision;
         std::cerr << "[OverlayMapMaintainer] overlay reset: reached max_voxels="
                   << m_cfg.max_voxels << std::endl;

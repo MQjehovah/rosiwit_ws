@@ -1104,6 +1104,9 @@ bool SlamPipeline::getGlobalMap(PointVec& out) {
     // 扩展建图会话中: 旧图 + 变换后的会话图 (未 finalize 时 map_manager 里只有会话图)
     if (m_extending.load()) {
         CloudType::Ptr merged;
+        bool finalized = false;
+        { std::lock_guard<std::mutex> lk(m_extend_mu); finalized = m_extend_finalized; }
+        if (finalized) { out.clear(); return m_map_mgr->getGlobalMap(out) && !out.empty(); }   // 2026-12-02 B-I1
         if (buildExtendedPreviewCloud(merged) && merged && !merged->empty()) {
             out.clear();
             out.reserve(merged->size());
@@ -1451,15 +1454,6 @@ bool SlamPipeline::beginExtendMapping(const MapData& prior, const GridInfo& prio
     }
     // 2026-12-01 增量实时栅格: 旧图先灌进去 (旧图系), 之后每个关键帧按
     // initial_pose 变换后再盖进去 -> 预览栅格与旧图同一个坐标系。
-    if (m_map_mgr) {
-        m_map_mgr->resetRealtimeGrid();
-        m_map_mgr->setRealtimeGridTransform(Eigen::Matrix4f::Identity());
-        m_map_mgr->seedRealtimeGrid(prior_cloud);
-        Eigen::Matrix4f T = Eigen::Matrix4f::Identity();
-        T.block<3, 3>(0, 0) = init_pose.rot.cast<float>();
-        T.block<3, 1>(0, 3) = init_pose.trans.cast<float>();
-        m_map_mgr->setRealtimeGridTransform(T);
-    }
 
     // 旧图 2D 栅格: 出栅格时补回旧区域 (射线证据只有本会话的帧)
     if (!prior_grid.data.empty()) m_map_mgr->setPriorGrid(prior_grid);
@@ -1627,10 +1621,11 @@ bool SlamPipeline::getRealtimeGrid(double resolution, rosiwit_slam::GridInfo& ou
     if (!m_map_mgr) return false;
     // 2026-12-02: 扩展建图期间, 会话点云必须按 session->map 变换后再出栅格
     if (m_extending.load()) {
+        // 2026-12-02 B-I1: finalize 后 manager 里已是地图系的合并图, 再乘 corr 就是二次变换
+        bool finalized = false;
         PoseStamped T;
-        { std::lock_guard<std::mutex> lk(m_extend_mu); T = m_extend_have_corr ? m_extend_corr : m_extend_init; }
-        Eigen::Affine3d A = Eigen::Affine3d::Identity();
-        A = rigidAffine(T.rot, T.trans);
+        { std::lock_guard<std::mutex> lk(m_extend_mu); finalized = m_extend_finalized; T = m_extend_have_corr ? m_extend_corr : m_extend_init; }
+        Eigen::Affine3d A = finalized ? Eigen::Affine3d::Identity() : rigidAffine(T.rot, T.trans);
         m_map_mgr->setGridTransform(A);
     } else {
         m_map_mgr->setGridTransform(Eigen::Affine3d::Identity());
@@ -1649,7 +1644,6 @@ bool SlamPipeline::getRealtimeGrid(double resolution, rosiwit_slam::GridInfo& ou
         return true;
     }
     // 兜底: 累加器 (未建模/观测为空时)
-    if (m_map_mgr->getAccumulatedGrid(out) && out.width > 0) return true;
     return false;
 }
 
@@ -1668,7 +1662,7 @@ bool SlamPipeline::setPipelineMode(const std::string& mode) {
         }
         setMode(PipelineMode::MAPPING);
         // 2026-12-01: 新建图会话 -> 实时栅格重建 (扩展会话在 beginExtendMapping 里已灌入旧图)
-        if (m_map_mgr && !m_extending.load()) m_map_mgr->resetRealtimeGrid();
+        if (m_map_mgr && !m_extending.load()) m_map_mgr->unlockForMapping();   // 2026-12-02 B-I2
         std::cout << "[SlamPipeline] pipeline mode -> mapping" << std::endl;
         return true;
     }

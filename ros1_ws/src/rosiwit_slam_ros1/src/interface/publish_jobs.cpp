@@ -230,35 +230,19 @@ void Ros1SlamInterface::buildOverlayMapMessage() {
     constexpr float kOverlayLeaf = 0.3f;   // 与改造前的发布密度一致
     if (!overlay_xi_buf_) overlay_xi_buf_.reset(new pcl::PointCloud<pcl::PointXYZI>());
     const bool ok_xi = engine_.getWorkingMapCloudXI(*overlay_xi_buf_, kOverlayLeaf);
+    // 2026-12-02 审计 A-6: 这个话题就是看 w 的。拿不到 w 就不发,
+    //   不再用 getGlobalMap (反射率) 冒充 —— 之前的兜底让现场看到"强度一直没变"。
     if (!ok_xi || overlay_xi_buf_->empty()) {
-        // 兜底 (2026-12-01 实机): 核心 getWorkingMapCloudXI 在 759cc6c 构建上返回
-        // false (core m_map 有 22 万点, /global_map 正常), 导致这个话题永远空。
-        // 退回与 /global_map 同源的 getGlobalMap, 保证调试可视化有数据
-        // (intensity 用点自身的值, 不是 w)。
-        rosiwit_slam::CloudType map_cloud;
-        if (engine_.getGlobalMap(map_cloud) && !map_cloud.empty()) {
-            overlay_xi_buf_->clear();
-            overlay_xi_buf_->reserve(map_cloud.size());
-            for (const auto& p : map_cloud.points) {
-                pcl::PointXYZI q;
-                q.x = p.x; q.y = p.y; q.z = p.z; q.intensity = p.intensity;
-                overlay_xi_buf_->push_back(q);
-            }
-            std::cout << "[overlay_map] FALLBACK getGlobalMap (intensity ≠ w!) n="
-                      << overlay_xi_buf_->size() << std::endl;
-        }
-    }
-    if (overlay_xi_buf_->empty()) {
         static ros::WallTime last_warn;
         const ros::WallTime now_w = ros::WallTime::now();
         if (last_warn.isZero() || (now_w - last_warn).toSec() > 10.0) {
             last_warn = now_w;
-            std::cerr << "[overlay_map] empty working map (skip publish)" << std::endl;
+            std::cerr << "[overlay_map] working map unavailable (skip publish)" << std::endl;
         }
-        // 空也计一次"尝试", 否则 10Hz 定时器会每帧重排 (2.5M 点遍历) -> CPU 抖动
-        overlay_map_last_pub_wall_.store(now_w.toSec());
+        overlay_map_last_pub_wall_.store(now_w.toSec());   // 空也计一次尝试, 避免每帧重排
         return;
     }
+
     {
         sensor_msgs::PointCloud2 msg;
         pcl::toROSMsg(*overlay_xi_buf_, msg);

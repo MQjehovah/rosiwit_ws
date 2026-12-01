@@ -259,7 +259,6 @@ bool PcdMapManager::init(const std::string& config_path) {
 
     if (map_dir_.empty()) map_dir_ = ".";
     initialized_ = true;
-    configureRealtimeGrid();   // 2026-12-01 增量实时栅格按 grid 配置装配
     return true;
 }
 
@@ -391,9 +390,14 @@ bool PcdMapManager::saveMap(const std::string& name) {
     return true;
 }
 
+void PcdMapManager::unlockForMapping() {
+    std::lock_guard<std::mutex> lock(m_mutex_);
+    final_map_locked_ = false;   // 2026-12-02 B-I2: finalize 锁死后, 下一个建图会话开始时解锁
+}
+
 bool PcdMapManager::loadMap(const std::string& name) {
+    final_map_locked_ = false;   // 2026-12-02 B-I2: 载图 = 新会话, 上个扩展会话的锁不能带过来
     // 2026-12-01: 换图/载图 -> 实时栅格累加器必须重建, 否则新老图混在一张栅格里
-    resetRealtimeGrid();
     const std::string path = (!name.empty() && name[0] == '/')
         ? name : map_dir_ + "/" + name;
     CloudType::Ptr cloud(new CloudType());
@@ -421,6 +425,7 @@ bool PcdMapManager::loadMap(const std::string& name) {
 }
 
 bool PcdMapManager::appendMap(const std::string& name) {
+    final_map_locked_ = false;   // 2026-12-02 B-I2
     PoseStamped identity;
     identity.time = -1.0;
     return appendMap(name, identity, true, 1.0);
@@ -544,7 +549,6 @@ bool PcdMapManager::addSubMap(const KeyFrame& kf) {
     // (以前在第 N 个关键帧上要重滤 N 帧的点, 建图越久单帧越慢, 直接拖慢 SLAM 位姿/TF。)
     accumulateCloud(*transformed, save_voxel_);
     // 2026-12-01: 增量实时栅格 --- 只把本帧新加的点盖进去 (与全量重推相比 O(帧点数) vs O(全图))
-    rt_grid_.addCloudPtr(transformed);
 
     // 保存逐帧观测(原点=修正后位置), 供射线投射类栅格策略使用
     Observation ob;
@@ -698,38 +702,10 @@ bool PcdMapManager::getCorrectionAnchor(PoseStamped& out) {
 }
 
 
-// ---------- 2026-12-01: 增量实时栅格 ----------
-// 与 generateGridMap 的区别: 不重推, 只把累加器里的格子拷成 GridInfo。
-// 复杂度 O(格子数) (几十万), 与点云大小无关 -> 0.05m 也能实时。
-void PcdMapManager::configureRealtimeGrid() {
-    RealtimeGridAccumulator::Config c;
-    {
-        std::lock_guard<std::mutex> lock(m_mutex_);
-        c.resolution = grid_cfg_.resolution > 0 ? grid_cfg_.resolution : 0.05;
-        c.min_height = grid_cfg_.min_height;
-        c.max_height = grid_cfg_.max_height;
-        c.min_hits = std::max(1, grid_cfg_.occupied_thresh);
-        c.voxel = std::max(0.05, grid_cfg_.resolution);
-    }
-    rt_grid_.configure(c);
-}
 
-bool PcdMapManager::getAccumulatedGrid(GridInfo& out) {
-    return rt_grid_.build(out);
-}
 
-void PcdMapManager::seedRealtimeGrid(const CloudType::Ptr& cloud) {
-    if (!cloud || cloud->empty()) return;
-    rt_grid_.addCloudPtr(cloud);
-}
 
-void PcdMapManager::resetRealtimeGrid() {
-    rt_grid_.reset();
-}
 
-void PcdMapManager::setRealtimeGridTransform(const Eigen::Matrix4f& T) {
-    rt_grid_.setTransform(T);
-}
 
 bool PcdMapManager::generateGridMap(double resolution) {
     // 地图生成不再全程持有 m_mutex_: 先快照观测/点云, 在锁外重建栅格,
@@ -939,11 +915,7 @@ bool PcdMapManager::buildFinalGridLike(double resolution, GridInfo& out) {
         T = m_grid_T_;
     }
     if (!T.isApprox(Eigen::Affine3d::Identity(), 1e-9)) {
-        CloudType::Ptr conv(new CloudType());
-        pcl::transformPointCloud(*global_map, *conv, Eigen::Affine3f(T));
-        conv->width = static_cast<uint32_t>(conv->size());
-        conv->height = 1;
-        global_map = conv;
+        // (global_map 不变换: buildFromObservations 不吃它, 变了也是白拷 —— 2026-12-02 B-I6)
         for (auto& ob : observations) {
             if (!ob.cloud || ob.cloud->empty()) continue;
             CloudType::Ptr c(new CloudType());

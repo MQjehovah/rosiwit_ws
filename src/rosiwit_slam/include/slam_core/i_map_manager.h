@@ -32,16 +32,12 @@ public:
     // 栅格地图操作 (默认空实现, 由 PcdMapManager 覆写)
     virtual bool saveGridMap(const std::string& /*pgm_path*/, const std::string& /*yaml_path*/, double /*resolution*/) { return false; }
     virtual bool generateGridMap(double /*resolution*/) { return false; }
-    // ---- 2026-12-01 增量实时栅格 (默认不支持 -> 调用方回退到全量生成) ----
     /// 与最终 map.pgm 完全相同的流程出一张栅格 (不写盘) -- 实时 /map 用
     virtual bool buildFinalGridLike(double /*resolution*/, GridInfo& /*out*/) { return false; }
-    /// 扩展建图: 会话系 -> 地图系 的变换 (出栅格前应用, 否则栅格与 scan/位姿对不上)
+    virtual void unlockForMapping() {}
+    /// 扩展建图: 会话系 -> 地图系 的变换 (出栅格前应用)
     virtual void setGridTransform(const Eigen::Affine3d& /*T*/) {}
-    virtual bool getAccumulatedGrid(GridInfo& /*out*/) { return false; }
-    virtual void seedRealtimeGrid(const CloudType::Ptr& /*cloud*/) {}
-    virtual void resetRealtimeGrid() {}
-    virtual void setRealtimeGridTransform(const Eigen::Matrix4f& /*T*/) {}
-    virtual void configureRealtimeGrid() {}
+    /// 扩展建图: 会话系 -> 地图系 的变换 (出栅格前应用, 否则栅格与 scan/位姿对不上)
     virtual GridInfo getGridInfo() const { return {}; }
     // 运行时切换栅格生成策略 (GridMapFactory 注册名)
     virtual bool setGridMapGenerator(const std::string& /*name*/) { return false; }

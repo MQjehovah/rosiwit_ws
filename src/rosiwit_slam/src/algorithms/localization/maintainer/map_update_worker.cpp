@@ -33,22 +33,23 @@ MapUpdateWorker::~MapUpdateWorker() {
     if (m_thread.joinable()) m_thread.join();
 }
 
+// 2026-12-02 审计 C1: 入队按 droppable 计数、出队按 kind 减数数 -> 混用时下溢/泄漏。
+// 唯一判据: -1 = 按 kind 取默认 (Localized 可丢), 0 = 不可丢, 1 = 可丢。
+static bool isDroppable(const MapUpdateWorker::Job& j) {
+    return (j.droppable < 0) ? (j.kind == MapUpdateWorker::Kind::Localized) : (j.droppable != 0);
+}
+
 void MapUpdateWorker::submit(Job job) {
     {
         std::lock_guard<std::mutex> lk(m_mu);
         if (m_closed) return;
         // S1: 可不可丢由任务自己声明 (droppable), 默认按 kind。
-        const bool can_drop = (job.droppable < 0) ? (job.kind == Kind::Localized)
-                                                  : (job.droppable != 0);
+        const bool can_drop = isDroppable(job);
         if (can_drop) {
             // 观测任务有界: 满了从队头起丢最旧的一个观测任务 (结算任务不动)
             while (m_obs >= m_capacity) {
                 const auto it = std::find_if(m_q.begin(), m_q.end(),
-                                             [](const Job& j) {
-                                                 return (j.droppable < 0)
-                                                            ? (j.kind == Kind::Localized)
-                                                            : (j.droppable != 0);
-                                             });
+                                             [](const Job& j) { return isDroppable(j); });
                 if (it == m_q.end()) break;
                 m_q.erase(it);
                 --m_obs;
@@ -63,7 +64,7 @@ void MapUpdateWorker::submit(Job job) {
 
 void MapUpdateWorker::flush() {
     std::unique_lock<std::mutex> lk(m_mu);
-    m_stats.dropped += m_obs;
+    for (const auto& j : m_q) ++m_stats.dropped;   // 可丢与不可丢都算丢弃 (2026-12-02 审计)
     m_q.clear();
     m_obs = 0;
     // 等本线程回到"等任务": 手里的任务 / 维护回调做完, 之后队列保持为空
@@ -118,7 +119,7 @@ void MapUpdateWorker::run() {
             }
             job = std::move(m_q.front());
             m_q.pop_front();
-            if (job.kind == Kind::Localized) --m_obs;
+            if (isDroppable(job)) --m_obs;   // 与入队同一判据
             m_idle = false;
         }
         const auto t0 = clk::now();

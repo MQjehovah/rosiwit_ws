@@ -119,7 +119,10 @@ inline MapMergeStats mergeExtendedMap(CloudType::Ptr& merged_cloud,
     st.new_pts = merged_cloud->size() - st.prior_pts;
     st.merged_pts = merged_cloud->size();
 
-    // 关键帧: 旧图在前; 新会话按 init_pose 变换后追加
+    // 关键帧: 旧图在前; 新会话按 init_pose 变换后追加。
+    // ★ 2026-12-02 审计 C2: KeyFrame.cloud 是**机体系**扫描 (fast_lio2_frontend:464,
+    //   所有消费者都按 world = pose ∘ cloud 用)。只需换 pose, 点云不动;
+    //   之前把点云也乘 init 是二次变换 -> 存出的 xzmap 新区域几何错误。
     merged_kfs.reserve(prior_kfs.size() + new_kfs.size());
     for (const auto& kf : prior_kfs) {
         if (!kf.cloud || kf.cloud->empty()) { ++st.dropped_kf; continue; }
@@ -128,15 +131,13 @@ inline MapMergeStats mergeExtendedMap(CloudType::Ptr& merged_cloud,
     st.prior_kf = merged_kfs.size();
     for (const auto& kf : new_kfs) {
         if (!kf.cloud || kf.cloud->empty()) { ++st.dropped_kf; continue; }
-        KeyFrame out = kf;
+        KeyFrame out = kf;                      // cloud 保持机体系原样
         out.pose.trans = init_pose.rot * kf.pose.trans + init_pose.trans;
         out.pose.rot = init_pose.rot * kf.pose.rot;
         out.pose.time = kf.pose.time;
-        CloudType::Ptr c(new CloudType());
-        appendCloud(c, kf.cloud, &T, 0.0f, nullptr);   // 0 => 不去重, 只变换
-        out.cloud = c;
         merged_kfs.push_back(out);
     }
+
     st.new_kf = merged_kfs.size() - st.prior_kf;
 
     // 观测 (射线证据): 逐帧原点 + 端点一起变换

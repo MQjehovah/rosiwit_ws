@@ -5,7 +5,6 @@
 #include <memory>
 #include <unordered_map>
 #include "slam_core/i_map_manager.h"
-#include "algorithms/grid_map/realtime_grid_accumulator.h"
 #include "slam_core/i_grid_map_generator.h"
 #include "slam_core/ground_posegraph.h"
 #include "algorithms/grid_map/grid_map_postprocess.h"
@@ -50,13 +49,9 @@ public:
     /// 逐帧观测 (buildFromObservations, 含 free space) + 最终后处理
     /// (dilate/close/连通域去噪) + 旧图联合。不写盘。
     bool buildFinalGridLike(double resolution, GridInfo& out) override;
+    void unlockForMapping() override;
     void setGridTransform(const Eigen::Affine3d& T) override;
-    bool getAccumulatedGrid(GridInfo& out) override;
     /// 把一张已有点云灌进累加器 (载图 / 扩展建图的旧图部分)
-    void seedRealtimeGrid(const CloudType::Ptr& cloud) override;
-    void resetRealtimeGrid() override;
-    void setRealtimeGridTransform(const Eigen::Matrix4f& T) override;
-    void configureRealtimeGrid() override;
     bool saveGridMap(const std::string& pgm_path, const std::string& yaml_path,
                      double resolution = 0.05) override;
     GridInfo getGridInfo() const override;
@@ -134,9 +129,8 @@ private:
     std::string grid_gen_name_ = "height_projection";
     GridMapConfig grid_cfg_;
     GridPostConfig grid_post_cfg_;      // 最终 PGM 的 2D 后处理管道
+    Eigen::Affine3d m_grid_T_ = Eigen::Affine3d::Identity();   // 会话系 -> 地图系 (扩展建图, finalize 后置回单位)
     GridPostConfig grid_realtime_post_cfg_;
-    RealtimeGridAccumulator rt_grid_;
-    Eigen::Affine3d m_grid_T_ = Eigen::Affine3d::Identity();   // 会话系 -> 地图系 (扩展建图)   // 增量 2D 栅格 (实时 /map) // 实时 /map 的后处理; 不继承 0.05 的骨架/大去噪
     std::vector<Observation> observations_;   // 逐帧观测(原点+世界系扫描), 供射线类策略使用
     // 观测帧无界增长: 每个关键帧一份世界系点云, 长时建图会线性吃内存 (每个点 48B)。
     // 超过上限后丢最旧的帧; 一旦截断, 保存时的"多帧一致性动态点过滤"就失去完整

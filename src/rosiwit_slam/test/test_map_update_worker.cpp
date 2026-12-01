@@ -218,7 +218,9 @@ TEST(MapUpdateWorker, FlushDropsQueuedAndWaitsForInflight)
     ASSERT_EQ(flushing.wait_for(std::chrono::seconds(5)), std::future_status::ready);
     EXPECT_TRUE(finished.load());
     EXPECT_EQ(w.stats().done, 1u);
-    EXPECT_EQ(w.stats().dropped, 1u);              // 丢掉的观测任务计数 (结算任务 3 也被清掉, 但不计入"丢弃")
+    // 2026-12-02 审计: flush 清空时 Merge 也会被丢掉 (队列必须为空) -> 计入 dropped 让丢失可见;
+    //   调用方要证据落地, 必须在 flush 之前等它跑完。
+    EXPECT_EQ(w.stats().dropped, 2u);              // Localized(2) + Merge(3) 都被 flush 丢弃
 }
 
 TEST(MapUpdateWorker, IdleHookNeverRunsDuringAJobAndTicksWhenIdle)
@@ -481,6 +483,52 @@ TEST(MapUpdateWorker, DroppableIsDeclaredByJob)
     w2.submit(m1);
     w2.submit(mkJob(Kind::Merge, 11));
     EXPECT_GE(w2.stats().dropped, 0u);   // 不强制 (handler 太快), 只验证不崩
+}
+
+// 2026-12-02 审计 C1: 入队/出队的可丢判据必须一致。
+// 之前 submit 按 droppable 计数、run 按 kind 减数: Localized+droppable=0 会把 m_obs 减到 SIZE_MAX,
+// 之后每个新任务都把队列清空。这里直接查 stats 后态。
+TEST(MapUpdateWorker, DroppableAccountingStaysConsistentWhenMixed)
+{
+    std::mutex mu;
+    std::vector<int> order;
+    std::promise<void> gate;
+    std::shared_future<void> released = gate.get_future().share();
+    std::atomic<bool> first_started(false);
+    const auto handler = [&](Job& j) {
+        if (tagOf(j) == 1) { first_started.store(true); released.wait(); }
+        std::lock_guard<std::mutex> lk(mu);
+        order.push_back(tagOf(j));
+    };
+    MapUpdateWorker w(handler, nullptr, /*capacity=*/1);
+    w.submit(mkJob(Kind::Localized, 1));   // 占住 worker, 队列空
+    ASSERT_TRUE(waitUntil([&] { return first_started.load(); }));
+
+    // 不可丢的 Localized (入队不占预算) + 可丢的 Merge (入队占预算)
+    Job keep = mkJob(Kind::Localized, 2);
+    keep.droppable = 0;
+    w.submit(keep);
+    Job m = mkJob(Kind::Merge, 3);
+    m.droppable = 1;
+    w.submit(m);
+    // 此时队列 = [2(不可丢), 3(可丢)], m_obs 应 = 1 (只有 3)
+    EXPECT_EQ(w.stats().queued, 2u);
+    EXPECT_EQ(w.stats().dropped, 0u);
+
+    // 再来一个可丢任务: 容量 1 已满 -> 淘汰最旧的可丢任务 (3), 不能动 2
+    w.submit(mkJob(Kind::Localized, 4));
+    EXPECT_EQ(w.stats().dropped, 1u);
+    EXPECT_EQ(w.stats().queued, 2u);   // [2, 4]
+
+    gate.set_value();
+    ASSERT_TRUE(waitUntil([&] { return w.stats().done == 3; }));
+    std::lock_guard<std::mutex> lk(mu);
+    ASSERT_EQ(order.size(), 3u);
+    EXPECT_EQ(order[0], 1);
+    EXPECT_EQ(order[1], 2) << "不可丢的任务必须执行";
+    EXPECT_EQ(order[2], 4) << "可丢的 3 被淘汰, 4 执行";
+    // 执行完后 m_obs 必须回到 0: 再 submit 不可丢任务不应误丢
+    EXPECT_EQ(w.stats().queued, 0u);
 }
 
 int main(int argc, char** argv) {
