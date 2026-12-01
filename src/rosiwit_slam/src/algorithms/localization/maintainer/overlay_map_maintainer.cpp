@@ -1116,8 +1116,12 @@ bool OverlayMapMaintainer::buildWeightedXI(pcl::PointCloud<pcl::PointXYZI>& out,
     const float v = leaf > 0.0f ? leaf : static_cast<float>(m_voxel);
     const float inv = 1.0f / std::max(0.05f, v);
     const float w_default = static_cast<float>(m_cfg.base_voxel_w > 0 ? m_cfg.base_voxel_w : 128);
+    // 2026-12-01 内存: 工作图本身已按 m_voxel 降采样 -> 1 体素 1 点。
+    // 这时再建 "2.6M 条的哈希集"每次发布白花 ~100 MB (arena 还不退 OS),
+    // 直接跳过去重。真要降采样 (leaf < m_voxel) 才走哈希。
+    const bool need_dedup = v < static_cast<float>(m_voxel) * 0.999f;
     std::unordered_set<uint64_t> seen;
-    seen.reserve(pts.size() / 2 + 8);
+    if (need_dedup) seen.reserve(pts.size() / 2 + 8);
     out.reserve(pts.size());
     for (const auto& p : pts) {
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
@@ -1125,10 +1129,12 @@ bool OverlayMapMaintainer::buildWeightedXI(pcl::PointCloud<pcl::PointXYZI>& out,
         const int32_t iy = static_cast<int32_t>(std::floor(p.y * inv));
         const int32_t iz = static_cast<int32_t>(std::floor(p.z * inv));
         // 与 MapModel::downsampleVoxel 同一套哈希
-        const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(ix)) * 73856093ull) ^
-                             (static_cast<uint64_t>(static_cast<uint32_t>(iy)) * 19349663ull) ^
-                             (static_cast<uint64_t>(static_cast<uint32_t>(iz)) * 83492791ull);
-        if (!seen.insert(key).second) continue;
+        if (need_dedup) {
+            const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(ix)) * 73856093ull) ^
+                                 (static_cast<uint64_t>(static_cast<uint32_t>(iy)) * 19349663ull) ^
+                                 (static_cast<uint64_t>(static_cast<uint32_t>(iz)) * 83492791ull);
+            if (!seen.insert(key).second) continue;
+        }
         const int64_t vk = voxelKey(static_cast<int>(std::floor(p.x / m_voxel)),
                                     static_cast<int>(std::floor(p.y / m_voxel)),
                                     static_cast<int>(std::floor(p.z / m_voxel)));

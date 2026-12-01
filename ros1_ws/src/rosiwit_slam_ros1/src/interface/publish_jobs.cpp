@@ -10,6 +10,7 @@
 // 去重: 每类任务一个 busy 标志, 上一份还在算就丢掉本帧。
 // 生命周期: 任务体捕获 this -> AuxJobGuard + waitForAuxJobs() 保证析构时已收尾。
 // ============================================================================
+#include <malloc.h>
 #include "ros1_slam_interface.h"
 
 #include <pcl/filters/voxel_grid.h>
@@ -265,6 +266,10 @@ void Ros1SlamInterface::buildOverlayMapMessage() {
         overlay_map_puber_.publish(msg);
     }
     overlay_map_last_pub_wall_.store(ros::WallTime::now().toSec());
+    // 2026-12-01 内存: 每次发布都会瞬间分配 40~100 MB (去重/序列化)。
+    // glibc 不主动还给 OS, RSS 只涨不降 (AO7 实测跑 1h 涨到 2.4 GB)。
+    // 这里主动归还: 发布在池线程上, 不占跟踪实时路径。
+    malloc_trim(0);
     } catch (const std::exception& e) {
         std::cerr << "[overlay_map] publish FAILED: " << e.what() << std::endl;
     } catch (...) {
