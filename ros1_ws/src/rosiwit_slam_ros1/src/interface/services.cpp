@@ -789,6 +789,46 @@ bool Ros1SlamInterface::doExpandMap(
     }
 
     // 2) 停掉当前模式 (定位/建图) 并丢弃旧输出
+    //
+    // ★ 2026-12-01 修复 (实机: 扩展建图后栅格与 scan_f_map 整片旋转错位):
+    //   App 给的 initial_pose 的 **yaw 不可信**。AO3 实测: 定位停在
+    //   (-2.757, 8.317, -177.3°)、matching 0.924, 而 App 传来的 init 是
+    //   (-3.234, 8.295, -87.3°) —— 位置差 0.5 m、**航向差 90°**。于是整段会话被
+    //   转了 90° 才并进旧图 (栅格/点云都“对不上”)。
+    //   扩展前核心还在定位, 它的位姿已经钉在地图上 -> 优先用它。
+    geometry_msgs::PoseWithCovarianceStamped eff_init = init_pose;
+    {
+        rosiwit_slam::SlamOutput last;
+        const bool have_loc = (slam_mode_ == SlamMode::LOCALIZATION) &&
+                              engine_.latestOutput(last) && last.has_new_pose;
+        if (have_loc) {
+            eff_init.pose.pose.position.x = last.pose.trans.x();
+            eff_init.pose.pose.position.y = last.pose.trans.y();
+            eff_init.pose.pose.position.z = last.pose.trans.z();
+            const Eigen::Quaterniond q(last.pose.rot);
+            eff_init.pose.pose.orientation.x = q.x();
+            eff_init.pose.pose.orientation.y = q.y();
+            eff_init.pose.pose.orientation.z = q.z();
+            eff_init.pose.pose.orientation.w = q.w();
+            const double app_yaw = std::atan2(2.0 * (init_pose.pose.pose.orientation.w *
+                                                         init_pose.pose.pose.orientation.z +
+                                                     init_pose.pose.pose.orientation.x *
+                                                         init_pose.pose.pose.orientation.y),
+                                              1.0 - 2.0 * (init_pose.pose.pose.orientation.y *
+                                                               init_pose.pose.pose.orientation.y +
+                                                           init_pose.pose.pose.orientation.z *
+                                                               init_pose.pose.pose.orientation.z));
+            const double loc_yaw = std::atan2(last.pose.rot(1, 0), last.pose.rot(0, 0));
+            std::cout << "[ros1_slam] extend: use localized pose as init "
+                      << "(" << last.pose.trans.x() << ", " << last.pose.trans.y() << ", "
+                      << loc_yaw * 180.0 / M_PI << " deg); app gave ("
+                      << init_pose.pose.pose.position.x << ", "
+                      << init_pose.pose.pose.position.y << ", " << app_yaw * 180.0 / M_PI
+                      << " deg)" << std::endl;
+        } else {
+            std::cout << "[ros1_slam] extend: no localized pose, fall back to app init" << std::endl;
+        }
+    }
     if (!engine_.setCorePipelineMode("idle", /*wait_ms=*/3000)) {
         err = "CORE_BUSY";
         return false;
@@ -796,7 +836,7 @@ bool Ros1SlamInterface::doExpandMap(
     engine_.clearLatestOutput();
 
     // 3) 重建核心 + 注入安装外参 + 挂旧图/初始位姿 -> 切建图 (beginExtendMap 内部)
-    if (!engine_.beginExtendMap(prior, prior_grid, init_pose)) {
+    if (!engine_.beginExtendMap(prior, prior_grid, eff_init)) {
         err = "EXTEND_BEGIN_FAILED";
         return false;
     }
