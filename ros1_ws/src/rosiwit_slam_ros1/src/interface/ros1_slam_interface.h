@@ -499,6 +499,10 @@ private:
     std::atomic<bool> map_switch_busy_{false};
     /// 扩展建图会话中 (App 的 update_map_operation 之后, 直到切走模式/存图完成)。
     std::atomic<bool> extending_{false};
+    /// 扩展建图: 旧图 PGM 的 unknown 占比 (<0 = 不在扩图会话)。存图质量门限用它做
+    /// 相对基准 —— 合并图的画布是 旧图∪会话, unknown 主要由旧图的大片空白边距贡献,
+    /// 用固定 60% 会把一张合格的老图判成不合格 (实机 2026-12-01: 92%)。
+    double extend_prior_unknown_frac_ = -1.0;
 
     /// 切图任务收尾 (在途计数--, 归零时唤醒析构)。任务体与提交失败路径都要调。
 

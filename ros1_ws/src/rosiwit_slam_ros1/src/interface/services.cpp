@@ -256,6 +256,7 @@ Ros1SlamInterface::MapSwitchContext Ros1SlamInterface::beginMapSwitch(
 
     slam_mode_ = SlamMode::LOCALIZATION;
     extending_.store(false);   // 切图 = 结束扩展建图会话
+    extend_prior_unknown_frac_ = -1.0;
     setCurrentMapPath(req.map_dir);
     setMapName(req.map_name);
     setWarningSuppression(true);
@@ -511,11 +512,18 @@ bool Ros1SlamInterface::doStopMap(
         const double map_quality_unknown_max =
           (ros::param::get("~map_quality_unknown_max", map_quality_unknown_max_))
             ? map_quality_unknown_max_ : map_quality_unknown_max_;
+        // 扩展建图: 合并图的画布是 旧图∪会话, unknown 主要由旧图的大片空白边距贡献,
+        // 用固定 60% 会把一张合格的老图判成不合格。基准改成"不比旧图更差"。
+        const double unknown_limit =
+          (extend_prior_unknown_frac_ >= 0.0)
+            ? std::max(map_quality_unknown_max, extend_prior_unknown_frac_ + 0.02)
+            : map_quality_unknown_max;
         std::cout << "[ros1_slam] map quality: free=" << free_area << " m2 occupied="
                   << static_cast<double>(occ_n) * cell << " m2 unknown="
-                  << (unknown_frac * 100.0) << "% (+" << gi.resolution << "m, "
-                  << gi.width << "x" << gi.height << ")" << std::endl;
-        if (free_area < map_quality_free_min_m2 || unknown_frac > map_quality_unknown_max) {
+                  << (unknown_frac * 100.0) << "% (limit " << (unknown_limit * 100.0)
+                  << "%, +" << gi.resolution << "m, " << gi.width << "x" << gi.height << ")"
+                  << std::endl;
+        if (free_area < map_quality_free_min_m2 || unknown_frac > unknown_limit) {
             res.success = false;
             res.error = "MAP_QUALITY_REJECTED";
             ROS_ERROR_STREAM("[ros1_slam] /stop_map_operation: 地图质量不达标 (free="
@@ -714,6 +722,7 @@ bool Ros1SlamInterface::doExpandMap(
     // 旧图 2D 栅格 (pgm): 合并后的栅格里旧区域的 free space 靠它补回。
     // 读不到不算失败 (只有 xzmap 没 pgm 的图), 只是旧区域会显示成 unknown。
     rosiwit_slam::GridInfo prior_grid;
+    extend_prior_unknown_frac_ = -1.0;
     {
         map_adapter::MapIoGuard pgm_guard(/*wait_ms=*/1000);
         if (!pgm_guard.ok() ||
@@ -722,6 +731,15 @@ bool Ros1SlamInterface::doExpandMap(
             ROS_WARN_STREAM("[ros1_slam] update_map_operation: 旧图 pgm 不可用, "
                             "合并后旧区域将显示为 unknown: " << base);
             prior_grid = rosiwit_slam::GridInfo();
+        } else if (!prior_grid.data.empty()) {
+            // 存图质量门限的相对基准: 合并图 unknown 主要由旧图的大片空白边距贡献
+            size_t unk = 0;
+            for (const auto v : prior_grid.data) { if (v < 0) ++unk; }
+            extend_prior_unknown_frac_ =
+              static_cast<double>(unk) / static_cast<double>(prior_grid.data.size());
+            std::cout << "[ros1_slam] extend: prior pgm unknown="
+                      << extend_prior_unknown_frac_ * 100.0 << "% (" << prior_grid.width << "x"
+                      << prior_grid.height << ")" << std::endl;
         }
     }
 

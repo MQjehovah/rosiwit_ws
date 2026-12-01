@@ -127,6 +127,7 @@ bool Ros1SlamInterface::resetCoreAndCaches() {
     }
     // 普通建图/切图都会重建核心 -> 扩展建图会话结束
     extending_.store(false);
+    extend_prior_unknown_frac_ = -1.0;
     clearRuntimeCaches();
     std::cout << "[ros1_slam] core rebuilt + local caches cleared" << std::endl;
     // 之前这里缺少 return: 函数声明为 bool, 默认 reset_on_mode_switch_=true 时
