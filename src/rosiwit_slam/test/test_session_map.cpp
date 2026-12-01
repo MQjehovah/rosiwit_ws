@@ -188,6 +188,37 @@ TEST(SessionMap, DynamicTransientFilteredBeforeMerge) {
   EXPECT_EQ(total, 2u) << "两个关键帧各留 1 个静态点";
 }
 
+// 2026-12-01: 锚回底图后的周期结算 (Pipeline 里的 session_flush_anchor_s) 依赖这个语义:
+// popAllKfs 把历史关键帧交出去 (供 mergeChunk 进 w 账本), 但**保留最新一帧** ——
+// 否则子图目标瞬间变空, 桥接态下下一帧可能就是丢跟踪的那一帧。
+TEST(SessionMap, PopAllKfsKeepsNewest) {
+  SessionMap sm;
+  SessionMap::Config cfg{50.0, 0.15, 1000};
+  cfg.kf_min_dist = 1.0;
+  cfg.min_kf_hits = 0;   // 关掉动态点剔除: 单关键帧也能形成视图
+  sm.configure(cfg);
+  sm.reset(makePose(0.0), 0.0);
+
+  sm.update(*makeCloud({{0.5, 0.0, 0.0}}), makePose(0.0));
+  sm.update(*makeCloud({{0.5, 0.0, 0.0}}), makePose(1.0));
+  sm.update(*makeCloud({{0.5, 0.0, 0.0}}), makePose(2.0));
+  ASSERT_EQ(sm.keyframes(), 3u);
+
+  auto out = sm.popAllKfs(/*keep_newest=*/true);
+  EXPECT_EQ(out.size(), 2u) << "3 帧里应交出 2 帧, 保留最新 1 帧";
+  EXPECT_EQ(sm.keyframes(), 1u);
+  for (const auto& kf : out) ASSERT_TRUE(kf.world);
+  EXPECT_GT(sm.size(), 0u) << "保留的最新一帧必须仍在视图里 (子图目标不为空)";
+
+  auto out2 = sm.popAllKfs(/*keep_newest=*/true);
+  EXPECT_TRUE(out2.empty()) << "只剩一帧时可交出的应为空 (不空转 mergeChunk)";
+  EXPECT_EQ(sm.keyframes(), 1u);
+
+  auto all = sm.popAllKfs(/*keep_newest=*/false);
+  EXPECT_EQ(all.size(), 1u) << "keep_newest=false 才是全清";
+  EXPECT_EQ(sm.keyframes(), 0u);
+}
+
 // catkin_add_gtest 只链 GTEST_LIBRARIES (不含 gtest_main), 所以这里自带 main
 int main(int argc, char** argv) {
     testing::InitGoogleTest(&argc, argv);
