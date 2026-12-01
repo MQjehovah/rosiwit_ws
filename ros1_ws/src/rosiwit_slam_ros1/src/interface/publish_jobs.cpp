@@ -219,8 +219,26 @@ void Ros1SlamInterface::buildOverlayMapMessage() {
     std::lock_guard<std::mutex> pub_lk(map_pub_mu_);
     constexpr float kOverlayLeaf = 0.3f;   // 与改造前的发布密度一致
     if (!overlay_xi_buf_) overlay_xi_buf_.reset(new pcl::PointCloud<pcl::PointXYZI>());
-    if (!engine_.getWorkingMapCloudXI(*overlay_xi_buf_, kOverlayLeaf) ||
-        overlay_xi_buf_->empty()) {
+    const bool ok_xi = engine_.getWorkingMapCloudXI(*overlay_xi_buf_, kOverlayLeaf);
+    if (!ok_xi || overlay_xi_buf_->empty()) {
+        // 兜底 (2026-12-01 实机): 核心 getWorkingMapCloudXI 在 759cc6c 构建上返回
+        // false (core m_map 有 22 万点, /global_map 正常), 导致这个话题永远空。
+        // 退回与 /global_map 同源的 getGlobalMap, 保证调试可视化有数据
+        // (intensity 用点自身的值, 不是 w)。
+        rosiwit_slam::CloudType map_cloud;
+        if (engine_.getGlobalMap(map_cloud) && !map_cloud.empty()) {
+            overlay_xi_buf_->clear();
+            overlay_xi_buf_->reserve(map_cloud.size());
+            for (const auto& p : map_cloud.points) {
+                pcl::PointXYZI q;
+                q.x = p.x; q.y = p.y; q.z = p.z; q.intensity = p.intensity;
+                overlay_xi_buf_->push_back(q);
+            }
+            std::cout << "[overlay_map] fallback getGlobalMap n="
+                      << overlay_xi_buf_->size() << std::endl;
+        }
+    }
+    if (overlay_xi_buf_->empty()) {
         static ros::WallTime last_warn;
         const ros::WallTime now_w = ros::WallTime::now();
         if (last_warn.isZero() || (now_w - last_warn).toSec() > 10.0) {
