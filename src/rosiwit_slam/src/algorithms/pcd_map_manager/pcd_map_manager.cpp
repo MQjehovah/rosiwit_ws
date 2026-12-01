@@ -909,6 +909,23 @@ void PcdMapManager::setGridTransform(const Eigen::Affine3d& T) {
     m_grid_T_ = T;
 }
 
+// 2026-12-02: 估地面高度 (z 的 1% 分位数)。
+// 实测: 地图 z 原点 = 启动时雷达高度, base_footprint 在 z=-1.06,
+// 而配置里的 min_height/max_height=[0.1,2.0] 是**绝对 z** ->
+// 实际只取了"地面以上 1.16~3.06m"的一层, 墙少且地面附近全黑。
+// 这里算出地面 z 后作为 ground_z 传给生成器, 阈值就变成"相对地面"。
+static double estimateGroundZ(const CloudType& cloud) {
+    std::vector<float> zs;
+    zs.reserve(cloud.size());
+    for (const auto& p : cloud.points) {
+        if (std::isfinite(p.z)) zs.push_back(p.z);
+    }
+    if (zs.empty()) return 0.0;
+    const size_t k = std::min(zs.size() - 1, static_cast<size_t>(zs.size() * 0.01));
+    std::nth_element(zs.begin(), zs.begin() + k, zs.end());
+    return static_cast<double>(zs[k]);
+}
+
 bool PcdMapManager::buildFinalGridLike(double resolution, GridInfo& out) {
     std::vector<Observation> observations;
     CloudType::Ptr global_map;
@@ -953,6 +970,10 @@ bool PcdMapManager::buildFinalGridLike(double resolution, GridInfo& out) {
             ob.cloud = c;
             ob.origin = T * ob.origin;
         }
+    }
+    // 2026-12-02: 高度带改为"相对地面"
+    if (!std::isfinite(cfg.ground_z)) {
+        cfg.ground_z = estimateGroundZ(*global_map);
     }
     GridInfo info;
     const bool ok = !observations.empty()
