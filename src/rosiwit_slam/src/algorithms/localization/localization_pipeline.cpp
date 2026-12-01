@@ -2897,7 +2897,10 @@ void LocalizationPipeline::adoptPoseRelock(const PoseStamped& pose, const char* 
     }
     {
         std::lock_guard<std::mutex> lk(m_session_map_mu);
-        if (m_session_map.active()) m_session_map.deactivate();
+        if (m_session_map.active()) {
+            settleSubmap(SettleReason::SessionEnd, m_pose);   // 回桩/重置: 先把子图证据归账, 再关图
+            m_session_map.deactivate();
+        }
     }
     m_smoother.reset(m_pose);
     m_hyp.reset(m_pose);
@@ -3255,6 +3258,52 @@ void LocalizationPipeline::kickGlobalReloc() {
     if (id == rosiwit_common::kInvalidJobId) m_global_job.store(false);
 }
 
+// ---- 子图结算 (2026-12-01): 唯一入口 ----
+// 为什么需要统一: AO7 实测跑 21 小时, 子图攒了 3.6 万点, 但底图一个体素没动
+// (cells=0 / dead_base=0 / model.pts==base_pts)。原因是"结算"只存在于
+// "关键帧走出覆盖区"这一条路上, 而车在原地/小范围活动时永远走不到;
+// 同时"回桩/切图"这种最该结算的时刻根本没人管。
+// 现在四类理由都进同一个函数, 各自计数, 现场用 loc_stats 就能看出谁在触发。
+size_t LocalizationPipeline::settleSubmap(SettleReason why, const PoseStamped& at) {
+    const int idx = static_cast<int>(why);
+    ++m_settle_calls[idx];
+    if (!m_session_map.active() || m_session_map.keyframes() == 0) return 0;
+
+    std::vector<SessionMap::EpKf> kfs;
+    switch (why) {
+        case SettleReason::LeavingCoverage:
+            kfs = m_session_map.popLeavingKfs(at.trans);
+            break;
+        case SettleReason::AnchoredIdle:
+        case SettleReason::Manual:
+            // 保留最新一帧: 子图目标不能瞬间变空 (桥接态下这一帧可能就是丢跟踪的那帧)
+            kfs = m_session_map.popAllKfs(/*keep_newest=*/true);
+            break;
+        case SettleReason::SessionEnd:
+        case SettleReason::MapSwitch:
+            // 会话收尾/换图: 全清, 剩余证据必须落地
+            kfs = m_session_map.popAllKfs(/*keep_newest=*/false);
+            break;
+        default:
+            return 0;
+    }
+    size_t n = 0;
+    for (auto& kf : kfs) {
+        if (!m_map_update) break;
+        submitMapUpdate(MapUpdateWorker::Job{MapUpdateWorker::Kind::Merge, kf.pose,
+                                             std::move(kf.world), {}});
+        ++n;
+    }
+    m_settle_kfs[idx] += n;
+    m_flush_kfs_n += n;
+    if (n > 0) {
+        static const char* kNames[] = {"leaving", "anchored", "session_end", "map_switch", "manual"};
+        std::cout << "[session_map] settle(" << kNames[idx] << ") " << n
+                  << " kfs -> w ledger (total=" << m_flush_kfs_n.load() << ")" << std::endl;
+    }
+    return n;
+}
+
 void LocalizationPipeline::onLidar(const LidarFrame& f) {
     // 帧耗时分解 (frame_perf.h): 入口 -> 拿到状态锁 -> 匹配前 / 后 -> 出口 (含所有提前 return)。
     if (!m_frame_perf) m_frame_perf.reset(new FramePerf());
@@ -3345,7 +3394,10 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             //   几帧内重积累 (open 门: LOCALIZED + accepted + fitness>=write_bar)。
             {
                 std::lock_guard<std::mutex> lk(m_session_map_mu);
-                if (m_session_map.active()) m_session_map.deactivate();
+                if (m_session_map.active()) {
+                    settleSubmap(SettleReason::SessionEnd, m_pose);   // 重定位/重置前先结算
+                    m_session_map.deactivate();
+                }
             }
             // 注入位姿后的门限放行 (见 acceptMatch): 让被 reset 掉的先验偏置重新学回来.
             m_maha_bypass_frames = 5;
@@ -5143,12 +5195,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                         // (MapUpdateWorker, 2026-11-27); 这里只投递。
                         m_frame_perf->mark(8);     // post 子阶段: 会话地图写入 之后
                         if (++m_seg_merge_tick % 25 == 0) {
-                            auto leaving = m_session_map.popLeavingKfs(out_pose.trans);
-                            for (auto& kf : leaving) {
-                                if (!m_map_update) break;
-                                submitMapUpdate(MapUpdateWorker::Job{MapUpdateWorker::Kind::Merge,
-                                                                     kf.pose, std::move(kf.world), {}});
-                            }
+                            settleSubmap(SettleReason::LeavingCoverage, out_pose);
                         }
                         // ★2026-12-01: 锚回底图后**周期性**把子图证据并进账本。
                         //   原逻辑只有"关键帧走出覆盖区"才 mergeChunk —— 桩上/小范围活动
@@ -5169,20 +5216,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                         if (m_session_flush_anchor_s > 0.0 && base_anchored && n_kf > 1) {
                             if (m_anchor_since_s < 0.0) m_anchor_since_s = now_s;
                             if (now_s - m_anchor_since_s >= m_session_flush_anchor_s) {
-                                auto all = m_session_map.popAllKfs(/*keep_newest=*/true);
-                                const size_t n_flush = all.size();
-                                for (auto& kf : all) {
-                                    if (!m_map_update) break;
-                                    submitMapUpdate(MapUpdateWorker::Job{
-                                        MapUpdateWorker::Kind::Merge, kf.pose,
-                                        std::move(kf.world), {}});
-                                }
-                                m_flush_kfs_n += n_flush;
+                                settleSubmap(SettleReason::AnchoredIdle, out_pose);
                                 m_anchor_since_s = now_s;   // 防抖: 下个周期再结算
-                                std::cout << "[session_map] flush " << n_flush
-                                          << " kfs -> w ledger (anchored "
-                                          << m_session_flush_anchor_s << "s, total="
-                                          << m_flush_kfs_n.load() << ")" << std::endl;
                             }
                         } else if (!base_anchored) {
                             m_anchor_since_s = -1.0;
@@ -5359,6 +5394,10 @@ std::string LocalizationPipeline::debugStatsJson() {
        << ",\"ver_geo\":" << (m_maintainer ? m_maintainer->version().geo : 0)
        << ",\"ver_weight\":" << (m_maintainer ? m_maintainer->version().weight : 0)
        << ",\"ver_evidence\":" << (m_maintainer ? m_maintainer->version().evidence : 0)
+       << ",\"settle_leaving\":" << m_settle_kfs[0].load()
+       << ",\"settle_anchored\":" << m_settle_kfs[1].load()
+       << ",\"settle_session_end\":" << m_settle_kfs[2].load()
+       << ",\"settle_map_switch\":" << m_settle_kfs[3].load()
        << ",\"save_err\":\"" << [this]{ std::lock_guard<std::mutex> g(m_save_evt_mu); return m_save_last_err; }() << "\"}"
        << ",\"mem\":{\"model\":{\"pts\":" << (m_model ? m_model->size() : 0)
        << ",\"meta_mb\":"

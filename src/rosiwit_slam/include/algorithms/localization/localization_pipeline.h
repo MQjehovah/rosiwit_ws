@@ -417,6 +417,13 @@ private:
     double m_session_flush_anchor_s = 0.0;
     double m_anchor_since_s = -1.0;       // 连续锚定的起始时刻 (-1 = 未锚定)
     std::atomic<size_t> m_flush_kfs_n{0}; // 已并回账本的关键帧数 (诊断)
+    // ---- 子图结算 (2026-12-01): 唯一入口 settleSubmap(reason) ----
+    // 原来"结算"散落两处 (离开覆盖的 25 tick 计数 + 锚定计时), 谁都不负责
+    // "回桩/切图时把剩余证据落地"。现在所有理由走同一个函数, 并按理由计数。
+    enum class SettleReason { LeavingCoverage = 0, AnchoredIdle, SessionEnd, MapSwitch, Manual, kCount };
+    size_t settleSubmap(SettleReason why, const PoseStamped& at);
+    std::atomic<size_t> m_settle_kfs[static_cast<int>(SettleReason::kCount)] = {};   // 每个理由并回的关键帧数
+    std::atomic<size_t> m_settle_calls[static_cast<int>(SettleReason::kCount)] = {}; // 每个理由触发次数
     // 落盘事件计数 (诊断): 现场日志读不到, 用 loc_stats 看
     std::atomic<size_t> m_save_req_n{0};
     std::atomic<size_t> m_save_ok_n{0};
