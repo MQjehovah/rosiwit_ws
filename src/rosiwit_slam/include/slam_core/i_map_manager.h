@@ -46,8 +46,11 @@ public:
     virtual bool replaceMap(const CloudType::Ptr& /*cloud*/,
                             const std::vector<Observation>& /*obs*/) { return false; }
     /// 用给定点云生成栅格 (不改内部状态): 扩图预览时点云已变换到旧图坐标系.
+    /// 用给定点云生成 2D 栅格 (不改内部状态): 扩图预览时点云已变换到旧图坐标系。
+    /// use_prior_grid: 是否叠加旧图栅格 (最终图要; 实时预览关掉省时间)。
     virtual bool generateGridFromCloud(const CloudType::Ptr& /*cloud*/, double /*resolution*/,
-                                       GridInfo& /*out*/, bool /*final_quality*/ = false) {
+                                       GridInfo& /*out*/, bool /*final_quality*/ = false,
+                                       bool /*use_prior_grid*/ = true) {
         return false;
     }
     /// 旧图 2D 栅格: 扩展建图出栅格时用它补回旧区域 (射线证据只覆盖新会话)。

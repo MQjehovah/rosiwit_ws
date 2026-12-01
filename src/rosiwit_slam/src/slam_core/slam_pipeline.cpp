@@ -1572,10 +1572,18 @@ bool SlamPipeline::getRealtimeGrid(double resolution, rosiwit_slam::GridInfo& ou
     // 否则 /map 与已经叠加过初始位姿的 /curr_localization_pose 对不上。
     if (m_extending.load()) {
         CloudType::Ptr merged;
-        if (buildExtendedPreviewCloud(merged) &&
-            m_map_mgr->generateGridFromCloud(merged, resolution, out,
-                                             /*final_quality=*/false)) {
-            return true;
+        if (buildExtendedPreviewCloud(merged) && merged && !merged->empty()) {
+            // 预览代价: 0.05m 下这张图是 5000x10800 = 5400 万格, RANSAC/后处理/旧图
+            // 叠加在 aarch64 上要数秒 —— 会把 core_excl_mu_ 占住, 期间切模式/存图全部
+            // "core busy" 失败 (实机 2026-12-01)。预览用 0.4m + 0.3 体素降采样,
+            // 且不叠旧图栅格 (只显示并集几何), 单次 ~50ms。
+            CloudType::Ptr ds(new CloudType());
+            voxelDownsampleXYZI(*merged, 0.3, *ds);
+            const double preview_res = std::max(resolution, 0.4);
+            if (m_map_mgr->generateGridFromCloud(ds, preview_res, out, /*final_quality=*/false,
+                                                 /*use_prior_grid=*/false)) {
+                return true;
+            }
         }
         // 已 finalize (合并图就在 map_manager 里) / 预览失败: 走下面的常规路径
     }

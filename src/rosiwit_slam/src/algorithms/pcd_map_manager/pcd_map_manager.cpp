@@ -810,7 +810,8 @@ bool PcdMapManager::saveGridMap(const std::string& pgm_path, const std::string& 
 }
 
 bool PcdMapManager::generateGridFromCloud(const CloudType::Ptr& cloud, double resolution,
-                                          GridInfo& out, bool final_quality) {
+                                          GridInfo& out, bool final_quality,
+                                          bool use_prior_grid) {
     if (!cloud || cloud->empty()) return false;
     GridMapConfig cfg;
     GridPostConfig post;
@@ -833,7 +834,7 @@ bool PcdMapManager::generateGridFromCloud(const CloudType::Ptr& cloud, double re
     post.resolution = out.resolution;
     post.point_spacing = save_voxel;
     applyGridPostProcess(out, post);
-    overlayPriorGrid(out);   // 旧图覆盖到的区域补回 free space
+    if (use_prior_grid) overlayPriorGrid(out);   // 旧图覆盖到的区域补回 free space
     return out.width > 0 && out.height > 0;
 }
 

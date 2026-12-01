@@ -32,7 +32,8 @@ public:
     /// 用给定点云生成 2D 栅格 (扩展建图: 合并后的点云, 坐标系已变换到旧图),
     /// 不写内部缓存/不改全局图。final_quality=false 用实时 /map 的后处理参数。
     bool generateGridFromCloud(const CloudType::Ptr& cloud, double resolution, GridInfo& out,
-                               bool final_quality = false) override;
+                               bool final_quality = false,
+                               bool use_prior_grid = true) override;
     /// 逐帧观测快照 (扩展建图合并时搬走).
     bool getObservations(std::vector<Observation>& out) override;
     /// 用合并后的点云+观测替换地图 (会话已结束: 清 submaps 并停止后端重建).
