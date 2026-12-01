@@ -24,6 +24,8 @@
 #include "algorithms/localization/smoother/fixed_lag_smoother.h"
 #include "algorithms/localization/corridor_monitor.h"
 #include "algorithms/localization/corridor_relock.h"
+#include "algorithms/localization/dynamic/voxel_visibility_filter.h"
+#include "algorithms/localization/landmark/landmark_axis_tracker.h"
 #include "slam_core/i_map_store.h"
 
 namespace rosiwit_slam {
@@ -245,6 +247,15 @@ private:
     // 沿轴重锁 (Step 3): 后台 worker + 单槽结果; 只做一维搜索, 输出修正量。
     std::unique_ptr<CorridorRelockWorker> m_corridor_worker;
     CorridorRelockConfig m_corridor_relock_cfg;
+    // 动态点剔除 (experimental.dynamic_removal, 默认关): 只影响**匹配用**扫描,
+    // 写图仍用原始 scan —— 否则新静态结构会被自己的过滤挡住, 永远确认不了。
+    DynamicRemovalConfig m_dynamic_removal_cfg;
+    std::unique_ptr<VoxelVisibilityFilter> m_dynamic_filter;
+    // 沿弱轴 landmark 连续跟踪 (experimental.corridor_landmark, 默认关):
+    // 每帧一维观测 -> 只挪沿轴分量; 不 reset 先验/融合/子图, 不重锚。
+    LandmarkAxisConfig m_landmark_cfg;
+    std::unique_ptr<LandmarkAxisTracker> m_landmark_tracker;
+    double m_landmark_last_log_s = 0.0;
     double m_last_corridor_submit_t = -1.0e9;
     double m_last_corridor_submit_travel = 0.0;
     void tryApplyCorridorRelock(double now);

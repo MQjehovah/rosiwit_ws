@@ -30,6 +30,17 @@ public:
     /// 过滤底图点, 避免在后台任务里访问维护器对象。
     virtual std::shared_ptr<const DeadSet> deadBaseSnapshot() const { return nullptr; }
 
+    /// 动态体素快照 (写时复制): 只看叠加层里"连续被 free 证据穿过"的体素,
+    /// 供匹配前剔除人/叉车等移动物。空/未启用时返回 nullptr。
+    /// 与 deadBase 的区别: dead 是"结构消失"(从目标里删), dynamic 是"本来就不该进图"。
+    struct DynamicVoxelSnapshot {
+        double voxel = 0.3;
+        std::shared_ptr<const std::unordered_set<int64_t>> keys;
+    };
+    virtual std::shared_ptr<const DynamicVoxelSnapshot> dynamicVoxelsSnapshot() const {
+        return nullptr;
+    }
+
     virtual bool init(const std::string& /*config_path*/) { return true; }
     virtual void configure(const MaintainerConfig& /*cfg*/) {}
 

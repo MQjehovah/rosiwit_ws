@@ -482,6 +482,30 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         m_global_cfg.fpfh_max_iter       = getv<int>(gc, "fpfh_max_iter", m_global_cfg.fpfh_max_iter);
         m_global_cfg.fpfh_inlier_fraction = getv<double>(gc, "fpfh_inlier_fraction", m_global_cfg.fpfh_inlier_fraction);
         m_global_cfg.fpfh_similarity     = getv<double>(gc, "fpfh_similarity", m_global_cfg.fpfh_similarity);
+        // ---- 三角形描述子地点识别 (triangle_desc, 纯内存) ----
+        if (auto tc = gc["triangle"]) {
+            auto& t = m_global_cfg.triangle;
+            t.enabled          = getv<bool>(tc, "enabled", t.enabled);
+            t.max_keypoints    = getv<int>(tc, "max_keypoints", t.max_keypoints);
+            t.neighbors        = getv<int>(tc, "neighbors", t.neighbors);
+            t.keypoint_voxel   = getv<double>(tc, "keypoint_voxel", t.keypoint_voxel);
+            t.min_side         = getv<double>(tc, "min_side", t.min_side);
+            t.max_side         = getv<double>(tc, "max_side", t.max_side);
+            t.min_angle_deg    = getv<double>(tc, "min_angle_deg", t.min_angle_deg);
+            t.min_side_diff    = getv<double>(tc, "min_side_diff", t.min_side_diff);
+            t.max_triangles    = getv<int>(tc, "max_triangles", t.max_triangles);
+            t.shape_bin        = getv<double>(tc, "shape_bin", t.shape_bin);
+            t.vote_xy          = getv<double>(tc, "vote_xy", t.vote_xy);
+            t.vote_yaw_deg     = getv<double>(tc, "vote_yaw_deg", t.vote_yaw_deg);
+            t.min_votes        = getv<int>(tc, "min_votes", t.min_votes);
+            t.max_matches      = getv<int>(tc, "max_matches", t.max_matches);
+            t.db_radius        = getv<double>(tc, "db_radius", t.db_radius);
+            t.db_spacing       = getv<double>(tc, "db_spacing", t.db_spacing);
+            t.db_max_places    = getv<int>(tc, "db_max_places", t.db_max_places);
+            t.temporal_enabled = getv<bool>(tc, "temporal_enabled", t.temporal_enabled);
+            t.temporal_frames  = getv<int>(tc, "temporal_frames", t.temporal_frames);
+            t.temporal_place_tol = getv<double>(tc, "temporal_place_tol", t.temporal_place_tol);
+        }
     }
     auto moc = loc["monitor"];
     if (moc) {
@@ -565,7 +589,40 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         m_maintainer_cfg.persistency_miss_confirm  = getv<int>(mtc, "persistency_miss_confirm", m_maintainer_cfg.persistency_miss_confirm);
         m_maintainer_cfg.persistency_miss_action   = getv<int>(mtc, "persistency_miss_action", m_maintainer_cfg.persistency_miss_action);
         m_maintainer_cfg.persistency_session_hours = getv<int>(mtc, "persistency_session_hours", m_maintainer_cfg.persistency_session_hours);
+        m_maintainer_cfg.dynamic_ttl_frames = getv<int>(mtc, "dynamic_ttl_frames", m_maintainer_cfg.dynamic_ttl_frames);
+        m_maintainer_cfg.dynamic_max_keys   = getv<int>(mtc, "dynamic_max_keys", m_maintainer_cfg.dynamic_max_keys);
     }
+    // ---- 动态点剔除 (experimental.dynamic_removal, 默认关) ----
+    if (auto exp = loc["experimental"]) {
+        if (auto dr = exp["dynamic_removal"]) {
+            m_dynamic_removal_cfg.enabled          = getv<bool>(dr, "enabled", m_dynamic_removal_cfg.enabled);
+            m_dynamic_removal_cfg.shadow           = getv<bool>(dr, "shadow", m_dynamic_removal_cfg.shadow);
+            m_dynamic_removal_cfg.apply_to_scan    = getv<bool>(dr, "apply_to_scan", m_dynamic_removal_cfg.apply_to_scan);
+            m_dynamic_removal_cfg.apply_to_target  = getv<bool>(dr, "apply_to_target", m_dynamic_removal_cfg.apply_to_target);
+            m_dynamic_removal_cfg.voxel            = getv<double>(dr, "voxel", m_dynamic_removal_cfg.voxel);
+            m_dynamic_removal_cfg.max_removed_ratio = getv<double>(dr, "max_removed_ratio", m_dynamic_removal_cfg.max_removed_ratio);
+            m_dynamic_removal_cfg.log_interval_s   = getv<double>(dr, "log_interval_s", m_dynamic_removal_cfg.log_interval_s);
+        }
+        if (auto lm = exp["corridor_landmark"]) {
+            m_landmark_cfg.enabled        = getv<bool>(lm, "enabled", m_landmark_cfg.enabled);
+            m_landmark_cfg.shadow         = getv<bool>(lm, "shadow", m_landmark_cfg.shadow);
+            m_landmark_cfg.gain           = getv<double>(lm, "gain", m_landmark_cfg.gain);
+            m_landmark_cfg.max_step_m     = getv<double>(lm, "max_step_m", m_landmark_cfg.max_step_m);
+            m_landmark_cfg.max_offset_m   = getv<double>(lm, "max_offset_m", m_landmark_cfg.max_offset_m);
+            m_landmark_cfg.sigma_scale    = getv<double>(lm, "sigma_scale", m_landmark_cfg.sigma_scale);
+            auto& sc = m_landmark_cfg.signature;
+            sc.bin_m             = getv<double>(lm, "bin_m", sc.bin_m);
+            sc.window_m          = getv<double>(lm, "window_m", sc.window_m);
+            sc.use_intensity     = getv<bool>(lm, "use_intensity", sc.use_intensity);
+            sc.intensity_weight  = getv<double>(lm, "intensity_weight", sc.intensity_weight);
+            sc.search_radius_m   = getv<double>(lm, "search_radius_m", sc.search_radius_m);
+            sc.min_score         = getv<double>(lm, "min_score", sc.min_score);
+            sc.min_margin        = getv<double>(lm, "min_margin", sc.min_margin);
+            sc.min_overlap       = getv<double>(lm, "min_overlap", sc.min_overlap);
+        }
+    }
+    // 快照只在 enabled 时构建 (shadow 也需要快照才能统计)。
+    m_maintainer_cfg.dynamic_enabled = m_dynamic_removal_cfg.enabled;
     // ---- B 阶段: 突变场景滚动子图 (shadow) ----
     auto subc = loc["submap"];
     if (subc) {
@@ -746,6 +803,26 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
             return false;
         }
         m_maintainer->configure(m_maintainer_cfg);
+    }
+    // 动态点剔除 (默认关): 只读维护器的 free 证据快照; 维护器不存在时不可用。
+    if (m_dynamic_removal_cfg.enabled) {
+        if (m_maintainer) {
+            m_dynamic_filter = std::make_unique<VoxelVisibilityFilter>(
+                m_maintainer.get(), m_dynamic_removal_cfg);
+            diag::log('I', "LocPipeline",
+                      std::string("dynamic removal enabled (shadow=") +
+                          (m_dynamic_removal_cfg.shadow ? "1" : "0") + ")");
+        } else {
+            diag::log('W', "LocPipeline",
+                      "dynamic removal requested but map_maintainer=none -> disabled");
+        }
+    }
+    // 长走廊 landmark 沿轴跟踪 (默认关): 无状态、纯内存, 不写任何缓存文件。
+    if (m_landmark_cfg.enabled) {
+        m_landmark_tracker = std::make_unique<LandmarkAxisTracker>(m_landmark_cfg);
+        diag::log('I', "LocPipeline",
+                  std::string("corridor landmark tracker enabled (shadow=") +
+                      (m_landmark_cfg.shadow ? "1" : "0") + ")");
     }
     // 地图更新线程 (见头文件 m_map_update): 在初始化线程上创建; 线程入口自己再显式降回普通调度,
     // 不依赖创建者是什么调度策略。
@@ -3319,6 +3396,15 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
 
     // 全局重定位不再在本地 tracking 路径里执行：由 globalRelocWorker 后台搜索，
     // 命中后通过 m_pending_init 注入；本帧继续做局部 GICP/状态机。
+    // 三角描述子 (triangle_desc) 的时序确认需要**连续帧**, 而 global_scan 被
+    // cooldown 节流; 所以未定位时每帧喂一次轻量 tick (其它 localizer 默认 no-op)。
+    const bool reloc_tick_now = m_relocalizer && m_relocalizer_name != "none" &&
+                                (!m_initialized.load() || m_status.load() != LOCALIZED);
+    CloudType::Ptr body_scan;
+    if (reloc_tick_now) {
+        body_scan = toBodyFrame(f.cloud);
+        if (body_scan && !body_scan->empty()) m_relocalizer->tick(body_scan, f.end_time);
+    }
     {
         bool push_global = false;
         {
@@ -3328,7 +3414,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             } else if (!m_initialized.load() || m_status.load() == LOST || m_global_request) {
                 // 查询点云必须与地图关键帧同系(车体系): 局部跟踪用的是 prepareScan 之后的
                 // 点云, 这里不能再用原始雷达系点云 (俯装雷达差 41.67°, 描述子对不上).
-                m_global_scan = toBodyFrame(f.cloud);
+                m_global_scan = body_scan ? body_scan : toBodyFrame(f.cloud);
                 m_global_scan_generation = m_global_generation;
                 m_global_scan_valid = true;
                 m_global_request = true;
@@ -3381,6 +3467,12 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     // 掉到 0.4~0.7、inlier 比例骤降, 但 accepted 仍为 1. 这里按逐点时间戳和
     // 帧首/帧末位姿先补偿到帧末坐标系.
     CloudType::Ptr scan = prepareScan(f, guess);
+    // 动态点剔除只作用于**匹配用**扫描; 写图/子图仍用原始 scan。
+    // (否则新静态结构会被自己的过滤挡住, 永远确认不了 -> 动态区无法清除。)
+    CloudType::Ptr match_scan = scan;
+    if (m_dynamic_filter && m_dynamic_removal_cfg.apply_to_scan) {
+        match_scan = m_dynamic_filter->filterScan(scan, guess);
+    }
 
     // [DumpTurn] (ROSIWIT_DUMP_TURN=N 时) 转弯帧 (角速度 > 0.15rad/s, 每 3 帧) 转储到
     // /tmp/slamdump_turn/f_%03d/: raw.pcd (原始扫描, curvature=逐点 ms) + scan_online.pcd
@@ -3667,7 +3759,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         // guess 本身上时, 写图稳定性门每帧看到 2~5° 的"姿态修正"而全程关闭, 账本在行驶时一次都没被调用)。
         PoseStamped guess_m = guess;
         if (!m_lock_roll_pitch && !m_tilt_output) guess_m.rot = m_map_tilt * guess_m.rot;
-        const bool ok = m_matcher->match(scan, guess_m, res);
+        const bool ok = m_matcher->match(match_scan, guess_m, res);
         m_frame_perf->matchEnd(res);
         if (kDumpTurnMax > 0) {
             static int turn_res_n = 0;
@@ -3988,7 +4080,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 g.trans += V3D(off[0], off[1], 0.0);
                 planarizePose(g);
                 MatchResult r2;
-                if (m_matcher->match(scan, g, r2) && r2.converged && r2.fitness > best_fit) {
+                if (m_matcher->match(match_scan, g, r2) && r2.converged && r2.fitness > best_fit) {
                     best_fit = r2.fitness;
                     best_pose = r2.pose;
                 }
@@ -3998,7 +4090,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 g.rot = res.pose.rot * Eigen::AngleAxisd(dy, V3D::UnitZ()).toRotationMatrix();
                 planarizePose(g);
                 MatchResult r2;
-                if (m_matcher->match(scan, g, r2) && r2.converged && r2.fitness > best_fit) {
+                if (m_matcher->match(match_scan, g, r2) && r2.converged && r2.fitness > best_fit) {
                     best_fit = r2.fitness;
                     best_pose = r2.pose;
                 }
@@ -4232,6 +4324,34 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             std::cout.unsetf(std::ios::fixed);
         }
     }
+    // ---- 长走廊 landmark: 沿弱轴连续跟踪 (默认关, 不重锚) ----
+    // 只在走廊退化态、匹配被接受时计算一次 1D 观测; 真正应用在下面融合层
+    // (EKF 做标量增益更新 / direct 直接软修正), 不 reset 任何状态。
+    AxisObservation landmark_obs;
+    bool have_landmark = false;
+    if (m_landmark_tracker && accepted && m_corridor.state() == CorridorState::Corridor &&
+        m_cached_target && !m_cached_target->empty()) {
+        Eigen::Vector3d axis(res.trans_weak_dir.x(), res.trans_weak_dir.y(), 0.0);
+        if (axis.norm() > 0.2) {
+            axis.normalize();
+            landmark_obs = m_landmark_tracker->observe(match_scan, out_pose, m_cached_target, axis);
+            have_landmark = landmark_obs.valid;
+            if (have_landmark) {
+                const double now = out_pose.time;
+                if (now - m_landmark_last_log_s >= 1.0) {
+                    m_landmark_last_log_s = now;
+                    std::ostringstream os;
+                    os << "[landmark] off=" << landmark_obs.offset
+                       << " sigma=" << landmark_obs.sigma
+                       << " score=" << landmark_obs.score
+                       << " second=" << landmark_obs.second
+                       << " ov=" << landmark_obs.overlap
+                       << (m_landmark_cfg.shadow ? " shadow=1" : " shadow=0");
+                    diag::log('I', "LocPipeline", os.str());
+                }
+            }
+        }
+    }
     if (accepted) {
         // ★顺序 (2026-11-26 根因): 先融合, 再让先验锚定**融合输出** (见下方)。
         //   旧顺序先锚定原始匹配 —— 匹配在长墙/对称区是"谷底自由"量 (GICP 每帧
@@ -4243,6 +4363,19 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             const double yaw_pf = std::atan2(out_pose.rot(1, 0), out_pose.rot(0, 0)) * 57.2957795;
             double yaw_pf_2 = yaw_pf;
             if (m_fusion) m_fusion->onMatch(out_pose, res.cov, res);
+            // 沿弱轴 landmark: 在匹配观测之后、predict 之前做标量更新 (不 reset)。
+            if (have_landmark && !m_landmark_cfg.shadow) {
+                if (!m_fusion || m_fusion->name() == "direct") {
+                    const double step = std::max(
+                        -m_landmark_cfg.max_step_m,
+                        std::min(m_landmark_cfg.max_step_m,
+                                 m_landmark_cfg.gain * landmark_obs.offset));
+                    out_pose.trans += landmark_obs.axis * step;
+                } else {
+                    m_fusion->onAxisObservation(landmark_obs.axis, landmark_obs.offset,
+                                                landmark_obs.sigma, m_landmark_cfg.max_step_m);
+                }
+            }
             // eskf: 下游看到的位姿改用融合输出 (单帧修正有界)
             if (m_fusion && m_fusion->name() != "direct") {
                 out_pose = m_fusion->predict(out_pose.time);
@@ -4378,7 +4511,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             diag::log('I', "LocPipeline", "corridor mode OFF (observability recovered / anchor)");
         }
         // 走廊里每 period / 每 min_travel 提交一次后台沿轴搜索 (只做一维)
-        maybeSubmitCorridorRelock(scan, f.end_time);
+        maybeSubmitCorridorRelock(match_scan, f.end_time);
     }
     // 退化帧禁止自更新写图: 错位姿的扫描会把"错走廊"固化成自洽错图, 比漂移更危险。
     const bool corridor_write_ok =

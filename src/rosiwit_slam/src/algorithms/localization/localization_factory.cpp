@@ -19,6 +19,7 @@
 #include "algorithms/localization/global/scan_context_global_localizer.h"
 #include "algorithms/localization/global/bbs_global_localizer.h"
 #include "algorithms/localization/global/fpfh_ransac_global_localizer.h"
+#include "algorithms/localization/global/triangle_desc_global_localizer.h"
 #include "algorithms/localization/monitor/threshold_monitor.h"
 #include "algorithms/localization/monitor/windowed_monitor.h"
 #include "algorithms/localization/maintainer/overlay_map_maintainer.h"
@@ -67,6 +68,7 @@ std::unique_ptr<IGlobalLocalizer> LocalizationFactory::createGlobalLocalizer(con
     if (name == "scan_context") return std::make_unique<ScanContextGlobalLocalizer>();
     if (name == "bbs")          return std::make_unique<BbsGlobalLocalizer>();
     if (name == "fpfh_ransac")  return std::make_unique<FpfhRansacGlobalLocalizer>();
+    if (name == "triangle_desc") return std::make_unique<TriangleDescGlobalLocalizer>();
     return nullptr;
 }
 
@@ -90,7 +92,7 @@ std::unique_ptr<IPoseFusion> LocalizationFactory::createPoseFusion(const std::st
 std::vector<std::string> LocalizationFactory::listMatchers()          { return {"gicp", "fast_gicp", "lio", "pp_icp", "p2p_icp", "vgicp", "ndt2d"}; }
 std::vector<std::string> LocalizationFactory::listLocalMapProviders() { return {"global", "radius_submap", "keyframe_submap"}; }
 std::vector<std::string> LocalizationFactory::listMotionPriors()      { return {"constant_velocity", "imu", "imu_ekf"}; }
-std::vector<std::string> LocalizationFactory::listGlobalLocalizers()  { return {"none", "scan_context", "bbs", "fpfh_ransac"}; }
+std::vector<std::string> LocalizationFactory::listGlobalLocalizers()  { return {"none", "scan_context", "bbs", "fpfh_ransac", "triangle_desc"}; }
 std::vector<std::string> LocalizationFactory::listMonitors()          { return {"threshold", "windowed"}; }
 std::vector<std::string> LocalizationFactory::listMapMaintainers()    { return {"overlay"}; }
 std::vector<std::string> LocalizationFactory::listPoseFusions()       { return {"direct", "eskf"}; }

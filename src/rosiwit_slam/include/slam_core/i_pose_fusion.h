@@ -30,6 +30,10 @@ struct FusionDiag {
     double dir_gain_strong = -1.0;     // 强方向平移增益
     double dir_chi2_trans = -1.0;      // 方向性卡方 (仅平移)
     double shadow_trans_diff = -1.0;   // shadow 模式: |d_dir - d_legacy| (m)
+    // ---- 长走廊 landmark 沿轴观测 (2026-12-01) ----
+    int    axis_updates = 0;           // 被采纳的沿轴观测数
+    double last_axis_offset = 0.0;     // 最近一次沿轴观测的原始修正量 (m)
+    double last_axis_applied = 0.0;    // 最近一次实际应用的沿轴修正量 (m)
 };
 
 /// 位姿融合层: 把"配准结果(观测)"变成"位姿(状态)".
@@ -76,6 +80,12 @@ public:
     virtual void onMatch(const PoseStamped& pose,
                          const Eigen::Matrix<double, 6, 6>& cov,
                          const MatchResult& res) = 0;
+
+    /// 沿轴 1D 观测 (长走廊 landmark, 2026-12-01): 只修正 axis 方向的位置,
+    /// 不做任何 reset/重锚。offset = 期望沿轴修正量 (m), sigma = 不确定度 (m),
+    /// max_step = 单帧应用上限 (m)。默认忽略 (direct 实现由管道直接软应用)。
+    virtual void onAxisObservation(const Eigen::Vector3d& /*axis*/, double /*offset*/,
+                                   double /*sigma*/, double /*max_step*/) {}
 
     /// t 时刻位姿 (推进 + 外推)
     virtual PoseStamped predict(double t) const = 0;

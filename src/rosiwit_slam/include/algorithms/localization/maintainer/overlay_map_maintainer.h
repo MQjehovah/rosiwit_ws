@@ -271,6 +271,14 @@ private:
         return m_dead_snap;
     }
 
+    /// 动态体素快照 (写时复制): 只看叠加层里 miss >= dynamic_min_free 且 w < dynamic_max_w
+    /// 的体素。读方不拿账本主锁; 未启用时返回 nullptr。
+    std::shared_ptr<const DynamicVoxelSnapshot> dynamicVoxelsSnapshot() const override {
+        if (!m_cfg.dynamic_enabled) return nullptr;
+        std::lock_guard<std::mutex> lk(m_dynamic_mu);
+        return m_dynamic_snap;
+    }
+
     // 一次写入之后 (持 m_mu) 调用: 把诊断覆盖率算好缓存起来 (定位线程的 1Hz 状态日志只读缓存),
     // 判死体素集有变化就发布一份新快照。写账本的线程 = 地图更新线程 (MapUpdateWorker)。
     void refreshDiagLocked(const PoseStamped& pose) {
@@ -290,14 +298,25 @@ private:
             std::lock_guard<std::mutex> lk(m_dead_mu);
             m_dead_snap.swap(fresh);
         }
+        if (m_cfg.dynamic_enabled && m_dynamic_dirty) {
+            m_dynamic_dirty = false;
+            buildDynamicSnapshotLocked();
+        }
     }
     double persistencyCoverageLocked(const PoseStamped& pose, int* anchor_age, size_t* session_map_pts) const;
+    /// 由账本重建动态体素快照 (持 m_mu); 只在 dynamic_enabled && dirty 时调用。
+    void buildDynamicSnapshotLocked();
     struct Diag { double cov = -1.0; int age = 0; size_t pts = 0; };
     Diag m_diag;                                 // 缓存的覆盖率诊断 (m_diag_mu)
     mutable std::mutex m_diag_mu;                // 从不在写账本时持有
     mutable std::mutex m_dead_mu;                // 只保护 m_dead_snap 指针的读写; 从不在写账本时持有
     std::shared_ptr<const DeadSet> m_dead_snap;   // 写时复制快照
     bool m_dead_dirty = true;                    // m_dead_base 变过, 下次写入后要发布快照 (持 m_mu)
+    // 动态体素快照 (2026-12-01): 与 dead 分开, 只用于匹配前剔除移动物。
+    mutable std::mutex m_dynamic_mu;
+    std::shared_ptr<const DynamicVoxelSnapshot> m_dynamic_snap;
+    bool m_dynamic_dirty = true;
+    std::unordered_map<int64_t, uint32_t> m_dynamic_keys;   // 被 free 证据删掉的叠加层体素 -> 删除帧
     mutable std::recursive_mutex m_mu;   // 全对象递归锁 (见公开入口说明)
     uint32_t m_view_id = 1;
     PoseStamped m_view_pose;

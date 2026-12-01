@@ -34,6 +34,10 @@ public:
         return setMap(map_path, global_map);
     }
 
+    /// 每帧轻量 tick: 供需要"连续多帧一致"的地点识别器缓存描述子 (默认 no-op).
+    /// 只在未定位 (INIT/LOST) 时由 pipeline 调用, 现有 localizer 无需实现.
+    virtual void tick(const CloudType::Ptr& /*scan*/, double /*time*/) {}
+
     /// 尝试定位单帧; 命中返回 true 并填充 out
     virtual bool localize(const CloudType::Ptr& scan, GlobalCandidate& out) = 0;
 

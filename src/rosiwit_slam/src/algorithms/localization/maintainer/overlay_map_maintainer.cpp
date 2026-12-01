@@ -156,6 +156,7 @@ void OverlayMapMaintainer::addPoint(const Eigen::Vector3d& p) {
     // 这个体素之前被判死 (点已从匹配目标里剔除), 现在又真的长出结构: 撤销判死,
     // 否则落盘时会按 m_dead_base 把刚提交的点也一起丢掉。
     if (m_dead_base.erase(vk) != 0) m_dead_dirty = true;
+    if (m_dynamic_keys.erase(vk) != 0) m_dynamic_dirty = true;   // 真长出结构: 不再当动态区
     m_voxel_seen[vk] = m_frame;
     PersistencyVoxel& pv = m_persistency[vk];           // 新体素从 0 起, 本次观测即一次 hit
     setRep(pv, p, vx, vy, vz);                         // 代表点 = 提交时的扫描端点
@@ -416,7 +417,14 @@ void OverlayMapMaintainer::applyFreeVotes() {
             // 按 base_voxel_w 复活 (见 annotateBaseWeightsRange)。
             m_dead_base.insert(kv.first);
             m_dead_dirty = true;
-            if (!from_base) m_pending_remove.insert(kv.first);   // overlay: 还要从 m_cells 回收
+            if (!from_base) {
+                m_pending_remove.insert(kv.first);   // overlay: 还要从 m_cells 回收
+                // 记录"这里曾经有叠加层结构、后来被 free 证据删掉"的位置, 供动态点剔除。
+                if (m_cfg.dynamic_enabled) {
+                    m_dynamic_keys[kv.first] = static_cast<uint32_t>(m_frame);
+                    m_dynamic_dirty = true;
+                }
+            }
         }
     }
     m_free_touch.clear();
@@ -1068,6 +1076,30 @@ bool OverlayMapMaintainer::isBaseVoxel(int64_t vk) const {
     auto it = m_persistency.find(vk);
     if (it != m_persistency.end() && it->second.from_base) return true;
     return m_dead_base.count(vk) != 0;
+}
+
+// 动态体素快照: 最近被 free 证据删掉的叠加层体素 (人/叉车/货箱离开后的位置)。
+// 只读快照, 供匹配前剔除"又回到这些位置"的点; 不参与任何写图决策。
+void OverlayMapMaintainer::buildDynamicSnapshotLocked() {
+    auto snap = std::make_shared<DynamicVoxelSnapshot>();
+    snap->voxel = m_voxel;
+    auto keys = std::make_shared<std::unordered_set<int64_t>>();
+    const long ttl = std::max(1, m_cfg.dynamic_ttl_frames);
+    const size_t cap = static_cast<size_t>(std::max(1, m_cfg.dynamic_max_keys));
+    if (m_dynamic_keys.size() > cap) m_dynamic_keys.clear();   // 异常增长: 宁可不用
+    keys->reserve(m_dynamic_keys.size() * 2 + 8);
+    for (auto it = m_dynamic_keys.begin(); it != m_dynamic_keys.end();) {
+        const long age = m_frame - static_cast<long>(it->second);
+        if (age > ttl) {
+            it = m_dynamic_keys.erase(it);
+        } else {
+            keys->insert(it->first);
+            ++it;
+        }
+    }
+    snap->keys = keys;
+    std::lock_guard<std::mutex> lk(m_dynamic_mu);
+    m_dynamic_snap = snap;
 }
 
 // 调试发布用: 直接产出 x/y/z + intensity(=当前 w) 的轻量云, 一趟完成。

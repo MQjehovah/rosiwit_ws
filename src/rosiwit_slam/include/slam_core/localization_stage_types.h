@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <Eigen/Eigen>
 #include "slam_core/slam_types.h"
+#include "algorithms/descriptor/triangle_descriptor.h"
 
 namespace rosiwit_slam {
 
@@ -362,6 +363,8 @@ struct GlobalLocalizeConfig {
     // RANSAC 随机子集种子: 0 = 用时钟(生产默认, 每帧采样不同 -> 多候选);
     // 非 0 = 固定种子, 用于可复现的回归测试/A-B (采样相同 -> 结果确定).
     uint32_t random_seed = 0;
+    // 三角形描述子地点识别 (triangle_desc): 纯内存, 无落盘缓存.
+    TriangleRelocConfig triangle;
 };
 
 // ==================== 位姿融合 (pose_fusion) ====================
@@ -591,6 +594,25 @@ struct MaintainerConfig {
     // ---- 插入门控 (规则 1~3) ----
     // LIO 相对观测与 S2M 的残差超过此值时不写入 (0=关闭该条).
     double max_insert_divergence = 0.2;
+    // ---- 动态点剔除证据 (2026-12-01, 由 experimental.dynamic_removal 驱动) ----
+    // 快照 = 最近被 free 证据删掉的**叠加层**体素 (!from_base)。这些体素代表
+    // "之前有人/叉车/货箱，后来被射线穿过"的位置；当前扫描若又出现点，多半是移动物。
+    // 只读快照, 不改账本语义; 关闭时完全不构建。
+    bool   dynamic_enabled = false;
+    int    dynamic_ttl_frames = 600;   // 体素被删后保留为"动态候选"的帧数
+    int    dynamic_max_keys = 20000;   // 动态候选上限 (超出直接清空重建, 防无界)
+};
+
+// ==================== 动态点剔除 (experimental.dynamic_removal) ====================
+// 默认关闭。shadow 只统计不删; apply 才真正在匹配前剔除落在动态体素里的点。
+struct DynamicRemovalConfig {
+    bool   enabled = false;
+    bool   shadow = true;
+    bool   apply_to_scan = true;      // 匹配前剔除当前扫描里的动态点
+    bool   apply_to_target = false;   // 预留: 也剔除目标云里的动态点
+    double voxel = 0.3;               // 与 maintainer.voxel 一致
+    double max_removed_ratio = 0.6;   // 单帧删除比例超过此值 -> 判证据异常, 本帧不删
+    double log_interval_s = 2.0;      // shadow/apply 统计日志节流
 };
 
 } // namespace rosiwit_slam

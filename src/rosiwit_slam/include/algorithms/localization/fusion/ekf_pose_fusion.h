@@ -39,6 +39,9 @@ public:
                  const Eigen::Matrix<double, 6, 6>& cov,
                  const MatchResult& res) override;
 
+    void onAxisObservation(const Eigen::Vector3d& axis, double offset,
+                           double sigma, double max_step) override;
+
     PoseStamped predict(double t) const override;
 
     bool getCov(Eigen::Matrix<double, 6, 6>& out) const override;

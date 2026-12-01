@@ -151,3 +151,22 @@ TEST(EkfFusionDirectional, InPlaceDoesNotShrinkTranslationCov) {
         EXPECT_NEAR(after(i, i), before(i, i), 1e-12);
     }
 }
+
+// 沿轴观测: 只动 axis 方向, 单帧有上限, 不重锚 (不重置状态)。
+TEST(EkfFusionDirectional, AxisObservationIsBoundedAndOnlyMovesAxis) {
+    EkfPoseFusion f;
+    f.configure(makeCfg(1));
+    f.reset(makePose(10.0, 20.0, 0, 0));
+
+    f.onAxisObservation(Eigen::Vector3d::UnitX(), /*offset=*/0.5,
+                        /*sigma=*/0.05, /*max_step=*/0.15);
+    const FusionDiag d = f.diag();
+    ASSERT_EQ(d.axis_updates, 1);
+    EXPECT_GT(d.last_axis_applied, 0.0);
+    EXPECT_LE(d.last_axis_applied, 0.15 + 1e-9);
+
+    const PoseStamped out = f.predict(0.0);
+    EXPECT_NEAR(out.trans.y(), 20.0, 1e-9);
+    EXPECT_NEAR(out.trans.z(), 0.0, 1e-9);
+    EXPECT_NEAR(out.trans.x(), 10.0 + d.last_axis_applied, 1e-9);
+}

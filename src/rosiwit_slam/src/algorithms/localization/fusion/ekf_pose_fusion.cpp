@@ -495,6 +495,49 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
     }
 }
 
+void EkfPoseFusion::onAxisObservation(const Eigen::Vector3d& axis, double offset,
+                                      double sigma, double max_step) {
+    if (!m_valid) return;
+    if (!axis.allFinite() || !std::isfinite(offset) || !(sigma > 0.0)) return;
+    Eigen::Vector3d u(axis.x(), axis.y(), 0.0);
+    if (!u.allFinite() || u.norm() < 0.2) return;
+    u.normalize();
+
+    // 对角先验在轴上的投影方差 -> 标量 Kalman 增益
+    double p_uu = 0.0;
+    for (int i = 0; i < 3; ++i) p_uu += u(i) * u(i) * std::max(0.0, m_P(3 + i));
+    const double s = p_uu + sigma * sigma;
+    if (!(s > 1e-12) || !(p_uu > 1e-12)) return;
+
+    const double g = p_uu / s;                 // 沿轴标量增益
+    double delta = g * offset;                 // 本帧实际沿轴修正
+    if (max_step > 0.0) delta = std::max(-max_step, std::min(max_step, delta));
+    if (std::fabs(delta) < 1e-12) return;
+    double beta = std::fabs(g * offset) > 1e-12 ? delta / (g * offset) : 0.0;
+    beta = std::max(0.0, std::min(1.0, beta));  // 只允许"少用", 不放大
+    if (!std::isfinite(beta) || beta <= 0.0) return;
+
+    // 状态修正: m_p += beta * (P u / S) * offset
+    Eigen::Vector3d dp = Eigen::Vector3d::Zero();
+    for (int i = 0; i < 3; ++i) {
+        dp(i) = beta * (m_P(3 + i) * u(i) / s) * offset;
+    }
+    m_p += dp;
+    // 协方差: P_i -= beta * (P_i u_i)^2 / S (对角近似)
+    for (int i = 0; i < 3; ++i) {
+        const double pu = m_P(3 + i) * u(i);
+        m_P(3 + i) = std::max(m_cfg.trans_cov_floor, m_P(3 + i) - beta * pu * pu / s);
+    }
+    // 历史尾部同步: 下一帧的延迟观测回退到的是修正前的链, 只修正最近 0.5s,
+    // 避免把很久以前(修正不适用)的位姿一起挪走。
+    for (auto& e : m_hist) {
+        if (e.first >= m_time - 0.5) e.second.trans += dp;
+    }
+    ++m_diag.axis_updates;
+    m_diag.last_axis_offset = offset;
+    m_diag.last_axis_applied = delta;
+}
+
 void EkfPoseFusion::onRelative(const PoseStamped& pose,
                                const Eigen::Matrix<double, 6, 6>& cov) {
     if (!m_valid) return;

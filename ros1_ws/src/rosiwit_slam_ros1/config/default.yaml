@@ -561,6 +561,32 @@ localization:
     fpfh_inlier_fraction: 0.25
     fpfh_similarity: 0.9
 
+    # ---- 三角形描述子地点识别 (relocalizer: triangle_desc, 纯内存无落盘) ----
+    # 切到 triangle_desc 才启用; 其余时候本段只是预留参数, 不影响现有 localizer.
+    # 特点: 旋转/平移不变, 形状匹配 + 平移×yaw 投票; 连续 temporal_frames 帧
+    # 指向同一地点才输出候选 (不依赖里程计, 也不会单帧误锁重复货架).
+    triangle:
+      enabled: false
+      max_keypoints: 80          # 单帧/单视野关键点上限
+      neighbors: 4               # 每个关键点取几个近邻组合三角形
+      keypoint_voxel: 1.0        # 关键点体素(m)
+      min_side: 1.0              # 三角形最短边(m)
+      max_side: 20.0             # 三角形最长边(m)
+      min_angle_deg: 8.0         # 过滤狭长/退化三角形
+      min_side_diff: 0.05        # 边长区分度: 防止等腰/近等边时顶点标记翻转
+      max_triangles: 400         # 单帧/单视野三角形上限
+      shape_bin: 0.02            # 归一化边长比例量化步长
+      vote_xy: 1.0               # 投票栅格: 平移(m)
+      vote_yaw_deg: 5.0          # 投票栅格: yaw(deg)
+      min_votes: 3               # 位姿簇最少票数
+      max_matches: 20000         # 单次查询最大三角形配对(防稀疏场景爆炸)
+      db_radius: 30.0            # 每个地点从全局图裁的视野半径(m)
+      db_spacing: 5.0            # 地点抽稀间距(m)
+      db_max_places: 400         # 地点数量上限 (内存: ~十几 MB)
+      temporal_enabled: true
+      temporal_frames: 3         # 连续 N 帧同一地点才输出
+      temporal_place_tol: 12.0   # "同一地点"容忍半径(m)
+
   # ---- 健康监测 (monitor: threshold | windowed) —— ★联动(阈值链)见文件头 ----
     min_radius: 2.0 # 重定位候选最小半径(m)
   # ---- 长走廊模式 (2026-11-30) ----
@@ -842,6 +868,9 @@ localization:
     #  普通叠加层沉淀已改为"与 fitness 解耦、按计票单位确认")
     pose_graph: false
     pg_min_keyframes: 3
+    # 动态点剔除的证据窗口 (experimental.dynamic_removal 开启时才有意义)
+    dynamic_ttl_frames: 600    # 被 free 证据删掉的叠加层体素保留为动态候选的帧数
+    dynamic_max_keys: 20000    # 动态候选上限 (超出直接清空重建, 防无界)
 
   # ---- 会话地图 / 锚质量 (B 阶段, 影子) ----
   # anchor 判据 = 收敛+采纳 + (有 Hessian 时)最小/最大特征值比 + 内点数下限
@@ -864,6 +893,35 @@ localization:
   # 设为 pcd/voxel 时, 支持 store 的配准器(pp_icp/p2p_icp)直接从 store 取近邻, 与存储解耦
   map_store: none
   map_store_leaf: 0.3
+
+  # ---- 实验特性 (默认全关; 独立组件 + 配置开关, 关闭时行为逐位不变) ----
+  experimental:
+    dynamic_removal:
+      enabled: false          # 打开后维护器才构建动态体素快照
+      shadow: true            # 只统计不删; 先 shadow 观察再切 false
+      apply_to_scan: true     # 匹配前剔除当前扫描里的动态点 (写图仍用原始扫描)
+      apply_to_target: false  # 预留
+      voxel: 0.3              # 与 maintainer.voxel 一致
+      max_removed_ratio: 0.6  # 单帧删除比例超此值 -> 判证据异常, 本帧不删
+      log_interval_s: 2.0     # [dynfilter] 统计日志节流
+
+    # 长走廊沿弱轴 landmark 跟踪 (纯内存, 无缓存文件; 连续跟踪, 不是重锚)
+    # 每帧从 1D 签名相关得到一个沿轴修正量, 只挪沿轴一维; 不 reset 先验/融合/子图。
+    corridor_landmark:
+      enabled: false
+      shadow: true            # 只统计不应用
+      gain: 0.35              # direct 模式每帧走误差比例; eskf 由协方差/σ 决定
+      max_step_m: 0.15        # 单帧沿轴修正上限
+      max_offset_m: 2.5       # 观测偏移超此值不采用 (那是重定位的活)
+      sigma_scale: 1.0
+      bin_m: 0.10             # 1D 签名 bin
+      window_m: 25.0          # 以当前位姿为中心的窗口 (单侧)
+      use_intensity: true     # 地图没有反射率时自动退回占用通道
+      intensity_weight: 0.4
+      search_radius_m: 3.0    # 沿轴搜索半径
+      min_score: 0.45         # 最低 ZNCC
+      min_margin: 0.12        # 主峰 - 次峰 (排除 ±0.5m)
+      min_overlap: 0.35
 
   # ---- 旧独立定位器 gicp_localization (modules.localization=gicp_localization 时) ----
   gicp_localization:
