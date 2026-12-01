@@ -10,6 +10,8 @@
 #include "algorithms/localization/matcher/gicp_matcher.h"
 #include "algorithms/localization/registration_metrics.h"
 #include "algorithms/map_store/map_store_factory.h"
+#include "algorithms/map_store/grid_map_io.h"
+#include "algorithms/grid_map/grid_map_factory.h"
 #include <unordered_map>
 
 
@@ -71,6 +73,14 @@ std::string workingMapPath(const std::string& map_path) {
         return map_path.substr(0, map_path.size() - suffix.size()) + work_suffix;
     }
     return map_path + work_suffix;
+}
+
+// 工作图栅格路径: 与点云同目录, <dir>/map.grid.pgm
+std::string workingGridPath(const std::string& map_path) {
+    std::string dir = ".";
+    const size_t slash = map_path.find_last_of("/");
+    if (slash != std::string::npos) dir = map_path.substr(0, slash);
+    return dir + "/map.grid.pgm";
 }
 
 // 简单体素降采样 (底图-only 覆盖率用): 与 matcher 的口径一致即可, 不必完全相同
@@ -159,6 +169,12 @@ bool LocalizationPipeline::init(const std::string& config_path) {
     m_working_map_save_min = getv<double>(pipe, "working_map_save_min", m_working_map_save_min);
     // 子图 → 底图 周期结算: 锚定持续 N 秒就把剩余关键帧并进账本 (0=关闭)
     m_session_flush_anchor_s = getv<double>(pipe, "session_flush_anchor_s", m_session_flush_anchor_s);
+    // 工作图栅格: 同一张地图的 2D 格式, 走同一次落盘
+    m_working_grid = getv<bool>(pipe, "working_grid", m_working_grid);
+    m_working_grid_gen = getv<std::string>(pipe, "working_grid_generator", m_working_grid_gen);
+    m_working_grid_res = getv<double>(pipe, "working_grid_resolution", m_working_grid_res);
+    m_working_grid_min_h = getv<double>(pipe, "working_grid_min_height", m_working_grid_min_h);
+    m_working_grid_max_h = getv<double>(pipe, "working_grid_max_height", m_working_grid_max_h);
     // 输出位姿限速 (安全防护): 超物理上限的位姿跳变按上限滑移, 不直通导航
     m_out_v_max  = getv<double>(pipe, "output_v_max", m_out_v_max);
     m_out_wz_max = getv<double>(pipe, "output_wz_max", m_out_wz_max);
@@ -1242,6 +1258,45 @@ void LocalizationPipeline::mapSaveWorker() {
                 }
                 ms_io = ms_between(t_io, clk::now());
                 ok = true;
+
+                // ---- 栅格 = 同一张地图的另一种格式 ----
+                // 与点云同一次落盘: 同一个快照、同一个目录、同一个时刻。
+                // 只取 w>0 的点 (判死/未确认的不进栅格) —— 这就是"统一模型"
+                // 带来的直接好处: 栅格不再需要自己一套叠加层/磁盘证据。
+                if (m_working_grid) {
+                    const auto t_grid = clk::now();
+                    try {
+                        GridMapConfig gc;
+                        gc.resolution = m_working_grid_res;
+                        gc.min_height = m_working_grid_min_h;
+                        gc.max_height = m_working_grid_max_h;
+                        auto gen = GridMapFactory::create(m_working_grid_gen);
+                        if (!gen) throw std::runtime_error("unknown grid generator: " + m_working_grid_gen);
+                        CloudType::Ptr gcloud(new CloudType());
+                        gcloud->reserve(base_snap->size());
+                        for (size_t i = 0; i < base_snap->size(); ++i) {
+                            if (!(base_snap->meta[i].w > 0.0f)) continue;
+                            gcloud->push_back(base_snap->points->points[i]);
+                        }
+                        gcloud->width = static_cast<uint32_t>(gcloud->size());
+                        gcloud->height = 1;
+                        GridInfo grid;
+                        if (!gen->build(gcloud, Eigen::Vector3d::Zero(), gc, grid))
+                            throw std::runtime_error("generator returned false");
+                        if (!GridMapIo::save(grid, workingGridPath(working_map)))
+                            throw std::runtime_error("write failed");
+                        ++m_grid_ok_n;
+                        std::cout << "[working_grid] saved: " << workingGridPath(working_map)
+                                  << " (" << grid.width << "x" << grid.height << " @"
+                                  << grid.resolution << "m; pts=" << gcloud->size()
+                                  << "; " << ms_between(t_grid, clk::now()) << " ms)" << std::endl;
+                    } catch (const std::exception& e) {
+                        ++m_grid_fail_n;
+                        { std::lock_guard<std::mutex> g(m_save_evt_mu); m_grid_last_err = e.what(); }
+                        std::cerr << "[working_grid] FAILED: " << e.what()
+                                  << " (点云已写成, 栅格留旧)" << std::endl;
+                    }
+                }
             } catch (const std::exception& e) {
                 err = e.what();
             } catch (...) {
@@ -5398,6 +5453,8 @@ std::string LocalizationPipeline::debugStatsJson() {
        << ",\"settle_anchored\":" << m_settle_kfs[1].load()
        << ",\"settle_session_end\":" << m_settle_kfs[2].load()
        << ",\"settle_map_switch\":" << m_settle_kfs[3].load()
+       << ",\"grid_ok\":" << m_grid_ok_n.load()
+       << ",\"grid_fail\":" << m_grid_fail_n.load()
        << ",\"save_err\":\"" << [this]{ std::lock_guard<std::mutex> g(m_save_evt_mu); return m_save_last_err; }() << "\"}"
        << ",\"mem\":{\"model\":{\"pts\":" << (m_model ? m_model->size() : 0)
        << ",\"meta_mb\":"

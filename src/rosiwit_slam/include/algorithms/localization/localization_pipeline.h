@@ -414,6 +414,19 @@ private:
     double m_working_map_save_min = 60.0;
     /// 子图 → 底图 周期结算 (秒): 位姿锚回底图后持续这么久就把剩余关键帧并进 w 账本。
     /// 0 = 关闭 (保持旧行为: 只有走出子图覆盖才结算)。
+    // ---- 工作图栅格 (2026-12-01) ----
+    // 2D 占据栅格不是"另一个子系统", 而是**同一张地图的另一种格式**:
+    // 从同一个 MapModel 导出 (只取 w>0 的点), 走同一次落盘事务,
+    // 存在同一个地图目录 (map.grid.pgm + map.grid.yaml),
+    // 用同一个版本号 (geo) 判断变化。
+    bool        m_working_grid = false;   // 默认关: 自更新不自动刷栅格 (\u6805格由显式操作\u51b3定)
+    std::string m_working_grid_gen = "height_projection";
+    double      m_working_grid_res = 0.05;
+    double      m_working_grid_min_h = 0.1;
+    double      m_working_grid_max_h = 2.0;
+    std::atomic<size_t> m_grid_ok_n{0};
+    std::atomic<size_t> m_grid_fail_n{0};
+    std::string m_grid_last_err;      // m_save_evt_mu 保护
     double m_session_flush_anchor_s = 0.0;
     double m_anchor_since_s = -1.0;       // 连续锚定的起始时刻 (-1 = 未锚定)
     std::atomic<size_t> m_flush_kfs_n{0}; // 已并回账本的关键帧数 (诊断)

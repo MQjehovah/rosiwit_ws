@@ -317,6 +317,17 @@ localization:
     #   永远不结算 (AO7 实测跑 21h, cells/dead_base/model.pts 全没变, 失电即丢)。
     #   0 = 关闭 (旧行为)。
     session_flush_anchor_s: 30
+    # ---- 工作图 2D 栅格 (同一张地图的另一种格式) ----
+    # 与点云同一次落盘、同一个目录 (<dir>/map.grid.pgm + map.grid.yaml, map_server 兼容)、
+    # 同一个版本号 (geo)。只把 w>0 的点投进栅格: 判死/未确认结构不进导航栅格。
+    # 栅格生成失败不影响点云落盘 (点云先写, 栅格是派生)。
+    # ★默认关: 地图自更新**不**自动改栅格。栅格什么时候变由显式操作决定
+    #   (建图保存 / repair_map_grid / 导航侧), 避免"跑一圈回来导航地图悄悄变了"。
+    working_grid: false
+    working_grid_generator: height_projection   # 建图侧同名策略 (grid_map_factory)
+    working_grid_resolution: 0.05
+    working_grid_min_height: 0.1                # 地面以上 (m)
+    working_grid_max_height: 2.0
     # ---- 输出位姿限速 (安全): 匹配振荡导致的位姿跳变按上限滑移, 不直通导航 ----
     output_v_max: 2.0           # m/s
     output_wz_max: 1.6          # rad/s (≈91°/s)
