@@ -95,6 +95,19 @@ void Ros1SlamInterface::startPub() {
     // overlay_map (统一工作图): 首次进定位模式立即发; 之后限频 60s 重发。
     // 2026-11-30: 不再只依赖 revision 变化 —— 自更新 shadow / 静态环境时 revision
     // 不变, latched 首帧一旦错过 (晚订阅/丢帧) 这个话题就永远没数据。
+    // 2026-12-01 诊断: 调试发布一直没触发, 把闸门三项打出来 (限频 10s)。
+    {
+        static double gate_last = 0.0;
+        const double t = ros::WallTime::now().toSec();
+        if (t - gate_last >= 10.0) {
+            gate_last = t;
+            std::cerr << "[overlay_gate] dbg=" << (debug_publish_ ? 1 : 0)
+                      << " mode=" << static_cast<int>(mode)
+                      << " subs=" << overlay_map_puber_.getNumSubscribers()
+                      << " since_pub=" << (t - overlay_map_last_pub_wall_.load())
+                      << std::endl;
+        }
+    }
     if (debug_publish_ && mode == SlamMode::LOCALIZATION &&
         overlay_map_puber_.getNumSubscribers() > 0) {
         const double now_wall = ros::WallTime::now().toSec();

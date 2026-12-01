@@ -53,7 +53,15 @@ void Ros1SlamInterface::scheduleGlobalMapJob() {
 }
 
 void Ros1SlamInterface::scheduleOverlayMapJob() {
-    if (overlay_map_job_busy_.exchange(true)) return;
+    if (overlay_map_job_busy_.exchange(true)) {
+        static double busy_last = 0.0;
+        const double t = ros::WallTime::now().toSec();
+        if (t - busy_last >= 10.0) {
+            busy_last = t;
+            std::cerr << "[overlay_map] job busy, skipped" << std::endl;
+        }
+        return;
+    }
     aux_jobs_.submit(engine_, "pool", "overlay_map_pub",
         [this] { buildOverlayMapMessage(); },
         [this] { overlay_map_job_busy_.store(false); });
