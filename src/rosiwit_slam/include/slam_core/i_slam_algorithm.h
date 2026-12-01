@@ -5,6 +5,7 @@
 #include <vector>
 #include "slam_core/slam_types.h"
 #include "slam_core/map_data.h"
+#include "slam_core/map_merge.h"
 #include "slam_core/i_localization.h"
 #include <cstdint>
 
@@ -122,6 +123,20 @@ public:
     /// 旧 xz_3d_slam 每次进建图都会 DELETE_PTR(mapping_ptr_) 重建实例; 我们是单核心实例,
     /// 只能用显式重建达到同样效果。默认不支持。
     virtual bool resetForNewMapping(const std::string& /*config_path*/) { return false; }
+
+    // ---- 扩展建图 (App update_map_operation), 对齐厂商 expandMap ----
+    /// 以旧图为先验开一轮建图会话: 重建模块 + 记住旧图/初始位姿, 新会话在自身坐标系
+    /// 建图, 输出与保存时按 init_pose (map <- 会话) 叠加。prior_grid 为旧图 2D 栅格
+    /// (可为空), 保存时用它补回旧区域的 free space。默认不支持。
+    virtual bool beginExtendMapping(const MapData& /*prior*/, const GridInfo& /*prior_grid*/,
+                                    const PoseStamped& /*init_pose*/,
+                                    const std::string& /*config_path*/) {
+        return false;
+    }
+    /// 保存前把会话结果与旧图合并 (点云/观测写回核心地图, 关键帧供导出)。默认不支持。
+    virtual bool finalizeExtendMapping(MapMergeStats& /*out*/) { return false; }
+    /// 当前是否处于扩展建图会话中。
+    virtual bool isExtending() const { return false; }
     /// 有界等待后台线程退出 (进程退出前调用)。
     /// 后端的线程是"放弃(detach)"语义 —— 只持有 shared 状态, 对象析构安全, 但进程
     /// 退出时它们可能还在跑 (例如卡在一次 Ceres 优化里)。退出前给一个上限等一等,

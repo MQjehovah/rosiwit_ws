@@ -1,6 +1,7 @@
 #pragma once
 #include "slam_core/slam_types.h"
 #include "slam_core/pipeline_types.h"
+#include "slam_core/i_grid_map_generator.h"
 #include <vector>
 #include <cstdint>
 
@@ -37,6 +38,20 @@ public:
     /// [可选] 导出全量建图数据 (逐帧观测 origin+cloud + 全局点云 + meta),
     /// 供离线重新生成 pcd/pgm/xzmap, 不需要重跑建图.
     virtual bool dumpMapData(const std::string& /*dir*/) { return false; }
+
+    // ---- 扩展建图 (App 的 update_map_operation) ----
+    /// 逐帧观测快照 (射线证据); 合并旧图/新会话时需要连同观测一起搬.
+    virtual bool getObservations(std::vector<Observation>& /*out*/) { return false; }
+    /// 用合并后的点云+观测替换当前地图 (关键帧由调用方另行合并).
+    virtual bool replaceMap(const CloudType::Ptr& /*cloud*/,
+                            const std::vector<Observation>& /*obs*/) { return false; }
+    /// 用给定点云生成栅格 (不改内部状态): 扩图预览时点云已变换到旧图坐标系.
+    virtual bool generateGridFromCloud(const CloudType::Ptr& /*cloud*/, double /*resolution*/,
+                                       GridInfo& /*out*/, bool /*final_quality*/ = false) {
+        return false;
+    }
+    /// 旧图 2D 栅格: 扩展建图出栅格时用它补回旧区域 (射线证据只覆盖新会话)。
+    virtual bool setPriorGrid(const GridInfo& /*grid*/) { return false; }
 };
 
 } // namespace rosiwit_slam

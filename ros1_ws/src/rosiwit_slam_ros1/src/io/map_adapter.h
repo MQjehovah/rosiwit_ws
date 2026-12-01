@@ -11,7 +11,10 @@ namespace map_adapter {
 /// 读写互斥: 载图 (切图后台任务, 大图可达 25s) 与存图 (服务线程) 不能同时进行,
 /// 否则会出现"读到写了一半的 xzmap"。载图阻塞等待, 存图最多等 wait_ms,
 /// 超时返回 false 让上层报 MAP_BUSY, 而不是把 App 的服务调用挂死。
-bool loadMapData(const std::string& path, rosiwit_slam::MapData& out);
+bool loadMapData(const std::string& path, rosiwit_slam::MapData& out,
+                 bool keep_keyframe_clouds = false);
+// keep_keyframe_clouds=true: 保留每个关键帧的点云 (扩展建图保存时需要把旧关键帧
+// 原样写回 xzmap; 定位/切图不需要, 默认丢点云省内存)。
 
 /// 整段地图写盘的互斥护栏 (xzmap + pgm/yaml + 缩略图 全部包住)。
 /// 与 loadMapData / saveMapData 用的是同一把**递归**锁, 所以内部嵌套加锁是安全的;

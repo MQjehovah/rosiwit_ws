@@ -51,6 +51,19 @@ bool lockExcl(std::timed_mutex& mu, int wait_ms, const char* what)
     ROS_WARN("[slam_algo] core busy, '%s' skipped (structural op in progress)", what);
     return false;
 }
+
+/// core_mu_ 是**无超时**的互斥锁 (热路径只短暂持有, 但长操作占着它时原来的
+/// lock_guard 会让调用线程无限等待)。结构操作一律有界获取, 拿不到就明确失败。
+bool lockCore(std::mutex& mu, int wait_ms)
+{
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(wait_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (mu.try_lock()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return mu.try_lock();
+}
 }  // namespace
 
 bool SlamAlgorithm::runOnLane(
@@ -301,6 +314,45 @@ double SlamAlgorithm::getMatchingDegree() const {
     return algo_raw_ ? algo_raw_->getMatchingDegree() : 0.0;
 }
 
+bool SlamAlgorithm::beginExtendMap(const MapData& prior, const GridInfo& prior_grid,
+                                   const geometry_msgs::PoseWithCovarianceStamped& app_pose) {
+    // App 给的是 base_footprint 位姿; 核心会话原点在 body(雷达/IMU), 先换算。
+    PoseStamped init;
+    toCoreBodyPose(app_pose, /*zero_if_insane=*/true, /*force_z_zero=*/true, init);
+
+    if (!lockExcl(core_excl_mu_, 5000, "beginExtendMap")) return false;
+    std::lock_guard<std::timed_mutex> excl(core_excl_mu_, std::adopt_lock);
+    if (!lockCore(core_mu_, 3000)) {
+        std::cout << "[slam_algo] beginExtendMap: core_mu_ busy > 3s -> fail" << std::endl;
+        return false;
+    }
+    std::lock_guard<std::mutex> core_lk(core_mu_, std::adopt_lock);
+    if (!algo_raw_) return false;
+    ++core_generation_;   // 让"解析中"的地图装载作废
+    {
+        std::lock_guard<std::mutex> lk(out_mutex_);
+        latest_ = SlamOutput();
+        have_output_ = false;
+    }
+    const bool ok = algo_raw_->beginExtendMapping(prior, prior_grid, init, config_path_);
+    if (ok && mount_valid_) applyMountToCore();
+    std::cout << "[slam_algo] beginExtendMap -> " << (ok ? "ok" : "failed")
+              << " (init " << init.trans.x() << ", " << init.trans.y() << ")" << std::endl;
+    return ok;
+}
+
+bool SlamAlgorithm::finalizeExtendMap(rosiwit_slam::MapMergeStats& out) {
+    // 合并是"整图结构操作" (点云/关键帧重排 + 栅格作废), 与存图同一把结构锁。
+    std::lock_guard<std::timed_mutex> excl(core_excl_mu_);
+    std::lock_guard<std::mutex> core_lk(core_mu_);
+    return algo_raw_ && algo_raw_->finalizeExtendMapping(out);
+}
+
+bool SlamAlgorithm::isExtending() const {
+    std::lock_guard<std::mutex> core_lk(core_mu_);
+    return algo_raw_ && algo_raw_->isExtending();
+}
+
 bool SlamAlgorithm::resetCore() {
     // 重建会替换核心内部对象: 必须与"装载地图/导出整图"互斥。
     // 200ms 拿不到就明确失败 (调用方是 ROS 服务线程, 不能在这里挂住 spinner)。
@@ -309,17 +361,7 @@ bool SlamAlgorithm::resetCore() {
     // core_mu_ 是**无超时**的互斥锁: 热路径只短暂持有, 但一旦有长操作占着它,
     // 原来的 lock_guard 会让调用线程无限等待 (设备上 /slam/mode_switch 卡死数分钟)。
     // 这里改成有界获取: 2s 拿不到就明确失败, 由调用方回报失败给 App。
-    bool core_locked = false;
-    {
-        const auto deadline =
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
-        while (!core_locked && std::chrono::steady_clock::now() < deadline) {
-            core_locked = core_mu_.try_lock();
-            if (!core_locked) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            }
-        }
-    }
+    const bool core_locked = lockCore(core_mu_, 2000);
     if (!core_locked) {
         std::cout << "[slam_algo] resetCore: core_mu_ busy > 2s -> fail (不挂住调用线程)"
                   << std::endl;

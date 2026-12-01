@@ -184,6 +184,17 @@ public:
     bool loadCoreMap(const std::string& path);
     /// 多会话地图融合 (会重建栅格, 秒级)
     bool appendCoreMap(const std::string& path);
+
+    // ---- 扩展建图 (App update_map_operation, 对齐厂商 expandMap) ----
+    /// 以旧图为先验开一轮建图会话: 重建核心模块 + 记住旧图/初始位姿 (App 给的是
+    /// base_footprint 位姿, 这里换算成核心 body), 核心切到 mapping。prior_grid 可为空。
+    bool beginExtendMap(const rosiwit_slam::MapData& prior,
+                        const rosiwit_slam::GridInfo& prior_grid,
+                        const geometry_msgs::PoseWithCovarianceStamped& app_pose);
+    /// 保存前把会话结果与旧图合并 (核心地图被替换成合并图)。幂等。
+    bool finalizeExtendMap(rosiwit_slam::MapMergeStats& out);
+    /// 当前核心是否处于扩展建图会话中。
+    bool isExtending() const;
     /// 飞行记录仪手动落盘; 返回文件路径(空=无数据) —— /slam/dump_recorder 服务用
     std::string dumpFlightRecorder(const std::string& reason);
     bool getGridInfo(rosiwit_slam::GridInfo& out) const;
@@ -283,6 +294,13 @@ private:
     };
 
     static double getSec(const ros::Time& t) { return t.toSec(); }
+
+    /// App/服务下发的初始位姿 (base_footprint) -> 核心 body(雷达/IMU) 位姿。
+    /// applyInitPose 与 beginExtendMap 共用这一份换算 (insane 归零/缺省位姿/z 归零
+    /// 与 base_footprint -> lidar 安装变换)。
+    bool toCoreBodyPose(const geometry_msgs::PoseWithCovarianceStamped& in,
+                        bool zero_if_insane, bool force_z_zero,
+                        rosiwit_slam::PoseStamped& out);
 
     /// 与重构前逐字一致: 抽稀 + 去 NaN + 距离裁剪
     /// scan_period_ms > 0 且点云没有逐点 timestamp 字段时, 按方位角推导逐点时间 (去畸变用)

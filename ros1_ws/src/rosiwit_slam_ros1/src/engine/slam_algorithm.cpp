@@ -170,6 +170,14 @@ void SlamAlgorithm::applyInitPose(const geometry_msgs::PoseWithCovarianceStamped
     if (!algo_raw_) return;
     // 只有"坐标系真的换了"才计数; 内部 2D 小纠偏 (0.1~0.3m) 不算跳变
     if (count_as_jump) { ++pose_jump_seq_; }
+    PoseStamped p;
+    toCoreBodyPose(in, zero_if_insane, force_z_zero, p);
+    algo_raw_->setInitPose(p);
+}
+
+bool SlamAlgorithm::toCoreBodyPose(const geometry_msgs::PoseWithCovarianceStamped& in,
+                                   bool zero_if_insane, bool force_z_zero,
+                                   rosiwit_slam::PoseStamped& p) {
     double x = in.pose.pose.position.x;
     double y = in.pose.pose.position.y;
     double z = in.pose.pose.position.z;
@@ -182,52 +190,44 @@ void SlamAlgorithm::applyInitPose(const geometry_msgs::PoseWithCovarianceStamped
     // 而是"没有设置"的占位值；此时由系统补核心 map/IMU 零点，直接 setInitPose，
     // 不能做 base_link -> IMU 换算（否则会从 yaw=90° 开始，正好偏离地图零点 90°）。
     const bool default_map_pose = (q.norm() < 0.5);
+
+    p = PoseStamped();
+    p.time = in.header.stamp.toSec();
     if (default_map_pose) {
         std::cout << "[slam_algo] no initial pose -> core map/IMU identity 0,0,0"
                   << std::endl;
-        x = 0.0;
-        y = 0.0;
-        z = 0.0;
-        q = Eigen::Quaterniond::Identity();
+        return true;
     }
     q.normalize();
-
-    PoseStamped p;
     p.trans = V3D(x, y, z);
     p.rot = q.toRotationMatrix();
-    p.time = in.header.stamp.toSec();
 
     // 有效初始位姿来自 App，语义为 base_link；核心吃 IMU body 位姿。
-    // 缺省 map/IMU zero 位姿已经在上面的分支直通，不能再次叠加安装角。
-    if (default_map_pose) {
-        if (force_z_zero) p.trans.z() = 0.0;
+    // 车底贴地: App/服务给的 z 是"车体底面"(z=0 = 地面), 核心位姿是雷达系,
+    // 两者只差一个**安装高度**。高度值从 TF(base_footprint <- lidar) 取 ——
+    // 不写死常量(不同机型安装高度不同), 也不调用 computeBaseFrames()
+    // (那个调用会把 base_lidar/base_imu 激活, 连带开启 self_filter 与位姿换算,
+    //  等于把 39deg/90deg 安装外参整套打开; 2026-11-22 实机就是这样出错的)。
+    // 车底贴地 + 坐标系换算: App 给的位姿是 base_footprint(车底, z=0=地面),
+    // 核心位姿是雷达系; 用 T_base_footprint<-lidar(TF) 做一次完整换算
+    // (旋转+平移), 与输出侧的 composeRightInv 严格互逆, 不写死任何常量。
+    const RigidTransform base = baseFootprintLidar();
+    if (base.valid) {
+        const double z_b = p.trans.z();
+        const double yaw_b = std::atan2(p.rot(1, 0), p.rot(0, 0)) * 180 / M_PI;
+        p = composeRight(p, base);
+        const double yaw_a = std::atan2(p.rot(1, 0), p.rot(0, 0)) * 180 / M_PI;
+        char b[224];
+        std::snprintf(b, sizeof(b),
+                      "[slam_algo] init pose footprint->lidar: z %.3f->%.3f (+%.3f) "
+                      "yaw %.1f->%.1f",
+                      z_b, p.trans.z(), base.t.z(), yaw_b, yaw_a);
+        std::cout << b << std::endl;
     } else {
-        // 车底贴地: App/服务给的 z 是"车体底面"(z=0 = 地面), 核心位姿是雷达系,
-        // 两者只差一个**安装高度**。高度值从 TF(base_footprint <- lidar) 取 ——
-        // 不写死常量(不同机型安装高度不同), 也不调用 computeBaseFrames()
-        // (那个调用会把 base_lidar/base_imu 激活, 连带开启 self_filter 与位姿换算,
-        //  等于把 39deg/90deg 安装外参整套打开; 2026-11-22 实机就是这样出错的)。
-        // 车底贴地 + 坐标系换算: App 给的位姿是 base_footprint(车底, z=0=地面),
-        // 核心位姿是雷达系; 用 T_base_footprint<-lidar(TF) 做一次完整换算
-        // (旋转+平移), 与输出侧的 composeRightInv 严格互逆, 不写死任何常量。
-        const RigidTransform base = baseFootprintLidar();
-        if (base.valid) {
-            const double z_b = p.trans.z();
-            const double yaw_b = std::atan2(p.rot(1, 0), p.rot(0, 0)) * 180 / M_PI;
-            p = composeRight(p, base);
-            const double yaw_a = std::atan2(p.rot(1, 0), p.rot(0, 0)) * 180 / M_PI;
-            char b[224];
-            std::snprintf(b, sizeof(b),
-                          "[slam_algo] init pose footprint->lidar: z %.3f->%.3f (+%.3f) "
-                          "yaw %.1f->%.1f",
-                          z_b, p.trans.z(), base.t.z(), yaw_b, yaw_a);
-            std::cout << b << std::endl;
-        } else {
-            ROS_WARN_STREAM("[slam_algo] TF base_footprint <- lidar unavailable; "
-                            "init pose left as given");
-        }
+        ROS_WARN_STREAM("[slam_algo] TF base_footprint <- lidar unavailable; "
+                        "init pose left as given");
     }
-    algo_raw_->setInitPose(p);
+    return true;
 }
 
 

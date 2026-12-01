@@ -29,6 +29,17 @@ public:
     void onBackendOptimized(const std::vector<PoseStamped>& corrected) override;
     bool getCorrectionAnchor(PoseStamped& out) override;
 
+    /// 用给定点云生成 2D 栅格 (扩展建图: 合并后的点云, 坐标系已变换到旧图),
+    /// 不写内部缓存/不改全局图。final_quality=false 用实时 /map 的后处理参数。
+    bool generateGridFromCloud(const CloudType::Ptr& cloud, double resolution, GridInfo& out,
+                               bool final_quality = false) override;
+    /// 逐帧观测快照 (扩展建图合并时搬走).
+    bool getObservations(std::vector<Observation>& out) override;
+    /// 用合并后的点云+观测替换地图 (会话已结束: 清 submaps 并停止后端重建).
+    bool replaceMap(const CloudType::Ptr& cloud, const std::vector<Observation>& obs) override;
+    /// 旧图 2D 栅格 (扩图出栅格时补回旧区域 free space).
+    bool setPriorGrid(const GridInfo& grid) override;
+
     // 2D 占据栅格地图 (IMapManager 接口覆写)
     bool generateGridMap(double resolution = 0.05) override;
     bool saveGridMap(const std::string& pgm_path, const std::string& yaml_path,
@@ -61,6 +72,16 @@ private:
     double m_grid_ox = 0, m_grid_oy = 0;
 
     std::vector<Submap> submaps_;        // addSubMap 顺序保存的关键帧(原始位姿)
+    // 扩展建图存图后: 地图已被合并图替换 (旧图坐标系), 本会话的帧不能再并入,
+    // 否则新旧坐标系混进一张图。下一次 resetForNewMapping 会换新实例, 标志自然复位。
+    bool final_map_locked_ = false;
+    // 扩展建图: 旧图 2D 栅格。射线证据只有本会话的帧, 出栅格时先用新结果,
+    // 新图 unknown 的格子用旧图补 (否则旧区域的 free space 会变成 unknown,
+    // nav 把 unknown 当障碍, 扩完图旧区域就走不了了)。
+    GridInfo m_prior_grid_;
+    bool m_has_prior_grid_ = false;
+    /// 把旧图栅格叠到 info 上 (只填空 unknown 格)。
+    void overlayPriorGrid(GridInfo& info);
     // 长时建图内存上限: 每个关键帧点云都留在 submaps_ 供后端重建, 45min/2km 路线会
     // 线性涨到数 GB. 超过上限后丢最旧关键帧; 一旦截断, 后端重建只覆盖最近窗口,
     // 为安全起见 onBackendOptimized 直接跳过重建 (保留增量 global_map_).

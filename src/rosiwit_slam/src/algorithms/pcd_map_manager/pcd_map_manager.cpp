@@ -33,6 +33,7 @@ inline void createDirectoriesPortable(const std::string& path) {
 } // namespace
 
 #include "slam_core/voxel_downsample.h"
+#include "slam_core/grid_merge.h"
 #include <unordered_set>
 #include <pcl/io/pcd_io.h>
 #include <pcl/filters/voxel_grid.h>
@@ -500,6 +501,7 @@ bool PcdMapManager::getGlobalMap(PointVec& out) {
 
 bool PcdMapManager::addSubMap(const KeyFrame& kf) {
     if (!kf.cloud || kf.cloud->empty()) return false;
+    if (final_map_locked_) return false;   // 合并图已锁定 (扩展建图存图后)
 
     // PCL 的宽高契约: width*height == points.size().
     // 关键帧点云多是 push_back 拼出来的 (width/height 还是 0), 而
@@ -550,6 +552,7 @@ bool PcdMapManager::addSubMap(const KeyFrame& kf) {
 
 void PcdMapManager::onBackendOptimized(const std::vector<PoseStamped>& corrected) {
     if (corrected.empty()) return;
+    if (final_map_locked_) return;   // 合并图已锁定 (扩展建图存图后)
 
     std::lock_guard<std::mutex> lock(m_mutex_);
     if (submaps_.empty()) return;
@@ -725,6 +728,7 @@ bool PcdMapManager::generateGridMap(double resolution) {
     post.resolution = info.resolution;
     post.point_spacing = save_voxel;
     applyGridPostProcess(info, post);
+    overlayPriorGrid(info);   // 扩展建图: 旧区域 free space 用旧图补
 
     {
         std::lock_guard<std::mutex> lock(m_mutex_);
@@ -803,6 +807,102 @@ bool PcdMapManager::saveGridMap(const std::string& pgm_path, const std::string& 
     std::cout << "[PcdMapManager] Grid map saved (" << gen->name() << "): " << pgm_path
               << " (" << info.width << "x" << info.height << ")" << std::endl;
     return true;
+}
+
+bool PcdMapManager::generateGridFromCloud(const CloudType::Ptr& cloud, double resolution,
+                                          GridInfo& out, bool final_quality) {
+    if (!cloud || cloud->empty()) return false;
+    GridMapConfig cfg;
+    GridPostConfig post;
+    std::string gen_name;
+    double save_voxel = 0.3;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex_);
+        cfg = grid_cfg_;
+        post = final_quality ? grid_post_cfg_ : grid_realtime_post_cfg_;
+        gen_name = grid_gen_name_;
+        save_voxel = save_voxel_;
+    }
+    auto gen = GridMapFactory::create(gen_name);
+    if (!gen) gen = GridMapFactory::create("height_projection");
+    if (!gen) return false;
+
+    cfg.resolution = resolution;
+    cfg.point_spacing = save_voxel;
+    if (!gen->build(cloud, Eigen::Vector3d::Zero(), cfg, out)) return false;
+    post.resolution = out.resolution;
+    post.point_spacing = save_voxel;
+    applyGridPostProcess(out, post);
+    overlayPriorGrid(out);   // 旧图覆盖到的区域补回 free space
+    return out.width > 0 && out.height > 0;
+}
+
+bool PcdMapManager::getObservations(std::vector<Observation>& out) {
+    std::lock_guard<std::mutex> lock(m_mutex_);
+    out = observations_;
+    return !out.empty();
+}
+
+bool PcdMapManager::replaceMap(const CloudType::Ptr& cloud,
+                               const std::vector<Observation>& obs) {
+    if (!cloud || cloud->empty()) return false;
+    double voxel = 0.3;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex_);
+        voxel = std::max(0.02, save_voxel_);
+        // 会话已结束: 不能再让 addSubMap 往合并图上叠新帧, 也不能让后端用
+        // 本会话的 submaps 重建 (那会把旧图整块丢掉)。
+        final_map_locked_ = true;
+        submaps_.clear();
+        submaps_truncated_ = true;
+        m_frontier_anchor_ = PoseStamped();
+        observations_ = obs;
+        observations_truncated_ = false;
+    }
+    CloudType::Ptr filtered(new CloudType());
+    voxelDownsampleXYZI(*cloud, voxel, *filtered);
+    {
+        std::lock_guard<std::mutex> lock(m_mutex_);
+        global_map_ = filtered;
+        rebuildVoxels(voxel);
+        trimObservations();
+        m_grid_w = 0;          // 栅格缓存作废, 下次按合并图重建
+        m_grid_h = 0;
+        ++m_revision_;
+    }
+    std::cout << "[PcdMapManager] replaceMap: " << cloud->size() << " -> "
+              << filtered->size() << " pts, obs=" << obs.size() << std::endl;
+    return true;
+}
+
+bool PcdMapManager::setPriorGrid(const GridInfo& grid) {
+    if (grid.data.empty() || grid.width <= 0 || grid.height <= 0 || grid.resolution <= 0.0) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_mutex_);
+        m_prior_grid_ = grid;
+        m_has_prior_grid_ = true;
+        m_grid_w = 0;   // 栅格缓存作废 (下次重建会叠上旧图)
+        m_grid_h = 0;
+        ++m_revision_;
+    }
+    std::cout << "[PcdMapManager] prior grid set: " << grid.width << "x" << grid.height
+              << " res=" << grid.resolution << std::endl;
+    return true;
+}
+
+void PcdMapManager::overlayPriorGrid(GridInfo& info) {
+    GridInfo prior;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex_);
+        if (!m_has_prior_grid_ || m_prior_grid_.data.empty()) return;
+        prior = m_prior_grid_;
+    }
+    const size_t copied = rosiwit_slam::overlayGrid(info, prior);
+    if (copied) {
+        std::cout << "[PcdMapManager] prior grid overlaid: " << copied << " cells" << std::endl;
+    }
 }
 
 bool PcdMapManager::loadGridMap(const std::string& pgm_path, const std::string& yaml_path) {

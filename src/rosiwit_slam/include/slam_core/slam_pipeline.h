@@ -126,6 +126,17 @@ public:
     void cancelMapLoad() override;
     bool appendMap(const std::string& path) override;
     bool resetForNewMapping(const std::string& config_path) override;
+
+    // ---- 扩展建图 (App update_map_operation) ----
+    /// 以旧图为先验开一轮建图会话。新会话在自身坐标系建图 (前端无初始位姿接口),
+    /// 对外输出与保存时按 init_pose (map <- 会话) 叠加。prior_grid 可为空。
+    bool beginExtendMapping(const MapData& prior, const GridInfo& prior_grid,
+                            const PoseStamped& init_pose,
+                            const std::string& config_path) override;
+    /// 保存前把会话结果与旧图合并: 点云/观测写回 map_manager (栅格随之重建),
+    /// 关键帧缓存给 exportMapData。幂等。
+    bool finalizeExtendMapping(MapMergeStats& out) override;
+    bool isExtending() const override { return m_extending.load(); }
     bool saveGridMap(const std::string& pgm_path, const std::string& yaml_path, double resolution) override;
     bool dumpMapData(const std::string& dir) override;
     /// 与 saveGridMap 同一条生成路径 (逐帧观测 + 地面处理), 结果给实时 /map 用。
@@ -243,6 +254,24 @@ private:
     static constexpr double kRgbMapLeaf = 0.1;                 // 存盘/发布体素尺寸
     std::atomic<PipelineMode> m_mode{PipelineMode::IDLE};
     std::atomic<bool> m_localization_map_loaded{false};
+
+    // ---- 扩展建图 (App update_map_operation) ----
+    // 新会话在自身坐标系建图; m_extend_init = map <- 会话 的初始位姿。
+    // 输出位姿/点云与 /global_map、实时 /map 都按它叠加, 保存时合并点云/关键帧。
+    std::mutex m_extend_mu;
+    std::atomic<bool> m_extending{false};
+    bool m_extend_finalized = false;          // finalize 已执行 (幂等)
+    PoseStamped m_extend_init;
+    MapData m_extend_prior;                   // 旧图 (点云/关键帧/观测)
+    CloudType::Ptr m_extend_prior_cloud;      // 旧图点云缓存 (避免每次发布都 exportCloud)
+    std::vector<KeyFrame> m_extend_merged_kfs;  // finalize 后的导出关键帧
+    MapMergeStats m_extend_stats;
+    /// 取一份 (init, 是否已 finalize) 快照; 未在扩图时返回 false。
+    bool extendState(PoseStamped& init, bool& finalized);
+    /// 旧图点云 + 变换到旧图坐标系的会话点云 (实时预览用; 未 finalize 时)。
+    bool buildExtendedPreviewCloud(CloudType::Ptr& out);
+    /// 清掉扩展建图状态 (退出/重新开始扩图/普通建图)。
+    void clearExtendState();
     /// 上次触发后端的 m_frame_count (防止"计数停在 50 的倍数"时每帧都优化)
     size_t m_last_optimize_kf_ = 0;
 

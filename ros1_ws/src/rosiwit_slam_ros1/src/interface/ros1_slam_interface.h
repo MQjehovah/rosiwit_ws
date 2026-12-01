@@ -248,6 +248,10 @@ private:
                          xzrobot_ros_dependency::CommonBoolService::Response& res);
     bool handleExpandMap(xzrobot_ros_dependency::UpdateMap::Request& req,
                          xzrobot_ros_dependency::UpdateMap::Response& res);
+    /// 扩展建图主体 (跑在控制线程上): 载旧图 -> 开扩图会话 -> 切建图。
+    bool doExpandMap(const std::string& base,
+                     const geometry_msgs::PoseWithCovarianceStamped& init_pose,
+                     std::string& err);
 
     /// 把 initial_pose 转成核心的 PoseStamped 并 setInitPose。    /// `zero_if_insane`: /switch_map 才有的 "|x| 或 |y| > 1e4 则全零" 逻辑
     /// (legacy.cpp 里只有换图那条路有; /relocation 没有)。两条路都 **z 强制 0**。
@@ -262,6 +266,9 @@ private:
     /// 在上一轮的旧图上做配准 -> 地图越跑越糊。`reset_on_mode_switch:=false` 仅用于 A/B。
     /// 返回 false 表示"核心没重建成功": 调用方必须把服务结果置 0, 不能对外报成功。
     bool resetCoreAndCaches();
+    /// 只清本层缓存 (实时栅格/静态图/位姿/latch), 不动核心。
+    /// resetCoreAndCaches 与扩图开始 (核心已由 beginExtendMap 重建过) 共用。
+    void clearRuntimeCaches();
     /// 模式切换的执行体 (在 disk_write lane 上跑, 不再占用 ROS 服务线程)
     bool applyModeSwitch(int mode);
 
@@ -490,6 +497,8 @@ private:
     // 不再自己 std::async —— 线程由组装根持有。
     // 在途计数用于析构等待: 任务体捕获了 this, 绝不能析构后还在跑。
     std::atomic<bool> map_switch_busy_{false};
+    /// 扩展建图会话中 (App 的 update_map_operation 之后, 直到切走模式/存图完成)。
+    std::atomic<bool> extending_{false};
 
     /// 切图任务收尾 (在途计数--, 归零时唤醒析构)。任务体与提交失败路径都要调。
 

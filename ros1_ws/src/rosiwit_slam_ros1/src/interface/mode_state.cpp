@@ -85,6 +85,23 @@ bool Ros1SlamInterface::setModeFromConfig(SlamMode m, int wait_ms) {
     return core_ok;
 }
 
+bool Ros1SlamInterface::clearRuntimeCaches() {
+    // 只清**本层**缓存: 实时栅格/静态图/位姿/latch 掩码。
+    realtime_grid_.clear();
+    clearStaticMap();
+    realtime_grid_map_area_ = 0.0;
+    {
+        // 与 tick 线程(publishMappingPose) / 存图服务(currentPoseSnapshot) 共用
+        std::lock_guard<std::mutex> lk(pose_mu_);
+        curr_pose_ = Xz3dPose();
+    }
+    // 这些字段归 slam_pub 线程写 (见 kPubReset*): 这里只置复位掩码,
+    // 避免服务/lane 线程与 50Hz 发布线程同时写同一批时间戳与状态位。
+    requestPublishReset(kPubResetPoseLatch | kPubResetPath | kPubResetLocStatus |
+                        kPubResetInfoThrottle | kPubResetDebugFlags);
+    return true;
+}
+
 bool Ros1SlamInterface::resetCoreAndCaches() {
     // **默认开启** (与旧实现语义一致): 旧 xz_3d_slam 每次切建图都 DELETE_PTR(mapping_ptr_)
     // 再 new, 所以上一轮绝不残留。我们单实例, 只能显式重建内部模块达到同样效果。
@@ -109,19 +126,9 @@ bool Ros1SlamInterface::resetCoreAndCaches() {
         std::cout << "[ros1_slam] resetCore FAILED (core busy / unsupported) -> 保留旧 mode, "
                      "不要把本次模式切换报成成功" << std::endl;
     }
-    // 本层缓存一并复位 (见头文件注释)
-    realtime_grid_.clear();
-    clearStaticMap();
-    realtime_grid_map_area_ = 0.0;
-    {
-        // 与 tick 线程(publishMappingPose) / 存图服务(currentPoseSnapshot) 共用
-        std::lock_guard<std::mutex> lk(pose_mu_);
-        curr_pose_ = Xz3dPose();
-    }
-    // 这些字段归 slam_pub 线程写 (见 kPubReset*): 这里只置复位掩码,
-    // 避免服务/lane 线程与 50Hz 发布线程同时写同一批时间戳与状态位。
-    requestPublishReset(kPubResetPoseLatch | kPubResetPath | kPubResetLocStatus |
-                        kPubResetInfoThrottle | kPubResetDebugFlags);
+    // 普通建图/切图都会重建核心 -> 扩展建图会话结束
+    extending_.store(false);
+    clearRuntimeCaches();
     std::cout << "[ros1_slam] core rebuilt + local caches cleared" << std::endl;
     // 之前这里缺少 return: 函数声明为 bool, 默认 reset_on_mode_switch_=true 时
     // 走到末尾是**未定义返回值** -> handleModeSwitch 把成功当失败, 服务回调返回 false,

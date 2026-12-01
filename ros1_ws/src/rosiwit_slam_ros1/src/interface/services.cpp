@@ -149,6 +149,17 @@ bool Ros1SlamInterface::applyModeSwitch(int mode) {
         // 随后 run() -> warning_code_start_task_ = true (184), 即重新开启抑制窗口。
         // **关键**: 旧实现先 DELETE_PTR(mapping_ptr_) 再 new 一个全新实例, 所以退出建图再
         // 进建图**不会残留上一轮地图**; 我们单核心实例, 必须显式重建。
+        //
+        // 扩展建图例外: 核心已由 beginExtendMap 重建并把旧图挂成先验, 这里再重建会把
+        // 先验清掉 -> App 先发 update_map_operation 再发 mode_switch(1) 的时序会失效。
+        if (extending_.load() && engine_.pipelineMode() == "mapping") {
+            callSetDetectMode(1);
+            setWarningSuppression(true);
+            const bool mode_ok = setModeFromConfig(SlamMode::MAPPING, /*wait_ms=*/1000);
+            std::cout << "[ros1_slam] mode_switch(1): 扩展建图会话进行中, 不重建核心 ("
+                      << (mode_ok ? "ok" : "FAILED") << ")" << std::endl;
+            return mode_ok;
+        }
         const bool rebuilt = resetCoreAndCaches();
         callSetDetectMode(1);
         const bool mode_ok = setModeFromConfig(SlamMode::MAPPING, /*wait_ms=*/1000);
@@ -244,6 +255,7 @@ Ros1SlamInterface::MapSwitchContext Ros1SlamInterface::beginMapSwitch(
                         kPubResetOdomMon | kPubResetDebugFlags);
 
     slam_mode_ = SlamMode::LOCALIZATION;
+    extending_.store(false);   // 切图 = 结束扩展建图会话
     setCurrentMapPath(req.map_dir);
     setMapName(req.map_name);
     setWarningSuppression(true);
@@ -452,6 +464,24 @@ bool Ros1SlamInterface::doStopMap(
     // 旧: mapping_ptr_->saveMap(folderPath, "map") -> 等价于 saveMap("<dir>/map")
     const std::string base = xzMapBase(req.map_dir);
 
+    // 扩展建图: 先把本会话并入旧图 (点云/观测/关键帧)。之后的栅格质量门限、
+    // xzmap 导出、pgm 生成看到的都是合并图; finalize 幂等, 重复存图不会二次合并。
+    if (engine_.isExtending()) {
+        rosiwit_slam::MapMergeStats st;
+        if (!engine_.finalizeExtendMap(st)) {
+            res.success = false;
+            res.error = "MAP_EXTEND_MERGE_FAILED";
+            ROS_ERROR_STREAM("[ros1_slam] /stop_map_operation: 扩展建图合并失败: " << base);
+            return true;
+        }
+        std::cout << "[ros1_slam] /stop_map_operation: 扩展建图已合并: 旧 " << st.prior_pts
+                  << " + 新 " << st.new_pts << " -> " << st.merged_pts << " 点, 关键帧 "
+                  << st.prior_kf << " + " << st.new_kf
+                  << (st.dropped_kf ? " (丢弃无点云 " + std::to_string(st.dropped_kf) + ")"
+                                    : std::string())
+                  << std::endl;
+    }
+
     // ---- 保存前质量门限 ----
     // 以前只要点云非空就写盘并返回 success=true, 空图/全 unknown/墙体断裂的图也会
     // "保存成功", 下一次定位直接对不上. 这里先用同一条栅格生成路径体检.
@@ -616,34 +646,95 @@ bool Ros1SlamInterface::handleStartTask(
 bool Ros1SlamInterface::handleExpandMap(
     xzrobot_ros_dependency::UpdateMap::Request& req,
     xzrobot_ros_dependency::UpdateMap::Response& res) {
-    // **有意降级 (D5)**: 旧实现 (legacy.cpp:2538-2589) 是"重建建图实例 +
-    // setIncreaseMapFlag() + loadCurrentMap(map_dir + \"/map.xzmap\") +
-    // setInitPose(pos, rot * AngleAxis(angle,Z))", 核心没有"增量扩图后写回"的能力。
-    ROS_WARN("[ros1_slam] update_map_operation: 降级实现 (D5) —— 用 loadMap + 切定位代替 "
-             "旧实现的增量扩图写回; 行为不等价");
+    // 对齐厂商 expandMap (xz_slam_ros1_interface.cpp:2538): 重建建图实例 +
+    // 增量扩图标志 + 载入旧图 + 设置初始位姿, 之后在旧图坐标系里继续建图。
+    // 我们的建图前端没有"从给定位姿开始建图"的接口 -> 新会话在自身坐标系建图,
+    // 输出/保存时按 initial_pose 叠加, 存图前与旧图合并 (finalizeExtendingMap)。
     const std::string base = xzMapBase(req.map_dir);
-    // 核心只认 PCD 文件路径; xzMapBase 返回的是无扩展名的 base (如 "<dir>/map"),
-    // 直接传进去 loadMapForLocalization 的 ifstream 探测必然失败。
-    const std::string pcd = base + ".pcd";
-    bool ok = false;
-    if (engine_.algo()) {
-        ok = engine_.loadCoreMap(pcd);
-        if (!ok) {
-            ROS_ERROR_STREAM("[ros1_slam] update_map_operation: 需要 " << pcd
-                             << " (核心的扩图/载图只吃 PCD); 若目录里只有 .xzmap, "
-                             << "请走 /switch_map");
-        }
-        if (ok) {
-            engine_.setCorePipelineMode("localization", /*wait_ms=*/1000);
-            slam_mode_ = SlamMode::LOCALIZATION;
-            applyInitPose(req.initial_pose, false);
-            requestPublishReset(kPubResetLocStatus | kPubResetOdomMon);
-            setCurrentMapPath(req.map_dir);
-        } else {
-            ROS_ERROR_STREAM("[ros1_slam] update_map_operation: loadMap failed: " << base);
+    if (base.empty()) {
+        ROS_ERROR_STREAM("[ros1_slam] update_map_operation: empty map_dir");
+        res.status = false;
+        return true;
+    }
+    if (extending_.load()) {
+        ROS_WARN_STREAM("[ros1_slam] update_map_operation: 上一个扩展建图会话未保存, 重新开始: "
+                        << base);
+    }
+
+    // 载旧图 + 重建核心是秒级结构操作: 投到控制线程, 与切图/存图/切模式严格串行。
+    const auto cmd = req;   // 值拷贝: 超时后闭包仍在队列里, 不能引用栈对象
+    auto ok = std::make_shared<std::atomic<bool>>(false);
+    auto err = std::make_shared<std::string>();
+    const bool done = control_.postAndWait(
+        [this, base, cmd, ok, err] { *ok = doExpandMap(base, cmd.initial_pose, *err); },
+        /*timeout_ms=*/90000);
+    if (!done) {
+        ROS_ERROR_STREAM("[ros1_slam] update_map_operation: control thread busy > 90s, "
+                         "NOT started: " << base);
+        res.status = false;
+        return true;
+    }
+    res.status = ok->load();
+    if (!res.status) {
+        ROS_ERROR_STREAM("[ros1_slam] update_map_operation failed: " << *err << " (" << base << ")");
+    }
+    return true;
+}
+
+bool Ros1SlamInterface::doExpandMap(
+    const std::string& base,
+    const geometry_msgs::PoseWithCovarianceStamped& init_pose,
+    std::string& err) {
+    if (!engine_.algo()) { err = "CORE_MISSING"; return false; }
+
+    // 1) 停掉当前模式 (定位/建图) 并丢弃旧输出: 结构操作期间不能有帧混进来。
+    if (!engine_.setCorePipelineMode("idle", /*wait_ms=*/3000)) {
+        err = "CORE_BUSY";
+        return false;
+    }
+    engine_.clearLatestOutput();
+
+    // 2) 旧图: 必须保留关键帧点云 —— 存回 xzmap 时旧区域要原样写回。
+    rosiwit_slam::MapData prior;
+    if (!map_adapter::loadMapData(base, prior, /*keep_keyframe_clouds=*/true)) {
+        err = "MAP_LOAD_FAILED";
+        return false;
+    }
+    // 旧图 2D 栅格 (pgm): 合并后的栅格里旧区域的 free space 靠它补回。
+    // 读不到不算失败 (只有 xzmap 没 pgm 的图), 只是旧区域会显示成 unknown。
+    rosiwit_slam::GridInfo prior_grid;
+    {
+        map_adapter::MapIoGuard pgm_guard(/*wait_ms=*/1000);
+        if (!pgm_guard.ok() ||
+            !interface_internal::loadGridPgm(base, prior_grid) ||
+            prior_grid.width <= 0 || prior_grid.height <= 0) {
+            ROS_WARN_STREAM("[ros1_slam] update_map_operation: 旧图 pgm 不可用, "
+                            "合并后旧区域将显示为 unknown: " << base);
+            prior_grid = rosiwit_slam::GridInfo();
         }
     }
-    res.status = ok;
+
+    // 3) 重建核心 + 挂旧图/初始位姿, 核心直接进 mapping
+    if (!engine_.beginExtendMap(prior, prior_grid, init_pose)) {
+        err = "EXTEND_BEGIN_FAILED";
+        return false;
+    }
+
+    // 4) 本层状态与"进建图"一致
+    extending_.store(true);
+    setCurrentMapPath(base);
+    callSetDetectMode(1);
+    setWarningSuppression(true);
+    if (!setModeFromConfig(SlamMode::MAPPING, /*wait_ms=*/2000)) {
+        err = "MODE_SWITCH_FAILED";
+        extending_.store(false);
+        return false;
+    }
+    clearRuntimeCaches();
+    publishZeroPoseInfo();   // 先发一次零点, 之后由核心输出接管
+    std::cout << "[ros1_slam] update_map_operation: 扩展建图就绪 (" << base << "), init=("
+              << init_pose.pose.pose.position.x << ", " << init_pose.pose.pose.position.y
+              << ")" << std::endl;
     return true;
 }
 

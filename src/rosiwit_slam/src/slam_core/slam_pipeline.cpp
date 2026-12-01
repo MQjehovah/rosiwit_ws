@@ -980,6 +980,31 @@ bool SlamPipeline::handleMapping(const SyncPackage& pkg, SlamOutput& out) {
     }
     out.state = SlamState::RUNNING;
     out.has_new_pose = true;
+    // 扩展建图: 新会话在自身坐标系建图 (前端没有"从给定位姿开始"的接口),
+    // 对外统一叠加 (map <- 会话) 初始位姿, 让 App/RViz 看到的位姿/点云与旧图同系。
+    if (m_extending.load()) {
+        PoseStamped init;
+        {
+            std::lock_guard<std::mutex> lk(m_extend_mu);
+            init = m_extend_init;
+        }
+        out.pose = poseMul(init, out.pose);
+        out.pose.vel = init.rot * out.pose.vel;
+        out.map_T_odom = poseMul(init, out.map_T_odom);
+        Eigen::Affine3d T = Eigen::Affine3d::Identity();
+        T.rotate(init.rot);
+        T.translate(init.trans);
+        if (out.world_cloud && !out.world_cloud->empty()) {
+            CloudType::Ptr w(new CloudType());
+            pcl::transformPointCloud(*out.world_cloud, *w, T);
+            out.world_cloud = w;
+        }
+        if (out.rgb_world_cloud && !out.rgb_world_cloud->empty()) {
+            pcl::PointCloud<pcl::PointXYZRGB>::Ptr rgb(new pcl::PointCloud<pcl::PointXYZRGB>());
+            pcl::transformPointCloud(*out.rgb_world_cloud, *rgb, T);
+            out.rgb_world_cloud = rgb;
+        }
+    }
     accumulateRgbMap(out.rgb_world_cloud, out.world_cloud);
     return true;
 }
@@ -1043,6 +1068,16 @@ void SlamPipeline::accumulateRgbMap(const pcl::PointCloud<pcl::PointXYZRGB>::Ptr
 }
 
 bool SlamPipeline::getGlobalMap(PointVec& out) {
+    // 扩展建图会话中: 旧图 + 变换后的会话图 (未 finalize 时 map_manager 里只有会话图)
+    if (m_extending.load()) {
+        CloudType::Ptr merged;
+        if (buildExtendedPreviewCloud(merged) && merged && !merged->empty()) {
+            out.clear();
+            out.reserve(merged->size());
+            for (const auto& p : merged->points) out.push_back(p);
+            return true;
+        }
+    }
     if (m_mode == PipelineMode::LOCALIZATION) {
         // 定位模式: map_manager 里只有建图期缓存, 先验图在定位管线里
         if (m_map_mgr && m_map_mgr->getGlobalMap(out) && !out.empty()) return true;
@@ -1134,6 +1169,11 @@ bool SlamPipeline::exportMapData(MapData& out) {
     store->buildFromCloud(cloud);
     out.points = store;
     if (m_loop) m_loop->getKeyframes(out.keyframes);
+    // 扩展建图: xzmap 的关键帧 = 旧图关键帧 + 变换后的会话关键帧 (finalize 时算好)
+    {
+        std::lock_guard<std::mutex> lk(m_extend_mu);
+        if (m_extending.load() && m_extend_finalized) out.keyframes = m_extend_merged_kfs;
+    }
     out.grid = m_map_mgr->getGridInfo();
     out.meta.map_id = "";
     out.meta.frame_id = "map";
@@ -1258,6 +1298,8 @@ bool SlamPipeline::resetForNewMapping(const std::string& config_path) {
     // 旧 xz_3d_slam 每次切建图都 DELETE_PTR(mapping_ptr_) 再 new 一个, 所以上一轮绝不残留;
     // 我们是单核心实例, 只能显式重建内部模块达到同样效果。
     //
+    // 0) 普通建图 = 不带旧图先验; 扩展建图在 reset 之后再显式打开。
+    clearExtendState();
     // 0) 停定位 worker，避免 reset 模块时 worker 仍持有 m_localization。
     stopLocalizationWorker();
     // 0b) 先把模式置为 IDLE 并清掉 LIO 队列/前端, 否则重建期间传感器线程还会
@@ -1307,6 +1349,176 @@ bool SlamPipeline::resetForNewMapping(const std::string& config_path) {
     return ok;
 }
 
+void SlamPipeline::clearExtendState() {
+    std::lock_guard<std::mutex> lk(m_extend_mu);
+    m_extending.store(false);
+    m_extend_finalized = false;
+    m_extend_init = PoseStamped();
+    m_extend_prior = MapData();
+    m_extend_prior_cloud.reset();
+    m_extend_merged_kfs.clear();
+    m_extend_stats = MapMergeStats();
+}
+
+bool SlamPipeline::extendState(PoseStamped& init, bool& finalized) {
+    std::lock_guard<std::mutex> lk(m_extend_mu);
+    if (!m_extending.load()) return false;
+    init = m_extend_init;
+    finalized = m_extend_finalized;
+    return true;
+}
+
+bool SlamPipeline::beginExtendMapping(const MapData& prior, const GridInfo& prior_grid,
+                                      const PoseStamped& init_pose,
+                                      const std::string& config_path) {
+    // 旧图点云: 优先用 store; store 为空 (单关键帧 PCD 图) 时从关键帧拼。
+    CloudType::Ptr prior_cloud;
+    if (prior.points) prior_cloud = prior.points->exportCloud();
+    if (!prior_cloud || prior_cloud->empty()) {
+        prior_cloud.reset(new CloudType());
+        for (const auto& kf : prior.keyframes) {
+            if (!kf.cloud || kf.cloud->empty()) continue;
+            Eigen::Matrix4f T = Eigen::Matrix4f::Identity();
+            T.block<3, 3>(0, 0) = kf.pose.rot.cast<float>();
+            T.block<3, 1>(0, 3) = kf.pose.trans.cast<float>();
+            CloudType::Ptr w(new CloudType());
+            pcl::transformPointCloud(*kf.cloud, *w, T);
+            *prior_cloud += *w;
+        }
+    }
+    if (!prior_cloud || prior_cloud->empty()) {
+        std::cerr << "[SlamPipeline] extend mapping: prior map is empty" << std::endl;
+        return false;
+    }
+
+    // 重建模块 (与"退出建图再进建图"同一条路径), 然后挂上旧图/初始位姿。
+    clearExtendState();
+    if (!resetForNewMapping(config_path)) return false;
+    if (!m_map_mgr) return false;
+    if (!setPipelineMode("mapping")) return false;
+    // 旧图 2D 栅格: 出栅格时补回旧区域 (射线证据只有本会话的帧)
+    if (!prior_grid.data.empty()) m_map_mgr->setPriorGrid(prior_grid);
+
+    {
+        std::lock_guard<std::mutex> lk(m_extend_mu);
+        m_extend_prior = prior;
+        m_extend_init = init_pose;
+        m_extend_prior_cloud = prior_cloud;
+        m_extend_finalized = false;
+        m_extend_merged_kfs.clear();
+        m_extend_stats = MapMergeStats();
+        m_extending.store(true);   // 最后置位: 读者看到 true 时其余字段已就绪
+    }
+    std::cout << "[SlamPipeline] extend mapping started: prior pts=" << prior_cloud->size()
+              << " kfs=" << prior.keyframes.size() << " init=(" << init_pose.trans.x() << ", "
+              << init_pose.trans.y() << ", " << std::atan2(init_pose.rot(1, 0), init_pose.rot(0, 0))
+              << " rad)" << std::endl;
+    return true;
+}
+
+bool SlamPipeline::finalizeExtendMapping(MapMergeStats& out) {
+    if (!m_extending.load() || !m_map_mgr) return false;
+
+    MapData prior;
+    PoseStamped init;
+    CloudType::Ptr prior_cloud;
+    {
+        std::lock_guard<std::mutex> lk(m_extend_mu);
+        if (m_extend_finalized) {   // 幂等: 重复保存直接回上次结果
+            out = m_extend_stats;
+            return true;
+        }
+        prior = m_extend_prior;
+        init = m_extend_init;
+        prior_cloud = m_extend_prior_cloud;
+    }
+
+    // 会话数据 (自身坐标系)
+    CloudType::Ptr session_cloud(new CloudType());
+    PointVec pts;
+    if (m_map_mgr->getGlobalMap(pts) && !pts.empty()) {
+        session_cloud->reserve(pts.size());
+        for (const auto& p : pts) session_cloud->push_back(p);
+        session_cloud->width = static_cast<uint32_t>(session_cloud->size());
+        session_cloud->height = 1;
+    }
+    if (session_cloud->empty()) {
+        std::cerr << "[SlamPipeline] extend mapping: session map is empty" << std::endl;
+        return false;
+    }
+    std::vector<KeyFrame> session_kfs;
+    if (m_loop) m_loop->getKeyframes(session_kfs);
+    std::vector<Observation> session_obs;
+    m_map_mgr->getObservations(session_obs);
+
+    // 旧关键帧没有点云时 (PCD 图 / 载图没保点云), 用整张旧图合成一个关键帧 ——
+    // 否则 xzmap 只写得出新会话, 旧区域下一次定位就没有底图了。
+    std::vector<KeyFrame> prior_kfs = prior.keyframes;
+    bool any_prior_cloud = false;
+    for (const auto& kf : prior_kfs) {
+        if (kf.cloud && !kf.cloud->empty()) { any_prior_cloud = true; break; }
+    }
+    if (!any_prior_cloud && prior_cloud && !prior_cloud->empty()) {
+        KeyFrame kf;
+        kf.id = "prior";
+        kf.pose.time = -1.0;
+        kf.cloud = prior_cloud;
+        prior_kfs.assign(1, kf);
+    }
+
+    CloudType::Ptr merged_cloud;
+    std::vector<KeyFrame> merged_kfs;
+    std::vector<Observation> merged_obs;
+    const MapMergeStats st = mergeExtendedMap(
+        merged_cloud, merged_kfs, merged_obs,
+        prior_cloud, prior_kfs, prior.observations,
+        session_cloud, session_kfs, session_obs, init, /*voxel=*/0.10f);
+    if (!st.ok) return false;
+    // 点云/观测写回 map_manager: 之后的存图栅格、/global_map 都直接来自合并图。
+    if (!m_map_mgr->replaceMap(merged_cloud, merged_obs)) return false;
+
+    {
+        std::lock_guard<std::mutex> lk(m_extend_mu);
+        m_extend_merged_kfs = std::move(merged_kfs);
+        m_extend_stats = st;
+        m_extend_finalized = true;
+    }
+    out = st;
+    std::cout << "[SlamPipeline] extend map merged: prior " << st.prior_pts << " + new "
+              << st.new_pts << " -> " << st.merged_pts << " pts, kfs " << st.prior_kf << " + "
+              << st.new_kf << " (dropped " << st.dropped_kf << ")" << std::endl;
+    return true;
+}
+
+bool SlamPipeline::buildExtendedPreviewCloud(CloudType::Ptr& out) {
+    CloudType::Ptr prior;
+    PoseStamped init;
+    {
+        std::lock_guard<std::mutex> lk(m_extend_mu);
+        if (!m_extending.load() || m_extend_finalized) return false;
+        prior = m_extend_prior_cloud;
+        init = m_extend_init;
+    }
+    if (!prior || prior->empty() || !m_map_mgr) return false;
+    PointVec pts;
+    if (!m_map_mgr->getGlobalMap(pts) || pts.empty()) return false;
+
+    CloudType::Ptr session(new CloudType());
+    session->reserve(pts.size());
+    for (const auto& p : pts) session->push_back(p);
+    Eigen::Matrix4f T = Eigen::Matrix4f::Identity();
+    T.block<3, 3>(0, 0) = init.rot.cast<float>();
+    T.block<3, 1>(0, 3) = init.trans.cast<float>();
+    CloudType::Ptr world(new CloudType());
+    pcl::transformPointCloud(*session, *world, T);
+
+    out.reset(new CloudType(*prior));
+    *out += *world;
+    out->width = static_cast<uint32_t>(out->size());
+    out->height = 1;
+    return true;
+}
+
 bool SlamPipeline::saveGridMap(const std::string& pgm_path, const std::string& yaml_path, double resolution) {
     if (!m_map_mgr) return false;
     return m_map_mgr->saveGridMap(pgm_path, yaml_path, resolution);
@@ -1338,6 +1550,17 @@ bool SlamPipeline::getRealtimeGrid(double resolution, rosiwit_slam::GridInfo& ou
     // 和 saveGridMap 完全同一条路径, 有逐帧地面处理。薄层以前是自己拿合并后的全局点云
     // 调 gen->build(), 没有地面处理 -> 实时 /map 有地面噪点, 而存下来的 pgm 干净。
     if (!m_map_mgr) return false;
+    // 扩展建图会话中: 会话图还在自身坐标系, 先和旧图叠到旧图系再出栅格,
+    // 否则 /map 与已经叠加过初始位姿的 /curr_localization_pose 对不上。
+    if (m_extending.load()) {
+        CloudType::Ptr merged;
+        if (buildExtendedPreviewCloud(merged) &&
+            m_map_mgr->generateGridFromCloud(merged, resolution, out,
+                                             /*final_quality=*/false)) {
+            return true;
+        }
+        // 已 finalize (合并图就在 map_manager 里) / 预览失败: 走下面的常规路径
+    }
     if (!m_map_mgr->generateGridMap(resolution)) return false;
     out = m_map_mgr->getGridInfo();
     return out.width > 0 && out.height > 0;
@@ -1361,11 +1584,13 @@ bool SlamPipeline::setPipelineMode(const std::string& mode) {
             std::cerr << "[SlamPipeline] localization requires load_map first (map not loaded)" << std::endl;
             return false;
         }
+        clearExtendState();   // 离开建图 = 扩展建图会话结束 (未保存的会话丢弃)
         setMode(PipelineMode::LOCALIZATION);
         std::cout << "[SlamPipeline] pipeline mode -> localization" << std::endl;
         return true;
     }
     if (mode == "idle") {
+        clearExtendState();
         setMode(PipelineMode::IDLE);
         std::cout << "[SlamPipeline] pipeline mode -> idle" << std::endl;
         return true;
