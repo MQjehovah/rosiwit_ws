@@ -859,53 +859,37 @@ bool Ros1SlamInterface::doExpandMap(
     //   (-3.234, 8.295, -87.3°) —— 位置差 0.5 m、**航向差 90°**。于是整段会话被
     //   转了 90° 才并进旧图 (栅格/点云都“对不上”)。
     //   扩展前核心还在定位, 它的位姿已经钉在地图上 -> 优先用它。
+    // ★ 2026-12-02 坐标系约定 (这里再也不要动):
+    //   - App 传的 initial_pose / 本层缓存的位姿都是 **base_footprint** 系;
+    //   - beginExtendMap() 内部用 toCoreBodyPose() 做 base->雷达 (安装 +90° yaw / 杠臂),
+    //     因为会话位姿和 m_extend_corr 都是雷达系的。
+    //   之前版本把缓存的 base 位姿直接当 init 跳过换算 -> 整段会话错 90°。
     geometry_msgs::PoseWithCovarianceStamped eff_init = init_pose;
-    bool use_core_pose = false;
-    rosiwit_slam::PoseStamped core_pose;
     {
-        rosiwit_slam::SlamOutput last;
-        const bool have_loc = (slam_mode_ == SlamMode::LOCALIZATION) &&
-                              engine_.latestOutput(last) && last.has_new_pose;
-        use_core_pose = have_loc;
-        core_pose = last.pose;
-        if (!use_core_pose) {
-            // App 在"已经在建图"状态下重试时, 当前输出是会话系不能用。
-            // 用 120 s 内的最后一次定位位姿 (它已钉在地图上)。
+        const auto& q = init_pose.pose.pose.orientation;
+        const double qn = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+        if (qn < 0.5) {
+            // App 没给有效位姿: 用最近一次定位态位姿 (也是 base 系)
             std::lock_guard<std::mutex> lk(last_loc_mu_);
             const double age = ros::WallTime::now().toSec() - last_loc_time_.load();
             if (last_loc_time_.load() > 0.0 && age < 120.0) {
-                core_pose = last_loc_pose_;
-                use_core_pose = true;
-                std::cout << "[ros1_slam] extend: use cached localized pose (age "
+                eff_init.pose.pose.position.x = last_loc_pose_.trans.x();
+                eff_init.pose.pose.position.y = last_loc_pose_.trans.y();
+                eff_init.pose.pose.position.z = last_loc_pose_.trans.z();
+                const Eigen::Quaterniond qq(last_loc_pose_.rot);
+                eff_init.pose.pose.orientation.x = qq.x();
+                eff_init.pose.pose.orientation.y = qq.y();
+                eff_init.pose.pose.orientation.z = qq.z();
+                eff_init.pose.pose.orientation.w = qq.w();
+                std::cout << "[ros1_slam] extend: app pose empty -> use last localized pose (age "
                           << age << " s)" << std::endl;
+            } else {
+                std::cout << "[ros1_slam] extend: app pose empty and no cached pose -> identity" << std::endl;
             }
-        }
-        if (have_loc) {
-            eff_init.pose.pose.position.x = last.pose.trans.x();
-            eff_init.pose.pose.position.y = last.pose.trans.y();
-            eff_init.pose.pose.position.z = last.pose.trans.z();
-            const Eigen::Quaterniond q(last.pose.rot);
-            eff_init.pose.pose.orientation.x = q.x();
-            eff_init.pose.pose.orientation.y = q.y();
-            eff_init.pose.pose.orientation.z = q.z();
-            eff_init.pose.pose.orientation.w = q.w();
-            const double app_yaw = std::atan2(2.0 * (init_pose.pose.pose.orientation.w *
-                                                         init_pose.pose.pose.orientation.z +
-                                                     init_pose.pose.pose.orientation.x *
-                                                         init_pose.pose.pose.orientation.y),
-                                              1.0 - 2.0 * (init_pose.pose.pose.orientation.y *
-                                                               init_pose.pose.pose.orientation.y +
-                                                           init_pose.pose.pose.orientation.z *
-                                                               init_pose.pose.pose.orientation.z));
-            const double loc_yaw = std::atan2(last.pose.rot(1, 0), last.pose.rot(0, 0));
-            std::cout << "[ros1_slam] extend: use localized pose as init "
-                      << "(" << last.pose.trans.x() << ", " << last.pose.trans.y() << ", "
-                      << loc_yaw * 180.0 / M_PI << " deg); app gave ("
-                      << init_pose.pose.pose.position.x << ", "
-                      << init_pose.pose.pose.position.y << ", " << app_yaw * 180.0 / M_PI
-                      << " deg)" << std::endl;
         } else {
-            std::cout << "[ros1_slam] extend: no localized pose, fall back to app init" << std::endl;
+            std::cout << "[ros1_slam] extend: use app initial_pose ("
+                      << init_pose.pose.pose.position.x << ", "
+                      << init_pose.pose.pose.position.y << ")" << std::endl;
         }
     }
     if (!engine_.setCorePipelineMode("idle", /*wait_ms=*/3000)) {
@@ -915,12 +899,7 @@ bool Ros1SlamInterface::doExpandMap(
     engine_.clearLatestOutput();
 
     // 3) 重建核心 + 注入安装外参 + 挂旧图/初始位姿 -> 切建图 (beginExtendMap 内部)
-    if (use_core_pose) {
-        if (!engine_.beginExtendMapCore(prior, prior_grid, core_pose)) {
-            err = "EXTEND_BEGIN_FAILED";
-            return false;
-        }
-    } else if (!engine_.beginExtendMap(prior, prior_grid, eff_init)) {
+    if (!engine_.beginExtendMap(prior, prior_grid, eff_init)) {
         err = "EXTEND_BEGIN_FAILED";
         return false;
     }
