@@ -2076,7 +2076,21 @@ void LocalizationPipeline::setMapData(const MapData& data) {
 
 bool LocalizationPipeline::getMapCloud(PointVec& out) {
     std::lock_guard<std::mutex> lk(m_state_mu);
-    if (!m_map || m_map->empty()) return false;
+    // 2026-12-01 诊断: 调试发布一直走 fallback (getGlobalMap, intensity 不是 w),
+    // 这里把“为什么拿不到 w 云”打出来 (限频 10s, 不刷日志)。
+    static auto xi_last_log = std::chrono::steady_clock::time_point{};
+    auto xi_log = [&](const char* why) {
+        const auto now = std::chrono::steady_clock::now();
+        if (xi_last_log.time_since_epoch().count() != 0 &&
+            std::chrono::duration_cast<std::chrono::seconds>(now - xi_last_log).count() < 10)
+            return;
+        xi_last_log = now;
+        std::cerr << "[working_map_xi] fail: " << why
+                  << " (map_pts=" << (m_map ? m_map->size() : 0)
+                  << " model_pts=" << (m_model ? m_model->size() : 0)
+                  << " maintainer=" << (m_maintainer ? 1 : 0) << ")" << std::endl;
+    };
+    if (!m_map || m_map->empty()) { xi_log("m_map empty"); return false; }
     out.clear();
     out.reserve(m_map->size());
     for (const auto& p : *m_map) out.push_back(p);
@@ -2132,13 +2146,34 @@ bool LocalizationPipeline::getWorkingMapCloud(CloudType& out) {
 
 bool LocalizationPipeline::getWorkingMapCloudXI(pcl::PointCloud<pcl::PointXYZI>& out,
                                                 float leaf) {
-    if (!m_map || m_map->empty()) return false;
+    // 2026-12-01 诊断: 调试发布一直静默走 fallback (getGlobalMap, intensity≠w),
+    // 下面每个失败出口都要说出原因 (限频 10s)。
+    static auto xi_last = std::chrono::steady_clock::time_point{};
+    auto xi_fail = [&](const char* why, size_t extra) {
+        const auto now = std::chrono::steady_clock::now();
+        if (xi_last.time_since_epoch().count() != 0 &&
+            std::chrono::duration_cast<std::chrono::seconds>(now - xi_last).count() < 10)
+            return;
+        xi_last = now;
+        std::cerr << "[working_map_xi] fail: " << why
+                  << " (model_pts=" << (m_model ? m_model->size() : 0)
+                  << " map_pts=" << (m_map ? m_map->size() : 0)
+                  << " maintainer=" << (m_maintainer ? 1 : 0)
+                  << " extra=" << extra << ")" << std::endl;
+    };
+    if (!m_map || m_map->empty()) { xi_fail("m_map empty", 0); return false; }
     // 2026-11-30: 发布路径直出轻量云。维护器在账本锁内一趟遍历 model,
     //   只写 x/y/z/intensity(=当前 w) —— 不拷整图、不改 model、不产生中间 CloudType。
-    //   259 万点 x 16 B = 41 MB (原"快照 144MB + 再拷 124MB"的 1/6), 且保持 0.3m 密度。
-    if (m_maintainer && m_maintainer->buildWeightedXI(out, leaf)) return true;
-    // 兜底 (没有维护器): 同样按 leaf 体素去重。否则 map_maintainer:none 的现场
-    // 会把全分辨率底图整张发出去 (可能几百 MB), 比优化前还重。
+    if (m_maintainer && m_maintainer->buildWeightedXI(out, leaf)) {
+        static bool xi_ok_logged = false;
+        if (!xi_ok_logged) {
+            xi_ok_logged = true;
+            std::cout << "[working_map_xi] ok: " << out.size() << " pts, leaf=" << leaf << std::endl;
+        }
+        return true;
+    }
+    xi_fail("buildWeightedXI=false", out.size());
+    // 兜底 (没有维护器): 同样按 leaf 体素去重。
     CloudType::Ptr ds = voxelDownsample(m_map, leaf > 0.0f ? leaf : 0.3f);
     if (!ds || ds->empty()) return false;
     out.clear();
@@ -2148,6 +2183,8 @@ bool LocalizationPipeline::getWorkingMapCloudXI(pcl::PointCloud<pcl::PointXYZI>&
         q.x = p.x; q.y = p.y; q.z = p.z; q.intensity = p.intensity;
         out.push_back(q);
     }
+    out.width = static_cast<uint32_t>(out.size());
+    out.height = 1;
     return !out.empty();
 }
 

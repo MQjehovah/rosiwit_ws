@@ -234,7 +234,7 @@ void Ros1SlamInterface::buildOverlayMapMessage() {
                 q.x = p.x; q.y = p.y; q.z = p.z; q.intensity = p.intensity;
                 overlay_xi_buf_->push_back(q);
             }
-            std::cout << "[overlay_map] fallback getGlobalMap n="
+            std::cout << "[overlay_map] FALLBACK getGlobalMap (intensity ≠ w!) n="
                       << overlay_xi_buf_->size() << std::endl;
         }
     }

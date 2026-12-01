@@ -128,8 +128,10 @@ public:
     bool resetForNewMapping(const std::string& config_path) override;
 
     // ---- 扩展建图 (App update_map_operation) ----
-    /// 以旧图为先验开一轮建图会话。新会话在自身坐标系建图 (前端无初始位姿接口),
-    /// 对外输出与保存时按 init_pose (map <- 会话) 叠加。prior_grid 可为空。
+    /// 以旧图为先验开一轮建图会话。**要求调用方先把核心重建过** (resetCore):
+    /// 这里只挂旧图/初始位姿/切 mapping, 不再重建 (重建期间不能出错, 也不能让
+    /// 前端在安装外参注入之前就跑帧)。新会话在自身坐标系建图, 对外输出与保存时
+    /// 按 map <- 会话 的变换叠加; prior_grid 可为空。
     bool beginExtendMapping(const MapData& prior, const GridInfo& prior_grid,
                             const PoseStamped& init_pose,
                             const std::string& config_path) override;
@@ -261,7 +263,11 @@ private:
     std::mutex m_extend_mu;
     std::atomic<bool> m_extending{false};
     bool m_extend_finalized = false;          // finalize 已执行 (幂等)
-    PoseStamped m_extend_init;
+    PoseStamped m_extend_init;                // App 给的 map <- 会话起点 (body)
+    // 实际的 map <- 会话 变换: 会话第一帧的位姿未必是单位阵 (前端世界系可能
+    // 重力对齐/带安装姿态), 所以第一帧到达时用 init ∘ first_pose^{-1} 标定一次。
+    PoseStamped m_extend_corr;
+    bool m_extend_have_corr = false;
     MapData m_extend_prior;                   // 旧图 (点云/关键帧/观测)
     CloudType::Ptr m_extend_prior_cloud;      // 旧图点云缓存 (避免每次发布都 exportCloud)
     std::vector<KeyFrame> m_extend_merged_kfs;  // finalize 后的导出关键帧

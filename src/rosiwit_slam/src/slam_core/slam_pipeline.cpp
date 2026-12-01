@@ -981,27 +981,38 @@ bool SlamPipeline::handleMapping(const SyncPackage& pkg, SlamOutput& out) {
     out.state = SlamState::RUNNING;
     out.has_new_pose = true;
     // 扩展建图: 新会话在自身坐标系建图 (前端没有"从给定位姿开始"的接口),
-    // 对外统一叠加 (map <- 会话) 初始位姿, 让 App/RViz 看到的位姿/点云与旧图同系。
+    // 对外统一叠加 (map <- 会话) 变换, 让 App/RViz 看到的位姿/点云与旧图同系。
+    // 第一帧位姿未必是单位阵 (前端世界系可能重力对齐/带安装姿态), 用
+    // init ∘ first^{-1} 标定一次, 保证第一帧对外就是 App 给的初始位姿。
     if (m_extending.load()) {
-        PoseStamped init;
+        PoseStamped T;
         {
             std::lock_guard<std::mutex> lk(m_extend_mu);
-            init = m_extend_init;
+            if (!m_extend_have_corr) {
+                m_extend_corr = poseMul(m_extend_init, poseInv(out.pose));
+                m_extend_have_corr = true;
+                std::cout << "[SlamPipeline] extend mapping: session->map calibrated: init=("
+                          << m_extend_init.trans.x() << ", " << m_extend_init.trans.y()
+                          << ") first=(" << out.pose.trans.x() << ", " << out.pose.trans.y()
+                          << ", " << std::atan2(out.pose.rot(1, 0), out.pose.rot(0, 0))
+                          << " rad)" << std::endl;
+            }
+            T = m_extend_corr;
         }
-        out.pose = poseMul(init, out.pose);
-        out.pose.vel = init.rot * out.pose.vel;
-        out.map_T_odom = poseMul(init, out.map_T_odom);
-        Eigen::Affine3d T = Eigen::Affine3d::Identity();
-        T.rotate(init.rot);
-        T.translate(init.trans);
+        out.pose = poseMul(T, out.pose);
+        out.pose.vel = T.rot * out.pose.vel;
+        out.map_T_odom = poseMul(T, out.map_T_odom);
+        Eigen::Affine3d A = Eigen::Affine3d::Identity();
+        A.rotate(T.rot);
+        A.translate(T.trans);
         if (out.world_cloud && !out.world_cloud->empty()) {
             CloudType::Ptr w(new CloudType());
-            pcl::transformPointCloud(*out.world_cloud, *w, T);
+            pcl::transformPointCloud(*out.world_cloud, *w, A);
             out.world_cloud = w;
         }
         if (out.rgb_world_cloud && !out.rgb_world_cloud->empty()) {
             pcl::PointCloud<pcl::PointXYZRGB>::Ptr rgb(new pcl::PointCloud<pcl::PointXYZRGB>());
-            pcl::transformPointCloud(*out.rgb_world_cloud, *rgb, T);
+            pcl::transformPointCloud(*out.rgb_world_cloud, *rgb, A);
             out.rgb_world_cloud = rgb;
         }
     }
@@ -1354,6 +1365,8 @@ void SlamPipeline::clearExtendState() {
     m_extending.store(false);
     m_extend_finalized = false;
     m_extend_init = PoseStamped();
+    m_extend_corr = PoseStamped();
+    m_extend_have_corr = false;
     m_extend_prior = MapData();
     m_extend_prior_cloud.reset();
     m_extend_merged_kfs.clear();
@@ -1363,6 +1376,15 @@ void SlamPipeline::clearExtendState() {
 bool SlamPipeline::beginExtendMapping(const MapData& prior, const GridInfo& prior_grid,
                                       const PoseStamped& init_pose,
                                       const std::string& config_path) {
+    (void)config_path;   // 调用方已用同一份配置重建过核心
+    if (!m_map_mgr || !m_frontend) {
+        std::cerr << "[SlamPipeline] extend mapping: core not ready (reset first)" << std::endl;
+        return false;
+    }
+    if (m_extending.load()) {
+        std::cerr << "[SlamPipeline] extend mapping: previous session still active" << std::endl;
+        return false;
+    }
     // 旧图点云: 优先用 store; store 为空 (单关键帧 PCD 图) 时从关键帧拼。
     CloudType::Ptr prior_cloud;
     if (prior.points) prior_cloud = prior.points->exportCloud();
@@ -1383,11 +1405,6 @@ bool SlamPipeline::beginExtendMapping(const MapData& prior, const GridInfo& prio
         return false;
     }
 
-    // 重建模块 (与"退出建图再进建图"同一条路径), 然后挂上旧图/初始位姿。
-    clearExtendState();
-    if (!resetForNewMapping(config_path)) return false;
-    if (!m_map_mgr) return false;
-    if (!setPipelineMode("mapping")) return false;
     // 旧图 2D 栅格: 出栅格时补回旧区域 (射线证据只有本会话的帧)
     if (!prior_grid.data.empty()) m_map_mgr->setPriorGrid(prior_grid);
 
@@ -1395,11 +1412,18 @@ bool SlamPipeline::beginExtendMapping(const MapData& prior, const GridInfo& prio
         std::lock_guard<std::mutex> lk(m_extend_mu);
         m_extend_prior = prior;
         m_extend_init = init_pose;
+        m_extend_corr = PoseStamped();
+        m_extend_have_corr = false;
         m_extend_prior_cloud = prior_cloud;
         m_extend_finalized = false;
         m_extend_merged_kfs.clear();
         m_extend_stats = MapMergeStats();
         m_extending.store(true);   // 最后置位: 读者看到 true 时其余字段已就绪
+    }
+    // 进入建图 (setPipelineMode 会丢掉重建期间攒下的同步缓存)
+    if (!setPipelineMode("mapping")) {
+        clearExtendState();
+        return false;
     }
     std::cout << "[SlamPipeline] extend mapping started: prior pts=" << prior_cloud->size()
               << " kfs=" << prior.keyframes.size() << " init=(" << init_pose.trans.x() << ", "
@@ -1421,7 +1445,7 @@ bool SlamPipeline::finalizeExtendMapping(MapMergeStats& out) {
             return true;
         }
         prior = m_extend_prior;
-        init = m_extend_init;
+        init = m_extend_have_corr ? m_extend_corr : m_extend_init;
         prior_cloud = m_extend_prior_cloud;
     }
 
@@ -1491,7 +1515,7 @@ bool SlamPipeline::buildExtendedPreviewCloud(CloudType::Ptr& out) {
         std::lock_guard<std::mutex> lk(m_extend_mu);
         if (!m_extending.load() || m_extend_finalized) return false;
         prior = m_extend_prior_cloud;
-        init = m_extend_init;
+        init = m_extend_have_corr ? m_extend_corr : m_extend_init;
     }
     if (!prior || prior->empty() || !m_map_mgr) return false;
     PointVec pts;
@@ -1568,6 +1592,11 @@ bool SlamPipeline::setGridMapGenerator(const std::string& name) {
 bool SlamPipeline::setPipelineMode(const std::string& mode) {
     if (mode == "mapping") {
         if (!m_frontend) { std::cerr << "[SlamPipeline] mapping unavailable: frontend missing" << std::endl; return false; }
+        if (m_mode.load() != PipelineMode::MAPPING) {
+            // 刚重建/刚从别的模式进来: 丢掉期间攒下的同步缓存 (旧 IMU/雷达帧),
+            // 否则前端一启动就被灌一整段历史, IMU 积分直接发散 (实机 2026-12-01)。
+            clearBuffers();
+        }
         setMode(PipelineMode::MAPPING);
         std::cout << "[SlamPipeline] pipeline mode -> mapping" << std::endl;
         return true;

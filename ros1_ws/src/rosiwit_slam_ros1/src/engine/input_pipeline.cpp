@@ -43,6 +43,14 @@ void SlamAlgorithm::enqueueInput(InputItem item) {
     }
 }
 
+void SlamAlgorithm::discardPendingInput() {
+    const size_t n = input_.clear();
+    if (n > 0) {
+        std::cout << "[slam_algo] discard pending input: " << n << " frames (fresh start)"
+                  << std::endl;
+    }
+}
+
 void SlamAlgorithm::logInputStats() {
     // 每秒一条, 打印**增量**: 丢弃/拒绝/峰值都能直接看到 (I11)。
     // 以前每 1000 帧才打一条累计值, 关停后丢帧(rejected_closed)完全不可见。

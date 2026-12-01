@@ -688,14 +688,9 @@ bool Ros1SlamInterface::doExpandMap(
     std::string& err) {
     if (!engine_.algo()) { err = "CORE_MISSING"; return false; }
 
-    // 1) 停掉当前模式 (定位/建图) 并丢弃旧输出: 结构操作期间不能有帧混进来。
-    if (!engine_.setCorePipelineMode("idle", /*wait_ms=*/3000)) {
-        err = "CORE_BUSY";
-        return false;
-    }
-    engine_.clearLatestOutput();
-
-    // 2) 旧图: 必须保留关键帧点云 —— 存回 xzmap 时旧区域要原样写回。
+    // 1) **先解析旧图** (80MB xzmap, 数秒~十几秒): 这段时间不动核心, 定位照常跑,
+    //    不会因为"结构操作 + 传感器积压"让新前端吃到一整段历史 IMU。
+    //    必须保留关键帧点云 —— 存回 xzmap 时旧区域要原样写回。
     rosiwit_slam::MapData prior;
     if (!map_adapter::loadMapData(base, prior, /*keep_keyframe_clouds=*/true)) {
         err = "MAP_LOAD_FAILED";
@@ -715,7 +710,14 @@ bool Ros1SlamInterface::doExpandMap(
         }
     }
 
-    // 3) 重建核心 + 挂旧图/初始位姿, 核心直接进 mapping
+    // 2) 停掉当前模式 (定位/建图) 并丢弃旧输出
+    if (!engine_.setCorePipelineMode("idle", /*wait_ms=*/3000)) {
+        err = "CORE_BUSY";
+        return false;
+    }
+    engine_.clearLatestOutput();
+
+    // 3) 重建核心 + 注入安装外参 + 挂旧图/初始位姿 -> 切建图 (beginExtendMap 内部)
     if (!engine_.beginExtendMap(prior, prior_grid, init_pose)) {
         err = "EXTEND_BEGIN_FAILED";
         return false;

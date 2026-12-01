@@ -219,8 +219,7 @@ public:
     // 注: 原来的 50Hz tick/pub 两条 PeriodicThread 已删除 —— 发布改由 ROS 定时器
     // (io 线程, 20ms) 与线程池任务各自完成, 引擎不再负责"泵"。
     /// 摘掉输入侧钩子 (input_seen)。同样必须在接口层析构时调用。
-    void clearInputHooks();
-    /// 每次核心产出时调用。**在核心自己的线程上执行**, 跨线程用要自己同步。
+    void clearInputHooks();    /// 每次核心产出时调用。**在核心自己的线程上执行**, 跨线程用要自己同步。
     void setOutputHook(std::function<void(const rosiwit_slam::SlamOutput&)> hook);
     /// [T6] 每收到一帧输入就调用 (`is_lidar=true` 表示雷达帧)。
     /// 旧接口用它复刻 legacy 的 `get_imu_data_`/`get_laser_data_` 门控 (legacy.cpp:351)。
@@ -233,6 +232,9 @@ public:
     void onLidarMsg(const sensor_msgs::PointCloud2::ConstPtr& msg);
     void onOdomMsg(const nav_msgs::Odometry::ConstPtr& msg);
     void onInitialPoseMsg(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg);
+    /// 丢掉输入队列里积压的帧 (重建核心/进建图前): 积压的旧 IMU 会让新前端
+    /// 一启动就吃一整段历史, IMU 积分直接发散 (实机 2026-12-01)。
+    void discardPendingInput();
     void onVoMsg(const nav_msgs::Odometry::ConstPtr& msg) { voCB(msg); }
     void onAbsoluteMsg(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg)
     { absoluteCB(msg); }

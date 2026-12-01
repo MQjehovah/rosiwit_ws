@@ -178,6 +178,8 @@ bool SlamAlgorithm::setCorePipelineMode(const std::string& mode, int wait_ms) {
     if (!lockExcl(core_excl_mu_, wait_ms, "setPipelineMode")) return false;
     std::lock_guard<std::timed_mutex> excl(core_excl_mu_, std::adopt_lock);
     std::lock_guard<std::mutex> lk(core_mu_);
+    // 进建图 = 新会话: 丢掉积压输入, 别让新前端一启动就吃一整段历史 IMU。
+    if (mode == "mapping") discardPendingInput();
     return algo_raw_ && algo_raw_->setPipelineMode(mode);
 }
 
@@ -320,6 +322,17 @@ bool SlamAlgorithm::beginExtendMap(const MapData& prior, const GridInfo& prior_g
     PoseStamped init;
     toCoreBodyPose(app_pose, /*zero_if_insane=*/true, /*force_z_zero=*/true, init);
 
+    // 顺序很关键:
+    //   1) resetCore() 重建模块并**注入安装外参** (applyMountToCore) —— 必须在
+    //      切 mapping 之前, 否则前端拿未换算的点云初始化, 直接发散;
+    //   2) 丢掉重建期间积压的输入帧;
+    //   3) 挂旧图/初始位姿并切 mapping (核心内部还会再清一次同步缓存)。
+    if (!resetCore()) {
+        std::cout << "[slam_algo] beginExtendMap: resetCore failed" << std::endl;
+        return false;
+    }
+    discardPendingInput();
+
     if (!lockExcl(core_excl_mu_, 5000, "beginExtendMap")) return false;
     std::lock_guard<std::timed_mutex> excl(core_excl_mu_, std::adopt_lock);
     if (!lockCore(core_mu_, 3000)) {
@@ -328,14 +341,7 @@ bool SlamAlgorithm::beginExtendMap(const MapData& prior, const GridInfo& prior_g
     }
     std::lock_guard<std::mutex> core_lk(core_mu_, std::adopt_lock);
     if (!algo_raw_) return false;
-    ++core_generation_;   // 让"解析中"的地图装载作废
-    {
-        std::lock_guard<std::mutex> lk(out_mutex_);
-        latest_ = SlamOutput();
-        have_output_ = false;
-    }
     const bool ok = algo_raw_->beginExtendMapping(prior, prior_grid, init, config_path_);
-    if (ok && mount_valid_) applyMountToCore();
     std::cout << "[slam_algo] beginExtendMap -> " << (ok ? "ok" : "failed")
               << " (init " << init.trans.x() << ", " << init.trans.y() << ")" << std::endl;
     return ok;
