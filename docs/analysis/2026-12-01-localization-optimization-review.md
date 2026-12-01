@@ -89,6 +89,9 @@ ekf_pose_fusion.cpp           621 行
 | 位姿融合 | `direct` / `eskf` | `eskf` |
 | 假设置信 | `HypothesisManager`（5 处引用） | 视配置 |
 | 子图 | `radius_submap` / `keyframe_submap` / `global` | `keyframe_submap` |
+| 地点识别（三角形描述子） | `triangle_desc`（`b6de506`，400 地点 ≈ 十几 MB，含时域确认） | 关（`triangle.enabled=false`） |
+| 动态点剔除 | `experimental.dynamic_removal`（`b6de506`，可 shadow） | 关 |
+| 长走廊沿轴 landmark | `experimental.corridor_landmark`（`b6de506`，可 shadow） | 关 |
 
 **这是一笔资产**：换算法不用改架构，只要 A/B。建议把"A/B 选型"变成常规流程（见 §3.A）。
 
@@ -126,6 +129,8 @@ ekf_pose_fusion.cpp           621 行
 - 证据：`m_map_down` / `m_map_xyz` / `m_map_fpfh` 三份 262,923 点 → 49.1 MB `[实测]`；建库注释 ~11 s；
   RANSAC 每轮 `SampleConsensusPrerejective` 全量比对。
 - 影响：冷启动/丢后恢复慢；内存常驻；且 FPFH 对稀疏/结构重复场景区分度弱。
+- 现状变化：`b6de506` 已加入 `triangle_desc`（旋转/平移不变 + 平移×yaw 投票 + 时域确认，
+  400 地点约十几 MB、纯内存），所以这条从"要新建"变成"**要不要换**"，成本大幅下降。
 
 ### P1-3 健康度阈值手调且与环境强耦合
 
@@ -148,6 +153,15 @@ ekf_pose_fusion.cpp           621 行
 ## 3. 优化建议
 
 ### A. 立刻可做（1~2 周，低风险，收益确定）
+
+**A0. 先把 `b6de506` 的三个实验特性在 shadow 下跑出数据（最高性价比）**
+- 现状：triangle_desc / dynamic_removal / corridor_landmark 都已实现，且**都有 shadow 模式**（只统计不生效）。
+- 做法：AO7 上把三者一次性打开 shadow，跑完整条走廊 + 一次冷启动，收集：
+  triangle 的"连续 N 帧同地点"命中率与查询耗时；dynamic 的单帧删除比例与误删率；
+  corridor_landmark 的沿轴修正量分布（`max_offset 2.5 m` 以外应全部落空）。
+- 收益：`fit 0.69 → 判丢` 这类问题里，**沿轴漂**与**动态污染**各占多少，一次数据就能分清；
+  比再写任何新代码都便宜。
+- 风险：低（shadow 不改行为）。唯一要求是留出可回滚的配置与一次完整的 `loc_stats` 采样。
 
 **A1. 参数分层 + 启动校验**
 - 做法：`config/default.yaml`（出厂）+ `config/site/<sn>.yaml`（设备，只放差异键），启动时 merge；
@@ -214,7 +228,9 @@ ekf_pose_fusion.cpp           621 行
 
 ### C. 研究性（3~6 月，需要现场数据与离线评测）
 
-**C1. 学习型地点识别（替代 FPFH 建库）**
+**C1. 地点识别：先用 `triangle_desc` 达标，再考虑学习型**
+- 第一步不是写模型，而是把已有的 `triangle_desc` 与 `fpfh_ransac`、`scan_context` 在同一批录包上对比：
+  建库时间 / 常驻内存 / recall@1 / 单次查询 p95。达标线：建库 <3 s、内存 <20 MB、recall >0.8。
 - 约束：8×A55、无 GPU、实时线程不能吃满 → 只能选**轻量**方案。
 - 候选：STD/三角描述子（仓库已有 `triangle_desc`，先 A/B）+ 环键（ring-key）学习加权 / LoGG3D-Net 的轻量版本；
   先用离线录包算 recall@1 与建库时间/内存，达标（建库 <3 s、内存 <10 MB、recall >0.8）再上。
@@ -227,7 +243,9 @@ ekf_pose_fusion.cpp           621 行
 - 风险：需要重标定 `sigma_hit/sigma_free`，并用历史录包回归（现在有 1,100 行测试覆盖账本，可复用）。
 
 **C3. 语义/动态层**
-- 现状：几何-only，动态靠"未攒够票"隐式过滤。
+- 现状：几何-only，动态靠"未攒够票"隐式过滤；`b6de506` 已加一版**证据窗口式**动态剔除
+  （`experimental.dynamic_removal`，按体素保留 free 证据窗口 + 单帧删除比例上限防误删）。
+  建议先 shadow 量化"动态点占扫描比例"，再决定要不要上语义分割。
 - 方案：轻量语义分割（或 4D occupancy）把"人/车/临时物"显式打标，写入 `flags`（已留位）；
   导航侧软代价可直接用语义层（栅格 1-99 的语义化）。
 - 收益：动态场景下账本不再被瞬时结构污染，w 收敛更快。
@@ -255,6 +273,7 @@ ekf_pose_fusion.cpp           621 行
 
 | 周 | 内容 | 验收 |
 |---|---|---|
+| W0 | A0：三个实验特性 shadow 跑数据 | 拿到 triangle 命中率/耗时、动态删除比例、沿轴修正分布三组数字 |
 | W1 | A1 参数分层+校验；A2 `malloc_trim`+池化 | 启动日志打印生效键值；RSS 峰值 −200 MB；24/24 测试绿 |
 | W2 | A3 VGICP A/B；A5 体素哈希目标查询 | 同一录包：单帧 p95 −30%，fit 不降；`target_pts` 差异 <2% |
 | W3 | A4 阈值自适应（离线回放标定 + 现场灰度） | AO7 走完整条走廊不触发 LOST；换楼不再手调 |
