@@ -134,7 +134,20 @@ void Ros1SlamInterface::timerPublishWarningCode(const ros::TimerEvent&) {
         std::lock_guard<std::mutex> lk(warning_code_mtx_);
         codes.swap(pending_warning_codes_);
     }
-    if (codes.empty()) return;   // 没有码就不发 (legacy.cpp:543)
+    if (codes.empty()) {
+        // ★清 latched 故障 (2026-12-01 实机): 定位丢失后恢复, pending 清空 -> 这里直接
+        // return, 但 /slam_warning_code 是 latched, 旧 "pose lost" 会永远挂在话题上,
+        // App 就一直显示"定位丢失"(核心其实已是 LOCALIZED)。恢复时补一条空列表。
+        if (warning_code_had_fault_) {
+            warning_code_had_fault_ = false;
+            std_msgs::String clear_msg;
+            clear_msg.data = "{\"faults\":[]}";
+            warning_code_puber_.publish(clear_msg);
+            std::cout << "timerPublishWarningCode, cleared latched warning codes" << std::endl;
+        }
+        return;   // 没有码就不发 (legacy.cpp:543)
+    }
+    warning_code_had_fault_ = true;
 
     std::vector<WarningFault> faults;
     faults.reserve(codes.size());

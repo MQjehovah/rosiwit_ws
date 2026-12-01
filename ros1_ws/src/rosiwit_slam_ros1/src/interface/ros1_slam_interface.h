@@ -451,6 +451,7 @@ private:
     std::map<int, WarningInfo> warning_code_table_;
     mutable std::mutex warning_code_mtx_;
     std::vector<int> pending_warning_codes_;
+    bool warning_code_had_fault_ = false;   // 上一拍是否发过非空告警 (用于恢复后清 latched)
     // start_task (服务线程) 写, 1s 告警定时器 (io 线程) 读/清 -> atomic
     std::atomic<bool> warning_code_start_task_{false};   // 初值 false (xz_slam_ros1_interface.h:552)
     std::atomic<int> warning_code_suppress_ticks_{0};
