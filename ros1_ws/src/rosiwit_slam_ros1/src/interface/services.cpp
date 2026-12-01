@@ -584,7 +584,22 @@ bool Ros1SlamInterface::doStopMap(
     }
 
     // curr_pose_ 由 tick 线程发布时更新, 这里是另一条线程 -> 取快照
-    const Xz3dPose pose_snap = currentPoseSnapshot();
+    Xz3dPose pose_snap = currentPoseSnapshot();
+    if (std::fabs(pose_snap.x) < 1e-9 && std::fabs(pose_snap.y) < 1e-9) {
+        // 建图模式下 tick 可能还没写过 (或刚被 reset 清过) -> 退回核心最新输出位姿。
+        // 不回退的话 App 拿到的 current_pose 是 (0,0), 会以为车在地图原点
+        // (实机 2026-12-01 扩展建图存图就是这样)。
+        rosiwit_slam::SlamOutput out;
+        if (engine_.latestOutput(out) && out.has_new_pose) {
+            pose_snap.x = out.pose.trans.x();
+            pose_snap.y = out.pose.trans.y();
+            pose_snap.z = out.pose.trans.z();
+            pose_snap.yaw = std::atan2(out.pose.rot(1, 0), out.pose.rot(0, 0));
+            Eigen::Quaterniond q(out.pose.rot);
+            q.normalize();
+            pose_snap.q = q;
+        }
+    }
     res.current_pose.header.frame_id = kMapFrame;
     res.current_pose.pose.pose.position.x = pose_snap.x;
     res.current_pose.pose.pose.position.y = pose_snap.y;

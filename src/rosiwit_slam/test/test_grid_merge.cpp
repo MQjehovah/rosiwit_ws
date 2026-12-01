@@ -70,3 +70,44 @@ TEST(GridMerge, Degenerate) {
     GridInfo bad_cur;
     EXPECT_EQ(overlayGrid(bad_cur, makeGrid(1, 1, 0.05, 0.0, 0.0, {100})), 0u);
 }
+
+// unionGrid: 会话图画布小, 旧图画布大 -> 画布扩到并集, 旧图内容全部保留。
+TEST(GridMerge, UnionExpandsCanvas) {
+    // 会话图: x∈[1.0,1.2) y∈[1.0,1.1), 2x1 @0.1, 一格 occupied
+    auto cur = makeGrid(2, 1, 0.1, 1.0, 1.0, {-1, 100});
+    // 旧图: x∈[0,1.2) y∈[0,1.1), 12x11 @0.1 全 free + 最右列 occupied
+    GridInfo prior;
+    prior.width = 12;
+    prior.height = 11;
+    prior.resolution = 0.1;
+    prior.origin_x = 0.0;
+    prior.origin_y = 0.0;
+    prior.data.assign(12 * 11, 0);
+    for (int y = 0; y < 11; ++y) prior.data[y * 12 + 11] = 100;
+
+    const size_t copied = unionGrid(cur, prior);
+    EXPECT_GT(copied, 0u);
+    // 并集画布: x∈[0,1.2) y∈[0,1.1) -> 12x11
+    EXPECT_EQ(cur.width, 12);
+    EXPECT_EQ(cur.height, 11);
+    EXPECT_NEAR(cur.origin_x, 0.0, 1e-9);
+    EXPECT_NEAR(cur.origin_y, 0.0, 1e-9);
+    // 会话图原来那格 occupied 仍在 (x∈[1.1,1.2) y∈[1.0,1.1) -> col 11, row 10)
+    EXPECT_EQ(cur.data[10 * 12 + 11], 100);
+    // 旧图的 free 填充: (0.05, 0.05) -> row0 col0
+    EXPECT_EQ(cur.data[0], 0);
+    // 旧图未知、会话也没覆盖的格子仍是 unknown
+    EXPECT_EQ(cur.data[5 * 12 + 5], 0);   // 旧图是 free -> 已补
+}
+
+// unionGrid: 画布已覆盖旧图时只做 overlay (尺寸不变)。
+TEST(GridMerge, UnionNoGrowth) {
+    auto cur = makeGrid(3, 1, 0.1, 0.0, 0.0, {-1, -1, -1});
+    const auto prior = makeGrid(2, 1, 0.1, 0.0, 0.0, {100, 0});
+    EXPECT_EQ(unionGrid(cur, prior), 2u);
+    EXPECT_EQ(cur.width, 3);
+    EXPECT_EQ(cur.height, 1);
+    EXPECT_EQ(cur.data[0], 100);
+    EXPECT_EQ(cur.data[1], 0);
+    EXPECT_EQ(cur.data[2], -1);
+}

@@ -900,9 +900,12 @@ void PcdMapManager::overlayPriorGrid(GridInfo& info) {
         if (!m_has_prior_grid_ || m_prior_grid_.data.empty()) return;
         prior = m_prior_grid_;
     }
-    const size_t copied = rosiwit_slam::overlayGrid(info, prior);
+    // unionGrid: 画布先扩到 旧图 ∪ 本会话 的世界范围, 再把旧图补到 unknown 格上。
+    // 只 overlay 不扩画布会把存出来的图缩成"新扫区域"大小 (实机 2026-12-01).
+    const size_t copied = rosiwit_slam::unionGrid(info, prior);
     if (copied) {
-        std::cout << "[PcdMapManager] prior grid overlaid: " << copied << " cells" << std::endl;
+        std::cout << "[PcdMapManager] prior grid merged: " << copied << " cells (" << info.width
+                  << "x" << info.height << ")" << std::endl;
     }
 }
 
