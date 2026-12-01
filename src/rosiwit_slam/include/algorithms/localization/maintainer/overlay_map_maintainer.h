@@ -53,14 +53,6 @@ public:
         std::lock_guard<std::recursive_mutex> lk(m_mu);
         popOverlayDeltaLocked(out);
     }
-    bool save(const std::string& path) override {
-        std::lock_guard<std::recursive_mutex> lk(m_mu);
-        return saveLocked(path);
-    }
-    bool load(const std::string& path) override {
-        std::lock_guard<std::recursive_mutex> lk(m_mu);
-        return loadLocked(path);
-    }
 
     /// A 阶段(影子): 最近一次可信帧的扫描点里, 落在 overlay 体素上的点中
     /// w >= cfg.persistency_anchor 的占比; 只统计, 不参与决策. 无变化结构可见时返回 -1.
@@ -164,14 +156,13 @@ public:
     // ---- 加锁实现 (原函数体改名, 由上面的公开入口统一加锁) ----
     CloudType::Ptr snapshotOverlayLocked();
     void popOverlayDeltaLocked(CloudType::Ptr& out);
-    bool saveLocked(const std::string& path);
-    bool loadLocked(const std::string& path);
     CloudType::Ptr filterDeadBaseLocked(const CloudType::Ptr& cloud) const;
     void mergeChunkLocked(const PoseStamped& pose, const CloudType::Ptr& world);
     CloudType::Ptr getOverlayLocked(const PoseStamped& pose);
 
 private:
     static int64_t voxelKey(int cx, int cy, int cz);
+
     void addPoint(const Eigen::Vector3d& p);
     void rayCarve(const PoseStamped& pose, const CloudType::Ptr& scan_body);
     void observeHits(const PoseStamped& pose, const CloudType::Ptr& scan_body);
@@ -212,7 +203,9 @@ private:
     // 只在可信帧写; shadow=true 时不参与决策.
     struct PersistencyVoxel {
         static constexpr uint16_t kInfX = 0xFFFF;   // 本帧还没有这个类型的证据
-        uint8_t  w = 0;          // 可信度; 128 = 中性 (= ELite 的 ε 初值 0.5), 0 = 删除
+        // S2 (2026-12-01): w 的唯一真源是 MapModel::meta[pi].w (float)。
+        // 账本只记"哪个点"和计票单位, 不再存一份 w。
+        uint32_t pi = 0xFFFFFFFFu;   // 模型点下标 (meta[pi].w)
         uint8_t  miss = 0;       // 连续 free 证据帧数 (去抖)
         uint32_t last_key = 0;   // 上次计票的单位键 (session/day)
         uint32_t last_frame = 0; // 上次 hit 的帧号 (frame 单位用)
@@ -229,6 +222,16 @@ private:
         uint16_t free_x = kInfX;
     };
     std::unordered_map<int64_t, PersistencyVoxel> m_persistency;
+    /// w 的唯一读写口 (S2): 真源在模型 meta，账本只持点下标。
+    float wOf(const PersistencyVoxel& v) const {
+        if (!m_base_model || v.pi >= m_base_model->meta.size()) return 0.0f;
+        return m_base_model->meta[v.pi].w;
+    }
+    float& wRef(PersistencyVoxel& v) {
+        static thread_local float dummy = 0.0f;
+        if (!m_base_model || v.pi >= m_base_model->meta.size()) return dummy;
+        return m_base_model->meta[v.pi].w;
+    }
     // 账本的占用位图 (派生索引, 与 m_persistency 同步增删): 每 8^3 体素一块, 512 bit。
     // 只回答"这个体素在账本里吗" —— 一次位测试 (~1ns) 代替一次哈希查找 (实机 260 万条
     // 账本上 100~160ns)。端点附近 27 个邻格 / 射线沿途的采样点绝大多数是空体素。

@@ -616,7 +616,9 @@ TEST(OverlayMaintainerWeights, AnnotateBaseWeightsInPlaceKeepsSemantics)
     }
     PointType hit;
     hit.x = 1.0f; hit.y = 0.0f; hit.z = 0.0f; hit.intensity = 7.0f;
-    model.push(hit, 999.0f);
+    // S2: 账本里有的体素 -> w 以 meta 为准 (不再被账本覆盖);
+    // 这里故意给与保守器一致的 128, 验证"保留而非覆盖""
+    model.push(hit, 128.0f);
     PointType bad;                                // 非有限点: 丢弃
     bad.x = std::numeric_limits<float>::quiet_NaN(); bad.y = 0.0f; bad.z = 0.0f;
     model.push(bad, 999.0f);
@@ -627,12 +629,15 @@ TEST(OverlayMaintainerWeights, AnnotateBaseWeightsInPlaceKeepsSemantics)
     EXPECT_TRUE(model.aligned());
     EXPECT_EQ(model.points->width, static_cast<uint32_t>(model.size()));
     EXPECT_EQ(model.points->height, 1u);
-    int n_hit = 0, n_default = 0;
+    int n_hit = 0, n_default = 0;   // n_default = 未在账本中、保留自带 w 的点
     for (size_t i = 0; i < model.size(); ++i) {
         const PointType& p = model.points->points[i];
         ASSERT_TRUE(std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z));
         const bool is_hit = (p.x == 1.0f && p.y == 0.0f);
-        EXPECT_FLOAT_EQ(model.meta[i].w, is_hit ? 128.0f : 100.0f)
+        // S2: annotate 不再用账本的 w 覆盖模型 (w 的真源就在 meta),
+        // 只会给"没带 w"的点播种、给判死点标 kDrop。
+        // 所以这里的 999 应当原样保留 (它不在账本里,但已经带 w)。
+        EXPECT_FLOAT_EQ(model.meta[i].w, is_hit ? 128.0f : 999.0f)
             << "点 (" << p.x << "," << p.y << "," << p.z << ")";
         EXPECT_FLOAT_EQ(p.intensity, 7.0f) << "intensity 是反射率, 标注不能改写它";
         is_hit ? ++n_hit : ++n_default;
