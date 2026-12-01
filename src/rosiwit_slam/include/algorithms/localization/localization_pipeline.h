@@ -7,6 +7,7 @@
 #include <deque>
 #include <condition_variable>
 #include <atomic>
+#include "slam_core/map_policy.h"
 #include "algorithms/localization/local_map/session_map.h"
 #include "slam_core/i_localization.h"
 #include "rosiwit_common/executor.hpp"
@@ -308,6 +309,9 @@ private:
         m_tilt_frame_sigma = -1.0;
     }
     Eigen::Matrix4f m_lidar_to_imu = Eigen::Matrix4f::Identity();
+    // 写图判据唯一出处 (2026-12-01): 阈值从配置装配一次,
+    // onLidar 里只调具名判定, 不再出现裸阈值与 && 长串。
+    MapPolicy           m_policy;
     MaintainerConfig    m_maintainer_cfg;
 
     // ---- B 阶段: 突变场景滚动子图 (shadow: 只累积 + 日志, 暂不参与匹配) ----

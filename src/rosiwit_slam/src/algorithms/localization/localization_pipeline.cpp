@@ -673,6 +673,25 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
             getv<int>(smc, "min_kf_hits", m_session_map_min_kf_hits);
         m_consistency_period = std::max(1, getv<int>(smc, "consistency_period_s", m_consistency_period));
     }
+    // ---- 写图判据集中装配 (2026-12-01) ----
+    // 阈值只从这里来; onLidar 里不再出现裸数字。
+    {
+        m_policy.c.credible_fitness      = m_monitor_cfg.credible_fitness;
+        m_policy.c.degraded_fitness      = m_monitor_cfg.degraded_fitness;
+        m_policy.c.lost_fitness          = m_monitor_cfg.lost_fitness;
+        m_policy.c.write_bar_bridging    = m_sm_write_fitness;
+        m_policy.c.max_rmse              = m_maintainer_cfg.max_rmse;
+        m_policy.c.pose_corr_m           = 0.10;
+        m_policy.c.pose_corr_deg         = 1.0;
+        m_policy.c.monitor_enabled       = m_monitor_cfg.enabled;
+        m_policy.c.maintainer_shadow     = m_maintainer_cfg.shadow;
+        m_policy.c.corridor_block_write  = m_corridor_block_write;
+        m_policy.c.session_map_enabled   = m_session_map_enabled;
+        m_policy.c.settle_anchor_s       = m_session_flush_anchor_s;
+        for (const auto& bad : m_policy.validate()) {
+            std::cerr << "[map_policy] 配置自相矛盾: " << bad << std::endl;
+        }
+    }
     SessionMap::Config smc_cfg;
     smc_cfg.radius = m_session_map_radius;
     smc_cfg.voxel = m_session_map_voxel;
@@ -4793,8 +4812,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         if (fd.last_rel_time >= 0.0 && f.end_time - fd.last_rel_time <= 0.5) {
             divergence = fd.last_rel_residual;
         }
-        const bool tracking = (m_status == LOCALIZED) &&
-            (!m_monitor_cfg.enabled || res.fitness >= m_monitor_cfg.credible_fitness);
+        const bool tracking = m_policy.tracking(m_status == LOCALIZED, res.fitness);
         // 插入比定位更严格: 位姿必须通过"锚质量"判据 (内点 + JtJ 最小特征值比),
         // 只看 fitness 会把 0.80~0.84 的假锁当成可信, 把错误几何写进 overlay.
         // 写图用**匹配位姿 res.pose**, 不用融合后的 out_pose: 匹配位姿才是"让这片
@@ -4812,8 +4830,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         // 写入需 rmse<=max_rmse + corr<=10cm/1° + anchorOk。
         // ★2026-11-29: 还拿着桥接联合目标时 (刚退出桥接、新底图目标还没切回来),
         // res.fitness 含子图自证, 不能当写图依据。等 m_cached_target_joint 变 false。
-        const bool base_anchored = !m_on_submap && !m_cached_target_joint &&
-            res.fitness >= m_monitor_cfg.credible_fitness;
+        const bool base_anchored =
+            m_policy.writeAnchored(m_status == LOCALIZED, m_on_submap, m_cached_target_joint,
+                                   res.fitness);
         // 机器人侧补充 (2026-11-24): 位姿稳定性门 —— 刚发生 >10cm/>1° 修正的帧、
         // coast 帧(预测顶着的)位姿不可信, rmse 超标说明残余大; 写进去会和原有结构
         // 岔成两层(实车叠图)。与 T4 正交, 叠加生效。
@@ -5216,9 +5235,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                         //   (accepted+位姿稳+fitness>=write_bar) 决定, 不会写入脏帧。
                         //   牺牲的场景: 开机就在剧变区 (fitness<0.85) 时不开图 -> 没有子图可
                         //   桥接, 只能靠底图/重定位。这是 2026-11-29 讨论后的取舍。
-                        const double write_bar = !m_on_submap
-                                                     ? m_monitor_cfg.lost_fitness
-                                                     : m_sm_write_fitness;
+                        // 门槛唯一出处: 开图态用 lost_fitness, 桥接态用 write_fitness_bridging
+                        const double write_bar = m_policy.writeBar(m_on_submap);
                         if (!m_session_map.active() && m_status.load() == LOCALIZED &&
                             res.fitness >= m_monitor_cfg.credible_fitness &&
                             corridor_write_ok) {
@@ -5262,19 +5280,19 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                         //   **联合目标**的支撑度, 不代表底图锚定, 不能拿它结算。优先用
                         //   后台底图探测 fitness_base; 没有探测值时退回"非桥接 + 联合即底图"。
                         const double fb = m_fitness_base.load();
-                        const bool base_anchored =
-                            (m_status.load() == LOCALIZED) && corridor_write_ok &&
-                            ((fb >= 0.0) ? (fb >= m_monitor_cfg.credible_fitness)
-                                         : (!m_on_submap &&
-                                            res.fitness >= m_monitor_cfg.credible_fitness));
+                        // 结算用判据: 优先后台底图探测 (桥接态下联合 fitness 是自证)
+                        const bool anchor_settle = m_policy.baseAnchored(
+                            m_status.load() == LOCALIZED, corridor_write_ok, m_on_submap,
+                            fb, res.fitness);
                         const size_t n_kf = m_session_map.keyframes();
-                        if (m_session_flush_anchor_s > 0.0 && base_anchored && n_kf > 1) {
+                        if (m_session_flush_anchor_s > 0.0 && anchor_settle && n_kf > 1) {
                             if (m_anchor_since_s < 0.0) m_anchor_since_s = now_s;
-                            if (now_s - m_anchor_since_s >= m_session_flush_anchor_s) {
+                            if (m_policy.shouldSettleAnchored(anchor_settle,
+                                                              now_s - m_anchor_since_s, n_kf)) {
                                 settleSubmap(SettleReason::AnchoredIdle, out_pose);
                                 m_anchor_since_s = now_s;   // 防抖: 下个周期再结算
                             }
-                        } else if (!base_anchored) {
+                        } else if (!anchor_settle) {
                             m_anchor_since_s = -1.0;
                         }
                                 m_frame_perf->mark(9);     // post 子阶段: 走出子图的关键帧段级结算 (popLeavingKfs + 投递 mergeChunk) 之后
