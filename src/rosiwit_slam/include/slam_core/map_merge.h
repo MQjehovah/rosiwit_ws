@@ -112,10 +112,10 @@ inline MapMergeStats mergeExtendedMap(CloudType::Ptr& merged_cloud,
                  (new_cloud ? new_cloud->size() : 0) + 16);
 
     // 旧图先入 (重复体素保留旧图的点)
+    const Eigen::Matrix4f T = poseToMatrix(init_pose);
     appendCloud(merged_cloud, prior_cloud, nullptr, v, &seen);
     st.prior_pts = merged_cloud->size();
-    appendCloud(merged_cloud, new_cloud, &(const Eigen::Matrix4f&)poseToMatrix(init_pose),
-                v, &seen);
+    appendCloud(merged_cloud, new_cloud, &T, v, &seen);
     st.new_pts = merged_cloud->size() - st.prior_pts;
     st.merged_pts = merged_cloud->size();
 
@@ -126,7 +126,6 @@ inline MapMergeStats mergeExtendedMap(CloudType::Ptr& merged_cloud,
         merged_kfs.push_back(kf);
     }
     st.prior_kf = merged_kfs.size();
-    const Eigen::Matrix4f T = poseToMatrix(init_pose);
     for (const auto& kf : new_kfs) {
         if (!kf.cloud || kf.cloud->empty()) { ++st.dropped_kf; continue; }
         KeyFrame out = kf;
