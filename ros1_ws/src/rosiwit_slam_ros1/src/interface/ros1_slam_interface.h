@@ -485,7 +485,11 @@ private:
     std::atomic<double> loaded_map_mtime_{0.0};   // 同名地图重存检测: 加载时 mtime
     // 保存前质量门限
     double map_quality_free_min_m2_ = 1.0;
-    double map_quality_unknown_max_ = 0.60;    // 旧 curr_map_path_
+    // 2026-12-01: 0.60 -> 0.85. 实测一次正常会话 (走几条过道) 的 unknown
+    // 在观测包围盒内就有 72%: ray_casting 只把扫到的区域标 free, 走廊之间
+    // 未扫到的大块区域本就是 unknown。用 60% 会把合格图全拒。
+    // 防底由 free_area 门负责 (实测 556 m2), unknown 只防几乎全空。
+    double map_quality_unknown_max_ = 0.85;    // 旧 curr_map_path_
     std::atomic<uint32_t> pub_reset_mask_{0};   // 见 kPubReset* 位定义 (服务线程置位)
     uint64_t pub_reset_seen_ = 0;               // 仅 slam_pub 线程访问
     // /switch_map 就绪信号 (后台加载任务写, 服务线程读)
