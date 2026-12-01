@@ -1300,7 +1300,7 @@ bool SlamPipeline::resetForNewMapping(const std::string& config_path) {
     //
     // 0) 普通建图 = 不带旧图先验; 扩展建图在 reset 之后再显式打开。
     clearExtendState();
-    // 0) 停定位 worker，避免 reset 模块时 worker 仍持有 m_localization。
+    // 0b) 停定位 worker，避免 reset 模块时 worker 仍持有 m_localization。
     stopLocalizationWorker();
     // 0b) 先把模式置为 IDLE 并清掉 LIO 队列/前端, 否则重建期间传感器线程还会
     //     把旧 IMU 灌进新前端 (reset 完成得比一帧 IMU 慢)。
@@ -1358,14 +1358,6 @@ void SlamPipeline::clearExtendState() {
     m_extend_prior_cloud.reset();
     m_extend_merged_kfs.clear();
     m_extend_stats = MapMergeStats();
-}
-
-bool SlamPipeline::extendState(PoseStamped& init, bool& finalized) {
-    std::lock_guard<std::mutex> lk(m_extend_mu);
-    if (!m_extending.load()) return false;
-    init = m_extend_init;
-    finalized = m_extend_finalized;
-    return true;
 }
 
 bool SlamPipeline::beginExtendMapping(const MapData& prior, const GridInfo& prior_grid,

@@ -266,8 +266,6 @@ private:
     CloudType::Ptr m_extend_prior_cloud;      // 旧图点云缓存 (避免每次发布都 exportCloud)
     std::vector<KeyFrame> m_extend_merged_kfs;  // finalize 后的导出关键帧
     MapMergeStats m_extend_stats;
-    /// 取一份 (init, 是否已 finalize) 快照; 未在扩图时返回 false。
-    bool extendState(PoseStamped& init, bool& finalized);
     /// 旧图点云 + 变换到旧图坐标系的会话点云 (实时预览用; 未 finalize 时)。
     bool buildExtendedPreviewCloud(CloudType::Ptr& out);
     /// 清掉扩展建图状态 (退出/重新开始扩图/普通建图)。
