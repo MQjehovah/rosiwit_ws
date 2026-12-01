@@ -4909,6 +4909,33 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         }
         // ★写入门槛全部在这里 (跟踪线程) 判定, 语义不变; 账本写入本身交给地图更新线程 (2026-11-27):
         // 入队永不阻塞, 账本跟不上时丢最旧的观测 (账本证据是累积的), 定位不再为账本耗时。
+        // 2026-12-01 诊断: 现场反馈"地图强度一直没变", 把写图门逐项打出来
+        // (限频 5s, 只在未写入时打), 直接看是哪一项卡住。
+        {
+            static auto wg_last = std::chrono::steady_clock::time_point{};
+            const auto wg_now = std::chrono::steady_clock::now();
+            const bool wg_pass = base_anchored && !m_maintainer_cfg.shadow &&
+                                 m_coast_count == 0 && pose_stable && corridor_write_ok &&
+                                 allowMapInsert(tracking, accepted, divergence, m_maintainer_cfg) &&
+                                 anchorOk(res, accepted);
+            if (!wg_pass && (wg_last.time_since_epoch().count() == 0 ||
+                             std::chrono::duration_cast<std::chrono::seconds>(wg_now - wg_last).count() >= 5)) {
+                wg_last = wg_now;
+                std::cout << "[write_gate] BLOCKED anchored=" << base_anchored
+                          << " shadow=" << m_maintainer_cfg.shadow
+                          << " coast=" << m_coast_count
+                          << " pose_stable=" << pose_stable
+                          << " corridor_ok=" << corridor_write_ok
+                          << " insert_ok=" << allowMapInsert(tracking, accepted, divergence, m_maintainer_cfg)
+                          << " anchorOk=" << anchorOk(res, accepted)
+                          << " | fit=" << res.fitness
+                          << " base_fit=" << m_fitness_base.load()
+                          << " corr_m=" << corr_m << " corr_deg=" << corr_deg
+                          << " rmse=" << res.rmse
+                          << " accepted=" << accepted << " on_submap=" << m_on_submap
+                          << std::endl;
+            }
+        }
         if (base_anchored && !m_maintainer_cfg.shadow &&
             m_coast_count == 0 && pose_stable && corridor_write_ok &&
             allowMapInsert(tracking, accepted, divergence, m_maintainer_cfg) &&

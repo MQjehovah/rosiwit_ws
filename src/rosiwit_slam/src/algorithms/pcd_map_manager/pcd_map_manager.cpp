@@ -792,6 +792,9 @@ bool PcdMapManager::saveGridMap(const std::string& pgm_path, const std::string& 
     post.resolution = info.resolution;
     post.point_spacing = save_voxel;
     applyGridPostProcess(info, post);
+    // 扩展建图: 存盘图同样要和旧图并集 (画布 + free space), 否则 pgm 只有本会话大小
+    // (实机 2026-12-01: 只补了质量门限那张图, 存出来的 pgm 是 60m 见方).
+    overlayPriorGrid(info);
 
     if (!saveGridMapPGM(info, pgm_path, yaml_path, frame_id)) return false;
 
