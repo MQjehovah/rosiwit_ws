@@ -55,7 +55,6 @@ bool waitUntil(F f, int timeout_ms = 2000)
 MaintainerConfig testCfg()
 {
     MaintainerConfig c;
-    c.enabled = true;
     c.voxel = 0.3;
     c.cell = 10.0;
     c.radius = 60.0;

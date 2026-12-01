@@ -147,6 +147,24 @@ void SessionMap::update(const CloudType& scan_body, const PoseStamped& pose_worl
     maybePruneHits();
 }
 
+std::vector<SessionMap::EpKf> SessionMap::popAllKfs(bool keep_newest) {
+  std::vector<EpKf> out;
+  if (keep_newest && !m_kfs.empty()) {
+    // 保留最后一帧, 其余搬走
+    EpKf last = std::move(m_kfs.back());
+    m_kfs.pop_back();
+    out.swap(m_kfs);
+    m_kfs.push_back(std::move(last));
+  } else {
+    out.swap(m_kfs);
+  }
+  view_.reset();
+  view_dirty_ = true;
+  kf_hits_.clear();
+  m_frames_since_kf_ = 0;
+  return out;
+}
+
 size_t SessionMap::applyExitCorrection(const PoseStamped& reliable) {
     if (m_kfs.empty()) return 0;
     // ROLL Fig.3 简化闭式解: 里程计因子把关键帧串联, 两端各一个全局匹配因子。

@@ -149,6 +149,7 @@ public:
         m_commit_sink = std::move(hook);
     }
     uint64_t revision() const override { return m_revision.load(); }   // 原子量: 目标缓存判失效在定位线程上
+    uint64_t saveRevision() const override { return m_saverev.load(); }  // 原子量: w 版本 (落盘触发用)
     /// 内存归因 (诊断): 账本/索引的条目数与估算占用 (JSON 片段, 不带外层花括号)
     std::string memStatsJson() const override;
     // ---- 加锁实现 (原函数体改名, 由上面的公开入口统一加锁) ----
@@ -341,6 +342,11 @@ private:
     // [诊断] collectNovel 各分支计数, 定位"新结构不进 overlay"
     size_t m_dbg_scan = 0, m_dbg_seen = 0, m_dbg_base = 0, m_dbg_kd = 0, m_dbg_cluster = 0;
     std::atomic<uint64_t> m_revision{0};   // 内容版本号: addPoint/load 自增, 供目标缓存判失效 (读方不加锁)
+    // 权重版本号 + 计数 (2026-12-01): 落盘要能看到"只改了 w"的情况, 诊断要能看到
+    // "底图体素到底被投过票没有"。三个都是原子量, 读方不加锁。
+    std::atomic<uint64_t> m_saverev{0};      // 落盘版本: w 变一次 +1 (别用于目标缓存)
+    std::atomic<size_t>   m_w_votes{0};    // 命中的 w 累加次数
+    std::atomic<size_t>   m_w_decays{0};   // free 衰减 / 判死次数
 
     // L13 位姿图: 变化关键帧缓冲 (pose + 机体系点云)
     struct KfBuf { PoseStamped pose; CloudType::Ptr body; };

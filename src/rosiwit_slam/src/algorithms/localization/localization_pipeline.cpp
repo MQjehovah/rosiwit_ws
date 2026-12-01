@@ -157,6 +157,8 @@ bool LocalizationPipeline::init(const std::string& config_path) {
     m_maintainer_name  = getv<std::string>(pipe, "map_maintainer", m_maintainer_name);
     // 工作图落盘周期 (分钟, <=0 = 关闭周期落盘); 现场临时 10 分钟验证
     m_working_map_save_min = getv<double>(pipe, "working_map_save_min", m_working_map_save_min);
+    // 子图 → 底图 周期结算: 锚定持续 N 秒就把剩余关键帧并进账本 (0=关闭)
+    m_session_flush_anchor_s = getv<double>(pipe, "session_flush_anchor_s", m_session_flush_anchor_s);
     // 输出位姿限速 (安全防护): 超物理上限的位姿跳变按上限滑移, 不直通导航
     m_out_v_max  = getv<double>(pipe, "output_v_max", m_out_v_max);
     m_out_wz_max = getv<double>(pipe, "output_wz_max", m_out_wz_max);
@@ -1246,6 +1248,7 @@ void LocalizationPipeline::mapSaveWorker() {
                 err = "unknown exception";
             }
             if (ok) {
+                ++m_save_ok_n;
                 std::cout << "[working_map] saved: " << working_map << " (" << n_total
                           << " pts; overlay=" << n_ov << " drop=" << n_drop << " vox_ms=" << ms_vox
                           << " ann_ms=" << ms_ann << " ann_frames=" << ann_frames
@@ -1254,6 +1257,8 @@ void LocalizationPipeline::mapSaveWorker() {
                 std::cout << "[working_map] save aborted at " << stage
                           << " (map switched / shutting down)" << std::endl;
             } else {
+                ++m_save_fail_n;
+                { std::lock_guard<std::mutex> g(m_save_evt_mu); m_save_last_err = std::string(stage) + ": " + err; }
                 std::cerr << "[working_map] save FAILED at " << stage << ": " << err
                           << " (检查目录属主/磁盘空间)" << std::endl;
             }
@@ -5145,6 +5150,43 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                                                                      kf.pose, std::move(kf.world), {}});
                             }
                         }
+                        // ★2026-12-01: 锚回底图后**周期性**把子图证据并进账本。
+                        //   原逻辑只有"关键帧走出覆盖区"才 mergeChunk —— 桩上/小范围活动
+                        //   永远不触发: AO7 实测跑 21h、session_map 攒了 3.6 万点、
+                        //   cells/dead_base/model.pts 全没变, 失电即丢。
+                        //   判据复用"开图"那条 (LOCALIZED + fitness>=credible + 走廊可写),
+                        //   持续 session_flush_anchor_s 秒结算一次; 0 = 关闭 (旧行为)。
+                        // ★"锚回底图"的准确判据: 桥接态 (m_on_submap) 下 res.fitness 是
+                        //   **联合目标**的支撑度, 不代表底图锚定, 不能拿它结算。优先用
+                        //   后台底图探测 fitness_base; 没有探测值时退回"非桥接 + 联合即底图"。
+                        const double fb = m_fitness_base.load();
+                        const bool base_anchored =
+                            (m_status.load() == LOCALIZED) && corridor_write_ok &&
+                            ((fb >= 0.0) ? (fb >= m_monitor_cfg.credible_fitness)
+                                         : (!m_on_submap &&
+                                            res.fitness >= m_monitor_cfg.credible_fitness));
+                        const size_t n_kf = m_session_map.keyframes();
+                        if (m_session_flush_anchor_s > 0.0 && base_anchored && n_kf > 1) {
+                            if (m_anchor_since_s < 0.0) m_anchor_since_s = now_s;
+                            if (now_s - m_anchor_since_s >= m_session_flush_anchor_s) {
+                                auto all = m_session_map.popAllKfs(/*keep_newest=*/true);
+                                const size_t n_flush = all.size();
+                                for (auto& kf : all) {
+                                    if (!m_map_update) break;
+                                    submitMapUpdate(MapUpdateWorker::Job{
+                                        MapUpdateWorker::Kind::Merge, kf.pose,
+                                        std::move(kf.world), {}});
+                                }
+                                m_flush_kfs_n += n_flush;
+                                m_anchor_since_s = now_s;   // 防抖: 下个周期再结算
+                                std::cout << "[session_map] flush " << n_flush
+                                          << " kfs -> w ledger (anchored "
+                                          << m_session_flush_anchor_s << "s, total="
+                                          << m_flush_kfs_n.load() << ")" << std::endl;
+                            }
+                        } else if (!base_anchored) {
+                            m_anchor_since_s = -1.0;
+                        }
                                 m_frame_perf->mark(9);     // post 子阶段: 走出子图的关键帧段级结算 (popLeavingKfs + 投递 mergeChunk) 之后
                     }
                     session_map_active = m_session_map.active() ? 1 : 0;
@@ -5170,19 +5212,26 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                     static std::chrono::steady_clock::time_point wm_last =
                         std::chrono::steady_clock::now();
                     static uint64_t wm_last_rev = 0;
+                    static uint64_t wm_last_saverev = 0;
                     const uint64_t rev = m_maintainer->revision();
+                    const uint64_t saverev = m_maintainer->saveRevision();
                     const auto now = std::chrono::steady_clock::now();
                     const bool due = (m_working_map_save_min > 0.0) &&
                         (now - wm_last) >= std::chrono::duration_cast<std::chrono::seconds>(
                                               std::chrono::duration<double, std::ratio<60>>(
                                                   m_working_map_save_min));
-                    const bool changed = (rev != wm_last_rev);
+                    // ★2026-12-01: 纯 w 变化 (命中/衰减/判死) 不改 revision(),
+                    //   只改 saveRevision(); 不看后者的话"只改了权重"永远不落盘
+                    //   (AO7 实测: 跑 21 小时、map.overlay.pcd 停在 11-26)。
+                    const bool changed = (rev != wm_last_rev) || (saverev != wm_last_saverev);
                     bool posted = false;
                     if (due && changed) {
                         std::lock_guard<std::mutex> sk(m_save_mu);
                         if (m_save_thread.joinable() && !m_save_busy && !m_save_req) {
                             wm_last = now;            // 先占位, 防止重复触发
                             wm_last_rev = rev;
+                            wm_last_saverev = saverev;
+                            ++m_save_req_n;
                             // ★深拷贝给落盘线程 (账本锁内): 工作图会被 addPoint 追加
                             //   (与 m_map 同一指针), 落盘线程直接做 voxelDownsample 会与
                             //   地图更新线程的 push 并发 -> SIGSEGV (2026-11-28 实车,
@@ -5305,6 +5354,11 @@ std::string LocalizationPipeline::debugStatsJson() {
        << ",\"pose_yaw\":" << std::atan2(m_pose.rot(1, 0), m_pose.rot(0, 0)) * 57.2957795
        // ★内存归因 (2026-11-30): 每个子系统的实际条目数/估算占用, 用于回答
        //   "内存到底在哪"。数值只求量级正确, 变化趋势比绝对值更有用。
+       << ",\"evt\":{\"save_req\":" << m_save_req_n.load()
+       << ",\"save_ok\":" << m_save_ok_n.load()
+       << ",\"save_fail\":" << m_save_fail_n.load()
+       << ",\"flush_kfs\":" << m_flush_kfs_n.load()
+       << ",\"save_err\":\"" << [this]{ std::lock_guard<std::mutex> g(m_save_evt_mu); return m_save_last_err; }() << "\"}"
        << ",\"mem\":{\"model\":{\"pts\":" << (m_model ? m_model->size() : 0)
        << ",\"meta_mb\":"
        << static_cast<double>((m_model ? m_model->meta.size() : 0) * sizeof(VoxelMeta)) / (1024.0 * 1024.0)

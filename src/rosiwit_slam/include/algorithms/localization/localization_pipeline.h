@@ -412,6 +412,17 @@ private:
     // 统一工作图 (map.overlay.pcd) 落盘周期 (分钟): revision 有变化才写。
     // 2026-11-25: 临时 10 分钟 (现场验证 overlay 自更新), 验证完回 60。
     double m_working_map_save_min = 60.0;
+    /// 子图 → 底图 周期结算 (秒): 位姿锚回底图后持续这么久就把剩余关键帧并进 w 账本。
+    /// 0 = 关闭 (保持旧行为: 只有走出子图覆盖才结算)。
+    double m_session_flush_anchor_s = 0.0;
+    double m_anchor_since_s = -1.0;       // 连续锚定的起始时刻 (-1 = 未锚定)
+    std::atomic<size_t> m_flush_kfs_n{0}; // 已并回账本的关键帧数 (诊断)
+    // 落盘事件计数 (诊断): 现场日志读不到, 用 loc_stats 看
+    std::atomic<size_t> m_save_req_n{0};
+    std::atomic<size_t> m_save_ok_n{0};
+    std::atomic<size_t> m_save_fail_n{0};
+    std::string m_save_last_err;          // 最近一次落盘失败原因 (m_save_evt_mu 保护)
+    std::mutex  m_save_evt_mu;
     double m_sm_write_corr_m = 0.25;    // 允许的单帧修正
     double m_sm_write_corr_deg = 3.0;
 

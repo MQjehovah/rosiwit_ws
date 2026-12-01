@@ -103,6 +103,12 @@ public:
   /// 走出子图覆盖的关键帧整体退出 (由管道取走做一次性融合+雕刻)。
   /// 只按 XY 距离判断 (z 由车辆高度决定, 不参与)。
   std::vector<EpKf> popLeavingKfs(const Eigen::Vector3d& cur_xy);
+  /// 取出**全部**关键帧并清空 (2026-12-01)。
+  /// 用于"位姿锚回底图后周期性结算": 原逻辑只有走出覆盖区才 mergeChunk,
+  /// 桩上/小范围活动永远不触发, 子图证据全部留在内存、失电即丢。
+  /// keep_newest=true 时保留**最新一帧**关键帧 (它覆盖当前视野, 清空会让子图目标
+  /// 瞬间变空, 下一帧才补回来 —— 桥接态下这一帧可能就是丢跟踪的那一帧)。
+  std::vector<EpKf> popAllKfs(bool keep_newest = true);
 
 private:
   void rebuildView() const;

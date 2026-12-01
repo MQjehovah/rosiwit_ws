@@ -381,6 +381,8 @@ void OverlayMapMaintainer::voteHit(int64_t vk, double x) {
     if (m_cfg.persistency_unit >= 2) v.last_key = currentUnitKey();
     const int nw = static_cast<int>(v.w) + d;
     v.w = static_cast<uint8_t>(nw > 255 ? 255 : nw);
+    ++m_saverev;      // w 变了: 供落盘触发 (纯 w 变化不改 m_revision)
+    ++m_w_votes;
 }
 
 void OverlayMapMaintainer::applyFreeVotes() {
@@ -406,6 +408,8 @@ void OverlayMapMaintainer::applyFreeVotes() {
         if (m_cfg.persistency_unit >= 2) v.last_miss_key = currentUnitKey();
         const bool from_base = v.from_base;
         v.w = (v.w > d) ? static_cast<uint8_t>(v.w - d) : 0;
+        ++m_saverev;      // 衰减/判死也是 w 变化
+        ++m_w_decays;
         if (v.w == 0) {
             m_persistency.erase(kv.first);
             m_voxel_seen.erase(kv.first);
@@ -1005,6 +1009,7 @@ bool OverlayMapMaintainer::loadLocked(const std::string& path) {
             }
         }
     }
+    ++m_saverev;   // 载入的账本就位: 视作一次 w 变化, 保证首轮落盘能被触发
     return m_overlay_count > 0;
 }
 
@@ -1198,6 +1203,9 @@ std::string OverlayMapMaintainer::memStatsJson() const {
        << ",\"cells\":" << m_cells.size()
        << ",\"cell_pts\":" << cell_pts
        << ",\"cell_mb\":" << static_cast<double>(cell_pts * sizeof(PointType)) / MB
+       << ",\"save_rev\":" << m_saverev.load()
+       << ",\"w_votes\":" << m_w_votes.load()
+       << ",\"w_decays\":" << m_w_decays.load()
        << ",\"base_pts\":" << base_pts
        << ",\"base_mb\":" << static_cast<double>(base_pts * sizeof(PointType)) / MB
        << "}";

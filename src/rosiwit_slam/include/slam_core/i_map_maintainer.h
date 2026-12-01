@@ -73,6 +73,12 @@ public:
     /// 配准目标缓存用它判断失效 —— 静态环境下 overlay 不增长, 目标(降采样+KD树)
     /// 可跨帧复用, 不必每帧重建(实测每帧重建把位姿输出拖到 10Hz, 雷达是 15.8Hz)。
     virtual uint64_t revision() const { return 0; }
+    /// 落盘版本号: **只给落盘触发用**, 别拿去判目标缓存失效。
+    /// 语义 = "自上次落盘以来有没有值得持久化的变化", 包含 w 的变化
+    /// (hit 投票 / free 衰减 / 判死 / 载入), 而 revision() 只反映增删点。
+    /// 2026-12-01: 落盘原来只看 revision(), 纯 w 更新永远不会落盘 (AO7 实测
+    /// 跑 21h、map.overlay.pcd 停在 11-26)。
+    virtual uint64_t saveRevision() const { return 0; }
 
     /// 诊断: 最近一帧参与"新结构候选"计票的体素数 / 本帧实际沉淀的体素数
     virtual size_t lastNovelVotes() const { return 0; }

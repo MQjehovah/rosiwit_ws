@@ -51,7 +51,6 @@ MapModelPtr mkModel(const CloudType::Ptr& c) { return std::make_shared<MapModel>
 MaintainerConfig testCfg()
 {
     MaintainerConfig c;
-    c.enabled = true;
     c.voxel = 0.3;
     c.cell = 10.0;
     c.radius = 60.0;
