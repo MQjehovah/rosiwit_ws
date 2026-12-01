@@ -254,3 +254,36 @@ save 线程：取 shared_ptr<const MapModel> 快照（写时复制，无锁）
    载入时由 `map.pcd` 与工作图点的体素差集推导一次。
 4. **不改线上 PCD 格式**: `w`(FLOAT32) + `flags`(UINT8) 保持; `from_base` 用
    `flags` 的保留位在**内存**里表达, 落盘时清零, 不引入新旧文件兼容分支。
+
+---
+
+## 11. 代码审计 (2026-12-02, 三份独立评审)
+
+范围 `6ac89c3^..74f0c80`。结论: 架构方向正确 (w 单一真源 / 版本三元组 / 策略集中 / gen 栅栏 /
+坐标系收敛 / Eigen 修复 / PGM 行序), 问题集中在**数据约定**与**生命周期**。已在 `5ac0946` 修复:
+
+| 级别 | 位置 | 问题 | 修法 |
+|---|---|---|---|
+| Critical | `map_update_worker` | `m_obs` 入队按 droppable 计、出队按 kind 减 | 统一 `isDroppable()`; flush 把 Merge 丢失计入 dropped |
+| Critical | `map_merge.h` | `KeyFrame.cloud` 是机体系, 合并又乘 init | 只改 pose; 单测断言 `pose∘cloud == init∘P∘C` |
+| Critical | `session_map` 修正函数 | 只改 pose 不动 world 点 | 点云/质心一起刚体变换, `kf_hits_` 重建 |
+| Critical | `pruneKfs`/`popLeavingKfs` 顺序 | 每帧 prune 抢先删掉离开的帧 | 每 tick 先 settle 再 update; prune 退为 ×1.5 兜底 |
+| Important | LOST/INIT 注入、绝对重锚 | 未修正帧 merge 进账本 | `SettleReason::Untrusted` 丢弃 |
+| Important | `fitness_base` | 无时间戳, 冻结值误判锚定 | 带时间戳 (>3 s 无效), 进桥接作废 |
+| Important | `size()` 锁外重建 | 数据竞争 | `sizeCached()` |
+| Important | `update()` | `kf_min_frames` 死路径; 静止子图为空 | `++m_frames_since_kf_`; 空首帧就地填入 |
+| Important | `popAllKfs` | 绕过瞬态过滤; 清 `kf_hits_` | 复用过滤; keep_newest 不清表 |
+| Important | `setBaseMap` | 跨图残留 `m_hits` 等 | 一并清理 |
+| Important | `max_voxels` | 把底图体素也计数, 触发清空账本 | 只计 overlay |
+| Important | 落盘快照 | 跟踪线程持 `m_mu` 拷 140MB | 移到 `mapSaveWorker` |
+| Important | `/slam/debug/overlay_map` | 兜底拿反射率冒充 w | 拿不到 w 不发; 兜底读 `meta.w` |
+| Important | 扩展 finalize | `/map`/`/global_map` 二次乘 corr | finalized → Identity |
+| Important | `final_map_locked_` | 永不清除, 僵尸会话丢帧 | `unlockForMapping()` + load/append 解锁; 存图成功 `extending_=false` |
+| Important | 建图态位姿 | 不缓存; LOST 位姿被缓存 | `publishMappingPose` 缓存; LOST 不缓存; `isfinite` |
+| Important | 质量门 | `MAP_QUALITY_NO_GRID` 仍拦截 | 只告警 |
+
+未修 (Minor / 需现场验证, 留后续): 子图改存机体系扫描 (ROLL 原生) 以彻底消除 C3 类问题;
+`MapPolicy.canWriteFrame` 补齐 divergence/anchorOk 后替换 onLidar 三处 && 链;
+`setMapImpl` 首次载入路径先建 wm 再 `setBaseMap` + commit hook; 判死后重生体素旧几何回写;
+实时栅格构建移出 `core_mu_`; `memStatsJson` try_lock; 走廊重锁结果加 generation。
+
