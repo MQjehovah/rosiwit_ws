@@ -94,6 +94,7 @@ struct LongitudinalMatch {
     double overlap = 0.0;     // 峰位重叠比例
     double sigma = 0.0;       // 沿轴不确定度 (m)
     int    shift_bins = 0;
+    const char* reason = "";  // ok|boundary|score|margin|overlap|size
 };
 
 namespace longitudinal_detail {
@@ -128,6 +129,7 @@ inline LongitudinalMatch correlateLongitudinal(const LongitudinalSignature& map_
                                                const LongitudinalSignatureConfig& cfg) {
     LongitudinalMatch out;
     const int n = static_cast<int>(map_sig.occ.size());
+    out.reason = "size";
     if (n < 8 || static_cast<int>(scan_sig.occ.size()) != n) return out;
     if (std::fabs(map_sig.bin - scan_sig.bin) > 1e-9 ||
         std::fabs(map_sig.origin - scan_sig.origin) > 1e-6) {
@@ -164,7 +166,7 @@ inline LongitudinalMatch correlateLongitudinal(const LongitudinalSignature& map_
         overlap[static_cast<size_t>(k + K)] = cnt;
         if (s > best) { best = s; best_k = k; }
     }
-    if (best < -1.0) return out;
+    if (best < -1.0) { out.reason = "overlap"; return out; }
     out.score = best;
     out.shift_bins = best_k;
     out.overlap = static_cast<double>(overlap[static_cast<size_t>(best_k + K)]) /
@@ -182,9 +184,9 @@ inline LongitudinalMatch correlateLongitudinal(const LongitudinalSignature& map_
     out.second = second;
 
     // 主峰落在搜索边界: 无法判断峰位, 拒绝。
-    if (best_k <= -K || best_k >= K) return out;
-    if (best < cfg.min_score) return out;
-    if (second > -1.0 && best - second < cfg.min_margin) return out;
+    if (best_k <= -K || best_k >= K) { out.reason = "boundary"; return out; }
+    if (best < cfg.min_score) { out.reason = "score"; return out; }
+    if (second > -1.0 && best - second < cfg.min_margin) { out.reason = "margin"; return out; }
 
     // 抛物线拟合估计峰宽 -> sigma (m)
     const double ym = score[static_cast<size_t>(best_k - 1 + K)];
@@ -199,6 +201,7 @@ inline LongitudinalMatch correlateLongitudinal(const LongitudinalSignature& map_
         out.sigma = 0.15;   // 峰不尖: 保守
     }
     out.ok = true;
+    out.reason = "ok";
     return out;
 }
 

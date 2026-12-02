@@ -4558,6 +4558,23 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                        << (m_landmark_cfg.shadow ? " shadow=1" : " shadow=0");
                     diag::log('I', "LocPipeline", os.str());
                 }
+            } else {
+                // 诊断 (2026-12-02): landmark 之前 0 观测且无日志, 看不出卡在哪道门。
+                const double now = out_pose.time;
+                if (now - m_landmark_last_log_s >= 1.0) {
+                    m_landmark_last_log_s = now;
+                    std::ostringstream os;
+                    os << "[landmark] INVALID reason=" << landmark_obs.reason
+                       << " score=" << landmark_obs.score
+                       << " second=" << landmark_obs.second
+                       << " ov=" << landmark_obs.overlap
+                       << " off=" << landmark_obs.offset
+                       << " map_pts=" << landmark_obs.map_points
+                       << " scan_pts=" << landmark_obs.scan_points
+                       << " min_score=" << m_landmark_cfg.signature.min_score
+                       << " min_margin=" << m_landmark_cfg.signature.min_margin;
+                    diag::log('I', "LocPipeline", os.str());
+                }
             }
         }
     }

@@ -26,6 +26,10 @@ struct AxisObservation {
     double score = 0.0;
     double second = -1.0;
     double overlap = 0.0;
+    // 诊断 (无效时也有值): 便于现场判断卡在哪一道门
+    int    map_points = 0;           // 窗口内目标点数
+    int    scan_points = 0;          // 窗口内扫描点数
+    const char* reason = "";         // 无效原因: no_input|axis|few_points|sig_points|correlate
 };
 
 /// 沿弱轴的 1D 观测器: 扫描(体体系) + 当前位姿 + 目标(世界系) -> 沿轴修正量。

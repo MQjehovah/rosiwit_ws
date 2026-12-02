@@ -11,12 +11,13 @@ AxisObservation LandmarkAxisTracker::observe(const CloudType::Ptr& scan_body,
                                              const CloudType::Ptr& map_world,
                                              const Eigen::Vector3d& axis_in) const {
     AxisObservation out;
-    if (!m_cfg.enabled || !scan_body || scan_body->empty() ||
-        !map_world || map_world->empty()) {
+    if (!m_cfg.enabled) { out.reason = "disabled"; return out; }
+    if (!scan_body || scan_body->empty() || !map_world || map_world->empty()) {
+        out.reason = "no_input";
         return out;
     }
     Eigen::Vector3d axis(axis_in.x(), axis_in.y(), 0.0);
-    if (!axis.allFinite() || axis.norm() < 0.2) return out;
+    if (!axis.allFinite() || axis.norm() < 0.2) { out.reason = "axis"; return out; }
     axis.normalize();
 
     // 目标: 世界系点 + 反射率
@@ -39,26 +40,32 @@ AxisObservation LandmarkAxisTracker::observe(const CloudType::Ptr& scan_body,
         scan_pts.push_back(pose.rot * Eigen::Vector3d(p.x, p.y, p.z) + pose.trans);
         scan_int.push_back(p.intensity);
     }
-    if (map_pts.size() < 50 || scan_pts.size() < 50) return out;
+    if (map_pts.size() < 50 || scan_pts.size() < 50) { out.reason = "few_points"; return out; }
 
     const double center_s = pose.trans.dot(axis);
     const auto map_sig = buildLongitudinalSignature(map_pts, &map_int, axis, center_s,
                                                     m_cfg.signature);
     const auto scan_sig = buildLongitudinalSignature(scan_pts, &scan_int, axis, center_s,
                                                      m_cfg.signature);
-    if (map_sig.points < 30 || scan_sig.points < 30) return out;
+    out.map_points = static_cast<int>(map_sig.points);
+    out.scan_points = static_cast<int>(scan_sig.points);
+    if (map_sig.points < 30 || scan_sig.points < 30) { out.reason = "sig_points"; return out; }
 
     const auto m = correlateLongitudinal(map_sig, scan_sig, m_cfg.signature);
-    if (!m.ok) return out;
-    if (std::fabs(m.offset) > m_cfg.max_offset_m) return out;
-
-    out.valid = true;
-    out.axis = axis;
-    out.offset = m.offset;
-    out.sigma = std::max(0.03, m.sigma * std::max(0.1, m_cfg.sigma_scale));
     out.score = m.score;
     out.second = m.second;
     out.overlap = m.overlap;
+    out.offset = m.offset;
+    if (!m.ok) {
+        out.reason = m.reason && m.reason[0] ? m.reason : "correlate";
+        return out;
+    }
+    if (std::fabs(m.offset) > m_cfg.max_offset_m) { out.reason = "offset"; return out; }
+
+    out.valid = true;
+    out.axis = axis;
+    out.sigma = std::max(0.03, m.sigma * std::max(0.1, m_cfg.sigma_scale));
+    out.reason = "ok";
     return out;
 }
 
