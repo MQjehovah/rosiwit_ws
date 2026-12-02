@@ -306,3 +306,19 @@ save 线程：取 shared_ptr<const MapModel> 快照（写时复制，无锁）
 `malloc_trim` 在池线程的耗时（未测）；`/global_map` 60s 刷新在 `m_state_mu` 下拷整图；`axis_search` 去重几何（需合成走廊单测）；Merge 队列无 drain；
 `cropToKnown` margin 单位随分辨率变；两个 PGM 写入器阈值不一致（生产路径未交叉）。
 
+### 11.2 第三批 (ca67830): 账本单一真源 + 子图体素表 + 容量重置修复
+
+| 条目 | 修法 |
+|---|---|
+| 子图 `kf_hits_` + 全帧重建视图 | 换成体素表 `vox_rep_`（代表点 / 关键帧数 / 最新关键帧序号），关键帧存点时增量维护，视图 = 线性扫表；关键帧离开时计数减回（`forgetKfVoxels`，先过滤再减）；只有真的存了点才标脏。顺带修了 M6（旧帧瞬态点占住体素，最新帧同体素的点被去重掉） |
+| 账本 `m_voxel_seen` 影子表 | 删除。它与账本平行（"两处同增同删"不变量），记的"最近观测帧"账本 `last_frame` 已有；`getOverlay`/`snapshotOverlay*` 原来每点两次哈希，现在一次账本查找同时回答"还在吗"和"w 够不够" |
+| 判死三条路各抄一套 | 统一出口 `killVoxelLocked`（free 证据归零 / 帧龄衰减 / 容量重置），`dynamic_evidence` 参数区分是否进动态候选表 |
+| 死字段 | `PersistencyVoxel::miss / hit_x / kInfX` 没人读，删 |
+| **bug: `max_voxels` 重置清掉底图位图** | 原来 `m_occ.clear()` 把底图体素的位图也清了 → 重置后 `occupied()` 对底图全 false，底图再也收不到 hit/free 证据，自更新静默失效到重启；且"提交即升格"的点还在共享工作图里（没账本条目的孤儿：永不衰减、照常落盘、同体素还会再提交一个点）。现在逐体素清位（底图不动），叠加体素全部按判死记账。单测 `MaxVoxelsResetKeepsBaseBitmapAndKillsOverlay`，变异验证过 |
+| 帧龄衰减每帧全量扫表 | `decay_frames`（默认关）原来每帧全扫 `m_voxel_seen` 且只删"已见"不删账本；改成只扫叠加几何、每 16 帧一次、真正判死 |
+| 判死集快照每帧整份拷贝 | 实机几分钟就上万条，毫秒级；大集合每 8 帧发布一次，小集合（<4096）照旧立即发布（`CachedCoverageEqualsComputed` 等既有测试的契约不受影响） |
+
+**看过、撤回的**：`refreshDiagLocked` 的覆盖率节流（每 10 帧算一次）—— 每帧成本只有 ~0.1–0.5 ms（`m_last_world` 每点一次哈希），却破坏 `CachedCoverageEqualsComputed` 的"缓存 == 现算"契约，不值得。
+
+**构建陷阱（记一下）**：变异验证"改→编→还原"后，还原文件的 mtime 可能比变异构建出的 `.o` 旧，`make` 跳过重编，`.so` 里一直是变异代码（源码已是修好的，grep 看不出来）。变异之后要 `touch` 或干净重编再下结论。
+
