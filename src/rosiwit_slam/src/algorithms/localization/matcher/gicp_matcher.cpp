@@ -48,14 +48,14 @@ void GicpMatcher::targetCovReuseStats(size_t& hits, size_t& miss, size_t& redo, 
 void GicpMatcher::setTarget(const CloudType::Ptr& target) { setTargetImpl(target, false); }
 
 void GicpMatcher::setTargetVoxelized(const CloudType::Ptr& target) {
-    setTargetImpl(target, m_cfg.voxel_resolution > 0.0);
+    setTargetImpl(target, true);
 }
 
 void GicpMatcher::setTarget(const CloudType::Ptr& target, const std::vector<float>& w) {
     // 非 voxelized 路径还会再降采样一次, 点下标对不上 -> 权重只能丢弃。
-    // 只有"配准器不降采样"(voxel_resolution<=0) 时, 传进来的目标与权重才同 index。
-    if (m_cfg.voxel_resolution <= 0.0) setTargetImpl(target, true, &w);
-    else                               setTargetImpl(target, false, nullptr);
+    // 只有"目标不降采样"(target_voxel=0) 时, 传进来的目标与权重才同 index。
+    if (m_cfg.targetVoxel() <= 0.0) setTargetImpl(target, true, &w);
+    else                             setTargetImpl(target, false, nullptr);
 }
 
 void GicpMatcher::setTargetVoxelized(const CloudType::Ptr& target,
@@ -67,7 +67,7 @@ void GicpMatcher::setTargetImpl(const CloudType::Ptr& target, bool voxelized,
                                 const std::vector<float>* w) {
     // 调用方声明目标已按同一分辨率体素化 -> 不再跑一遍 VoxelGrid (每次建目标省 ~30ms);
     // 已经是每体素一个点的云再降采样结果不变, 只省时间。
-    m_target = voxelized ? target : downsampleCloud(target, m_cfg.voxel_resolution);
+    m_target = voxelized ? target : downsampleCloud(target, m_cfg.targetVoxel());
     if (!m_target) m_target.reset(new CloudType());
     // w 与点同 index 才收 (voxelized 才能保证); 否则清空 = w_support 未填 (-1)。
     if (voxelized && w && w->size() == m_target->size()) m_target_w = *w;
@@ -129,7 +129,7 @@ bool GicpMatcher::match(const CloudType::Ptr& scan, const PoseStamped& guess,
 
     out = MatchResult();
     if (!m_target || m_target->empty()) return false;
-    CloudType::Ptr src = downsampleCloud(scan, m_cfg.voxel_resolution);
+    CloudType::Ptr src = downsampleCloud(scan, m_cfg.scanVoxel());
     if (!src || src->empty()) return false;
     out.visible = static_cast<int>(src->size());   // 动态滤除前的可见点数
     CloudType::Ptr src_all = src;                  // 诚实覆盖率用(不剔除)

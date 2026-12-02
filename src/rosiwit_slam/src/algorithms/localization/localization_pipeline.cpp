@@ -206,6 +206,8 @@ bool LocalizationPipeline::init(const std::string& config_path) {
     auto mc = loc["matcher"];
     if (mc) {
         m_matcher_cfg.voxel_resolution        = getv<double>(mc, "voxel_resolution", m_matcher_cfg.voxel_resolution);
+        m_matcher_cfg.scan_voxel              = getv<double>(mc, "scan_voxel", m_matcher_cfg.scan_voxel);
+        m_matcher_cfg.target_voxel            = getv<double>(mc, "target_voxel", m_matcher_cfg.target_voxel);
         m_matcher_cfg.max_iterations          = getv<int>(mc, "max_iterations", m_matcher_cfg.max_iterations);
         m_matcher_cfg.min_match_points        = getv<int>(mc, "min_match_points", m_matcher_cfg.min_match_points);
         m_matcher_cfg.max_correspondence_dist = getv<double>(mc, "max_correspondence_dist", m_matcher_cfg.max_correspondence_dist);
@@ -256,6 +258,8 @@ bool LocalizationPipeline::init(const std::string& config_path) {
         m_local_map_cfg.radius           = getv<double>(lmc, "radius", m_local_map_cfg.radius);
         m_local_map_cfg.cell_size        = getv<double>(lmc, "cell_size", m_local_map_cfg.cell_size);
         m_local_map_cfg.max_keyframes    = getv<int>(lmc, "max_keyframes", m_local_map_cfg.max_keyframes);
+        m_local_map_cfg.use_map_keyframes =
+            getv<bool>(lmc, "use_map_keyframes", m_local_map_cfg.use_map_keyframes);
         m_local_map_cfg.cache_move       = getv<double>(lmc, "cache_move", m_local_map_cfg.cache_move);
         m_local_map_cfg.anchor_hold        = getv<bool>(lmc, "anchor_hold", m_local_map_cfg.anchor_hold);
         m_local_map_cfg.anchor_max_lag     = getv<double>(lmc, "anchor_max_lag", m_local_map_cfg.anchor_max_lag);
@@ -811,6 +815,15 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
             warn("credible_fitness(" + std::to_string(m_monitor_cfg.credible_fitness) +
                  ") <= accept.min_coverage(" + std::to_string(m_accept_cfg.min_coverage) +
                  ") -> 匹配被接受但健康计数永不增长");
+        // 2026-12-02: 关键帧局部地图 —— provider 的目标分辨率必须与配准器的**目标**
+        // 分辨率一致, 否则配准器会把细目标再降回粗的 (并且丢掉并行 w)。
+        if (m_local_map_name == "keyframe_submap" &&
+            std::fabs(m_local_map_cfg.voxel_resolution - m_matcher_cfg.targetVoxel()) > 1e-9) {
+            warn("local_map.voxel_resolution(" +
+                 std::to_string(m_local_map_cfg.voxel_resolution) +
+                 ") != matcher.target_voxel(" + std::to_string(m_matcher_cfg.targetVoxel()) +
+                 ") -> 目标会被二次降采样, w 也会丢 (w_support=-1)");
+        }
         if (!(m_monitor_cfg.lost_fitness < m_monitor_cfg.credible_fitness))
             warn("lost_fitness >= credible_fitness -> 状态机区间为空");
         if (!(m_monitor_cfg.lost_fitness < m_monitor_cfg.degraded_fitness &&
@@ -2063,10 +2076,18 @@ void LocalizationPipeline::setMapData(const MapData& data) {
     if (using_working_map) {
         // ★w-map (2026-11-25): 工作图就是图, 匹配目标直接从它分块生成
         // (provider 的无关键帧兜底: 全局图按 10m 分块成虚拟关键帧)。
-        // 不再注入 xzmap 旧关键帧 —— 否则目标里永远没有已提交的变化结构,
-        // 变化区域 (该角落 ~15%) 的点永远配不上, fitness 停在 0.85 拉不回 0.93。
-        std::cout << "[LocPipeline] w-map: local_map from WORKING map ("
-                  << m_map->size() << " pts), xzmap keyframes skipped" << std::endl;
+        // 2026-12-02: 但虚拟分块 = 工作图的 0.3m 体素产物, 走廊沿轴细节被磨平。
+        //   use_map_keyframes=true 时改用 xzmap 的**真实关键帧**组局部地图;
+        //   提交的新结构仍会通过 addWorldPoint 进最近的关键帧 (commit sink 不变)。
+        if (m_local_map && !lkfs.empty() && m_local_map_cfg.use_map_keyframes) {
+            m_local_map->setKeyframes(lkfs);
+            std::cout << "[LocPipeline] keyframe local map: " << lkfs.size()
+                      << " map keyframes injected (voxel="
+                      << m_local_map_cfg.voxel_resolution << ")" << std::endl;
+        } else {
+            std::cout << "[LocPipeline] w-map: local_map from WORKING map ("
+                      << m_map->size() << " pts), xzmap keyframes skipped" << std::endl;
+        }
     } else if (m_local_map && !lkfs.empty()) {
         m_local_map->setKeyframes(lkfs);
         std::cout << "[LocPipeline] setMapData keyframes=" << lkfs.size() << std::endl;
@@ -2753,12 +2774,11 @@ void LocalizationPipeline::applyTargetToMatcher(IScanMatcher& m, const CloudType
                                                 const std::vector<float>& w) {
     // buildAnchoredTarget 的返回值 = 局部地图提供者按 local_map.voxel_resolution 降采样过的裁剪,
     // 再经账本 filterDeadBase (只剔除)。只有 keyframe_submap 的 getLocalMap 保证降采样
-    // (其它提供者不保证), 且分辨率与配准器一致时, 才告诉配准器别再降采样一遍 —— 也只有
-    // 这种情况下 w 与点同 index, 才能一起交给配准器。
+    // (其它提供者不保证), 且分辨率与配准器的**目标**分辨率一致时, 才告诉配准器别再降采样
+    // (也只有这时 w 与点同 index, 才能一起交给配准器)。0 = 原始点云, 也算一致。
     const bool voxelized = (m_local_map_name == "keyframe_submap" &&
-                            m_local_map_cfg.voxel_resolution > 0.0 &&
                             std::fabs(m_local_map_cfg.voxel_resolution -
-                                      m_matcher_cfg.voxel_resolution) < 1e-9);
+                                      m_matcher_cfg.targetVoxel()) < 1e-9);
     if (voxelized && target && w.size() == target->size())
         m.setTargetVoxelized(target, w);
     else if (voxelized)
@@ -2792,6 +2812,13 @@ CloudType::Ptr LocalizationPipeline::buildAnchoredTarget(const PoseStamped& pose
     if (m_maintainer) {
         // 统一工作图: 剔除 w 已降到 0 的底图点 (墙挪了/拆了, 射线证据判死)。
         const size_t pre = target ? target->size() : 0;
+        // 2026-12-02: 关键帧局部地图 —— provider 给的是占位 w(128), 这里按"点所在体素"
+        // 从账本覆盖成真实 w。几何分辨率 (原始/0.1/0.3) 与 w 体素解耦, 但 w_support /
+        // match_w_min / anchorOk 的语义仍由账本裁决。目标构建在后台线程, 拿账本锁安全。
+        if (w && m_local_map_name == "keyframe_submap" && target &&
+            target_w.size() == target->size() && !target->empty()) {
+            m_maintainer->annotateCloudWithW(*target, target_w);
+        }
         if (w && !target_w.empty() && target_w.size() == pre) {
             // 带权重时: 点与 w 必须同步剔除, 否则下标错位 -> w_support 算到别的点上
             auto snap = m_maintainer->deadBaseSnapshot();

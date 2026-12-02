@@ -386,6 +386,12 @@ localization:
     # 导致位姿输出只有 ~1.4Hz(雷达 10Hz), 界面"频率很低"。
     # 降迭代 + 放大体素, 目标单帧 < 150ms; 精度用下面的 inlier_dist/max_corr 兜住。
     voxel_resolution: 0.3
+    # 2026-12-02: 源扫描与目标可分开降采样 (配合"关键帧原始点云"局部地图):
+    #   scan_voxel   保持 0.3  -> 源仍 ~575 点, 帧耗时不大
+    #   target_voxel = 0       -> 目标用 provider 给的原始点云, 不再降采样
+    # <0 = 回退到 voxel_resolution (旧行为)。
+    scan_voxel: -1.0
+    target_voxel: -1.0
     max_iterations: 12            # 2026-11-26 20:5x: 回到 12 (下午改 8 后静止自转回归)
     # 退化输入守卫: 降采样+动态滤除后点数低于该值直接判配准失败, 不进 GICP。
     # 依据: 2026-10-17 20:06 节点死亡 —— 错误位姿下 dynamic_filter 把扫描滤到 16 点,
@@ -472,6 +478,12 @@ localization:
   # ---- 局部地图 (local_map: global | radius_submap | keyframe_submap) ----
   local_map:
     voxel_resolution: 0.3
+    # 2026-12-02: 工作图模式下也用 xzmap 的真实关键帧组局部地图 (而不是把工作图
+    # 按 10m 切块的虚拟关键帧)。与 voxel_resolution 组合:
+    #   use_map_keyframes=true + voxel_resolution=0   -> 关键帧原始点云 (最细)
+    #   use_map_keyframes=true + voxel_resolution=0.1 -> 0.1m
+    #   默认 false = 旧行为 (从工作图分块)。
+    use_map_keyframes: false
     radius: 20.0   # radius_submap 裁剪半径(m): 约等于原 96 个关键帧的覆盖, 实测按目标点数再调
     cell_size: 10.0
     max_keyframes: 24   # keyframe_submap: 最近关键帧数上限 (15->24: 兼顾子图覆盖与单帧耗时)

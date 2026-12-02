@@ -75,6 +75,9 @@ public:
     void beginPersistencySession();
     /// 诊断/测试: 某点所在体素的权重, 不存在返回 -1
     int persistencyAt(const Eigen::Vector3d& p) const;
+    /// 批量: 按体素把账本 w 写进 w (与 cloud 同 index); 判死体素写 0。
+    /// 几何分辨率 (0.3/0.1/原始) 与 w 体素解耦, 但语义仍由账本裁决。
+    void annotateCloudWithW(const CloudType& cloud, std::vector<float>& w) const override;
 
     /// 诊断: 最近一帧参与"新结构候选"计票的体素数 / 本帧实际沉淀的体素数
     size_t lastNovelVotes() const override { return m_novel_votes.load(); }        // 原子量: 读方不加锁

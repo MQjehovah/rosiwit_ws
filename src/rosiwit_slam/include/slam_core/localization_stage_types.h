@@ -119,7 +119,14 @@ struct MatchResult {
 
 // ==================== 配准器配置 ====================
 struct ScanMatcherConfig {
-    double voxel_resolution = 0.3;          // 配准前降采样体素
+    double voxel_resolution = 0.3;          // 配准前降采样体素 (scan/target 未单独指定时共用)
+    // 2026-12-02: 扫描与目标分开指定。走廊实验要"目标用关键帧原始点云(不降采样)、
+    // 源扫描仍按 0.3m 保持帧耗时"。<0 = 回退到 voxel_resolution (旧行为)。
+    // 0 = 明确不降采样 (原始点云)。
+    double scan_voxel = -1.0;               // 源扫描降采样
+    double target_voxel = -1.0;             // 目标(局部地图)降采样
+    double scanVoxel() const { return scan_voxel >= 0.0 ? scan_voxel : voxel_resolution; }
+    double targetVoxel() const { return target_voxel >= 0.0 ? target_voxel : voxel_resolution; }
     int    max_iterations = 32;             // 最大迭代
     double max_correspondence_dist = 2.0;   // 初始最近邻门限(m)
     double transformation_epsilon = 1e-6;   // 收敛阈值
@@ -211,6 +218,10 @@ struct LocalMapConfig {
     double radius = 60.0;            // radius_submap: 邻域半径(m)
     double cell_size = 10.0;         // radius_submap: 体素哈希单元边长(m)
     int    max_keyframes = 15;       // keyframe_submap: 最近关键帧数上限
+    // 2026-12-02: 即使走"工作图"模式, 也用 xzmap 的**真实关键帧**组成局部地图
+    // (而不是把工作图按 10m 切块当虚拟关键帧)。配准目标的分辨率由
+    // voxel_resolution 决定 (0 = 关键帧原始点云)。
+    bool   use_map_keyframes = false;
     double cache_move = 0.5;         // 位姿移动小于该值时复用上一帧局部地图(m)
     // ---- 子图窗口锚 (2026-11-25 实验后默认关闭) ----
     // 想法: 只有"已验证帧"才把窗口中心吸附到匹配位姿, 弱帧保持旧锚点, 防止弱匹配

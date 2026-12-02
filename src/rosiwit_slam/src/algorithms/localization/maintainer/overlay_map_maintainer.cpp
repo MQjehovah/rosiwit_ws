@@ -526,6 +526,23 @@ int OverlayMapMaintainer::persistencyAt(const Eigen::Vector3d& p) const {
     return it == m_persistency.end() ? -1 : static_cast<int>(wOf(it->second));
 }
 
+void OverlayMapMaintainer::annotateCloudWithW(const CloudType& cloud,
+                                              std::vector<float>& w) const {
+    w.assign(cloud.points.size(), 0.0f);
+    if (m_voxel <= 0.0) return;
+    const float w_default = static_cast<float>(m_cfg.base_voxel_w > 0 ? m_cfg.base_voxel_w : 128);
+    std::lock_guard<std::recursive_mutex> lk(m_mu);
+    for (size_t i = 0; i < cloud.points.size(); ++i) {
+        const auto& p = cloud.points[i];
+        const int64_t vk = voxelKey(static_cast<int>(std::floor(p.x / m_voxel)),
+                                    static_cast<int>(std::floor(p.y / m_voxel)),
+                                    static_cast<int>(std::floor(p.z / m_voxel)));
+        if (m_dead_base.count(vk) != 0) continue;          // 判死: w=0
+        auto it = m_persistency.find(vk);
+        w[i] = (it == m_persistency.end()) ? w_default : wOf(it->second);
+    }
+}
+
 void OverlayMapMaintainer::observeHits(const PoseStamped& pose, const CloudType::Ptr& scan_body) {
     // A 阶段 (ELite 式 5/6): 占据证据 = 扫描端点, 记给**端点附近**的每个账本体素 (r_hit 内),
     // 强度随距离衰减 (见上方"w 证据模型"说明)。必须在雕刻之前: 同一帧里被命中的体素先拿到
