@@ -11,14 +11,21 @@ if [ ! -x ./node_modules/.bin/esbuild ]; then
   exit 1
 fi
 
-out="$(mktemp -d)"
+# 输出放在项目 node_modules/.cache 下 (不会提交): navgoal 测试要 import npm 的 protobufjs,
+# 目录在项目外 node 解析不到依赖
+mkdir -p node_modules/.cache
+out="$(mktemp -d node_modules/.cache/navtest.XXXXXX)"
 trap 'rm -rf "$out"' EXIT
 
 ./node_modules/.bin/esbuild src/ros/tf.ts --bundle --format=esm --outfile="$out/tf.mjs" >/dev/null
 ./node_modules/.bin/esbuild src/ros/decode.ts --bundle --format=esm --outfile="$out/decode.mjs" >/dev/null
 ./node_modules/.bin/esbuild src/three/gridImage.ts --bundle --format=esm --outfile="$out/gridImage.mjs" >/dev/null
 ./node_modules/.bin/esbuild src/ros/mapFile.ts --bundle --format=esm --outfile="$out/mapFile.mjs" >/dev/null
-cp tests/ros.test.mjs tests/pcd.test.mjs "$out/"
+./node_modules/.bin/esbuild src/ros/bridge.ts --bundle --format=esm --outfile="$out/bridge.mjs" >/dev/null
+./node_modules/.bin/esbuild src/ros/debugRos.ts --bundle --format=esm --outfile="$out/debugRos.mjs" >/dev/null
+cp tests/ros.test.mjs tests/pcd.test.mjs tests/navgoal.test.mjs "$out/"
 cp -r tests/fixtures "$out/" 2>/dev/null || true
 node "$out/ros.test.mjs"
 node "$out/pcd.test.mjs"
+# 导航点下发 (2026-12-02): publish -> setNavGoal -> protobuf wire (cwd = 项目根)
+node "$out/navgoal.test.mjs"

@@ -594,7 +594,8 @@
                 "GET_TOPICS": 5,
                 "RAW_SUBSCRIBE": 6,
                 "RAW_UNSUBSCRIBE": 7,
-                "PUBLISH_TWIST": 8
+                "PUBLISH_TWIST": 8,
+                "SET_NAV_GOAL": 9
               }
             }
           }

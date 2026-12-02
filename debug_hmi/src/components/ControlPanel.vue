@@ -279,7 +279,7 @@
 
       <details class="sec">
         <summary>
-          <span class="sec-title">初始位姿</span>
+          <span class="sec-title">初始位姿 / 导航点</span>
           <span class="sec-meta">{{ poseSummary }}</span>
         </summary>
         <div class="sec-body">
@@ -293,6 +293,9 @@
               {{ state.estimating ? '取消点选' : '地图上点选' }}
             </button>
             <button class="btn" :disabled="!draftValid" @click="publishPose">发布 /initialpose</button>
+            <button class="btn" :disabled="!draftValid || state.status !== 'open'" @click="sendNavGoal">
+              下发导航点
+            </button>
           </div>
           <div class="grid3">
             <label>x<input v-model.number="draft.x" class="input" type="number" step="0.1" /></label>
@@ -305,7 +308,7 @@
               调用 /relocation
             </button>
           </div>
-          <p class="note">点选后拖鼠标调朝向；<code>/initialpose</code> 走话题，<code>/relocation</code> 需要地图名。</p>
+          <p class="note">点选后拖鼠标调朝向，再选：<code>/initialpose</code> 走话题，<code>/relocation</code> 需要地图名；<strong>下发导航点</strong> = RViz 2D Nav Goal，车会按导航开过去（<code>/move_base_simple/goal</code>）。</p>
         </div>
       </details>
 
@@ -343,6 +346,7 @@ import {
   loadPcdIntoDisplay,
   openImagePreview,
   publishInitialPose,
+  publishNavGoal,
   pushLog,
   refreshTopics,
   relocate,
@@ -545,6 +549,12 @@ function applyDraft(): void {
 function publishPose(): void {
   if (!draftValid.value) return
   publishInitialPose(draft.x, draft.y, (draftTheta.value * Math.PI) / 180)
+  setPendingPose(null)
+}
+
+function sendNavGoal(): void {
+  if (!draftValid.value) return
+  publishNavGoal(draft.x, draft.y, (draftTheta.value * Math.PI) / 180)
   setPendingPose(null)
 }
 

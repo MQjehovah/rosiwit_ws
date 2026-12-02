@@ -839,6 +839,7 @@ const TOPIC_CATALOG: Record<string, string> = {
   '/tf': 'tf2_msgs/TFMessage',
   '/tf_static': 'tf2_msgs/TFMessage',
   '/initialpose': 'geometry_msgs/PoseWithCovarianceStamped',
+  '/move_base_simple/goal': 'geometry_msgs/PoseStamped',
   '/set_pose': 'geometry_msgs/PoseWithCovarianceStamped',
   '/global_path': 'nav_msgs/Path',
   '/local_path': 'nav_msgs/Path',
@@ -1275,6 +1276,22 @@ export function publishInitialPose(x: number, y: number, theta: number): void {
     ok
       ? `已发布 /initialpose x=${x.toFixed(2)} y=${y.toFixed(2)} yaw=${((theta * 180) / Math.PI).toFixed(1)}°`
       : '发布 /initialpose 失败：连接未就绪',
+  )
+}
+
+/** 导航点 (与 RViz "2D Nav Goal" 等价): 发 /move_base_simple/goal, 车按导航栈开过去 */
+export function publishNavGoal(x: number, y: number, theta: number): void {
+  const ok = ros.publish('/move_base_simple/goal', {
+    header: { frame_id: 'map' },
+    pose: {
+      position: { x, y, z: 0 },
+      orientation: { x: 0, y: 0, z: Math.sin(theta / 2), w: Math.cos(theta / 2) },
+    },
+  })
+  const deg = ((theta * 180) / Math.PI).toFixed(1)
+  pushLog(
+    ok ? 'info' : 'error',
+    ok ? `已下发导航点 x=${x.toFixed(2)} y=${y.toFixed(2)} yaw=${deg}°` : '下发导航点失败：连接未就绪',
   )
 }
 

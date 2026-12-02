@@ -81,6 +81,8 @@ ACTION_GET_TOPICS = 5
 ACTION_RAW_SUBSCRIBE = 6
 ACTION_RAW_UNSUBSCRIBE = 7
 ACTION_PUBLISH_TWIST = 8
+ACTION_SET_NAV_GOAL = 9   # 2026-12-02: RViz "2D Nav Goal" 远程版 (x/y/yaw 复用 7/8/9 字段)
+NAV_GOAL_TOPIC = "/move_base_simple/goal"   # 与 RViz 默认一致; 导航节点 rviz_goal_topic 订阅它
 
 COMP_NONE = 0
 COMP_ZLIB = 1
@@ -1338,6 +1340,26 @@ class RosSource(object):
         CACHE.touch("/initialpose", 128)
         return True
 
+    def set_nav_goal(self, x, y, yaw):
+        # 2026-12-02: 与 RViz "2D Nav Goal" 等价. 导航节点无条件订阅 /move_base_simple/goal
+        # (rviz_goal_topic, rviz_goal_align_yaw=true) -> 车按导航栈开过去.
+        # 与 initialpose 同样是一次性发布: 先建 publisher 等 0.2s 让订阅方连上.
+        import rospy
+        from geometry_msgs.msg import PoseStamped
+
+        msg = PoseStamped()
+        msg.header.frame_id = "map"
+        msg.header.stamp = rospy.Time.now()
+        msg.pose.position.x = x
+        msg.pose.position.y = y
+        msg.pose.orientation.z = math.sin(yaw / 2.0)
+        msg.pose.orientation.w = math.cos(yaw / 2.0)
+        pub = rospy.Publisher(NAV_GOAL_TOPIC, PoseStamped, queue_size=1)
+        time.sleep(0.2)
+        pub.publish(msg)
+        CACHE.touch(NAV_GOAL_TOPIC, 64)
+        return True
+
     def call_service(self, name, args_json):
         import rosservice
         from rospy import ServiceProxy
@@ -1558,6 +1580,10 @@ class DemoSource(object):
 
     def set_twist(self, linear, angular):
         CACHE.add_log(2, "/demo", "twist %.2f %.2f" % (linear, angular), now())
+        return True
+
+    def set_nav_goal(self, x, y, yaw):
+        CACHE.add_log(2, "/demo", "nav goal %.2f %.2f %.2f" % (x, y, yaw), now())
         return True
 
     def call_service(self, name, args_json):
@@ -1817,6 +1843,10 @@ class BridgeWS(websocket.WebSocketHandler):
             elif action == ACTION_SET_INITIAL_POSE:
                 SOURCE.set_initial_pose(x, y, yaw)
                 self.client.send(encode_status("initialpose", True, "published"))
+            elif action == ACTION_SET_NAV_GOAL:
+                SOURCE.set_nav_goal(x, y, yaw)
+                self.client.send(encode_status(NAV_GOAL_TOPIC, True,
+                                               "published x=%.2f y=%.2f yaw=%.2f" % (x, y, yaw)))
             elif action == ACTION_PUBLISH_TWIST:
                 SOURCE.set_twist(linear_x, angular_z)
                 self.client.last_twist = now()

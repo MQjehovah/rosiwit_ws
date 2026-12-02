@@ -129,6 +129,16 @@ assert(stat.stat.rate_hz >= 0 && stat.stat.total_bytes >= 0, 'stat rate/total')
 send({ action: 3, x: 1, y: 2, yaw: 0.5 })
 await waitFor((m) => m.status && m.status.stream === 'initialpose')
 
+// 导航点 (2026-12-02): 与 RViz "2D Nav Goal" 等价 -> 桥在设备上发 /move_base_simple/goal。
+// ack 必须回显解出来的 x/y/yaw —— 证明复用的 7/8/9 字段没接错。
+send({ action: 9, x: 3, y: -1.5, yaw: 1.25 })
+const navAck = await waitFor((m) => m.status && m.status.stream === '/move_base_simple/goal')
+assert(navAck.status.ok === true, 'nav goal acked')
+assert(
+  /x=3\.00 y=-1\.50 yaw=1\.25/.test(navAck.status.message || ''),
+  `nav goal echoes x/y/yaw (got "${navAck.status.message}")`,
+)
+
 send({ action: 5 })
 const topics = await waitFor((m) => m.topics)
 assert(topics.topics.topics.length > 0, 'topic list')

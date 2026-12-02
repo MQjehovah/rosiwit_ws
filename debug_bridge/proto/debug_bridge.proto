@@ -197,6 +197,7 @@ message ClientCommand {
     RAW_SUBSCRIBE = 6;
     RAW_UNSUBSCRIBE = 7;
     PUBLISH_TWIST = 8;
+    SET_NAV_GOAL = 9;       // RViz "2D Nav Goal" 远程版: x/y/yaw -> /move_base_simple/goal
   }
   Action action = 1;
   string stream = 2;

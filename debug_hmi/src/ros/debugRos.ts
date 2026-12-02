@@ -64,6 +64,15 @@ function yawQuat(yaw: number): { x: number; y: number; z: number; w: number } {
   return { x: 0, y: 0, z: Math.sin(yaw / 2), w: Math.cos(yaw / 2) }
 }
 
+/** geometry_msgs/Pose -> 平面 x/y + yaw (四元数转出; 没有朝向时 yaw = 0) */
+function poseXyyaw(pose: any): { x: number; y: number; yaw: number } {
+  const x = Number(pose?.position?.x) || 0
+  const y = Number(pose?.position?.y) || 0
+  const q = pose?.orientation
+  const yaw = q ? Math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)) : 0
+  return { x, y, yaw }
+}
+
 export class DebugRosClient {
   readonly bridge: BridgeClient
   url: string
@@ -306,16 +315,17 @@ export class DebugRosClient {
   // ---------------------------------------------------------------- commands
 
   publish(topic: string, msg: any): boolean {
-    if (topic !== '/initialpose') {
-      this.emitLog('warn', `debug_bridge 不支持发布 ${topic}`)
-      return false
+    // 两种一次性位姿: /initialpose 是 PoseWithCovarianceStamped (pose.pose), 导航点是 PoseStamped (pose)
+    if (topic === '/initialpose') {
+      const { x, y, yaw } = poseXyyaw(msg?.pose?.pose)
+      return this.bridge.setInitialPose(x, y, yaw)
     }
-    const pose = msg?.pose?.pose
-    const x = Number(pose?.position?.x) || 0
-    const y = Number(pose?.position?.y) || 0
-    const q = pose?.orientation
-    const yaw = q ? Math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)) : 0
-    return this.bridge.setInitialPose(x, y, yaw)
+    if (topic === '/move_base_simple/goal') {
+      const { x, y, yaw } = poseXyyaw(msg?.pose)
+      return this.bridge.setNavGoal(x, y, yaw)
+    }
+    this.emitLog('warn', `debug_bridge 不支持发布 ${topic}`)
+    return false
   }
 
   callService(name: string, args: Record<string, unknown> = {}, timeout = 15000): Promise<any> {

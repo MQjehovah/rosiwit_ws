@@ -508,6 +508,11 @@ export class BridgeClient {
     return this.sendCommand({ action: 8, linear_x: linear, angular_z: angular })
   }
 
+  /** 导航点 (与 RViz "2D Nav Goal" 等价): 桥在设备上发 /move_base_simple/goal */
+  setNavGoal(x: number, y: number, yaw: number): boolean {
+    return this.sendCommand({ action: 9, x, y, yaw })
+  }
+
   callService(name: string, args: Record<string, unknown>, timeout = 15000): Promise<any> {
     const id = `svc-${Date.now()}-${Math.floor(Math.random() * 1000)}`
     return new Promise((resolve, reject) => {
