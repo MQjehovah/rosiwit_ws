@@ -54,6 +54,12 @@ VERSION = "9"
 MAX_CLOUD_POINTS = int(os.environ.get("DEBUG_BRIDGE_MAX_CLOUD_POINTS", "1000000"))
 # zlib 级别：1 比默认 6 快很多，包略大；隧道吃带宽的话可调到 3~6。
 ZLIB_LEVEL = max(0, min(9, int(os.environ.get("DEBUG_BRIDGE_ZLIB_LEVEL", "1"))))
+# 2026-12-02: 在途字节上限. 客户端/链路消费不过来时, 只保留每话题最新帧, 超过就丢,
+# 否则发送队列无限堆积 -> 时差从 2s 线性涨到几十秒.
+MAX_BUFFERED_BYTES = int(os.environ.get("DEBUG_BRIDGE_MAX_BUFFERED_BYTES", "262144"))
+# 2026-12-02: 单帧尺寸上限. TCP 是顺序的, 一个几 MB 的抓帧会把后面所有流堵住,
+# 超限的点云逐级降采样重编 (encode_within_budget); 仍超限的帧直接丢弃.
+MAX_FRAME_BYTES = int(os.environ.get("DEBUG_BRIDGE_MAX_FRAME_BYTES", "393216"))
 
 ENV_HELLO = 1
 ENV_GRID = 2
@@ -1646,6 +1652,14 @@ class Client(object):
         self.stat_prev = {}
         self.last_twist = 0.0
         self.twist_active = False
+        # 2026-12-02 背压: 每话题只保留最新一帧; unsent = 已交给 tornado 但还没写进
+        # socket 的字节数 (write_message 的 Future 完成才减)。超过 MAX_BUFFERED_BYTES
+        # 就不再写新帧, 等排空后只补发最新帧 -> 延迟有界, 不再线性涨到几十秒。
+        self.pending = {}
+        self.flush_scheduled = False
+        self.unsent = 0
+        self.dropped_big = 0
+        self.send_lock = threading.RLock()
 
     def send(self, payload):
         if self.closed:
@@ -1653,6 +1667,8 @@ class Client(object):
         LOOP.add_callback(self._write, payload)
 
     def send_topic(self, topic, payload):
+        if self.closed:
+            return
         if topic:
             st = self.sent.get(topic)
             if st is None:
@@ -1662,16 +1678,75 @@ class Client(object):
             st["total"] += len(payload)
             st["size"] = len(payload)
             st["last"] = now()
-        self.send(payload)
+        # 单帧硬上限: 再大就整帧丢掉 (否则 TCP 顺序发送会堵住所有流)
+        if len(payload) > MAX_FRAME_BYTES:
+            self.dropped_big += 1
+            return
+        # 每话题只保留最新一帧 (旧帧直接丢弃: 反正下一帧就是更新的状态)
+        with self.send_lock:
+            self.pending[topic or "\x00frame"] = payload
+            if self.flush_scheduled or self.unsent > MAX_BUFFERED_BYTES:
+                return
+            self.flush_scheduled = True
+        try:
+            LOOP.add_callback(self._flush)
+        except Exception:
+            with self.send_lock:
+                self.flush_scheduled = False
+
+    def _flush(self):
+        with self.send_lock:
+            self.flush_scheduled = False
+            if self.closed:
+                self.pending = {}
+                return
+            items, self.pending = self.pending, {}
+        for key, payload in items.items():
+            with self.send_lock:
+                if self.unsent > MAX_BUFFERED_BYTES:
+                    self.pending[key] = payload   # 放回, 等排空后再发
+                    continue
+            self._write(payload)
+        with self.send_lock:
+            need = bool(self.pending) and not self.flush_scheduled
+        if need:
+            self._schedule_flush()
+
+    def _schedule_flush(self):
+        with self.send_lock:
+            if self.closed or self.flush_scheduled:
+                return
+            if self.unsent > MAX_BUFFERED_BYTES:
+                return    # 等 _on_written 再触发
+            self.flush_scheduled = True
+        try:
+            LOOP.add_callback(self._flush)
+        except Exception:
+            with self.send_lock:
+                self.flush_scheduled = False
 
     def _write(self, payload):
         if self.closed:
             return
         try:
-            self.handler.write_message(payload, binary=True)
+            n = len(payload)
+            fut = self.handler.write_message(payload, binary=True)
+            with self.send_lock:
+                self.unsent += n
+            if fut is not None and hasattr(fut, "add_done_callback"):
+                fut.add_done_callback(lambda _f: self._on_written(n))
+            else:
+                self._on_written(n)
             self.last_send = now()
         except Exception:
             self.closed = True
+
+    def _on_written(self, n):
+        with self.send_lock:
+            self.unsent = max(0, self.unsent - n)
+            need = bool(self.pending) and not self.flush_scheduled and not self.closed
+        if need:
+            self._schedule_flush()
 
     def close_raw(self):
         for sub in self.raw_subs.values():
@@ -1724,6 +1799,23 @@ def encode_topic_frame(topic, data, sub):
     return None
 
 
+def encode_within_budget(stream, data, voxel, max_points, max_bytes):
+    """编码一帧; 超预算的点云逐级降采样重编, 返回 (frame, 实际 voxel)."""
+    frame = encode_topic_frame(stream, data, {"voxel": voxel, "max": max_points})
+    if frame is None or len(frame) <= max_bytes:
+        return frame, voxel
+    if data.get("kind") != KIND_CLOUD:
+        return frame, voxel      # 栅格/图像不能靠 voxel 降采样
+    v = voxel if voxel > 0 else 0.05
+    mp = max_points or MAX_CLOUD_POINTS
+    for _ in range(6):
+        v = min(1.0, max(0.1, v * 1.7))
+        frame = encode_topic_frame(stream, data, {"voxel": v, "max": mp})
+        if frame is None or len(frame) <= max_bytes:
+            return frame, v
+    return frame, v
+
+
 def frames_for_stream(stream, sub, client):
     out = []
     if stream == STREAM_TF:
@@ -1753,9 +1845,12 @@ def frames_for_stream(stream, sub, client):
         recv = data.get("recv", 0.0)
         if sub.get("last_recv") == recv:
             return out
-        frame = encode_topic_frame(stream, data, sub)
+        frame, used_voxel = encode_within_budget(stream, data, sub.get("voxel", 0.0),
+                                                sub.get("max", 0), MAX_FRAME_BYTES)
         if frame is not None:
             sub["last_recv"] = recv
+            if used_voxel > 0 and used_voxel != sub.get("voxel", 0.0):
+                sub["voxel"] = used_voxel     # 记住, 下帧直接从这里开始 (地图大时自动变粗)
             out.append(frame)
     return out
 
@@ -1905,10 +2000,19 @@ class BridgeWS(websocket.WebSocketHandler):
                     client.send(encode_error("no message on %s" % stream))
                     return
                 client.send(encode_status(stream, True, "encoding"))
-                frame = encode_topic_frame(stream, data, {"voxel": voxel_eff, "max": max_points or 0})
+                frame, voxel_eff = encode_within_budget(stream, data, voxel_eff, max_points or 0,
+                                                        MAX_FRAME_BYTES)
                 if frame is None:
                     client.send(encode_error("unsupported message on %s" % stream))
                     return
+                if len(frame) > MAX_FRAME_BYTES:
+                    client.send(encode_status(
+                        stream, False,
+                        "frame too big (%dKB > %dKB): lower voxel/max" %
+                        (len(frame) // 1024, MAX_FRAME_BYTES // 1024)))
+                    return
+                if voxel_eff > 0 and voxel_eff != voxel:
+                    client.send(encode_status(stream, True, "downsampled voxel=%.2f" % voxel_eff))
                 client.send_topic(stream, frame)
             except Exception as e:
                 client.send(encode_error("%s: %s" % (stream, e)))
@@ -2018,7 +2122,10 @@ def publisher_loop():
                     sub["last"] = t0
                     target = stream if stream.startswith("/") else (STREAM_TOPICS.get(stream) or [stream])[0]
                     for f in frames:
-                        client.send_topic(target, f)
+                        if stream == STREAM_LOGS:
+                            client.send(f)      # 日志是增量流: 合并会丢行
+                        else:
+                            client.send_topic(target, f)
             if t0 - client.last_send > 10.0:
                 client.send(encode_status("heartbeat", True, "alive"))
             # 手动控制看门狗：超过 0.5s 没收到新速度就发 0
