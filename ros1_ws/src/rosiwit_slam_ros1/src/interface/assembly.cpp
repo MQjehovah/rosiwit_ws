@@ -215,6 +215,15 @@ void Ros1SlamInterface::initSub() {
     lift_type_sub_ = nh_.subscribe<std_msgs::String>(
         "lift_type", 10, &Ros1SlamInterface::liftTypeCB, this);
 
+    // 视觉里程计 (2026-12-02, 可选): 只提供相对运动; 配了 vo_odom_topic 才订阅。
+    // 关着的时候与原来完全一致 (零开销)。
+    nh_.param<std::string>("vo_odom_topic", vo_odom_topic_, "");
+    if (!vo_odom_topic_.empty()) {
+        vo_odom_sub_ = nh_.subscribe<geometry_msgs::PoseWithCovarianceStamped>(
+            vo_odom_topic_, 50, &Ros1SlamInterface::voOdomCB, this);
+        std::cout << "[ros1_slam] vo odometry subscribed: " << vo_odom_topic_ << std::endl;
+    }
+
     // 引擎的输入钩子: 复刻旧的 get_imu_data_/get_laser_data_ 门控
     engine_.setInputSeenHook([this](bool is_lidar) {
         if (is_lidar) have_laser_ = true; else have_imu_ = true;

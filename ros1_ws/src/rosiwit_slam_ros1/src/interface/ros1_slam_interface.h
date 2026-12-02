@@ -16,6 +16,7 @@
 #include <ros/callback_queue.h>
 
 #include <geometry_msgs/PoseStamped.h>
+#include <geometry_msgs/PoseWithCovarianceStamped.h>
 #include <nav_msgs/OccupancyGrid.h>
 #include <nav_msgs/Odometry.h>
 #include <nav_msgs/Path.h>
@@ -197,6 +198,8 @@ private:
     // ---- [T6] 订阅回调 ----
     void laserScanCB(const sensor_msgs::LaserScan::ConstPtr& msg);   // 只做频率统计
     void chassisOdomCB(const nav_msgs::Odometry::ConstPtr& msg);     // -> 核心 onOdom
+    /// 视觉里程计 (相对观测): /slam/vo_odom -> 核心 onRelative (只有相对运动, 无绝对位置)
+    void voOdomCB(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg);
     void liftStateCB(const std_msgs::String::ConstPtr& msg);         // 存字段(核心无此接口)
     void liftTypeCB(const std_msgs::String::ConstPtr& msg);          // 存字段 + 打日志
 
@@ -452,6 +455,10 @@ private:
 
     // ---- [T6] 额外订阅 (引擎已覆盖 imu/lidar/initialpose, 这里补 legacy 剩下的 4 个) ----
     ros::Subscriber scan_sub_, chassis_odom_sub_, lift_state_sub_, lift_type_sub_;
+    // 视觉里程计 (可选): vo_odom_topic 配置了才订阅
+    ros::Subscriber vo_odom_sub_;
+    std::string vo_odom_topic_;
+    int vo_msg_count_ = 0;
     std::string lift_state_, lift_type_;   // 旧实现存字段; 核心没有对应接口 -> 不生效
     ros::Time scan_window_start_;
     int scan_count_ = 0;
