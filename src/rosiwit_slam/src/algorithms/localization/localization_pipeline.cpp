@@ -39,6 +39,7 @@
 #include <yaml-cpp/yaml.h>
 #endif
 
+#include "slam_core/map_files.h"
 #include "slam_core/diagnostics.h"
 #include <sstream>
 
@@ -57,23 +58,6 @@ namespace {
 // fitness_base 探测的底图 crop / KD 树在后台任务里按 job 构建 (2026-11-29),
 // 不用文件级静态缓存 —— 多实例 (单测) 不会互相污染, 也不在跟踪线程上建树。
 
-// map.pcd -> map.overlay.pcd (工作图文件路径): 工作图 = 底图(0.3) + overlay,
-// 每个点 intensity = 持久度 w。map.pcd 只做原图备份, 永不修改 —— 回滚随时可行。
-// 只有这一个工作文件 (全量, 1 小时落盘一次), 没有增量日志。
-std::string workingMapPath(const std::string& map_path) {
-    const std::string suffix = ".pcd";
-    const std::string work_suffix = ".overlay.pcd";
-    if (map_path.size() > work_suffix.size() &&
-        map_path.compare(map_path.size() - work_suffix.size(), work_suffix.size(),
-                         work_suffix) == 0) {
-        return map_path;   // 已经是工作图, 不再叠一层 .overlay
-    }
-    if (map_path.size() > suffix.size() &&
-        map_path.compare(map_path.size() - suffix.size(), suffix.size(), suffix) == 0) {
-        return map_path.substr(0, map_path.size() - suffix.size()) + work_suffix;
-    }
-    return map_path + work_suffix;
-}
 
 // 工作图栅格路径: 与点云同目录, <dir>/map.grid.pgm
 std::string workingGridPath(const std::string& map_path) {
@@ -1817,10 +1801,10 @@ void LocalizationPipeline::setMapImpl(const std::string& map_name) {
     bool loaded_working = false;
     {
         // 工作图比原图旧 (同名地图被重新导入) -> 工作图作废, 从原图重新生成。
-        struct stat sb_map{}, sb_work{};
-        const bool has_map = (stat(map_name.c_str(), &sb_map) == 0);
+        // 2026-12-02: 底图 mtime 用真实存在的 <base>.pcd/.xzmap (原来 stat(<base>) 永远失败)
+        const bool work_fresh = workingMapIsFresh(map_name);
+        struct stat sb_work{};
         const bool has_work = (stat(working_map.c_str(), &sb_work) == 0);
-        const bool work_fresh = has_work && (!has_map || sb_work.st_mtime >= sb_map.st_mtime);
         if (work_fresh) {
             model = std::make_shared<MapModel>();
             bool legacy = false;
@@ -1964,10 +1948,8 @@ void LocalizationPipeline::setMapData(const MapData& data) {
     m_model.reset();
     {
         const std::string working_map = workingMapPath(m_map_path);
-        struct stat sb_map{}, sb_work{};
-        const bool has_map = (stat(m_map_path.c_str(), &sb_map) == 0);
-        const bool has_work = (stat(working_map.c_str(), &sb_work) == 0);
-        const bool work_fresh = has_work && (!has_map || sb_work.st_mtime >= sb_map.st_mtime);
+        // 2026-12-02: 同上 —— 扩展建图保存后 map.pcd 比旧工作图新, 必须重建而不是用旧图
+        const bool work_fresh = workingMapIsFresh(m_map_path);
         if (work_fresh) {
             MapModelPtr wm = std::make_shared<MapModel>();
             bool legacy = false;

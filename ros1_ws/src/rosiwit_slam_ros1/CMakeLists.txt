@@ -243,6 +243,12 @@ if(CATKIN_ENABLE_TESTING)
     if(TARGET test_session_map)
         target_link_libraries(test_session_map rosiwit_slam_ros1_lib)
     endif()
+
+    # 2026-12-02: 工作图/底图新旧判断 (header-only, 不依赖库; 链接库只是为了测试环境一致)
+    catkin_add_gtest(test_map_files ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_map_files.cpp)
+    if(TARGET test_map_files)
+        target_link_libraries(test_map_files rosiwit_slam_ros1_lib)
+    endif()
 endif()
 
 install(TARGETS rosiwit_slam_ros1_node

@@ -24,6 +24,7 @@
 #include "convert.h"
 #include "internal.h"
 #include "map_adapter.h"
+#include "slam_core/map_files.h"
 
 using namespace rosiwit_slam;
 using namespace rosiwit_slam_ros1::interface_internal;
@@ -691,6 +692,17 @@ bool Ros1SlamInterface::doStopMap(
                   << ".yaml (resolution=" << grid_resolution_ << ")" << std::endl;
         // 旧实现还会从同一张灰度图导出 <base>.jpg 与 <dir>/thumb.png (App 的缩略图)
         writeMapThumbnails(base);
+    }
+
+    // 2026-12-02 现场修复: 底图一落盘, 目录里的旧工作图 (<base>.overlay.pcd) 就过期了 ——
+    //   它的 w 是对旧几何的, 扩展建图保存后它只有扩展前的范围。加载逻辑 (workingMapIsFresh)
+    //   已经按 mtime 判过期, 这里再直接删掉: 不依赖文件系统时间精度/时钟, 下次加载一定从
+    //   新底图重建。新建图到新目录时没有这个文件, 是空操作。
+    {
+        const std::string stale_wm = rosiwit_slam::workingMapPath(base);
+        if (::remove(stale_wm.c_str()) == 0) {
+            std::cout << "[ros1_slam] /stop_map_operation: 底图已更新, 删除过期工作图 " << stale_wm << std::endl;
+        }
     }
 
     // 存图完成: 旧图基准只对本次扩展有效, 清掉避免下次误用
