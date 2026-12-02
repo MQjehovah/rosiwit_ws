@@ -51,7 +51,6 @@ void OverlayMapMaintainer::setBaseMap(const std::string& map_path, const MapMode
     // 换图必须清空上一张图的叠加层/体素去重/增量缓存。否则旧 overlay 会
     // 继续叠加到新图局部目标上，造成"新图里混着上一张图的点" (切图干扰)。
     m_cells.clear();
-    m_voxel_seen.clear();
     m_persistency.clear();
     m_last_world.reset();
     m_pending_store.reset();
@@ -153,22 +152,21 @@ void OverlayMapMaintainer::addPoint(const Eigen::Vector3d& p) {
     //   -> 259 万点底图跑一圈就能触发, 一旦触发把整个底图账本清空, 自更新死到重启。
     //   改成: 只看非底图体素数 (本会话新提交的结构), 且重置只丢 overlay 部分。
     if (m_cfg.max_voxels > 0 && m_overlay_count >= static_cast<size_t>(m_cfg.max_voxels)) {
+        // 2026-12-02: 重置 = 把全部叠加体素按"判死"记账 (meta.w=0 + 位图清位 + 进判死集), 底图不动。
+        //   原来 m_occ.clear() 把底图体素的位图也清了 -> 重置之后 occupied() 对底图全 false,
+        //   observeHits/rayCarve 再也碰不到底图, 自更新静默失效到重启。
+        //   提交即升格的点还在共享工作图里: 进判死集 = 匹配目标剔除 + 落盘丢弃 + 可重生 (A-11),
+        //   否则它们成了没有账本条目的孤儿 (永不衰减, 照常落盘, 同体素还会再提交一个点)。
         for (auto it = m_persistency.begin(); it != m_persistency.end();) {
             if (it->second.from_base) { ++it; continue; }
+            killVoxelLocked(it->first, it->second, false);
             it = m_persistency.erase(it);
         }
-        for (auto it = m_voxel_seen.begin(); it != m_voxel_seen.end();) {
-            if (m_persistency.count(it->first)) { ++it; continue; }
-            it = m_voxel_seen.erase(it);
-        }
-        m_occ.clear();
-        m_occ_cache_key = -1;
-        m_occ_cache_words = nullptr;
         m_cells.clear();
         m_last_world.reset();
         m_pending_store.reset();
         m_hits.clear();
-        m_pending_remove.clear();
+        m_pending_remove.clear();   // m_cells 已清, 没有几何要回收
         m_overlay_count = 0;
         ++m_revision;
         std::cerr << "[OverlayMapMaintainer] overlay reset: reached max_voxels="
@@ -182,7 +180,8 @@ void OverlayMapMaintainer::addPoint(const Eigen::Vector3d& p) {
     q0.x = static_cast<float>(p.x());
     q0.y = static_cast<float>(p.y());
     q0.z = static_cast<float>(p.z());
-    if (m_voxel_seen.count(vk)) {   // 体素去重
+    // 体素去重: 账本里有 (活的底图体素在 collectNovel 已被 isBaseVoxel 挡掉, 这里只会是叠加体素)
+    if (m_persistency.count(vk)) {
         voteHit(vk, 0.0);           // 重复观测 -> 按计票单位累加
         return;
     }
@@ -190,7 +189,6 @@ void OverlayMapMaintainer::addPoint(const Eigen::Vector3d& p) {
     // 否则落盘时会按 m_dead_base 把刚提交的点也一起丢掉。
     if (m_dead_base.erase(vk) != 0) m_dead_dirty = true;
     if (m_dynamic_keys.erase(vk) != 0) m_dynamic_dirty = true;   // 真长出结构: 不再当动态区
-    m_voxel_seen[vk] = m_frame;
     PersistencyVoxel& pv = m_persistency[vk];           // 新体素从 0 起, 本次观测即一次 hit
     setRep(pv, p, vx, vy, vz);                         // 代表点 = 提交时的扫描端点
     occSet(vx, vy, vz);
@@ -257,8 +255,8 @@ void OverlayMapMaintainer::rayCarve(const PoseStamped& pose, const CloudType::Pt
             const int vx = static_cast<int>(std::floor(q.x() * inv));
             const int vy = static_cast<int>(std::floor(q.y() * inv));
             const int vz = static_cast<int>(std::floor(q.z() * inv));
-            // 空体素一次位测试排除。不变量: m_voxel_seen 的键 ⊆ 账本的键 (两处同增同删),
-            // 所以账本里没有的体素也不在 m_voxel_seen 里, 旧的"硬删除"分支无事可做。
+            // 空体素一次位测试排除。位图是账本的派生索引 (增删都走 occSet / killVoxelLocked 同步),
+            // 账本里没有的体素位图里也没有; 下面 find 失败只可能是瞬时不一致, 以账本为准。
             if (!occupied(vx, vy, vz)) continue;
             auto it = m_persistency.find(voxelKey(vx, vy, vz));
             if (it == m_persistency.end()) continue;   // 位图与账本不同步时以账本为准
@@ -407,7 +405,6 @@ void OverlayMapMaintainer::voteHit(int64_t vk, double x) {
     const int gain = m_cfg.persistency_hit_gain > 0 ? m_cfg.persistency_hit_gain : 1;
     const int d = evidenceStep(x, m_sigma_hit, gain);
     v.last_frame = static_cast<uint32_t>(m_frame);
-    v.miss = 0;   // 又看到了: 清空 free 累计
     if (d <= 0 || !hitUnitAllows(v)) return;
     v.last_view = m_view_id;
     if (m_cfg.persistency_unit >= 2) v.last_key = currentUnitKey();
@@ -446,27 +443,51 @@ void OverlayMapMaintainer::applyFreeVotes() {
         ++m_saverev;      // 衰减/判死也是 w 变化
         ++m_w_decays;
         if (!(wOf(v) > 0.0f)) {
+            killVoxelLocked(kv.first, v, true);
             m_persistency.erase(kv.first);
-            m_voxel_seen.erase(kv.first);
-            const int64_t k = kv.first;
-            occClear(signExtend21(k >> 42), signExtend21((k >> 21) & 0x1FFFFF), signExtend21(k & 0x1FFFFF));
-            // 判死 = 工作图里这个体素上的点不再参与匹配、落盘时丢弃。底图点和
-            // "提交时升格进工作图"的点都要记: 后者除了在 m_cells 里回收, 还有一份
-            // 拷贝已经追加进工作图 (addPoint -> m_base_model), 不记就会在落盘时
-            // 按 base_voxel_w 复活 (见 annotateBaseWeightsRange)。
-            m_dead_base.insert(kv.first);
-            m_dead_dirty = true;
-            if (!from_base) {
-                m_pending_remove.insert(kv.first);   // overlay: 还要从 m_cells 回收
-                // 记录"这里曾经有叠加层结构、后来被 free 证据删掉"的位置, 供动态点剔除。
-                if (m_cfg.dynamic_enabled) {
-                    m_dynamic_keys[kv.first] = static_cast<uint32_t>(m_frame);
-                    m_dynamic_dirty = true;
-                }
-            }
         }
     }
     m_free_touch.clear();
+}
+
+void OverlayMapMaintainer::killVoxelLocked(int64_t vk, PersistencyVoxel& v, bool dynamic_evidence) {
+    const bool from_base = v.from_base;
+    // 2026-12-02: 判死的统一出口 (free 证据归零 / 帧龄衰减 / 容量重置)。先写 meta 再动账本:
+    // wRef 指向共享工作图的 meta[pi], 调用方 erase 账本条目后 v 就悬空了。
+    wRef(v) = 0.0f;
+    occClear(signExtend21(vk >> 42), signExtend21((vk >> 21) & 0x1FFFFF), signExtend21(vk & 0x1FFFFF));
+    // 判死 = 工作图里这个体素上的点不再参与匹配、落盘时丢弃。底图点和
+    // "提交时升格进工作图"的点都要记: 后者除了在 m_cells 里回收, 还有一份
+    // 拷贝已经追加进工作图 (addPoint -> m_base_model), 不记就会在落盘时
+    // 按 base_voxel_w 复活 (见 annotateBaseWeightsRange)。
+    m_dead_base.insert(vk);
+    m_dead_dirty = true;
+    if (!from_base) {
+        m_pending_remove.insert(vk);   // overlay: 还要从 m_cells 回收
+        // 记录"这里曾经有叠加层结构、后来被 free 证据删掉"的位置, 供动态点剔除。
+        if (dynamic_evidence && m_cfg.dynamic_enabled) {
+            m_dynamic_keys[vk] = static_cast<uint32_t>(m_frame);
+            m_dynamic_dirty = true;
+        }
+    }
+}
+
+void OverlayMapMaintainer::decayStaleOverlayLocked() {
+    const uint32_t age = static_cast<uint32_t>(std::max(0, m_cfg.decay_frames));
+    for (const auto& kv : m_cells) {
+        if (!kv.second) continue;
+        for (const auto& p : kv.second->points) {
+            const int64_t vk = voxelKey(static_cast<int>(std::floor(p.x / m_voxel)),
+                                        static_cast<int>(std::floor(p.y / m_voxel)),
+                                        static_cast<int>(std::floor(p.z / m_voxel)));
+            auto it = m_persistency.find(vk);
+            if (it == m_persistency.end() || it->second.from_base) continue;
+            // last_frame <= 当前帧 (它只会被写成当时的 m_frame), uint32 减法不会回绕
+            if (static_cast<uint32_t>(m_frame) - it->second.last_frame <= age) continue;
+            killVoxelLocked(vk, it->second, false);
+            m_persistency.erase(it);
+        }
+    }
 }
 
 void OverlayMapMaintainer::compactCells() {
@@ -553,7 +574,6 @@ void OverlayMapMaintainer::observeHits(const PoseStamped& pose, const CloudType:
                         if (a == 0 && b == 0 && c == 0) g.own = true;
                     }
             if (g.own) {   // 这个扫描体素自己就是账本体素: 每帧记一个点, 供 persistencyCoverage 统计
-                m_voxel_seen[vk] = m_frame;   // 被再观测: 刷新存活时间
                 PointType q;
                 q.x = static_cast<float>(e.x());
                 q.y = static_cast<float>(e.y());
@@ -579,7 +599,6 @@ void OverlayMapMaintainer::observeHits(const PoseStamped& pose, const CloudType:
         PersistencyVoxel& v = *cd.v;
         const int d = evidenceStep(std::sqrt(cd.best2), m_sigma_hit, gain);
         v.last_frame = static_cast<uint32_t>(m_frame);
-        v.miss = 0;
         if (d <= 0 || !hitUnitAllows(v)) continue;
         v.last_view = m_view_id;
         if (m_cfg.persistency_unit >= 2) v.last_key = currentUnitKey();
@@ -587,7 +606,6 @@ void OverlayMapMaintainer::observeHits(const PoseStamped& pose, const CloudType:
         wRef(v) = static_cast<float>(nw > 255 ? 255 : nw);
         ++m_saverev;      // w 变了: 落盘触发 (纯 w 变化不改 m_revision, 见 map_version.h)
         ++m_w_votes;
-        m_voxel_seen[cd.key] = m_frame;   // 被再观测 (含邻近体素): 刷新存活时间
     }
     // Cand 里是指向账本条目的指针: 下一步 rayCarve 可能删掉条目 —— 用完立即清, 不留悬空指针。
     m_groups.clear();
@@ -664,12 +682,10 @@ void OverlayMapMaintainer::onLocalizedLocked(const PoseStamped& pose, const Clou
     }
 
     // 衰减兜底: 长期未再观测的叠加体素移除
-    if (m_cfg.decay_frames > 0) {
-        for (auto it = m_voxel_seen.begin(); it != m_voxel_seen.end();) {
-            if (m_frame - it->second > m_cfg.decay_frames) it = m_voxel_seen.erase(it);
-            else ++it;
-        }
-    }
+    // 帧龄衰减兜底 (默认关: w 模型已取代硬删): 只扫叠加几何, 每 16 帧一次。
+    //   原来每帧全量扫 m_voxel_seen, 且只把它从"已见"表里删掉 —— 账本条目和升格点都还在,
+    //   只是 getOverlay 不再吐出那个格里的点, 之后同体素还能再提交一个点 (模型里重复)。
+    if (m_cfg.decay_frames > 0 && (m_frame % 16) == 0) decayStaleOverlayLocked();
 }
 
 void OverlayMapMaintainer::ensureBaseIndex() {
@@ -742,10 +758,12 @@ void OverlayMapMaintainer::collectNovel(const PoseStamped& pose, const CloudType
         const int cz = static_cast<int>(std::floor(w.z() / m_voxel));
         const int64_t vk = voxelKey(cx, cy, cz);
         scan_voxels.insert(vk);
-        auto sit = m_voxel_seen.find(vk);
-        if (sit != m_voxel_seen.end()) { sit->second = m_frame; ++m_dbg_seen; continue; }  // 已沉淀: 刷新存活
         if (novel.find(vk) != novel.end()) continue;                         // 同帧同体素只留一个点
-        if (isBaseVoxel(vk)) { ++m_dbg_base; continue; }   // 底图同一体素已有观测: 不是新结构
+        auto lit = m_persistency.find(vk);
+        if (lit != m_persistency.end()) {
+            if (lit->second.from_base) { ++m_dbg_base; continue; }   // 底图同一体素已有观测: 不是新结构
+            lit->second.last_frame = m_frame; ++m_dbg_seen; continue;  // 已沉淀的叠加体素: 刷新存活
+        }
         PointType q;
         q.x = static_cast<float>(w.x());
         q.y = static_cast<float>(w.y());
@@ -882,14 +900,12 @@ CloudType::Ptr OverlayMapMaintainer::getOverlayLocked(const PoseStamped& pose) {
                     const int vy = static_cast<int>(std::floor(p.y / m_voxel));
                     const int vz = static_cast<int>(std::floor(p.z / m_voxel));
                     const int64_t vk = voxelKey(vx, vy, vz);
-                    if (!m_voxel_seen.count(vk)) continue;      // 已衰减/被雕刻
+                    // 一次账本查找同时回答"还在吗"和"w 够不够" (原来是 m_voxel_seen + 账本两次哈希)
+                    auto pit = m_persistency.find(vk);
+                    if (pit == m_persistency.end() || pit->second.from_base) continue;   // 已衰减/被雕刻
                     // 只让"高可信度"的 overlay 点参与匹配 (w>=match_w_min);
                     // 低于门槛的是虚影/单次观测, 只留在调试云里, 不进目标。
-                    if (m_cfg.match_w_min > 0) {
-                        auto pit = m_persistency.find(vk);
-                        if (pit == m_persistency.end() ||
-                            static_cast<int>(wOf(pit->second)) < m_cfg.match_w_min) continue;
-                    }
+                    if (m_cfg.match_w_min > 0 && static_cast<int>(wOf(pit->second)) < m_cfg.match_w_min) continue;
                     const double ddx = p.x - pose.trans.x();
                     const double ddy = p.y - pose.trans.y();
                     const double ddz = p.z - pose.trans.z();
@@ -926,8 +942,7 @@ double OverlayMapMaintainer::persistencyCoverageLocked(const PoseStamped& pose,
         ++total;
         if (static_cast<int>(wOf(wit->second)) >= anchor) {
             ++trusted;
-            auto sit = m_voxel_seen.find(vk);
-            const long last = (sit == m_voxel_seen.end()) ? 0 : sit->second;
+            const long last = wit->second.last_frame;
             if (oldest < 0 || last < oldest) oldest = last;
         }
     }
@@ -979,13 +994,12 @@ CloudType::Ptr OverlayMapMaintainer::snapshotOverlayLocked() {
             const int vy = static_cast<int>(std::floor(p.y / m_voxel));
             const int vz = static_cast<int>(std::floor(p.z / m_voxel));
             const int64_t vk = voxelKey(vx, vy, vz);
-            if (!m_voxel_seen.count(vk)) continue;
+            auto wit = m_persistency.find(vk);
+            if (wit == m_persistency.end() || wit->second.from_base) continue;   // 已衰减/被雕刻
             // intensity 带 A 阶段持久度 w(0~255): 0=无记录/刚提交, >=persistency_anchor
             // (默认 128) 才算"高可信静态几何". 调试可视化按它上色, 落盘 PCD 也带这个值.
             PointType q = p;
-            auto wit = m_persistency.find(vk);
-            q.intensity = (wit == m_persistency.end())
-                              ? 0.0f : wOf(wit->second);
+            q.intensity = wOf(wit->second);
             out->push_back(q);
         }
     }
@@ -1003,11 +1017,10 @@ void OverlayMapMaintainer::snapshotOverlayWeighted(CloudType::Ptr& out,
             const int64_t vk = voxelKey(static_cast<int>(std::floor(p.x / m_voxel)),
                                         static_cast<int>(std::floor(p.y / m_voxel)),
                                         static_cast<int>(std::floor(p.z / m_voxel)));
-            if (!m_voxel_seen.count(vk)) continue;
-            out->push_back(p);          // intensity 保持点自己的值 (扫描端点 = 0)
             auto it = m_persistency.find(vk);
-            w.push_back(it == m_persistency.end() ? 0.0f
-                                                  : wOf(it->second));
+            if (it == m_persistency.end() || it->second.from_base) continue;   // 已衰减/被雕刻
+            out->push_back(p);          // intensity 保持点自己的值 (扫描端点 = 0)
+            w.push_back(wOf(it->second));
         }
     }
 }
@@ -1231,8 +1244,6 @@ std::string OverlayMapMaintainer::memStatsJson() const {
        << ",\"ledger_mb\":" << static_cast<double>(m_persistency.size() * (sizeof(PersistencyVoxel) + 12)) / MB
        << ",\"occ\":" << m_occ.size()
        << ",\"occ_mb\":" << static_cast<double>(m_occ.size() * (sizeof(int64_t) + sizeof(std::array<uint64_t, 8>) + 12)) / MB
-       << ",\"voxel_seen\":" << m_voxel_seen.size()
-       << ",\"voxel_seen_mb\":" << static_cast<double>(m_voxel_seen.size() * 28) / MB
        << ",\"dead_base\":" << m_dead_base.size()
        << ",\"cells\":" << m_cells.size()
        << ",\"cell_pts\":" << cell_pts

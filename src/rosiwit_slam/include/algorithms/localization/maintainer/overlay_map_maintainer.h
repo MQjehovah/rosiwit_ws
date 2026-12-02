@@ -190,7 +190,6 @@ private:
     bool m_base_indexed = false;                 // 懒建标志
     double m_voxel = 0.3;
     double m_cell = 10.0;
-    std::unordered_map<int64_t, long> m_voxel_seen;   // 体素 -> 最近观测帧(去重+衰减)
     // 新结构候选: 与 w 用同一套计票单位 (frame/view/session/day).
     // votes 够 persist_hits 才 addPoint; 单帧同体素只算一次.
     struct CandidateVoxel {
@@ -202,13 +201,12 @@ private:
     // A 阶段(影子): 体素可信度 w. 计票单位见 cfg.persistency_unit (frame/view/session/day).
     // 只在可信帧写; shadow=true 时不参与决策.
     struct PersistencyVoxel {
-        static constexpr uint16_t kInfX = 0xFFFF;   // 本帧还没有这个类型的证据
         // S2 (2026-12-01): w 的唯一真源是 MapModel::meta[pi].w (float)。
         // 账本只记"哪个点"和计票单位, 不再存一份 w。
         uint32_t pi = 0xFFFFFFFFu;   // 模型点下标 (meta[pi].w)
-        uint8_t  miss = 0;       // 连续 free 证据帧数 (去抖)
         uint32_t last_key = 0;   // 上次计票的单位键 (session/day)
-        uint32_t last_frame = 0; // 上次 hit 的帧号 (frame 单位用)
+        uint32_t last_frame = 0; // 最近一次有端点落在 r_hit 内的帧号 (诊断/帧龄衰减用;
+                                 //   2026-12-02 取代原 m_voxel_seen 影子表, 账本就是唯一出处)
         uint32_t last_view = 0;       // 上次 hit 的视角编号 (view 单位)
         uint32_t last_miss_view = 0;  // 上次 free 证据的视角编号
         uint32_t last_miss_frame = 0; // 本帧 free 证据的记账帧号 (同一帧只取最近的一次)
@@ -217,9 +215,9 @@ private:
         // ★ELite 式 5: 证据强度随"观测到本地图点的距离"衰减 -> 每个体素记住自己的代表点
         //   (体素内偏移, 毫米; 底图 = 该体素的地图点, overlay = 提交时的扫描端点)。
         uint16_t rx = 0, ry = 0, rz = 0;
-        // 本帧 hit 证据的最近距离 (mm): 同一帧多个观测只投一票, 取最强的那次。
-        uint16_t hit_x = kInfX;
-        uint16_t free_x = kInfX;
+        // 本帧 free 证据的最近距离 (mm): 同一帧多次掠过只投一票, 取最强的那次
+        // (只在 last_miss_frame == 当前帧 时有效; hit 侧的同等角色由 observeHits 的 Cand.best2 承担)
+        uint16_t free_x = 0xFFFF;
     };
     std::unordered_map<int64_t, PersistencyVoxel> m_persistency;
     /// w 的唯一读写口 (S2): 真源在模型 meta，账本只持点下标。
@@ -274,6 +272,13 @@ private:
     std::vector<Cand> m_cand;
     std::vector<std::pair<int64_t, PersistencyVoxel*>> m_free_touch;   // 本帧有 free 证据的体素
     void applyFreeVotes();
+    /// 判死的统一记账 (不删账本条目, 由调用方 erase —— 调用方可能正持有账本迭代器):
+    ///   meta.w = 0 + 位图清位 + 进判死集 (匹配目标剔除 / 落盘丢弃 / 可重生) + overlay 几何登记回收。
+    ///   dynamic_evidence: 这次死亡是 free 证据 (位置曾有过结构又被射线穿过) -> 进动态候选表;
+    ///   按帧龄衰减 / 容量重置不是动态证据, 不进。
+    void killVoxelLocked(int64_t vk, PersistencyVoxel& v, bool dynamic_evidence);
+    /// 帧龄衰减兜底 (decay_frames > 0 时): 只扫 m_cells (叠加几何), 按 last_frame 判死
+    void decayStaleOverlayLocked();
     double m_sigma_hit = 0.25, m_sigma_free = 0.05, m_r_hit = 0.3, m_r_free = 0.06;
     /// 底图云是否已是"工作图"(intensity = w, 已烘焙之前的 overlay)
     std::atomic<bool> m_base_embedded{false};
@@ -314,7 +319,9 @@ private:
             m_diag.age = age;
             m_diag.pts = pts;
         }
-        if (m_dead_dirty) {
+        // 2026-12-02: 判死集大了 (实机行驶几分钟就上万条) 每帧整份拷贝是毫秒级 -> 每 8 帧发布一次,
+        //   小集合照旧立即发布。刚死的体素最多晚 8 帧才从匹配目标里剔除, 与它死之前没有区别。
+        if (m_dead_dirty && (m_dead_base.size() < 4096 || (m_frame % 8) == 0)) {
             m_dead_dirty = false;
             std::shared_ptr<const DeadSet> fresh = std::make_shared<const DeadSet>(m_dead_base);   // 拷贝在锁外做
             std::lock_guard<std::mutex> lk(m_dead_mu);

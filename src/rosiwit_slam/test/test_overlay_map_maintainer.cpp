@@ -625,6 +625,58 @@ TEST(OverlayMaintainerWeights, RebornVoxelDropsOldDeadGeometry)
     EXPECT_EQ(n_kept, 1);
 }
 
+// 2026-12-02: 容量重置 (max_voxels) 不能把底图的位图清掉, 升格进工作图的叠加点要进判死集。
+//   旧实现 m_occ.clear() 之后 occupied() 对底图全 false -> 底图再也收不到 hit/free 证据 (自更新
+//   静默失效到重启); 升格点没有账本条目却还活着 (永不衰减、照常落盘、同体素还会再提交一个点)。
+TEST(OverlayMaintainerWeights, MaxVoxelsResetKeepsBaseBitmapAndKillsOverlay)
+{
+    OverlayMapMaintainer m;
+    MaintainerConfig cfg = testCfg();
+    cfg.max_voxels = 2;          // 很小的上限: 第 3 个新体素提交时触发重置
+    cfg.match_w_min = 0;         // 让低 w 的叠加点也出现在 getOverlay 里
+    m.configure(cfg);
+    // 底图点 (1,0,0); 新结构放在射线扫不到的位置 (2,1,0)/(3,1,0)/(4,1,0), 排除 free 证据干扰
+    m.setBaseMap("reset", mkModel(mkCloud({V3D(1.0, 0.0, 0.0)})));
+    const PoseStamped pose = mkPose(0.0);
+    const MatchResult mr = lowFitnessMatch();
+    auto vk = [](double x, double y, double z) {
+        return OverlayMapMaintainer::voxelKeyOf(static_cast<int>(std::floor(x / 0.3)),
+                                                static_cast<int>(std::floor(y / 0.3)),
+                                                static_cast<int>(std::floor(z / 0.3)));
+    };
+    const int64_t k_base = vk(1.0, 0.0, 0.0), k_a = vk(2.0, 1.0, 0.0), k_b = vk(3.0, 1.0, 0.0), k_c = vk(4.0, 1.0, 0.0);
+
+    m.onLocalized(pose, mkCloud({V3D(2.0, 1.0, 0.0)}), mr, true);
+    m.onLocalized(pose, mkCloud({V3D(3.0, 1.0, 0.0)}), mr, true);
+    ASSERT_EQ(m.overlaySize(), 2u);
+    ASSERT_EQ(m.persistencyAt(V3D(1.0, 0.0, 0.0)), 128);   // 底图 w 没动
+
+    // 第 3 次提交 -> 重置: 前两个升格点判死, 只剩这一个
+    m.onLocalized(pose, mkCloud({V3D(4.0, 1.0, 0.0)}), mr, true);
+    EXPECT_EQ(m.overlaySize(), 1u);
+    const auto dead = m.deadBaseVoxels();
+    ASSERT_TRUE(dead);
+    EXPECT_NE(dead->count(k_a), 0u);
+    EXPECT_NE(dead->count(k_b), 0u);
+    EXPECT_EQ(dead->count(k_c), 0u);
+    EXPECT_EQ(dead->count(k_base), 0u) << "底图体素不能被重置判死";
+    EXPECT_EQ(m.persistencyAt(V3D(2.0, 1.0, 0.0)), -1) << "升格点的账本条目应已删除";
+    EXPECT_EQ(m.getOverlay(pose)->size(), 1u);
+
+    // 升格点仍在工作图里 (向量不能中途删), 但 meta.w 必须归零 (落盘丢弃)
+    MapModelPtr snap = m.snapshotBaseModel();
+    ASSERT_TRUE(snap && snap->size() == 4);
+    EXPECT_EQ(snap->meta[1].w, 0.0f);
+    EXPECT_EQ(snap->meta[2].w, 0.0f);
+    EXPECT_GT(snap->meta[3].w, 0.0f);
+    EXPECT_EQ(snap->meta[0].w, 128.0f);
+
+    // ★底图位图还在: 端点落在底图体素上 -> 记到 hit 票 (128 -> 136)。
+    //   旧实现在这里拿不到候选, w 永远停在 128。
+    m.onLocalized(pose, mkCloud({V3D(1.0, 0.0, 0.0)}), mr, true);
+    EXPECT_EQ(m.persistencyAt(V3D(1.0, 0.0, 0.0)), 136) << "重置后底图必须还能收到 hit 证据";
+}
+
 int main(int argc, char** argv) {
     testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

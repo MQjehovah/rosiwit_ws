@@ -104,6 +104,7 @@ public:
     PoseStamped pose;          // 注册时的估计位姿 (world)
     CloudType::Ptr world;      // 世界系点云 (观测时变换)
     Eigen::Vector3d centroid = Eigen::Vector3d::Zero();
+    uint32_t seq = 0;          // 关键帧序号 (视图里"最新帧免过滤"用)
   };
 
   /// 走出子图覆盖的关键帧整体退出 (由管道取走做一次性融合+雕刻)。
@@ -119,14 +120,14 @@ public:
 private:
   void rebuildView() const;
   void pruneKfs();
-  /// 修正后重建 kf_hits_ (按世界体素键, 刚体变换后键全变)
-  void rebuildKfHits();
+  /// 修正后重建体素表 (按世界体素键, 刚体变换后键全变)
+  void rebuildKfHits();   // = 重建 vox_rep_
+  /// 一个关键帧离开子图时, 把它贡献的体素计数减回去
+  void forgetKfVoxels(const EpKf& kf);
   /// popLeavingKfs 的瞬态过滤段 (两条结算路径共用)
   void filterTransientInPlace(std::vector<EpKf>& kfs, double voxel, int min_kf_hits);
   /// 该体素是否只被过少的关键帧看到 (动态瞬态)。缺记录时按"支持"处理 (不误删)。
   bool voxelTransient(int64_t vk) const;
-  /// 关键帧命中表按机器人位置做距离裁剪 (只在明显超上限时做, 防长时间运行无界增长)。
-  void maybePruneHits();
 
   Config cfg_;
   bool active_ = false;
@@ -140,9 +141,18 @@ private:
   int m_frames_since_kf_ = 0;
   Eigen::Vector3d m_last_kf_pos_ = Eigen::Vector3d::Zero();
 
-  // 动态点剔除: 体素(0.15) -> 出现过它的关键帧数 (cap 255)。缺记录 = 按支持处理。
-  std::unordered_map<int64_t, uint8_t> kf_hits_;
-
+  // 体素表 (2026-12-02 优化, 代替原 体素命中表 与"全帧重建视图"):
+  //   每个体素记 代表点 (第一个看到它的关键帧的点) + 出现过它的关键帧数 + 最后一个含它的关键帧序号。
+  //   关键帧存点时增量维护 (O(帧点数)), 视图 = 遍历这张表的线性扫描 (O(体素数), 不再每帧把所有关键帧的点
+  //   重新哈希去重 —— 桥接期间每秒几十万次哈希插入是跟踪线程持 m_session_map_mu 等的大头)。
+  //   关键帧离开/裁剪时计数减回 (表随关键帧生灭, 不再需要按距离裁表)。
+  struct VoxRep {
+    float x = 0.f, y = 0.f, z = 0.f;   // 代表点
+    uint8_t n = 0;                     // 含此体素的关键帧数 (cap 255)
+    uint32_t last_kf = 0;              // 最后一个含它的关键帧序号
+  };
+  std::unordered_map<int64_t, VoxRep> vox_rep_;
+  uint32_t m_kf_seq = 0;
   uint32_t m_frame = 0;
 
   mutable CloudType::Ptr view_;

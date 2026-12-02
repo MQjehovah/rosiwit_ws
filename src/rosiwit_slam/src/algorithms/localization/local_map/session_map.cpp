@@ -32,7 +32,7 @@ void SessionMap::reset(const PoseStamped& robot, double now_s) {
     m_kfs.clear();
     m_frames_since_kf_ = 0;
     m_frame = 0;
-    kf_hits_.clear();
+    vox_rep_.clear();
     view_.reset();
     view_dirty_ = true;
     // 开图即建第一个关键帧 (锚定在当前估计位姿)
@@ -48,7 +48,7 @@ void SessionMap::deactivate() {
     active_ = false;
     m_kfs.clear();
     m_frame = 0;
-    kf_hits_.clear();
+    vox_rep_.clear();
     view_.reset();
     view_dirty_ = true;
 }
@@ -79,7 +79,7 @@ void SessionMap::pruneKfs() {
     nk.reserve(m_kfs.size());
     for (auto& k : m_kfs) {
         const Eigen::Vector3d c = k.centroid;
-        if ((c - ref).squaredNorm() > r2) continue;
+        if ((c - ref).squaredNorm() > r2) { forgetKfVoxels(k); continue; }   // 裁掉的帧把体素计数减回去
         nk.push_back(std::move(k));
     }
     m_kfs.swap(nk);
@@ -111,6 +111,7 @@ void SessionMap::update(const CloudType& scan_body, const PoseStamped& pose_worl
         EpKf k;
         k.pose = pose_world;
         k.world.reset(new CloudType());
+        k.seq = ++m_kf_seq;
         m_kfs.push_back(std::move(k));
         m_frames_since_kf_ = 0;
         view_dirty_ = true;
@@ -127,18 +128,21 @@ void SessionMap::update(const CloudType& scan_body, const PoseStamped& pose_worl
         size_t npts = 0;
         // 动态点剔除: 统计每个体素在多少个**关键帧**里出现过 (同一关键帧内先按体素去重,
         // 否则一帧里同一个行人几十个点就把票数堆满了)。缺失/少于阈值 => 瞬态, 不进视图。
-        const bool count_hits = (cfg_.min_kf_hits > 1);
+        // 体素表增量维护: 同一关键帧内同体素只算一次 (与原 vox_rep_ 计票规则一致)。
+        // 总是维护 (min_kf_hits<=1 时也维护): 视图现在直接从这张表扫描出来。
         std::unordered_set<int64_t> seen;
-        if (count_hits) seen.reserve(scan_body.size() * 2 + 1);
+        seen.reserve(scan_body.size() * 2 + 1);
         for (const auto& p : scan_body.points) {
             if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
             const Eigen::Vector3d w =
                 pose_world.rot * Eigen::Vector3d(p.x, p.y, p.z) + pose_world.trans;
-            if (count_hits) {
+            {
                 const int64_t vk = vkey(w.x(), w.y(), w.z(), cfg_.voxel);
                 if (seen.insert(vk).second) {
-                    uint8_t& h = kf_hits_[vk];
-                    if (h < 255) ++h;
+                    VoxRep& e = vox_rep_[vk];
+                    if (e.n == 0) { e.x = static_cast<float>(w.x()); e.y = static_cast<float>(w.y()); e.z = static_cast<float>(w.z()); }
+                    if (e.n < 255) ++e.n;
+                    e.last_kf = kf.seq;
                 }
             }
             PointType q;
@@ -150,12 +154,11 @@ void SessionMap::update(const CloudType& scan_body, const PoseStamped& pose_worl
             ++npts;
         }
         if (npts) kf.centroid = acc / static_cast<double>(npts);
+        view_dirty_ = true;   // 有新点进来才标脏 (原来每次 update 都标脏 -> 每秒白重建一次)
     }
-    view_dirty_ = true;
 
     // 关键帧级裁剪: 质心超出 radius×1.2 的关键帧整体丢弃
     pruneKfs();
-    maybePruneHits();
 }
 
 std::vector<SessionMap::EpKf> SessionMap::popAllKfs(bool keep_newest) {
@@ -172,11 +175,9 @@ std::vector<SessionMap::EpKf> SessionMap::popAllKfs(bool keep_newest) {
   // 2026-12-02 审计 A-4: 送出的帧也要过瞬态过滤 (与 popLeavingKfs 同一段),
   //   否则 AnchoredIdle/SessionEnd 把 min_kf_hits 整个跳过。
   if (cfg_.min_kf_hits > 1) filterTransientInPlace(out, cfg_.voxel, cfg_.min_kf_hits);
+  for (const auto& k : out) forgetKfVoxels(k);   // 交出去的帧不再占体素计数
   view_.reset();
   view_dirty_ = true;
-  // 保留最新帧时不能清 kf_hits_: 缺记录 = "按支持处理", 那帧里的行人会永久免过滤。
-  //   只有全清时才清表。
-  if (!keep_newest) kf_hits_.clear();
   m_frames_since_kf_ = 0;
   return out;
 }
@@ -218,20 +219,36 @@ void transformKfCloud(SessionMap::EpKf& k, const Eigen::Matrix3d& R, const Eigen
 }  // namespace
 
 void SessionMap::rebuildKfHits() {
-    kf_hits_.clear();
-    // 刚体变换后所有世界体素键都变了: 按现有关键帧重新计票
-    //   (同一关键帧内同体素只算一次, 与 update() 的计票规则一致)
-    if (cfg_.min_kf_hits <= 1) return;
-    kf_hits_.reserve(m_kfs.size() * 64 + 16);
-    std::unordered_set<int64_t> seen;
+    vox_rep_.clear();
+    vox_rep_.reserve(m_kfs.size() * 256 + 16);
     for (const auto& k : m_kfs) {
         if (!k.world) continue;
-        seen.clear();
+        std::unordered_set<int64_t> seen;
+        seen.reserve(k.world->size() * 2 + 1);
         for (const auto& p : k.world->points) {
-            if (!seen.insert(vkey(p.x, p.y, p.z, cfg_.voxel)).second) continue;
-            uint8_t& h = kf_hits_[vkey(p.x, p.y, p.z, cfg_.voxel)];
-            if (h < 255) ++h;
+            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+            const int64_t vk = vkey(p.x, p.y, p.z, cfg_.voxel);
+            if (!seen.insert(vk).second) continue;
+            VoxRep& e = vox_rep_[vk];
+            if (e.n == 0) { e.x = p.x; e.y = p.y; e.z = p.z; }
+            if (e.n < 255) ++e.n;
+            e.last_kf = k.seq;
         }
+    }
+}
+
+void SessionMap::forgetKfVoxels(const EpKf& kf) {
+    if (!kf.world || kf.world->empty()) return;
+    std::unordered_set<int64_t> seen;
+    seen.reserve(kf.world->size() * 2 + 1);
+    for (const auto& p : kf.world->points) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+        const int64_t vk = vkey(p.x, p.y, p.z, cfg_.voxel);
+        if (!seen.insert(vk).second) continue;
+        auto it = vox_rep_.find(vk);
+        if (it == vox_rep_.end()) continue;
+        if (it->second.n > 0) --it->second.n;
+        if (it->second.n == 0) vox_rep_.erase(it);
     }
 }
 
@@ -241,7 +258,7 @@ size_t SessionMap::applyExitCorrection(const PoseStamped& reliable) {
     // 当只有末端一个可靠位姿时, 最优解 = 把末端残差按序号线性分摊到全部关键帧
     // (漂移平滑假设下的线性摊平 ≈ GTSAM 解, 免依赖)。
     // ★ 2026-12-02 审计 C3: v2 存的是世界系点云, 只改 pose 不动点 = 对跟踪目标/结算空操作。
-    //   每帧用 T_i = pose_new_i ∘ pose_old_i⁻¹ 刚体搬点云和质心, 再重建 kf_hits_。
+    //   每帧用 T_i = pose_new_i ∘ pose_old_i⁻¹ 刚体搬点云和质心, 再重建 vox_rep_。
     const size_t n = m_kfs.size();
     const Eigen::Vector3d d_last = reliable.trans - m_kfs.back().pose.trans;
     const Eigen::Matrix3d dR_last = reliable.rot * m_kfs.back().pose.rot.transpose();
@@ -265,7 +282,7 @@ size_t SessionMap::applyExitCorrection(const PoseStamped& reliable) {
 
 void SessionMap::applyCorrection(const Eigen::Matrix4d& C) {
     if (!active_) return;
-    // 2026-12-02 审计 C3: 点云/质心一起搬, kf_hits_ 重建 (v1 是逐点变换的, v2 丢了这半截)
+    // 2026-12-02 审计 C3: 点云/质心一起搬, vox_rep_ 重建 (v1 是逐点变换的, v2 丢了这半截)
     const Eigen::Matrix3d R = C.block<3, 3>(0, 0);
     const Eigen::Vector3d t = C.block<3, 1>(0, 3);
     for (auto& k : m_kfs) {
@@ -303,6 +320,7 @@ std::vector<SessionMap::EpKf> SessionMap::popLeavingKfs(const Eigen::Vector3d& c
     m_kfs.swap(keep);
     view_dirty_ = true;
     if (cfg_.min_kf_hits > 1) filterTransientInPlace(out, cfg_.voxel, cfg_.min_kf_hits);
+    for (const auto& k : out) forgetKfVoxels(k);   // 交出去的帧不再占体素计数 (先过滤再减)
     std::cout << "[submap] leaving chunk: " << out.size() << " kfs merged out (remained "
               << m_kfs.size() << ")" << std::endl;
     return out;
@@ -312,30 +330,24 @@ CloudType::Ptr SessionMap::pointsWorld() const {
     CloudType::Ptr out(new CloudType());
     if (!active_ || m_kfs.empty()) return out;
     if (view_ && !view_dirty_) {
-        m_cached_size.store(view_->size());   // 不重建也能报出准确数
+        m_cached_size.store(view_->size());
         return view_;
     }
-    // 合并视图: 全体关键帧点 → 体素去重 → 动态瞬态体素跳过 (最新关键帧例外)
-    const double vv = std::max(0.05, cfg_.voxel);
+    // 视图 = 体素表的线性扫描 (一个体素一个代表点):
+    //   过滤: 关键帧数 >= min_kf_hits (静态结构) 或是最新关键帧的点 (免过滤, 保证子图刚开/刚移动时视图不为空)。
+    //   2026-12-02: 原来每次重建把所有关键帧的点逐个哈希去重 (每秒几十万次插入), 现在只扫一遍表。
+    //   顺便修了 M6: 旧帧的瞬态点先占住体素导致最新帧同体素的点被去重掉、什么都不发。
     const bool filter_transient = (cfg_.min_kf_hits > 1);
-    const size_t newest = m_kfs.size() - 1;   // 最新关键帧不过滤: 子图刚开/刚移动时视图不为空
-    std::unordered_set<int64_t> emitted;
-    emitted.reserve(m_kfs.size() * 4);
-    out->reserve(m_kfs.size() * 8);
-    for (size_t ki = 0; ki < m_kfs.size(); ++ki) {
-        const auto& k = m_kfs[ki];
-        if (!k.world) continue;
-        const bool is_newest = (ki == newest);
-        for (const auto& p : k.world->points) {
-            const int64_t vk = vkey(p.x, p.y, p.z, vv);
-            if (!emitted.insert(vk).second) continue;
-            if (filter_transient && !is_newest &&
-                voxelTransient(vkey(p.x, p.y, p.z, cfg_.voxel))) continue;
-            PointType q;
-            q.x = p.x; q.y = p.y; q.z = p.z;
-            q.intensity = 0.0f;
-            out->push_back(q);
-        }
+    const uint32_t newest_seq = m_kfs.back().seq;
+    out->reserve(vox_rep_.size() + 16);
+    for (const auto& kv : vox_rep_) {
+        const VoxRep& e = kv.second;
+        if (e.n == 0) continue;
+        if (filter_transient && e.n < cfg_.min_kf_hits && e.last_kf != newest_seq) continue;
+        PointType q;
+        q.x = e.x; q.y = e.y; q.z = e.z;
+        q.intensity = 0.0f;
+        out->push_back(q);
     }
     out->width = static_cast<uint32_t>(out->size());
     out->height = 1;
@@ -375,41 +387,10 @@ CloudType::Ptr SessionMap::pointsWorld(const Eigen::Vector3d& center, double rad
 
 bool SessionMap::voxelTransient(int64_t vk) const {
     if (cfg_.min_kf_hits <= 1) return false;
-    auto it = kf_hits_.find(vk);
-    // 缺记录 = 已按距离裁掉/从未统计 -> 按"支持"处理, 宁可保留也不误删。
-    return it != kf_hits_.end() && it->second < cfg_.min_kf_hits;
+    auto it = vox_rep_.find(vk);
+    // 缺记录 = 没有证据/未见过 -> 按支持处理 (不误删)
+    return it != vox_rep_.end() && it->second.n < cfg_.min_kf_hits;
 }
 
-void SessionMap::maybePruneHits() {
-    if (cfg_.min_kf_hits <= 1) {
-        if (!kf_hits_.empty()) kf_hits_.clear();
-        return;
-    }
-    // 条目数 = 走过区域的体素数 (关键帧裁剪不会回收它们)。超过上限时按距离裁:
-    // 只删机器人 radius×1.5 以外的条目; 被裁掉 = missing -> 按支持处理, 不会误删
-    // 仍在保留关键帧里的点。
-    const size_t cap = std::max<size_t>(200000, cfg_.max_points * 2);
-    if (kf_hits_.size() <= cap) return;
-    const double r = cfg_.radius * 1.5;
-    const double r2 = r * r;
-    const double v = cfg_.voxel;
-    const double rx = have_robot_ ? robot_trans_.x() : 0.0;
-    const double ry = have_robot_ ? robot_trans_.y() : 0.0;
-    size_t erased = 0;
-    for (auto it = kf_hits_.begin(); it != kf_hits_.end();) {
-        const int64_t k = it->first;
-        const double x = (static_cast<double>(signExtend21(k >> 42)) + 0.5) * v;
-        const double y = (static_cast<double>(signExtend21((k >> 21) & 0x1FFFFF)) + 0.5) * v;
-        const double dx = x - rx, dy = y - ry;
-        if (dx * dx + dy * dy > r2) {
-            it = kf_hits_.erase(it);
-            ++erased;
-        } else {
-            ++it;
-        }
-    }
-    std::cout << "[submap] prune hit table: -" << erased << " -> " << kf_hits_.size()
-              << " (transient filter)" << std::endl;
-}
 
 }  // namespace rosiwit_slam
