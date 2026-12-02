@@ -1472,3 +1472,37 @@ TEST(OverlayPromotion, MatchWMinZeroKeepsImmediateCommit)
     ASSERT_GT(m.overlaySize(), 0u);
     EXPECT_EQ(sink_calls, static_cast<int>(m.overlaySize()));
 }
+
+// 同一帧里一个账本体素被相邻两个扫描体素里的端点都够到时 (点阵间距 = r_hit, 跨体素边界):
+// 每个体素只投一票, 且必须是本帧最强的那次 (自己的端点, 距离 0)。原来"同帧取最强"只在
+// 一个扫描体素组内成立: 先处理的邻组用弱证据 (距离 0.3 -> +2) 占掉本视角唯一的一票,
+// 自己端点的满强度 (+64) 被每视角一票的门挡掉。2026-12-02 实测 27 点箱子只有 18 个升格。
+TEST(OverlayWEvidence, StrongestHitWinsAcrossScanVoxelGroups)
+{
+    OverlayMapMaintainer m;
+    MaintainerConfig c = promoteCfg(64);
+    c.novel_min_cluster = 3;
+    int promoted = 0;
+    m.setCommitHook([&](const Eigen::Vector3d&, float) { ++promoted; });
+    m.configure(c);
+    m.setBaseMap("", mkModel(mkFloorBase()));
+
+    m.onLocalized(mkPose(0.0), mkScanWithNovelBox(), confidentMatch(), true);   // 0.3m 间距, 27 个体素
+    ASSERT_EQ(m.overlaySize(), 27u);
+    EXPECT_EQ(promoted, 0);
+
+    // 新视角 (位移 2m): 27 个端点各自落在自己的代表点上
+    const CloudType::Ptr box = mkScanWithNovelBox();
+    CloudType::Ptr scan(new CloudType());
+    for (const auto& p0 : box->points) {
+        if (p0.z <= 0.1f) continue;                 // 只留箱子, 不要近处地板
+        PointType p = p0;
+        p.x += 2.0f;                                // 机体系 = 世界系 - 位姿(-2,0,0)
+        scan->push_back(p);
+    }
+    scan->width = static_cast<uint32_t>(scan->size());
+    scan->height = 1;
+    m.onLocalized(mkPose(-2.0), scan, confidentMatch(), true);
+
+    EXPECT_EQ(promoted, 27) << "邻组的弱证据占掉了本视角唯一的一票, 自己端点的满强度被挡";
+}

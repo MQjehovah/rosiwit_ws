@@ -209,7 +209,8 @@ private:
         uint32_t pi = 0xFFFFFFFFu;   // 模型点下标 (meta[pi].w)
         uint32_t last_key = 0;   // 上次计票的单位键 (session/day)
         uint32_t last_frame = 0; // 最近一次有端点落在 r_hit 内的帧号 (诊断/帧龄衰减用;
-                                 //   2026-12-02 取代原 m_voxel_seen 影子表, 账本就是唯一出处)
+                                 //   2026-12-02 取代原 m_voxel_seen 影子表, 账本就是唯一出处;
+                                 //   同时是 hit_x 的有效期标记: last_frame == 当前帧 时 hit_x 才有效)
         uint32_t last_view = 0;       // 上次 hit 的视角编号 (view 单位)
         uint32_t last_miss_view = 0;  // 上次 free 证据的视角编号
         uint32_t last_miss_frame = 0; // 本帧 free 证据的记账帧号 (同一帧只取最近的一次)
@@ -224,8 +225,12 @@ private:
         //   (体素内偏移, 毫米; 底图 = 该体素的地图点, overlay = 提交时的扫描端点)。
         uint16_t rx = 0, ry = 0, rz = 0;
         // 本帧 free 证据的最近距离 (mm): 同一帧多次掠过只投一票, 取最强的那次
-        // (只在 last_miss_frame == 当前帧 时有效; hit 侧的同等角色由 observeHits 的 Cand.best2 承担)
+        // (只在 last_miss_frame == 当前帧 时有效; hit 侧的同等角色见 hit_x)
         uint16_t free_x = 0xFFFF;
+        // 本帧 hit 证据的最近距离 (mm): 记在**体素**上, 同一帧里相邻几个扫描体素组的候选
+        // 共用这一份最强值 (只在 last_frame == 当前帧 时有效; 帧末投票后置回 0xFFFF =
+        // 本帧已处理, 同一帧里再遇到它的候选不再投)。
+        uint16_t hit_x = 0xFFFF;
     };
     std::unordered_map<int64_t, PersistencyVoxel> m_persistency;
     /// w 的唯一读写口 (S2): 真源在模型 meta，账本只持点下标。

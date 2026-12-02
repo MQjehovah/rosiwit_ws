@@ -580,6 +580,7 @@ void OverlayMapMaintainer::observeHits(const PoseStamped& pose, const CloudType:
     if (!scan_body || scan_body->empty()) return;
     const double inv = 1.0 / m_voxel;
     const double r2 = m_r_hit * m_r_hit;
+    const uint32_t frame = static_cast<uint32_t>(m_frame);
     for (const auto& p : scan_body->points) {
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
         const Eigen::Vector3d e = pose.rot * Eigen::Vector3d(p.x, p.y, p.z) + pose.trans;
@@ -617,7 +618,9 @@ void OverlayMapMaintainer::observeHits(const PoseStamped& pose, const CloudType:
                 m_last_world->push_back(q);
             }
         }
-        // 本帧最近的观测 (强度最高): 同一扫描体素里的端点共用这组候选, 只有距离计算
+        // 本帧最近的观测 (强度最高)。同一扫描体素里的端点共用这组候选, 只有距离计算;
+        // 最强值同时记在**账本体素**上 (hit_x): 同一个体素会出现在相邻几个扫描体素组的
+        // 候选里, "同帧取最强"必须是体素级的, 不能只是组内的。
         for (uint32_t i = g.off; i < g.off + g.n; ++i) {
             Cand& cd = m_cand[i];
             const double dx = e.x() - cd.p.x(), dy = e.y() - cd.p.y(), dz = e.z() - cd.p.z();
@@ -625,16 +628,26 @@ void OverlayMapMaintainer::observeHits(const PoseStamped& pose, const CloudType:
             if (d2 < cd.best2) {
                 cd.best2 = d2;
                 cd.has = true;
+                const uint16_t xm = static_cast<uint16_t>(std::sqrt(d2) * 1000.0 + 0.5);
+                PersistencyVoxel& cv = *cd.v;
+                if (cv.last_frame != frame || xm < cv.hit_x) {
+                    cv.last_frame = frame;
+                    cv.hit_x = xm;
+                }
             }
         }
     }
-    // 帧末统一投票
+    // 帧末统一投票: 每个体素一票, 强度 = 体素上的本帧最强 (hit_x)。相邻扫描体素组里还有这个
+    // 体素的候选 (cd.has 同样为真): 投过之后 hit_x 置回 0xFFFF, 再遇到就跳过。
+    // (2026-12-02 前"取最强"只在组内成立: 先处理的邻组用弱证据占掉本视角唯一的一票,
+    //  自己端点的满强度被每视角一票的门挡掉 —— 0.3m 间距的 27 点箱子换个视角只升格 6 个)
     const int gain = m_cfg.persistency_hit_gain > 0 ? m_cfg.persistency_hit_gain : 1;
     for (auto& cd : m_cand) {
         if (!cd.has) continue;
         PersistencyVoxel& v = *cd.v;
-        const int d = evidenceStep(std::sqrt(cd.best2), m_sigma_hit, gain);
-        v.last_frame = static_cast<uint32_t>(m_frame);
+        if (v.last_frame != frame || v.hit_x == 0xFFFFu) continue;
+        const int d = evidenceStep(static_cast<double>(v.hit_x) * 0.001, m_sigma_hit, gain);
+        v.hit_x = 0xFFFFu;
         if (d <= 0 || !hitUnitAllows(v)) continue;
         v.last_view = m_view_id;
         if (m_cfg.persistency_unit >= 2) v.last_key = currentUnitKey();
