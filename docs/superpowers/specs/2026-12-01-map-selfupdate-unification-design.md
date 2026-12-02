@@ -322,3 +322,19 @@ save 线程：取 shared_ptr<const MapModel> 快照（写时复制，无锁）
 
 **构建陷阱（记一下）**：变异验证"改→编→还原"后，还原文件的 mtime 可能比变异构建出的 `.o` 旧，`make` 跳过重编，`.so` 里一直是变异代码（源码已是修好的，grep 看不出来）。变异之后要 `touch` 或干净重编再下结论。
 
+### 11.3 现场修复 (15da3d0): 扩展建图保存后定位仍加载旧工作图
+
+**现象** (AO3 12:54 扩展建图): 栅格扩展出来了, `/global_map` 只有旧范围, 新区定位没底图, 之后反复重定位失败。
+
+**根因**: `setMapData`/`setMapImpl` 判断"工作图是否比底图新"用 `stat(m_map_path)`, 而 `m_map_path = map_id = <base>` (无后缀)。磁盘上只有 `<base>.pcd`/`.xzmap`, 没有叫 `<base>` 的文件 -> `has_map` 恒 false -> `work_fresh = 工作图存在`。**mtime 比较从未生效**, 只要 `map.overlay.pcd` 存在就一律加载它。
+
+**时间线**: 扩展前 1h 定时器写了旧范围的工作图 -> 扩展保存把 `map.pcd` 写新 (实测 23748 点 x 到 -36.6) -> 切回定位加载的还是旧工作图 (8936 点 x 只到 -28.6) -> 1h 后再把旧范围写回工作图、mtime 更新 -> 以后每次启动都忽略扩展结果。比扩展建图更广: 目录里只要有 `map.overlay.pcd`, 任何 `map.pcd` 更新都看不见。
+
+**修法** (两层):
+1. `slam_core/map_files.h` `workingMapIsFresh()`: 底图 mtime 用真实存在的 `<base>.pcd`, 没有则 `<base>.xzmap`; 两处重复判断都换成它。单测 `test_map_files` 7 条 (现场用例先红后绿)。
+2. `doStopMap`: 底图一落盘就删除过期工作图, 不依赖文件系统时间精度/时钟。`saveMapData` 只有这一个调用方。
+
+**部署**: 已写出的旧工作图 mtime 比新底图新, 修好的逻辑也会判它"新鲜" -> AO3 手动删除 (备份 `~/slam_deploy/backup_wm_1202/`)。重启后 `/global_map` 从 8833 点/x 到 -28.6 变成 28049 点/x 到 -36.6。
+
+**调试过程记一下**: SLAM 节点的 `std::cout` 走 pipe 是全缓冲, journal 里看不到 (`[SlamPipeline] extend map merged`、`Saved:` 都缺), 只有 `std::cerr` 的 `[overlay_gate]`/`[map_policy]` 能看到 —— "日志里没有" 不等于 "没执行"。真正定案靠的是文件 (PCD bbox 对 pgm origin) 和实时话题探针。
+
