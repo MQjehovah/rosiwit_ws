@@ -130,6 +130,10 @@ void OverlayMapMaintainer::setBaseMap(const std::string& map_path, const MapMode
                 m_base_model->meta[i].w = static_cast<float>(w0);   // 原图没 w -> 播种
             }
             setRep(pv, Eigen::Vector3d(p.x, p.y, p.z), vx, vy, vz);   // 代表点 = 该体素的地图点
+            // 2026-12-02: 载入时已经达到 match_w_min 的点, 由 provider 建虚拟关键帧时收进目标
+            //   (同一个门); 没达到的 (上次会话提交后没确认完的) 等 w 涨上去再经 commit sink 交出去。
+            pv.promoted = m_cfg.match_w_min <= 0 ||
+                          static_cast<int>(m_base_model->meta[i].w) >= m_cfg.match_w_min;
             m_persistency.emplace(vk, pv);
             occSet(vx, vy, vz);
             ++seeded;
@@ -210,12 +214,12 @@ void OverlayMapMaintainer::addPoint(const Eigen::Vector3d& p) {
     auto& cell = m_cells[voxelKey(cx, cy, cz)];
     if (!cell) cell.reset(new CloudType());
     cell->push_back(q0);
-    if (!m_pending_store) m_pending_store.reset(new CloudType());
-    m_pending_store->push_back(q0);   // 供 store 增量插入
     ++m_overlay_count;
     ++m_revision;                    // 目标缓存失效信号
-    // 提交即升格: 上面已经把点插进工作图 (meta[pi].w 就是它的权重)。
-    if (m_commit_sink) m_commit_sink(p, wOf(pv));
+    // 2026-12-02: 提交 ≠ 进匹配目标。这里只记账 (账本 / m_cells / 工作图模型, 落盘和调试云
+    //   都能看到它); 点要等 w 首次 >= match_w_min 才由 promoteIfConfirmedLocked 经 commit sink
+    //   交给 provider/store。原来"提交即升格"让 w=8 的点当场进目标: 下一帧扫描对上自己刚写
+    //   的结构, fitness_all 升高, 写图门继续放行 (实机"墙自证"根因)。
 }
 
 void OverlayMapMaintainer::rayCarve(const PoseStamped& pose, const CloudType::Ptr& scan_body) {
@@ -412,6 +416,21 @@ void OverlayMapMaintainer::voteHit(int64_t vk, double x) {
     wRef(v) = static_cast<float>(nw > 255 ? 255 : nw);
     ++m_saverev;      // w 变了: 供落盘触发 (纯 w 变化不改 m_revision)
     ++m_w_votes;
+    promoteIfConfirmedLocked(vk, v);
+}
+
+void OverlayMapMaintainer::promoteIfConfirmedLocked(int64_t /*vk*/, PersistencyVoxel& v) {
+    if (v.promoted) return;
+    if (m_cfg.match_w_min > 0 && static_cast<int>(wOf(v)) < m_cfg.match_w_min) return;
+    if (!m_base_model || !m_base_model->points || v.pi >= m_base_model->points->size()) return;
+    v.promoted = true;
+    const PointType& r = m_base_model->points->points[v.pi];
+    // 两条进匹配目标的通道都只收已确认的点: store 增量 (管道帧尾插入) + commit sink
+    // (当场进 provider 的关键帧点云)。match_w_min=0 时等价于旧行为 (提交即升格)。
+    if (!m_pending_store) m_pending_store.reset(new CloudType());
+    m_pending_store->push_back(r);
+    ++m_revision;     // 目标几何变了: 目标缓存失效
+    if (m_commit_sink) m_commit_sink(Eigen::Vector3d(r.x, r.y, r.z), wOf(v));
 }
 
 void OverlayMapMaintainer::applyFreeVotes() {
@@ -623,6 +642,7 @@ void OverlayMapMaintainer::observeHits(const PoseStamped& pose, const CloudType:
         wRef(v) = static_cast<float>(nw > 255 ? 255 : nw);
         ++m_saverev;      // w 变了: 落盘触发 (纯 w 变化不改 m_revision, 见 map_version.h)
         ++m_w_votes;
+        promoteIfConfirmedLocked(cd.key, v);
     }
     // Cand 里是指向账本条目的指针: 下一步 rayCarve 可能删掉条目 —— 用完立即清, 不留悬空指针。
     m_groups.clear();
@@ -653,7 +673,11 @@ void OverlayMapMaintainer::onLocalizedLocked(const PoseStamped& pose, const Clou
     // 过桥/漂移期(位姿不可信): 不写、不雕刻, 避免污染地图
     if (!pose_confident) { m_low_count = 0; return; }
 
-    // 视角推进 (view 计票单位): 位姿移动 > 0.2m 或 > 2° 才算新视角。
+    // 视角推进 (view 计票单位): 位姿相对上一个视角位移 >= view_min_trans 或旋转
+    // >= view_min_rot_deg 才算新视角。2026-12-02: 原来硬编码 0.2m/2° (走廊里每秒 2~3 个
+    // "视角", 同一个错位姿几秒就能把刚提交的墙确认到 anchor), 改为配置。
+    const double view_trans = m_cfg.view_min_trans > 0.0 ? m_cfg.view_min_trans : 0.2;
+    const double view_rot = m_cfg.view_min_rot_deg > 0.0 ? m_cfg.view_min_rot_deg : 2.0;
     if (!m_view_valid) {
         m_view_pose = pose;
         m_view_valid = true;
@@ -663,7 +687,7 @@ void OverlayMapMaintainer::onLocalizedLocked(const PoseStamped& pose, const Clou
         const double dang =
             std::acos(std::max(-1.0, std::min(1.0, (dR.trace() - 1.0) * 0.5))) *
             57.2957795;
-        if (dxy > 0.2 || dang > 2.0) {
+        if (dxy >= view_trans || dang >= view_rot) {
             ++m_view_id;
             if (m_view_id == 0) m_view_id = 1;
             m_view_pose = pose;

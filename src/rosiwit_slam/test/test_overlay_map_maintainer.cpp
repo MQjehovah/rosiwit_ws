@@ -1036,6 +1036,11 @@ namespace {
 MaintainerConfig eliteCfg() {
     MaintainerConfig c = testCfg();
     c.persistency_unit = 1;          // view (生产配置)
+    // 这组用例验证的是"每个视角一票"的证据几何 (命中/自由/占据优先), 12m 墙要走 60 个视角,
+    // 所以把一个视角定义为 0.2m。生产的视角间距 (MaintainerConfig 默认值, 2m/30°)
+    // 由 OverlayWUnits.ViewAdvancesOnlyOnViewpointChange 单独验证。
+    c.view_min_trans = 0.2;
+    c.view_min_rot_deg = 2.0;
     c.persistency_hit_gain = 8;
     c.carve_stride = 5;
     c.delta_min = 0.3;               // 只需要"别把偏移后的墙面当成新结构"
@@ -1307,4 +1312,163 @@ TEST(OverlayWEvidence, CorridorApproachDoesNotErodeFarWall)
         EXPECT_EQ(dead, 0) << "偏移 " << dx << " m: 远处掠射把还没开到的墙面侵蚀了";
         EXPECT_GE(wmin, 120) << "偏移 " << dx << " m: 墙面 w 被远处掠射明显拖低";
     }
+}
+
+// ---------------------------------------------------------------------------
+// 2026-12-02 "墙自证" (实机: 自更新写进去的墙下一帧就对上, fitness 0.99) 的两条修复:
+//   1) 提交的新结构 w 很低, 却在 addPoint 里当场经 commit sink 进了匹配目标; yaml 的
+//      match_w_min ("低于它的 overlay 点不参与匹配") 只写在已经不走的 getOverlay 路径上。
+//      规则: 提交只记账 (落盘/诊断可见), w 首次达到 match_w_min 才交给匹配目标。
+//   2) "view" 原来硬编码 0.2m/2°: 走廊里 0.5m/s 每秒就是 2~3 个"视角", 同一个错位姿
+//      6s 就能把刚写进去的墙抬到 anchor。改成配置, 默认 2m/30°。
+// ---------------------------------------------------------------------------
+namespace {
+
+MaintainerConfig promoteCfg(int hit_gain) {
+    MaintainerConfig c = testCfg();
+    c.fitness_trigger = 0.5;
+    c.min_keyframe_dist = 1.0;
+    c.delta_min = 0.3;
+    c.novel_min_cluster = 1;          // 本用例只看升格语义, 不测聚簇
+    c.persistency_unit = 1;          // view
+    c.persist_hits = 1;
+    c.persistency_hit_gain = hit_gain;
+    c.match_w_min = 128;
+    c.view_min_trans = 2.0;
+    c.view_min_rot_deg = 30.0;
+    return c;
+}
+
+// 世界系的箱子: 3x3x3, 间距 0.5m (> r_hit 0.3m —— 每个代表点只被它自己的端点够到;
+// 间距再小的话相邻端点会以弱证据先占掉"本视角的一票", 那是 observeHits 的另一个话题)。
+CloudType::Ptr mkBoxWorld(bool with_box)
+{
+    CloudType::Ptr c(new CloudType());
+    if (!with_box) return c;
+    for (int ix = 0; ix <= 2; ++ix)
+        for (int iy = -1; iy <= 1; ++iy)
+            for (int iz = 0; iz <= 2; ++iz) {
+                PointType p;
+                p.x = 2.0f + 0.5f * static_cast<float>(ix);
+                p.y = 0.5f * static_cast<float>(iy);
+                p.z = 0.6f + 0.5f * static_cast<float>(iz);
+                c->push_back(p);
+            }
+    c->width = static_cast<uint32_t>(c->size());
+    c->height = 1;
+    return c;
+}
+
+// 机体系扫描: 端点落在 mkBoxWorld(true) 的 27 个点上 (与传感器位姿无关)
+CloudType::Ptr mkBoxEndpointsBody(double pose_x)
+{
+    CloudType::Ptr c = mkBoxWorld(true);
+    for (auto& p : c->points) p.x = p.x - static_cast<float>(pose_x);
+    return c;
+}
+
+// 某个体素代表点的 w: 按提交时的扫描端点坐标算体素 (float), 与账本同一套取整
+int boxW(const OverlayMapMaintainer& m, int ix, int iy, int iz)
+{
+    const PointType p = mkBoxWorld(true)->points[static_cast<size_t>((ix * 3 + iy + 1) * 3 + iz)];
+    return m.persistencyAt(V3D(p.x, p.y, p.z));
+}
+
+PoseStamped mkYawPose(double x, double yaw_deg)
+{
+    PoseStamped p = mkPose(x);
+    p.rot = Eigen::AngleAxisd(yaw_deg * M_PI / 180.0, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    return p;
+}
+
+// 单点扫描: 端点落在世界系 (1,0,0), 机体系坐标由位姿反算
+CloudType::Ptr mkPointingAt(const PoseStamped& pose)
+{
+    const V3D body = pose.rot.transpose() * (V3D(1.0, 0.0, 0.0) - pose.trans);
+    return mkCloud({body});
+}
+
+}  // namespace
+
+TEST(OverlayWUnits, ViewAdvancesOnlyOnViewpointChange)
+{
+    OverlayMapMaintainer m;
+    MaintainerConfig c = testCfg();
+    c.persistency_unit = 1;            // view
+    c.view_min_trans = 2.0;            // = MaintainerConfig 默认值
+    c.view_min_rot_deg = 30.0;
+    m.configure(c);
+    CloudType::Ptr one(new CloudType());
+    one->push_back(mkPt(1.0f, 0.0f, 0.0f));           // 地图点 p
+    m.setBaseMap("", mkModel(one));
+
+    // 慢慢挪 1.5m (< 2m): 还是同一个视角, 只有第一帧的一票
+    for (const double x : {0.0, 0.5, 1.0, 1.5})
+        m.onLocalized(mkPose(x), mkPointingAt(mkPose(x)), lowFitnessMatch(), true);
+    EXPECT_EQ(m.persistencyAt(V3D(1.0, 0.0, 0.0)), 128 + 8) << "位移不足 2m 不该产生新视角";
+
+    // 累计位移到 2m: 第二个视角
+    const PoseStamped at2 = mkPose(2.0);
+    m.onLocalized(at2, mkPointingAt(at2), lowFitnessMatch(), true);
+    EXPECT_EQ(m.persistencyAt(V3D(1.0, 0.0, 0.0)), 128 + 16) << "位移 >= 2m 应是新视角";
+
+    // 原地转 20° (< 30°): 不算; 转到 35° (相对上一个视角): 新视角
+    const PoseStamped yaw20 = mkYawPose(2.0, 20.0);
+    m.onLocalized(yaw20, mkPointingAt(yaw20), lowFitnessMatch(), true);
+    EXPECT_EQ(m.persistencyAt(V3D(1.0, 0.0, 0.0)), 128 + 16) << "转角不足 30° 不该产生新视角";
+    const PoseStamped yaw35 = mkYawPose(2.0, 35.0);
+    m.onLocalized(yaw35, mkPointingAt(yaw35), lowFitnessMatch(), true);
+    EXPECT_EQ(m.persistencyAt(V3D(1.0, 0.0, 0.0)), 128 + 24) << "转角 >= 30° 应是新视角";
+}
+
+TEST(OverlayPromotion, CommittedPointReachesMatcherOnlyWhenConfirmed)
+{
+    OverlayMapMaintainer m;
+    m.configure(promoteCfg(64));      // 提交 w=64; 一个新视角 +64 -> 128
+    int sink_calls = 0;
+    float sink_wmax = -1.0f;
+    m.setCommitHook([&](const Eigen::Vector3d&, float w) {
+        ++sink_calls;
+        sink_wmax = std::max(sink_wmax, w);
+    });
+    m.setBaseMap("", mkModel(mkFloorBase()));
+
+    // 提交 (persist_hits=1): 进账本/工作图, 但 w=64 < match_w_min -> 不进匹配目标
+    m.onLocalized(mkPose(0.0), mkBoxEndpointsBody(0.0), confidentMatch(), true);
+    ASSERT_EQ(m.overlaySize(), 27u);
+    EXPECT_EQ(sink_calls, 0) << "刚提交的点 (未确认) 不能进匹配目标";
+    EXPECT_EQ(boxW(m, 0, 0, 0), 64) << "点本身要记账 (可落盘 / 可继续确认)";
+
+    // 同一视角里再看多少帧都不涨
+    m.onLocalized(mkPose(0.0), mkBoxEndpointsBody(0.0), confidentMatch(), true);
+    m.onLocalized(mkPose(0.0), mkBoxEndpointsBody(0.0), confidentMatch(), true);
+    EXPECT_EQ(sink_calls, 0) << "位姿没换视角, w 不该涨到 match_w_min";
+    EXPECT_EQ(boxW(m, 2, 1, 2), 64);
+
+    // 换视角 (位移 2m): w 达到 128 -> 每个体素恰好交一次
+    m.onLocalized(mkPose(-2.0), mkBoxEndpointsBody(-2.0), confidentMatch(), true);
+    EXPECT_EQ(boxW(m, 2, 1, 2), 128);
+    EXPECT_EQ(sink_calls, static_cast<int>(m.overlaySize()))
+        << "w 首次达到 match_w_min 时才交给匹配目标";
+    EXPECT_GE(sink_wmax, 128.0f);
+
+    // 之后再确认也不重复交
+    m.onLocalized(mkPose(4.0), mkBoxEndpointsBody(4.0), confidentMatch(), true);
+    EXPECT_EQ(sink_calls, static_cast<int>(m.overlaySize())) << "已交给匹配目标的点不重复交";
+}
+
+TEST(OverlayPromotion, MatchWMinZeroKeepsImmediateCommit)
+{
+    // 关闭过滤 (match_w_min=0) = 旧行为: 提交即进匹配目标
+    OverlayMapMaintainer m;
+    MaintainerConfig c = promoteCfg(8);
+    c.match_w_min = 0;
+    m.configure(c);
+    int sink_calls = 0;
+    m.setCommitHook([&](const Eigen::Vector3d&, float) { ++sink_calls; });
+    m.setBaseMap("", mkModel(mkFloorBase()));
+
+    m.onLocalized(mkPose(0.0), mkScanWithNovelBox(), confidentMatch(), true);
+    ASSERT_GT(m.overlaySize(), 0u);
+    EXPECT_EQ(sink_calls, static_cast<int>(m.overlaySize()));
 }

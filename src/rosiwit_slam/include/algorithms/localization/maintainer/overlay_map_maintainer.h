@@ -215,6 +215,11 @@ private:
         uint32_t last_miss_frame = 0; // 本帧 free 证据的记账帧号 (同一帧只取最近的一次)
         uint32_t last_miss_key = 0;   // 上次 free 证据的计票单位键 (session/day)
         bool     from_base = false;  // 该体素来自底图 (点不在 m_cells, 死亡时进 m_dead_base)
+        // 2026-12-02: 该体素的点是否已经在匹配目标里 (provider 的关键帧点云 / store)。
+        // 新提交的点 w 很低, 要等 w 首次 >= match_w_min 才经 commit sink 交出去 ——
+        // 提交即交 = 下一帧扫描对上自己刚写的点 (实机"墙自证"根因)。
+        // 单向: 之后再衰减不撤回, 判死由 m_dead_base 快照从目标里剔除。
+        bool     promoted = false;
         // ★ELite 式 5: 证据强度随"观测到本地图点的距离"衰减 -> 每个体素记住自己的代表点
         //   (体素内偏移, 毫米; 底图 = 该体素的地图点, overlay = 提交时的扫描端点)。
         uint16_t rx = 0, ry = 0, rz = 0;
@@ -253,6 +258,9 @@ private:
     void resolveSigmas();
     /// 立即投一票占据证据 (观测正好落在地图点上: 新体素创建 / 重复观测的旧路径)
     void voteHit(int64_t vk, double x);
+    /// 升格: w 首次 >= match_w_min 的点经 commit sink 交给匹配目标 (+ store 增量)。
+    /// 调用方持 m_mu; 幂等 (已升格的直接返回)。
+    void promoteIfConfirmedLocked(int64_t vk, PersistencyVoxel& v);
     bool hitUnitAllows(const PersistencyVoxel& v) const;     // 计票单位: 本单位还没投过 hit 票
     bool freeUnitAllows(const PersistencyVoxel& v) const;
     /// 代表点 (世界系) 的读写: 体素内偏移 (mm)

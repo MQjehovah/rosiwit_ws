@@ -587,6 +587,11 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         m_maintainer_cfg.persistency_anchor = getv<int>(mtc, "persistency_anchor", m_maintainer_cfg.persistency_anchor);
         m_maintainer_cfg.shadow   = getv<bool>(mtc, "shadow", m_maintainer_cfg.shadow);
         m_maintainer_cfg.match_w_min = getv<int>(mtc, "match_w_min", m_maintainer_cfg.match_w_min);
+        // view 计票单位 = 位姿位移/旋转超过这两个阈值才算新视角 (2026-12-02, 原硬编码 0.2m/2°)
+        m_maintainer_cfg.view_min_trans =
+            getv<double>(mtc, "view_min_trans", m_maintainer_cfg.view_min_trans);
+        m_maintainer_cfg.view_min_rot_deg =
+            getv<double>(mtc, "view_min_rot_deg", m_maintainer_cfg.view_min_rot_deg);
         m_maintainer_cfg.max_rmse = getv<double>(mtc, "max_rmse", m_maintainer_cfg.max_rmse);
         m_maintainer_cfg.write_min_fitness =
             getv<double>(mtc, "write_min_fitness", m_maintainer_cfg.write_min_fitness);
@@ -684,6 +689,10 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         m_policy.c.corridor_block_write  = m_corridor_block_write;
         m_policy.c.session_map_enabled   = m_session_map_enabled;
         m_policy.c.settle_anchor_s       = m_session_flush_anchor_s;
+        // 2026-12-02: provider 兜底虚拟关键帧的 w 门 = maintainer.match_w_min —— 未确认的新结构
+        // 重启后也不能凭"重启"进匹配目标 (与运行期"w 达到 match_w_min 才升格"是同一个门)。
+        if (m_maintainer_name != "none" && m_maintainer_cfg.match_w_min > 0)
+            m_local_map_cfg.w_min = m_maintainer_cfg.match_w_min;
         for (const auto& bad : m_policy.validate()) {
             std::cerr << "[map_policy] 配置自相矛盾: " << bad << std::endl;
         }
@@ -2078,7 +2087,8 @@ void LocalizationPipeline::setMapData(const MapData& data) {
         // (provider 的无关键帧兜底: 全局图按 10m 分块成虚拟关键帧)。
         // 2026-12-02: 但虚拟分块 = 工作图的 0.3m 体素产物, 走廊沿轴细节被磨平。
         //   use_map_keyframes=true 时改用 xzmap 的**真实关键帧**组局部地图;
-        //   提交的新结构仍会通过 addWorldPoint 进最近的关键帧 (commit sink 不变)。
+        //   已确认的新结构 (w 首次 >= match_w_min) 仍会通过 addWorldPoint 进最近的关键帧
+        //   (commit sink 不变; 2026-12-02 起未确认的提交点只记账, 不进目标)。
         if (m_local_map && !lkfs.empty() && m_local_map_cfg.use_map_keyframes) {
             m_local_map->setKeyframes(lkfs);
             std::cout << "[LocPipeline] keyframe local map: " << lkfs.size()

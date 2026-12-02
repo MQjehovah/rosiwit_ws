@@ -222,6 +222,10 @@ struct LocalMapConfig {
     // (而不是把工作图按 10m 切块当虚拟关键帧)。配准目标的分辨率由
     // voxel_resolution 决定 (0 = 关键帧原始点云)。
     bool   use_map_keyframes = false;
+    // 兜底虚拟关键帧 (工作图按 10m 分块) 的最低 w: 低于它的点不进目标 —— 与
+    // maintainer.match_w_min 同一个门 (未确认的新结构重启后也不能凭"重启"进目标)。
+    // 管道在有维护器时用 match_w_min 覆盖; 这里的 64 只是无维护器时的历史值。
+    int    w_min = 64;
     double cache_move = 0.5;         // 位姿移动小于该值时复用上一帧局部地图(m)
     // ---- 子图窗口锚 (2026-11-25 实验后默认关闭) ----
     // 想法: 只有"已验证帧"才把窗口中心吸附到匹配位姿, 弱帧保持旧锚点, 防止弱匹配
@@ -579,6 +583,13 @@ struct MaintainerConfig {
     // frame 与扫描频率耦合, 只用于 A/B; 2026-11-25 起一律 view: w ≈ "重新进入视野几次确认过".
     int    persistency_unit = 1;
     int    persistency_hit_gain = 1;        // 每个单位加多少 (= 满强度一票: 观测正好落在地图点上)
+    // ---- view (计票单位 1) 的定义 (2026-12-02) ----
+    // 位姿相对上一个视角位移 >= view_min_trans (m) 或旋转 >= view_min_rot_deg 才算新视角;
+    // 原来硬编码 0.2m/2°: 走廊里 0.5m/s 每秒就是 2~3 个"视角", 同一个错位姿 6s 就能把
+    // 刚提交的墙抬到 anchor (match_w_min), 然后它就"合法地"进匹配目标自证。
+    // hit 与 free 对称 (同一个视角推进): 鬼影/判死的衰减也按同样的视角间距计票。
+    double view_min_trans = 2.0;
+    double view_min_rot_deg = 30.0;
     // ---- w 证据模型 (2026-11-27, 移植 ELite 式 5/6; docs/SCHEME_PERSISTENT_MAP.md §3) ----
     // 一票的强度随"观测到地图点的距离 x"指数衰减, x → 1.2σ 时归零 (中性)。不再有
     // "落在体素里就记满票"的硬边界 —— 那个体素边界正是底图被侵蚀的根源 (实机 3 分钟

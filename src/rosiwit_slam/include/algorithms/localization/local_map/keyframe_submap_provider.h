@@ -22,7 +22,8 @@ public:
     CloudType::Ptr getLocalMap(const PoseStamped& pose) override;
     /// 带权重版本: w 与返回点云同 index (来自 MapModel::meta)
     CloudType::Ptr getLocalMap(const PoseStamped& pose, std::vector<float>& w) override;
-    /// w-map: 提交的新结构直接进分块缓存 (当帧即可参与匹配)
+    /// w-map: **已确认**的新结构进分块缓存 (维护器只在 w 首次 >= match_w_min 时经
+    /// commit sink 调这里; 2026-12-02 之前是提交即进 -> 下一帧对上自己刚写的点)
     void addWorldPoint(float x, float y, float z, float w);
 
 private:

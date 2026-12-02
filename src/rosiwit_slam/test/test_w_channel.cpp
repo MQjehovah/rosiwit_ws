@@ -84,6 +84,46 @@ TEST(WChannel, KeyframeSubmapCarriesParallelW) {
     }
 }
 
+// ---- 1b. 兜底虚拟关键帧的 w 门 = LocalMapConfig::w_min (管道设成 maintainer.match_w_min):
+//         上次会话提交后没确认完的点, 重启后不能凭"重启"进目标 ----
+TEST(WChannel, FallbackVirtualKeyframesFollowWMin) {
+    const auto mk = [] {
+        CloudType::Ptr map(new CloudType());
+        map->push_back(mkPt(0.0f, 0.0f));
+        map->push_back(mkPt(1.0f, 0.0f));
+        map->push_back(mkPt(2.0f, 0.0f));
+        auto model = std::make_shared<MapModel>(map);
+        model->syncMeta();
+        model->meta[0].w = 8.0f;     // 提交后没再看到
+        model->meta[1].w = 64.0f;    // 半确认
+        model->meta[2].w = 128.0f;   // 已确认
+        return model;
+    };
+    {
+        KeyframeSubmapProvider provider;
+        LocalMapConfig cfg;
+        cfg.voxel_resolution = 0.0;
+        cfg.w_min = 128;             // = maintainer.match_w_min
+        provider.configure(cfg);
+        provider.setModel("", mk());
+        std::vector<float> w;
+        auto local = provider.getLocalMap(mkPose(0.0, 0.0), w);
+        ASSERT_EQ(local->size(), 1u) << "w < match_w_min 的点不能凭重启进目标";
+        EXPECT_FLOAT_EQ(w[0], 128.0f);
+    }
+    {
+        KeyframeSubmapProvider provider;
+        LocalMapConfig cfg;
+        cfg.voxel_resolution = 0.0;
+        cfg.w_min = 0;               // 关闭过滤
+        provider.configure(cfg);
+        provider.setModel("", mk());
+        std::vector<float> w;
+        auto local = provider.getLocalMap(mkPose(0.0, 0.0), w);
+        EXPECT_EQ(local->size(), 3u);
+    }
+}
+
 // ---- 2. 降采样: 几何与 w 同步 (体素内均值) ----
 TEST(WChannel, DownsampleKeepsWAlignedPerVoxel) {
     CloudType::Ptr in(new CloudType());
