@@ -42,6 +42,9 @@
 #   2026-12-02: 低覆盖率帧若被 accept.mode=1 的"残差改善 + 多帧一致性"仲裁接受, 且内点
 #     达到 matcher.min_inliers_full_score, 算**弱观测**、不计入丢失计数 —— 覆盖率是地图
 #     属性(这片底图点稀), 不是位姿可信度; 只有"没有可用证据"才累计 lost_patience。
+#   2026-12-02 (写图门): 同样的道理, 写图只留**一个**覆盖率下限
+#     maintainer.write_min_fitness(0.60, 对 fitness_all), 与 lost_fitness 解耦;
+#     其余判据都是质量/证据 (accepted 的新息检验、corr/rmse、内点数、w_support、走廊)。
 #   2026-11-19: 阈值链保持原值(0.35 / 0.75 / 0.85 / 0.85);
 #   本次只新增 GenZ 加权开关与地面约束开关的显式写法, 不动阈值。
 #   - min_coverage: 单帧匹配被接受的最低覆盖率。过高 -> 有效匹配被拒, 位姿冻结;
@@ -880,6 +883,11 @@ localization:
     # 0.13~0.14), 0.06 物理上达不到 -> 写图门 stable=0 每帧被拒 (novel 恒 0 的真因)。
     # 0.20: 正常帧放行, 位姿真歪 (fitness 掉到 0.6 以下) 时 rmse 0.3+ 照样挡住。
     max_rmse: 0.20
+    # 写图的唯一覆盖率下限 (2026-12-02): 比较对象是 res.fitness_all —— 分母用
+    # 动态滤除前的可见点, 比 fitness 诚实。原 anchored/tracking(各 0.85) +
+    # anchor_min_ratio(0.5) 是同一个覆盖率判了三遍, 已合并到这一个值。
+    # 与 monitor.lost_fitness 解耦: 调丢定位阈值不会连带卡死写图。
+    write_min_fitness: 0.60
     # 插入门控: LIO 相对观测与 S2M 残差超过此值则不写入 (0=关闭该条)
     max_insert_divergence: 0.2
     delta_min: 0.5            # 2026-11-24: 0.3 -> 0.5。底图 z p50=6.38m(70% 在 4m 以上),
@@ -901,13 +909,12 @@ localization:
 
   # ---- 会话地图 / 锚质量 (B 阶段, 影子) ----
   # anchor 判据 = 收敛+采纳 + (有 Hessian 时)最小/最大特征值比 + 内点数下限
-  #              + 内点数 >= anchor_min_ratio × 匹配前可见点数。
-  # 之所以用"相对可见证据": 实车窄过道整帧只覆盖 ~176 个 0.4m 体素, 绝对 500 永远
-  # 达不到; 开阔区可见几千点时, 0.5 的比例又能拒掉一半都配不上的弱匹配。
+  #              + w_support 下限(位姿被已确认结构支撑的比例)。
+  # 2026-12-02: 删掉"内点数 >= anchor_min_ratio × 可见点数" —— 它和覆盖率高重复,
+  #   现在由 maintainer.write_min_fitness 对 res.fitness_all 统一判 (诚实覆盖率).
   submap:
     enabled: true
     anchor_min_inliers: 50     # 绝对下限(防 3 个点也当锚)
-    anchor_min_ratio: 0.5      # 内点 / 匹配前可见点数(dynamic_filter 之前)
     anchor_min_eig_ratio: 0.001
     anchor_patience: 5         # 支撑不足的连续 1Hz 计数 -> 进入桥接
                                # (进入阈值用 monitor.degraded_fitness;

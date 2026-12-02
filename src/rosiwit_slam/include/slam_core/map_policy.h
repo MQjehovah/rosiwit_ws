@@ -23,6 +23,10 @@ struct MapPolicyCfg {
     double degraded_fitness = 0.70;
     double lost_fitness = 0.50;
     // 写图门槛
+    // 2026-12-02: 非桥接态写图只保留**一个**覆盖率下限, 与 monitor.lost_fitness 解耦
+    // (否则调丢定位阈值会连带卡死写图)。比较对象是 res.fitness_all —— 分母是
+    // 动态滤除前的可见点, 天然吸收掉原来 anchor_min_ratio 的作用。
+    double write_min_fitness = 0.60;
     double write_bar_bridging = 0.35;   // 桥接态写子图的最小 fitness
     double max_rmse = 0.06;             // 单帧写入的残差上限 (<=0 = 不限)
     double pose_corr_m = 0.10;          // 位姿稳定: 平移修正上限 (m)
@@ -46,26 +50,22 @@ struct MapPolicy {
         return !c.monitor_enabled || fitness >= c.credible_fitness;
     }
 
-    /// 写图用的"锚定在底图上"判据 (2026-11-25 T4):
-    /// 开图态 + 目标里没有子图 (不自证) + fitness 达可信线。
-    /// 注意与 baseAnchored() 的区别: 这里**不**用后台探测值 (写图要用本帧
-    /// 真实匹配度), 而结算用后台探测 (避开子图自证)。两个判据不能互换。
-    bool writeAnchored(bool localized, bool on_submap, bool joint_cached, double fitness) const {
-        if (!localized || on_submap || joint_cached) return false;
-        return fitness >= c.credible_fitness;
+    /// 写图门的 4 组输入 (2026-12-02 精简: 原来 7 个布尔, 其中覆盖率判了三遍):
+    ///   mode_ok      LOCALIZED && 目标不是自证子图 && !shadow && 走廊可写
+    ///   quality_ok   本帧被接受 (含 Mahalanobis 新息检验) && 连续帧 && 位姿稳定(corr/rmse)
+    ///   evidence_ok  内点 >= 下限 && w_support >= 下限 (insert_gate::anchorOk)
+    ///   coverage     诚实覆盖率 (res.fitness_all; 动态滤除前的可见点为分母)
+    bool canWriteFrame(bool mode_ok, bool quality_ok, bool evidence_ok,
+                       double coverage) const {
+        return mode_ok && quality_ok && evidence_ok && coverage >= c.write_min_fitness;
     }
 
-    /// 本帧写图门槛: 开图态用 lost_fitness (底图支撑是唯一依据),
+    /// 本帧写图门槛: 开图态只用一个覆盖率下限 (write_min_fitness),
     /// 桥接态用 write_fitness_bridging (子图刚建立时对先验天然只有 0.4~0.5)
     double writeBar(bool on_submap) const {
-        return on_submap ? c.write_bar_bridging : c.lost_fitness;
+        return on_submap ? c.write_bar_bridging : c.write_min_fitness;
     }
 
-    /// 写全局图的完整门 (Localized 任务是否投递)。
-    /// 纯组合器: 各子判定在各自家算好后传进来 (位姿稳定用维护器的 max_rmse + 10cm/1°,
-    /// 插入门用 insert_gate::allowMapInsert, 锚质量用 insert_gate::anchorOk)。
-    /// 2026-12-02 审计 A-5: 之前这里有一个"看起来完整"但缺 divergence/anchorOk 的 canWriteFrame,
-    /// 以及没人用的 poseStable/corridorWriteOk/canWriteKeyframe。现在只保留真正被调用的谓词。
     /// "锚回底图"的结算判据: 桥接态下本帧 fitness 是**联合目标**的支撑度, 不代表底图锚定,
     /// 所以优先用后台底图探测值 fitness_base; 没有探测值时才退回"非桥接 + 联合 fitness"。
     bool baseAnchored(bool localized, bool corridor_ok, bool on_submap,
@@ -73,12 +73,6 @@ struct MapPolicy {
         if (!localized || !corridor_ok) return false;
         if (fitness_base >= 0.0) return fitness_base >= c.credible_fitness;
         return !on_submap && fitness_joint >= c.credible_fitness;
-    }
-
-    bool canWriteFrame(bool anchored, bool shadow, int coast_count, bool pose_stable,
-                       bool corridor_ok, bool insert_ok, bool anchor_ok) const {
-        return anchored && !shadow && coast_count == 0 && pose_stable && corridor_ok &&
-               insert_ok && anchor_ok;
     }
 
     bool shouldSettleAnchored(bool anchored, double anchored_for_s, size_t n_kf) const {
@@ -97,6 +91,8 @@ struct MapPolicy {
             bad.emplace_back("degraded_fitness >= credible_fitness: 可信区间为空");
         if (c.write_bar_bridging > c.credible_fitness)
             bad.emplace_back("write_fitness_bridging > credible_fitness: 桥接态永远写不进去");
+        if (c.write_min_fitness > 1.0 || c.write_min_fitness < 0.0)
+            bad.emplace_back("write_min_fitness 应在 [0,1]: 写图覆盖率下限");
         if (c.settle_anchor_s > 0.0 && !c.session_map_enabled)
             bad.emplace_back("settle_anchor_s > 0 但 session_map.enabled=false: 没有子图可结算");
         if (c.max_rmse > 0.0 && c.max_rmse > 1.0)

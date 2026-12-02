@@ -580,6 +580,8 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         m_maintainer_cfg.shadow   = getv<bool>(mtc, "shadow", m_maintainer_cfg.shadow);
         m_maintainer_cfg.match_w_min = getv<int>(mtc, "match_w_min", m_maintainer_cfg.match_w_min);
         m_maintainer_cfg.max_rmse = getv<double>(mtc, "max_rmse", m_maintainer_cfg.max_rmse);
+        m_maintainer_cfg.write_min_fitness =
+            getv<double>(mtc, "write_min_fitness", m_maintainer_cfg.write_min_fitness);
         const std::string wu = getv<std::string>(mtc, "persistency_unit", "session");
         if (wu == "frame")        m_maintainer_cfg.persistency_unit = 0;
         else if (wu == "view")    m_maintainer_cfg.persistency_unit = 1;
@@ -630,7 +632,6 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
     if (subc) {
         m_session_map_enabled = getv<bool>(subc, "enabled", m_session_map_enabled);
         m_anchor_min_inliers = getv<int>(subc, "anchor_min_inliers", m_anchor_min_inliers);
-        m_anchor_min_ratio = getv<double>(subc, "anchor_min_ratio", m_anchor_min_ratio);
         m_anchor_min_eig_ratio = getv<double>(subc, "anchor_min_eig_ratio", m_anchor_min_eig_ratio);
         m_anchor_patience = getv<int>(subc, "anchor_patience", m_anchor_patience);
         m_anchor_w_support_min = getv<double>(subc, "anchor_w_support_min", m_anchor_w_support_min);
@@ -664,6 +665,7 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         m_policy.c.degraded_fitness      = m_monitor_cfg.degraded_fitness;
         m_policy.c.lost_fitness          = m_monitor_cfg.lost_fitness;
         m_policy.c.write_bar_bridging    = m_sm_write_fitness;
+        m_policy.c.write_min_fitness     = m_maintainer_cfg.write_min_fitness;
         m_policy.c.max_rmse              = m_maintainer_cfg.max_rmse;
         m_policy.c.pose_corr_m           = 0.10;
         m_policy.c.pose_corr_deg         = 1.0;
@@ -4960,77 +4962,61 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         if (fd.last_rel_time >= 0.0 && f.end_time - fd.last_rel_time <= 0.5) {
             divergence = fd.last_rel_residual;
         }
-        const bool tracking = m_policy.tracking(m_status == LOCALIZED, res.fitness);
-        // 插入比定位更严格: 位姿必须通过"锚质量"判据 (内点 + JtJ 最小特征值比),
-        // 只看 fitness 会把 0.80~0.84 的假锁当成可信, 把错误几何写进 overlay.
-        // 写图用**匹配位姿 res.pose**, 不用融合后的 out_pose: 匹配位姿才是"让这片
-        // 去畸变点云对上先验地图"的那个位姿, 与地图几何天然一致; 融合位姿带滤波/限幅
-        // 滞后 (转弯时实测差 28°), 直接写进去就是墙歪/叠图, 而且会被当成地图的一部分.
+        // ---- 写图门 (2026-12-02 精简: 7 个布尔 -> 4 组) ----
+        // 原来 anchored / tracking / anchor_min_ratio 是同一个"覆盖率"判了三遍
+        // (0.85 / 0.85 / 0.5), 现场表现为: 覆盖率 0.42~0.8 的帧明明 accepted、
+        // 位姿稳定, 却一帧都写不进去 -> 地图永远补不上 -> 覆盖率更低 (闭环)。
         //
-        // T4 (2026-11-25, 工作站): 写图必须锚在**底图**上, 不能拿"含 overlay/子图的目标"判胜
-        // (自引用): 桥接期目标含子图, 位姿由子图自身算出, 再写回工作图 = 自证。
-        // fitness_base 只用于锚定退出/健康诊断, 不再当写图门槛 (2026-11-29)。
-        // ★门槛用 res.fitness 本身 (2026-11-25 修订): 锚定态的目标 = 底图 + overlay(无子图),
-        // 所以 res.fitness 就是"对先验图的匹配度", 口径与 matching_degree 一致。
-        // 原实现拿后台粗测当门槛, 实测把 0.93 的真实匹配读成 0.67, 门槛被焊死
-        // (novel_votes 恒 0, overlay 写不进)。
-        // overlay 自证的风险由既有约束兜住: 进目标的 overlay 点需 w>=target_w_min/match_w_min,
-        // 写入需 rmse<=max_rmse + corr<=10cm/1° + anchorOk。
-        // ★2026-11-29: 还拿着桥接联合目标时 (刚退出桥接、新底图目标还没切回来),
-        // res.fitness 含子图自证, 不能当写图依据。等 m_cached_target_joint 变 false。
-        const bool base_anchored =
-            m_policy.writeAnchored(m_status == LOCALIZED, m_on_submap, m_cached_target_joint,
-                                   res.fitness);
-        // 机器人侧补充 (2026-11-24): 位姿稳定性门 —— 刚发生 >10cm/>1° 修正的帧、
-        // coast 帧(预测顶着的)位姿不可信, rmse 超标说明残余大; 写进去会和原有结构
-        // 岔成两层(实车叠图)。与 T4 正交, 叠加生效。
+        // 1) mode_ok: 状态与目标合法性 (T4: 不能拿含子图的自证目标判胜)
+        const bool mode_ok =
+            m_status.load() == LOCALIZED && !m_on_submap && !m_cached_target_joint &&
+            !m_maintainer_cfg.shadow && corridor_write_ok;
+        // 2) quality_ok: 本帧被接受 (accepted 内含 Mahalanobis 新息检验 + 新息上限),
+        //    非 coast (上一帧也有证据), 位姿没被大修正 (corr/rmse: 写入的扫描与地图
+        //    几何一致, 否则会岔成两层). LIO/S2M 不矛盾.
         const bool rmse_ok = (res.rmse < 0.0 || m_maintainer_cfg.max_rmse <= 0.0 ||
                               res.rmse <= m_maintainer_cfg.max_rmse);
         const bool pose_stable = (corr_m <= 0.10 && corr_deg <= 1.0 && rmse_ok);
-        // [InsProbe] 写图门逐条件观测 (每 100 帧): 哪个条件在挡, 一眼可见
+        const bool quality_ok =
+            allowMapInsert(mode_ok, accepted, divergence, m_maintainer_cfg) &&
+            m_coast_count == 0 && pose_stable;
+        // 3) evidence_ok: 绝对证据量 (内点数) + 位姿被已确认结构支撑的比例 (w_support)
+        const bool evidence_ok = anchorOk(res, accepted);
+        // 4) 覆盖率: 唯一一个下限, 用**诚实覆盖率** (动态滤除前的可见点做分母),
+        //    原来 anchor_min_ratio 的防"动态剔除选择偏差"作用由它承担。
+        const double cov_honest = (res.fitness_all >= 0.0) ? res.fitness_all : res.fitness;
+        const bool wg_pass = m_policy.canWriteFrame(mode_ok, quality_ok, evidence_ok, cov_honest);
+        // [write_gate] 诊断 (5s 限频): 直接看是哪一组卡住
         static int ins_n = 0;
-        const bool ins_show = (++ins_n % 100 == 0);
-        const bool ins_anchor_ok = ins_show ? anchorOk(res, accepted) : false;
-        if (ins_show) {
-            std::cout << "[InsProbe] fit=" << res.fitness
-                      << " anchored=" << base_anchored
-                      << " shadow=" << m_maintainer_cfg.shadow
-                      << " coast=" << m_coast_count
-                      << " corr=" << corr_m << "m/" << corr_deg << "deg"
-                      << " rmse=" << res.rmse
-                      << " stable=" << pose_stable
-                      << " tracking=" << tracking
-                      << " acc=" << accepted
-                      << " div=" << divergence
-                      << " anchorOk=" << ins_anchor_ok << std::endl;
+        if (++ins_n % 100 == 0) {
+            std::cout << "[InsProbe] fit=" << res.fitness << " fit_all=" << cov_honest
+                      << " mode=" << mode_ok << " quality=" << quality_ok
+                      << " evidence=" << evidence_ok
+                      << " bar=" << m_policy.c.write_min_fitness
+                      << " corr=" << corr_m << "m/" << corr_deg << "deg rmse=" << res.rmse
+                      << " acc=" << accepted << " coast=" << m_coast_count
+                      << " inl=" << res.inliers << " sup=" << res.w_support
+                      << " div=" << divergence << std::endl;
         }
-        // ★写入门槛全部在这里 (跟踪线程) 判定, 语义不变; 账本写入本身交给地图更新线程 (2026-11-27):
-        // 入队永不阻塞, 账本跟不上时丢最旧的观测 (账本证据是累积的), 定位不再为账本耗时。
-        // 2026-12-01 诊断: 现场反馈"地图强度一直没变", 把写图门逐项打出来
-        // (限频 5s, 只在未写入时打), 直接看是哪一项卡住。
-        const bool insert_ok = allowMapInsert(tracking, accepted, divergence, m_maintainer_cfg);
-        const bool anchor_ok = anchorOk(res, accepted);
-        const bool wg_pass = m_policy.canWriteFrame(
-            base_anchored, m_maintainer_cfg.shadow, m_coast_count, pose_stable,
-            corridor_write_ok, insert_ok, anchor_ok);
         {
             static auto wg_last = std::chrono::steady_clock::time_point{};
             const auto wg_now = std::chrono::steady_clock::now();
             if (!wg_pass && (wg_last.time_since_epoch().count() == 0 ||
                              std::chrono::duration_cast<std::chrono::seconds>(wg_now - wg_last).count() >= 5)) {
                 wg_last = wg_now;
-                std::cout << "[write_gate] BLOCKED anchored=" << base_anchored
-                          << " shadow=" << m_maintainer_cfg.shadow
-                          << " coast=" << m_coast_count
-                          << " pose_stable=" << pose_stable
-                          << " corridor_ok=" << corridor_write_ok
-                          << " insert_ok=" << insert_ok
-                          << " anchorOk=" << anchor_ok
-                          << " | fit=" << res.fitness
+                std::cout << "[write_gate] BLOCKED mode=" << mode_ok
+                          << " quality=" << quality_ok
+                          << " evidence=" << evidence_ok
+                          << " | fit_all=" << cov_honest
+                          << " bar=" << m_policy.c.write_min_fitness
+                          << " fit=" << res.fitness
                           << " base_fit=" << m_fitness_base.load()
                           << " corr_m=" << corr_m << " corr_deg=" << corr_deg
                           << " rmse=" << res.rmse
+                          << " inl=" << res.inliers << " sup=" << res.w_support
                           << " accepted=" << accepted << " on_submap=" << m_on_submap
+                          << " shadow=" << m_maintainer_cfg.shadow
+                          << " corridor_ok=" << corridor_write_ok
                           << std::endl;
             }
         }
@@ -5736,7 +5722,6 @@ bool LocalizationPipeline::anchorOk(const MatchResult& res, bool accepted) const
     q.static_support = res.w_support;   // P4: 加权锚定 (已确认结构支撑比例)
     AnchorCriteria c;
     c.min_inliers = m_anchor_min_inliers;
-    c.min_ratio = m_anchor_min_ratio;
     c.min_eig_ratio = m_anchor_min_eig_ratio;
     c.min_static_support = m_anchor_w_support_min;
     return anchorQualityOk(q, c);

@@ -571,6 +571,10 @@ struct MaintainerConfig {
     int    persistency_miss_action = 0;     // 0=删除  1=按 persistency_hit_gain 递减
     int    persistency_session_hours = 12;  // 会话超时自动换新(防长期不重启)
     bool   shadow = true;            // true: w 只用于 persistency_cov 观测, 不影响定位/插入
+    // 写图要求的最小"诚实覆盖率" (res.fitness_all: 分母是动态滤除前的可见点)。
+    // 2026-12-02: 非桥接态写图只保留这一个覆盖率下限 (原来 anchored/tracking 两个 0.85
+    // 和 anchor_min_ratio 0.5 都是同一个覆盖率判了三遍)。
+    double write_min_fitness = 0.60;
     // 写图要求匹配残差小 (rmse = 平均最近邻距离, m): 位姿不确定时不落图。
     // 0 = 关闭该条。
     double max_rmse = 0.20;          // 2026-11-25 实测校准: 0.3 体素 rmse 地板 ~0.14, 0.06 全拒

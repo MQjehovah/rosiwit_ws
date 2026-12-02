@@ -459,17 +459,9 @@ TEST(AnchorQuality, NarrowAisleVisibleEvidencePasses)
     EXPECT_TRUE(anchorQualityOk(q, c));
 }
 
-TEST(AnchorQuality, WeakMatchInRichSceneRejected)
-{
-    AnchorQuality q;
-    q.converged = true;
-    q.accepted = true;
-    q.visible = 5000;         // 开阔区: 可见上千点, 但只配上 20%
-    q.correspondences = 4000;
-    q.inliers = 1000;
-    AnchorCriteria c;
-    EXPECT_FALSE(anchorQualityOk(q, c));
-}
+// 2026-12-02: "富场景里只配上 20%" 这条原来由 anchor_min_ratio 判, 现已并入
+// 写图门的唯一覆盖率下限 (write_min_fitness 对 res.fitness_all) —— 见 test_map_policy。
+// 锚质量本身只看: 收敛+采纳, 有 Hessian 时的特征值比, 绝对内点数, w_support。
 
 TEST(AnchorQuality, DegenerateHessianRejected)
 {

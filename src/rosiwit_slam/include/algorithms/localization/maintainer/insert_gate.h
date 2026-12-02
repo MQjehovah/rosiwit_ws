@@ -41,16 +41,16 @@ struct AnchorQuality {
     double static_support = -1.0;  // <0 = 配准器未填
 };
 
-/// 锚质量判据 (Zhang ICRA 2016 的可观测性 + 场景相对的内点率):
+/// 锚质量判据 (Zhang ICRA 2016 的可观测性 + 绝对证据量):
 ///   - 必须收敛且本帧被采纳;
 ///   - 有 Hessian 时, 最小/最大特征值比 >= min_eig_ratio (退化方向不可信);
 ///   - 内点数 >= min_inliers (绝对下限, 防 3 个点也当锚);
-///   - 内点数 >= min_ratio * 可见点数 (相对判据: 窄过道里可见几何只有百来个体素,
-///     绝对 500 永远达不到; 开阔区可见几千点时 0.5 又会拒掉一半都配不上的弱匹配).
-/// 注意分母用**滤除前**的可见点数, 避免 dynamic_filter 的"选择偏差"把 fitness 抬高.
+///   - w_support >= min_static_support (位姿被已确认结构支撑的比例)。
+/// 2026-12-02: 删掉原来的"内点数 >= min_ratio × 可见点数" —— 它和覆盖率高重复
+///   (都是 inliers/visible), 由写图门的唯一覆盖率下限 (write_min_fitness, 比较
+///   res.fitness_all = 动态滤除前的诚实覆盖率) 统一承担。
 struct AnchorCriteria {
     int    min_inliers = 50;    // 绝对下限(防 3 个点也当锚)
-    double min_ratio = 0.5;     // inliers / 可见点数(滤除前)
     double min_eig_ratio = 1e-3;
     double min_static_support = 0.0;  // 内点落在 w>=128 体素的加权占比下限 (0=关)
 };
@@ -62,10 +62,6 @@ inline bool anchorQualityOk(const AnchorQuality& q, const AnchorCriteria& c) {
     if (c.min_static_support > 0.0 && q.static_support >= 0.0 &&
         q.static_support < c.min_static_support) return false;
     if (q.inliers < c.min_inliers) return false;
-    const int vis = q.visible > 0 ? q.visible : q.correspondences;
-    if (vis > 0 && static_cast<double>(q.inliers) < c.min_ratio * static_cast<double>(vis)) {
-        return false;   // 可见几何里有一半以上都配不上 -> 不信任
-    }
     return true;
 }
 

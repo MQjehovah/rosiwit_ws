@@ -175,7 +175,7 @@ private:
     PoseStamped m_spare_center;
     uint64_t m_spare_rev = 0;
     // 当前跟踪目标是否含子图。桥接退出后到 base 目标切回来之前, 旧联合目标还在用:
-    // 它的 fitness 是自证的, 必须用它挡住写图门 (base_anchored)。
+    // 它的 fitness 是自证的, 必须用它挡住写图门 (mode_ok)。
     bool m_cached_target_joint = false;
     // 桥接联合目标的后台重建周期 (秒)。子图是局部补丁, 滞后 1~2s 完全够用;
     // 绝不能在跟踪线程上同步重建 (2026-11-29 实车: 每 5 帧一次 400~800ms 卡顿,
@@ -327,9 +327,8 @@ private:
     SessionMap m_session_map;
     mutable std::mutex m_session_map_mu;   // onLidar 与 setMap/setInitPose 都会碰子图
     bool   m_session_map_enabled = true;
-    // 锚质量判据 (行业标准): JtJ 最小特征值比 (Zhang, ICRA 2016) + 内点数
+    // 锚质量判据 (行业标准): JtJ 最小特征值比 (Zhang, ICRA 2016) + 内点数 + w 支撑
     int    m_anchor_min_inliers = 50;     // 绝对下限(防 3 个点也当锚)
-    double m_anchor_min_ratio = 0.5;      // 内点 / 匹配前可见点数
     double m_anchor_min_eig_ratio = 1e-3;
     // 桥接状态机 (2026-11-29 最终版):
     //   进入 = 对底图支撑 (fitness) < monitor.degraded_fitness 连续 m_anchor_patience 个 1Hz tick

@@ -16,6 +16,7 @@ MapPolicyCfg baseCfg()
     c.credible_fitness = 0.85;
     c.degraded_fitness = 0.70;
     c.lost_fitness = 0.60;
+    c.write_min_fitness = 0.60;
     c.write_bar_bridging = 0.35;
     c.max_rmse = 0.06;
     c.pose_corr_m = 0.10;
@@ -28,12 +29,15 @@ MapPolicyCfg baseCfg()
 }
 }  // namespace
 
-// 写图门槛随"是否桥接"切换: 开图态看底图支撑 (lost_fitness), 桥接态看子图门槛
+// 写图覆盖率下限: 开图态用 write_min_fitness (与 lost_fitness 解耦), 桥接态用子图门槛
 TEST(MapPolicy, WriteBarDependsOnBridging)
 {
     MapPolicy p; p.c = baseCfg();
     EXPECT_DOUBLE_EQ(p.writeBar(false), 0.60);
     EXPECT_DOUBLE_EQ(p.writeBar(true), 0.35);
+    // 解耦: 调丢定位阈值不影响写图门槛
+    p.c.lost_fitness = 0.45;
+    EXPECT_DOUBLE_EQ(p.writeBar(false), 0.60);
 }
 
 // 可信跟踪: 必须 LOCALIZED 且达可信线, 两者缺一不可
@@ -98,18 +102,19 @@ TEST(MapPolicy, ValidateCatchesContradictions)
     EXPECT_FALSE(c3.validate().empty()) << "开着结算却没有子图";
 }
 
-// 写图门是纯组合器: 任一子判定不过就不写
-TEST(MapPolicy, CanWriteFrameCombinesNamedInputs)
+// 写图门是纯组合器: 4 组输入, 任一不过就不写; 覆盖率只有一个下限
+TEST(MapPolicy, CanWriteFrameCombinesGroups)
 {
     MapPolicy p; p.c = baseCfg();
-    EXPECT_TRUE(p.canWriteFrame(true, false, 0, true, true, true, true));
-    EXPECT_FALSE(p.canWriteFrame(false, false, 0, true, true, true, true)) << "未锚定";
-    EXPECT_FALSE(p.canWriteFrame(true, true, 0, true, true, true, true)) << "影子模式";
-    EXPECT_FALSE(p.canWriteFrame(true, false, 2, true, true, true, true)) << "外推帧";
-    EXPECT_FALSE(p.canWriteFrame(true, false, 0, false, true, true, true)) << "位姿不稳";
-    EXPECT_FALSE(p.canWriteFrame(true, false, 0, true, false, true, true)) << "走廊禁写";
-    EXPECT_FALSE(p.canWriteFrame(true, false, 0, true, true, false, true)) << "divergence 超限";
-    EXPECT_FALSE(p.canWriteFrame(true, false, 0, true, true, true, false)) << "锚质量不过";
+    EXPECT_TRUE(p.canWriteFrame(true, true, true, 0.90));
+    EXPECT_FALSE(p.canWriteFrame(false, true, true, 0.90)) << "模式不允许";
+    EXPECT_FALSE(p.canWriteFrame(true, false, true, 0.90)) << "质量门控不过";
+    EXPECT_FALSE(p.canWriteFrame(true, true, false, 0.90)) << "锚证据不足";
+    EXPECT_FALSE(p.canWriteFrame(true, true, true, 0.59)) << "低于唯一覆盖率下限";
+    EXPECT_TRUE(p.canWriteFrame(true, true, true, 0.60)) << "等于下限放行";
+    // 覆盖率下限与 lost_fitness 解耦
+    p.c.lost_fitness = 0.40;
+    EXPECT_FALSE(p.canWriteFrame(true, true, true, 0.59));
 }
 
 int main(int argc, char** argv)
