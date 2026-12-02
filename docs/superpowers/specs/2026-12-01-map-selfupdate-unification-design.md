@@ -338,3 +338,32 @@ save 线程：取 shared_ptr<const MapModel> 快照（写时复制，无锁）
 
 **调试过程记一下**: SLAM 节点的 `std::cout` 走 pipe 是全缓冲, journal 里看不到 (`[SlamPipeline] extend map merged`、`Saved:` 都缺), 只有 `std::cerr` 的 `[overlay_gate]`/`[map_policy]` 能看到 —— "日志里没有" 不等于 "没执行"。真正定案靠的是文件 (PCD bbox 对 pgm origin) 和实时话题探针。
 
+### 11.4 现场修复: 静止时子图关键帧无限增长 (AO3 5.5h 内存 6.2GB)
+
+**现象** (AO3): 7.7G 内存 7.2G used / available 257M, swap 用 1.2G; `rosiwit_slam_ros1_node`
+RSS 6.26GB (启动时 ~1.5GB), 20MB/min 持续增长。SLAM 自己的 `loc_stats.mem` 只记账 ~5.5MB,
+`malloc_info` 显示主 arena `system=9.88GB / rest=11MB`, `malloc_trim(0)` 后 RSS 不降 ->
+**真泄漏, 不是碎片**。
+
+**根因**: `5ac0946` 审计 I1 让 `m_frames_since_kf_` 开始自增, 把 2026-11-26 遗留的死分支
+`|| (m_frames_since_kf_ >= cfg_.kf_min_frames)` 激活了。`kf_min_frames=15` + `update()` 在
+静止且位姿稳定时也跑 (10Hz) -> **每 1.5s 新建一个关键帧并存一整帧扫描**; 而 `pruneKfs()`
+只删"离车 > radius*1.5"的帧 -> 静止的帧永远在半径内, 永不删除。
+I1 真正要修的是"静止时子图为空", 那是 `back_empty` 就地填入那一处, 与帧数计数器无关。
+
+**修法**:
+1. 关键帧只由**移动**驱动: `new_kf = (dp.norm() >= cfg_.kf_min_dist)`; 删除 `kf_min_frames`
+   与 `m_frames_since_kf_`。
+2. 增加硬上限 `max_keyframes` (默认 400, yaml `localization.session_map.max_keyframes`):
+   超出按 FIFO 丢最老, 丢弃时 `forgetKfVoxels()` 同步减回体素计数。防"半径内原地来回开"
+   时仅靠距离规则仍无限增长。
+3. 测试: `StationaryUpdatesDoNotGrowKeyframes` / `KeyframeCountIsCappedInsideRadius` /
+   `EmptyBackKeyframeIsFilledInPlace` (先红后绿)。
+
+**顺带**: `a713ef8` 新增的 `test_w_channel.cpp` 漏了 `main`, 从干净树编译必然链接失败
+(之前的 27/27 是增量构建用了旧产物) —— 已补。
+
+**排查手法记一下**: 账本内存 (loc_stats.mem) vs 进程 RSS 分离 -> `pmap` 找单个巨块 ->
+确认是 `[heap]` -> `gdb -p` 调 `malloc_info(0, fopen(...))` 分 in-use/free -> `malloc_trim(0)`
+看 RSS 是否下降, 判定"泄漏 vs 碎片"。
+

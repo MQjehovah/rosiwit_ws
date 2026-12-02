@@ -47,7 +47,6 @@ SessionMap::Config cfgKfEveryUpdate(double radius, double voxel, size_t max_pts)
   c.voxel = voxel;
   c.max_points = max_pts;
   c.kf_min_dist = 0.0;
-  c.kf_min_frames = 1;
   return c;
 }
 
@@ -279,6 +278,60 @@ TEST(SessionMap, LeavingFramesAreHandedOverNotSilentlyPruned)
   // 剩下的帧再 update 也不会被 prune 吃掉 (prune 半径 = radius*1.5 = 3m, 距离 <= 5m 的都在外面了)
   sm.update(*makeCloud({{5.5, 0.0, 0.0}}), makePose(5.0));
   EXPECT_EQ(sm.keyframes(), 1u) << "\u5269\u4e0b\u7684\u5e27\u5168\u90e8\u4ea4\u51fa\u540e, update \u53ea\u5e94\u7559\u4e0b\u672c\u5e27\u7684\u65b0\u5173\u952e\u5e27";
+}
+
+// 2026-12-02 现场 (AO3: 5.5h 涨到 6.2GB, 20MB/min):
+//   I1 把 "每 kf_min_frames 帧建新帧" 从死代码激活了, 而裁剪只按"离车 > radius*1.5"。
+//   静止时每 15 帧 (~1.5s) 存一整帧扫描, 且永远在半径内 -> 永不删除。
+TEST(SessionMap, StationaryUpdatesDoNotGrowKeyframes) {
+  SessionMap sm;
+  SessionMap::Config c;
+  c.radius = 35.0;
+  c.voxel = 0.15;
+  c.max_points = 100000;
+  c.kf_min_dist = 1.0;
+  c.min_kf_hits = 1;
+  sm.configure(c);
+  sm.reset(makePose(0.0), 0.0);
+  auto cloud = makeCloud({{1.0, 0.0, 0.0}, {0.0, 2.0, 0.0}, {0.0, 0.0, 1.0}});
+  for (int i = 0; i < 200; ++i) sm.update(*cloud, makePose(0.0));
+  EXPECT_EQ(sm.keyframes(), 1u) << "\u9759\u6b62 200 \u5e27\u4e0d\u80fd\u957f\u51fa\u65b0\u5173\u952e\u5e27";
+  EXPECT_EQ(sm.size(), 3u);
+}
+
+// 原地来回开 (永不出 radius) 时, 仅靠距离规则仍会无限长 -> 必须有硬上限 (FIFO 丢最老)
+TEST(SessionMap, KeyframeCountIsCappedInsideRadius) {
+  SessionMap sm;
+  SessionMap::Config c;
+  c.radius = 100.0;
+  c.voxel = 0.15;
+  c.max_points = 100000;
+  c.kf_min_dist = 0.5;
+  c.min_kf_hits = 1;
+  c.max_keyframes = 8;
+  sm.configure(c);
+  sm.reset(makePose(0.0), 0.0);
+  auto cloud = makeCloud({{1.0, 0.0, 0.0}});
+  for (int i = 0; i < 40; ++i) sm.update(*cloud, makePose(0.6 * (i + 1)));
+  EXPECT_LE(sm.keyframes(), 8u) << "radius \u5185\u4e5f\u8981\u53d7 max_keyframes \u7ea6\u675f";
+  EXPECT_GT(sm.keyframes(), 1u);
+}
+
+// I1 的真正修复: reset() 建的空关键帧在首帧就地填入 (静止时子图不为空), 不新建帧
+TEST(SessionMap, EmptyBackKeyframeIsFilledInPlace) {
+  SessionMap sm;
+  SessionMap::Config c;
+  c.radius = 35.0;
+  c.voxel = 0.15;
+  c.max_points = 1000;
+  c.kf_min_dist = 1.0;
+  sm.configure(c);
+  sm.reset(makePose(0.0), 0.0);
+  EXPECT_EQ(sm.keyframes(), 1u);
+  auto cloud = makeCloud({{1.0, 0.0, 0.0}, {0.0, 2.0, 0.0}, {0.0, 0.0, 1.0}});
+  sm.update(*cloud, makePose(0.0));
+  EXPECT_EQ(sm.keyframes(), 1u) << "\u7a7a\u5e27\u5c31\u5730\u586b\u5165, \u4e0d\u65b0\u5efa";
+  EXPECT_EQ(sm.size(), 3u);
 }
 
 int main(int argc, char** argv) {

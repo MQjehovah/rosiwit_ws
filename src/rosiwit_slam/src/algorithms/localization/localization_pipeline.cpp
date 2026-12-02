@@ -655,6 +655,8 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         m_session_map_voxel = getv<double>(smc, "voxel", m_session_map_voxel);
         m_session_map_match_radius =
             getv<double>(smc, "match_radius_m", m_session_map_match_radius);
+        m_session_map_max_kfs =
+            getv<int>(smc, "max_keyframes", static_cast<int>(m_session_map_max_kfs));
         m_sm_write_fitness = getv<double>(smc, "write_fitness_bridging", m_sm_write_fitness);
         m_sm_write_corr_m = getv<double>(smc, "write_max_corr_m", m_sm_write_corr_m);
         m_sm_write_corr_deg = getv<double>(smc, "write_max_corr_deg", m_sm_write_corr_deg);
@@ -687,6 +689,7 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
     smc_cfg.voxel = m_session_map_voxel;
     smc_cfg.max_points = m_session_map_max_points;
     smc_cfg.min_kf_hits = m_session_map_min_kf_hits;
+    smc_cfg.max_keyframes = m_session_map_max_kfs;
     m_session_map.configure(smc_cfg);
     auto plc = loc["planar"];
     if (plc) {

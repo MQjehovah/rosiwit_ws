@@ -30,7 +30,6 @@ void SessionMap::reset(const PoseStamped& robot, double now_s) {
     have_robot_ = true;
     capacity_warned_ = false;
     m_kfs.clear();
-    m_frames_since_kf_ = 0;
     m_frame = 0;
     vox_rep_.clear();
     view_.reset();
@@ -93,19 +92,17 @@ void SessionMap::update(const CloudType& scan_body, const PoseStamped& pose_worl
     have_robot_ = true;
     ++m_frame;
 
-    // 当前关键帧: 不存在/移动超距/帧数超限 → 新建
-    // 2026-12-02 审计 I1: m_frames_since_kf_ 从来不自增 -> kf_min_frames 是死路径;
-    //   静止/慢速时子图永远为空。这里每次 update 自增 (1Hz 下单位即秒)。
-    ++m_frames_since_kf_;
     // 最新关键帧还没有点 (刚 reset/flush 后) -> 本帧就写进去
     // 最新关键帧还没有点 (reset 刚建的空帧 / flush 后) -> 本帧直接写进它, 不新建
     const bool back_empty = m_kfs.empty() || !m_kfs.back().world || m_kfs.back().world->empty();
     bool new_kf = m_kfs.empty();
     if (!m_kfs.empty() && !back_empty) {
         const Eigen::Vector3d dp = pose_world.trans - m_kfs.back().pose.trans;
-        new_kf = (dp.norm() >= cfg_.kf_min_dist) ||
-                 (m_frames_since_kf_ >= cfg_.kf_min_frames);
+        new_kf = (dp.norm() >= cfg_.kf_min_dist);
     }
+    // 2026-12-02 现场修复: 关键帧只由"移动"驱动 (原 kf_min_frames 帧数分支是死代码, I1 激活后
+    //   静止时每 N 帧存一整帧扫描, 而裁剪只按半径 -> 5.5h 涨 6GB)。静止时子图不为空由
+    //   back_empty 就地填入保证 (I1 的真正修复)。
     const bool store_scan = new_kf || back_empty;
     if (new_kf) {
         EpKf k;
@@ -113,7 +110,14 @@ void SessionMap::update(const CloudType& scan_body, const PoseStamped& pose_worl
         k.world.reset(new CloudType());
         k.seq = ++m_kf_seq;
         m_kfs.push_back(std::move(k));
-        m_frames_since_kf_ = 0;
+        // 硬上限: 半径内原地来回开时 pruneKfs (按距离) 永不删除, 必须 FIFO 丢最老。
+        //   丢帧同步减回体素计数 (vox_rep_), 否则视图会留下只被丢弃帧支撑的体素。
+        if (cfg_.max_keyframes > 0) {
+            while (m_kfs.size() > cfg_.max_keyframes && m_kfs.size() > 1) {
+                forgetKfVoxels(m_kfs.front());
+                m_kfs.erase(m_kfs.begin());
+            }
+        }
         view_dirty_ = true;
     }
     // ★一个关键帧只存一次扫描 (2026-11-26 实机: 子图"全是糊的"):
@@ -178,7 +182,6 @@ std::vector<SessionMap::EpKf> SessionMap::popAllKfs(bool keep_newest) {
   for (const auto& k : out) forgetKfVoxels(k);   // 交出去的帧不再占体素计数
   view_.reset();
   view_dirty_ = true;
-  m_frames_since_kf_ = 0;
   return out;
 }
 

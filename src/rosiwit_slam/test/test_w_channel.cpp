@@ -168,3 +168,8 @@ TEST(WChannel, WeakCoverageAcceptedIsNotLost) {
     h.converged = false;   // 没收敛 -> 硬不健康
     EXPECT_TRUE(frameHardUnhealthy(h, 0.60, 150));
 }
+
+int main(int argc, char** argv) {
+    testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
+}
