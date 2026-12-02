@@ -139,7 +139,7 @@ install(TARGETS bag_stitch_map RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINAT
 
 # RGB-D 视觉里程计 (相对观测源; 2026-12-02). 不启动时对定位零影响。
 add_executable(vo_rgbd_node src/tools/vo_rgbd_node.cpp)
-target_link_libraries(vo_rgbd_node ${catkin_LIBRARIES} ${OpenCV_LIBS})
+target_link_libraries(vo_rgbd_node rosiwit_slam_ros1_lib ${catkin_LIBRARIES} ${OpenCV_LIBS})
 add_dependencies(vo_rgbd_node ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
 install(TARGETS vo_rgbd_node RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 

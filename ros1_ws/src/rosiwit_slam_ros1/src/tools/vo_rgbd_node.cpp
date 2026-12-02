@@ -256,6 +256,36 @@ private:
         }
         prev_gray_ = gray.clone();
         prev_stamp_ = stamp;
+
+        // 诊断 (2026-12-02): 特征里有深度值的比例 + 深度图整体有效率。
+        // 现场 depth 160x120 / color 640x480, 若有效率很低说明对齐/量程有问题。
+        static int dbg_n = 0;
+        if (++dbg_n % 20 == 1) {
+            double nz = -1.0, zmin = -1.0, zmax = -1.0;
+            if (have_depth_ && !depth_img_.empty()) {
+                long total = 0, valid = 0;
+                for (int v = 0; v < depth_img_.rows; v += 2) {
+                    for (int u = 0; u < depth_img_.cols; u += 2) {
+                        float z = -1.0f;
+                        if (depth_img_.type() == CV_16UC1)
+                            z = depth_img_.at<uint16_t>(v, u) * static_cast<float>(depth_scale_);
+                        else if (depth_img_.type() == CV_32FC1)
+                            z = depth_img_.at<float>(v, u);
+                        ++total;
+                        if (z > 0.05f && std::isfinite(z)) {
+                            ++valid;
+                            if (zmin < 0.0 || z < zmin) zmin = z;
+                            if (z > zmax) zmax = z;
+                        }
+                    }
+                }
+                if (total > 0) nz = static_cast<double>(valid) / total;
+            }
+            ROS_INFO("[vo_rgbd] feats=%zu with_depth=%zu depth_valid=%.2f z=[%.2f,%.2f] "
+                     "depth=%dx%d color=%dx%d",
+                     pts.size(), prev_pts_.size(), nz, zmin, zmax,
+                     depth_img_.cols, depth_img_.rows, color_w_, color_h_);
+        }
     }
 
     void publish(double stamp, int inliers) {
