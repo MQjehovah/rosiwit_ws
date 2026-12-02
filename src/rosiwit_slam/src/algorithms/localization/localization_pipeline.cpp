@@ -4,6 +4,7 @@
 #include <malloc.h>
 #include "algorithms/localization/localization_factory.h"
 #include "algorithms/localization/localization_utils.h"
+#include "algorithms/localization/localization_health.h"
 #include "algorithms/localization/maintainer/insert_gate.h"
 #include "algorithms/localization/maintainer/annotate_slice.h"
 #include "algorithms/localization/frame_perf.h"
@@ -5062,7 +5063,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     (void)m_monitor->update(mi);   // 更新滑窗，只用于诊断/其它策略
     // 统一状态机：INIT/LOCALIZED 共用同一个连续帧计数器。
     //   INIT  -> LOCALIZED：连续 localized_patience 帧高置信健康
-    //   LOCALIZED -> LOST：连续 lost_patience 帧 fitness < lost_fitness
+    //   LOCALIZED -> LOST：连续 lost_patience 帧"没有可用证据" (fitness 低 **且** 该帧
+    //   未被接收判据认可; 低覆盖率但被认可的帧算弱观测, 见下方 weakButUsable())
     // credible_fitness 是高置信/恢复线；lost_fitness 才是丢失线。
     // 位于 lost_fitness 与 credible_fitness 之间只是 degraded/coast，不能判丢。
     // ---- 种子观察窗: 刚进入 LOCALIZED 后前 N 帧仍按 relocation_fitness 复核 ----
@@ -5109,9 +5111,19 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     const bool consensus_unhealthy =
         m_inconsistent_streak >= std::max(1, m_monitor_cfg.lost_patience);
 
-    const bool hard_unhealthy =
-        seed_failed || !res.converged ||
-        res.fitness < m_monitor_cfg.lost_fitness;
+    // ★弱观测 ≠ 丢定位 (2026-12-02 15:45 实机): 覆盖率是**地图属性** (这片底图点稀),
+    //   不是位姿可信度. 低覆盖率帧只要被接收判据认可 (mode=1: 残差改善 + 多帧一致性),
+    //   且内点足够多, 就是"弱但可用"的观测, 不能计入丢失计数 (判据与单测见
+    //   localization_health.h). 实机: fitness_base=0.42 inl=812/1923
+    //   innov=0.15m/0.64deg 的帧 accepted=1, 却被 fitness<lost_fitness 连续计 30 帧.
+    FrameHealthInput fh;
+    fh.seed_failed = seed_failed;
+    fh.converged = res.converged;
+    fh.fitness = res.fitness;
+    fh.accepted = accepted;
+    fh.inliers = res.inliers;
+    const bool hard_unhealthy = frameHardUnhealthy(
+        fh, m_monitor_cfg.lost_fitness, m_matcher_cfg.min_inliers_full_score);
     // ★桥接态位姿可信度由工作图裁决 (2026-11-26): 子图只补目标, 不参与判据。
     //   桥接中对工作图本体的覆盖率低于 lost_fitness 同样算不健康 ->
     //   lost_patience 帧后 LOST -> 退出桥接 -> 网格恢复 (只对工作图)。
@@ -5121,8 +5133,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         fitness_base_now < m_monitor_cfg.lost_fitness;
 
     if (m_status == LOCALIZED) {
-        // 跟踪阶段只要不低于 lost_fitness 就继续运行；不要求达到 credible_fitness。
-        // 但"匹配与融合输出持续分歧"同样算不健康, 否则错位姿会一直报成功.
+        // 跟踪阶段：覆盖率低但被接收判据认可 (weakButUsable) 也继续运行, 不要求
+        // 达到 credible_fitness。只有"没有可用证据"或"匹配↔融合输出持续分歧"才累计丢失帧,
         // ★证据不足(靠站/贴墙, 扫描只剩一两百点): 本帧既不加也不减, 只累计中性帧数;
         //   超过 low_evidence_limit 仍按不健康处理(不能无限 coast)。
         const bool low_evidence = (res.visible > 0 && res.visible < m_min_evidence_points);
