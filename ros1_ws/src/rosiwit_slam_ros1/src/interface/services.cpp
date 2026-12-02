@@ -305,7 +305,7 @@ bool Ros1SlamInterface::runMapLoadInline(
     map_switch_busy_.store(true);
     rosiwit_slam::MapData map_data;
     const uint64_t core_gen = engine_.coreGeneration();
-    const bool parsed = map_adapter::loadMapData(ctx.base, map_data);
+    const bool parsed = map_adapter::loadMapData(ctx.base, map_data, keep_keyframe_clouds_);
     if (!parsed) {
         ROS_ERROR_STREAM("[ros1_slam] /switch_map: parse failed: " << ctx.base);
         map_switch_busy_.store(false);

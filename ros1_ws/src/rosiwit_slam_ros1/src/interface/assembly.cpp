@@ -224,6 +224,17 @@ void Ros1SlamInterface::initSub() {
         std::cout << "[ros1_slam] vo odometry subscribed: " << vo_odom_topic_ << std::endl;
     }
 
+    // 2026-12-02: 关键帧局部地图 —— 载图时必须保留关键帧点云 (否则只有位姿,
+    // provider 拿不到点 -> 目标为空 -> 无法匹配)。默认关 (旧内存优化)。
+    {
+        bool keep = keep_keyframe_clouds_;
+        nh_.param<bool>("keep_keyframe_clouds", keep, keep);
+        ros::NodeHandle pnh("~");
+        pnh.param<bool>("keep_keyframe_clouds", keep, keep);
+        keep_keyframe_clouds_ = keep;
+        if (keep) std::cout << "[ros1_slam] keep_keyframe_clouds=1 (keyframe local map)" << std::endl;
+    }
+
     // 引擎的输入钩子: 复刻旧的 get_imu_data_/get_laser_data_ 门控
     engine_.setInputSeenHook([this](bool is_lidar) {
         if (is_lidar) have_laser_ = true; else have_imu_ = true;
