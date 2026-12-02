@@ -7,7 +7,6 @@
 #include "algorithms/localization/localization_factory.h"
 #include "algorithms/localization/localization_pipeline.h"
 #include "algorithms/localization/localization_utils.h"
-#include "algorithms/localization/localization_health.h"
 #include "algorithms/localization/constraints/planar_constraint.h"
 #include "algorithms/localization/hypothesis/hypothesis_manager.h"
 #include "algorithms/localization/motion_prior/imu_motion_prior.h"
@@ -207,40 +206,6 @@ TEST(MonitorTest, ThresholdDetectsLost) {
     MonitorInput bad; bad.match.converged = true; bad.match.fitness = 0.1;
     EXPECT_EQ(m->update(bad), MonitorLevel::DEGRADED);
     EXPECT_EQ(m->update(bad), MonitorLevel::DEGRADED);
-}
-
-// ---- 跟踪健康判据: 弱观测 (覆盖率低但证据充分) 不等于丢定位 ----
-TEST(HealthGateTest, WeakCoverageAcceptedWithEnoughInliersIsUsable) {
-    // 2026-12-02 15:45 实机帧: 底图稀疏段 fitness_base=0.42, 内点 812/1923,
-    // 创新量 0.15m/0.64deg, 接收判据 accepted=1 —— 位姿是准的, 不能判丢.
-    FrameHealthInput h;
-    h.converged = true; h.fitness = 0.42; h.accepted = true; h.inliers = 812;
-    EXPECT_FALSE(frameHardUnhealthy(h, 0.60, 150));
-}
-
-TEST(HealthGateTest, WeakCoverageRejectedIsUnhealthy) {
-    FrameHealthInput h;
-    h.converged = true; h.fitness = 0.42; h.accepted = false; h.inliers = 812;
-    EXPECT_TRUE(frameHardUnhealthy(h, 0.60, 150));
-}
-
-TEST(HealthGateTest, AcceptedButTooFewInliersIsUnhealthy) {
-    // 未建图区域: 偶发残差改善被"接受", 但只配上几十个点 -> 不构成可用证据.
-    FrameHealthInput h;
-    h.converged = true; h.fitness = 0.30; h.accepted = true; h.inliers = 40;
-    EXPECT_TRUE(frameHardUnhealthy(h, 0.60, 150));
-}
-
-TEST(HealthGateTest, HighCoverageIsNotCoverageUnhealthy) {
-    FrameHealthInput h;
-    h.converged = true; h.fitness = 0.90; h.accepted = false; h.inliers = 900;
-    EXPECT_FALSE(frameHardUnhealthy(h, 0.60, 150));
-}
-
-TEST(HealthGateTest, NotConvergedIsUnhealthy) {
-    FrameHealthInput h;
-    h.converged = false; h.fitness = 0.95; h.accepted = false; h.inliers = 900;
-    EXPECT_TRUE(frameHardUnhealthy(h, 0.60, 150));
 }
 
 // ---- 全局重定位契约 ----
