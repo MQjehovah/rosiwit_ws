@@ -287,3 +287,22 @@ save 线程：取 shared_ptr<const MapModel> 快照（写时复制，无锁）
 `setMapImpl` 首次载入路径先建 wm 再 `setBaseMap` + commit hook; 判死后重生体素旧几何回写;
 实时栅格构建移出 `core_mu_`; `memStatsJson` try_lock; 走廊重锁结果加 generation。
 
+### 11.1 第二批 (b8ea024)
+
+| 条目 | 修法 |
+|---|---|
+| A-7 首次载入两份 meta.w | 先生成 0.3 工作图再 `setBaseMap`，挂 commit hook，store 按 0.3 重建 |
+| A-11 判死后重生旧几何回写 | `isBaseVoxel` 只看活体素（死体素可重新提交）；annotate 按坐标识别代表点，旧死点标 kDrop；单测 `RebornVoxelDropsOldGeometry` |
+| A-5 MapPolicy 只接一半 | 删未用谓词，`canWriteFrame` 改纯组合器，onLidar 两处 && 链换成它 |
+| A-10 memStatsJson 抢锁 | try_lock + 缓存 |
+| C-M2 重锁结果无代号 | Job/Result 带 generation；`setMapImpl` 也 `resetCorridorState` |
+| B-I5 会话关键帧与回环 anchor 不同系 | finalize 时叠上 anchor |
+| B-I6 实时栅格占 core_mu_ | 异步构建线程（`requestRealtimeGrid/pollRealtimeGrid`） |
+| B-I9 扩展失败无回滚 | prior 装回 + 回定位 |
+| B-M2 同图快路径空位姿归零 | 统一 `effectiveInitPose()` |
+| B-M7 死代码 | 删 `beginExtendMapCore` |
+
+未修（分析过、需现场数据或是取舍）：`pointsWorld()` 每帧持锁重建（匹配需要它，可改增量维护）；Merge 结算不过严格写门（设计取舍，现在 C3 修后漂移帧不再被错位记账）；
+`malloc_trim` 在池线程的耗时（未测）；`/global_map` 60s 刷新在 `m_state_mu` 下拷整图；`axis_search` 去重几何（需合成走廊单测）；Merge 队列无 drain；
+`cropToKnown` margin 单位随分辨率变；两个 PGM 写入器阈值不一致（生产路径未交叉）。
+
