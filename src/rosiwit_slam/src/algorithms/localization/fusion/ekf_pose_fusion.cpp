@@ -73,6 +73,8 @@ void EkfPoseFusion::reset(const PoseStamped& pose) {
     m_have_prev_match = false;
     m_odom_slip_weight = 1.0;
     m_diag = FusionDiag{};
+    m_diag.yaw_bias = m_bg_yaw;         // 零偏是传感器属性: 重定位不清, 只清互协方差
+    m_P_theta_bg = 0.0;                 // θ 已重新给种, 与零偏不再相关
     m_hist.clear();
     {
         PoseStamped h;
@@ -113,7 +115,9 @@ void EkfPoseFusion::onImu(const IMUSample& s) {
     // 偏航角速度 = (gyro - bias)·up_body: 去零偏与投影是同一步 (slam_types.h 轴向约定)。
     // 旧实现是 gyro·up_body - b_z —— 把传感器系 z 分量当成了重力轴分量, IMU 俯装时
     // 二者差 (b·up - b_z), 静止即以该差值自转 (2026-11-26 实机 5.9°/s)。
-    const double yaw_rate = imuYawRate(s.gyro - m_gyro_bias, m_up_body);
+    // 再扣在线估计的残余零偏 b_yaw (2026-12-02): 走廊里匹配每帧给 +0.12° 的修正被
+    // 固定增益吃掉, 陀螺残余零偏直接变成 yaw 自转 (0.7°/s)。
+    const double yaw_rate = imuYawRate(s.gyro - m_gyro_bias, m_up_body) - m_bg_yaw;
 
     if (!m_have_imu) {
         m_last_imu_time = s.time;
@@ -136,6 +140,7 @@ void EkfPoseFusion::onImu(const IMUSample& s) {
             std::cout << "[ImuDiag] fusion_yaw=" << m_theta.z() * 57.2957795
                       << " proj_int=" << m_diag_yaw_int * 57.2957795
                       << " gz=" << s.gyro.z() << " yaw_rate=" << yaw_rate
+                      << " b_yaw=" << m_bg_yaw
                       << " up=(" << m_up_body.x() << "," << m_up_body.y() << "," << m_up_body.z() << ")"
                       << std::endl;
         }
@@ -156,6 +161,12 @@ void EkfPoseFusion::onImu(const IMUSample& s) {
     // 协方差扩散
     m_P.head<3>().array() += m_cfg.process_rot * dt;
     m_P.tail<3>().array() += m_cfg.process_trans * dt;
+    // yaw 与残余零偏的联合扩散: θ' = θ + (ω - b)dt, b' = b + w
+    //   Var(θ') = Var(θ) + dt²·P_b - 2dt·Cov(θ,b);  Cov(θ',b) = Cov(θ,b) - dt·P_b
+    // (process_rot 已在上一行加过; 这里只补与零偏相关的三项)
+    m_P(2) += m_P_bg * dt * dt - 2.0 * m_P_theta_bg * dt;
+    m_P_theta_bg -= m_P_bg * dt;
+    m_P_bg += kBgYawRw * dt;
     m_v_cov += Eigen::Matrix2d::Identity() * (0.5 * dt);
     m_last_imu_time = s.time;
     m_time = s.time;
@@ -332,6 +343,10 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
         return;
     }
     // ---- 增益 (协方差决定, 上限 gain_*) ----
+    // yaw 与 roll/pitch 同一口径 K = P/(P+R), R 取匹配 Hessian 的 yaw 块 (2026-12-02,
+    // 替代原固定 yaw_gain 互补滤波): 走廊里两侧墙把航向约束得很死 -> R_yaw 小 ->
+    // 增益自动变大, 匹配的修正能真正落到位姿上; 空旷/对称区 R_yaw 大 -> 增益自动变小,
+    // 陀螺接管。"弱观测"由协方差识别, 不靠阈值。
     Eigen::Matrix<double, 6, 1> gain;
     for (int i = 0; i < 3; ++i) {
         gain(i) = std::min(m_cfg.gain_rot, m_P(i) / (m_P(i) + Rdiag(i)));
@@ -340,13 +355,20 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
                                    (m_P(3 + i) + std::max(R_trans(i, i), m_cfg.trans_cov_floor)));
     }
     Eigen::Vector3d d_rot = gain.head<3>().asDiagonal() * e_rot;
-    // yaw: 注入后的第一帧高匹配全量采纳 (地图一致解), 之后互补滤波小增益。
-    // 同一位置: 第一帧是在"无地图一致估计"下的观测 (重定位语义), 且不构成
-    // 反馈回路; 之后的帧才受"谷底自由 + 恒定侧偏"棘轮病理影响。
+    // ---- yaw 与残余零偏 b_yaw 的联合标量更新 (观测 z=θ_yaw, H=[1 0]) ----
+    //   S = P_θ + R_yaw;  K_θ = P_θ/S;  K_b = Cov(θ,b)/S (传播保证为负)
+    //   θ += K_θ e;  b += K_b e。持续同向的 yaw 新息就是"没建模的零偏", 会被 b 吸收,
+    //   推算用 (ω - b) 后新息自然回零 —— 不需要任何门限。
+    // 注入/重定位后的第一帧高匹配是地图一致解 (重定位语义): yaw 全量采纳, 不动零偏。
+    double k_yaw = gain(2);
+    double db_yaw = 0.0;
     if (m_anchor_yaw_next) {
         m_anchor_yaw_next = false;   // 只此一次
+        k_yaw = 1.0;
+        d_rot.z() = e_rot.z();
     } else {
-        d_rot.z() = m_cfg.yaw_gain * e_rot.z();
+        const double S_yaw = m_P(2) + Rdiag(2);
+        db_yaw = (m_P_theta_bg / S_yaw) * e_rot.z();
     }
 
     Eigen::Vector3d d_trans = gain.tail<3>().asDiagonal() * e_trans;
@@ -422,8 +444,29 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
     // ---- 协方差更新 ----
     // 原地旋转帧 (in_place): 平移修正已被置零, 这里也不能收缩平移协方差 ——
     // 否则"没做平移观测"却降低了不确定度, 下一帧匹配增益被高估。
+    const double P2_prev = m_P(2);   // 更新前的 yaw 方差 (yaw 块单独按 k_yaw 处理)
     for (int i = 0; i < 3; ++i) {
         m_P(i) = (1.0 - gain(i)) * m_P(i) + m_cfg.rot_cov_floor;
+    }
+    {
+        // yaw 与残余零偏联合更新 P' = (I-KH)P, H=[1 0]:
+        //   Pθθ'=(1-Kθ)Pθθ;  Pθb'=(1-Kθ)Pθb;  Pbb'=Pbb-Kb·Pθb  (Kb=Pθb/(Pθθ+R), 为负)
+        m_P(2) = (1.0 - k_yaw) * P2_prev + m_cfg.rot_cov_floor;
+        if (k_yaw >= 1.0) {
+            m_P_theta_bg = 0.0;            // 重新锚定: yaw 与零偏不再相关
+        } else {
+            const double p_theta_bg_prev = m_P_theta_bg;
+            const double k_b = p_theta_bg_prev / (P2_prev + Rdiag(2));
+            m_P_theta_bg = (1.0 - k_yaw) * p_theta_bg_prev;
+            m_P_bg = std::max(0.0, m_P_bg - k_b * p_theta_bg_prev);
+        }
+        // 应用零偏更新。物理上限 kBgYawMax: 残余零偏不应超过它, 触顶说明是匹配
+        // 带偏而不是陀螺 —— 夹住并计数 (FusionDiag.bias_clamped), 不让它无界增长。
+        m_bg_yaw += db_yaw;
+        if (m_bg_yaw > kBgYawMax) { m_bg_yaw = kBgYawMax; ++m_diag.bias_clamped; }
+        if (m_bg_yaw < -kBgYawMax) { m_bg_yaw = -kBgYawMax; ++m_diag.bias_clamped; }
+        m_diag.last_gain_yaw = k_yaw;
+        m_diag.yaw_bias = m_bg_yaw;
     }
     if (!in_place) {
         if (use_dir) {

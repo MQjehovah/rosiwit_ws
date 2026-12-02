@@ -379,12 +379,11 @@ struct PoseFusionConfig {
     //       横向照常修正; 不需要 trans_cov_floor_ratio 那套"放大协方差"的间接手段
     //   2 = shadow: 两种都算, 只用 legacy, 差异写诊断 (上线前的对照观察)
     int    trans_update_mode = 0;
-    // 互补滤波 yaw 增益 (2026-11-26 现场根因): 匹配在长墙/对称区几乎不含 yaw
-    // 信息 (ICP 对应沿墙滑动, 固定对应关系的信息矩阵谎报可观), GICP 会稳定地
-    // 返回 "输入+0.3°" 的侧偏。单位增益反馈会把这个偏置积分成无界棘轮
-    // (重定位后位姿自转, 子图被抹成扇形)。yaw 改用小增益互补滤波:
-    //   陀螺积分负责快速转向, 匹配以时间常数 ~1/g 帧缓慢校正绝对 yaw。
-    double yaw_gain = 0.05;
+    // (2026-12-02) yaw 不再用固定增益互补滤波 (旧 yaw_gain=0.05 已删):
+    // yaw 与 roll/pitch 一样按协方差取增益 K = P/(P+R), R 来自匹配 Hessian 的 yaw 块;
+    // 并把陀螺残余零偏作为状态 b_yaw 估计 (随机游走), 用 yaw 新息吸收"持续同向"的偏差。
+    // 旧实机现象: 匹配每帧正确地要求 +0.12° 修正, 但 5% 固定增益只采纳 0.006°,
+    // 陀螺漂多少 yaw 就漂多少 (YawTrace: yaw_pf2 贴着 yaw_guess 而非 yaw_res)。
     double max_correction_trans = 0.15;   // 单帧最大平移修正 (m)
     double max_correction_rot_deg = 3.0;  // 单帧最大旋转修正 (deg)
     double gravity = 9.81;                // 重力加速度 (m/s^2), 用于 up_body 自动估计

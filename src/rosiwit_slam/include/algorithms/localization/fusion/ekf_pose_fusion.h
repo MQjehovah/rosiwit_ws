@@ -28,8 +28,8 @@ public:
     void onImu(const IMUSample& s) override;
     void setGyroBias(const V3D& b) override { m_gyro_bias = b; }
     // 重定位语义: 注入位姿只是假设, 注入后的第一次高匹配才是地图一致的解 ——
-    // 该帧 yaw 全量采纳 (不是门控, 是"锚定第一观测"), 之后恢复互补增益防棘轮。
-    // 否则 5% 增益需要 1~2s 收敛, 期间的写图会把几度烙进子图 (实机 1.25° 偏移).
+    // 该帧 yaw 全量采纳 (不是门控, 是"锚定第一观测"), 之后按协方差增益更新。
+    // 否则小增益需要 1~2s 收敛, 期间的写图会把几度烙进子图 (实机 1.25° 偏移).
     void anchorYawOnNextMatch() { m_anchor_yaw_next = true; }
     void onOdom(const PoseStamped& odom) override;
     void onRelative(const PoseStamped& pose,
@@ -79,6 +79,21 @@ private:
     // 传感器系 3D 陀螺零偏 (运动先验同步)。与角速度一起先去零偏、再按 up_body 投影;
     // 杆臂轨道项用的 m_w_s 同样去零偏 (与 EkfMotionPrior 同一口径)。
     Eigen::Vector3d m_gyro_bias = Eigen::Vector3d::Zero();
+    // ---- 在线陀螺残余零偏 (yaw, 2026-12-02) ----
+    // 静态零偏 m_gyro_bias 之后仍会剩 ~0.01 rad/s 量级的偏差 (温漂/启动姿态),
+    // 走廊里 yaw 若再被固定小增益压着, 陀螺漂多少位姿就转多少。把残余零偏当状态:
+    //   θ̇ = (gyro - b_static)·up - b_yaw,   b_yaw 随机游走
+    // 用 yaw 新息做联合更新 K = P/(P+R): 持续同向的新息被 b_yaw 吸收 (它就是零偏的
+    // 定义), 不需要任何阈值。先验收敛到"物理上合理的残余零偏"范围 (先验 std 0.02 rad/s),
+    // 超出说明匹配本身带偏而不是陀螺, 夹住并计数 (FusionDiag.bias_clamped)。
+    static constexpr double kBgYawP0 = 0.02 * 0.02;     // (rad/s)^2 先验
+    // 随机游走: 决定零偏的稳态方差 (强 yaw 观测下 P_b,ss ≈ sqrt(q_b·S)/T), 取 4e-6
+    // 使 b_yaw 的时间常数 ~20s —— 慢于位姿修正 (位姿不等它), 快于温漂。
+    static constexpr double kBgYawRw = 4e-6;            // (rad/s)^2 / s 随机游走
+    static constexpr double kBgYawMax = 0.05;          // rad/s 物理上限
+    double m_bg_yaw = 0.0;              // 残余零偏估计 (rad/s)
+    double m_P_bg = kBgYawP0;           // 其方差
+    double m_P_theta_bg = 0.0;          // Cov(θ_yaw, b_yaw): 传播时按 -P_b·dt 增长 (负)
     bool m_anchor_yaw_next = true;   // 下一帧 yaw 全量采纳 (注入/初始化后)
     Eigen::Vector3d m_w_s = Eigen::Vector3d::Zero();  // 传感器系角速度 (杆臂轨道项用)
     // 机体 up 方向 (IMU 系). 本车 IMU 随雷达俯装 ~38°, gyro.z **不是**偏航角速度,

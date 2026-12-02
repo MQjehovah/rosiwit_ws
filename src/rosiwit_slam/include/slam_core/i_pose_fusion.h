@@ -14,6 +14,9 @@ struct FusionDiag {
     double last_chi2 = -1.0;      // 最近一次观测的 χ²
     double last_gain_trans = 0.0; // 最近一次平移增益 (0~1)
     double last_gain_rot = 0.0;
+    double last_gain_yaw = 0.0;   // yaw 增益 K=P/(P+R) (协方差决定; 2026-12-02)
+    double yaw_bias = 0.0;        // 在线估计的陀螺残余零偏 (rad/s, 沿 up_body)
+    int    bias_clamped = 0;      // 零偏估计触到物理上限的次数 (匹配带偏而非陀螺的信号)
     double applied_trans = 0.0;   // 最近一次实际应用的平移修正 (m)
     double applied_rot_deg = 0.0; // 最近一次实际应用的旋转修正 (deg)
     // ---- 相对位姿观测 (LIO) ----
@@ -64,8 +67,8 @@ public:
     /// 角速度同一个投影 (gyro - bias)·up_body —— slam_types.h 的轴向约定。
     /// 只传 z 分量、再从投影值里减, 是坐标系错配: IMU 俯装 ~39° 时
     /// (gyro·up - b_z) ≠ (gyro - b)·up, 差值直接变成 yaw 幻影漂移
-    /// (2026-11-26 实机: b_z 误差 0.103 rad/s -> 融合层 5.9°/s, 被 yaw_gain
-    /// 平衡后发布航向与匹配解恒差 11.3° = 19 × 0.1s × 0.103)。
+    /// (2026-11-26 实机: b_z 误差 0.103 rad/s -> 融合层 5.9°/s)。
+    /// 这是静态零偏; 残余零偏 (温漂等) 由 eskf 内部的 b_yaw 状态在线估计。
     virtual void setGyroBias(const V3D& /*b*/) {}
 
     /// 轮式里程计位姿 (frame=odom, 车体姿态): 速度观测, 实现自行门控

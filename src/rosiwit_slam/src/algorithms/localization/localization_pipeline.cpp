@@ -178,7 +178,6 @@ bool LocalizationPipeline::init(const std::string& config_path) {
             m_fusion_cfg.gravity                 = getv<double>(fc, "gravity", m_fusion_cfg.gravity);
             m_fusion_cfg.gravity_tol             = getv<double>(fc, "gravity_tol", m_fusion_cfg.gravity_tol);
             m_fusion_cfg.gain_rot                = getv<double>(fc, "gain_rot", m_fusion_cfg.gain_rot);
-            m_fusion_cfg.yaw_gain                = getv<double>(fc, "yaw_gain", m_fusion_cfg.yaw_gain);
             m_fusion_cfg.max_correction_trans    = getv<double>(fc, "max_correction_trans", m_fusion_cfg.max_correction_trans);
             m_fusion_cfg.max_correction_rot_deg  = getv<double>(fc, "max_correction_rot_deg", m_fusion_cfg.max_correction_rot_deg);
             m_fusion_cfg.trans_cov_floor         = getv<double>(fc, "trans_cov_floor", m_fusion_cfg.trans_cov_floor);
@@ -4582,13 +4581,15 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         // ★顺序 (2026-11-26 根因): 先融合, 再让先验锚定**融合输出** (见下方)。
         //   旧顺序先锚定原始匹配 —— 匹配在长墙/对称区是"谷底自由"量 (GICP 每帧
         //   返回输入+0.3°), 锚定它等于把棘轮直接灌进 guess (yaw 4~6°/s 自转),
-        //   子图按 res.pose 写入被抹成扇形。融合输出已按互补增益 (yaw_gain) 过滤。
+        //   子图按 res.pose 写入被抹成扇形。融合输出按协方差增益过滤 (yaw 同 roll/pitch),
+        //   并在线吸收陀螺残余零偏 (2026-12-02, 替代原固定 yaw_gain 互补滤波)。
         // 位姿融合层: 把匹配结果作为"带协方差的观测"喂给估计器 (direct 模式下等价于直通)
         {
             std::lock_guard<std::mutex> fk(m_fusion_mu);
             const double yaw_pf = std::atan2(out_pose.rot(1, 0), out_pose.rot(0, 0)) * 57.2957795;
             double yaw_pf_2 = yaw_pf;
             if (m_fusion) m_fusion->onMatch(out_pose, res.cov, res);
+            const FusionDiag fdg = m_fusion ? m_fusion->diag() : FusionDiag{};
             // 沿弱轴 landmark: 在匹配观测之后、predict 之前做标量更新 (不 reset)。
             if (have_landmark && !m_landmark_cfg.shadow) {
                 if (!m_fusion || m_fusion->name() == "direct") {
@@ -4626,6 +4627,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                                      return den > 1e-12 ? num / den : -1.0;
                                  }()
                               << " small_ratio=" << res.smallest_eig_ratio
+                              << " k_yaw=" << fdg.last_gain_yaw
+                              << " b_yaw=" << fdg.yaw_bias
+                              << " bias_clamp=" << fdg.bias_clamped
                               << std::endl;
                 }
                 // [FusProbe] (ROSIWIT_LOC_PROBE=1) 融合层内部状态: 平面锁之前的姿态
@@ -4650,9 +4654,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 }
             }
         }
-        // ★写图一致性: 融合位姿与本次匹配的差。收敛窗口内 (重定位后融合按
-        //   yaw_gain 逼近地图值时) 这个差是 1~2°; 以未收敛位姿写图会把收敛
-        //   过程的几度烙进子图 (实机测: 激光 vs 子图恒差 1.25°, 2026-11-26)。
+        // ★写图一致性: 融合位姿与本次匹配的差。收敛窗口内 (重定位后融合按协方差增益
+        //   逼近地图值时) 这个差是 1° 以内; 以未收敛位姿写图会把收敛
+        //   过程的偏差烙进子图 (实机测: 激光 vs 子图恒差 1.25°, 2026-11-26)。
         {
             const M3D Rg = out_pose.rot * res.pose.rot.transpose();
             m_sm_match_gap_deg =

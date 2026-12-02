@@ -265,3 +265,84 @@ TEST(PoseFusion, GyroBiasDoesNotEatRealRotation) {
     while (yaw < -M_PI) yaw += 2.0 * M_PI;
     EXPECT_NEAR(yaw, 0.6, 1e-6);
 }
+
+// 2026-12-02 长走廊根因回归 (yaw 持续自转 0.7°/s, 丢后 6°/s 旋转):
+// 静态零偏之后仍有 ~0.012 rad/s 的残余零偏, 旧实现 yaw 用固定 5% 互补增益,
+// 匹配每帧正确地给 +0.12° 修正却只采纳 0.006° —— 陀螺漂多少位姿就转多少。
+// 现在: (1) yaw 按协方差增益 (匹配 yaw 可观 -> 增益自动大); (2) 残余零偏作为状态
+// 在线估计。给"带残余零偏的陀螺 + 每帧报告真实 yaw 的匹配", 10s 后:
+//   融合 yaw 贴近真值, 零偏估计收敛到残余零偏 —— 不需要任何阈值。
+TEST(PoseFusion, OnlineYawBiasAbsorbsResidualGyroBias) {
+    EkfPoseFusion f;
+    PoseFusionConfig cfg;
+    cfg.chi2_gate = 0.0;   // 本用例只验证收敛
+    f.configure(cfg);
+    f.setGyroBias(Eigen::Vector3d::Zero());   // 静态零偏已清, 只剩残余
+    f.reset(MakePose(0.0));
+
+    const double resid = 0.012;               // rad/s 残余零偏 (实机 0.7°/s)
+    double t = 0.0;
+    double max_yaw_err = 0.0;
+    double b_at_10s = 0.0;
+    double b_at_40s = 0.0;
+    for (int k = 0; k < 24000; ++k) {         // 120 s @200Hz
+        t += 0.005;
+        IMUSample s;
+        s.time = t;
+        s.gyro = Eigen::Vector3d(0.0, 0.0, resid);
+        s.acc = Eigen::Vector3d(0.0, 0.0, 9.81);
+        f.onImu(s);
+        if (k % 40 == 39) {                  // 5Hz 匹配: 真实 yaw = 0
+            f.onMatch(MakePose(t), SmallCov(), MatchResult{});
+            const PoseStamped out = f.predict(t);
+            max_yaw_err = std::max(max_yaw_err,
+                                   std::fabs(std::atan2(out.rot(1, 0), out.rot(0, 0))));
+            if (k == 1999) b_at_10s = f.diag().yaw_bias;
+            if (k == 7999) b_at_40s = f.diag().yaw_bias;
+        }
+    }
+    const PoseStamped out = f.predict(t);
+    // 旧实现: 10s 后 yaw 漂 -0.12 rad (-6.9°); 现在匹配一到位姿就贴住真值
+    EXPECT_NEAR(std::atan2(out.rot(1, 0), out.rot(0, 0)), 0.0, 0.3 * M_PI / 180.0);
+    EXPECT_LT(max_yaw_err, 2.0 * M_PI / 180.0);
+    // 零偏按"未解释的漂移"学习 (强 yaw 观测下新息很小, 时间常数 ~30s):
+    // 10s >15%, 40s >50%, 120s 收敛到 ±20% 以内; 且从未触到物理上限
+    EXPECT_GT(b_at_10s, 0.15 * resid);
+    EXPECT_GT(b_at_40s, 0.5 * resid);
+    EXPECT_NEAR(f.diag().yaw_bias, resid, 0.2 * resid);
+    EXPECT_EQ(f.diag().bias_clamped, 0);
+    // 匹配 yaw 可观 (SmallCov) 时增益应自动大, 而不是固定 0.05
+    EXPECT_GT(f.diag().last_gain_yaw, 0.5);
+}
+
+// 对照: 匹配 yaw 不可观 (大协方差) 时, 增益自动变小, 陀螺主导 —— 不需要门控。
+TEST(PoseFusion, YawGainFollowsObservability) {
+    EkfPoseFusion f;
+    PoseFusionConfig cfg;
+    cfg.chi2_gate = 0.0;
+    f.configure(cfg);
+    f.setGyroBias(Eigen::Vector3d::Zero());
+    f.reset(MakePose(0.0));
+    double t = 0.0;
+    auto feed = [&](int n) {
+        for (int k = 0; k < n; ++k) {
+            t += 0.005;
+            IMUSample s; s.time = t; s.acc = Eigen::Vector3d(0.0, 0.0, 9.81);
+            f.onImu(s);
+        }
+    };
+    feed(40);
+    // reset 后的第一帧是锚定帧 (全量采纳, 不算增益): 先用它把锚定消耗掉
+    f.onMatch(MakePose(t), SmallCov(), MatchResult{});
+    // 匹配说 yaw 偏了 1°, 但 yaw 观测协方差很大 (1e-1 rad^2) -> 增益自动小
+    feed(40);
+    Eigen::Matrix<double, 6, 6> cov = SmallCov();
+    cov(2, 2) = 0.1;
+    f.onMatch(MakePose(t, 0.0, 0.0, 1.0 * M_PI / 180.0), cov, MatchResult{});
+    const double k_weak = f.diag().last_gain_yaw;
+    EXPECT_LT(k_weak, 0.2);
+    // 同样的新息, yaw 协方差很小 -> 增益大
+    feed(40);
+    f.onMatch(MakePose(t, 0.0, 0.0, 1.0 * M_PI / 180.0), SmallCov(), MatchResult{});
+    EXPECT_GT(f.diag().last_gain_yaw, 0.5);
+}
