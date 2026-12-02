@@ -108,20 +108,21 @@ void KeyframeSubmapProvider::buildFromMapFallback() {
                                       static_cast<unsigned int>(cy));
     };
 
-    // w-map (2026-11-25): 目标只收 w >= w_min 的点 —— 2026-11-25 现场口径:
-    // w<64 都是未确认点 (提交 w=8, 每 view +8, 8 个 view 确认), 瞬态 (人/临时物)
-    // 不进匹配目标。
+    // w-map (2026-11-25): 目标只收"已确认"的点 —— 2026-11-25 现场口径: w<64 都是未确认点
+    // (提交 w=8, 每 view +8, 8 个 view 确认), 瞬态 (人/临时物) 不进匹配目标。
     // 2026-12-02: w 的唯一真源是 MapModel::meta[i].w。只有"调用方注入裸点云、没有
     //   模型"的旧路径才退回 intensity (旧版地图把 w 存在 intensity 里, 由
     //   working_map_io 在载入时迁移到 meta); 正常载图永远走 meta。
-    //   门槛不再硬编码 64: 有维护器时管道把它设成 maintainer.match_w_min —— 上次会话
-    //   提交后没确认完的点, 重启后也不能凭"重启"进目标 (与运行期升格是同一个门)。
+    //   判据 = mapPointMatchable (与 map store 共用): 提交点 (kNovel) 要 w >= w_min
+    //   (= maintainer.match_w_min, 有维护器时管道设的) —— 上次会话提交后没确认完的点,
+    //   重启后也不能凭"重启"进目标; 底图点只按历史口径 (w >= 64)。
     const bool use_meta = (m_model && m_model->aligned());
-    const float w_min = static_cast<float>(m_cfg.w_min > 0 ? m_cfg.w_min : 64);
+    const float commit_min_w = static_cast<float>(m_cfg.w_min > 0 ? m_cfg.w_min : 0);
     for (size_t i = 0; i < m_map->points.size(); ++i) {
         const auto& p = m_map->points[i];
         const float w = use_meta ? m_model->meta[i].w : p.intensity;
-        if (m_cfg.w_min > 0 && w < w_min) continue;
+        if (use_meta ? !mapPointMatchable(m_model->meta[i], commit_min_w)
+                     : !(w >= kMapMatchFloorW)) continue;
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
         const long long cx = static_cast<long long>(std::floor(p.x / cell));
         const long long cy = static_cast<long long>(std::floor(p.y / cell));
@@ -166,7 +167,7 @@ void KeyframeSubmapProvider::addWorldPoint(float x, float y, float z, float w) {
     pcl::PointXYZ qi;
     qi.x = x; qi.y = y; qi.z = z;
     m_kfs[best].world->push_back(qi);
-    m_kfs[best].w.push_back(w);   // 新提交结构的 w 与点同步进目标
+    m_kfs[best].w.push_back(w);   // 已确认 (升格) 结构的 w 与点同步进目标
 }
 
 CloudType::Ptr KeyframeSubmapProvider::getLocalMap(const PoseStamped& pose) {

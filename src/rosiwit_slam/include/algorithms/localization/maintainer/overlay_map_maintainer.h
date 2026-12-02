@@ -17,9 +17,10 @@ namespace rosiwit_slam {
 
 /// 非破坏性叠加地图维护:
 ///   - 原图冻结, 不改写;
-///   - fitness 低于阈值(连续 min_confirm 帧) 视为环境变化 -> 当前扫描(按定位位姿转到
-///     世界系)并入 overlay; 以体素去重, 以粗分块支持半径查询;
-///   - getOverlay() 返回位姿附近 overlay, 由管道叠加到局部地图作为配准目标.
+///   - 新结构 (离底图 > delta_min、按计票单位重复确认) 提交进工作图 + w 账本;
+///   - 提交点 w 首次 >= match_w_min 才升格: 经 commit sink 进局部地图提供者 / store,
+///     参与配准 (2026-12-02 之前提交即进目标, 下一帧扫描对上自己刚写的点 -> 自证);
+///   - getOverlay() (调试/导出/重定位库刷新) 返回位姿附近的 overlay, 不再是配准目标来源.
 class OverlayMapMaintainer : public IMapMaintainer {
 public:
     using DeadSet = std::unordered_set<int64_t>;   // 判死体素集 (底图里 w 降到 0 的体素)
@@ -143,7 +144,8 @@ public:
     void setCommitHook(std::function<void(const Eigen::Vector3d&, float)> hook) {
         m_commit_sink = std::move(hook);
     }
-    uint64_t revision() const override { return m_revision.load(); }   // 原子量: 目标缓存判失效在定位线程上
+    uint64_t revision() const override { return m_revision.load(); }   // 原子量: 工作图点集版本 (读方不加锁)
+    uint64_t targetRevision() const override { return m_target_rev.load(); }   // 原子量: 目标缓存判失效在定位线程上
     uint64_t saveRevision() const override { return m_saverev.load(); }  // 原子量: w 版本 (落盘触发用)
     /// 语义化版本 (2026-12-01): geo = 点增删, weight = w 变化, evidence = 投票/衰减累计次数。
     /// 读方不加锁 (三个原子量分别 load)。
@@ -265,7 +267,7 @@ private:
     void voteHit(int64_t vk, double x);
     /// 升格: w 首次 >= match_w_min 的点经 commit sink 交给匹配目标 (+ store 增量)。
     /// 调用方持 m_mu; 幂等 (已升格的直接返回)。
-    void promoteIfConfirmedLocked(int64_t vk, PersistencyVoxel& v);
+    void promoteIfConfirmedLocked(PersistencyVoxel& v);
     bool hitUnitAllows(const PersistencyVoxel& v) const;     // 计票单位: 本单位还没投过 hit 票
     bool freeUnitAllows(const PersistencyVoxel& v) const;
     /// 代表点 (世界系) 的读写: 体素内偏移 (mm)
@@ -387,7 +389,11 @@ private:
     std::atomic<size_t> m_novel_committed{0};   // 本帧沉淀的体素数(诊断; 原子量, 读方不加锁)
     // [诊断] collectNovel 各分支计数, 定位"新结构不进 overlay"
     size_t m_dbg_scan = 0, m_dbg_seen = 0, m_dbg_base = 0, m_dbg_kd = 0, m_dbg_cluster = 0;
-    std::atomic<uint64_t> m_revision{0};   // 内容版本号: addPoint/load 自增, 供目标缓存判失效 (读方不加锁)
+    std::atomic<uint64_t> m_revision{0};   // 工作图点集版本号: 点写入工作图 (提交, 含未确认的) / 判死 / 载入时自增 (读方不加锁)
+    // 匹配目标内容版本号 (2026-12-02): 目标里可能出现的点集变了才自增 —— 载入 / 覆盖层重置 /
+    // 升格 (未确认的提交点确认后进目标) / 已在目标里的点判死。提交未确认点不改它: 那不改变
+    // 目标, 没必要让目标缓存失效去重建 (后台一次裁剪 + KD + 协方差 ~0.8s CPU)。
+    std::atomic<uint64_t> m_target_rev{0};
     // 权重版本号 + 计数 (2026-12-01): 落盘要能看到"只改了 w"的情况, 诊断要能看到
     // "底图体素到底被投过票没有"。三个都是原子量, 读方不加锁。
     std::atomic<uint64_t> m_saverev{0};      // 落盘版本: w 变一次 +1 (别用于目标缓存)

@@ -68,6 +68,7 @@ void OverlayMapMaintainer::setBaseMap(const std::string& map_path, const MapMode
     m_low_count = 0;
     m_have_last = false;
     ++m_revision;
+    ++m_target_rev;     // 换图: 目标内容全变
 
     m_occ.clear();                 // 账本的派生索引, 随账本一起清
     m_occ_cache_key = -1;
@@ -130,10 +131,12 @@ void OverlayMapMaintainer::setBaseMap(const std::string& map_path, const MapMode
                 m_base_model->meta[i].w = static_cast<float>(w0);   // 原图没 w -> 播种
             }
             setRep(pv, Eigen::Vector3d(p.x, p.y, p.z), vx, vy, vz);   // 代表点 = 该体素的地图点
-            // 2026-12-02: 载入时已经达到 match_w_min 的点, 由 provider 建虚拟关键帧时收进目标
-            //   (同一个门); 没达到的 (上次会话提交后没确认完的) 等 w 涨上去再经 commit sink 交出去。
-            pv.promoted = m_cfg.match_w_min <= 0 ||
-                          static_cast<int>(m_base_model->meta[i].w) >= m_cfg.match_w_min;
+            // 2026-12-02: 载图门与 provider/store 共用 (mapPointMatchable)。载入时就在目标里的点
+            //   不再经 commit sink 重交; 不在目标里的 (上次会话提交后没确认完的 / 侵蚀到 64 以下
+            //   的) 等 w 涨上去再升格。
+            pv.promoted = mapPointMatchable(
+                m_base_model->meta[i],
+                m_cfg.match_w_min > 0 ? static_cast<float>(m_cfg.match_w_min) : 0.0f);
             m_persistency.emplace(vk, pv);
             occSet(vx, vy, vz);
             ++seeded;
@@ -159,7 +162,7 @@ void OverlayMapMaintainer::addPoint(const Eigen::Vector3d& p) {
         // 2026-12-02: 重置 = 把全部叠加体素按"判死"记账 (meta.w=0 + 位图清位 + 进判死集), 底图不动。
         //   原来 m_occ.clear() 把底图体素的位图也清了 -> 重置之后 occupied() 对底图全 false,
         //   observeHits/rayCarve 再也碰不到底图, 自更新静默失效到重启。
-        //   提交即升格的点还在共享工作图里: 进判死集 = 匹配目标剔除 + 落盘丢弃 + 可重生 (A-11),
+        //   提交进工作图的点 (含还没升格的) 还在共享工作图里: 进判死集 = 匹配目标剔除 + 落盘丢弃 + 可重生 (A-11),
         //   否则它们成了没有账本条目的孤儿 (永不衰减, 照常落盘, 同体素还会再提交一个点)。
         for (auto it = m_persistency.begin(); it != m_persistency.end();) {
             if (it->second.from_base) { ++it; continue; }
@@ -173,6 +176,7 @@ void OverlayMapMaintainer::addPoint(const Eigen::Vector3d& p) {
         m_pending_remove.clear();   // m_cells 已清, 没有几何要回收
         m_overlay_count = 0;
         ++m_revision;
+        ++m_target_rev;             // 已升格的点也一起判死: 目标内容变了
         std::cerr << "[OverlayMapMaintainer] overlay reset: reached max_voxels="
                   << m_cfg.max_voxels << std::endl;
     }
@@ -203,7 +207,10 @@ void OverlayMapMaintainer::addPoint(const Eigen::Vector3d& p) {
         PointType bp;
         bp.x = q0.x; bp.y = q0.y; bp.z = q0.z;
         bp.intensity = 0.0f;   // 扫描端点没带反射率: 留 0, 不拿 w 冒充
-        m_base_model->push(bp, 0.0f);
+        VoxelMeta vm;
+        vm.w = 0.0f;
+        vm.flags = VoxelMeta::kNovel;   // 提交点 (随工作图落盘): 载图门按 match_w_min 卡它, 底图点不卡
+        m_base_model->push(bp, vm);
         pv.pi = static_cast<uint32_t>(m_base_model->size() - 1);
     }
     voteHit(vk, 0.0);
@@ -215,7 +222,7 @@ void OverlayMapMaintainer::addPoint(const Eigen::Vector3d& p) {
     if (!cell) cell.reset(new CloudType());
     cell->push_back(q0);
     ++m_overlay_count;
-    ++m_revision;                    // 目标缓存失效信号
+    ++m_revision;   // 工作图点集变了 (落盘/诊断口径)。目标没变 -> m_target_rev 不动。
     // 2026-12-02: 提交 ≠ 进匹配目标。这里只记账 (账本 / m_cells / 工作图模型, 落盘和调试云
     //   都能看到它); 点要等 w 首次 >= match_w_min 才由 promoteIfConfirmedLocked 经 commit sink
     //   交给 provider/store。原来"提交即升格"让 w=8 的点当场进目标: 下一帧扫描对上自己刚写
@@ -414,22 +421,22 @@ void OverlayMapMaintainer::voteHit(int64_t vk, double x) {
     if (m_cfg.persistency_unit >= 2) v.last_key = currentUnitKey();
     const int nw = static_cast<int>(wOf(v)) + d;
     wRef(v) = static_cast<float>(nw > 255 ? 255 : nw);
-    ++m_saverev;      // w 变了: 供落盘触发 (纯 w 变化不改 m_revision)
+    ++m_saverev;      // w 变了: 供落盘触发 (纯 w 变化不改 m_revision; 升格另推进 m_target_rev)
     ++m_w_votes;
-    promoteIfConfirmedLocked(vk, v);
+    promoteIfConfirmedLocked(v);
 }
 
-void OverlayMapMaintainer::promoteIfConfirmedLocked(int64_t /*vk*/, PersistencyVoxel& v) {
+void OverlayMapMaintainer::promoteIfConfirmedLocked(PersistencyVoxel& v) {
     if (v.promoted) return;
     if (m_cfg.match_w_min > 0 && static_cast<int>(wOf(v)) < m_cfg.match_w_min) return;
     if (!m_base_model || !m_base_model->points || v.pi >= m_base_model->points->size()) return;
     v.promoted = true;
     const PointType& r = m_base_model->points->points[v.pi];
-    // 两条进匹配目标的通道都只收已确认的点: store 增量 (管道帧尾插入) + commit sink
+    // 两条进匹配目标的通道都只收已确认的点: store 增量 (管道 Lifelong 任务取走) + commit sink
     // (当场进 provider 的关键帧点云)。match_w_min=0 时等价于旧行为 (提交即升格)。
     if (!m_pending_store) m_pending_store.reset(new CloudType());
     m_pending_store->push_back(r);
-    ++m_revision;     // 目标几何变了: 目标缓存失效
+    ++m_target_rev;   // 目标里多了一个点: 目标缓存失效 (工作图点集没变, m_revision 不动)
     if (m_commit_sink) m_commit_sink(Eigen::Vector3d(r.x, r.y, r.z), wOf(v));
 }
 
@@ -471,12 +478,14 @@ void OverlayMapMaintainer::applyFreeVotes() {
 
 void OverlayMapMaintainer::killVoxelLocked(int64_t vk, PersistencyVoxel& v, bool dynamic_evidence) {
     const bool from_base = v.from_base;
+    // 2026-12-02: 已经在目标里的点死了 -> 目标内容变了, 目标缓存要重建 (重建时判死快照把它剔掉)。
+    if (v.promoted) ++m_target_rev;
     // 2026-12-02: 判死的统一出口 (free 证据归零 / 帧龄衰减 / 容量重置)。先写 meta 再动账本:
     // wRef 指向共享工作图的 meta[pi], 调用方 erase 账本条目后 v 就悬空了。
     wRef(v) = 0.0f;
     occClear(signExtend21(vk >> 42), signExtend21((vk >> 21) & 0x1FFFFF), signExtend21(vk & 0x1FFFFF));
     // 判死 = 工作图里这个体素上的点不再参与匹配、落盘时丢弃。底图点和
-    // "提交时升格进工作图"的点都要记: 后者除了在 m_cells 里回收, 还有一份
+    // 提交进工作图的点 (不论是否已升格) 都要记: 后者除了在 m_cells 里回收, 还有一份
     // 拷贝已经追加进工作图 (addPoint -> m_base_model), 不记就会在落盘时
     // 按 base_voxel_w 复活 (见 annotateBaseWeightsRange)。
     m_dead_base.insert(vk);
@@ -655,7 +664,7 @@ void OverlayMapMaintainer::observeHits(const PoseStamped& pose, const CloudType:
         wRef(v) = static_cast<float>(nw > 255 ? 255 : nw);
         ++m_saverev;      // w 变了: 落盘触发 (纯 w 变化不改 m_revision, 见 map_version.h)
         ++m_w_votes;
-        promoteIfConfirmedLocked(cd.key, v);
+        promoteIfConfirmedLocked(v);
     }
     // Cand 里是指向账本条目的指针: 下一步 rayCarve 可能删掉条目 —— 用完立即清, 不留悬空指针。
     m_groups.clear();

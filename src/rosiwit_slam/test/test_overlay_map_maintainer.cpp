@@ -1432,12 +1432,21 @@ TEST(OverlayPromotion, CommittedPointReachesMatcherOnlyWhenConfirmed)
         sink_wmax = std::max(sink_wmax, w);
     });
     m.setBaseMap("", mkModel(mkFloorBase()));
+    const uint64_t geo0 = m.revision();       // 工作图点集版本
+    const uint64_t tgt0 = m.targetRevision(); // 匹配目标内容版本 (目标缓存失效判据)
 
     // 提交 (persist_hits=1): 进账本/工作图, 但 w=64 < match_w_min -> 不进匹配目标
     m.onLocalized(mkPose(0.0), mkBoxEndpointsBody(0.0), confidentMatch(), true);
     ASSERT_EQ(m.overlaySize(), 27u);
     EXPECT_EQ(sink_calls, 0) << "刚提交的点 (未确认) 不能进匹配目标";
     EXPECT_EQ(boxW(m, 0, 0, 0), 64) << "点本身要记账 (可落盘 / 可继续确认)";
+    EXPECT_GT(m.revision(), geo0) << "工作图点集变了 (提交即写入工作图)";
+    EXPECT_EQ(m.targetRevision(), tgt0) << "目标没变: 别让每次未确认的提交都触发目标重建";
+    {
+        CloudType::Ptr d;
+        m.popOverlayDelta(d);
+        EXPECT_TRUE(!d || d->empty()) << "未确认的提交不进 store 增量";
+    }
 
     // 同一视角里再看多少帧都不涨
     m.onLocalized(mkPose(0.0), mkBoxEndpointsBody(0.0), confidentMatch(), true);
@@ -1451,6 +1460,16 @@ TEST(OverlayPromotion, CommittedPointReachesMatcherOnlyWhenConfirmed)
     EXPECT_EQ(sink_calls, static_cast<int>(m.overlaySize()))
         << "w 首次达到 match_w_min 时才交给匹配目标";
     EXPECT_GE(sink_wmax, 128.0f);
+    EXPECT_GT(m.targetRevision(), tgt0) << "目标里多了点: 目标缓存要失效";
+    {
+        CloudType::Ptr d;
+        m.popOverlayDelta(d);       // store 增量: 与 overlay 大小无关, 升格即有
+        ASSERT_TRUE(d && !d->empty());
+        EXPECT_EQ(d->size(), m.overlaySize());
+        CloudType::Ptr again;
+        m.popOverlayDelta(again);
+        EXPECT_TRUE(!again || again->empty()) << "增量只交一次";
+    }
 
     // 之后再确认也不重复交
     m.onLocalized(mkPose(4.0), mkBoxEndpointsBody(4.0), confidentMatch(), true);
@@ -1505,4 +1524,82 @@ TEST(OverlayWEvidence, StrongestHitWinsAcrossScanVoxelGroups)
     m.onLocalized(mkPose(-2.0), scan, confidentMatch(), true);
 
     EXPECT_EQ(promoted, 27) << "邻组的弱证据占掉了本视角唯一的一票, 自己端点的满强度被挡";
+}
+
+// 重启路径: 上次会话的工作图里, 底图点 (无 kNovel) 与提交点 (kNovel, 随文件落盘) 混在一起。
+// 载图门 = mapPointMatchable (与 provider 兜底分块 / store 共用):
+//   底图点只按历史口径 (w >= 64); 提交点要 w >= match_w_min。
+// 载入时就在目标里的 (promoted=true) 永不再交; 不在目标里的等 w 涨过门再经 commit sink 交。
+TEST(OverlayPromotion, RestartPathLoadsThroughTheSameGate)
+{
+    //        A      B      C      D      E
+    // w:     64     128    64     128    8
+    // kNovel: no     no     yes    yes    yes
+    const float ws[5] = {64.0f, 128.0f, 64.0f, 128.0f, 8.0f};
+    const bool novel[5] = {false, false, true, true, true};
+    auto model = std::make_shared<MapModel>();
+    for (int k = 0; k < 5; ++k) {
+        PointType p = mkPt(1.0f, 1.0f * k, 0.5f);
+        VoxelMeta m;
+        m.w = ws[k];
+        m.flags = novel[k] ? VoxelMeta::kNovel : 0;
+        model->push(p, m);
+    }
+    OverlayMapMaintainer m;
+    m.configure(promoteCfg(64));          // 满强度一票 +64
+    int sink_calls = 0;
+    float sink_y = -1.0f;
+    m.setCommitHook([&](const Eigen::Vector3d& p, float) { ++sink_calls; sink_y = static_cast<float>(p.y()); });
+    m.setBaseEmbeddedWeights(true);       // 工作图自带 w
+    m.setBaseMap("", model);
+    for (int k = 0; k < 5; ++k) EXPECT_FLOAT_EQ(m.persistencyAt(V3D(1.0, 1.0 * k, 0.5)), ws[k]);
+
+    // 5 个端点各自落在自己的代表点上; 位姿每帧沿 y 挪 2m = 每帧一个新视角
+    const auto frame = [&](int k) {
+        CloudType::Ptr scan(new CloudType());
+        for (int j = 0; j < 5; ++j) scan->push_back(mkPt(1.0f, 1.0f * j - 2.0f * k, 0.5f));
+        scan->width = static_cast<uint32_t>(scan->size());
+        scan->height = 1;
+        m.onLocalized(mkPose(0.0, 2.0 * k, 0.0), scan, confidentMatch(), true);
+    };
+    frame(0);
+    // A(底图 64->128): 载入时就在目标里 (底图只按 64 卡), 不交; B/D 同理不交;
+    // C(提交点 64->128): 刚过门 -> 交一次; E(提交点 8->72): 没过门
+    EXPECT_EQ(sink_calls, 1);
+    EXPECT_FLOAT_EQ(sink_y, 2.0f);
+    frame(1);
+    EXPECT_EQ(sink_calls, 2) << "E(提交点 72->136) 在第二个视角过门 -> 交一次";
+    EXPECT_FLOAT_EQ(sink_y, 4.0f);
+    frame(2);
+    EXPECT_EQ(sink_calls, 2) << "已交过的不重复";
+}
+
+// 生产的视角间距 (2m/30°) 下, 删除侧的节拍: 一个已经不存在的底图点, 射线每个视角都贴着它穿过
+// -> 每视角 -8, 128 -> 0 要 16 个视角 (= 沿射线方向走 32m)。原来 0.2m 一个视角时是 3.2m。
+// 这是把 view 改成"真换视角"的直接代价: 鬼影 (挪走的货) 要走更远才删掉。
+TEST(OverlayWEvidence, GhostRemovalCadenceUnderProductionViewSpacing)
+{
+    OverlayMapMaintainer m;
+    MaintainerConfig cfg = eliteCfg();                      // 生产的 hit/free 证据参数
+    cfg.view_min_trans = 2.0;                               // = MaintainerConfig 默认值
+    cfg.view_min_rot_deg = 30.0;
+    m.configure(cfg);
+    m.setBaseEmbeddedWeights(false);
+    CloudType::Ptr one(new CloudType());
+    one->push_back(mkPt(1.0f, 0.0f, 0.0f));                  // 鬼影 (底图点, w=128)
+    m.setBaseMap("", mkModel(one));
+    CloudType::Ptr scan(new CloudType());
+    scan->push_back(mkPt(3.0f, 0.0f, 0.0f));                 // 射线沿 +x 正好穿过它 (距离 0 -> 满强度 -8)
+
+    int w = 999;
+    // 传感器沿射线方向每帧后退 2m (= 一个新视角), 射线始终从鬼影正中穿过
+    for (int k = 0; k < 15; ++k) {                           // 15 个视角 (30m): 还差一票
+        scan->points[0].x = static_cast<float>(3.0 + 2.0 * k);
+        m.onLocalized(mkPose(-2.0 * k, 0.0, 0.0), scan, lowFitnessMatch(), true);
+        w = m.persistencyAt(V3D(1.0, 0.0, 0.0));
+    }
+    EXPECT_EQ(w, 8) << "每个视角 -8: 15 个视角后 w = 128 - 15*8";
+    scan->points[0].x = static_cast<float>(3.0 + 2.0 * 15);
+    m.onLocalized(mkPose(-30.0, 0.0, 0.0), scan, lowFitnessMatch(), true);
+    EXPECT_EQ(m.persistencyAt(V3D(1.0, 0.0, 0.0)), -1) << "第 16 个视角判死";
 }

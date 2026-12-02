@@ -15,6 +15,8 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <vector>
 
@@ -84,44 +86,41 @@ TEST(WChannel, KeyframeSubmapCarriesParallelW) {
     }
 }
 
-// ---- 1b. 兜底虚拟关键帧的 w 门 = LocalMapConfig::w_min (管道设成 maintainer.match_w_min):
-//         上次会话提交后没确认完的点, 重启后不能凭"重启"进目标 ----
-TEST(WChannel, FallbackVirtualKeyframesFollowWMin) {
-    const auto mk = [] {
-        CloudType::Ptr map(new CloudType());
-        map->push_back(mkPt(0.0f, 0.0f));
-        map->push_back(mkPt(1.0f, 0.0f));
-        map->push_back(mkPt(2.0f, 0.0f));
-        auto model = std::make_shared<MapModel>(map);
-        model->syncMeta();
-        model->meta[0].w = 8.0f;     // 提交后没再看到
-        model->meta[1].w = 64.0f;    // 半确认
-        model->meta[2].w = 128.0f;   // 已确认
+// ---- 1b. 载图门 (兜底虚拟关键帧) = mapPointMatchable, 与 map store 共用:
+//         提交点 (kNovel) 要 w >= w_min (= maintainer.match_w_min) —— 上次会话提交后没确认完的
+//         点, 重启后不能凭"重启"进目标; 底图点不受 w_min 约束 (只按历史口径 w >= 64) ----
+TEST(WChannel, FallbackVirtualKeyframesFollowMatchable) {
+    const auto mk = [](std::uint8_t flags, std::initializer_list<float> ws) {
+        auto model = std::make_shared<MapModel>();
+        float x = 0.0f;
+        for (const float w : ws) {
+            PointType p = mkPt(x, 0.0f);
+            VoxelMeta m;
+            m.w = w;
+            m.flags = flags;
+            model->push(p, m);
+            x += 1.0f;
+        }
         return model;
     };
-    {
+    const auto count = [&](const MapModelPtr& model, int w_min) {
         KeyframeSubmapProvider provider;
         LocalMapConfig cfg;
         cfg.voxel_resolution = 0.0;
-        cfg.w_min = 128;             // = maintainer.match_w_min
+        cfg.w_min = w_min;
         provider.configure(cfg);
-        provider.setModel("", mk());
+        provider.setModel("", model);
         std::vector<float> w;
-        auto local = provider.getLocalMap(mkPose(0.0, 0.0), w);
-        ASSERT_EQ(local->size(), 1u) << "w < match_w_min 的点不能凭重启进目标";
-        EXPECT_FLOAT_EQ(w[0], 128.0f);
-    }
-    {
-        KeyframeSubmapProvider provider;
-        LocalMapConfig cfg;
-        cfg.voxel_resolution = 0.0;
-        cfg.w_min = 0;               // 关闭过滤
-        provider.configure(cfg);
-        provider.setModel("", mk());
-        std::vector<float> w;
-        auto local = provider.getLocalMap(mkPose(0.0, 0.0), w);
-        EXPECT_EQ(local->size(), 3u);
-    }
+        return provider.getLocalMap(mkPose(0.0, 0.0), w)->size();
+    };
+    // 提交点: 8 (刚提交) / 64 (半确认) / 128 (已确认) / 255
+    const MapModelPtr commits = mk(VoxelMeta::kNovel, {8.0f, 64.0f, 128.0f, 255.0f});
+    EXPECT_EQ(count(commits, 128), 2u) << "w < match_w_min 的提交点不能凭重启进目标";
+    EXPECT_EQ(count(commits, 64), 3u) << "门 = 64 (无维护器时的历史值): 只挡 8";
+    EXPECT_EQ(count(commits, 0), 3u) << "w_min=0: 提交点也只按历史口径 (w >= 64)";
+    // 底图点: 偶尔挨一两张自由票 (w 127) 不能因为重启掉出目标; 侵蚀到 64 以下才算没了
+    const MapModelPtr base = mk(0, {8.0f, 63.0f, 64.0f, 127.0f, 128.0f});
+    EXPECT_EQ(count(base, 128), 3u) << "底图点不受提交点确认门约束";
 }
 
 // ---- 2. 降采样: 几何与 w 同步 (体素内均值) ----

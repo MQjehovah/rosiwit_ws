@@ -840,6 +840,10 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
             warn("阈值链乱序: 必须 lost_fitness < degraded_fitness < credible_fitness");
         if (m_matcher_cfg.max_correspondence_dist < m_matcher_cfg.dynamic_dist * 2.0)
             warn("max_correspondence_dist < 2*dynamic_dist -> 动态滤波剪切大于匹配捕获范围");
+        // 2026-12-02: 提交点的确认门。w 封顶 255, 门比它高 = 新结构永远确认不了 (只记账、永不进目标)。
+        if (m_maintainer_cfg.match_w_min > 255)
+            warn("maintainer.match_w_min(" + std::to_string(m_maintainer_cfg.match_w_min) +
+                 ") > 255 -> 提交点永远升格不了, 自更新只记账不进目标");
     }
     m_planar.configure(m_planar_cfg);
     m_smoother.configure(m_smoother_cfg);
@@ -1471,6 +1475,60 @@ void LocalizationPipeline::abortMapSaveAndWait() {
 }
 
 // ---- 地图更新线程 (见头文件 m_map_update) ----
+// 载图时重建 map store (radius_submap / 平面约束 / p2p 匹配器读它): 与匹配目标**同一个门** ——
+// 有维护器时只收 mapPointMatchable 的点 (上次会话没确认完的提交点 / 侵蚀到 64 以下的点不进;
+// 它们之后升格时经 store 增量插入)。调用前 meta.w 必须已播种 (原图路径在 annotateBaseWeights
+// 之后), 否则全部点会被当成 w=0 丢掉。
+void LocalizationPipeline::buildStoreFromWorkingMap() {
+    if (!m_store) return;
+    if (!m_maintainer || !m_model || !m_model->aligned()) {
+        m_store->buildFromCloud(m_map);
+        return;
+    }
+    const float commit_min_w =
+        m_maintainer_cfg.match_w_min > 0 ? static_cast<float>(m_maintainer_cfg.match_w_min) : 0.0f;
+    CloudType::Ptr keep(new CloudType());
+    const size_t n = m_model->size();
+    keep->reserve(n);
+    const auto& pts = m_model->points->points;
+    size_t dropped = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (!mapPointMatchable(m_model->meta[i], commit_min_w)) {
+            ++dropped;
+            continue;
+        }
+        keep->push_back(pts[i]);
+    }
+    keep->width = static_cast<uint32_t>(keep->size());
+    keep->height = 1;
+    m_store->buildFromCloud(keep);
+    std::cout << "[LocPipeline] store: " << keep->size() << " pts (" << dropped
+              << " unconfirmed/eroded excluded, commit gate w>=" << commit_min_w << ")" << std::endl;
+}
+
+// use_map_keyframes=true: 注入的关键帧是原图的, 之前会话确认过的提交点 (kNovel 且已过门) 只在
+// 工作图里 —— 补交进 provider。运行期它们不再走 commit sink (账本载入即 promoted), 不补就
+// 永远不在目标里。
+void LocalizationPipeline::replayConfirmedCommits() {
+    if (!m_local_map || !m_maintainer || !m_model || !m_model->aligned()) return;
+    const float commit_min_w =
+        m_maintainer_cfg.match_w_min > 0 ? static_cast<float>(m_maintainer_cfg.match_w_min) : 0.0f;
+    size_t n = 0;
+    {
+        std::lock_guard<std::mutex> lk(m_local_map_mu);
+        const auto& pts = m_model->points->points;
+        for (size_t i = 0; i < m_model->size(); ++i) {
+            const VoxelMeta& m = m_model->meta[i];
+            if ((m.flags & VoxelMeta::kNovel) == 0 || !mapPointMatchable(m, commit_min_w)) continue;
+            m_local_map->addWorldPoint(pts[i].x, pts[i].y, pts[i].z, m.w);
+            ++n;
+        }
+    }
+    if (n > 0)
+        std::cout << "[LocPipeline] keyframe local map: " << n
+                  << " confirmed commits from the working map replayed" << std::endl;
+}
+
 void LocalizationPipeline::submitMapUpdate(MapUpdateWorker::Job job) {
     // 跟踪线程调用: 只入队, 永不阻塞 (观测任务满了丢最旧, 结算任务不丢 —— 见 MapUpdateWorker)
     // S1b: 打上当前图代号。换图不进队列 (换图是一次性护栏: 清空队列 +
@@ -1506,8 +1564,14 @@ void LocalizationPipeline::onMapUpdateJob(MapUpdateWorker::Job& job) {
             if (ov && !ov->empty() && ov->size() != m_last_overlay_size) {
                 m_last_overlay_size = ov->size();
                 if (m_relocalizer) m_relocalizer->updateEnvironment(ov);
-                // 存储底座增量插入新增 overlay 点 (避免整体重建)。地图存储没有内部锁,
-                // 跟踪线程 (匹配器 / 平面约束) 在读它 -> 增量交给跟踪线程在帧尾插入。
+            }
+            // 存储底座增量插入**已确认 (升格) 的**点 (避免整体重建)。地图存储没有内部锁,
+            // 跟踪线程 (匹配器 / 平面约束) 在读它 -> 增量交给跟踪线程在帧尾插入。
+            // 2026-12-02: 取增量不再挂在"overlay 大小变了"上 —— 升格不改变 overlay 的点数
+            //   (提交时才改), 挂在一起的话, 只靠重新确认上次会话留下的点升格时, 增量要等到
+            //   下一次无关的提交/判死才会被取走。本分支跑在地图更新线程 (账本的唯一写线程),
+            //   popOverlayDelta 拿账本锁没有竞争。
+            {
                 CloudType::Ptr d;
                 m_maintainer->popOverlayDelta(d);
                 if (d && !d->empty()) {
@@ -1572,7 +1636,7 @@ void LocalizationPipeline::targetBuildWorker() {
         // 记"建成时"的版本号 (而非请求时): 建的 70ms 里若有提交, 切换后不会立刻
         // 判过期再建一次 (目标内容已含那次提交)。
         (void)rev;
-        m_spare_rev = m_maintainer ? m_maintainer->revision() : 0;
+        m_spare_rev = m_maintainer ? m_maintainer->targetRevision() : 0;
         m_spare_valid = valid;
         m_spare_joint = joint;
         m_target_ready = true;
@@ -1604,7 +1668,7 @@ void LocalizationPipeline::requestTargetBuild(const PoseStamped& center, bool jo
     std::lock_guard<std::mutex> lk(m_target_mu);
     if (m_target_building || m_target_ready) return;
     m_target_req_center = center;
-    m_target_req_rev = m_maintainer ? m_maintainer->revision() : 0;
+    m_target_req_rev = m_maintainer ? m_maintainer->targetRevision() : 0;
     m_target_req_joint = joint;
     m_target_req = true;
     m_target_building = true;
@@ -1868,7 +1932,10 @@ void LocalizationPipeline::setMapImpl(const std::string& map_name) {
     m_planar.setMap(m_map);
     mark("locmap_planar");
     if (m_store) {
-        m_store->buildFromCloud(m_map);
+        // 载入的是工作图 (自带 w): store 与匹配目标同一个门; 原图 (还没播种 w) 先整图建,
+        // 下面生成 0.3 工作图后按门重建。
+        if (loaded_working) buildStoreFromWorkingMap();
+        else m_store->buildFromCloud(m_map);
         if (m_matcher) m_matcher->setStore(m_store.get());
         m_planar.setStore(m_store.get());
         if (m_local_map) m_local_map->setStore(m_store.get());
@@ -1891,7 +1958,7 @@ void LocalizationPipeline::setMapImpl(const std::string& map_name) {
             m_model = wm;             // 本次会话也用 0.3, 与下次加载的完全一致
             m_map = m_model->points;
             if (m_local_map) m_local_map->setModel(map_name, m_model);
-            if (m_store) m_store->buildFromCloud(m_map);   // store 也按 0.3 重建 (原来建的是稠密图)
+            if (m_store) buildStoreFromWorkingMap();   // store 也按 0.3 重建 (原来建的是稠密图)
         }
         m_maintainer->setBaseMap(map_name, m_model);   // 维护器与管道共享同一个模型
         GicpMatcher::clearTargetCovarianceCache();     // 换图: 目标协方差缓存按点位置索引, 位置相同不代表几何相同
@@ -2062,7 +2129,7 @@ void LocalizationPipeline::setMapData(const MapData& data) {
     if (m_local_map) m_local_map->setModel(m_map_path, m_model);
     m_planar.setMap(m_map);
     if (m_store) {
-        m_store->buildFromCloud(m_map);
+        buildStoreFromWorkingMap();   // 有维护器: 与匹配目标同一个门 (meta.w 此时已播种)
         if (m_matcher) m_matcher->setStore(m_store.get());
         m_planar.setStore(m_store.get());
         // 半径子图直接从存储查询 (零拷贝全图); 见 RadiusSubmapProvider::getLocalMap
@@ -2072,7 +2139,8 @@ void LocalizationPipeline::setMapData(const MapData& data) {
         m_maintainer->setBaseEmbeddedWeights(using_working_map);
         m_maintainer->setBaseMap(m_map_path, m_model);
         GicpMatcher::clearTargetCovarianceCache();     // 换图: 同上
-        // ★w-map: 新结构升格回调 —— 提交的点当场进工作图云 + 分块缓存 (当帧参与匹配)
+        // ★w-map: 升格回调 —— **已确认**的点 (w 首次 >= match_w_min) 进 provider 的分块缓存。
+        // 未确认的提交点不走这里 (2026-12-02; 原来提交即进 -> 下一帧对上自己刚写的点)。
         m_maintainer->setCommitHook([this](const Eigen::Vector3d& pt, float w) {
             if (m_local_map) {
                 std::lock_guard<std::mutex> lk(m_local_map_mu);
@@ -2087,10 +2155,13 @@ void LocalizationPipeline::setMapData(const MapData& data) {
         // (provider 的无关键帧兜底: 全局图按 10m 分块成虚拟关键帧)。
         // 2026-12-02: 但虚拟分块 = 工作图的 0.3m 体素产物, 走廊沿轴细节被磨平。
         //   use_map_keyframes=true 时改用 xzmap 的**真实关键帧**组局部地图;
-        //   已确认的新结构 (w 首次 >= match_w_min) 仍会通过 addWorldPoint 进最近的关键帧
-        //   (commit sink 不变; 2026-12-02 起未确认的提交点只记账, 不进目标)。
+        //   运行期升格的点通过 addWorldPoint 进最近的关键帧 (commit sink)。
         if (m_local_map && !lkfs.empty() && m_local_map_cfg.use_map_keyframes) {
             m_local_map->setKeyframes(lkfs);
+            // 注入的是原图关键帧: 之前会话确认过的提交点只存在于工作图里, 不在这些关键帧中,
+            // 也不会再走 commit sink (账本里它们载入即 promoted) —— 这里补交, 与兜底分块
+            // "载入即收" 等价。
+            replayConfirmedCommits();
             std::cout << "[LocPipeline] keyframe local map: " << lkfs.size()
                       << " map keyframes injected (voxel="
                       << m_local_map_cfg.voxel_resolution << ")" << std::endl;
@@ -2848,10 +2919,10 @@ CloudType::Ptr LocalizationPipeline::buildAnchoredTarget(const PoseStamped& pose
            << " pose=(" << pose.trans.x() << ", " << pose.trans.y() << ")";
         std::cout << tb.str() << std::endl;
     }
-    // ★w-map (2026-11-26): 匹配目标 = 工作图本体 (含已提交并升格的结构),
-    // 不再有独立的 overlay 增量层 —— 新结构提交时直接进工作图云 (见
-    // maintainer addPoint 的 commit sink), 配准锚定按 w 加权 (anchorOk 的
-    // static_support 判据 + [quality] sup= 字段)。
+    // ★w-map (2026-11-26): 匹配目标 = 工作图本体, 不再有独立的 overlay 增量层。
+    // 2026-12-02: 提交的新结构只记账; w 首次 >= match_w_min 才经 commit sink 进 provider
+    // (maintainer promoteIfConfirmedLocked), 载图时的门同一个 (mapPointMatchable)。
+    // 配准锚定按 w 加权 (anchorOk 的 static_support 判据 + [quality] sup= 字段)。
     // 2026-12-02: w 走并行数组 (与点同 index), 不占用 intensity。
     if (w) {
         if (target && target_w.size() == target->size()) *w = std::move(target_w);
@@ -3963,7 +4034,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         if (!m_has_cached_target) m_cached_target_joint = false;
         const PoseStamped& target_center =
             (m_local_map_cfg.anchor_hold && m_have_submap_anchor) ? m_submap_anchor : guess;
-        const uint64_t maint_rev = m_maintainer ? m_maintainer->revision() : 0;
+        const uint64_t maint_rev = m_maintainer ? m_maintainer->targetRevision() : 0;
 
         // 1) 帧边界切换 (OPEN / BRIDGING 共用): 只接受与当前模式一致的目标。
         //    模式已变 (进/出桥接) -> 丢弃 spare, 继续用旧目标, 本帧按新模式重新请求;
@@ -4059,7 +4130,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             m_cached_target = target;
             m_cached_target_w = std::move(target_w);
             m_cached_target_pose = target_center;
-            m_cached_target_rev = m_maintainer ? m_maintainer->revision() : 0;
+            m_cached_target_rev = m_maintainer ? m_maintainer->targetRevision() : 0;
             m_has_cached_target = true;
             m_cached_target_joint =
                 base_only ? false : (m_on_submap && m_status.load() == LOCALIZED);

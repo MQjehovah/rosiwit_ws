@@ -41,7 +41,8 @@ public:
     }
     /// 注入点云存储 (radius_submap 等实现直接按半径查询, 不再自己拷贝一份全图)
     virtual void setStore(IMapStore* /*store*/) {}
-    /// w-map: 提交的新结构直接进分块缓存 (当帧参与匹配; 默认无操作)
+    /// w-map: **已确认**的新结构进分块缓存 (维护器只在 w 首次 >= match_w_min 时经 commit sink
+    /// 调这里; 默认无操作)
     virtual void addWorldPoint(float /*x*/, float /*y*/, float /*z*/, float /*w*/) {}
 
     virtual void configure(const LocalMapConfig& /*cfg*/) {}

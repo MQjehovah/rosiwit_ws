@@ -234,6 +234,10 @@ private:
     std::unique_ptr<MapUpdateWorker>      m_map_update;
     void onMapUpdateJob(MapUpdateWorker::Job& job);   // 地图更新线程: 执行一个任务
     void submitMapUpdate(MapUpdateWorker::Job job);   // 跟踪线程: 入队 (永不阻塞)
+    // 载图: 按 mapPointMatchable 重建 map store (与匹配目标同一个门; meta.w 须已播种)
+    void buildStoreFromWorkingMap();
+    // 载图 (use_map_keyframes): 把之前会话确认过的提交点补交进 provider
+    void replayConfirmedCommits();
     std::unique_ptr<FramePerf>            m_frame_perf;   // 帧耗时分解 (首次 onLidar 时建; 只在跟踪线程上用)
     // 第7阶段: 位姿融合 (direct=直通 / eskf=IMU+odom 推进 + 匹配观测限幅修正)
     std::unique_ptr<IPoseFusion>          m_fusion;

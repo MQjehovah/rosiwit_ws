@@ -222,9 +222,10 @@ struct LocalMapConfig {
     // (而不是把工作图按 10m 切块当虚拟关键帧)。配准目标的分辨率由
     // voxel_resolution 决定 (0 = 关键帧原始点云)。
     bool   use_map_keyframes = false;
-    // 兜底虚拟关键帧 (工作图按 10m 分块) 的最低 w: 低于它的点不进目标 —— 与
-    // maintainer.match_w_min 同一个门 (未确认的新结构重启后也不能凭"重启"进目标)。
-    // 管道在有维护器时用 match_w_min 覆盖; 这里的 64 只是无维护器时的历史值。
+    // 兜底虚拟关键帧 (工作图按 10m 分块) 的**提交点确认门**: 带 kNovel 标记的点 (维护器提交的
+    // 新结构) w 低于它不进目标; 底图点不受它约束 (只按历史口径 w >= 64, 见 mapPointMatchable)。
+    // 管道在有维护器时把它设成 maintainer.match_w_min; 这里的 64 只是无维护器时的历史值。
+    // 0 = 提交点也只按历史口径。
     int    w_min = 64;
     double cache_move = 0.5;         // 位姿移动小于该值时复用上一帧局部地图(m)
     // ---- 子图窗口锚 (2026-11-25 实验后默认关闭) ----
@@ -588,6 +589,8 @@ struct MaintainerConfig {
     // 原来硬编码 0.2m/2°: 走廊里 0.5m/s 每秒就是 2~3 个"视角", 同一个错位姿 6s 就能把
     // 刚提交的墙抬到 anchor (match_w_min), 然后它就"合法地"进匹配目标自证。
     // hit 与 free 对称 (同一个视角推进): 鬼影/判死的衰减也按同样的视角间距计票。
+    // 位姿一直不越过这两个阈值 (原地打转/小于 2m 的往返) = 没有新视角: 不确认也不衰减。
+    // <= 0: 回落到历史值 0.2m/2°。
     double view_min_trans = 2.0;
     double view_min_rot_deg = 30.0;
     // ---- w 证据模型 (2026-11-27, 移植 ELite 式 5/6; docs/SCHEME_PERSISTENT_MAP.md §3) ----
