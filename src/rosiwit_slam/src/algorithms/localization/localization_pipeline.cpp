@@ -198,6 +198,8 @@ bool LocalizationPipeline::init(const std::string& config_path) {
             m_fusion_cfg.rel_max_step            = getv<double>(fc, "rel_max_step", m_fusion_cfg.rel_max_step);
             m_fusion_cfg.match_vel_r             = getv<double>(fc, "match_vel_r", m_fusion_cfg.match_vel_r);
         m_fusion_cfg.match_vel_min_ratio     = getv<double>(fc, "match_vel_min_ratio", m_fusion_cfg.match_vel_min_ratio);
+        m_fusion_cfg.degenerate_trans_ratio  =
+            getv<double>(fc, "degenerate_trans_ratio", m_fusion_cfg.degenerate_trans_ratio);
         }
     }
 
@@ -541,6 +543,8 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         m_accept_cfg.mahalanobis_ref_points = getv<int>(ac, "mahalanobis_ref_points", m_accept_cfg.mahalanobis_ref_points);
         m_accept_cfg.mahalanobis_coast_widen = getv<double>(ac, "mahalanobis_coast_widen", m_accept_cfg.mahalanobis_coast_widen);
         m_accept_cfg.max_trans_innov         = getv<double>(ac, "max_trans_innov", m_accept_cfg.max_trans_innov);
+        m_accept_cfg.degenerate_trans_ratio  =
+            getv<double>(ac, "degenerate_trans_ratio", m_accept_cfg.degenerate_trans_ratio);
         m_accept_cfg.max_rot_innov_deg       = getv<double>(ac, "max_rot_innov_deg", m_accept_cfg.max_rot_innov_deg);
         m_accept_cfg.degeneracy_partial_update = getv<bool>(ac, "degeneracy_partial_update", m_accept_cfg.degeneracy_partial_update);
         m_accept_cfg.degeneracy_ratio_soft = getv<double>(ac, "degeneracy_ratio_soft", m_accept_cfg.degeneracy_ratio_soft);
@@ -3202,8 +3206,25 @@ bool LocalizationPipeline::acceptMatch(const MatchResult& res, const CloudType::
         // 位置创新量绝对上限 (2026-11-23): 协方差门限在点云充分时允许 ~1.9m, 挡不住两个
         // 相似结构之间 0.5~0.9m 的"中间解" (实车推车: 输出位姿被拽歪、来回跳).
         // 同样随 coast 放宽: 真实的大偏差连续被拒几帧后仍能被接受, 不会死锁.
+        // 2026-12-02: 平移退化帧只卡**可观测方向** —— 沿弱轴的位移本来就没有信息,
+        // 用绝对上限卡它 = 每帧拒绝 → 位姿冻结 → 判丢 (18:15 实机)。
+        double innov_trans_capped = e.tail<3>().norm();
+        // 只有"方向性更新真正生效"时才能放宽沿轴上限 —— 否则 legacy/直通会把
+        // 1~2m 的沿轴错解放行并完整应用, 位姿直接跳走。
+        const bool dir_update_active =
+            m_fusion_name == "eskf" && m_fusion_cfg.trans_update_mode == 1;
+        if (dir_update_active && m_accept_cfg.degenerate_trans_ratio > 0.0 &&
+            res.trans_ratio >= 0.0 &&
+            res.trans_ratio < m_accept_cfg.degenerate_trans_ratio) {
+            Eigen::Vector3d weak(res.trans_weak_dir.x(), res.trans_weak_dir.y(), 0.0);
+            if (weak.norm() > 1e-6) {
+                weak.normalize();
+                const Eigen::Vector3d d = e.tail<3>();
+                innov_trans_capped = (d - d.dot(weak) * weak).norm();
+            }
+        }
         if (m_accept_cfg.max_trans_innov > 0.0 &&
-            e.tail<3>().norm() > m_accept_cfg.max_trans_innov * std::sqrt(widen)) {
+            innov_trans_capped > m_accept_cfg.max_trans_innov * std::sqrt(widen)) {
             return reject("innov_trans");
         }
 

@@ -410,6 +410,11 @@ struct PoseFusionConfig {
     double slip_ratio_hi = 2.0;           // 高于此开始降权
     double slip_yaw_thresh_deg = 20.0;    // odom 横摆率与陀螺横摆率差的阈值 (deg/s)
     double odom_weight_min = 0.05;        // 权重下限 (保底, 不归零)
+    // 2026-12-02 长走廊: 平移退化帧里"位姿没动"不能当成轮子打滑 —— 那正是
+    // 匹配沿轴不可观测、位姿被冻住的时候; 这时必须以 odom/IMU 为主。
+    // trans_ratio 低于此值时**暂停**位姿-odom 打滑门控 (横摆一致性门仍生效)。
+    // <=0 = 关闭该行为 (恢复旧逻辑)。
+    double degenerate_trans_ratio = 0.06;
     // ---- 相对观测的连续性保护 (LIO 复位/模式切换/丢帧) ----
     double rel_max_gap = 0.6;             // 两帧相对观测最大时间间隔 (s)
     double rel_max_step = 3.0;            // 单步相对位移上限 (m), 超过视为跳变
@@ -483,6 +488,11 @@ struct AcceptConfig {
     // 协方差门限在点云充分时允许 ~1.9m, 挡不住两个相似结构之间 0.5~0.9m 的"中间解"
     // (实车推车: 把输出位姿拽歪, 来回跳). 0 = 关闭.
     double max_trans_innov = 0.6;
+    // 2026-12-02 长走廊: 平移退化帧 (trans_ratio < 此值) 里, max_trans_innov 只
+    // 约束**可观测方向**的位移; 沿弱轴的位移不参与绝对上限 —— 那里本来就不可观测,
+    // 拿 0.6m 卡会把唯一可能的沿轴解每帧拒掉, 位姿冻结后判丢 (2026-12-02 18:15 实机)。
+    // <=0 = 关闭该行为 (各向同性, 旧逻辑)。
+    double degenerate_trans_ratio = 0.06;
     // 旋转新息绝对上限 (deg): 不依赖协方差 —— 弱观测区协方差被放大后
     // Mahalanobis 门控会放过 72° 这类错误解 (2026-11-26 实机丢定位).
     double max_rot_innov_deg = 25.0;

@@ -132,6 +132,9 @@ private:
     PoseStamped m_prev_match_pose;                            // 上一次被接受的匹配位姿
     PoseStamped m_prev_match_odom;                            // 上一次匹配时刻的 odom
     double      m_odom_slip_weight = 1.0;                     // 由匹配区间算出的 odom 权重
+    // 最近一次匹配的平移可观性 (λmin/λmax): 退化帧里暂停"位姿-odom 打滑"门控,
+    // 否则"位姿被匹配冻住"会被误判成轮子打滑, 把 odom 权重压到最小 (自证循环)。
+    double      m_last_trans_ratio = -1.0;                    // <0 = 还没有匹配
 
     FusionDiag m_diag;
 };

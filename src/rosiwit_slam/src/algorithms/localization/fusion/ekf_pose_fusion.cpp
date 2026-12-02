@@ -212,7 +212,12 @@ void EkfPoseFusion::onOdom(const PoseStamped& odom) {
     // 2) plan 语义: 最近一次被接受的匹配位姿 -> 当前融合位置 vs 同区间 odom。
     // 打滑是常态: odom 不删除, 只把权重从 1 线性压到 odom_weight_min。
     double weight = m_odom_slip_weight;
-    if (m_have_imu && m_have_slip_ref) {
+    // 退化帧 (平移沿某方向几乎无信息): "位姿没动"是匹配沿轴不可观测, 不是轮子打滑。
+    // 这时暂停位姿-odom 对照, 让 odom 正常参与 (横摆一致性门仍生效)。
+    const bool trans_degenerate =
+        m_cfg.degenerate_trans_ratio > 0.0 && m_last_trans_ratio >= 0.0 &&
+        m_last_trans_ratio < m_cfg.degenerate_trans_ratio;
+    if (m_have_imu && m_have_slip_ref && !trans_degenerate) {
         // 没有 IMU 时融合位置不会推进, 用"静止的 m_p"对照 odom 只会产生假打滑,
         // 所以这条只在 IMU 真正驱动过位置后启用。
         const double d_odom = (odom.trans - m_slip_ref_odom.trans).head<2>().norm();
@@ -264,6 +269,8 @@ void EkfPoseFusion::onOdom(const PoseStamped& odom) {
 void EkfPoseFusion::onMatch(const PoseStamped& pose,
                             const Eigen::Matrix<double, 6, 6>& cov,
                             const MatchResult& res) {
+    // 记录本帧平移可观性: 退化帧里 odom 打滑门控要暂停 (见 onOdom)
+    m_last_trans_ratio = res.trans_ratio;
     if (!m_valid) {
         reset(pose);
         return;
