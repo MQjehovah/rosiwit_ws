@@ -1516,6 +1516,17 @@ bool SlamPipeline::finalizeExtendMapping(MapMergeStats& out) {
     }
     std::vector<KeyFrame> session_kfs;
     if (m_loop) m_loop->getKeyframes(session_kfs);
+    // 2026-12-02 审计 B-I5: 回环模块记录的是原始位姿; 一旦本会话接受了回环, map_manager 里的点云
+    //   已按 frontier anchor 摆正, 两者不同系。把 anchor 叠到会话关键帧位姿上。
+    if (m_anchor) {
+        std::lock_guard<std::mutex> lock(m_anchor->mu);
+        if (m_anchor->have) {
+            for (auto& kf : session_kfs) {
+                kf.pose.trans = m_anchor->anchor.rot * kf.pose.trans + m_anchor->anchor.trans;
+                kf.pose.rot = m_anchor->anchor.rot * kf.pose.rot;
+            }
+        }
+    }
     std::vector<Observation> session_obs;
     m_map_mgr->getObservations(session_obs);
 
@@ -1614,14 +1625,10 @@ void SlamPipeline::requestRelocalization() {
 }
 
 bool SlamPipeline::getRealtimeGrid(double resolution, rosiwit_slam::GridInfo& out) {
-    // 2026-12-01: 实时 /map **与最终 map.pgm 同一个流程** (用户要求):
-    //   逐帧观测几何 (含 free space) + 最终后处理 + 旧图联合, 只是不写盘。
-    // 之前扩展预览把 prior+session 拼成巨画布再降采样到 0.4m (看不清),
-    // 现在只对会话点云出栅格, 旧图用 unionGrid 合并 -> 画布小、分辨率完全一致。
+    // 2026-12-02 B-I6: 构建改为异步 (PcdMapManager 自己的线程), 这里只投请求 + 取上一次结果。
+    //   核心锁 (core_mu_) 不再被 200~250ms 的 ray cast 占住。
     if (!m_map_mgr) return false;
-    // 2026-12-02: 扩展建图期间, 会话点云必须按 session->map 变换后再出栅格
     if (m_extending.load()) {
-        // 2026-12-02 B-I1: finalize 后 manager 里已是地图系的合并图, 再乘 corr 就是二次变换
         bool finalized = false;
         PoseStamped T;
         { std::lock_guard<std::mutex> lk(m_extend_mu); finalized = m_extend_finalized; T = m_extend_have_corr ? m_extend_corr : m_extend_init; }
@@ -1630,21 +1637,8 @@ bool SlamPipeline::getRealtimeGrid(double resolution, rosiwit_slam::GridInfo& ou
     } else {
         m_map_mgr->setGridTransform(Eigen::Affine3d::Identity());
     }
-    const auto t0 = std::chrono::steady_clock::now();
-    if (m_map_mgr->buildFinalGridLike(resolution, out) && out.width > 0) {
-        const double ms = std::chrono::duration<double, std::milli>(
-                              std::chrono::steady_clock::now() - t0).count();
-        static auto last_log = std::chrono::steady_clock::now();
-        const auto now = std::chrono::steady_clock::now();
-        if (std::chrono::duration_cast<std::chrono::seconds>(now - last_log).count() >= 30) {
-            last_log = now;
-            std::cout << "[realtime_grid] " << out.width << "x" << out.height
-                      << " @" << out.resolution << "m  (" << ms << " ms)" << std::endl;
-        }
-        return true;
-    }
-    // 兜底: 累加器 (未建模/观测为空时)
-    return false;
+    m_map_mgr->requestRealtimeGrid(resolution);
+    return m_map_mgr->pollRealtimeGrid(out);   // 没有已完成的图时返回 false, 发布层保留上一帧
 }
 
 bool SlamPipeline::setGridMapGenerator(const std::string& name) {

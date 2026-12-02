@@ -61,20 +61,12 @@ struct MapPolicy {
         return on_submap ? c.write_bar_bridging : c.lost_fitness;
     }
 
-    /// 位姿是否足够稳 (修正量小 + 残差合理): 抖动的位姿写进图就是"糊边"
-    bool poseStable(double corr_m, double corr_deg, double rmse) const {
-        if (c.pose_corr_m > 0.0 && corr_m > c.pose_corr_m) return false;
-        if (c.pose_corr_deg > 0.0 && corr_deg > c.pose_corr_deg) return false;
-        if (c.max_rmse > 0.0 && rmse >= 0.0 && rmse > c.max_rmse) return false;
-        return true;
-    }
-
-    /// 走廊内是否允许写图
-    bool corridorWriteOk(bool in_corridor) const {
-        return !(c.corridor_block_write && in_corridor);
-    }
-
-    /// "锚回底图": 桥接态下本帧 fitness 是**联合目标**的支撑度, 不代表底图锚定,
+    /// 写全局图的完整门 (Localized 任务是否投递)。
+    /// 纯组合器: 各子判定在各自家算好后传进来 (位姿稳定用维护器的 max_rmse + 10cm/1°,
+    /// 插入门用 insert_gate::allowMapInsert, 锚质量用 insert_gate::anchorOk)。
+    /// 2026-12-02 审计 A-5: 之前这里有一个"看起来完整"但缺 divergence/anchorOk 的 canWriteFrame,
+    /// 以及没人用的 poseStable/corridorWriteOk/canWriteKeyframe。现在只保留真正被调用的谓词。
+    /// "锚回底图"的结算判据: 桥接态下本帧 fitness 是**联合目标**的支撑度, 不代表底图锚定,
     /// 所以优先用后台底图探测值 fitness_base; 没有探测值时才退回"非桥接 + 联合 fitness"。
     bool baseAnchored(bool localized, bool corridor_ok, bool on_submap,
                       double fitness_base, double fitness_joint) const {
@@ -83,30 +75,12 @@ struct MapPolicy {
         return !on_submap && fitness_joint >= c.credible_fitness;
     }
 
-    /// 每帧写**全局地图**的完整门 (Localized 任务是否投递)。
-    /// 顺序与原 onLidar 里的 && 串一致, 只是有了名字。
-    /// 桥接态 (子图自建图) 不走这条: 那时候写的是关键帧, 见 canWriteKeyframe()。
-    bool canWriteFrame(bool localized, bool on_submap, bool joint_cached, bool accepted,
-                       bool converged, double fitness, double corr_m, double corr_deg,
-                       double rmse, int coast_count, bool in_corridor) const {
-        if (c.maintainer_shadow) return false;
-        if (!writeAnchored(localized, on_submap, joint_cached, fitness)) return false;
-        if (!accepted || !converged) return false;
-        if (coast_count != 0) return false;              // 外推帧不写
-        if (!corridorWriteOk(in_corridor)) return false;
-        return poseStable(corr_m, corr_deg, rmse);
+    bool canWriteFrame(bool anchored, bool shadow, int coast_count, bool pose_stable,
+                       bool corridor_ok, bool insert_ok, bool anchor_ok) const {
+        return anchored && !shadow && coast_count == 0 && pose_stable && corridor_ok &&
+               insert_ok && anchor_ok;
     }
 
-    /// 子图关键帧是否写入 (桥接期自建图): 门槛更松, 但仍要求位姿稳 + 走廊可写
-    bool canWriteKeyframe(bool accepted, bool converged, double fitness, double corr_m,
-                          double corr_deg, bool in_corridor) const {
-        if (!accepted || !converged) return false;
-        if (!corridorWriteOk(in_corridor)) return false;
-        if (fitness < c.write_bar_bridging) return false;
-        return poseStable(corr_m, corr_deg, -1.0);   // 子图不看 rmse
-    }
-
-    /// 何时把子图证据结算进底图: 锚定够久 + 有 ≥2 个关键帧
     bool shouldSettleAnchored(bool anchored, double anchored_for_s, size_t n_kf) const {
         if (c.settle_anchor_s <= 0.0) return false;
         if (!anchored || n_kf <= 1) return false;

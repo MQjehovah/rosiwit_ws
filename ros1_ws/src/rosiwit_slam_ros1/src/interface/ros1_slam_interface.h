@@ -256,6 +256,9 @@ private:
     /// 把 initial_pose 转成核心的 PoseStamped 并 setInitPose。    /// `zero_if_insane`: /switch_map 才有的 "|x| 或 |y| > 1e4 则全零" 逻辑
     /// (legacy.cpp 里只有换图那条路有; /relocation 没有)。两条路都 **z 强制 0**。
     /// count_as_jump=false 供内部 2D 平面约束纠偏使用 (位姿连续, 不算跳变)
+    /// App \u4f4d\u59ff\u4e0d\u5408\u6cd5\u65f6\u7528\u6700\u8fd1\u4e00\u6b21\u5b9e\u9645\u4f4d\u59ff\u515c\u5e95 (2026-12-02 B-M2)
+    geometry_msgs::PoseWithCovarianceStamped effectiveInitPose(
+        const geometry_msgs::PoseWithCovarianceStamped& init_pose);
     void applyInitPose(const geometry_msgs::PoseWithCovarianceStamped& in,
                        bool zero_if_insane, bool count_as_jump = true);
 

@@ -46,52 +46,6 @@ TEST(MapPolicy, TrackingNeedsLocalizedAndCredible)
     EXPECT_FALSE(p.tracking(false, 0.99));
 }
 
-// 位姿稳定: 平移/旋转/残差任一超限都不稳; rmse<0 表示本帧无残差 (不计)
-TEST(MapPolicy, PoseStabilityTripsOnAnyAxis)
-{
-    MapPolicy p; p.c = baseCfg();
-    EXPECT_TRUE(p.poseStable(0.05, 0.5, 0.03));
-    EXPECT_FALSE(p.poseStable(0.11, 0.5, 0.03));
-    EXPECT_FALSE(p.poseStable(0.05, 1.5, 0.03));
-    EXPECT_FALSE(p.poseStable(0.05, 0.5, 0.07));
-    EXPECT_TRUE(p.poseStable(0.05, 0.5, -1.0)) << "无残差不应判不稳";
-
-    MapPolicyCfg no_limit = baseCfg();
-    no_limit.max_rmse = 0.0;
-    MapPolicy q; q.c = no_limit;
-    EXPECT_TRUE(q.poseStable(0.05, 0.5, 0.50)) << "max_rmse=0 表示不设限";
-}
-
-// 每帧写图门: 影子模式 / 外推帧 / 走廊 / 桥接态 都要真的挡住
-TEST(MapPolicy, CanWriteFrameGates)
-{
-    MapPolicy p; p.c = baseCfg();
-    // 正常: LOCALIZED + 0.90 + accepted + 稳 + 不走廊 + 未外推 + 非桥接
-    EXPECT_TRUE(p.canWriteFrame(true, false, false, true, true, 0.90, 0.02, 0.2, 0.03, 0, false));
-
-    EXPECT_FALSE(p.canWriteFrame(true, false, false, false, true, 0.90, 0.02, 0.2, 0.03, 0, false))
-        << "未采纳的帧不能写";
-    EXPECT_FALSE(p.canWriteFrame(true, false, false, true, true, 0.90, 0.02, 0.2, 0.03, 3, false))
-        << "外推 (coast) 帧不能写";
-    EXPECT_FALSE(p.canWriteFrame(true, false, false, true, true, 0.90, 0.02, 0.2, 0.03, 0, true))
-        << "走廊内默认禁止写图";
-    EXPECT_FALSE(p.canWriteFrame(true, false, false, true, true, 0.84, 0.02, 0.2, 0.03, 0, false))
-        << "fitness 未达 credible 不能写全局图";
-    EXPECT_FALSE(p.canWriteFrame(true, true, false, true, true, 0.99, 0.02, 0.2, 0.03, 0, false))
-        << "桥接态不写全局图 (写子图关键帧)";
-    EXPECT_FALSE(p.canWriteFrame(true, false, true, true, true, 0.99, 0.02, 0.2, 0.03, 0, false))
-        << "还拿着桥接联合目标时不能写 (自证)";
-    EXPECT_FALSE(p.canWriteFrame(true, false, false, true, true, 0.90, 0.20, 0.2, 0.03, 0, false))
-        << "位姿不稳不能写";
-
-    MapPolicyCfg shadow = baseCfg();
-    shadow.maintainer_shadow = true;
-    MapPolicy s; s.c = shadow;
-    EXPECT_FALSE(s.canWriteFrame(true, false, false, true, true, 0.99, 0.0, 0.0, 0.0, 0, false))
-        << "影子模式一票否决";
-}
-
-// 锚定判据: 有底图探测值时只认它; 没有时才退回"非桥接 + 联合 fitness"
 TEST(MapPolicy, BaseAnchoredPrefersBackgroundProbe)
 {
     MapPolicy p; p.c = baseCfg();
@@ -142,6 +96,20 @@ TEST(MapPolicy, ValidateCatchesContradictions)
     bad3.session_map_enabled = false;
     MapPolicy c3; c3.c = bad3;
     EXPECT_FALSE(c3.validate().empty()) << "开着结算却没有子图";
+}
+
+// 写图门是纯组合器: 任一子判定不过就不写
+TEST(MapPolicy, CanWriteFrameCombinesNamedInputs)
+{
+    MapPolicy p; p.c = baseCfg();
+    EXPECT_TRUE(p.canWriteFrame(true, false, 0, true, true, true, true));
+    EXPECT_FALSE(p.canWriteFrame(false, false, 0, true, true, true, true)) << "未锚定";
+    EXPECT_FALSE(p.canWriteFrame(true, true, 0, true, true, true, true)) << "影子模式";
+    EXPECT_FALSE(p.canWriteFrame(true, false, 2, true, true, true, true)) << "外推帧";
+    EXPECT_FALSE(p.canWriteFrame(true, false, 0, false, true, true, true)) << "位姿不稳";
+    EXPECT_FALSE(p.canWriteFrame(true, false, 0, true, false, true, true)) << "走廊禁写";
+    EXPECT_FALSE(p.canWriteFrame(true, false, 0, true, true, false, true)) << "divergence 超限";
+    EXPECT_FALSE(p.canWriteFrame(true, false, 0, true, true, true, false)) << "锚质量不过";
 }
 
 int main(int argc, char** argv)

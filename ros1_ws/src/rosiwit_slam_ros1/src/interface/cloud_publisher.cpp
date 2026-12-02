@@ -99,7 +99,7 @@ void Ros1SlamInterface::startPub() {
     {
         static double gate_last = 0.0;
         const double t = ros::WallTime::now().toSec();
-        if (t - gate_last >= 10.0) {
+        if (debug_publish_ && t - gate_last >= 10.0) {   // 只在 debug 打开时打 (2026-12-02 A-13)
             gate_last = t;
             std::cerr << "[overlay_gate] dbg=" << (debug_publish_ ? 1 : 0)
                       << " mode=" << static_cast<int>(mode)

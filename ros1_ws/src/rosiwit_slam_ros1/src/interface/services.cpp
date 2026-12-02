@@ -265,6 +265,36 @@ Ros1SlamInterface::MapSwitchContext Ros1SlamInterface::beginMapSwitch(
     return ctx;
 }
 
+// App 给的位姿不合法 (空/非有限) 时用最近一次实际位姿兜底 (都是 base 系)。
+// 2026-12-02 B-M2: 同图快路径也要走这个兜底, 否则空位姿仍归零。
+geometry_msgs::PoseWithCovarianceStamped Ros1SlamInterface::effectiveInitPose(
+    const geometry_msgs::PoseWithCovarianceStamped& init_pose) {
+    geometry_msgs::PoseWithCovarianceStamped eff = init_pose;
+    const auto& q = init_pose.pose.pose.orientation;
+    const double qn = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    const bool app_ok = std::isfinite(qn) && qn >= 0.5 &&
+                        std::isfinite(init_pose.pose.pose.position.x) &&
+                        std::isfinite(init_pose.pose.pose.position.y);
+    if (app_ok) return eff;
+    std::lock_guard<std::mutex> lk(last_loc_mu_);
+    const double age = ros::WallTime::now().toSec() - last_any_time_.load();
+    if (last_any_time_.load() > 0.0 && age < 120.0) {
+        eff.pose.pose.position.x = last_any_pose_.trans.x();
+        eff.pose.pose.position.y = last_any_pose_.trans.y();
+        eff.pose.pose.position.z = last_any_pose_.trans.z();
+        const Eigen::Quaterniond qq(last_any_pose_.rot);
+        eff.pose.pose.orientation.x = qq.x();
+        eff.pose.pose.orientation.y = qq.y();
+        eff.pose.pose.orientation.z = qq.z();
+        eff.pose.pose.orientation.w = qq.w();
+        std::cout << "[ros1_slam] init pose: app pose invalid -> use last pose (age "
+                  << age << " s)" << std::endl;
+    } else {
+        eff.pose.pose.orientation.w = 1.0;   // 没有缓存: 单位四元数 (让 toCoreBodyPose 走 "default_map_pose" 分支)
+    }
+    return eff;
+}
+
 bool Ros1SlamInterface::runMapLoadInline(
     const MapSwitchContext& ctx,
     const geometry_msgs::PoseWithCovarianceStamped& init_pose) {
@@ -296,34 +326,7 @@ bool Ros1SlamInterface::runMapLoadInline(
         map_switch_busy_.store(false);
         return false;
     }
-    // 2026-12-01: App 传空位姿时, 用最近一次实际位姿兜底。
-    // 否则定位从 (0,0,0) 起步, App 看到就是"位置错+方向反"。
-    geometry_msgs::PoseWithCovarianceStamped eff = init_pose;
-    {
-        const auto& q = init_pose.pose.pose.orientation;
-        const double qn = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
-        const bool app_pose_ok = std::isfinite(qn) && qn >= 0.5 &&
-                                 std::isfinite(init_pose.pose.pose.position.x) &&
-                                 std::isfinite(init_pose.pose.pose.position.y);
-        if (!app_pose_ok) {   // 2026-12-02 B-I7: NaN 位姿不能当有效 (之前 NaN 四元数 qn<0.5 为 false -> 当有效)
-
-            std::lock_guard<std::mutex> lk(last_loc_mu_);
-            const double age = ros::WallTime::now().toSec() - last_any_time_.load();
-            if (last_any_time_.load() > 0.0 && age < 120.0) {
-                eff.pose.pose.position.x = last_any_pose_.trans.x();
-                eff.pose.pose.position.y = last_any_pose_.trans.y();
-                eff.pose.pose.position.z = last_any_pose_.trans.z();
-                const Eigen::Quaterniond qq(last_any_pose_.rot);
-                eff.pose.pose.orientation.x = qq.x();
-                eff.pose.pose.orientation.y = qq.y();
-                eff.pose.pose.orientation.z = qq.z();
-                eff.pose.pose.orientation.w = qq.w();
-                std::cout << "[ros1_slam] /switch_map: no app init pose -> use last pose (age "
-                          << age << " s)" << std::endl;
-            }
-        }
-    }
-    applyInitPose(eff, true);
+    applyInitPose(effectiveInitPose(init_pose), true);
     map_switch_busy_.store(false);
     std::cout << "[ros1_slam] /switch_map: localization map ready: " << ctx.base
               << std::endl;
@@ -371,7 +374,7 @@ bool Ros1SlamInterface::handleSwitchMap(
                     setCurrentMapPath(std::string());
                     return false;   // 需要真的重载
                 }
-                applyInitPose(cmd.initial_pose, true);
+                applyInitPose(effectiveInitPose(cmd.initial_pose), true);
                 // ★同图快路径也必须同步 map_name: 否则 App 用正确名称重切同一张图时,
                 //   /slam/info 的 map_name 停留在上一次(可能错的)名称 (2026-11-26 实机:
                 //   手动切图错传 uuid 后, 再传正确名称 "1楼" 被快路径忽略)。
@@ -904,6 +907,21 @@ bool Ros1SlamInterface::doExpandMap(
     // 3) 重建核心 + 注入安装外参 + 挂旧图/初始位姿 -> 切建图 (beginExtendMap 内部)
     if (!engine_.beginExtendMap(prior, prior_grid, eff_init)) {
         err = "EXTEND_BEGIN_FAILED";
+        // 2026-12-02 B-I9: 此时核心已经被 resetCore 重建且在 idle, 不回滚就是"停在 FREE 无定位"。
+        //   prior 刚解析好直接装回去 + 回到定位模式。
+        extending_.store(false);
+        const uint64_t gen = engine_.coreGeneration();
+        if (engine_.loadLocalizationMapData(prior, gen) &&
+            engine_.setCorePipelineMode("localization", 3000)) {
+            applyInitPose(eff_init, true);
+            setModeFromConfig(SlamMode::LOCALIZATION, 2000);
+            clearRuntimeCaches();
+            std::cerr << "[ros1_slam] extend begin FAILED -> rolled back to localization ("
+                      << base << ")" << std::endl;
+        } else {
+            std::cerr << "[ros1_slam] extend begin FAILED and rollback FAILED: robot has NO localization ("
+                      << base << ")" << std::endl;
+        }
         return false;
     }
 

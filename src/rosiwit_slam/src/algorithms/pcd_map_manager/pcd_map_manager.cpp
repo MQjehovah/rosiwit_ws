@@ -68,7 +68,18 @@ PoseStamped poseInv(const PoseStamped& p) {
 }  // namespace
 
 PcdMapManager::PcdMapManager()
-    : global_map_(new CloudType()) {}
+    : global_map_(new CloudType()) {
+    m_grid_thread = std::thread(&PcdMapManager::gridWorker, this);
+}
+
+PcdMapManager::~PcdMapManager() {
+    {
+        std::lock_guard<std::mutex> lk(m_grid_mu);
+        m_grid_stop = true;
+    }
+    m_grid_cv.notify_all();
+    if (m_grid_thread.joinable()) m_grid_thread.join();
+}
 
 // 体素 key: 与 VoxelGrid 的 leaf 网格一致 (21bit x 3).
 int64_t PcdMapManager::voxelKey(float x, float y, float z, double leaf) {
@@ -885,37 +896,21 @@ void PcdMapManager::setGridTransform(const Eigen::Affine3d& T) {
     m_grid_T_ = T;
 }
 
-bool PcdMapManager::buildFinalGridLike(double resolution, GridInfo& out) {
-    std::vector<Observation> observations;
-    CloudType::Ptr global_map;
-    GridMapConfig cfg;
-    GridPostConfig post;
-    std::string gen_name;
-    double save_voxel = 0.3;
-    {
-        std::lock_guard<std::mutex> lock(m_mutex_);
-        if (!global_map_ || global_map_->empty()) return false;
-        observations = observations_;
-        global_map = global_map_;
-        cfg = grid_cfg_;
-        post = grid_post_cfg_;          // 与存图同一份后处理
-        gen_name = grid_gen_name_;
-        save_voxel = save_voxel_;
-    }
+// 锁外构建 (只用快照数据): T 非单位时把会话观测变换到地图系, 再 ray cast + 后处理 + 旧图联合 + 裁剪。
+bool PcdMapManager::buildGridLockedFree(const std::vector<Observation>& observations_in,
+                                        const GridMapConfig& cfg_in, const GridPostConfig& post,
+                                        const std::string& gen_name, double save_voxel,
+                                        const Eigen::Affine3d& T, const GridInfo& prior, bool has_prior,
+                                        GridInfo& out) const {
+    std::vector<Observation> observations = observations_in;
     auto gen = GridMapFactory::create(gen_name);
     if (!gen) gen = GridMapFactory::create("height_projection");
     if (!gen) return false;
-    cfg.resolution = resolution;
-    cfg.point_spacing = save_voxel;
-    // 2026-12-02: 扩展建图会话的点在"会话系", 而旧图栅格在"地图系"
-    // (两者差一个 initial_pose)。不变换就会出现"栅格里有两座得不到一起的墙" + scan 对不上。
-    Eigen::Affine3d T;
-    {
-        std::lock_guard<std::mutex> lock(m_mutex_);
-        T = m_grid_T_;
-    }
+    GridMapConfig cfg = cfg_in;
+    // 地面: 保持 cfg.ground_z = NaN -> fitGround() 每帧 "2% 分位先验 + 薄层 RANSAC" (ROS2 同一份代码)
+    // 没有观测就不出图 (切图空窗期从 (0,0,0) 发射线会得到全灰怪图, 2026-12-02)
+    if (observations.empty()) return false;
     if (!T.isApprox(Eigen::Affine3d::Identity(), 1e-9)) {
-        // (global_map 不变换: buildFromObservations 不吃它, 变了也是白拷 —— 2026-12-02 B-I6)
         for (auto& ob : observations) {
             if (!ob.cloud || ob.cloud->empty()) continue;
             CloudType::Ptr c(new CloudType());
@@ -926,23 +921,108 @@ bool PcdMapManager::buildFinalGridLike(double resolution, GridInfo& out) {
             ob.origin = T * ob.origin;
         }
     }
-    // 地面: 保持 cfg.ground_z = NaN -> fitGround() 每帧 "2% 分位先验 + 薄层 RANSAC",
-    // 自适应倾斜/颠簸. (2026-12-02 曾在这里强塞一个全局水平面 -> 颠簸处地面涂黑, 已撤回; ROS2 同一份代码不塞它就没问题)
-    // 2026-12-02: 没有观测就不要出图。
-    // 切图空窗期 (核心 idle + 解析大图几秒~25s) map_manager 里还是定位点云且无观测, 从 origin=(0,0,0)
-    // 向所有点发射线会得到一张以原点为中心、几乎全 unknown 的怪图 -> 用户看到"闪一下全灰"。
-    // 返回 false 让发布层保留上一帧有效栅格。
-    if (observations.empty()) return false;
     GridInfo info;
-    const bool ok = gen->buildFromObservations(observations, Eigen::Vector3d::Zero(), cfg, info);
-    if (!ok) return false;
-    post.resolution = info.resolution;
-    post.point_spacing = save_voxel;
-    applyGridPostProcess(info, post);
-    overlayPriorGrid(info);   // 扩展建图: 与旧图联合 (与存图一致)
-    cropToKnown(info);        // 画布裁到已知格子 (2026-12-01)
+    if (!gen->buildFromObservations(observations, Eigen::Vector3d::Zero(), cfg, info)) return false;
+    GridPostConfig post2 = post;
+    post2.resolution = info.resolution;
+    post2.point_spacing = save_voxel;
+    applyGridPostProcess(info, post2);
+    if (has_prior && !prior.data.empty()) {
+        GridInfo merged = info;
+        // 与 overlayPriorGrid 同义: 扩画布 + 旧图合进 unknown 格
+        rosiwit_slam::unionGrid(merged, prior);
+        info = merged;
+    }
+    cropToKnown(info);
     out = info;
     return out.width > 0 && out.height > 0;
+}
+
+bool PcdMapManager::buildFinalGridLike(double resolution, GridInfo& out) {
+    std::vector<Observation> observations;
+    GridMapConfig cfg;
+    GridPostConfig post;
+    std::string gen_name;
+    double save_voxel = 0.3;
+    Eigen::Affine3d T;
+    GridInfo prior;
+    bool has_prior = false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex_);
+        if (!global_map_ || global_map_->empty()) return false;
+        observations = observations_;
+        cfg = grid_cfg_;
+        post = grid_post_cfg_;
+        gen_name = grid_gen_name_;
+        save_voxel = save_voxel_;
+        T = m_grid_T_;
+        has_prior = m_has_prior_grid_;
+        prior = m_prior_grid_;
+    }
+    cfg.resolution = resolution;
+    cfg.point_spacing = save_voxel;
+    return buildGridLockedFree(observations, cfg, post, gen_name, save_voxel, T, prior, has_prior, out);
+}
+
+bool PcdMapManager::requestRealtimeGrid(double resolution) {
+    {
+        std::lock_guard<std::mutex> lk(m_grid_mu);
+        if (m_grid_stop) return false;
+        // 正在建的那张已经过时 -> 不重复排队, 记下最新分辨率即可
+        m_grid_pending = true;
+        m_grid_pending_res = resolution;
+    }
+    m_grid_cv.notify_one();
+    return true;
+}
+
+bool PcdMapManager::pollRealtimeGrid(GridInfo& out) {
+    std::lock_guard<std::mutex> lk(m_grid_mu);
+    if (!m_grid_result) return false;
+    out = *m_grid_result;
+    return true;
+}
+
+void PcdMapManager::gridWorker() {
+    for (;;) {
+        double res = 0.05;
+        {
+            std::unique_lock<std::mutex> lk(m_grid_mu);
+            m_grid_cv.wait(lk, [this] { return m_grid_stop || m_grid_pending; });
+            if (m_grid_stop) return;
+            m_grid_pending = false;
+            res = m_grid_pending_res;
+        }
+        std::vector<Observation> observations;
+        GridMapConfig cfg;
+        GridPostConfig post;
+        std::string gen_name;
+        double save_voxel = 0.3;
+        Eigen::Affine3d T;
+        GridInfo prior;
+        bool has_prior = false;
+        {
+            // 核心锁只在这里短暂持有 (拷观测列表 = 一堆 shared_ptr)
+            std::lock_guard<std::mutex> lock(m_mutex_);
+            if (!global_map_ || global_map_->empty()) continue;
+            observations = observations_;
+            cfg = grid_cfg_;
+            post = grid_post_cfg_;
+            gen_name = grid_gen_name_;
+            save_voxel = save_voxel_;
+            T = m_grid_T_;
+            has_prior = m_has_prior_grid_;
+            prior = m_prior_grid_;
+        }
+        cfg.resolution = res;
+        cfg.point_spacing = save_voxel;
+        GridInfo info;
+        if (!buildGridLockedFree(observations, cfg, post, gen_name, save_voxel, T, prior, has_prior, info))
+            continue;
+        auto done = std::make_shared<const GridInfo>(std::move(info));
+        std::lock_guard<std::mutex> lk(m_grid_mu);
+        m_grid_result = done;
+    }
 }
 
 bool PcdMapManager::generateGridFromCloud(const CloudType::Ptr& cloud, double resolution,

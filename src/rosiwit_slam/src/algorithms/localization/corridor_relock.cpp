@@ -141,6 +141,7 @@ CorridorRelockResult CorridorRelockWorker::process(const CorridorRelockJob& job)
     CorridorRelockResult out;
     out.fitness_now = job.fitness_now;
     out.stamp = job.stamp;
+    out.generation = job.generation;
     if (!m_matcher || !job.scan || job.scan->empty() || !job.target || job.target->empty()) {
         return out;
     }

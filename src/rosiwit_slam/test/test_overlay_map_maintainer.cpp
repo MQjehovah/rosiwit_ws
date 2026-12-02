@@ -578,6 +578,53 @@ TEST(MapVersion, GeoWeightEvidenceSeparated)
     EXPECT_FALSE(v2.anyChanged(v2)) << "同一版本号不应判为变化";
 }
 
+// 2026-12-02 审计 A-11: 体素判死后重生 -> 模型里有两个点 (旧死点 w=0, 新点活着),
+// 账本代表点是新点。落盘标注时旧点必须标 kDrop, 不能把新 w 写到旧位置上。
+TEST(OverlayMaintainerWeights, RebornVoxelDropsOldDeadGeometry)
+{
+    OverlayMapMaintainer m;
+    MaintainerConfig cfg = testCfg();
+    cfg.base_voxel_w = 100;
+    m.configure(cfg);
+    auto base = mkCloud({V3D(1.0, 0.0, 0.0)});
+    m.setBaseMap("reborn", mkModel(base));
+
+    // 把 (1,0,0) 判死: 扫到远处, 射线穿过该体素
+    const PoseStamped pose = mkPose(0.0);
+    MaintainerConfig no_insert = testCfg();
+    no_insert.base_voxel_w = 100;
+    no_insert.novel_min_cluster = 1000;
+    m.configure(no_insert);
+    auto far = mkCloud({V3D(3.0, 0.0, 0.0)});
+    const MatchResult mr = lowFitnessMatch();
+    for (int i = 0; i < 40; ++i) m.onLocalized(pose, far, mr, true);
+    const size_t dead_before = m.deadBaseVoxels()->size();
+    ASSERT_GT(dead_before, 0u) << "应先判死";
+
+    // 重生: 同体素长出新结构 (新点在同体素内的另一个位置)
+    MaintainerConfig ins = testCfg();
+    ins.base_voxel_w = 100;
+    m.configure(ins);
+    auto near = mkCloud({V3D(1.15, 0.1, 0.0)});
+    for (int i = 0; i < 3; ++i) m.onLocalized(pose, near, mr, true);
+    ASSERT_EQ(m.deadBaseVoxels()->size(), 0u) << "重生后不再判死";
+
+    // 快照 + 标注: 旧死点丢, 新点留 (且带新 w)
+    MapModelPtr snap = m.snapshotBaseModel();
+    ASSERT_TRUE(snap && snap->size() >= 2);
+    m.annotateBaseWeights(*snap);
+    IMapMaintainer::compactAnnotated(*snap);
+    int n_kept = 0;
+    for (size_t i = 0; i < snap->size(); ++i) {
+        const auto& p = snap->points->points[i];
+        if (std::fabs(p.x - 1.0f) < 1e-3f && std::fabs(p.y) < 1e-3f) {
+            ADD_FAILURE() << "旧死点 (1,0,0) 不应被写回";
+        }
+        if (std::fabs(p.x - 1.15f) < 1e-2f) { ++n_kept; EXPECT_GT(snap->meta[i].w, 0.0f); }
+    }
+    EXPECT_EQ(n_kept, 1);
+}
+
 int main(int argc, char** argv) {
     testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
@@ -796,7 +843,8 @@ TEST(OverlayMaintainerWeights, AnnotateRangeSlicesEqualOneShot)
         src->push_back(mkPt(0.01f * static_cast<float>(i % 300), 5.0f, 0.1f * static_cast<float>(i % 7), 7.0f));
     }
     src->push_back(mkPt(1.0f, 0.0f, 0.0f, 7.0f));                 // 命中体素: w=128
-    src->push_back(mkPt(1.05f, 0.05f, 0.05f, 7.0f));
+    src->push_back(mkPt(1.0f, 0.0f, 0.0f, 7.0f));   // 同体素同位置的第二个点 (2026-12-02 A-11: 账本代表点按坐标比较,
+                                                   //   同体素但坐标不同、w 又为 0 的点 = "判死后重生"的旧几何 -> 丢弃)
     src->push_back(mkPt(std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f, 7.0f));   // 丢弃
     src->push_back(mkPt(1.0f, std::numeric_limits<float>::infinity(), 0.0f, 7.0f));    // 丢弃
     src->push_back(mkPt(2.0f, 9.0f, 0.0f, 7.0f));

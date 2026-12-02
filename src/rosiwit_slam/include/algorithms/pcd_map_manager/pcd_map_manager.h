@@ -1,6 +1,8 @@
 #pragma once
 #include <string>
 #include <mutex>
+#include <thread>
+#include <condition_variable>
 #include <atomic>
 #include <memory>
 #include <unordered_map>
@@ -14,7 +16,7 @@ namespace rosiwit_slam {
 class PcdMapManager : public IMapManager {
 public:
     PcdMapManager();
-    ~PcdMapManager() override = default;
+    ~PcdMapManager() override;
 
     bool init(const std::string& config_path) override;
     bool saveMap(const std::string& name) override;
@@ -50,6 +52,11 @@ public:
     /// (dilate/close/连通域去噪) + 旧图联合。不写盘。
     bool buildFinalGridLike(double resolution, GridInfo& out) override;
     void unlockForMapping() override;
+    /// 异步实时栅格 (2026-12-02 B-I6): 构建在自己的线程上跑, 核心锁只在取快照时短暂持有。
+    ///   之前 getRealtimeGrid 在 core_mu_ 内同步跑全量 ray cast (ARM 上 200~250ms, 每秒一次),
+    ///   前端处理与此互斥 -> 位姿输出按秒卡顿。
+    bool requestRealtimeGrid(double resolution);
+    bool pollRealtimeGrid(GridInfo& out);
     void setGridTransform(const Eigen::Affine3d& T) override;
     /// 把一张已有点云灌进累加器 (载图 / 扩展建图的旧图部分)
     bool saveGridMap(const std::string& pgm_path, const std::string& yaml_path,
@@ -128,6 +135,20 @@ private:
     std::unique_ptr<IGridMapGenerator> grid_gen_;
     std::string grid_gen_name_ = "height_projection";
     GridMapConfig grid_cfg_;
+    // 异步栅格线程
+    void gridWorker();
+    bool buildGridLockedFree(const std::vector<Observation>& observations, const GridMapConfig& cfg,
+                             const GridPostConfig& post, const std::string& gen_name, double save_voxel,
+                             const Eigen::Affine3d& T, const GridInfo& prior, bool has_prior,
+                             GridInfo& out) const;
+    std::thread m_grid_thread;
+    mutable std::mutex m_grid_mu;
+    std::condition_variable m_grid_cv;
+    bool m_grid_stop = false;
+    bool m_grid_pending = false;
+    double m_grid_pending_res = 0.05;
+    std::shared_ptr<const GridInfo> m_grid_result;   // 最近一次完成的图
+    std::shared_ptr<const GridInfo> m_grid_building;   // 正在对外提供的图 (取快照旰拷贝)
     GridPostConfig grid_post_cfg_;      // 最终 PGM 的 2D 后处理管道
     Eigen::Affine3d m_grid_T_ = Eigen::Affine3d::Identity();   // 会话系 -> 地图系 (扩展建图, finalize 后置回单位)
     GridPostConfig grid_realtime_post_cfg_;

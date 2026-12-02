@@ -35,6 +35,8 @@ public:
     /// 与最终 map.pgm 完全相同的流程出一张栅格 (不写盘) -- 实时 /map 用
     virtual bool buildFinalGridLike(double /*resolution*/, GridInfo& /*out*/) { return false; }
     virtual void unlockForMapping() {}
+    virtual bool requestRealtimeGrid(double /*resolution*/) { return false; }
+    virtual bool pollRealtimeGrid(GridInfo& /*out*/) { return false; }
     /// 扩展建图: 会话系 -> 地图系 的变换 (出栅格前应用)
     virtual void setGridTransform(const Eigen::Affine3d& /*T*/) {}
     /// 扩展建图: 会话系 -> 地图系 的变换 (出栅格前应用, 否则栅格与 scan/位姿对不上)

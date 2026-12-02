@@ -1786,6 +1786,7 @@ void LocalizationPipeline::setMapImpl(const std::string& map_name) {
     }
     m_has_cached_target = false;
     resetSessionMap();
+    resetCorridorState();                  // 2026-12-02 C-M2: setMapImpl 之前没清走廊状态
     m_map_path = map_name;
     ++m_global_generation;
     // ---- 工作图 = map.overlay.pcd (底图 0.3 + overlay, points + meta[w/flags]) ----
@@ -1862,11 +1863,12 @@ void LocalizationPipeline::setMapImpl(const std::string& map_name) {
     mark("store");
     if (m_maintainer) {
         m_maintainer->setBaseEmbeddedWeights(loaded_working);
-        m_maintainer->setBaseMap(map_name, m_model);
-        GicpMatcher::clearTargetCovarianceCache();     // 换图: 目标协方差缓存按点位置索引, 位置相同不代表几何相同
         if (!loaded_working) {
-            // 首次载入: 生成工作图 = 底图降采样到 0.3 + w 初值 (meta)。
-            // 之后所有会话只加载这个 0.3 文件, 不再碰稠密的 map.pcd。
+            // 2026-12-02 审计 A-7: 先把 0.3 工作图建好再交给维护器。
+            //   原来先 setBaseMap(稠密模型) 再把管道的 m_model 换成 wm -> 两份 meta.w:
+            //   维护器的是真源 (会衰减/升格), 管道的是载入时的副本永不过期;
+            //   addPoint 的升格点只进稠密模型, m_map 看不到。
+            //   annotate 在账本还空时调用 = 全部按 base_voxel_w 演种 (m_voxel 已在 configure 里设好)。
             const double vox = m_maintainer_cfg.voxel > 0 ? m_maintainer_cfg.voxel : 0.3;
             MapModelPtr wm = m_model->downsampleVoxel(static_cast<float>(vox));
             m_maintainer->annotateBaseWeights(*wm);
@@ -1875,10 +1877,20 @@ void LocalizationPipeline::setMapImpl(const std::string& map_name) {
                       << wm->size() << " pts @ " << vox << "m, w in meta)" << std::endl;
             m_model = wm;             // 本次会话也用 0.3, 与下次加载的完全一致
             m_map = m_model->points;
-            // 兜底分块按 meta.w 过滤新结构: 换了模型必须让 provider 跟上,
-            // 否则它拿的是"map.pcd 原始点 (meta 全 0)" -> 目标被全部滤掉。
             if (m_local_map) m_local_map->setModel(map_name, m_model);
+            if (m_store) m_store->buildFromCloud(m_map);   // store 也按 0.3 重建 (原来建的是稠密图)
         }
+        m_maintainer->setBaseMap(map_name, m_model);   // 维护器与管道共享同一个模型
+        GicpMatcher::clearTargetCovarianceCache();     // 换图: 目标协方差缓存按点位置索引, 位置相同不代表几何相同
+        // commit hook 与 setMapData 一致: 升格的新结构要进 keyframe_submap 的目标 (2026-12-02 A-7)
+        m_maintainer->setCommitHook([this](const Eigen::Vector3d& pt, float w) {
+            if (m_local_map) {
+                std::lock_guard<std::mutex> lk(m_local_map_mu);
+                m_local_map->addWorldPoint(
+                    static_cast<float>(pt.x()), static_cast<float>(pt.y()),
+                    static_cast<float>(pt.z()), w);
+            }
+        });
     }
     mark("maintainer");
 
@@ -2979,6 +2991,7 @@ void LocalizationPipeline::tryApplyCorridorRelock(double now) {
     if (!m_initialized.load() || m_status.load() != LOCALIZED) return;
     CorridorRelockResult r;
     if (!m_corridor_worker->take(r)) return;
+    if (r.generation != m_global_generation.load()) return;   // 旧图的重锁结果
     if (!r.ok || !r.peak_ok) return;   // 平坦/双峰: 不猜
     const double age = now - r.stamp;
     if (!(age >= 0.0) || age > m_corridor_relock_cfg.max_age_s) return;
@@ -3018,6 +3031,7 @@ void LocalizationPipeline::tryApplyCorridorRelock(double now) {
 }
 
 void LocalizationPipeline::resetCorridorState() {
+    if (m_corridor_worker) { CorridorRelockResult stale; m_corridor_worker->take(stale); }   // 换图/绝对重锚: 清掉未消费的重锁结果
     m_corridor.reset();
     m_corridor_out = CorridorOutput{};
     m_last_corridor_submit_t = -1.0e9;
@@ -3091,6 +3105,7 @@ void LocalizationPipeline::maybeSubmitCorridorRelock(const CloudType::Ptr& scan,
     job.weak_dir = m_last_match.trans_weak_dir;
     job.fitness_now = m_last_match.fitness;
     job.stamp = now;
+    job.generation = m_global_generation.load();   // 换图后旧结果作废 (2026-12-02 C-M2)
     if (m_corridor_worker->submit(std::move(job))) {
         m_last_corridor_submit_t = now;
         m_last_corridor_submit_travel = m_corridor_out.axis_travel;
@@ -4941,13 +4956,14 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         // 入队永不阻塞, 账本跟不上时丢最旧的观测 (账本证据是累积的), 定位不再为账本耗时。
         // 2026-12-01 诊断: 现场反馈"地图强度一直没变", 把写图门逐项打出来
         // (限频 5s, 只在未写入时打), 直接看是哪一项卡住。
+        const bool insert_ok = allowMapInsert(tracking, accepted, divergence, m_maintainer_cfg);
+        const bool anchor_ok = anchorOk(res, accepted);
+        const bool wg_pass = m_policy.canWriteFrame(
+            base_anchored, m_maintainer_cfg.shadow, m_coast_count, pose_stable,
+            corridor_write_ok, insert_ok, anchor_ok);
         {
             static auto wg_last = std::chrono::steady_clock::time_point{};
             const auto wg_now = std::chrono::steady_clock::now();
-            const bool wg_pass = base_anchored && !m_maintainer_cfg.shadow &&
-                                 m_coast_count == 0 && pose_stable && corridor_write_ok &&
-                                 allowMapInsert(tracking, accepted, divergence, m_maintainer_cfg) &&
-                                 anchorOk(res, accepted);
             if (!wg_pass && (wg_last.time_since_epoch().count() == 0 ||
                              std::chrono::duration_cast<std::chrono::seconds>(wg_now - wg_last).count() >= 5)) {
                 wg_last = wg_now;
@@ -4956,8 +4972,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                           << " coast=" << m_coast_count
                           << " pose_stable=" << pose_stable
                           << " corridor_ok=" << corridor_write_ok
-                          << " insert_ok=" << allowMapInsert(tracking, accepted, divergence, m_maintainer_cfg)
-                          << " anchorOk=" << anchorOk(res, accepted)
+                          << " insert_ok=" << insert_ok
+                          << " anchorOk=" << anchor_ok
                           << " | fit=" << res.fitness
                           << " base_fit=" << m_fitness_base.load()
                           << " corr_m=" << corr_m << " corr_deg=" << corr_deg
@@ -4966,10 +4982,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                           << std::endl;
             }
         }
-        if (base_anchored && !m_maintainer_cfg.shadow &&
-            m_coast_count == 0 && pose_stable && corridor_write_ok &&
-            allowMapInsert(tracking, accepted, divergence, m_maintainer_cfg) &&
-            anchorOk(res, accepted)) {
+        // 写图门 (唯一判据, 见 MapPolicy::canWriteFrame); 与上面 [write_gate] 诊断同一个 wg_pass
+        if (wg_pass) {
             submitMapUpdate(MapUpdateWorker::Job{MapUpdateWorker::Kind::Localized, out_pose, scan_map,
                                                  m_last_match});
         }

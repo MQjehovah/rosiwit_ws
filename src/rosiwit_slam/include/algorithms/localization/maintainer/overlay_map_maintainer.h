@@ -227,6 +227,12 @@ private:
         if (!m_base_model || v.pi >= m_base_model->meta.size()) return 0.0f;
         return m_base_model->meta[v.pi].w;
     }
+    /// 账本条目的代表点是不是这个点 (比坐标, 不比下标: 外来模型的下标对不上)。
+    bool sameRepresentative(const PersistencyVoxel& v, const PointType& p) const {
+        if (!m_base_model || v.pi >= m_base_model->size()) return true;
+        const PointType& r = m_base_model->points->points[v.pi];
+        return std::fabs(r.x - p.x) < 1e-3f && std::fabs(r.y - p.y) < 1e-3f && std::fabs(r.z - p.z) < 1e-3f;
+    }
     float& wRef(PersistencyVoxel& v) {
         static thread_local float dummy = 0.0f;
         if (!m_base_model || v.pi >= m_base_model->meta.size()) return dummy;
@@ -333,6 +339,8 @@ private:
     std::shared_ptr<const DynamicVoxelSnapshot> m_dynamic_snap;
     bool m_dynamic_dirty = true;
     std::unordered_map<int64_t, uint32_t> m_dynamic_keys;   // 被 free 证据删掉的叠加层体素 -> 删除帧
+    mutable std::mutex m_mem_mu;          // 只保护 m_mem_cache (内存诊断缓存)
+    mutable std::string m_mem_cache;
     mutable std::recursive_mutex m_mu;   // 全对象递归锁 (见公开入口说明)
     uint32_t m_view_id = 1;
     PoseStamped m_view_pose;

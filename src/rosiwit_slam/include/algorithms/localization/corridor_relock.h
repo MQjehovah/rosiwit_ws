@@ -47,10 +47,12 @@ struct CorridorRelockJob {
     Eigen::Vector3d weak_dir = Eigen::Vector3d::UnitX();
     double fitness_now = 0.0;               // 提交时的匹配 fitness (参照)
     double stamp = 0.0;                     // 提交帧时间
+    uint64_t generation = 0;                // 所属地图代号 (换图后的旧结果不能用, 2026-12-02 审计 C-M2)
 };
 
 struct CorridorRelockResult {
     bool   ok = false;
+    uint64_t generation = 0;                // 来自 job
     Eigen::Matrix3d R_corr = Eigen::Matrix3d::Identity();   // world 系修正旋转
     Eigen::Vector3d t_corr = Eigen::Vector3d::Zero();       // world 系修正平移
     double offset_along = 0.0;   // 沿弱轴修正量 (m, 有符号; 诊断/合理性检查)

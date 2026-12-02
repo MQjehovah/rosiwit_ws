@@ -1071,10 +1071,17 @@ void OverlayMapMaintainer::annotateBaseWeightsRange(MapModel& model, size_t begi
         // 没带 w (外来的原图 / 未播种) -> 用 base_voxel_w 播种。
         // 已判死的体素在上面就 continue 了, 所以这里 w<=0 不可能是"判死"。
         if (!(m.w > 0.0f)) {
-            // 模型自带 w 就以它为准 (S2: meta 是真源);
-            // 没带 w (原图/外来图) 才回头问账本, 账本也没有就用 base_voxel_w。
             auto it = m_persistency.find(vk);
-            m.w = (it != m_persistency.end()) ? wOf(it->second) : w_default;
+            if (it == m_persistency.end()) {
+                m.w = w_default;                       // 账本没有: 播种
+            } else if (sameRepresentative(it->second, p)) {
+                m.w = wOf(it->second);                 // 这个点就是账本代表点: 用它的 w
+            } else {
+                // 2026-12-02 审计 A-11: 代表点是另一个点 = 这个体素"判死后重生"留下的旧几何。
+                //   之前把新 w 写到旧位置上, 新点又被降采样丢掉 -> 文件里"新权重 + 旧位置"。
+                m.flags |= VoxelMeta::kDrop;
+                continue;
+            }
         }
         const float w = m.w;
         if (!(w > 0.0f)) {
@@ -1091,9 +1098,11 @@ void OverlayMapMaintainer::annotateBaseWeightsRange(MapModel& model, size_t begi
 // 替代原 m_base_voxels 集合 (2026-11-30, -79 MB): 底图体素在账本里 from_base=true;
 // 判死的底图体素已被 applyFreeVotes erase, 但 key 仍留在 m_dead_base —— 两者都算底图。
 bool OverlayMapMaintainer::isBaseVoxel(int64_t vk) const {
+    // 2026-12-02 审计: 只看**活的**底图体素。判死的体素不算 "底图已有结构" —— 否则 collectNovel 对它直接 continue,
+    //   死体素在会话内永远不能重新提交 (addPoint 里"撤销判死"的分支不可达, 2026-12-02 审计发现)。
+    //   墙拆了又堆回来时, 新结构要能重新进图 (仍需 persist_hits 多次观测确认)。
     auto it = m_persistency.find(vk);
-    if (it != m_persistency.end() && it->second.from_base) return true;
-    return m_dead_base.count(vk) != 0;
+    return it != m_persistency.end() && it->second.from_base;
 }
 
 // 动态体素快照: 最近被 free 证据删掉的叠加层体素 (人/叉车/货箱离开后的位置)。
@@ -1204,7 +1213,13 @@ MapModelPtr OverlayMapMaintainer::snapshotBaseModelVoxel(float leaf) const {    
 // 内存归因 (诊断, 2026-11-30): 账本与索引的实际条目数 + 估算占用。// 用法: 通过 /slam/debug/loc_stats 的 "mem" 字段读出, 不需要额外通道。
 // 估算按"条目数 x 单条开销(含 unordered_map 节点与桶数组摊分)"，只求量级正确。
 std::string OverlayMapMaintainer::memStatsJson() const {
-    std::lock_guard<std::recursive_mutex> lk(m_mu);
+    // 2026-12-02 审计 A-10: 这个函数在 1Hz 诊断线程上调, 而账本单次写入持锁 30~550ms。
+    //   用 try_lock: 抢不到就报上一次的缓存 (反正只是量级判断), 不让诊断线程跟账本抢锁。
+    std::unique_lock<std::recursive_mutex> lk(m_mu, std::try_to_lock);
+    if (!lk.owns_lock()) {
+        std::lock_guard<std::mutex> ck(m_mem_mu);
+        return m_mem_cache.empty() ? std::string("{}") : m_mem_cache;
+    }
     const double MB = 1024.0 * 1024.0;
     const size_t base_pts = m_base ? m_base->size() : 0;
     size_t cell_pts = 0;
@@ -1227,10 +1242,12 @@ std::string OverlayMapMaintainer::memStatsJson() const {
        << ",\"w_decays\":" << m_w_decays.load()
        << ",\"base_pts\":" << base_pts
        << ",\"base_mb\":" << static_cast<double>(base_pts * sizeof(pcl::PointXYZ)) / MB
-       << ",\"base_full_mb\":"                   // \u82e5\u8fd8\u5728\u7528\u6574\u4efd PointXYZINormal \u5feb\u7167\u7684\u4ee3\u4ef7 (S3 \u5df2\u53bb\u6389)
+       << ",\"base_full_mb\":"                   // 若还在用整份 PointXYZINormal 快照的代价 (S3 已去掉)
        << static_cast<double>(base_pts * sizeof(PointType)) / MB
        << "}";
-    return os.str();
+    std::string out = os.str();
+    { std::lock_guard<std::mutex> ck(m_mem_mu); m_mem_cache = out; }
+    return out;
 }
 
 // 匹配目标用: 剔除 w 已降到 0 的底图点 (墙挪了/拆了 -> 射线证据判死)。
