@@ -20,15 +20,19 @@ public:
     std::string memStatsJson() const override;
     void setKeyframes(const std::vector<LocalKeyframe>& keyframes) override;
     CloudType::Ptr getLocalMap(const PoseStamped& pose) override;
+    /// 带权重版本: w 与返回点云同 index (来自 MapModel::meta)
+    CloudType::Ptr getLocalMap(const PoseStamped& pose, std::vector<float>& w) override;
     /// w-map: 提交的新结构直接进分块缓存 (当帧即可参与匹配)
     void addWorldPoint(float x, float y, float z, float w);
 
 private:
     struct Kf {
         PoseStamped pose;      // world
-        // 2026-11-29 内存: 关键帧世界系点云改用 PointXYZ (16B/点, 只存 xyz);
-        // 关键帧不需要 w, intensity 也不再被权重占用 (w 单独维护)。
+        // 2026-11-29 内存: 关键帧世界系点云用 PointXYZ (16B/点, 只存 xyz)。
+        // 2026-12-02 (w 唯一真源): w 不再塞进 intensity, 而是与 world 同 index 的
+        // 并行数组 —— 配准器按"点 + w"两条通道收, w_support 才可能非 0。
         pcl::PointCloud<pcl::PointXYZ>::Ptr world;
+        std::vector<float> w;
     };
     void buildFromMapFallback();
     void buildPoseTree();

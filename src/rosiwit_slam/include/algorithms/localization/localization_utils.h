@@ -11,6 +11,14 @@ namespace rosiwit_slam {
 /// 体素降采样
 CloudType::Ptr downsampleCloud(const CloudType::Ptr& in, double resolution);
 
+/// 体素降采样 + 并行权重 (w 与 in 同 index)。
+/// 输出点与 out_w 同 index: 每个输出点所在体素内各输入点 w 的均值。
+/// 走 pcl::VoxelGrid 的 leaf layout, 几何与 downsampleCloud 完全一致 (不多算一遍体素)。
+CloudType::Ptr downsampleCloudWithWeights(const CloudType::Ptr& in,
+                                          const std::vector<float>& w,
+                                          double resolution,
+                                          std::vector<float>& out_w);
+
 /// 过滤非有限点
 CloudType::Ptr filterFinite(const CloudType::Ptr& in);
 

@@ -109,8 +109,15 @@ private:
     CloudType::Ptr deskewScan(const LidarFrame& f, const PoseStamped& end_pose);
     bool tryBoundedRecovery(const CloudType::Ptr& scan);   // 出口重锁(有界局部重定位)
     CloudType::Ptr buildTarget(const PoseStamped& pose);
+    CloudType::Ptr buildTarget(const PoseStamped& pose, std::vector<float>* w);
     /// 锚定模式目标: 底图 crop + overlay (压制同区域旧点) —— 探测重锚/正常锚定用
     CloudType::Ptr buildAnchoredTarget(const PoseStamped& pose);   // 局部地图 + 叠加层(含压制)
+    /// 带权重版本: 同时给出与点云同 index 的 w (来自 MapModel::meta)。
+    /// w == nullptr 时不产出权重。子图/注入关键帧没有 meta 时 w 为空。
+    CloudType::Ptr buildAnchoredTarget(const PoseStamped& pose, std::vector<float>* w);
+    /// 目标 + w 交给配准器: 只有"目标已按匹配器体素分辨率降采样"时才带 w (下标才对得上)
+    void applyTargetToMatcher(IScanMatcher& m, const CloudType::Ptr& target,
+                              const std::vector<float>& w);
     /// 扫描预处理: 按给定帧末位姿去畸变 + 雷达->IMU + 高度带裁剪。
     /// 匹配用 guess 版本; 写地图必须用"匹配解 res.pose"再算一遍, 否则点云会被
     /// 转差 corr_deg 那几度, 同一面墙写两次就是两层(实车叠图根因之一)。
@@ -164,6 +171,7 @@ private:
     bool m_spare_valid = false;
     bool m_spare_joint = false;           // spare 是桥接联合目标 (底图∪子图)
     CloudType::Ptr m_spare_target;
+    std::vector<float> m_spare_target_w;  // 与 m_spare_target 同 index 的 w (可空)
     PoseStamped m_spare_center;
     uint64_t m_spare_rev = 0;
     // 当前跟踪目标是否含子图。桥接退出后到 base 目标切回来之前, 旧联合目标还在用:
@@ -532,6 +540,7 @@ private:
 
     // 局部地图缓存 (位姿小幅移动时复用, 避免每帧重建 KD-tree/体素)
     CloudType::Ptr m_cached_target;
+    std::vector<float> m_cached_target_w;   // 与 m_cached_target 同 index 的 w (可空)
     PoseStamped m_cached_target_pose;
     bool m_has_cached_target = false;
     /// setInitPose 后首帧必须通过 global.relocation_fitness；失败仍留在 INIT，

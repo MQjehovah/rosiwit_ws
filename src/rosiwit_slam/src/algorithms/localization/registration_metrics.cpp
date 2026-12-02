@@ -37,7 +37,8 @@ CoverageStats evaluateCoverage(const pcl::KdTreeFLANN<PointType>& kdtree,
                                const CloudType& scan,
                                const Eigen::Matrix4d& T,
                                double inlier_dist,
-                               int max_points) {
+                               int max_points,
+                               const std::vector<float>* target_w) {
     CoverageStats s;
     const int n = static_cast<int>(scan.size());
     if (n == 0) return s;
@@ -48,8 +49,10 @@ CoverageStats evaluateCoverage(const pcl::KdTreeFLANN<PointType>& kdtree,
     std::vector<float> sq(1);
     const Eigen::Matrix3d R = T.block<3,3>(0,0);
     const Eigen::Vector3d t = T.block<3,1>(0,3);
-    // P4: 目标点自带持久度 w (intensity), 用于加权锚定判据
+    // w 的唯一真源是 MapModel::meta: 地图侧按"点 + 并行 w 数组"送进来,
+    // 这里不再从 point.intensity 猜 (intensity 保留反射率语义)。
     const CloudType::ConstPtr tcloud = kdtree.getInputCloud();
+    const bool has_w = target_w && tcloud && target_w->size() == tcloud->size();
     double w_all = 0.0, w_in = 0.0;
     double sum = 0.0;
     int used = 0;
@@ -61,9 +64,7 @@ CoverageStats evaluateCoverage(const pcl::KdTreeFLANN<PointType>& kdtree,
         qp.y = static_cast<float>(q.y());
         qp.z = static_cast<float>(q.z());
         if (kdtree.nearestKSearch(qp, 1, idx, sq) <= 0) continue;
-        double tw = 128.0;                       // 目标点无 w 时按已确认计
-        if (tcloud && idx[0] >= 0 && static_cast<size_t>(idx[0]) < tcloud->size())
-            tw = std::max(0.0f, std::min(255.0f, tcloud->points[idx[0]].intensity));
+        const double tw = has_w ? (*target_w)[static_cast<size_t>(idx[0])] : 0.0;
         w_all += tw;
         ++used;
         if (sq[0] <= thr2) {
@@ -76,7 +77,7 @@ CoverageStats evaluateCoverage(const pcl::KdTreeFLANN<PointType>& kdtree,
     if (used > 0) {
         s.coverage = static_cast<double>(s.inliers) / used;
         if (s.inliers > 0) s.mean_dist = sum / s.inliers;
-        if (w_all > 0.0) s.w_support = w_in / w_all;   // 位姿被已确认结构支撑的比例
+        if (has_w && w_all > 0.0) s.w_support = w_in / w_all;   // 位姿被已确认结构支撑的比例
     }
     return s;
 }

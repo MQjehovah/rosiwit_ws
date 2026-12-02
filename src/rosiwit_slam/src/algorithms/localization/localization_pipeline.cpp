@@ -1512,8 +1512,9 @@ void LocalizationPipeline::targetBuildWorker() {
         auto el = [&t0]() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
         double t_crop = 0.0, t_new = 0.0, t_set = 0.0;
         // 桥接联合目标 (底图∪子图) 也在这里建, 跟踪线程只做帧边界切换 (2026-11-29)。
+        std::vector<float> target_w;
         CloudType::Ptr target = joint ? buildJointTarget(center)
-                                      : buildAnchoredTarget(center);
+                                      : buildAnchoredTarget(center, &target_w);
         t_crop = el();
         std::unique_ptr<IScanMatcher> fresh;
         const bool valid = target && !target->empty();
@@ -1524,11 +1525,7 @@ void LocalizationPipeline::targetBuildWorker() {
             // buildAnchoredTarget 的返回值 = 局部地图提供者按 local_map.voxel_resolution 降采样过的裁剪, 再经
             // 账本 filterDeadBase (只剔除)。只有 keyframe_submap 的 getLocalMap 保证降采样 (其它提供者不保证),
             // 且分辨率与配准器一致时, 才告诉配准器别再降采样一遍。
-            const bool voxelized = (m_local_map_name == "keyframe_submap" &&
-                                    m_local_map_cfg.voxel_resolution > 0.0 &&
-                                    std::fabs(m_local_map_cfg.voxel_resolution - m_matcher_cfg.voxel_resolution) < 1e-9);
-            if (voxelized) fresh->setTargetVoxelized(target);
-            else           fresh->setTarget(target);   // KD 树 + GICP 目标协方差 (耗时部分, 在这里做)
+            applyTargetToMatcher(*fresh, target, target_w);   // 点 + w 一起交 (w 可空)
             t_set = el();
         }
         const double ms = el();
@@ -1539,6 +1536,7 @@ void LocalizationPipeline::targetBuildWorker() {
         lk.lock();
         m_matcher_spare = std::move(fresh);
         m_spare_target = target;
+        m_spare_target_w = std::move(target_w);   // 与 target 同 index (可空)
         m_spare_center = center;
         // 记"建成时"的版本号 (而非请求时): 建的 70ms 里若有提交, 切换后不会立刻
         // 判过期再建一次 (目标内容已含那次提交)。
@@ -2725,20 +2723,53 @@ CloudType::Ptr LocalizationPipeline::buildJointTarget(const PoseStamped& pose) {
 }
 
 CloudType::Ptr LocalizationPipeline::buildTarget(const PoseStamped& pose) {
+    return buildTarget(pose, nullptr);
+}
+
+CloudType::Ptr LocalizationPipeline::buildTarget(const PoseStamped& pose,
+                                                 std::vector<float>* w) {
     // 走廊退化帧: 只用工作图 (底图 + 已提交的静态结构), **不把会话子图放进目标**。
     // 子图是"自己刚走过时写进去的点": 沿廊不可观测时, 它会把位姿往回对齐 (自证),
     // 表现为一直回撤。禁写 (block_map_write) 只挡了写, 挡不住读。
     const bool base_only =
         m_corridor_base_only && m_corridor.state() == CorridorState::Corridor;
-    if (!base_only && m_on_submap && m_status.load() == LOCALIZED) return buildJointTarget(pose);
-    return buildAnchoredTarget(pose);
+    if (!base_only && m_on_submap && m_status.load() == LOCALIZED) {
+        if (w) w->clear();          // 联合目标 (底图∪子图) 目前没有 w 通道
+        return buildJointTarget(pose);
+    }
+    return buildAnchoredTarget(pose, w);
+}
+
+void LocalizationPipeline::applyTargetToMatcher(IScanMatcher& m, const CloudType::Ptr& target,
+                                                const std::vector<float>& w) {
+    // buildAnchoredTarget 的返回值 = 局部地图提供者按 local_map.voxel_resolution 降采样过的裁剪,
+    // 再经账本 filterDeadBase (只剔除)。只有 keyframe_submap 的 getLocalMap 保证降采样
+    // (其它提供者不保证), 且分辨率与配准器一致时, 才告诉配准器别再降采样一遍 —— 也只有
+    // 这种情况下 w 与点同 index, 才能一起交给配准器。
+    const bool voxelized = (m_local_map_name == "keyframe_submap" &&
+                            m_local_map_cfg.voxel_resolution > 0.0 &&
+                            std::fabs(m_local_map_cfg.voxel_resolution -
+                                      m_matcher_cfg.voxel_resolution) < 1e-9);
+    if (voxelized && target && w.size() == target->size())
+        m.setTargetVoxelized(target, w);
+    else if (voxelized)
+        m.setTargetVoxelized(target);
+    else
+        m.setTarget(target);
 }
 
 CloudType::Ptr LocalizationPipeline::buildAnchoredTarget(const PoseStamped& pose) {
+    return buildAnchoredTarget(pose, nullptr);
+}
+
+CloudType::Ptr LocalizationPipeline::buildAnchoredTarget(const PoseStamped& pose,
+                                                         std::vector<float>* w) {
     CloudType::Ptr target;
+    std::vector<float> target_w;
     {
         std::lock_guard<std::mutex> lk(m_local_map_mu);
-        target = m_local_map->getLocalMap(pose);
+        if (w) target = m_local_map->getLocalMap(pose, target_w);
+        else   target = m_local_map->getLocalMap(pose);
     }
     // [LocProbe] 诊断: 局部地图到底取到多少点 (NO Effective Points 排查)
     {
@@ -2752,7 +2783,16 @@ CloudType::Ptr LocalizationPipeline::buildAnchoredTarget(const PoseStamped& pose
     if (m_maintainer) {
         // 统一工作图: 剔除 w 已降到 0 的底图点 (墙挪了/拆了, 射线证据判死)。
         const size_t pre = target ? target->size() : 0;
-        target = m_maintainer->filterDeadBase(target);
+        if (w && !target_w.empty() && target_w.size() == pre) {
+            // 带权重时: 点与 w 必须同步剔除, 否则下标错位 -> w_support 算到别的点上
+            auto snap = m_maintainer->deadBaseSnapshot();
+            const double vox = m_maintainer->voxelSize();
+            if (snap && !snap->empty() && vox > 0.0)
+                IMapMaintainer::filterDeadBaseWithW(*snap, target, target_w, vox);
+        } else {
+            target = m_maintainer->filterDeadBase(target);
+            target_w.clear();
+        }
         // [TargetBuild] 每次建目标都打 (目标按 cache_move 重建半径滚动, 行驶中约 20s 一次):
         //   这份裁剪里有多少点因账本判死而被剔除 —— "账本是否在侵蚀底图"在匹配目标上的直接度量
         //   (tools/drive_report.py)。上面的 [LocProbe] 是每 50 次采样一条的裁剪点数, 不能和之后
@@ -2766,6 +2806,11 @@ CloudType::Ptr LocalizationPipeline::buildAnchoredTarget(const PoseStamped& pose
     // 不再有独立的 overlay 增量层 —— 新结构提交时直接进工作图云 (见
     // maintainer addPoint 的 commit sink), 配准锚定按 w 加权 (anchorOk 的
     // static_support 判据 + [quality] sup= 字段)。
+    // 2026-12-02: w 走并行数组 (与点同 index), 不占用 intensity。
+    if (w) {
+        if (target && target_w.size() == target->size()) *w = std::move(target_w);
+        else w->clear();
+    }
     return target;
 }
 
@@ -3868,6 +3913,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             if (m_spare_joint == m_on_submap && !(base_only && m_spare_joint)) {
                 m_matcher.swap(m_matcher_spare);
                 m_cached_target = m_spare_target;
+                m_cached_target_w = std::move(m_spare_target_w);
                 m_cached_target_pose = m_spare_center;
                 m_cached_target_rev = m_spare_rev;
                 m_has_cached_target = m_spare_valid;
@@ -3914,7 +3960,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             }
         }
         if (!m_matcher->usesStore() && rebuild_target) {
-            CloudType::Ptr target = buildTarget(target_center);
+            std::vector<float> target_w;
+            CloudType::Ptr target = buildTarget(target_center, &target_w);
             // **逸出保护 (fail fast)**: 局部地图为空 => 猜测位姿已经在图外(或该处无关键帧)。
             // 以前会拿空目标去匹配: 空 KD-tree 报错、ok=0、然后运动先验继续积分 ->
             // 位姿越漂越远(实机漂到 -96m), 从此永远匹配不上, 界面上角标彻底冻结。
@@ -3947,12 +3994,13 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 return;      // 本次判定为未定位, 让上层报"丢失"而不是静默
             }
             m_cached_target = target;
+            m_cached_target_w = std::move(target_w);
             m_cached_target_pose = target_center;
             m_cached_target_rev = m_maintainer ? m_maintainer->revision() : 0;
             m_has_cached_target = true;
             m_cached_target_joint =
                 base_only ? false : (m_on_submap && m_status.load() == LOCALIZED);
-            m_matcher->setTarget(target);
+            applyTargetToMatcher(*m_matcher, target, m_cached_target_w);
         }
         {
             bool bg_build = false;

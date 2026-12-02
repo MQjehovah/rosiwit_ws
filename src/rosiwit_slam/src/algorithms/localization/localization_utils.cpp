@@ -20,8 +20,53 @@ CloudType::Ptr downsampleCloud(const CloudType::Ptr& in, double resolution) {
     return out;
 }
 
-CloudType::Ptr filterFinite(const CloudType::Ptr& in) {
+CloudType::Ptr downsampleCloudWithWeights(const CloudType::Ptr& in,
+                                          const std::vector<float>& w,
+                                          double resolution,
+                                          std::vector<float>& out_w) {
     CloudType::Ptr out(new CloudType());
+    out_w.clear();
+    if (!in || in->empty()) return out;
+    if (w.size() != in->size()) {          // 权重对不上: 退化成普通降采样 (不猜)
+        return downsampleCloud(in, resolution);
+    }
+    if (resolution <= 0.0) { *out = *in; out_w = w; return out; }
+
+    pcl::VoxelGrid<PointType> vg;
+    vg.setInputCloud(in);
+    vg.setLeafSize(static_cast<float>(resolution), static_cast<float>(resolution),
+                   static_cast<float>(resolution));
+    vg.setSaveLeafLayout(true);
+    vg.filter(*out);
+
+    // leaf layout: 以"体素线性下标"索引, 值是输出点下标 (空体素 = -1)。
+    // 用 VoxelGrid 自己的 min_b/divb_mul 复算每个输入点的体素下标, 就能把 w 聚到
+    // 对应的输出点上 —— 几何仍是 PCL 算的, 不改变目标点位置。
+    const auto layout = vg.getLeafLayout();
+    const Eigen::Vector3i minb = vg.getMinBoxCoordinates();
+    const Eigen::Vector3i mul = vg.getDivisionMultiplier();
+    const double inv = 1.0 / resolution;
+    out_w.assign(out->size(), 0.0f);
+    std::vector<float> cnt(out->size(), 0.0f);
+    for (size_t i = 0; i < in->size(); ++i) {
+        const auto& p = in->points[i];
+        const int i0 = static_cast<int>(std::floor(p.x * inv)) - minb[0];
+        const int i1 = static_cast<int>(std::floor(p.y * inv)) - minb[1];
+        const int i2 = static_cast<int>(std::floor(p.z * inv)) - minb[2];
+        const int64_t k = static_cast<int64_t>(i0) * mul[0] + static_cast<int64_t>(i1) * mul[1] +
+                          static_cast<int64_t>(i2) * mul[2];
+        if (k < 0 || k >= static_cast<int64_t>(layout.size())) continue;
+        const int oi = layout[static_cast<size_t>(k)];
+        if (oi < 0 || static_cast<size_t>(oi) >= out_w.size()) continue;
+        out_w[static_cast<size_t>(oi)] += w[i];
+        cnt[static_cast<size_t>(oi)] += 1.0f;
+    }
+    for (size_t i = 0; i < out_w.size(); ++i)
+        if (cnt[i] > 0.0f) out_w[i] /= cnt[i];
+    return out;
+}
+
+CloudType::Ptr filterFinite(const CloudType::Ptr& in) {    CloudType::Ptr out(new CloudType());
     if (!in) return out;
     out->reserve(in->size());
     for (const auto& p : in->points) {

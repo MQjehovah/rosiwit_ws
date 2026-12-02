@@ -18,16 +18,21 @@ struct CoverageStats {
     // w_support = Σ(内点落点的 w)/Σ(可见点的 w) —— 位姿被"已确认结构(w>=128)"
     // 支撑的比例: 高 w 几何反复确认过, 残差可信; 低 w (新提交/瞬态) 拉扯位姿的
     // 权重低。配准解的锚定质量用它判定, 而不只是内点个数。
-    double w_support = 0.0;
+    // `w_support` (2026-12-02 起) 只从**并行权重数组**算, 不再借用 intensity:
+    // w 的唯一真源是 MapModel::meta[i].w, 由地图侧沿"点 + w"两条通道送到配准器。
+    // 没传权重时保持 -1 = "未填" (锚定判据跳过), 而不是 0 (会把写图门永久卡死)。
+    double w_support = -1.0;
     int    inl128 = 0;        // 内点中落在 w>=128 (高可信) 体素上的个数
 };
 
 /// 将 scan 按 T 变换后, 统计到 target 的 1-NN 覆盖率.
+/// target_w: 与 kdtree 输入点云**同 index** 的权重 (可空; 空=不计算 w_support).
 CoverageStats evaluateCoverage(const pcl::KdTreeFLANN<PointType>& kdtree,
                                const CloudType& scan,
                                const Eigen::Matrix4d& T,
                                double inlier_dist,
-                               int max_points = 3000);
+                               int max_points = 3000,
+                               const std::vector<float>* target_w = nullptr);
 
 /// 点到面平均残差(m): 对每个源点取 5-NN 拟合局部平面, 返回平均 |n·(p-c)|.
 /// 点数不足返回 -1.

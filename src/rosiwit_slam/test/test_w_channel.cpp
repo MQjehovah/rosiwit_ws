@@ -1,0 +1,170 @@
+// test/test_w_channel.cpp
+//
+// w 唯一真源 (2026-12-02): w 从 MapModel::meta[i].w 出发, 经"点云 + 并行 w 数组"
+// 两条通道进入配准目标, 由 evaluateCoverage 算出 w_support —— **不再借用 intensity**。
+// 这条链路以前断开在局部地图: 目标点云的 intensity 是反射率(多为 0), 配准器却按
+// intensity 取 w -> w_support 恒 0 -> anchorOk 永不过 -> 写图死锁 (2026-11-29 实机)。
+//
+// 覆盖:
+//   1. KeyframeSubmapProvider::getLocalMap(pose, w): w 与点同 index, intensity 保持反射率
+//   2. downsampleCloudWithWeights: 降采样后 w 仍与输出点同 index (体素内均值)
+//   3. IMapMaintainer::filterDeadBaseWithW: 判死点剔除时 w 同步剔除
+//   4. evaluateCoverage: 传 w 才算 w_support; 不传保持 -1 (未填, 锚定判据跳过)
+//   5. frameHardUnhealthy: 弱观测 (低覆盖率但被接收判据认可) 不算丢定位
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <memory>
+#include <vector>
+
+#include <pcl/kdtree/kdtree_flann.h>
+
+#include "algorithms/localization/localization_health.h"
+#include "algorithms/localization/localization_utils.h"
+#include "algorithms/localization/local_map/keyframe_submap_provider.h"
+#include "algorithms/localization/registration_metrics.h"
+#include "slam_core/i_map_maintainer.h"
+#include "slam_core/map_model.h"
+
+using namespace rosiwit_slam;
+
+namespace {
+
+PointType mkPt(float x, float y, float z = 0.5f) {
+    PointType p;
+    p.x = x;
+    p.y = y;
+    p.z = z;
+    return p;   // intensity 默认 0 = 反射率 (不是 w)
+}
+
+PoseStamped mkPose(double x, double y) {
+    PoseStamped p;
+    p.trans = V3D(x, y, 0.0);
+    p.rot = M3D::Identity();
+    return p;
+}
+
+}  // namespace
+
+// ---- 1. 关键帧子图: w 走并行数组, 不占 intensity ----
+TEST(WChannel, KeyframeSubmapCarriesParallelW) {
+    CloudType::Ptr map(new CloudType());
+    map->push_back(mkPt(0.0f, 0.0f));
+    map->push_back(mkPt(0.2f, 0.0f));
+    map->push_back(mkPt(0.4f, 0.0f));
+    map->push_back(mkPt(0.6f, 0.0f));
+    auto model = std::make_shared<MapModel>(map);
+    model->syncMeta();
+    model->meta[0].w = 128.0f;
+    model->meta[1].w = 8.0f;     // 未确认 -> 不进目标
+    model->meta[2].w = 200.0f;
+    model->meta[3].w = 128.0f;
+
+    KeyframeSubmapProvider provider;
+    LocalMapConfig cfg;
+    cfg.voxel_resolution = 0.0;   // 关降采样, 便于逐点断言
+    cfg.radius = 60.0;
+    cfg.max_keyframes = 5;
+    cfg.cell_size = 10.0;
+    provider.configure(cfg);
+    provider.setModel("", model);
+
+    std::vector<float> w;
+    auto local = provider.getLocalMap(mkPose(0.0, 0.0), w);
+    ASSERT_GT(local->size(), 0u);
+    ASSERT_EQ(w.size(), local->size());
+    // intensity 仍是反射率 (这里就是 0)
+    for (const auto& p : local->points) EXPECT_FLOAT_EQ(p.intensity, 0.0f);
+    // w 与点一一对应; 未确认点已被过滤
+    for (size_t i = 0; i < local->size(); ++i) {
+        EXPECT_NE(w[i], 8.0f);
+        EXPECT_TRUE(w[i] == 128.0f || w[i] == 200.0f);
+    }
+}
+
+// ---- 2. 降采样: 几何与 w 同步 (体素内均值) ----
+TEST(WChannel, DownsampleKeepsWAlignedPerVoxel) {
+    CloudType::Ptr in(new CloudType());
+    in->push_back(mkPt(0.01f, 0.01f, 0.01f));
+    in->push_back(mkPt(0.02f, 0.02f, 0.02f));
+    in->push_back(mkPt(0.51f, 0.51f, 0.51f));
+    std::vector<float> w{100.0f, 200.0f, 40.0f};
+    std::vector<float> out_w;
+    CloudType::Ptr out = downsampleCloudWithWeights(in, w, 0.2, out_w);
+    ASSERT_EQ(out->size(), 2u);
+    ASSERT_EQ(out_w.size(), out->size());
+    float a = out_w[0], b = out_w[1];
+    if (a > b) std::swap(a, b);
+    EXPECT_NEAR(a, 40.0f, 1e-3f);
+    EXPECT_NEAR(b, 150.0f, 1e-3f);   // (100+200)/2
+}
+
+// ---- 3. 判死剔除: 点与 w 同步剔除, 不错位 ----
+TEST(WChannel, DeadBaseFilterKeepsWAligned) {
+    CloudType::Ptr c(new CloudType());
+    c->push_back(mkPt(0.1f, 0.0f));   // 体素 (0,0,1) @0.3m -> 判死
+    c->push_back(mkPt(5.0f, 0.0f));   // 保留
+    std::vector<float> w{10.0f, 20.0f};
+    IMapMaintainer::DeadSet dead;
+    dead.insert(IMapMaintainer::voxelKeyOf(0, 0, 1));
+    IMapMaintainer::filterDeadBaseWithW(dead, c, w, 0.3);
+    ASSERT_EQ(c->size(), 1u);
+    ASSERT_EQ(w.size(), 1u);
+    EXPECT_FLOAT_EQ(w[0], 20.0f);     // 权重跟着它自己的点走
+    EXPECT_NEAR(c->points[0].x, 5.0f, 1e-4f);
+}
+
+// ---- 4. w_support: 只认并行 w; intensity 不再参与 ----
+TEST(WChannel, CoverageUsesParallelW) {
+    CloudType::Ptr target(new CloudType());
+    {
+        PointType p = mkPt(0.0f, 0.0f);
+        p.intensity = 255.0f;            // 故意把反射率写成 255
+        target->push_back(p);
+        target->push_back(mkPt(10.0f, 0.0f));
+    }
+    pcl::KdTreeFLANN<PointType> kd;
+    kd.setInputCloud(target);
+
+    CloudType::Ptr scan(new CloudType());
+    scan->push_back(mkPt(0.0f, 0.0f));   // 配上 (w=128)
+    scan->push_back(mkPt(10.0f, 5.0f));  // 配不上 (最近点 w=128)
+    std::vector<float> w{128.0f, 128.0f};
+    const Eigen::Matrix4d T = Eigen::Matrix4d::Identity();
+
+    const CoverageStats with_w = evaluateCoverage(kd, *scan, T, 0.5, 3000, &w);
+    EXPECT_NEAR(with_w.coverage, 0.5, 1e-6);
+    EXPECT_NEAR(with_w.w_support, 0.5, 1e-6);   // 128 / (128+128)
+
+    // 不传 w: 未填 (-1), 而不是按 intensity(=255) 猜出 1.0
+    const CoverageStats no_w = evaluateCoverage(kd, *scan, T, 0.5, 3000, nullptr);
+    EXPECT_NEAR(no_w.coverage, 0.5, 1e-6);
+    EXPECT_LT(no_w.w_support, 0.0);
+}
+
+// ---- 5. 弱观测 != 丢定位 ----
+TEST(WChannel, WeakCoverageAcceptedIsNotLost) {
+    FrameHealthInput h;
+    h.converged = true;
+    h.fitness = 0.42;      // 2026-12-02 15:45 实机: 底图稀疏段
+    h.accepted = true;     // mode=1 残差+一致性仲裁通过
+    h.inliers = 812;       // 够 min_inliers_full_score
+    EXPECT_FALSE(frameHardUnhealthy(h, 0.60, 150));
+
+    h.accepted = false;    // 没被接受 -> 仍是"没有可用证据"
+    EXPECT_TRUE(frameHardUnhealthy(h, 0.60, 150));
+
+    h.accepted = true;
+    h.inliers = 40;        // 未建图区: 只配上几十个点 -> 不算证据
+    EXPECT_TRUE(frameHardUnhealthy(h, 0.60, 150));
+
+    h.inliers = 900;
+    h.fitness = 0.90;      // 覆盖率够 -> 不归"覆盖率不健康"
+    h.accepted = false;
+    EXPECT_FALSE(frameHardUnhealthy(h, 0.60, 150));
+
+    h.converged = false;   // 没收敛 -> 硬不健康
+    EXPECT_TRUE(frameHardUnhealthy(h, 0.60, 150));
+}

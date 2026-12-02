@@ -51,14 +51,31 @@ void GicpMatcher::setTargetVoxelized(const CloudType::Ptr& target) {
     setTargetImpl(target, m_cfg.voxel_resolution > 0.0);
 }
 
-void GicpMatcher::setTargetImpl(const CloudType::Ptr& target, bool voxelized) {
+void GicpMatcher::setTarget(const CloudType::Ptr& target, const std::vector<float>& w) {
+    // 非 voxelized 路径还会再降采样一次, 点下标对不上 -> 权重只能丢弃。
+    // 只有"配准器不降采样"(voxel_resolution<=0) 时, 传进来的目标与权重才同 index。
+    if (m_cfg.voxel_resolution <= 0.0) setTargetImpl(target, true, &w);
+    else                               setTargetImpl(target, false, nullptr);
+}
+
+void GicpMatcher::setTargetVoxelized(const CloudType::Ptr& target,
+                                     const std::vector<float>& w) {
+    setTargetImpl(target, true, &w);
+}
+
+void GicpMatcher::setTargetImpl(const CloudType::Ptr& target, bool voxelized,
+                                const std::vector<float>* w) {
     // 调用方声明目标已按同一分辨率体素化 -> 不再跑一遍 VoxelGrid (每次建目标省 ~30ms);
     // 已经是每体素一个点的云再降采样结果不变, 只省时间。
     m_target = voxelized ? target : downsampleCloud(target, m_cfg.voxel_resolution);
     if (!m_target) m_target.reset(new CloudType());
+    // w 与点同 index 才收 (voxelized 才能保证); 否则清空 = w_support 未填 (-1)。
+    if (voxelized && w && w->size() == m_target->size()) m_target_w = *w;
+    else                                                 m_target_w.clear();
     // 退化目标守卫: 点数过少时 GICP 协方差估计无意义且会段错误, 置空让 match() 走拒绝分支
     if (m_target->size() < static_cast<size_t>(std::max(1, m_cfg.min_match_points)))
         m_target->clear();
+    if (m_target_w.size() != m_target->size()) m_target_w.clear();   // 目标被清空/截断时权重同步作废
     if (!m_target->empty()) m_kdtree.setInputCloud(m_target);
     // 目标的全部预处理在 setTarget 里做完 (谁调 setTarget 谁付钱): 上面的 KD 树 + 这里交给 GICP
     // (PCL 的目标树 + 目标协方差, 9 万点约 200ms)。之前 setInputTarget 推迟到第一次 align 才调,
@@ -182,7 +199,8 @@ bool GicpMatcher::match(const CloudType::Ptr& scan, const PoseStamped& guess,
         if (c2.allFinite() && c2(0, 0) > 0.0 && c2(1, 1) > 0.0) out.tilt_cov = c2;
     }
     const auto t2 = std::chrono::steady_clock::now();
-    const CoverageStats cs = evaluateCoverage(m_kdtree, *src, T, m_cfg.inlier_dist);
+    const CoverageStats cs = evaluateCoverage(m_kdtree, *src, T, m_cfg.inlier_dist, 3000,
+                                              m_target_w.empty() ? nullptr : &m_target_w);
     ms_eval = ms_since(t2);
     out.ms_eval = ms_eval;
     out.fitness = cs.coverage;

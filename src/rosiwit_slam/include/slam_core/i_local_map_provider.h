@@ -33,6 +33,12 @@ public:
 
     /// 返回位姿附近的局部地图
     virtual CloudType::Ptr getLocalMap(const PoseStamped& pose) = 0;
+    /// 带权重版本: w 与返回点云**同 index** (w 的唯一真源是 MapModel::meta)。
+    /// 默认实现不提供 w (返回空), 此时 w_support 保持未填 (-1), 锚定判据跳过。
+    virtual CloudType::Ptr getLocalMap(const PoseStamped& pose, std::vector<float>& w) {
+        w.clear();
+        return getLocalMap(pose);
+    }
     /// 注入点云存储 (radius_submap 等实现直接按半径查询, 不再自己拷贝一份全图)
     virtual void setStore(IMapStore* /*store*/) {}
     /// w-map: 提交的新结构直接进分块缓存 (当帧参与匹配; 默认无操作)

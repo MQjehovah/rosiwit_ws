@@ -27,6 +27,16 @@ public:
     /// (每个体素至多一个点), 配准器可以省掉自己的降采样。默认忽略声明 (= setTarget)。
     virtual void setTargetVoxelized(const CloudType::Ptr& target) { setTarget(target); }
 
+    /// 带权重的目标: w 与 target **同 index**, 来自地图模型 meta (w 的唯一真源)。
+    /// 不支持权重的匹配器默认丢弃 w (w_support 保持 -1 = 未填, 锚定判据跳过)。
+    virtual void setTarget(const CloudType::Ptr& target, const std::vector<float>& /*w*/) {
+        setTarget(target);
+    }
+    virtual void setTargetVoxelized(const CloudType::Ptr& target,
+                                    const std::vector<float>& w) {
+        setTarget(target, w);
+    }
+
     /// 设置统一存储底座 (可选): 支持时匹配器直接从 store 取近邻/统计, 与存储解耦
     virtual void setStore(IMapStore* /*store*/) {}
     virtual bool usesStore() const { return false; }

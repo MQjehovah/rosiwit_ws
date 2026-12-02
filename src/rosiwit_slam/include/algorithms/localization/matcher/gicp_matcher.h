@@ -23,6 +23,11 @@ public:
     void configure(const ScanMatcherConfig& cfg) override;
     void setTarget(const CloudType::Ptr& target) override;
     void setTargetVoxelized(const CloudType::Ptr& target) override;
+    /// 带权重的目标 (w 与 target 同 index; w 的唯一真源是 MapModel::meta)。
+    /// 只有"目标已按同一体素降采样"时才收 —— 否则降采样会打乱下标, 权重宁可不填。
+    void setTarget(const CloudType::Ptr& target, const std::vector<float>& w) override;
+    void setTargetVoxelized(const CloudType::Ptr& target,
+                            const std::vector<float>& w) override;
 
     // 目标协方差复用缓存 (进程内, 按点位置; 见 ScanMatcherConfig::target_cov_reuse)
     static void setTargetCovReuseEnabled(bool on);
@@ -33,7 +38,8 @@ public:
     double evaluateResidual(const CloudType::Ptr& scan, const PoseStamped& pose) override;
 
 protected:
-    void setTargetImpl(const CloudType::Ptr& target, bool voxelized);
+    void setTargetImpl(const CloudType::Ptr& target, bool voxelized,
+                       const std::vector<float>* w = nullptr);
     /// 求解核心: 从 guess_T 出发把 src 对齐到 m_target。返回 false = 未收敛/失败。
     /// GicpMatcher 用 GICP 引擎; LioMatcher 覆写为 iEKF 点到面。评分在 match() 中共用。
     virtual bool align(const CloudType::Ptr& src, const Eigen::Matrix4d& guess_T,
@@ -42,6 +48,8 @@ protected:
     std::string m_name;
     ScanMatcherConfig m_cfg;
     CloudType::Ptr m_target;
+    /// 与 m_target 同 index 的权重 (空 = 未提供; 此时 w_support 保持 -1)
+    std::vector<float> m_target_w;
     pcl::KdTreeFLANN<PointType> m_kdtree;
     std::unique_ptr<pcl::Registration<PointType, PointType>> m_gicp;
     // 引擎是 fast_gicp 系 (FastGICP / FastVGICP, 都派生自 LsqRegistration) 时指向它, 否则为空:

@@ -4,6 +4,7 @@
 #include <vector>
 #include <cstdint>
 #include <cstddef>
+#include <cmath>
 #include <memory>
 #include <unordered_set>
 #include "slam_core/localization_stage_types.h"
@@ -30,6 +31,40 @@ public:
     /// 判死体素集的写时复制快照 (不变内容, 任何线程可读)。fitness_base 后台探测用它
     /// 过滤底图点, 避免在后台任务里访问维护器对象。
     virtual std::shared_ptr<const DeadSet> deadBaseSnapshot() const { return nullptr; }
+
+    /// 判死体素的边长 (m); 0 = 未启用
+    virtual double voxelSize() const { return 0.0; }
+
+    /// 判死体素 key (与实现内部编码一致, 21 bit/轴)
+    static int64_t voxelKeyOf(int cx, int cy, int cz) {
+        const int64_t ox = static_cast<int64_t>(cx) & 0x1FFFFF;
+        const int64_t oy = static_cast<int64_t>(cy) & 0x1FFFFF;
+        const int64_t oz = static_cast<int64_t>(cz) & 0x1FFFFF;
+        return (ox << 42) | (oy << 21) | oz;
+    }
+
+    /// 剔除判死体素的点, 并**按同一 index 同步剔除并行权重** w —— 点云与 w 必须
+    /// 成对移动, 否则 w 与点错位 (2026-12-02 w 唯一真源)。
+    static void filterDeadBaseWithW(const DeadSet& snap, CloudType::Ptr& cloud,
+                                    std::vector<float>& w, double voxel) {
+        if (!cloud || cloud->empty() || snap.empty() || voxel <= 0.0) return;
+        if (w.size() != cloud->size()) { w.clear(); return; }   // 对不上: 宁可不给 w
+        CloudType::Ptr kept(new CloudType());
+        std::vector<float> kept_w;
+        kept->reserve(cloud->size());
+        kept_w.reserve(w.size());
+        for (size_t i = 0; i < cloud->size(); ++i) {
+            const auto& p = cloud->points[i];
+            const int64_t vk = voxelKeyOf(static_cast<int>(std::floor(p.x / voxel)),
+                                          static_cast<int>(std::floor(p.y / voxel)),
+                                          static_cast<int>(std::floor(p.z / voxel)));
+            if (snap.count(vk)) continue;
+            kept->push_back(p);
+            kept_w.push_back(w[i]);
+        }
+        cloud = kept;
+        w.swap(kept_w);
+    }
 
     /// 动态体素快照 (写时复制): 只看叠加层里"连续被 free 证据穿过"的体素,
     /// 供匹配前剔除人/叉车等移动物。空/未启用时返回 nullptr。
