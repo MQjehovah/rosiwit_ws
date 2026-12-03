@@ -32,6 +32,9 @@ struct GridMapConfig {
     // 多帧证据计数 (occupancy_logodds 策略): 命中次数达标判占据, 未命中达标判自由
     int    min_hits = 2;                   // 占据所需最少命中次数(独立帧)
     int    min_misses = 2;                 // 自由所需最少未命中次数
+    // 2026-12-03: 同帧遮挡截断 — 按距离排序, 射线经过本帧更近的命中格就丢弃该点.
+    // 不锈钢/玻璃墙的多径鬼影落在墙后, 2D 射线必经墙面 -> 在这里被截断.
+    bool   occlusion_filter = true;
     int    mark_radius = 0;                // 命中端点厚化半径(格), 补掠射缝隙(0=关闭)
     int    min_component_cells = 30;      // 去噪: 小于该格数的占据连通域按噪点剔除(0/1=关闭)
     int    close_radius = 1;              // 形态学闭运算半径(格): 填补墙体筛孔/缝隙(0=关闭)

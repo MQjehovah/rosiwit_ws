@@ -64,6 +64,25 @@ void traceFree(std::vector<int8_t>& data,
     }
 }
 
+// 2026-12-03: 从 origin 到 (c1,r1) 的 2D 射线, 是否经过本帧已命中格 (不含起点/终点).
+// 用于截断不锈钢/玻璃墙后的多径鬼影: 它的射线一定先穿过更近的真实墙面.
+bool rayBlockedByFrame(const std::vector<uint8_t>& fh, int w, int h,
+                       int c0, int r0, int c1, int r1) {
+    int dx = std::abs(c1 - c0);
+    int dy = -std::abs(r1 - r0);
+    int sx = (c0 < c1) ? 1 : -1;
+    int sy = (r0 < r1) ? 1 : -1;
+    int err = dx + dy;
+    while (c0 != c1 || r0 != r1) {
+        const int e2 = 2 * err;
+        if (e2 >= dy) { err += dy; c0 += sx; }
+        if (e2 <= dx) { err += dx; r0 += sy; }
+        if (c0 == c1 && r0 == r1) break;   // 终点不算遮挡
+        if (c0 >= 0 && c0 < w && r0 >= 0 && r0 < h && fh[r0 * w + c0]) return true;
+    }
+    return false;
+}
+
 } // namespace
 
 bool RayCastingGridMap::build(const CloudType::Ptr& cloud,
@@ -189,6 +208,9 @@ bool RayCastingGridMap::buildFromObservations(const std::vector<Observation>& ob
     std::vector<uint16_t> hits(static_cast<size_t>(width) * height, 0);
     std::vector<int32_t> miss_stamp(static_cast<size_t>(width) * height, -1);
     std::vector<int32_t> hit_stamp(static_cast<size_t>(width) * height, -1);
+    // 2026-12-03: 同帧遮挡截断用的"本帧已命中格" (每帧清空)
+    std::vector<uint8_t> frame_hit(static_cast<size_t>(width) * height, 0);
+    std::vector<size_t> order;
     const int need_misses = std::max(1, cfg.min_misses);
     const double max_range2 = (cfg.max_range > 0.0) ? cfg.max_range * cfg.max_range : -1.0;
     int occupied_cells = 0;
@@ -202,13 +224,30 @@ bool RayCastingGridMap::buildFromObservations(const std::vector<Observation>& ob
         if (oc >= 0 && oc < width && orow >= 0 && orow < height) {
             data[cellIndex(oc, orow, width)] = 0;   // 原点格必为 free
         }
-        for (const auto& pt : scans[i]->points) {
+        const auto& pts = scans[i]->points;
+        order.resize(pts.size());
+        for (size_t k = 0; k < pts.size(); ++k) order[k] = k;
+        if (cfg.occlusion_filter) {
+            // 近 -> 远: 先写真实表面, 墙后鬼影的射线会经过它 -> 被截断
+            std::fill(frame_hit.begin(), frame_hit.end(), 0);
+            std::sort(order.begin(), order.end(), [&pts, &o](size_t a, size_t b) {
+                const double ax = pts[a].x - o.x(), ay = pts[a].y - o.y();
+                const double bx = pts[b].x - o.x(), by = pts[b].y - o.y();
+                return ax * ax + ay * ay < bx * bx + by * by;
+            });
+        }
+        for (size_t kk = 0; kk < order.size(); ++kk) {
+            const auto& pt = pts[order[kk]];
             double dx = pt.x - o.x();
             double dy = pt.y - o.y();
             if (max_range2 >= 0.0 && dx * dx + dy * dy > max_range2) continue;
             int col = static_cast<int>((pt.x - origin_x) / res);
             int row = static_cast<int>((pt.y - origin_y) / res);
             if (col < 0 || col >= width || row < 0 || row >= height) continue;
+            if (cfg.occlusion_filter &&
+                rayBlockedByFrame(frame_hit, width, height, oc, orow, col, row)) {
+                continue;   // 墙后鬼影/多径: 本帧已有更近的表面挡住
+            }
             traceFree(data, misses, hits, miss_stamp, hit_stamp,
                       need_misses, oi, width, height, oc, orow, col, row,
                       cleared_cells);
@@ -219,6 +258,7 @@ bool RayCastingGridMap::buildFromObservations(const std::vector<Observation>& ob
                 if (hit_stamp[idx] != oi) { hit_stamp[idx] = oi; ++hits[idx]; }
                 misses[idx] = 0;          // 命中 = 重新确认障碍
                 miss_stamp[idx] = oi;     // 同一帧内的其他射线不再计 miss
+                if (cfg.occlusion_filter) frame_hit[idx] = 1;
             }
             ++rays;
         }
