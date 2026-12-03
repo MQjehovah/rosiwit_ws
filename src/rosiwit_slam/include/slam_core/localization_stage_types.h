@@ -266,6 +266,11 @@ struct MotionPriorConfig {
     double ekf_r_odom = 0.15;        // odom 速度观测噪声 (m/s)
     double ekf_r_match = 0.8;        // 激光位移速度观测噪声 (m/s, 低频弱观测)
     double ekf_chi2 = 5.99;          // 卡方门控阈值 (2 自由度 95%); 0=关
+    // odom 速度观测的窗口差分 (2026-12-03, odom_vel_window.h): 这台车的 odom 位姿
+    // "一帧不动、下一帧走双倍", 单帧差分 z 在 0/2v 交替、一半被挡在门外。只在"位置更新
+    // 时刻"之间差分; 窗口不够长 (min_span) 不产生观测。min_span=0: 相邻两个更新时刻即可。
+    double odom_vel_min_span = 0.08; // s (>= 2 个编码器更新周期)
+    double odom_vel_max_span = 0.15; // s: 参与差分的最老样本时距上限
     // ---- IMU 零偏在线估计 (L11) ----
     int    imu_calib_samples = 200;  // 静止标定窗口样本数
     double static_gyro_std = 0.02;   // 静止判据: gyro 标准差(rad/s)
@@ -297,6 +302,14 @@ struct GlobalLocalizeConfig {
     double grid_yaw_step_deg = 8.0;   // yaw 搜索步长 (deg), 覆盖 ±180°
     int    grid_candidates = 6;       // 粗筛后做 GICP 精配的候选数
     double grid_min_score = 0.35;     // 粗筛最低命中率 (低于此不进精配)
+    // 恢复候选合理性 (2026-12-03): 网格恢复只看几何重合度, 会在货架/实心结构里
+    // 锁到"机器人走进货架"的解 (实机 13:16 假锁进货架). 候选位置周围 3×3 格中
+    // 被占据的格数 >= grid_solid_cells 判为落在实心区, GICP 前后都剔除。
+    // <=0 = 关闭该检查。
+    int    grid_solid_cells = 6;
+    // fitness 相近时优先离预测位姿近的候选: score = fitness - near_weight·dist/R。
+    // 0 = 只看 fitness (旧行为)。
+    double grid_near_weight = 0.03;
     // 长走廊退化处理见 corridor_monitor (CorridorConfig): 状态机 + 后台沿轴搜索,
     // 不再用"窄窗网格"补丁. 见 include/algorithms/localization/corridor_monitor.h.
     int    retry_interval = 30;      // 丢失后重定位尝试间隔(帧, 节流)
@@ -419,6 +432,9 @@ struct PoseFusionConfig {
     double process_rot = 0.01;            // 每帧旋转过程噪声 (rad^2)
     double chi2_gate = 20.0;              // 新息卡方门控 (6DoF, 99.9%≈22.5); 0=关
     double max_odom_speed = 3.0;          // odom 速度物理上限 (m/s)
+    // odom 速度观测的窗口差分 (2026-12-03, odom_vel_window.h; 与 MotionPriorConfig 同名项同义)
+    double odom_vel_min_span = 0.08;      // s
+    double odom_vel_max_span = 0.15;      // s
     bool   reject_in_place_trans = true;  // 原地旋转时丢弃匹配的平移分量
     double in_place_yaw_step_deg = 2.0;   // 判定"原地旋转"的单帧航向变化阈值 (deg)
     // ---- odom 打滑门控 (打滑是常态: odom 不删, 只连续降权) ----
@@ -431,6 +447,13 @@ struct PoseFusionConfig {
     // trans_ratio 低于此值时**暂停**位姿-odom 打滑门控 (横摆一致性门仍生效)。
     // <=0 = 关闭该行为 (恢复旧逻辑)。
     double degenerate_trans_ratio = 0.06;
+    // ---- 沿轴慢漏 (2026-12-03 长走廊) ----
+    // 退化帧里弱方向增益≈0, 沿轴误差全靠 odom 会无界累积 (实机 12:34 沿廊"走"了
+    // 十几米)。对弱方向新息做低通: 抖动/别名不进位姿, 持续同向的偏差才慢慢跟上,
+    // 稳态滞后 ≈ 速度误差·τ。只改位姿, 不喂速度 (退化方向喂速度 -> 正反馈回撤)。
+    // <=0 = 关闭慢漏。
+    double degen_leak_tau = 2.0;       // s: 低通时间常数 (也是修正速率)
+    double degen_leak_deadband = 0.3;  // m: 低通后的新息幅值超过它才作用
     // ---- 相对观测的连续性保护 (LIO 复位/模式切换/丢帧) ----
     double rel_max_gap = 0.6;             // 两帧相对观测最大时间间隔 (s)
     double rel_max_step = 3.0;            // 单步相对位移上限 (m), 超过视为跳变
@@ -474,6 +497,10 @@ struct MonitorConfig {
     int    scrutiny_frames = 0;      // 默认关闭: 本站稳态 fitness 0.80~0.87, 用 0.85 复核会抖动
                                      // (实机 2026-11-21); 设备上如需可设 ~10 (~1s @10Hz)
     int    lost_patience = 100;      // 连续不健康帧数 -> LOST
+    // 弱观测限时 (2026-12-03): 低覆盖率但被接收判据认可的帧不判丢 (localization_health.h),
+    // 但连续弱观测超过此帧数后仍按不健康累计 —— 否则错位姿可以靠弱观测无限期撑着。
+    // 10Hz 下 50 帧 ≈ 5s。<=0 = 不限时 (旧行为)。
+    int    weak_patience = 50;
     int    window_length = 20;       // windowed: 滑窗长度
     double window_std_k = 2.0;       // windowed: 均值±kσ 门限
     double max_trans_step = 1.0;     // 单帧位移跳变门限(m)

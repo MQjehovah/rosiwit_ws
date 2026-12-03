@@ -5,6 +5,7 @@
 #include "algorithms/localization/localization_factory.h"
 #include "algorithms/localization/localization_utils.h"
 #include "algorithms/localization/localization_health.h"
+#include "algorithms/localization/recovery_sanity.h"
 #include "algorithms/localization/maintainer/insert_gate.h"
 #include "algorithms/localization/maintainer/annotate_slice.h"
 #include "algorithms/localization/frame_perf.h"
@@ -188,6 +189,8 @@ bool LocalizationPipeline::init(const std::string& config_path) {
             m_fusion_cfg.process_rot             = getv<double>(fc, "process_rot", m_fusion_cfg.process_rot);
             m_fusion_cfg.chi2_gate               = getv<double>(fc, "chi2_gate", m_fusion_cfg.chi2_gate);
             m_fusion_cfg.max_odom_speed          = getv<double>(fc, "max_odom_speed", m_fusion_cfg.max_odom_speed);
+            m_fusion_cfg.odom_vel_min_span       = getv<double>(fc, "odom_vel_min_span", m_fusion_cfg.odom_vel_min_span);
+            m_fusion_cfg.odom_vel_max_span       = getv<double>(fc, "odom_vel_max_span", m_fusion_cfg.odom_vel_max_span);
             m_fusion_cfg.reject_in_place_trans   = getv<bool>(fc, "reject_in_place_trans", m_fusion_cfg.reject_in_place_trans);
             m_fusion_cfg.in_place_yaw_step_deg   = getv<double>(fc, "in_place_yaw_step_deg", m_fusion_cfg.in_place_yaw_step_deg);
             m_fusion_cfg.slip_ratio_lo           = getv<double>(fc, "slip_ratio_lo", m_fusion_cfg.slip_ratio_lo);
@@ -280,6 +283,10 @@ bool LocalizationPipeline::init(const std::string& config_path) {
         m_motion_cfg.use_odom = getv<bool>(mpc, "use_odom", m_motion_cfg.use_odom);
         m_motion_cfg.max_odom_speed =
             getv<double>(mpc, "max_odom_speed", m_motion_cfg.max_odom_speed);
+        m_motion_cfg.odom_vel_min_span =
+            getv<double>(mpc, "odom_vel_min_span", m_motion_cfg.odom_vel_min_span);
+        m_motion_cfg.odom_vel_max_span =
+            getv<double>(mpc, "odom_vel_max_span", m_motion_cfg.odom_vel_max_span);
         m_motion_cfg.ekf_q_v     = getv<double>(mpc, "ekf_q_v", m_motion_cfg.ekf_q_v);
         m_motion_cfg.ekf_r_odom  = getv<double>(mpc, "ekf_r_odom", m_motion_cfg.ekf_r_odom);
         m_motion_cfg.ekf_r_match = getv<double>(mpc, "ekf_r_match", m_motion_cfg.ekf_r_match);
@@ -414,6 +421,8 @@ bool LocalizationPipeline::init(const std::string& config_path) {
         m_global_cfg.grid_yaw_step_deg  = getv<double>(gc, "grid_recovery_yaw_step_deg", m_global_cfg.grid_yaw_step_deg);
         m_global_cfg.grid_candidates    = getv<int>(gc, "grid_recovery_candidates", m_global_cfg.grid_candidates);
         m_global_cfg.grid_min_score     = getv<double>(gc, "grid_recovery_min_score", m_global_cfg.grid_min_score);
+        m_global_cfg.grid_solid_cells   = getv<int>(gc, "recovery_solid_cells", m_global_cfg.grid_solid_cells);
+        m_global_cfg.grid_near_weight   = getv<double>(gc, "recovery_near_weight", m_global_cfg.grid_near_weight);
         // ---- 长走廊模式 (2026-11-30): 只观察 + 禁写图; 搜索在后台 worker (Step 3) ----
         {
             CorridorConfig ccfg;
@@ -526,6 +535,7 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         m_monitor_cfg.localized_patience = getv<int>(moc, "localized_patience", m_monitor_cfg.localized_patience);
         m_monitor_cfg.scrutiny_frames    = getv<int>(moc, "scrutiny_frames", m_monitor_cfg.scrutiny_frames);
         m_monitor_cfg.lost_patience      = getv<int>(moc, "lost_patience", m_monitor_cfg.lost_patience);
+        m_monitor_cfg.weak_patience      = getv<int>(moc, "weak_patience", m_monitor_cfg.weak_patience);
         m_consensus_trans_m   = getv<double>(moc, "consensus_trans_m", m_consensus_trans_m);
         m_consensus_yaw_deg   = getv<double>(moc, "consensus_yaw_deg", m_consensus_yaw_deg);
         m_monitor_cfg.nees_threshold     = getv<double>(moc, "nees_threshold", m_monitor_cfg.nees_threshold);
@@ -2973,6 +2983,16 @@ bool LocalizationPipeline::tryBoundedRecovery(const CloudType::Ptr& scan) {
     const int GW = static_cast<int>(2.0 * half / cell) + 1;
     const double ox = m_pose.trans.x() - half, oy = m_pose.trans.y() - half;
     std::vector<uint8_t> grid(static_cast<size_t>(GW) * static_cast<size_t>(GW), 0);
+    // 候选合理性 (2026-12-03): 同一遍建"机器人高度带"的占用栅格, 剔除落在
+    // 货架/实心结构里的候选 (实机 13:16 假锁进货架内部)。
+    RecoverySanity sanity;
+    {
+        RecoverySanityConfig sc;
+        sc.solid_cells = m_global_cfg.grid_solid_cells;
+        sc.near_weight = m_global_cfg.grid_near_weight;
+        sanity.configure(sc);
+        sanity.resize(GW, GW, ox, oy, cell);
+    }
     const double zlo = m_pose.trans.z() - 0.85, zhi = m_pose.trans.z() + 0.55;
     size_t occupied = 0;
     for (const auto& p : target->points) {
@@ -2981,6 +3001,7 @@ bool LocalizationPipeline::tryBoundedRecovery(const CloudType::Ptr& scan) {
         const int ix = static_cast<int>(std::floor((p.x - ox) / cell));
         const int iy = static_cast<int>(std::floor((p.y - oy) / cell));
         if (ix < 0 || iy < 0 || ix >= GW || iy >= GW) continue;
+        sanity.addPoint(p.x, p.y);
         uint8_t& c =
             grid[static_cast<size_t>(iy) * static_cast<size_t>(GW) + static_cast<size_t>(ix)];
         if (!c) {
@@ -3076,6 +3097,8 @@ bool LocalizationPipeline::tryBoundedRecovery(const CloudType::Ptr& scan) {
     const double ms_grid =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     // 5) GICP 精配
+    double best_score = -1e9;
+    int solid_skipped = 0;
     for (const auto& c : picked) {
         PoseStamped g = m_pose;
         g.trans.x() += c.dx;
@@ -3083,12 +3106,27 @@ bool LocalizationPipeline::tryBoundedRecovery(const CloudType::Ptr& scan) {
         g.rot = Eigen::AngleAxisd(c.dyaw * M_PI / 180.0, V3D::UnitZ()).toRotationMatrix() *
                 m_pose.rot;
         planarizePose(g);
+        // 候选中心落进货架/实心区 -> 物理上不可能, 不浪费一次 GICP
+        if (sanity.isSolid(g.trans.x(), g.trans.y())) {
+            ++solid_skipped;
+            continue;
+        }
         MatchResult r;
-        if (m_matcher_aux->match(scan, g, r) && r.converged && r.fitness > best_fit) {
+        if (m_matcher_aux->match(scan, g, r) && r.converged) {
             planarizePose(r.pose);
-            best_fit = r.fitness;
-            best = r.pose;
-            found = true;
+            // 精配后也可能被拉进实心区: 同样剔除
+            if (sanity.isSolid(r.pose.trans.x(), r.pose.trans.y())) {
+                ++solid_skipped;
+            } else {
+                // fitness 相近时优先离预测近的候选 (score = fitness - w·dist/R)
+                const double sc = sanity.score(r.fitness, std::hypot(c.dx, c.dy), R);
+                if (sc > best_score) {
+                    best_score = sc;
+                    best_fit = r.fitness;
+                    best = r.pose;
+                    found = true;
+                }
+            }
         }
         const double ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -3097,7 +3135,8 @@ bool LocalizationPipeline::tryBoundedRecovery(const CloudType::Ptr& scan) {
     {
         std::ostringstream os;
         os << "grid recovery: grid_ms=" << ms_grid << " cands=" << cands.size()
-           << " picked=" << picked.size() << " best=" << best_fit << " bar=" << bar;
+           << " picked=" << picked.size() << " solid_skipped=" << solid_skipped
+           << " best=" << best_fit << " bar=" << bar;
         diag::log(found ? 'I' : 'W', "LocPipeline", os.str());
     }
     if (!found || best_fit < bar) {
@@ -5298,6 +5337,15 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         m_on_submap && fitness_base_now >= 0.0 &&
         fitness_base_now < m_monitor_cfg.lost_fitness;
 
+    // ★弱观测限时 (2026-12-03): "弱但可用"不判丢, 但不能无限期撑着错位姿
+    //   (实机 12:34 靠 ~0.5 的弱观测撑了 60 s, 位姿错了 14~16 m)。连续弱观测
+    //   超过 weak_patience 帧后, 本帧改按不健康累计, 再走 lost_patience 判丢。
+    const bool weak_frame = weakButUsable(fh, m_matcher_cfg.min_inliers_full_score) &&
+                            res.fitness < m_monitor_cfg.lost_fitness;
+    m_weak_streak = weak_frame ? (m_weak_streak + 1) : 0;
+    const bool weak_expired =
+        weakObservationExpired(m_weak_streak, m_monitor_cfg.weak_patience);
+
     if (m_status == LOCALIZED) {
         // 跟踪阶段：覆盖率低但被接收判据认可 (weakButUsable) 也继续运行, 不要求
         // 达到 credible_fitness。只有"没有可用证据"或"匹配↔融合输出持续分歧"才累计丢失帧,
@@ -5309,7 +5357,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         const bool neutral = low_evidence && m_low_evidence_frames < m_low_evidence_limit;
         if (neutral) {
             // 不改变 m_unhealthy_streak
-        } else if (hard_unhealthy || base_unhealthy || consensus_unhealthy) {
+        } else if (hard_unhealthy || base_unhealthy || consensus_unhealthy || weak_expired) {
             ++m_unhealthy_streak;
         } else {
             m_unhealthy_streak = 0;
@@ -5341,6 +5389,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     } else {
         // INIT / 重定位后：必须连续高置信帧才恢复 LOCALIZED。
         // 恢复/重定位接受线保持独立参数 global.relocation_fitness，不要用 credible_fitness 下盖。
+        m_weak_streak = 0;   // 弱观测限时只用于 LOCALIZED 跟踪期
         const bool init_healthy =
             !seed_failed && res.converged && accepted &&
             res.fitness >= m_global_cfg.relocation_fitness;
@@ -5757,6 +5806,7 @@ std::string LocalizationPipeline::debugStatsJson() {
         << ",\"dir_gain_strong\":" << fd.dir_gain_strong
         << ",\"dir_chi2_trans\":" << fd.dir_chi2_trans
         << ",\"shadow_trans_diff\":" << fd.shadow_trans_diff
+        << ",\"degen_leak\":" << fd.degen_leak
        << ",\"pose_x\":" << m_pose.trans.x()
        << ",\"pose_y\":" << m_pose.trans.y()
        << ",\"pose_yaw\":" << std::atan2(m_pose.rot(1, 0), m_pose.rot(0, 0)) * 57.2957795
@@ -5885,7 +5935,8 @@ std::string LocalizationPipeline::poseFusionDiagnostics() const {
        << ",\"dir_gain_weak\":" << d.dir_gain_weak
        << ",\"dir_gain_strong\":" << d.dir_gain_strong
        << ",\"dir_chi2_trans\":" << d.dir_chi2_trans
-       << ",\"shadow_trans_diff\":" << d.shadow_trans_diff << "}";
+       << ",\"shadow_trans_diff\":" << d.shadow_trans_diff
+        << ",\"degen_leak\":" << d.degen_leak << "}";
     return os.str();
 }
 

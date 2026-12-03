@@ -3,6 +3,7 @@
 #include <Eigen/Eigen>
 #include <deque>
 #include <string>
+#include "algorithms/localization/motion_prior/odom_vel_window.h"
 #include "slam_core/i_pose_fusion.h"
 
 namespace rosiwit_slam {
@@ -20,7 +21,7 @@ class EkfPoseFusion : public IPoseFusion {
 public:
     std::string name() const override { return "eskf"; }
 
-    void configure(const PoseFusionConfig& cfg) override { m_cfg = cfg; }
+    void configure(const PoseFusionConfig& cfg) override;
 
     void reset(const PoseStamped& pose) override;
     void resetRelative() override;
@@ -107,6 +108,9 @@ private:
     double m_last_odom_time = -1.0;
     bool   m_have_odom = false;
     double m_odom_yaw = 0.0;
+    // odom 速度观测的窗口差分 (2026-12-03, 与 EkfMotionPrior 同款): 只在"位置更新时刻"
+    // 之间差分, 见 odom_vel_window.h
+    OdomVelWindow m_odom_vel;
 
     // 最近一次被采信的匹配, 用于原地旋转判定 (本帧航向变化)
     double m_last_match_yaw = 0.0;
@@ -135,6 +139,8 @@ private:
     // 最近一次匹配的平移可观性 (λmin/λmax): 退化帧里暂停"位姿-odom 打滑"门控,
     // 否则"位姿被匹配冻住"会被误判成轮子打滑, 把 odom 权重压到最小 (自证循环)。
     double      m_last_trans_ratio = -1.0;                    // <0 = 还没有匹配
+    // 沿轴慢漏: 弱方向新息的低通, 存世界系向量 (对特征向量符号翻转不变)。
+    Eigen::Vector3d m_leak_ema = Eigen::Vector3d::Zero();
 
     FusionDiag m_diag;
 };

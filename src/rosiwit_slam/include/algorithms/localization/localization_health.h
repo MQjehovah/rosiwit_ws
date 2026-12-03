@@ -41,4 +41,12 @@ inline bool frameHardUnhealthy(const FrameHealthInput& h, double lost_fitness,
     return !weakButUsable(h, min_inliers_full_score);
 }
 
+/// 连续弱观测限时 (2026-12-03): 弱但可用的帧不判丢是对的, 但不能无限期撑着一个
+/// 已经跑偏的位姿 (实机 12:34 用 ~0.5 的弱观测撑了 60 s, 位姿错了 14~16 m)。
+/// streak 是**含本帧**的连续弱观测帧数; 超过 patience 后本帧改按不健康累计。
+/// patience <= 0 = 不限时 (旧行为)。
+inline bool weakObservationExpired(int streak, int patience) {
+    return patience > 0 && streak > patience;
+}
+
 }  // namespace rosiwit_slam

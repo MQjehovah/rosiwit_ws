@@ -48,6 +48,11 @@ inline Eigen::Vector3d rotLog(const Eigen::Matrix3d& R) {
 }
 }  // namespace
 
+void EkfPoseFusion::configure(const PoseFusionConfig& cfg) {
+    m_cfg = cfg;
+    m_odom_vel.configure(cfg.odom_vel_min_span, cfg.odom_vel_max_span);
+}
+
 void EkfPoseFusion::reset(const PoseStamped& pose) {
     m_p = pose.trans;
     m_R = pose.rot;
@@ -62,6 +67,7 @@ void EkfPoseFusion::reset(const PoseStamped& pose) {
     m_last_imu_time = -1.0;
     m_gyro_z = 0.0;
     m_have_odom = false;
+    m_odom_vel.reset();
     m_last_odom_time = -1.0;
     m_have_last_match = false;
     m_lv_have_prev = false;
@@ -75,6 +81,7 @@ void EkfPoseFusion::reset(const PoseStamped& pose) {
     m_diag = FusionDiag{};
     m_diag.yaw_bias = m_bg_yaw;         // 零偏是传感器属性: 重定位不清, 只清互协方差
     m_P_theta_bg = 0.0;                 // θ 已重新给种, 与零偏不再相关
+    m_leak_ema.setZero();
     m_hist.clear();
     {
         PoseStamped h;
@@ -238,28 +245,35 @@ void EkfPoseFusion::onOdom(const PoseStamped& odom) {
 
     // 体系速度观测 (2026-11-23 修正, 与 EkfMotionPrior::onOdom 同款): ROS 层送来的 odom 是
     // IMU/雷达体在 odom 系的位姿. 有安装外参时换算到 base: 减掉雷达绕 base 的轨道位移,
-    // 用 base 在 odom 系的朝向转回体系. (以前按雷达体朝向转, 得到雷达体系速度, 却被
-    // 当 base 系速度用于 R_blᵀ·v —— 安装偏航 89.9° 下预测速度指向车尾偏左.)
-    Eigen::Vector2d z;
-    if (m_cfg.lever_valid) {
-        const M3D R_ob_prev = m_last_odom.rot * m_cfg.r_base_lidar.transpose();   // base -> odom
-        const M3D R_ob = odom.rot * m_cfg.r_base_lidar.transpose();
-        const V3D t_bl = m_cfg.r_base_lidar * m_cfg.lever_arm;                    // 雷达原点 (base 系)
-        const V3D dp_b = dp - (R_ob - R_ob_prev) * t_bl;                         // base 原点位移
-        const double psi = std::atan2(R_ob_prev(1, 0), R_ob_prev(0, 0));
-        const double c = std::cos(psi), s = std::sin(psi);
-        z = Eigen::Vector2d(c * dp_b.x() + s * dp_b.y(), -s * dp_b.x() + c * dp_b.y()) / dt;
-    } else {
-        const double c = std::cos(m_odom_yaw), s = std::sin(m_odom_yaw);
-        z = Eigen::Vector2d(c * dp.x() + s * dp.y(), -s * dp.x() + c * dp.y()) / dt;
+    // 用 base 在 odom 系的朝向转回体系.
+    // 2026-12-03: 速度用**窗口差分** (odom_vel_window.h) —— 单帧差分在"一帧不动、下一帧走
+    // 双倍"的里程计上是 0/2v 交替的伪观测。窗口不够长时本样本不产生速度观测。
+    Eigen::Vector2d z = Eigen::Vector2d::Zero();
+    bool have_z = false;
+    {
+        Eigen::Vector2d p_b;
+        double psi = 0.0;
+        if (m_cfg.lever_valid) {
+            const M3D R_ob = odom.rot * m_cfg.r_base_lidar.transpose();   // base -> odom
+            const V3D t_bl = m_cfg.r_base_lidar * m_cfg.lever_arm;        // 雷达原点 (base 系)
+            p_b = (odom.trans - R_ob * t_bl).head<2>();                   // base 原点 (odom 系)
+            psi = std::atan2(R_ob(1, 0), R_ob(0, 0));
+        } else {
+            p_b = odom.trans.head<2>();
+            psi = std::atan2(odom.rot(1, 0), odom.rot(0, 0));
+        }
+        double span = 0.0;
+        have_z = m_odom_vel.push(odom.time, p_b, psi, z, span);
     }
-    // 权重 w 等价于把观测噪声放大 1/w²
-    const double r = 0.15 * 0.15 / std::max(weight * weight, 1e-6);
-    for (int i = 0; i < 2; ++i) {
-        const double k = m_v_cov(i, i) / (m_v_cov(i, i) + r);
-        if (!std::isfinite(k)) continue;
-        m_v(i) += k * (z(i) - m_v(i));
-        m_v_cov(i, i) = (1.0 - k) * m_v_cov(i, i);
+    if (have_z) {
+        // 权重 w 等价于把观测噪声放大 1/w²
+        const double r = 0.15 * 0.15 / std::max(weight * weight, 1e-6);
+        for (int i = 0; i < 2; ++i) {
+            const double k = m_v_cov(i, i) / (m_v_cov(i, i) + r);
+            if (!std::isfinite(k)) continue;
+            m_v(i) += k * (z(i) - m_v(i));
+            m_v_cov(i, i) = (1.0 - k) * m_v_cov(i, i);
+        }
     }
     m_last_odom = odom;
     m_last_odom_time = odom.time;
@@ -402,6 +416,35 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
     // 越快越落后 —— 实车推车 0.6 m/s 时发布位姿落后匹配 0.5~1.4 m.
     const double dtm = (m_last_match_time > 0.0 && pose.time > m_last_match_time)
                            ? std::min(pose.time - m_last_match_time, 1.0) : 0.0;
+    // ---- 沿轴慢漏 (2026-12-03 长走廊) ----
+    // 退化帧里弱方向增益≈0, 位姿不被沿轴新息拉走; 沿轴误差只能靠 odom, 会无界累积
+    // (实机 12:34 沿廊"走"了十几米). 对弱方向新息做低通: 抖动/别名不进位姿,
+    // 持续同向的偏差才慢慢跟上 (稳态滞后 ≈ 速度误差·τ). 只改本帧位姿增量,
+    // **不写速度状态** —— 退化方向喂速度会形成正反馈, 表现为持续回撤
+    // (见 onOdom 里"位姿没动是匹配不可观测, 不是打滑"的同款教训).
+    if (use_dir && !in_place && m_cfg.degen_leak_tau > 0.0 && dtm > 1e-3) {
+        // 弱方向 = 观测协方差最大特征值方向 (dres.eigvals 已含 floor); 只取地面分量
+        int iw = 0;
+        if (dres.eigvals(1) > dres.eigvals(iw)) iw = 1;
+        if (dres.eigvals(2) > dres.eigvals(iw)) iw = 2;
+        Eigen::Vector3d vw = dres.eigvecs.col(iw);
+        vw.z() = 0.0;
+        if (vw.norm() < 1e-6) vw = Eigen::Vector3d::UnitX();
+        vw.normalize();
+        const Eigen::Vector3d e_weak = vw * vw.dot(e_trans);
+        const double dtl = std::min(dtm, 0.5);
+        const double alpha = 1.0 - std::exp(-dtl / m_cfg.degen_leak_tau);
+        m_leak_ema = (1.0 - alpha) * m_leak_ema + alpha * e_weak;
+        m_diag.degen_leak = m_leak_ema.norm();
+        const bool degenerate = m_cfg.degenerate_trans_ratio > 0.0 &&
+                                res.trans_ratio >= 0.0 &&
+                                res.trans_ratio < m_cfg.degenerate_trans_ratio;
+        if (degenerate && m_leak_ema.norm() > m_cfg.degen_leak_deadband) {
+            // 用**原始**弱方向新息按 dt/τ 修, EMA 只当"是否持续"的闸门:
+            // 直接用 EMA 会形成两级低通, 欠阻尼 -> 沿廊来回过冲, 正是要避免的。
+            d_trans += e_weak * (dtl / m_cfg.degen_leak_tau);
+        }
+    }
     const double max_trans_eff = m_cfg.max_correction_trans + m_v.norm() * dtm;
     if (d_trans.norm() > max_trans_eff && d_trans.norm() > 1e-12) {
         d_trans *= max_trans_eff / d_trans.norm();

@@ -208,6 +208,18 @@ TEST(WChannel, WeakCoverageAcceptedIsNotLost) {
     EXPECT_TRUE(frameHardUnhealthy(h, 0.60, 150));
 }
 
+// ---- 6. 弱观测限时: 连续弱观测不能无限期撑着一个跑偏的位姿 ----
+TEST(WChannel, WeakObservationExpiresAfterPatience) {
+    // 第 1..50 帧仍免计丢失, 第 51 帧起不再免 (streak 含本帧)
+    for (int n = 0; n <= 50; ++n) {
+        EXPECT_FALSE(weakObservationExpired(n, 50)) << "streak=" << n;
+    }
+    EXPECT_TRUE(weakObservationExpired(51, 50));
+    // patience <= 0 = 不限时 (旧行为)
+    EXPECT_FALSE(weakObservationExpired(1, 0));
+    EXPECT_FALSE(weakObservationExpired(100000, -1));
+}
+
 int main(int argc, char** argv) {
     testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

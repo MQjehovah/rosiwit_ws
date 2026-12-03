@@ -359,8 +359,16 @@ localization:
     slip_ratio_lo: 0.5          # |d_pose|/|d_odom| 低于此开始降权
     slip_ratio_hi: 2.0          # 高于此开始降权
     slip_yaw_thresh_deg: 20.0   # odom 横摆率与陀螺横摆率差的阈值 (deg/s)
-    odom_persistencyeight_min: 0.05       # 权重下限 (保底, 不归零)
-    # 相对观测连续性保护: LIO 复位/模式切换/丢帧时重新锚定
+    odom_weight_min: 0.05       # 权重下限 (保底, 不归零)
+    # odom 速度观测的窗口差分 (2026-12-03, odom_vel_window.h): 只在"位置发生更新的
+    # 时刻"之间差分 —— 这台车的 odom 经常一帧不动、下一帧走双倍, 单帧差分得到 0/2v
+    # 交替的伪观测 (卡方门控大量拒收)。窗口不够长时不产生观测。
+    odom_vel_min_span: 0.08     # s: 产生观测的最小时距 (约 2 个编码器更新周期)
+    odom_vel_max_span: 0.15     # s: 参与差分的最老样本时距上限
+    # 沿轴慢漏 (2026-12-03 长走廊): 退化帧里弱方向新息的低通, 只修位姿、不喂速度;
+    # 抖动/别名不进位姿, 持续同向偏差才慢慢跟上 (稳态滞后 ≈ 速度误差·τ)。<=0=关。
+    degen_leak_tau: 2.0         # s
+    degen_leak_deadband: 0.3    # m
     rel_max_gap: 0.6            # 最大时间间隔 (s)
     rel_max_step: 3.0           # 单步相对位移上限 (m); 检出跳变用, 不是速度限制
     rel_chi2_gate: 16.0         # 相对观测卡方门限 (3DoF, 99.9%≈16.3); 0=关
@@ -518,6 +526,10 @@ localization:
                               # 仅在旧配置(没有 odom_mode)时作为兼容回落保留
     slip_yaw_thresh: 0.3      # |odom_yaw_rate - imu_yaw_rate| 超此值判打滑并丢弃 odom(rad/s)
     max_odom_speed: 3.0       # odom 平移速度物理上限(m/s), 超出=打滑/毛刺, 整包丢弃
+    # 窗口差分 (2026-12-03): 阶梯里程计("一帧不动、下一帧双倍")下也能得到真实速度。
+    # 与 localization.fusion 同名项同义, 分别给运动先验与融合层的 odom 观测用。
+    odom_vel_min_span: 0.08   # s
+    odom_vel_max_span: 0.15   # s
     # ---- imu_ekf 参数 (误差状态 EKF, 状态=[vx,vy] 体系速度) ----
     ekf_q_v: 1.0              # 速度过程噪声 (m/s)²/s —— 越大跟得越快越抖
     ekf_r_odom: 0.15          # odom 速度观测噪声 (m/s)
@@ -547,6 +559,12 @@ localization:
     grid_recovery_yaw_step_deg: 8.0   # yaw 搜索步长 (deg)
     grid_recovery_candidates: 6       # 精配候选数
     grid_recovery_min_score: 0.35     # 粗筛最低命中率
+    # 候选合理性 (2026-12-03): 3×3 邻域占据格数 >= 此值判"落在货架/实心结构里"并剔除;
+    # 精配前后都检查。<=0 = 关闭。
+    recovery_solid_cells: 6
+    # fitness 相近时优先离预测近的候选: score = fitness - recovery_near_weight·dist/R。
+    # 0 = 只看 fitness (旧行为)。
+    recovery_near_weight: 0.03
     min_score: 0.5
     # 2026-11-26 临时 0.85 -> 0.70: 工作图经一晚行驶有侵蚀, 该区域 fitness 上限
     # ~0.74, 0.85 会让种子永远被拒 (INIT 无法恢复)。位姿放准后 0.70 可锁;
@@ -733,6 +751,10 @@ localization:
     lost_patience: 30         # 连续不健康帧数达到此值 -> LOST (约3s, 避免LOST后HMI仍显示成功10s)
                               # (统一替代原 mediocre_patience / lost_patience_low / coast_patience;
                               #  2026-10-17 僵尸带事故: fitness 长期 0.5~0.67 时必须能判丢)
+    # 弱观测限时 (2026-12-03): 低覆盖率但被接收判据认可的帧不判丢 (weakButUsable),
+    # 但连续超过此帧数后仍按不健康累计 —— 否则错位姿可以靠弱观测无限期撑着。
+    # 10Hz 下 50 帧 ≈ 5s。<=0 = 不限时 (旧行为)。
+    weak_patience: 50
     # 匹配位姿 vs 融合输出长期分歧 -> 判不健康(定位错了但界面仍显示成功).
     # 现场: GICP 每帧给出 ~10m 外匹配, 但 ESKF 卡方门控一直拒收, 发布位姿靠 IMU 推算
     # 不动、z 甚至掉到地下几米; fitness 仍 0.8+, 只看覆盖率永远判不了丢.

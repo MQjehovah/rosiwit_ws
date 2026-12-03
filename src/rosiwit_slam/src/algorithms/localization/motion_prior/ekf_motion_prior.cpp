@@ -35,6 +35,7 @@ void EkfMotionPrior::reset(const PoseStamped& pose) {
     m_v.setZero();
     m_P = Eigen::Matrix2d::Identity() * 1.0;   // 初值不确定度 1 m/s
     m_odom_rejected = 0;
+    m_odom_vel.reset();
     m_last_imu_time = -1.0;
     m_first_imu = false;
     m_have_odom = false;
@@ -63,6 +64,7 @@ void EkfMotionPrior::resetPose(const PoseStamped& pose) {
     m_v.setZero();
     m_P = Eigen::Matrix2d::Identity() * 1.0;
     m_odom_rejected = 0;
+    m_odom_vel.reset();
     m_last_imu_time = -1.0;
     m_first_imu = false;
     m_have_odom = false;
@@ -248,20 +250,30 @@ void EkfMotionPrior::onOdom(const PoseStamped& odom) {
             //   指向车尾偏左 (实车: 发布位姿落后匹配且方向偏 15~20°; 转弯每帧位置差
             //   0.414·Δθ). 有安装外参时换算到 base: 减掉雷达绕 base 的轨道位移,
             //   再用 base 在 odom 系的朝向转回体系. 这样也不再把轨道运动重复计入.
-            Eigen::Vector2d z;
-            if (m_cfg.lever_valid) {
-                const M3D R_ob_prev = m_odom.rot * m_cfg.r_base_lidar.transpose();   // base -> odom
-                const M3D R_ob = odom.rot * m_cfg.r_base_lidar.transpose();
-                const V3D t_bl = m_cfg.r_base_lidar * m_cfg.lever_arm;                // 雷达原点 (base 系)
-                const V3D dp_b = dp_odom - (R_ob - R_ob_prev) * t_bl;                 // base 原点位移
-                const double psi = std::atan2(R_ob_prev(1, 0), R_ob_prev(0, 0));
-                const double cps = std::cos(psi), sps = std::sin(psi);
-                z = Eigen::Vector2d(cps * dp_b.x() + sps * dp_b.y(),
-                                    -sps * dp_b.x() + cps * dp_b.y()) / dt;
-            } else {
-                const double odom_yaw = std::atan2(odom.rot(1, 0), odom.rot(0, 0));
-                z = yawRot(odom_yaw).transpose() * dp_odom.head<2>() / dt;
+            // ---- 速度观测: 窗口差分 (2026-12-03, 见 odom_vel_window.h) ----
+            // 这台车的 odom 位姿"一帧不动、下一帧走双倍": 单帧差分的 z 在 0 / 2v 之间交替,
+            // 被打滑判据和卡方门控挡掉 (实机 50% 拒收, 速度状态停在 0)。只在"位置更新
+            // 时刻"之间差分, 观测回到真实速度。窗口不够长时本样本不产生观测。
+            // 坐标换算与原来一致: 有安装外参时先减掉雷达绕 base 的轨道位移, 取 base 原点
+            // 在 odom 系的位置, 再用 base 在 odom 系的朝向转回体系 (窗口起点时刻的朝向)。
+            Eigen::Vector2d z = Eigen::Vector2d::Zero();
+            double z_span = 0.0;
+            bool have_z = false;
+            {
+                Eigen::Vector2d p_b;
+                double psi = 0.0;
+                if (m_cfg.lever_valid) {
+                    const M3D R_ob = odom.rot * m_cfg.r_base_lidar.transpose();   // base -> odom
+                    const V3D t_bl = m_cfg.r_base_lidar * m_cfg.lever_arm;        // 雷达原点 (base 系)
+                    p_b = (odom.trans - R_ob * t_bl).head<2>();                   // base 原点 (odom 系)
+                    psi = std::atan2(R_ob(1, 0), R_ob(0, 0));
+                } else {
+                    p_b = odom.trans.head<2>();
+                    psi = std::atan2(odom.rot(1, 0), odom.rot(0, 0));
+                }
+                have_z = m_odom_vel.push(odom.time, p_b, psi, z, z_span);
             }
+            if (have_z) {
             // 诊断: 观测与滤波速度的夹角 (正常行驶应≈0°; 稳定在 ±90° 说明两源不一致)
             {
                 const double nz = z.norm(), nv = m_v.norm();
@@ -308,6 +320,7 @@ void EkfMotionPrior::onOdom(const PoseStamped& odom) {
                           << " map-odom=" << m_odom_offset_yaw_deg << "deg"
                           << std::endl;
             }
+            }   // have_z
         }
     }
     m_odom = odom;

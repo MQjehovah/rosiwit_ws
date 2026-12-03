@@ -1,6 +1,7 @@
 // include/algorithms/localization/motion_prior/ekf_motion_prior.h
 #pragma once
 #include <deque>
+#include "algorithms/localization/motion_prior/odom_vel_window.h"
 #include "slam_core/i_motion_prior.h"
 
 namespace rosiwit_slam {
@@ -25,7 +26,10 @@ namespace rosiwit_slam {
 class EkfMotionPrior : public IMotionPrior {
 public:
     std::string name() const override { return "imu_ekf"; }
-    void configure(const MotionPriorConfig& cfg) override { m_cfg = cfg; }
+    void configure(const MotionPriorConfig& cfg) override {
+        m_cfg = cfg;
+        m_odom_vel.configure(cfg.odom_vel_min_span, cfg.odom_vel_max_span);
+    }
     void reset(const PoseStamped& pose) override;
     /// 重定位/位姿注入专用: 只重置运动学状态, **保留陀螺/加速度零偏与静止标定**。
     /// 零偏是传感器属性, 与位姿解无关 —— reset() 清零偏会让重定位后 yaw 以
@@ -95,6 +99,8 @@ private:
     // odom 缓存
     PoseStamped m_odom;
     double m_odom_time = -1.0;
+    // odom 速度观测的窗口差分 (2026-12-03): 只在"位置更新时刻"之间差分, 见 odom_vel_window.h
+    OdomVelWindow m_odom_vel;
     double m_still_s = 0.0;              // 静止零偏吸收的连续计时(s)
     bool m_have_odom = false;
     double m_odom_yaw_rate = 0.0;

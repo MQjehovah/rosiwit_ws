@@ -170,3 +170,81 @@ TEST(EkfFusionDirectional, AxisObservationIsBoundedAndOnlyMovesAxis) {
     EXPECT_NEAR(out.trans.z(), 0.0, 1e-9);
     EXPECT_NEAR(out.trans.x(), 10.0 + d.last_axis_applied, 1e-9);
 }
+
+// ---- 沿轴慢漏 (2026-12-03 长走廊) ----
+// 退化帧里弱方向增益≈0, 持续同向的沿轴新息应被低通后慢慢跟上 (否则 odom 误差无界),
+// 但单帧不能瞬移; 只修位姿, 不喂速度。
+TEST(EkfFusionDirectional, DegenerateSlowLeakFollowsPersistentBias) {
+    Eigen::Vector3d weak, strong;
+    const auto cov = makeRotatedCov(&weak, &strong);
+    EkfPoseFusion f;
+    auto cfg = makeCfg(1);
+    cfg.degenerate_trans_ratio = 0.06;
+    cfg.process_trans = 1e-4;      // 弱方向先验不涨: 隔离出慢漏本身的效果
+    cfg.degen_leak_tau = 2.0;
+    cfg.degen_leak_deadband = 0.3;
+    f.configure(cfg);
+    f.reset(makePose(0, 0, 0, 0));
+
+    MatchResult res;
+    res.converged = true;
+    res.trans_ratio = 0.01;        // 方向性退化帧
+    res.fitness = 0.9;
+    const double D = 1.5;
+    const Eigen::Vector3d target = D * weak;
+    for (int k = 1; k <= 80; ++k) {
+        f.onMatch(makePose(target.x(), target.y(), 0.0, 0.1 * k), cov, res);
+    }
+    const Eigen::Vector3d out = f.predict(8.0).trans;
+    EXPECT_GT(out.dot(weak), 1.0) << "持续同向的沿轴偏差应有界跟进";
+    EXPECT_LT(out.dot(weak), D + 0.05);
+}
+
+// 零均值抖动 (别名/两帧来回) 的低通均值≈0, 低于死区, 位姿不该跟着抖。
+TEST(EkfFusionDirectional, DegenerateSlowLeakIgnoresZeroMeanJitter) {
+    Eigen::Vector3d weak, strong;
+    const auto cov = makeRotatedCov(&weak, &strong);
+    EkfPoseFusion f;
+    auto cfg = makeCfg(1);
+    cfg.degenerate_trans_ratio = 0.06;
+    cfg.process_trans = 1e-4;
+    cfg.degen_leak_tau = 2.0;
+    cfg.degen_leak_deadband = 0.3;
+    f.configure(cfg);
+    f.reset(makePose(0, 0, 0, 0));
+
+    MatchResult res;
+    res.converged = true;
+    res.trans_ratio = 0.01;
+    res.fitness = 0.9;
+    for (int k = 1; k <= 100; ++k) {
+        const double sign = (k % 2 == 0) ? 1.0 : -1.0;
+        const Eigen::Vector3d e = (0.6 * sign) * weak;
+        f.onMatch(makePose(e.x(), e.y(), 0.0, 0.1 * k), cov, res);
+    }
+    const Eigen::Vector3d out = f.predict(10.0).trans;
+    EXPECT_LT(std::fabs(out.dot(weak)), 0.05) << "零均值抖动不该被积分进位姿";
+}
+
+// tau<=0 关闭慢漏: 同样的持续偏差不再被跟进 (老行为)。
+TEST(EkfFusionDirectional, DegenerateSlowLeakCanBeDisabled) {
+    Eigen::Vector3d weak, strong;
+    const auto cov = makeRotatedCov(&weak, &strong);
+    EkfPoseFusion f;
+    auto cfg = makeCfg(1);
+    cfg.degenerate_trans_ratio = 0.06;
+    cfg.process_trans = 1e-4;
+    cfg.degen_leak_tau = 0.0;
+    f.configure(cfg);
+    f.reset(makePose(0, 0, 0, 0));
+
+    MatchResult res;
+    res.converged = true;
+    res.trans_ratio = 0.01;
+    res.fitness = 0.9;
+    const Eigen::Vector3d target = 1.5 * weak;
+    for (int k = 1; k <= 80; ++k) {
+        f.onMatch(makePose(target.x(), target.y(), 0.0, 0.1 * k), cov, res);
+    }
+    EXPECT_LT(std::fabs(f.predict(8.0).trans.dot(weak)), 0.2);
+}
