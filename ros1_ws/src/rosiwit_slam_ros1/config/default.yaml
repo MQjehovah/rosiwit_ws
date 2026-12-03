@@ -37,8 +37,9 @@
 #     < monitor.degraded_fitness(0.70)       ← 定位降级线: 连续 patience 个 1Hz tick 后桥接
 #     < monitor.credible_fitness(0.85)       ← 健康线/桥接退出线
 #   注: 2026-11-29 用 0.85/0.90 做过一轮桥接验证 (15 进/14 出全部正确)，已恢复基线。
-#   注: global.relocation_fitness 目前是 0.70 (2026-11-26 因工作图侵蚀临时下调)，
-#   因此 "relocation >= credible" 这条不变量当前本来就不满足 (启动会告警)，本次不动它。
+#   注: global.relocation_fitness 目前是 0.80 (2026-12-03 现场确认; 2026-11-26 曾因
+#   工作图侵蚀临时下调到 0.70)，仍低于 credible_fitness(0.85)，"relocation >= credible"
+#   这条不变量当前不满足 (启动会告警)，本次不动它。
 #   2026-12-02: 低覆盖率帧若被 accept.mode=1 的"残差改善 + 多帧一致性"仲裁接受, 且内点
 #     达到 matcher.min_inliers_full_score, 算**弱观测**、不计入丢失计数 —— 覆盖率是地图
 #     属性(这片底图点稀), 不是位姿可信度; 只有"没有可用证据"才累计 lost_patience。
