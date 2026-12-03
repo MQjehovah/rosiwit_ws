@@ -315,10 +315,16 @@ bool GicpMatcher::match(const CloudType::Ptr& scan, const PoseStamped& guess,
                 const Eigen::Vector3d lv = es_rot.eigenvalues();   // 升序
                 const double lm = lv(2);
                 if (lm > 1e-12) {
+                    // 2026-12-03: 弱方向不再用特征值下限 (λmax·1e-3) 截断方差, 改成方差上限
+                    // kRotVarCap (σ≈29°)。原来一个 yaw 退化的匹配 (电梯内 fitness 0.06,
+                    // 单帧 yaw 新息 27~32°) 仍报 σ≈9° 的"测量", 融合层于是给它 ~70% 的
+                    // yaw 增益, 并把垃圾 yaw 新息学成 -2°/s 的陀螺零偏 (remap_20261203)。
+                    // 诚实的大方差让 yaw 增益和零偏学习增益按可观测性自动收敛, 不需要门控。
+                    constexpr double kRotVarCap = 0.25;   // rad², 单方向方差上限
                     Eigen::Vector3d cv;
                     for (int i = 0; i < 3; ++i) {
-                        const double li = std::max(lv(i), lm * 1e-3);
-                        cv(i) = (s / static_cast<double>(obs_used)) / li;
+                        const double li = std::max(lv(i), lm * 1e-9);
+                        cv(i) = std::min((s / static_cast<double>(obs_used)) / li, kRotVarCap);
                     }
                     const Eigen::Matrix3d C =
                         es_rot.eigenvectors() * cv.asDiagonal() *

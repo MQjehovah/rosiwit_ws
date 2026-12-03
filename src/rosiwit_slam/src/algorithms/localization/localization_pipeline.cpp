@@ -3358,6 +3358,15 @@ bool LocalizationPipeline::acceptMatch(const MatchResult& res, const CloudType::
             }
             return reject("mahalanobis");
         }
+        // 2026-12-03: yaw 创新门. max_rot_innov_deg 原来只解析没使用. 电梯这类退化
+        // 场景里匹配器 (fitness 0.06) 单帧给出 27~32deg 的 yaw 修正却被接受,
+        // 50s 内把 yaw 拉偏 34deg (remap_20261203 实测); 陀螺/轮速/AHRS 三者一致,
+        // 说明匹配器的 yaw 不可信 -> 直接拒绝整帧, 让 IMU+轮速 coast, 状态按监控报 LOST.
+        // 旁路帧 (reseed 后) 与 Mahalanobis 关闭时不卡.
+        if (m_accept_cfg.max_rot_innov_deg > 0.0 &&
+            std::fabs(e(2)) * 57.2957795 > m_accept_cfg.max_rot_innov_deg) {
+            return reject("innov_yaw");
+        }
         // 位置创新量绝对上限 (2026-11-23): 协方差门限在点云充分时允许 ~1.9m, 挡不住两个
         // 相似结构之间 0.5~0.9m 的"中间解" (实车推车: 输出位姿被拽歪、来回跳).
         // 同样随 coast 放宽: 真实的大偏差连续被拒几帧后仍能被接受, 不会死锁.

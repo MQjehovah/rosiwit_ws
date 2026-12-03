@@ -774,6 +774,7 @@ localization:
     min_coverage: 0.6    # ★2026-11-24: 0.7->0.6 (0.65~0.7 不再冻结位姿); 2026-11-23: 正确匹配实测 0.93~0.96, 转弯错帧 0.39~0.54
     residual_margin: 0.10
     consistent_frames: 2
+    max_rot_innov_deg: 0        # yaw 创新上限/帧 (deg), 0=关. 默认不靠门控: 匹配器的 yaw 方差按可观测性诚实报出 (gicp_matcher kRotVarCap), 融合增益自动收敛; 这里只作最后防线
     mahalanobis_gate: true    # 用匹配协方差做 Mahalanobis 门控
     mahalanobis_chi2: 16.81   # 6DoF 99% 卡方阈值
     mahalanobis_trans_floor: 0.20  # m; GICP 残差协方差的平移下限
