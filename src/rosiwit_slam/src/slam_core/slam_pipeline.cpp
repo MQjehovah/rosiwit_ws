@@ -889,8 +889,7 @@ void SlamPipeline::pushBackendTask(BackendTask task, const KeyFrame& kf) {
     if (m_backend_worker) { m_backend_worker->push(task, kf); return; }
     // 2026-12-02 诊断: 后台 worker 不在就会静默丢掉关键帧
     // -> 地图只有一帧、栅格全灰 (实测 obs=1 横盘)。
-    static std::atomic<int> drop_n{0};
-    const int n = ++drop_n;
+    const int n = ++m_backend_null_drop_n;
     if (n <= 5 || n % 200 == 0) {
         std::cerr << "[Map] backend worker NULL -> keyframe dropped (total=" << n << ")" << std::endl;
     }
@@ -922,11 +921,12 @@ bool SlamPipeline::handleMapping(const SyncPackage& pkg, SlamOutput& out) {
             if (dp > 5.0 || dr > 1.2) kf_ok = false;
         }
         if (!kf_ok) {
-            static int skip_log = 0;
-            if (++skip_log <= 10 || skip_log % 50 == 0) {
+            // 每轮会话重新计数 (原来是函数级 static: 跑久了"前 10 条"额度用光后
+            // 再也不打印, 设备上关键帧全被丢却一条日志都没有)
+            if (++m_kf_skip_log <= 10 || m_kf_skip_log % 50 == 0) {
                 std::cerr << "[Map] skip divergent keyframe z=" << kf.pose.trans.z()
                           << " p=" << kf.pose.trans.transpose()
-                          << " (total=" << skip_log << ")" << std::endl;
+                          << " (total=" << m_kf_skip_log << ")" << std::endl;
             }
         } else {
             m_last_map_kf = kf.pose;
@@ -1374,6 +1374,13 @@ bool SlamPipeline::resetForNewMapping(const std::string& config_path) {
     }
     m_last_lio_feed_time = -1.0;
     m_frontend_name.clear();
+    // 关键帧发散门的参考必须是**本轮会话内**上一个被接受的关键帧。这两个字段是
+    // pipeline 成员而不是模块, 重建模块不会清; 不清就会拿上一轮建图(另一张图的
+    // 坐标系)的最后一个关键帧来比, 新会话所有关键帧全被判发散丢掉 -> submap=0,
+    // 实时栅格没观测 -> /map 一直回放载图时的旧图 (实测 AO3 12-03 第二次新建图)。
+    m_have_map_kf = false;
+    m_last_map_kf = PoseStamped();
+    m_kf_skip_log = 0;
     //
     // 1) 停后端 worker: stopAsync() 只置停止并 detach, 不 join (后端可能正卡在 optimize).
     //    worker 只持有自己的 shared_ptr<IBackend/IMapManager/AnchorState>, 不会访问本对象,
@@ -1475,6 +1482,11 @@ bool SlamPipeline::beginExtendMapping(const MapData& prior, const GridInfo& prio
         clearExtendState();
         return false;
     }
+    // 发散步门只在本轮会话内比较 (同 resetForNewMapping; 扩展会话的第一帧不能拿
+    // 上一轮会话的最后一个关键帧当参考)
+    m_have_map_kf = false;
+    m_last_map_kf = PoseStamped();
+    m_kf_skip_log = 0;
     std::cout << "[SlamPipeline] extend mapping started: prior pts=" << prior_cloud->size()
               << " kfs=" << prior.keyframes.size() << " init=(" << init_pose.trans.x() << ", "
               << init_pose.trans.y() << ", " << std::atan2(init_pose.rot(1, 0), init_pose.rot(0, 0))

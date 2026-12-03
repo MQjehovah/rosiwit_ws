@@ -188,6 +188,9 @@ public:
     bool m_rgb_enabled = true;
     PoseStamped m_last_map_kf;
     bool m_have_map_kf = false;
+    std::atomic<int> m_kf_skip_log{0};        // 本轮会话内被发散门丢掉的关键帧计数 (日志用)
+    std::atomic<int> m_backend_null_drop_n{0}; // pipeline 成员, 每次重建重新计数
+    // (都用 atomic: 旧前端线程 abandon 后可能还有一帧在 handleMapping 里)
 
     ~SlamPipeline() override;
 
