@@ -252,7 +252,7 @@ mapping:
     max_range: 40.0 # 射线有效距离(m),0=不限 (限制远处扇形/稀疏点)
     ground_method: ransac # 地面提取方法 ransac|percentile
     ransac_dist_thr: 0.10 # RANSAC地面距离阈值(m)
-    min_hits: 2 # occupancy_logodds占据命中次数
+    min_hits: 2                 # 占用格最少命中帧数 (ray_casting/occupancy_logodds): 墙后缝隙只有 1~两帧看到, 低于此值回退 unknown
     min_misses: 2 # occupancy_logodds自由未命中次数
     mark_radius: 0 # 栅格标记半径(格)
     post_pipeline: unknown_free,denoise,close # 最终 PGM: 清小块 unknown 噪点 + 去噪 + 闭运算

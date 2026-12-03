@@ -224,12 +224,27 @@ bool RayCastingGridMap::buildFromObservations(const std::vector<Observation>& ob
         }
     }
 
+    // 2026-12-03: 占用要"有多帧证据"。舱壁几乎每帧都命中, 而从门口斜看进井道缝隙的
+    // 墙后结构只有 1~2 个关键帧命中 —— 原来第一帧命中就写 100, 于是在边界外挂出
+    // 0.3~0.4m 的大块"噪点"。低于 min_hits 的格子回退成 unknown (软代价), 不写 100。
+    const int need_hits = std::max(1, cfg.min_hits);
+    int low_evidence = 0;
+    if (need_hits > 1) {
+        for (size_t i = 0; i < data.size(); ++i) {
+            if (data[i] == 100 && hits[i] < static_cast<uint16_t>(need_hits)) {
+                data[i] = -1;
+                ++low_evidence;
+            }
+        }
+    }
+
     int free_cells = 0;
     for (auto v : data) if (v == 0) ++free_cells;
     std::cout << "[RayCast] " << width << "x" << height
               << " obs=" << obs.size() << " rays=" << rays
               << " occupied=" << occupied_cells << " free=" << free_cells
               << " cleared=" << cleared_cells
+              << " low_evidence=" << low_evidence << " min_hits=" << need_hits
               << " total=" << data.size()
               << " res=" << res << std::endl;
 
