@@ -3315,6 +3315,10 @@ bool LocalizationPipeline::acceptMatch(const MatchResult& res, const CloudType::
         Eigen::Matrix<double, 6, 1> e;
         poseInnovation(res.pose, guess, e);
         Eigen::Matrix<double, 6, 6> C = res.cov;
+        // 新息协方差 = P_prior + R (NEES 的标准口径)。只用 R 会把"走廊里已经涨大的
+        // 先验不确定度"忽略掉: 出走廊/特征处的锚回新息就是累计漂移, 会被当成离群拒掉。
+        Eigen::Matrix<double, 6, 6> P_prior;
+        if (m_fusion && m_fusion->getCov(P_prior)) C += P_prior;
         // 对应点少时 GICP 的协方差被低估 (残差平方口径), 常数 floor 会把
         // 0.04m 的正常修正判成离群 (实测旋转时连续 coast 28 帧). 这里按
         // 对应点数放大 floor: n=ref 时系数 1, n 越小越宽松 (上限 6 倍方差).
