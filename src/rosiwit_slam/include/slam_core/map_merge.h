@@ -34,6 +34,7 @@ struct MapMergeStats {
     size_t prior_kf = 0;
     size_t new_kf = 0;
     size_t dropped_kf = 0;   // 缺少点云/位姿异常被丢掉的关键帧
+    size_t dropped_obs = 0;  // 2026-12-03: 本次会话已覆盖而被去重掉的 prior 观测
 };
 
 namespace map_merge_detail {
@@ -123,9 +124,36 @@ inline MapMergeStats mergeExtendedMap(CloudType::Ptr& merged_cloud,
     // ★ 2026-12-02 审计 C2: KeyFrame.cloud 是**机体系**扫描 (fast_lio2_frontend:464,
     //   所有消费者都按 world = pose ∘ cloud 用)。只需换 pose, 点云不动;
     //   之前把点云也乘 init 是二次变换 -> 存出的 xzmap 新区域几何错误。
+    // 2026-12-03: observation dedupe. This session re-covers an area -> keep the session
+    // observations and drop the prior ones there; otherwise the same wall is rasterized
+    // twice from two sets (few-cm registration offset) -> double lines / thick blocks.
+    // Coverage: prior origin inside 1.5m of any session keyframe (1m grid, 3x3).
+    const double cover_cell = 1.0;
+    std::unordered_set<int64_t> cover;
+    cover.reserve(new_kfs.size() * 2 + 16);
+    auto cover_key = [](int64_t cx, int64_t cy) {
+        return (cx << 32) ^ (cy & 0xffffffff);
+    };
+    for (const auto& kf : new_kfs) {
+        if (!kf.cloud || kf.cloud->empty()) continue;
+        const Eigen::Vector3d p = init_pose.rot * kf.pose.trans + init_pose.trans;
+        cover.insert(cover_key(static_cast<int64_t>(std::floor(p.x() / cover_cell)),
+                               static_cast<int64_t>(std::floor(p.y() / cover_cell))));
+    }
+    auto covered = [&](const Eigen::Vector3d& p) {
+        if (cover.empty()) return false;
+        const int64_t cx = static_cast<int64_t>(std::floor(p.x() / cover_cell));
+        const int64_t cy = static_cast<int64_t>(std::floor(p.y() / cover_cell));
+        for (int dx = -1; dx <= 1; ++dx)
+            for (int dy = -1; dy <= 1; ++dy)
+                if (cover.count(cover_key(cx + dx, cy + dy))) return true;
+        return false;
+    };
+
     merged_kfs.reserve(prior_kfs.size() + new_kfs.size());
     for (const auto& kf : prior_kfs) {
         if (!kf.cloud || kf.cloud->empty()) { ++st.dropped_kf; continue; }
+        if (covered(kf.pose.trans)) { ++st.dropped_kf; continue; }
         merged_kfs.push_back(kf);
     }
     st.prior_kf = merged_kfs.size();
@@ -143,6 +171,7 @@ inline MapMergeStats mergeExtendedMap(CloudType::Ptr& merged_cloud,
     // 观测 (射线证据): 逐帧原点 + 端点一起变换
     auto append_obs = [&](const std::vector<Observation>& src, bool transform) {
         for (const auto& ob : src) {
+            if (!transform && covered(ob.origin)) { ++st.dropped_obs; continue; }
             Observation o = ob;
             if (transform) {
                 o.origin = init_pose.rot * ob.origin + init_pose.trans;

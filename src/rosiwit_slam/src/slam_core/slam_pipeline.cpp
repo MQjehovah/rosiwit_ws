@@ -1577,7 +1577,7 @@ bool SlamPipeline::finalizeExtendMapping(MapMergeStats& out) {
     out = st;
     std::cout << "[SlamPipeline] extend map merged: prior " << st.prior_pts << " + new "
               << st.new_pts << " -> " << st.merged_pts << " pts, kfs " << st.prior_kf << " + "
-              << st.new_kf << " (dropped " << st.dropped_kf << ")" << std::endl;
+              << st.new_kf << " (dropped kf " << st.dropped_kf << ", obs " << st.dropped_obs << ")" << std::endl;
     return true;
 }
 

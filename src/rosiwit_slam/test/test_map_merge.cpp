@@ -126,3 +126,39 @@ TEST(MapMerge, DropsKeyframesWithoutCloud) {
     EXPECT_EQ(st.dropped_kf, 1u);
     EXPECT_TRUE(kfs.empty());
 }
+
+// 2026-12-03: 本次会话重走过的区域, prior 观测/关键帧要被去重, 否则同一面墙
+// 被两套观测 (配准差几厘米) 各栅格化一次 -> 双线/重块
+TEST(MapMerge, DropsPriorDataCoveredBySession) {
+    const auto prior_cloud = makeCloud({{0, 0, 0}, {10, 0, 0}});
+    const auto session_cloud = makeCloud({{0, 0, 0}});
+    KeyFrame kf_prior_a;
+    kf_prior_a.pose = makePose(0, 0, 0);
+    kf_prior_a.cloud = makeCloud({{0, 0, 0}});
+    KeyFrame kf_prior_b;
+    kf_prior_b.pose = makePose(10, 0, 0);
+    kf_prior_b.cloud = makeCloud({{10, 0, 0}});
+    KeyFrame kf_new;
+    kf_new.pose = makePose(0.2f, 0.1f, 0);
+    kf_new.cloud = makeCloud({{0, 0, 0}});
+    Observation oa;
+    oa.origin = Eigen::Vector3d(0, 0, 0);
+    oa.cloud = makeCloud({{0, 0, 0}});
+    Observation ob;
+    ob.origin = Eigen::Vector3d(10, 0, 0);
+    ob.cloud = makeCloud({{10, 0, 0}});
+    Observation on;
+    on.origin = Eigen::Vector3d(0.2, 0.1, 0);
+    on.cloud = makeCloud({{0, 0, 0}});
+
+    CloudType::Ptr merged;
+    std::vector<KeyFrame> kfs;
+    std::vector<Observation> obs;
+    const auto st = mergeExtendedMap(merged, kfs, obs, prior_cloud, {kf_prior_a, kf_prior_b},
+                                     {oa, ob}, session_cloud, {kf_new}, {on}, makePose(0, 0, 0), 0.05f);
+    ASSERT_TRUE(st.ok);
+    EXPECT_EQ(st.dropped_obs, 1u);   // oa covered by this session
+    EXPECT_EQ(st.dropped_kf, 1u);    // kf_prior_a likewise
+    EXPECT_EQ(kfs.size(), 2u);       // prior_b + new
+    EXPECT_EQ(obs.size(), 2u);       // ob + on
+}
