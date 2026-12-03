@@ -309,6 +309,7 @@ private:
     std::atomic<bool> debug_map_published_{false};            // 每进一次模式只发一次 global_map
     std::atomic<double> realtime_grid_map_area_{0.0};   // 主线程写(1Hz), tick 读
     std::atomic<bool> curr_pose_valid_{false};    // 用于定位高频重发
+    std::atomic<int> core_state_{0};              // 最近一次核心输出状态 (SlamState, 高频路径用来判 LOST)
     ros::Time last_new_pose_ros_;
     ros::Time last_high_rate_pub_;
     ros::Time last_high_rate_tf_;

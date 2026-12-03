@@ -91,7 +91,9 @@ void Ros1SlamInterface::publishCurrPose() {
     schedulePlanarJob();
 
     SlamOutput out;
-    const bool have_out = engine_.latestOutput(out) && out.has_new_pose;
+    const bool got_out = engine_.latestOutput(out);
+    if (got_out) core_state_.store(static_cast<int>(out.state));   // 高频路径判 LOST 用
+    const bool have_out = got_out && out.has_new_pose;
 
     // [PubProbe] 发布心跳：区分“发布链路被锁住”和“核心没有新位姿”。
     {
@@ -295,6 +297,14 @@ void Ros1SlamInterface::publishHighRateLocalizationPose(bool info_published) {
         return;
     }
     const ros::Time now = ros::Time::now();
+    // 2026-12-02: LOST 立即冻结最后有效位姿。原来 LOST 后还有 1s 的"新鲜期"继续用
+    // ESKF 预测推进 (预测 = 最后修正 + 轮速积分) -> 丢定位后位置会跟着轮速漂,
+    // 再叠加恢复时的重定位, 看起来就是"出门后车在地图上跑偏/跳变"。
+    if (core_state_.load() == static_cast<int>(rosiwit_slam::SlamState::LOST)) {
+        broadcastMapOdom();              // 冻结并持续广播最后有效 map->odom
+        publishSlamInfoThrottled();      // info 用冻结的 curr_pose_ (不再被 pred 覆盖)
+        return;
+    }
     // 高频输出用 ESKF 传播到"现在"的位姿, 而不是零阶保持上一帧匹配结果:
     // 匹配是 10Hz, 保持会造成 100~200ms 滞后和阶梯感.
     rosiwit_slam::PoseStamped pred;

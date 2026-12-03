@@ -264,6 +264,9 @@ mapping:
     realtime_min_component_cells: 30 # 0.05m 实时图与最终图同分辨率, 去噪阈值也用 30 格
     realtime_close_radius: 1 # 实时闭运算半径(格)
     realtime_skeleton_width: 0 # 实时图不做骨架化
+    realtime_window_m: 15.0     # 2026-12-03 实时 /map 局部窗口半径 (m): 每秒只重推机器人周围 R+2m 内的
+                                # 观测并并进常驻整图, 窗外保留上次值; 0 = 全量重建 (ARM 上整站图每次数秒).
+                                # 落盘 map.pgm 仍是全量重建, 不受此参数影响.
     line_min_len_m: 0.0 # Hough线段最小长度(m)
     axis_snap: false # Hough线段吸附水平/垂直
 localization:
