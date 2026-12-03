@@ -252,6 +252,12 @@ bool PcdMapManager::init(const std::string& config_path) {
         if (gv("realtime_skeleton_width")) {
             grid_realtime_post_cfg_.skeleton_width = gv("realtime_skeleton_width").as<int>();
         }
+        // 2026-12-03: 实时 /map 局部窗口 (m, 半径; 0 = 全量重建)。每次只重推机器人周围
+        // R+2m 内的观测, 结果并进常驻整图; 落盘仍是全量。ARM 上全量随关键帧数线性涨。
+        if (gv("realtime_window_m")) {
+            realtime_window_m_ = gv("realtime_window_m").as<double>();
+            if (!(realtime_window_m_ > 0.0)) realtime_window_m_ = 0.0;
+        }
     } catch (const std::exception& e) {
         std::cerr << "[PcdMapManager] Config parse error: " << e.what() << std::endl;
         return false;
@@ -407,6 +413,7 @@ void PcdMapManager::unlockForMapping() {
 }
 
 bool PcdMapManager::loadMap(const std::string& name) {
+    resetRealtimeGridCache();   // 2026-12-03: 换了地图, 常驻整图/上次结果作废
     final_map_locked_ = false;   // 2026-12-02 B-I2: 载图 = 新会话, 上个扩展会话的锁不能带过来
     // 2026-12-01: 换图/载图 -> 实时栅格累加器必须重建, 否则新老图混在一张栅格里
     const std::string path = (!name.empty() && name[0] == '/')
@@ -436,6 +443,7 @@ bool PcdMapManager::loadMap(const std::string& name) {
 }
 
 bool PcdMapManager::appendMap(const std::string& name) {
+    resetRealtimeGridCache();   // 2026-12-03
     final_map_locked_ = false;   // 2026-12-02 B-I2
     PoseStamped identity;
     identity.time = -1.0;
@@ -573,8 +581,9 @@ bool PcdMapManager::addSubMap(const KeyFrame& kf) {
     // 2026-12-02 诊断: 每合入一个关键帧打一次 (前 5 次 + 每 20 次),
     // 用来判断"后端到底有没有在合并关键帧"
     {
-        static std::atomic<int> kf_n{0};
-        const int n = ++kf_n;
+        // 2026-12-03: 原来是函数级 static (整个进程共用), 换 map manager 后计数不归零,
+        // 新会话的前几个子图根本不打印, 排障时误以为"没有子图"。改成按实例计数。
+        const int n = ++m_submap_log_n;
         if (n <= 5 || n % 20 == 0) {
             std::cout << "[PcdMapManager] submap #" << n << " pts=" << transformed->size()
                       << " obs=" << observations_.size() << std::endl;
@@ -1001,11 +1010,13 @@ void PcdMapManager::gridWorker() {
         Eigen::Affine3d T;
         GridInfo prior;
         bool has_prior = false;
+        uint64_t revision = 0;
         {
             // 核心锁只在这里短暂持有 (拷观测列表 = 一堆 shared_ptr)
             std::lock_guard<std::mutex> lock(m_mutex_);
             if (!global_map_ || global_map_->empty()) continue;
             observations = observations_;
+            revision = m_revision_.load();
             cfg = grid_cfg_;
             post = grid_post_cfg_;
             gen_name = grid_gen_name_;
@@ -1016,13 +1027,118 @@ void PcdMapManager::gridWorker() {
         }
         cfg.resolution = res;
         cfg.point_spacing = save_voxel;
+
+        // ---- 2026-12-03 局部窗口: 只重推机器人(最新观测)周围 R+2m 内的观测 ----
+        // 全量重推的代价随关键帧数线性涨 (ARM 上一张整站图每次数秒), 1Hz 跟不上。
+        // 窗口内仍是同一套 ray cast + 后处理, 结果并进常驻整图, 窗口外保留上次值。
+        const bool windowed = realtime_window_m_ > 0.0;
+        std::vector<Observation> sel;
+        Eigen::Vector3d center = Eigen::Vector3d::Zero();
+        if (windowed) {
+            center = observations.back().origin;
+            const double r = realtime_window_m_ + 2.0;
+            const double r2 = r * r;
+            sel.reserve(observations.size());
+            for (const auto& ob : observations) {
+                const double dx = ob.origin.x() - center.x();
+                const double dy = ob.origin.y() - center.y();
+                if (dx * dx + dy * dy <= r2) sel.push_back(ob);
+            }
+            if (sel.empty()) sel = observations;
+        } else {
+            sel = observations;
+        }
+        // 地图版本/分辨率/变换都没变 (车静止、没新关键帧): 结果不会变, 不重推
+        {
+            std::lock_guard<std::mutex> lk(m_grid_mu);
+            if (m_grid_result && m_rt_built_revision == revision &&
+                std::abs(m_rt_built_res - res) < 1e-9 && m_rt_built_T.isApprox(T, 1e-9)) {
+                continue;
+            }
+        }
+
         GridInfo info;
-        if (!buildGridLockedFree(observations, cfg, post, gen_name, save_voxel, T, prior, has_prior, info))
+        if (!buildGridLockedFree(sel, cfg, post, gen_name, save_voxel, T, prior, has_prior, info))
             continue;
-        auto done = std::make_shared<const GridInfo>(std::move(info));
+        std::shared_ptr<const GridInfo> done;
+        if (windowed) {
+            done = mergeRealtimeWindow(info, T * center, realtime_window_m_);
+        } else {
+            done = std::make_shared<const GridInfo>(std::move(info));
+        }
         std::lock_guard<std::mutex> lk(m_grid_mu);
         m_grid_result = done;
+        m_rt_built_revision = revision;
+        m_rt_built_res = res;
+        m_rt_built_T = T;
     }
+}
+
+// 把局部重建结果整块并进常驻整图 (bbox 自动扩, 本次没覆盖到的格子保留旧值)。
+// 返回整图快照 (拷贝, 调用方拿到的不会在下一轮被改写)。
+std::shared_ptr<const GridInfo> PcdMapManager::mergeRealtimeWindow(
+    const GridInfo& local, const Eigen::Vector3d& center, double R) {
+    (void)center; (void)R;   // 窗口只用来选观测; 选中的观测能看到的范围整块并入
+    std::lock_guard<std::mutex> lk(m_grid_mu);
+    const double res = local.resolution;
+    if (!m_rt_full || std::abs(m_rt_full->resolution - res) > 1e-9 || m_rt_full->data.empty()) {
+        m_rt_full = std::make_shared<GridInfo>(local);   // 首帧: 整个局部结果作为底图
+        return std::make_shared<const GridInfo>(*m_rt_full);
+    }
+    GridInfo& full = *m_rt_full;
+    if (local.data.empty()) return std::make_shared<const GridInfo>(full);
+    // 整图需要覆盖的世界范围 = 旧整图 ∪ 本次局部结果
+    const double lx0 = local.origin_x, ly0 = local.origin_y;
+    const double lx1 = lx0 + local.width * res, ly1 = ly0 + local.height * res;
+    const double fx0 = std::min(full.origin_x, lx0), fy0 = std::min(full.origin_y, ly0);
+    const double fx1 = std::max(full.origin_x + full.width * res, lx1);
+    const double fy1 = std::max(full.origin_y + full.height * res, ly1);
+    if (fx0 < full.origin_x - 1e-9 || fy0 < full.origin_y - 1e-9 ||
+        fx1 > full.origin_x + full.width * res + 1e-9 ||
+        fy1 > full.origin_y + full.height * res + 1e-9) {
+        // 整图 bbox 不够: 重新分配, 旧内容搬到新位置, 其余 unknown(-1)
+        GridInfo nf;
+        nf.resolution = res;
+        nf.origin_x = fx0;
+        nf.origin_y = fy0;
+        nf.width = static_cast<int>(std::ceil((fx1 - fx0) / res - 1e-9));
+        nf.height = static_cast<int>(std::ceil((fy1 - fy0) / res - 1e-9));
+        nf.data.assign(static_cast<size_t>(nf.width) * nf.height, -1);
+        const int oox = static_cast<int>(std::lround((full.origin_x - fx0) / res));
+        const int ooy = static_cast<int>(std::lround((full.origin_y - fy0) / res));
+        for (int y = 0; y < full.height; ++y) {
+            const int ty = y + ooy;
+            if (ty < 0 || ty >= nf.height) continue;
+            for (int x = 0; x < full.width; ++x) {
+                const int tx = x + oox;
+                if (tx < 0 || tx >= nf.width) continue;
+                nf.data[static_cast<size_t>(ty) * nf.width + tx] =
+                    full.data[static_cast<size_t>(y) * full.width + x];
+            }
+        }
+        full = std::move(nf);
+    }
+    // 本次局部结果覆盖到的格子: 新值覆盖 (含 free); 没覆盖到的: 保留旧值
+    const int offx = static_cast<int>(std::lround((lx0 - full.origin_x) / res));
+    const int offy = static_cast<int>(std::lround((ly0 - full.origin_y) / res));
+    for (int y = 0; y < local.height; ++y) {
+        const int ty = y + offy;
+        if (ty < 0 || ty >= full.height) continue;
+        for (int x = 0; x < local.width; ++x) {
+            const int tx = x + offx;
+            if (tx < 0 || tx >= full.width) continue;
+            full.data[static_cast<size_t>(ty) * full.width + tx] =
+                local.data[static_cast<size_t>(y) * local.width + x];
+        }
+    }
+    return std::make_shared<const GridInfo>(full);
+}
+
+void PcdMapManager::resetRealtimeGridCache() {
+    std::lock_guard<std::mutex> lk(m_grid_mu);
+    m_grid_result.reset();
+    m_rt_full.reset();
+    m_rt_built_revision = ~static_cast<uint64_t>(0);
 }
 
 bool PcdMapManager::generateGridFromCloud(const CloudType::Ptr& cloud, double resolution,
@@ -1063,6 +1179,7 @@ bool PcdMapManager::getObservations(std::vector<Observation>& out) {
 bool PcdMapManager::replaceMap(const CloudType::Ptr& cloud,
                                const std::vector<Observation>& obs) {
     if (!cloud || cloud->empty()) return false;
+    resetRealtimeGridCache();   // 2026-12-03: 扩展合并后的新整图, 实时缓存作废
     double voxel = 0.3;
     {
         std::lock_guard<std::mutex> lock(m_mutex_);

@@ -107,6 +107,7 @@ private:
     void trimSubmaps();
     PoseStamped m_frontier_anchor_;      // 前沿锚点 A = G_last*P_last^{-1}, 新位姿经 A∘R 转到修正系
     mutable std::mutex m_mutex_;         // 保护 global_map_ / submaps_ / anchor; const 查询也加锁
+    std::atomic<int> m_submap_log_n{0};    // 本实例内的子图序号 (日志用, 每个新 manager 从 1 开始)
     std::atomic<uint64_t> m_revision_{0}; // 地图内容版本号
     double save_voxel_ = 0.3;            // 保存/重建全局地图时的体素大小(m), yaml: map_save_voxel
     // 增量体素累积: voxel key -> (global_map_ 里的下标, 该体素已合并的点数).
@@ -149,6 +150,16 @@ private:
     double m_grid_pending_res = 0.05;
     std::shared_ptr<const GridInfo> m_grid_result;   // 最近一次完成的图
     std::shared_ptr<const GridInfo> m_grid_building;   // 正在对外提供的图 (取快照旰拷贝)
+    // 2026-12-03: 实时 /map 局部窗口 — 每次只重推机器人周围 R+2m 内的观测, 并进常驻整图
+    //   (全量重推代价随关键帧数线性涨, ARM 上一张整站图每次数秒, 1Hz 跟不上)
+    double realtime_window_m_ = 15.0;          // yaml: mapping.grid.realtime_window_m (半径 m, 0=全量)
+    std::shared_ptr<GridInfo> m_rt_full;       // 常驻整图 (仅 grid worker 写, m_grid_mu 保护)
+    uint64_t m_rt_built_revision = ~static_cast<uint64_t>(0);   // 上次结果对应的地图版本 (没变就不重推)
+    double m_rt_built_res = 0.0;
+    Eigen::Affine3d m_rt_built_T = Eigen::Affine3d::Identity();
+    std::shared_ptr<const GridInfo> mergeRealtimeWindow(const GridInfo& local,
+                                                        const Eigen::Vector3d& center, double R);
+    void resetRealtimeGridCache();             // 换图/载图/扩展合并后清常驻整图
     GridPostConfig grid_post_cfg_;      // 最终 PGM 的 2D 后处理管道
     Eigen::Affine3d m_grid_T_ = Eigen::Affine3d::Identity();   // 会话系 -> 地图系 (扩展建图, finalize 后置回单位)
     GridPostConfig grid_realtime_post_cfg_;

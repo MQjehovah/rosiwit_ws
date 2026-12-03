@@ -171,6 +171,11 @@ bool RayCastingGridMap::buildFromObservations(const std::vector<Observation>& ob
         vg.filter(*scans[i]);
         grounds[i] = fitGround(scans[i], cfg);
     }
+    {
+        std::vector<Eigen::Vector3d> origins(obs.size());
+        for (size_t i = 0; i < obs.size(); ++i) origins[i] = obs[i].origin;
+        rejectGroundOutliersBySensorHeight(grounds, origins);
+    }
 
     std::cout << "[RayCast] ground_method=" << cfg.ground_method
               << " band=[" << cfg.min_height << "," << cfg.max_height << "]"

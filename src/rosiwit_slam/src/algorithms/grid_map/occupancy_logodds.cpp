@@ -132,6 +132,11 @@ bool LogOddsGridMap::buildFromObservations(const std::vector<Observation>& obs,
         vg.filter(*scans[i]);
         grounds[i] = fitGround(scans[i], cfg);
     }
+    {
+        std::vector<Eigen::Vector3d> origins(obs.size());
+        for (size_t i = 0; i < obs.size(); ++i) origins[i] = obs[i].origin;
+        rejectGroundOutliersBySensorHeight(grounds, origins);
+    }
 
     int width  = static_cast<int>(std::ceil(span_x / res)) + 3;
     int height = static_cast<int>(std::ceil(span_y / res)) + 3;
