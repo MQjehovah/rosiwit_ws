@@ -43,6 +43,24 @@ Eigen::Matrix<double, 6, 6> makeRotatedCov(Eigen::Vector3d* weak_out = nullptr,
     if (strong_out) *strong_out = V.col(1);
     return cov;
 }
+
+// 同上, 但弱方向方差可调 (默认 100; 现场走廊里约 0.2~0.3)。
+Eigen::Matrix<double, 6, 6> makeRotatedCovVar(double weak_var,
+                                             Eigen::Vector3d* weak_out = nullptr,
+                                             Eigen::Vector3d* strong_out = nullptr) {
+    const double a = M_PI / 4.0;
+    Eigen::Matrix3d V;
+    V << std::cos(a), -std::sin(a), 0.0,
+         std::sin(a),  std::cos(a), 0.0,
+         0.0,          0.0,         1.0;
+    const Eigen::Matrix3d R = V * Eigen::Vector3d(weak_var, 0.01, 0.01).asDiagonal() * V.transpose();
+    Eigen::Matrix<double, 6, 6> cov = Eigen::Matrix<double, 6, 6>::Identity();
+    for (int i = 0; i < 3; ++i) cov(i, i) = 1e-4;
+    cov.block<3, 3>(3, 3) = R;
+    if (weak_out) *weak_out = V.col(0);
+    if (strong_out) *strong_out = V.col(1);
+    return cov;
+}
 }  // namespace
 
 // 方向性更新: 沿弱方向的新息不跟, 沿横向照常修正 (斜走廊不再两轴一起降权)。
@@ -171,70 +189,48 @@ TEST(EkfFusionDirectional, AxisObservationIsBoundedAndOnlyMovesAxis) {
     EXPECT_NEAR(out.trans.x(), 10.0 + d.last_axis_applied, 1e-9);
 }
 
-// ---- 沿轴慢漏 (2026-12-03 长走廊) ----
-// 退化帧里弱方向增益≈0, 持续同向的沿轴新息应被低通后慢慢跟上 (否则 odom 误差无界),
-// 但单帧不能瞬移; 只修位姿, 不喂速度。
-TEST(EkfFusionDirectional, DegenerateSlowLeakFollowsPersistentBias) {
+// ---- 退化/走廊: 沿轴不修 (2026-12-03, degeneracy-aware) ----
+// 走廊态下弱方向增益必须为 0: 车静止时匹配给出持续的沿轴新息, 位姿不能跟着爬。
+// 这就是现场"车不动、位姿后撤 2.6 m"的机制。
+TEST(EkfFusionDirectional, AxisHoldDoesNotDragStationaryPose) {
     Eigen::Vector3d weak, strong;
-    const auto cov = makeRotatedCov(&weak, &strong);
+    const auto cov = makeRotatedCovVar(0.30, &weak, &strong);   // sigma_weak≈0.55 m
     EkfPoseFusion f;
     auto cfg = makeCfg(1);
     cfg.degenerate_trans_ratio = 0.06;
-    cfg.process_trans = 1e-4;      // 弱方向先验不涨: 隔离出慢漏本身的效果
-    cfg.degen_leak_tau = 2.0;
-    cfg.degen_leak_deadband = 0.3;
     f.configure(cfg);
     f.reset(makePose(0, 0, 0, 0));
+    f.setAlongAxisHold(true);
 
     MatchResult res;
     res.converged = true;
-    res.trans_ratio = 0.01;        // 方向性退化帧
+    res.trans_ratio = 0.10;   // 走廊实测区间: 不算退化, 但沿轴匹配不可信
     res.fitness = 0.9;
-    const double D = 1.5;
-    const Eigen::Vector3d target = D * weak;
+    const Eigen::Vector3d target = 1.5 * weak;
     for (int k = 1; k <= 80; ++k) {
         f.onMatch(makePose(target.x(), target.y(), 0.0, 0.1 * k), cov, res);
     }
-    const Eigen::Vector3d out = f.predict(8.0).trans;
-    EXPECT_GT(out.dot(weak), 1.0) << "持续同向的沿轴偏差应有界跟进";
-    EXPECT_LT(out.dot(weak), D + 0.05);
-}
+    EXPECT_LT(std::fabs(f.predict(8.0).trans.dot(weak)), 0.05)
+        << "走廊态沿轴不修, 静止位姿不能被匹配拖走";
 
-// 零均值抖动 (别名/两帧来回) 的低通均值≈0, 低于死区, 位姿不该跟着抖。
-TEST(EkfFusionDirectional, DegenerateSlowLeakIgnoresZeroMeanJitter) {
-    Eigen::Vector3d weak, strong;
-    const auto cov = makeRotatedCov(&weak, &strong);
-    EkfPoseFusion f;
-    auto cfg = makeCfg(1);
-    cfg.degenerate_trans_ratio = 0.06;
-    cfg.process_trans = 1e-4;
-    cfg.degen_leak_tau = 2.0;
-    cfg.degen_leak_deadband = 0.3;
-    f.configure(cfg);
-    f.reset(makePose(0, 0, 0, 0));
-
-    MatchResult res;
-    res.converged = true;
-    res.trans_ratio = 0.01;
-    res.fitness = 0.9;
-    for (int k = 1; k <= 100; ++k) {
-        const double sign = (k % 2 == 0) ? 1.0 : -1.0;
-        const Eigen::Vector3d e = (0.6 * sign) * weak;
-        f.onMatch(makePose(e.x(), e.y(), 0.0, 0.1 * k), cov, res);
+    // 对照: 关掉 hold, 同样的匹配会把位姿拉走 (现场后撤的机制)
+    EkfPoseFusion g;
+    g.configure(cfg);
+    g.reset(makePose(0, 0, 0, 0));
+    for (int k = 1; k <= 80; ++k) {
+        g.onMatch(makePose(target.x(), target.y(), 0.0, 0.1 * k), cov, res);
     }
-    const Eigen::Vector3d out = f.predict(10.0).trans;
-    EXPECT_LT(std::fabs(out.dot(weak)), 0.05) << "零均值抖动不该被积分进位姿";
+    EXPECT_GT(std::fabs(g.predict(8.0).trans.dot(weak)), 0.3)
+        << "没有 hold 时弱方向增益会把位姿拉向匹配";
 }
 
-// tau<=0 关闭慢漏: 同样的持续偏差不再被跟进 (老行为)。
-TEST(EkfFusionDirectional, DegenerateSlowLeakCanBeDisabled) {
+// 逐帧退化 (trans_ratio < 阈值) 也要 hold, 不依赖走廊状态。
+TEST(EkfFusionDirectional, DegenerateFrameHoldsAxis) {
     Eigen::Vector3d weak, strong;
-    const auto cov = makeRotatedCov(&weak, &strong);
+    const auto cov = makeRotatedCovVar(0.30, &weak, &strong);
     EkfPoseFusion f;
     auto cfg = makeCfg(1);
     cfg.degenerate_trans_ratio = 0.06;
-    cfg.process_trans = 1e-4;
-    cfg.degen_leak_tau = 0.0;
     f.configure(cfg);
     f.reset(makePose(0, 0, 0, 0));
 
@@ -246,5 +242,38 @@ TEST(EkfFusionDirectional, DegenerateSlowLeakCanBeDisabled) {
     for (int k = 1; k <= 80; ++k) {
         f.onMatch(makePose(target.x(), target.y(), 0.0, 0.1 * k), cov, res);
     }
-    EXPECT_LT(std::fabs(f.predict(8.0).trans.dot(weak)), 0.2);
+    EXPECT_LT(std::fabs(f.predict(8.0).trans.dot(weak)), 0.05);
+}
+
+// 走廊里不收缩弱方向协方差; 出走廊后正常增益把累计漂移锚回来。
+TEST(EkfFusionDirectional, AxisHoldGrowsCovThenAnchors) {
+    Eigen::Vector3d weak, strong;
+    const auto cov = makeRotatedCovVar(0.30, &weak, &strong);
+    EkfPoseFusion f;
+    auto cfg = makeCfg(1);
+    cfg.degenerate_trans_ratio = 0.06;
+    f.configure(cfg);
+    f.reset(makePose(0, 0, 0, 0));
+    f.setAlongAxisHold(true);
+
+    MatchResult res;
+    res.converged = true;
+    res.trans_ratio = 0.10;
+    res.fitness = 0.9;
+    Eigen::Matrix<double, 6, 6> P0, P1;
+    ASSERT_TRUE(f.getCov(P0));
+    const double var0 = (weak.transpose() * P0.block<3, 3>(3, 3) * weak)(0, 0);
+    for (int k = 1; k <= 40; ++k) {
+        f.onMatch(makePose(0.0, 0.0, 0.0, 0.1 * k), cov, res);
+    }
+    ASSERT_TRUE(f.getCov(P1));
+    const double var1 = (weak.transpose() * P1.block<3, 3>(3, 3) * weak)(0, 0);
+    EXPECT_GE(var1, var0 * 0.9) << "hold 期间弱方向协方差不能被收缩";
+
+    // 出走廊: 匹配在沿轴 1 m 处 (累计漂移), 一帧就应开始往回修
+    f.setAlongAxisHold(false);
+    res.trans_ratio = 0.5;   // 特征恢复, 沿轴可观
+    f.onMatch(makePose(weak.x(), weak.y(), 0.0, 5.0), cov, res);
+    EXPECT_GT(std::fabs(f.predict(5.0).trans.dot(weak)), 0.05)
+        << "锚回: 释放 hold 后沿轴修正要生效";
 }

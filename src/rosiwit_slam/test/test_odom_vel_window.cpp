@@ -153,6 +153,49 @@ TEST(OdomVelWindow, StoppedRobotYieldsZeroVelocity)
     EXPECT_GE(zeros, 15) << "停车后应持续给出 0 观测, 得到 " << zeros;
 }
 
+// 10/15 Hz 平滑里程计: 旧实现 max_span=0.15 只留 2 个样本, 永远不出观测
+// (test_ekf_prior 就是 10 Hz 喂的)。
+TEST(OdomVelWindow, LowRateSmoothOdomProducesVelocity) {
+    for (const double hz : {10.0, 15.0}) {
+        OdomVelWindow w;
+        w.configure(0.08, 0.15);
+        int produced = 0;
+        double last_v = -1.0;
+        for (int k = 0; k < 20; ++k) {
+            Eigen::Vector2d v;
+            double span = 0.0;
+            if (w.push(k / hz, Eigen::Vector2d(1.0 * k / hz, 0.0), 0.0, v, span)) {
+                ++produced;
+                last_v = v.x();
+            }
+        }
+        EXPECT_GT(produced, 10) << "hz=" << hz;
+        EXPECT_NEAR(last_v, 1.0, 0.05) << "hz=" << hz;
+    }
+}
+
+// 3:1 阶梯里程计 (50 Hz 发布, 位置每 3 帧更新): 旧实现把"还没更新"误判成停车 ->
+// 行驶中报零速度, 其余样本是 1.5v 的垃圾。
+TEST(OdomVelWindow, ThreeToOneQuantizedOdomNoZeroWhileMoving) {
+    OdomVelWindow w;
+    w.configure(0.08, 0.15);
+    int zeros = 0, produced = 0;
+    double maxerr = 0.0;
+    for (int k = 0; k < 60; ++k) {
+        const double p = 3.0 * 0.02 * std::floor(k / 3.0);   // 1 m/s
+        Eigen::Vector2d v;
+        double span = 0.0;
+        if (w.push(k * 0.02, Eigen::Vector2d(p, 0.0), 0.0, v, span)) {
+            ++produced;
+            if (v.norm() < 1e-9) ++zeros;
+            maxerr = std::max(maxerr, std::fabs(v.x() - 1.0));
+        }
+    }
+    EXPECT_EQ(zeros, 0) << "行驶中不能报零速度";
+    EXPECT_LT(maxerr, 0.2) << "maxerr=" << maxerr;
+    EXPECT_GT(produced, 30);
+}
+
 // 端到端: 这种里程计喂给 EKF 先验, 速度状态应收敛到真实速度, 而不是被 0/双倍观测带偏、
 // 并被卡方门控大量拒收。 (修复前: 一半样本被拒, 速度在 1.6~1.8 徘徊)
 TEST(EkfPriorOdomWindow, QuantizedOdomConvergesToTrueSpeedWithFewRejections)

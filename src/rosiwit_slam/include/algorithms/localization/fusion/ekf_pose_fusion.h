@@ -23,6 +23,9 @@ public:
 
     void configure(const PoseFusionConfig& cfg) override;
 
+    // 走廊态: 为真时弱方向平移不修 (degeneracy-aware; 见 onMatch 的 axis_hold)。
+    void setAlongAxisHold(bool hold) override { m_axis_hold = hold; }
+
     void reset(const PoseStamped& pose) override;
     void resetRelative() override;
 
@@ -139,8 +142,8 @@ private:
     // 最近一次匹配的平移可观性 (λmin/λmax): 退化帧里暂停"位姿-odom 打滑"门控,
     // 否则"位姿被匹配冻住"会被误判成轮子打滑, 把 odom 权重压到最小 (自证循环)。
     double      m_last_trans_ratio = -1.0;                    // <0 = 还没有匹配
-    // 沿轴慢漏: 弱方向新息的低通, 存世界系向量 (对特征向量符号翻转不变)。
-    Eigen::Vector3d m_leak_ema = Eigen::Vector3d::Zero();
+    // 走廊态: 由管道按 corridor monitor 置位; 为真时弱方向平移不修 (见 onMatch)。
+    bool        m_axis_hold = false;
 
     FusionDiag m_diag;
 };

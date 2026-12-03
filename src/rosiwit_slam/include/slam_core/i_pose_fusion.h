@@ -33,8 +33,6 @@ struct FusionDiag {
     double dir_gain_strong = -1.0;     // 强方向平移增益
     double dir_chi2_trans = -1.0;      // 方向性卡方 (仅平移)
     double shadow_trans_diff = -1.0;   // shadow 模式: |d_dir - d_legacy| (m)
-    // ---- 沿轴慢漏 (2026-12-03 长走廊) ----
-    double degen_leak = 0.0;           // 弱方向低通新息幅值 (m; 仅退化帧且超死区才作用)
     // ---- 长走廊 landmark 沿轴观测 (2026-12-01) ----
     int    axis_updates = 0;           // 被采纳的沿轴观测数
     double last_axis_offset = 0.0;     // 最近一次沿轴观测的原始修正量 (m)
@@ -55,6 +53,10 @@ public:
     virtual std::string name() const = 0;
 
     virtual void configure(const PoseFusionConfig& /*cfg*/) {}
+
+    /// 走廊/退化态: 为真时实现应沿弱方向不做平移修正, 只让先验协方差增长
+    /// (degeneracy-aware)。默认忽略。
+    virtual void setAlongAxisHold(bool /*hold*/) {}
 
     /// 初始化/重定位后锚定 (清速度, 重置协方差)
     virtual void reset(const PoseStamped& pose) = 0;

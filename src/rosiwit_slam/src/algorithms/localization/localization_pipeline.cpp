@@ -26,6 +26,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstdio>
+#include <limits>
 #include <sys/stat.h>
 #if defined(__linux__)
 #include <sys/resource.h>
@@ -535,7 +536,6 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         m_monitor_cfg.localized_patience = getv<int>(moc, "localized_patience", m_monitor_cfg.localized_patience);
         m_monitor_cfg.scrutiny_frames    = getv<int>(moc, "scrutiny_frames", m_monitor_cfg.scrutiny_frames);
         m_monitor_cfg.lost_patience      = getv<int>(moc, "lost_patience", m_monitor_cfg.lost_patience);
-        m_monitor_cfg.weak_patience      = getv<int>(moc, "weak_patience", m_monitor_cfg.weak_patience);
         m_consensus_trans_m   = getv<double>(moc, "consensus_trans_m", m_consensus_trans_m);
         m_consensus_yaw_deg   = getv<double>(moc, "consensus_yaw_deg", m_consensus_yaw_deg);
         m_monitor_cfg.nees_threshold     = getv<double>(moc, "nees_threshold", m_monitor_cfg.nees_threshold);
@@ -559,6 +559,7 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         m_accept_cfg.max_trans_innov         = getv<double>(ac, "max_trans_innov", m_accept_cfg.max_trans_innov);
         m_accept_cfg.degenerate_trans_ratio  =
             getv<double>(ac, "degenerate_trans_ratio", m_accept_cfg.degenerate_trans_ratio);
+        m_accept_cfg.anchor_innov_sigma      = getv<double>(ac, "anchor_innov_sigma", m_accept_cfg.anchor_innov_sigma);
         m_accept_cfg.max_rot_innov_deg       = getv<double>(ac, "max_rot_innov_deg", m_accept_cfg.max_rot_innov_deg);
         m_accept_cfg.degeneracy_partial_update = getv<bool>(ac, "degeneracy_partial_update", m_accept_cfg.degeneracy_partial_update);
         m_accept_cfg.degeneracy_ratio_soft = getv<double>(ac, "degeneracy_ratio_soft", m_accept_cfg.degeneracy_ratio_soft);
@@ -3358,23 +3359,45 @@ bool LocalizationPipeline::acceptMatch(const MatchResult& res, const CloudType::
         // 同样随 coast 放宽: 真实的大偏差连续被拒几帧后仍能被接受, 不会死锁.
         // 2026-12-02: 平移退化帧只卡**可观测方向** —— 沿弱轴的位移本来就没有信息,
         // 用绝对上限卡它 = 每帧拒绝 → 位姿冻结 → 判丢 (18:15 实机)。
-        double innov_trans_capped = e.tail<3>().norm();
-        // 只有"方向性更新真正生效"时才能放宽沿轴上限 —— 否则 legacy/直通会把
-        // 1~2m 的沿轴错解放行并完整应用, 位姿直接跳走。
+        // 2026-12-03: 可观帧沿弱轴的允许新息按**预测沿轴不确定度**放宽 (k·σ_pred):
+        // 走廊里 P 随过程噪声增长, 出走廊/特征处沿轴新息就是累计漂移, 固定 0.6m
+        // 会把锚回拒掉。可观测方向仍用 max_trans_innov。
         const bool dir_update_active =
             m_fusion_name == "eskf" && m_fusion_cfg.trans_update_mode == 1;
-        if (dir_update_active && m_accept_cfg.degenerate_trans_ratio > 0.0 &&
-            res.trans_ratio >= 0.0 &&
-            res.trans_ratio < m_accept_cfg.degenerate_trans_ratio) {
-            Eigen::Vector3d weak(res.trans_weak_dir.x(), res.trans_weak_dir.y(), 0.0);
-            if (weak.norm() > 1e-6) {
-                weak.normalize();
-                const Eigen::Vector3d d = e.tail<3>();
-                innov_trans_capped = (d - d.dot(weak) * weak).norm();
+        Eigen::Vector3d weak = Eigen::Vector3d::Zero();
+        bool have_weak = false;
+        if (dir_update_active) {
+            weak = Eigen::Vector3d(res.trans_weak_dir.x(), res.trans_weak_dir.y(), 0.0);
+            if (weak.norm() > 1e-6) { weak.normalize(); have_weak = true; }
+        }
+        const bool weak_unobservable =
+            have_weak &&
+            (m_corridor_out.state != CorridorState::Normal ||
+             (m_accept_cfg.degenerate_trans_ratio > 0.0 &&
+              res.trans_ratio >= 0.0 &&
+              res.trans_ratio < m_accept_cfg.degenerate_trans_ratio));
+        const Eigen::Vector3d d = e.tail<3>();
+        double perp = d.norm();
+        double along = 0.0;
+        if (have_weak) {
+            along = d.dot(weak);
+            perp = (d - along * weak).norm();
+        }
+        double along_cap = m_accept_cfg.max_trans_innov;
+        if (weak_unobservable) {
+            along_cap = std::numeric_limits<double>::infinity();
+        } else if (have_weak && m_accept_cfg.anchor_innov_sigma > 0.0) {
+            Eigen::Matrix<double, 6, 6> P;
+            if (m_fusion && m_fusion->getCov(P)) {
+                const double var = (weak.transpose() * P.block<3, 3>(3, 3) * weak)(0, 0);
+                along_cap = std::max(along_cap,
+                                     m_accept_cfg.anchor_innov_sigma *
+                                         std::sqrt(std::max(0.0, var)));
             }
         }
         if (m_accept_cfg.max_trans_innov > 0.0 &&
-            innov_trans_capped > m_accept_cfg.max_trans_innov * std::sqrt(widen)) {
+            (perp > m_accept_cfg.max_trans_innov * std::sqrt(widen) ||
+             along > along_cap * std::sqrt(widen))) {
             return reject("innov_trans");
         }
 
@@ -4810,7 +4833,12 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             std::lock_guard<std::mutex> fk(m_fusion_mu);
             const double yaw_pf = std::atan2(out_pose.rot(1, 0), out_pose.rot(0, 0)) * 57.2957795;
             double yaw_pf_2 = yaw_pf;
-            if (m_fusion) m_fusion->onMatch(out_pose, res.cov, res);
+            if (m_fusion) {
+                // 走廊态: 沿弱轴不修 (degeneracy-aware), 让 P 随过程噪声增长;
+                // 出走廊/特征恢复后正常增益把累计漂移锚回来。
+                m_fusion->setAlongAxisHold(m_corridor_out.state != CorridorState::Normal);
+                m_fusion->onMatch(out_pose, res.cov, res);
+            }
             const FusionDiag fdg = m_fusion ? m_fusion->diag() : FusionDiag{};
             // 沿弱轴 landmark: 在匹配观测之后、predict 之前做标量更新 (不 reset)。
             if (have_landmark && !m_landmark_cfg.shadow) {
@@ -5337,15 +5365,6 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         m_on_submap && fitness_base_now >= 0.0 &&
         fitness_base_now < m_monitor_cfg.lost_fitness;
 
-    // ★弱观测限时 (2026-12-03): "弱但可用"不判丢, 但不能无限期撑着错位姿
-    //   (实机 12:34 靠 ~0.5 的弱观测撑了 60 s, 位姿错了 14~16 m)。连续弱观测
-    //   超过 weak_patience 帧后, 本帧改按不健康累计, 再走 lost_patience 判丢。
-    const bool weak_frame = weakButUsable(fh, m_matcher_cfg.min_inliers_full_score) &&
-                            res.fitness < m_monitor_cfg.lost_fitness;
-    m_weak_streak = weak_frame ? (m_weak_streak + 1) : 0;
-    const bool weak_expired =
-        weakObservationExpired(m_weak_streak, m_monitor_cfg.weak_patience);
-
     if (m_status == LOCALIZED) {
         // 跟踪阶段：覆盖率低但被接收判据认可 (weakButUsable) 也继续运行, 不要求
         // 达到 credible_fitness。只有"没有可用证据"或"匹配↔融合输出持续分歧"才累计丢失帧,
@@ -5357,7 +5376,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         const bool neutral = low_evidence && m_low_evidence_frames < m_low_evidence_limit;
         if (neutral) {
             // 不改变 m_unhealthy_streak
-        } else if (hard_unhealthy || base_unhealthy || consensus_unhealthy || weak_expired) {
+        } else if (hard_unhealthy || base_unhealthy || consensus_unhealthy) {
             ++m_unhealthy_streak;
         } else {
             m_unhealthy_streak = 0;
@@ -5389,7 +5408,6 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     } else {
         // INIT / 重定位后：必须连续高置信帧才恢复 LOCALIZED。
         // 恢复/重定位接受线保持独立参数 global.relocation_fitness，不要用 credible_fitness 下盖。
-        m_weak_streak = 0;   // 弱观测限时只用于 LOCALIZED 跟踪期
         const bool init_healthy =
             !seed_failed && res.converged && accepted &&
             res.fitness >= m_global_cfg.relocation_fitness;
@@ -5806,7 +5824,6 @@ std::string LocalizationPipeline::debugStatsJson() {
         << ",\"dir_gain_strong\":" << fd.dir_gain_strong
         << ",\"dir_chi2_trans\":" << fd.dir_chi2_trans
         << ",\"shadow_trans_diff\":" << fd.shadow_trans_diff
-        << ",\"degen_leak\":" << fd.degen_leak
        << ",\"pose_x\":" << m_pose.trans.x()
        << ",\"pose_y\":" << m_pose.trans.y()
        << ",\"pose_yaw\":" << std::atan2(m_pose.rot(1, 0), m_pose.rot(0, 0)) * 57.2957795
@@ -5936,7 +5953,7 @@ std::string LocalizationPipeline::poseFusionDiagnostics() const {
        << ",\"dir_gain_strong\":" << d.dir_gain_strong
        << ",\"dir_chi2_trans\":" << d.dir_chi2_trans
        << ",\"shadow_trans_diff\":" << d.shadow_trans_diff
-        << ",\"degen_leak\":" << d.degen_leak << "}";
+        << "}";
     return os.str();
 }
 

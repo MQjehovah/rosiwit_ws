@@ -610,9 +610,6 @@ private:
     // 不健康帧累计到 lost_patience -> LOST。LOCALIZED 不因单帧异常回到 INIT。
     int m_healthy_streak = 0;
     int m_unhealthy_streak = 0;
-    // 连续"弱但可用"帧数 (低覆盖率 + 被接收判据认可 + 内点够): 不判丢, 但超过
-    // monitor.weak_patience 后改为按不健康累计 (localization_health.h)。
-    int m_weak_streak = 0;
     // 匹配位姿与融合输出持续分歧帧数 (创新过大但 ESKF 一直拒收 -> 判定定位不可信)
     int m_inconsistent_streak = 0;
     // 阈值来自 localization.monitor.*: 匹配位姿 vs 融合输出的平移/航向分歧超过它算一帧不一致,

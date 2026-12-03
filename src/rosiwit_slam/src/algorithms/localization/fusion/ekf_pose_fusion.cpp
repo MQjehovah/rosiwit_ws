@@ -81,7 +81,6 @@ void EkfPoseFusion::reset(const PoseStamped& pose) {
     m_diag = FusionDiag{};
     m_diag.yaw_bias = m_bg_yaw;         // 零偏是传感器属性: 重定位不清, 只清互协方差
     m_P_theta_bg = 0.0;                 // θ 已重新给种, 与零偏不再相关
-    m_leak_ema.setZero();
     m_hist.clear();
     {
         PoseStamped h;
@@ -344,6 +343,26 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
                                       m_cfg.trans_cov_floor, in_place);
     }
     const bool use_dir = (m_cfg.trans_update_mode == 1) && dres.ok;
+    // ---- 退化/走廊: 沿轴不修 (2026-12-03, degeneracy-aware) ----
+    // 走廊态 (corridor monitor) 或平移退化帧里, 弱方向不做任何平移修正:
+    // 增益置 0、delta 去掉弱方向分量、协方差不收缩 —— 让 P 随过程噪声增长;
+    // 出走廊/特征恢复可观时, 正常增益把累计漂移锚回来 (标准 solution remapping)。
+    const bool axis_hold =
+        use_dir && (m_axis_hold ||
+                    (m_cfg.degenerate_trans_ratio > 0.0 && res.trans_ratio >= 0.0 &&
+                     res.trans_ratio < m_cfg.degenerate_trans_ratio));
+    if (axis_hold) {
+        int iw = 0;
+        if (dres.eigvals(1) > dres.eigvals(iw)) iw = 1;
+        if (dres.eigvals(2) > dres.eigvals(iw)) iw = 2;
+        Eigen::Vector3d vw = dres.eigvecs.col(iw);
+        vw.z() = 0.0;
+        if (vw.norm() > 1e-6) {
+            vw.normalize();
+            dres.delta -= vw * vw.dot(dres.delta);
+            dres.gain(iw) = 0.0;
+        }
+    }
     // ---- 卡方门控 ----
     double chi2 = 0.0;
     for (int i = 0; i < 3; ++i) chi2 += e_rot(i) * e_rot(i) / (m_P(i) + Rdiag(i));
@@ -416,35 +435,6 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
     // 越快越落后 —— 实车推车 0.6 m/s 时发布位姿落后匹配 0.5~1.4 m.
     const double dtm = (m_last_match_time > 0.0 && pose.time > m_last_match_time)
                            ? std::min(pose.time - m_last_match_time, 1.0) : 0.0;
-    // ---- 沿轴慢漏 (2026-12-03 长走廊) ----
-    // 退化帧里弱方向增益≈0, 位姿不被沿轴新息拉走; 沿轴误差只能靠 odom, 会无界累积
-    // (实机 12:34 沿廊"走"了十几米). 对弱方向新息做低通: 抖动/别名不进位姿,
-    // 持续同向的偏差才慢慢跟上 (稳态滞后 ≈ 速度误差·τ). 只改本帧位姿增量,
-    // **不写速度状态** —— 退化方向喂速度会形成正反馈, 表现为持续回撤
-    // (见 onOdom 里"位姿没动是匹配不可观测, 不是打滑"的同款教训).
-    if (use_dir && !in_place && m_cfg.degen_leak_tau > 0.0 && dtm > 1e-3) {
-        // 弱方向 = 观测协方差最大特征值方向 (dres.eigvals 已含 floor); 只取地面分量
-        int iw = 0;
-        if (dres.eigvals(1) > dres.eigvals(iw)) iw = 1;
-        if (dres.eigvals(2) > dres.eigvals(iw)) iw = 2;
-        Eigen::Vector3d vw = dres.eigvecs.col(iw);
-        vw.z() = 0.0;
-        if (vw.norm() < 1e-6) vw = Eigen::Vector3d::UnitX();
-        vw.normalize();
-        const Eigen::Vector3d e_weak = vw * vw.dot(e_trans);
-        const double dtl = std::min(dtm, 0.5);
-        const double alpha = 1.0 - std::exp(-dtl / m_cfg.degen_leak_tau);
-        m_leak_ema = (1.0 - alpha) * m_leak_ema + alpha * e_weak;
-        m_diag.degen_leak = m_leak_ema.norm();
-        const bool degenerate = m_cfg.degenerate_trans_ratio > 0.0 &&
-                                res.trans_ratio >= 0.0 &&
-                                res.trans_ratio < m_cfg.degenerate_trans_ratio;
-        if (degenerate && m_leak_ema.norm() > m_cfg.degen_leak_deadband) {
-            // 用**原始**弱方向新息按 dt/τ 修, EMA 只当"是否持续"的闸门:
-            // 直接用 EMA 会形成两级低通, 欠阻尼 -> 沿廊来回过冲, 正是要避免的。
-            d_trans += e_weak * (dtl / m_cfg.degen_leak_tau);
-        }
-    }
     const double max_trans_eff = m_cfg.max_correction_trans + m_v.norm() * dtm;
     if (d_trans.norm() > max_trans_eff && d_trans.norm() > 1e-12) {
         d_trans *= max_trans_eff / d_trans.norm();
@@ -519,7 +509,10 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
         m_diag.yaw_bias = m_bg_yaw;
     }
     if (!in_place) {
-        if (use_dir) {
+        if (axis_hold) {
+            // 退化/走廊帧: 平移协方差不收缩 (对角 P 无法只保住弱方向; 保守不缩),
+            // 过程噪声在 onImu 里继续加 -> P 随时间增长, 出走廊时锚回增益自然变大。
+        } else if (use_dir) {
             // 平移块按方向性增益收缩 (对角近似, 见 directional_update.h)
             m_P = directionalTransCovUpdate(m_P, dres.gain, dres.eigvecs,
                                             m_cfg.trans_cov_floor);

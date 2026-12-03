@@ -447,13 +447,6 @@ struct PoseFusionConfig {
     // trans_ratio 低于此值时**暂停**位姿-odom 打滑门控 (横摆一致性门仍生效)。
     // <=0 = 关闭该行为 (恢复旧逻辑)。
     double degenerate_trans_ratio = 0.06;
-    // ---- 沿轴慢漏 (2026-12-03 长走廊) ----
-    // 退化帧里弱方向增益≈0, 沿轴误差全靠 odom 会无界累积 (实机 12:34 沿廊"走"了
-    // 十几米)。对弱方向新息做低通: 抖动/别名不进位姿, 持续同向的偏差才慢慢跟上,
-    // 稳态滞后 ≈ 速度误差·τ。只改位姿, 不喂速度 (退化方向喂速度 -> 正反馈回撤)。
-    // <=0 = 关闭慢漏。
-    double degen_leak_tau = 2.0;       // s: 低通时间常数 (也是修正速率)
-    double degen_leak_deadband = 0.3;  // m: 低通后的新息幅值超过它才作用
     // ---- 相对观测的连续性保护 (LIO 复位/模式切换/丢帧) ----
     double rel_max_gap = 0.6;             // 两帧相对观测最大时间间隔 (s)
     double rel_max_step = 3.0;            // 单步相对位移上限 (m), 超过视为跳变
@@ -497,10 +490,6 @@ struct MonitorConfig {
     int    scrutiny_frames = 0;      // 默认关闭: 本站稳态 fitness 0.80~0.87, 用 0.85 复核会抖动
                                      // (实机 2026-11-21); 设备上如需可设 ~10 (~1s @10Hz)
     int    lost_patience = 100;      // 连续不健康帧数 -> LOST
-    // 弱观测限时 (2026-12-03): 低覆盖率但被接收判据认可的帧不判丢 (localization_health.h),
-    // 但连续弱观测超过此帧数后仍按不健康累计 —— 否则错位姿可以靠弱观测无限期撑着。
-    // 10Hz 下 50 帧 ≈ 5s。<=0 = 不限时 (旧行为)。
-    int    weak_patience = 50;
     int    window_length = 20;       // windowed: 滑窗长度
     double window_std_k = 2.0;       // windowed: 均值±kσ 门限
     double max_trans_step = 1.0;     // 单帧位移跳变门限(m)
@@ -536,6 +525,10 @@ struct AcceptConfig {
     // 拿 0.6m 卡会把唯一可能的沿轴解每帧拒掉, 位姿冻结后判丢 (2026-12-02 18:15 实机)。
     // <=0 = 关闭该行为 (各向同性, 旧逻辑)。
     double degenerate_trans_ratio = 0.06;
+    // 2026-12-03 锚回: 沿弱轴的新息上限按**预测沿轴不确定度**放宽 (k·σ_pred),
+    // 不用固定米数 —— 走廊里 P 随过程噪声增长, 出走廊/特征处的新息就是累计漂移,
+    // 固定 0.6m 会把它拒掉, 位姿锚不回来。0 = 关闭 (只用 max_trans_innov)。
+    double anchor_innov_sigma = 3.0;
     // 旋转新息绝对上限 (deg): 不依赖协方差 —— 弱观测区协方差被放大后
     // Mahalanobis 门控会放过 72° 这类错误解 (2026-11-26 实机丢定位).
     double max_rot_innov_deg = 25.0;
