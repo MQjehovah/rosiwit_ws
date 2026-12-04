@@ -184,28 +184,31 @@ TEST(WChannel, CoverageUsesParallelW) {
 }
 
 // ---- 5. 弱观测 != 丢定位 ----
+// 2026-12-04: 内点数不再参与健康判定. 一帧低分扫描只要被接收判据认可 (ICP 明显更优, 或预测
+// 位姿本身已被地图解释并通过新息检验), 就是可用证据; 点数只保留匹配器 "够不够解算" 的下限.
+// 实测 (remap_20261203 轿厢): 内点 83~147, 上限正好卡在旧的 150 下面, 位姿稳在 6cm 却被判丢.
 TEST(WChannel, WeakCoverageAcceptedIsNotLost) {
     FrameHealthInput h;
     h.converged = true;
     h.fitness = 0.42;      // 2026-12-02 15:45 实机: 底图稀疏段
-    h.accepted = true;     // mode=1 残差+一致性仲裁通过
-    h.inliers = 812;       // 够 min_inliers_full_score
-    EXPECT_FALSE(frameHardUnhealthy(h, 0.60, 150));
+    h.accepted = true;     // mode=1 仲裁通过
+    h.inliers = 812;
+    EXPECT_FALSE(frameHardUnhealthy(h, 0.60));
 
     h.accepted = false;    // 没被接受 -> 仍是"没有可用证据"
-    EXPECT_TRUE(frameHardUnhealthy(h, 0.60, 150));
+    EXPECT_TRUE(frameHardUnhealthy(h, 0.60));
 
     h.accepted = true;
-    h.inliers = 40;        // 未建图区: 只配上几十个点 -> 不算证据
-    EXPECT_TRUE(frameHardUnhealthy(h, 0.60, 150));
+    h.inliers = 40;        // 点少不再单独否决: 是否可用由接收判据决定 (2026-12-04)
+    EXPECT_FALSE(frameHardUnhealthy(h, 0.60));
 
     h.inliers = 900;
     h.fitness = 0.90;      // 覆盖率够 -> 不归"覆盖率不健康"
     h.accepted = false;
-    EXPECT_FALSE(frameHardUnhealthy(h, 0.60, 150));
+    EXPECT_FALSE(frameHardUnhealthy(h, 0.60));
 
     h.converged = false;   // 没收敛 -> 硬不健康
-    EXPECT_TRUE(frameHardUnhealthy(h, 0.60, 150));
+    EXPECT_TRUE(frameHardUnhealthy(h, 0.60));
 }
 
 int main(int argc, char** argv) {

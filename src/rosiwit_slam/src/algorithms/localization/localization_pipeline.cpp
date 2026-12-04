@@ -5,6 +5,7 @@
 #include "algorithms/localization/localization_factory.h"
 #include "algorithms/localization/localization_utils.h"
 #include "algorithms/localization/localization_health.h"
+#include "algorithms/localization/localization_accept.h"
 #include "algorithms/localization/recovery_sanity.h"
 #include "algorithms/localization/maintainer/insert_gate.h"
 #include "algorithms/localization/maintainer/annotate_slice.h"
@@ -531,8 +532,6 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         m_monitor_cfg.credible_fitness   = getv<double>(moc, "credible_fitness", m_monitor_cfg.credible_fitness);
         m_monitor_cfg.lost_fitness       = getv<double>(moc, "lost_fitness", m_monitor_cfg.lost_fitness);
         m_monitor_cfg.degraded_fitness   = getv<double>(moc, "degraded_fitness", m_monitor_cfg.degraded_fitness);
-        m_min_evidence_points = getv<int>(moc, "min_evidence_points", m_min_evidence_points);
-        m_low_evidence_limit  = getv<int>(moc, "low_evidence_limit", m_low_evidence_limit);
         m_monitor_cfg.localized_patience = getv<int>(moc, "localized_patience", m_monitor_cfg.localized_patience);
         m_monitor_cfg.scrutiny_frames    = getv<int>(moc, "scrutiny_frames", m_monitor_cfg.scrutiny_frames);
         m_monitor_cfg.lost_patience      = getv<int>(moc, "lost_patience", m_monitor_cfg.lost_patience);
@@ -3297,7 +3296,8 @@ void LocalizationPipeline::maybeSubmitCorridorRelock(const CloudType::Ptr& scan,
 }
 
 bool LocalizationPipeline::acceptMatch(const MatchResult& res, const CloudType::Ptr& scan,
-                                       const PoseStamped& guess, const char** reject_reason) {
+                                       const PoseStamped& guess, const char** reject_reason,
+                                       bool* keep_prior) {
     auto reject = [&](const char* reason) {
         if (reject_reason) *reject_reason = reason;
         return false;
@@ -3445,7 +3445,7 @@ bool LocalizationPipeline::acceptMatch(const MatchResult& res, const CloudType::
         return reject("coverage");
     }
 
-    // mode 1: 覆盖率达标直接接受; 否则用残差 + 多帧一致性仲裁
+    // mode 1: 覆盖率达标直接接受; 否则用残差 + 多帧一致性仲裁 (localization_accept.h)
     if (res.fitness >= m_accept_cfg.min_coverage) {
         m_corr_prev_valid = false;
         m_consistent_cnt = 0;
@@ -3454,9 +3454,9 @@ bool LocalizationPipeline::acceptMatch(const MatchResult& res, const CloudType::
     }
     const double res_icp = res.residual;
     const double res_prior = m_matcher->evaluateResidual(scan, guess);
-    if (res_icp < 0.0 || res_prior <= 1e-6) return reject("residual");
+    LowScoreEvidence ev;
+    if (!residualImprovement(res_prior, res_icp, ev.improve)) return reject("residual");
 
-    const double improve = (res_prior - res_icp) / res_prior;
     const V3D corr = res.pose.trans - guess.trans;
     bool consistent = false;
     if (m_corr_prev_valid && corr.norm() > 1e-6 &&
@@ -3466,13 +3466,25 @@ bool LocalizationPipeline::acceptMatch(const MatchResult& res, const CloudType::
     m_corr_prev = corr;
     m_corr_prev_valid = true;
 
-    if (improve > 3.0 * m_accept_cfg.residual_margin) {
+    ev.consistent_cnt = m_consistent_cnt;
+    // 不打折的覆盖率 (fitness_all): 扫描在匹配位姿上被地图解释的比例. 走到 "ICP 无力再改善"
+    // 那一步时, 匹配位姿与预测位姿对这片扫描同样吻合, 所以它也是预测位姿处的解释比例.
+    ev.coverage = res.fitness_all;
+    const LowScoreVerdict verdict = arbitrateLowScore(
+        ev, m_accept_cfg.residual_margin, m_accept_cfg.consistent_frames,
+        m_accept_cfg.min_coverage);
+    if (verdict == LowScoreVerdict::kUseMatch) {
         if (reject_reason) *reject_reason = "accepted";
         return true;
     }
-    if (improve > m_accept_cfg.residual_margin &&
-        m_consistent_cnt >= m_accept_cfg.consistent_frames) {
-        if (reject_reason) *reject_reason = "accepted";
+    if (verdict == LowScoreVerdict::kKeepPrior) {
+        // 预测位姿本身就是证据 (2026-12-04): 本帧算被接收, 但不采纳 ICP 的修正 ——
+        // 调用方让 out_pose 取 guess. 新息门已在前面检查过 ICP 位姿, 走到这里说明它离
+        // 预测位姿不远; "改善不足" 不再等于 "没有证据". 没有采纳修正, 一致性链作废.
+        m_corr_prev_valid = false;
+        m_consistent_cnt = 0;
+        if (keep_prior) *keep_prior = true;
+        if (reject_reason) *reject_reason = "accepted_at_prior";
         return true;
     }
     // [RejectProbe] 拒绝原因 (帧时间): 定位"匹配成功但不输出"时是哪道门限.
@@ -3483,8 +3495,9 @@ bool LocalizationPipeline::acceptMatch(const MatchResult& res, const CloudType::
         os << std::fixed << std::setprecision(3) << "[RejectProbe] t=" << res.pose.time
            << " fitness=" << std::setprecision(4) << res.fitness
            << " min_coverage=" << m_accept_cfg.min_coverage
-           << " residual_improvement=" << improve
+           << " residual_improvement=" << ev.improve
            << " residual_margin=" << m_accept_cfg.residual_margin
+           << " coverage=" << ev.coverage
            << " consistent_frames=" << m_consistent_cnt << "/"
            << m_accept_cfg.consistent_frames;
         std::cout << os.str() << std::endl;
@@ -4375,8 +4388,11 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             std::cout << os.str() << std::endl;
         }
         reject_reason = ok ? "accepted" : "matcher_failed";
-        accepted = ok && acceptMatch(res, scan, guess, &reject_reason);
-        out_pose = accepted ? res.pose : guess;
+        // keep_prior: "预测位姿本身就是证据" 的被接收帧 —— 位姿按预测走, 不采纳 ICP 修正
+        // (localization_accept.h). 融合层把它当零新息的观测: 位姿不动, 协方差按可观测方向收缩.
+        bool keep_prior = false;
+        accepted = ok && acceptMatch(res, scan, guess, &reject_reason, &keep_prior);
+        out_pose = (accepted && !keep_prior) ? res.pose : guess;
 
         // ---- 冻结逃逸 (2026-11-25) ----
         // 只在"连续 N 帧匹配结果彼此一致、且匹配质量本来就够 min_coverage"时放行一次.
@@ -5357,19 +5373,21 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     const bool consensus_unhealthy =
         m_inconsistent_streak >= std::max(1, m_monitor_cfg.lost_patience);
 
-    // ★弱观测 ≠ 丢定位 (2026-12-02 15:45 实机): 覆盖率是**地图属性** (这片底图点稀),
-    //   不是位姿可信度. 低覆盖率帧只要被接收判据认可 (mode=1: 残差改善 + 多帧一致性),
-    //   且内点足够多, 就是"弱但可用"的观测, 不能计入丢失计数 (判据与单测见
-    //   localization_health.h). 实机: fitness_base=0.42 inl=812/1923
-    //   innov=0.15m/0.64deg 的帧 accepted=1, 却被 fitness<lost_fitness 连续计 30 帧.
+    // ★弱观测 ≠ 丢定位 (2026-12-02 15:45 实机; 2026-12-04 去掉点数条件): 覆盖率是**地图属性**
+    //   (这片底图点稀), 内点数同样是地图/场景属性, 都不是位姿可信度. 低覆盖率帧只要被接收
+    //   判据认可就是"弱但可用"的观测, 不计入丢失计数 (判据与单测见 localization_health.h).
+    //   接收判据回答的正是可信与否: ICP 明显更优, 或预测位姿本身已被地图解释并通过新息检验
+    //   (localization_accept.h). 实测 (remap_20261203 轿厢): 内点 83~147, 位姿稳在 6cm,
+    //   旧规则 (内点 >= 150 才算可用) 一次都不会触发, 中性窗口过后判丢.
+    //   2026-12-02 实机: fitness_base=0.42 inl=812/1923 innov=0.15m/0.64deg 的帧 accepted=1,
+    //   却被 fitness<lost_fitness 连续计 30 帧.
     FrameHealthInput fh;
     fh.seed_failed = seed_failed;
     fh.converged = res.converged;
     fh.fitness = res.fitness;
     fh.accepted = accepted;
     fh.inliers = res.inliers;
-    const bool hard_unhealthy = frameHardUnhealthy(
-        fh, m_monitor_cfg.lost_fitness, m_matcher_cfg.min_inliers_full_score);
+    const bool hard_unhealthy = frameHardUnhealthy(fh, m_monitor_cfg.lost_fitness);
     // ★桥接态位姿可信度由工作图裁决 (2026-11-26): 子图只补目标, 不参与判据。
     //   桥接中对工作图本体的覆盖率低于 lost_fitness 同样算不健康 ->
     //   lost_patience 帧后 LOST -> 退出桥接 -> 网格恢复 (只对工作图)。
@@ -5380,16 +5398,11 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
 
     if (m_status == LOCALIZED) {
         // 跟踪阶段：覆盖率低但被接收判据认可 (weakButUsable) 也继续运行, 不要求
-        // 达到 credible_fitness。只有"没有可用证据"或"匹配↔融合输出持续分歧"才累计丢失帧,
-        // ★证据不足(靠站/贴墙, 扫描只剩一两百点): 本帧既不加也不减, 只累计中性帧数;
-        //   超过 low_evidence_limit 仍按不健康处理(不能无限 coast)。
-        const bool low_evidence = (res.visible > 0 && res.visible < m_min_evidence_points);
-        if (low_evidence) ++m_low_evidence_frames;
-        else m_low_evidence_frames = 0;
-        const bool neutral = low_evidence && m_low_evidence_frames < m_low_evidence_limit;
-        if (neutral) {
-            // 不改变 m_unhealthy_streak
-        } else if (hard_unhealthy || base_unhealthy || consensus_unhealthy) {
+        // 达到 credible_fitness。只有"没有可用证据"或"匹配↔融合输出持续分歧"才累计丢失帧。
+        // (2026-12-04) 不再按可见点数设"中性帧"窗口: 点少不等于证据不足 —— 靠站/贴墙时
+        // 扫描在预测位姿上与墙吻合, 会被接收判据按 "预测位姿本身就是证据" 接收; 真正对不上
+        // 的帧计入丢失计数, lost_patience 帧后照常判丢 (不会无限 coast)。
+        if (hard_unhealthy || base_unhealthy || consensus_unhealthy) {
             ++m_unhealthy_streak;
         } else {
             m_unhealthy_streak = 0;

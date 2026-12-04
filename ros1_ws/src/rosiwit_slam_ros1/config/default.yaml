@@ -732,10 +732,10 @@ localization:
     enabled: true
     credible_fitness: 0.85   # 健康线: ≥ 此为健康帧; 开图/桥接退出也用它。
                              # 2026-11-23: 0.80 -> 0.85。2026-11-29 验证完从 0.90 恢复。
-    # 证据不足帧(靠站/贴墙时只剩一两百点): 本帧中性, 不累计"不健康";
-    # 连续超过 low_evidence_limit 才按不健康处理(不能无限 coast)。
-    min_evidence_points: 150
-    low_evidence_limit: 300
+    # (2026-12-04 去掉 min_evidence_points / low_evidence_limit) 健康只看接收判据: 低分帧被接收
+    # (ICP 明显更优, 或预测位姿本身已被地图解释并通过新息检验) 就算可用证据, 否则计入丢失计数。
+    # 点数不再参与: 轿厢这类封闭小空间经 0.4m 体素降采样后只有 ~110 个内点, 位姿稳在 6cm 却被判丢;
+    # 靠站/贴墙时扫描与墙吻合同样会被接收, 对不上则 lost_patience 帧后照常判丢 (不会无限 coast)。
     degraded_fitness: 0.70    # 定位降级线: 对底图支撑 < 此值连续 submap.anchor_patience 个
                               # 1Hz tick -> 进入桥接(子图锚定); 桥接退出用 credible_fitness。
                               # 2026-11-29 验证完从 0.85 恢复基线。

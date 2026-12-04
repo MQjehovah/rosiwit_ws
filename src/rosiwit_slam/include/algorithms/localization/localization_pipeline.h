@@ -100,8 +100,12 @@ public:
     std::string poseFusionDiagnostics() const override;
 private:
     void setMapImpl(const std::string& map_name);
+    /// @param keep_prior [out] 为 true 表示 "预测位姿本身就是证据" (ICP 无力再改善且扫描在预测
+    ///        位姿上已被地图解释, 见 localization_accept.h): 本帧算被接收, 但不采纳 ICP 修正,
+    ///        调用方让 out_pose 取 guess. 不需要时传 nullptr.
     bool acceptMatch(const MatchResult& res, const CloudType::Ptr& scan,
-                     const PoseStamped& guess, const char** reject_reason = nullptr);
+                     const PoseStamped& guess, const char** reject_reason = nullptr,
+                     bool* keep_prior = nullptr);
     /// 锚质量(行业标准, Zhang ICRA 2016): 本帧收敛+被采纳 + 内点数 + JtJ 最小特征值比.
     /// 只看 fitness 会把"假锁"(几何退化但残差小)当成可信, 用它写地图等于把错误固化.
     bool anchorOk(const MatchResult& res, bool accepted) const;
@@ -409,10 +413,6 @@ private:
     // 软着陆: 种子/重定位刚生效后的前 N 帧限制单帧修正量(1°/5cm),
     // 防止首帧跳变把点云写岔成两层(机器人侧新增, 锚定切换路径由 zip-up 即时搬移, 不再使用)
     int    m_soft_land_frames = 0;
-    // "证据不足"帧(靠站/贴墙时扫描只剩一两百点)不该算"不健康": 没有证据 != 证据不好。
-    int    m_low_evidence_frames = 0;
-    int    m_min_evidence_points = 150;    // 可见点数低于此 -> 本帧中性(不累计不健康)
-    int    m_low_evidence_limit = 300;     // 中性最多持续这么多帧(约30s), 超过仍判不健康
     // ---- 子图桥接模式 ----
     bool m_on_submap = false;             // true = 目标=工作图∪子图, 边建图边定位
     // 桥接支持的连续计数: weak = 底图支撑 < monitor.degraded_fitness 的连续 1Hz tick;

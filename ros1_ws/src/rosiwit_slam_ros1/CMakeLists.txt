@@ -231,6 +231,12 @@ if(CATKIN_ENABLE_TESTING)
         target_link_libraries(test_wheel_velocity_fuse rosiwit_slam_ros1_lib)
     endif()
 
+    # 2026-12-04: 低分帧的接收仲裁 (预测位姿本身已被地图解释时保留预测位姿)
+    catkin_add_gtest(test_accept_arbitration ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_accept_arbitration.cpp)
+    if(TARGET test_accept_arbitration)
+        target_link_libraries(test_accept_arbitration rosiwit_slam_ros1_lib)
+    endif()
+
     catkin_add_gtest(test_overlay_map_maintainer ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_overlay_map_maintainer.cpp)
     if(TARGET test_overlay_map_maintainer)
         target_link_libraries(test_overlay_map_maintainer rosiwit_slam_ros1_lib)
