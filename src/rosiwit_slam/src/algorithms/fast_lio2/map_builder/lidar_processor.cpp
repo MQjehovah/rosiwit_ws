@@ -1,4 +1,5 @@
 #include "lidar_processor.h"
+#include <cstdio>
 
 LidarProcessor::LidarProcessor(Config &config, std::shared_ptr<IESKF> kf) : m_config(config), m_kf(kf)
 {
@@ -27,6 +28,14 @@ LidarProcessor::LidarProcessor(Config &config, std::shared_ptr<IESKF> kf) : m_co
         return rot_deg < m_config.rot_std_threshold &&
                t_delta.norm() < m_config.pos_std_threshold;
     });
+
+    // 轮速速度观测: 行驶/停车噪声、停车阈值、轮距尺度 (odom_velocity_sigma=0 时 process() 不施加)
+    rosiwit_slam::WheelVelocityObs::Config wv;
+    wv.sigma_move = m_config.odom_velocity_sigma;
+    wv.sigma_stop = m_config.zupt_sigma;
+    wv.stop_thresh = m_config.zupt_speed_thresh;
+    wv.dist_scale = m_config.odom_calib_dist_scale;
+    m_wheel_vel.configure(wv);
 }
 
 void LidarProcessor::trimCloudMap()
@@ -367,6 +376,8 @@ void LidarProcessor::process(SyncPackage &package)
     const State before = m_kf->x();
     const M21D P_before = m_kf->P();
     m_kf->update();
+    bool trace_rejected = false;   // [诊断] 本帧更新是否被下面的门限整帧回滚
+    State after_upd = m_kf->x();   // [诊断] 逐帧日志: LiDAR 更新 (含门限回滚) 之后的状态
     if (m_config.update_gate_enable) {
         const State &after = m_kf->x();
         // 门限只看水平: 垂直修正不能因为 z 误差大就被拒, 否则 z 永远回不来。
@@ -417,6 +428,7 @@ void LidarProcessor::process(SyncPackage &package)
             dr > kMaxDr || bad_bias) {
             m_kf->x() = before;
             m_kf->P() = P_before;
+            trace_rejected = true;
             static int reject_cnt = 0;
             if (++reject_cnt <= 20 || reject_cnt % 20 == 0) {
                 std::cout << "[FLIO2] reject update dv=" << dv << " dt=" << dt
@@ -430,6 +442,7 @@ void LidarProcessor::process(SyncPackage &package)
         // 坏帧/空洞帧即使漏过门控也不会把 v/ba/bg/z 带到发散区。
         m_kf->x().clampPhysical();
     }
+    after_upd = m_kf->x();
     // 沿车头速度标量约束: 只钉"车头方向走了多快", 用轮速的里程, 不用它的 yaw.
     // 长走廊沿轴无观测时位姿会沿走廊滑 (实测静止段仍以 0.3m/s 前滑).
     if (m_config.odom_speed_sigma > 0.0 && m_odom_prior) {
@@ -572,6 +585,53 @@ void LidarProcessor::process(SyncPackage &package)
         }
     }
 
+    // 轮速速度观测 (2026-12-04, 每帧; odom_velocity_sigma>0 且有轮速先验): 里程计位姿在窗口内
+    // 差分出的车体速度, 旋到世界系后作为水平速度的 2 维量测; 车停时是零速观测 (ZUPT).
+    // 速度原本没有任何量测: 激光只观测位姿, 上面的 fuse 只约束位置/转角增量. 电梯里 (有效点
+    // 50~100, yaw 退化) 速度被激光更新带偏到 1 m/s 以上没人拉回, 车静止位姿 4 s 滑了 1.0 m,
+    // 去畸变也用了这个错速度 (remap_20261203 逐帧日志). 与位置融合同一个 yaw 对齐:
+    // v_world = R(yaw_ekf)·v_body = R(yaw_ekf - yaw_odom)·R(yaw_odom)·v_body.
+    if (m_config.odom_velocity_sigma > 0.0 && m_odom_prior) {
+        V2D v_meas = V2D::Zero();
+        double sigma = 0.0;
+        const double yaw_ekf = std::atan2(m_kf->x().r_wi(1, 0), m_kf->x().r_wi(0, 0));
+        if (m_wheel_vel.push(m_odom_time > 0.0 ? m_odom_time : package.cloud_end_time,
+                             V2D(m_odom_pos_x, m_odom_pos_y), m_odom_yaw_abs, yaw_ekf,
+                             v_meas, sigma)) {
+            m_kf->updateHorizontalVelocity(v_meas, sigma, m_config.odom_velocity_p_floor);
+        }
+    }
+
+    // [诊断] 逐帧日志 (mapping.frontend.trace_frames): 每帧一行, 角度单位 deg.
+    //   pre = IMU 传播到帧尾 (LiDAR 更新前)   upd = LiDAR 更新之后 (含门限回滚)
+    //   fin = 轮速/地面等约束全部施加之后     odo = 本帧使用的轮速里程计位姿与速度
+    //   rot = LiDAR 信息矩阵旋转块的 λmin/λmax (几何可观测性), wy = 最弱方向的竖直轴分量
+    //   res = 有效点到面平均残差 (m)
+    if (m_config.trace_frames) {
+        auto yawDeg = [](const M3D &R) { return std::atan2(R(1, 0), R(0, 0)) * 180.0 / M_PI; };
+        const State &fin = m_kf->x();
+        // ROS 时间 ~1.8e9, cout 默认 6 位有效数字会把它打成 1.79631e+09 (所有帧一个值), 必须定点输出
+        char tbuf[32];
+        std::snprintf(tbuf, sizeof(tbuf), "%.3f", package.cloud_end_time);
+        std::cout << "[MAPTR] F t=" << tbuf
+                  << " eff=" << m_trace_eff << "/" << m_trace_size
+                  << " valid=" << (m_trace_valid ? 1 : 0)
+                  << " rej=" << (trace_rejected ? 1 : 0)
+                  << " res=" << m_trace_res
+                  << " rot=" << m_kf->lastRotRatio()
+                  << " wy=" << m_kf->lastWeakYaw()
+                  << " pre=" << before.t_wi.x() << "," << before.t_wi.y() << "," << yawDeg(before.r_wi)
+                  << "," << before.v.x() << "," << before.v.y()
+                  << " upd=" << after_upd.t_wi.x() << "," << after_upd.t_wi.y() << ","
+                  << yawDeg(after_upd.r_wi) << "," << after_upd.v.x() << "," << after_upd.v.y()
+                  << "," << after_upd.bg.z()
+                  << " fin=" << fin.t_wi.x() << "," << fin.t_wi.y() << "," << yawDeg(fin.r_wi)
+                  << "," << fin.v.x() << "," << fin.v.y() << "," << fin.bg.z()
+                  << " odo=" << m_odom_pos_x << "," << m_odom_pos_y << "," << m_odom_yaw_abs * 180.0 / M_PI
+                  << "," << m_odom_v_fwd << "," << m_odom_yaw_rate * 180.0 / M_PI
+                  << std::endl;
+    }
+
     m_last_cloud_end = package.cloud_end_time;
     incrCloudMap();
 }
@@ -610,6 +670,7 @@ double LidarProcessor::robustWeight(double residual) const
 
 void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
 {
+    m_trace_valid = true;   // [诊断] 本帧是否产生有效的 LiDAR 约束 (见 process 末尾的逐帧日志)
     int size = m_cloud_down_lidar->size();
 #ifdef MP_EN
     omp_set_num_threads(MP_PROC_NUM);
@@ -726,6 +787,7 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
     // 轮速一致性门控: LIO 短窗口位移远超轮速 -> 本帧不更新 (只保留 IMU 预测).
     if (!m_odom_consistency_ok) {
         share_data.valid = false;
+        m_trace_valid = false;
         return;
     }
 
@@ -748,6 +810,15 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
         }
         if (m_point_planar[i]) planar_count++;
         effect_feat_num++;
+    }
+    // [诊断] 逐帧日志 (trace_frames) 用: 有效点数与平均残差, 以最后一次迭代为准.
+    m_trace_eff = effect_feat_num;
+    m_trace_size = size;
+    {
+        double rsum = 0.0;
+        for (int i = 0; i < size; ++i)
+            if (m_point_selected_flag[i]) rsum += std::fabs(m_point_residual[i]);
+        m_trace_res = effect_feat_num > 0 ? rsum / effect_feat_num : -1.0;
     }
     // 诊断: 有效点数 + IEKF 状态, 每 ~1s 一行.
     {
@@ -772,6 +843,7 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
     if (effect_feat_num < m_config.min_effective_points)
     {
         share_data.valid = false;
+        m_trace_valid = false;
         if (effect_feat_num == 0)
             std::cerr << "NO Effective Points!" << std::endl;
         return;
@@ -786,6 +858,7 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
         if (few || low_ratio) {
             ++m_degenerate_count;
             share_data.valid = false;
+            m_trace_valid = false;
             static int deg_log = 0;
             if (++deg_log % 20 == 0) {
                 std::cout << "[FLIO2] degenerate skip eff=" << effect_feat_num

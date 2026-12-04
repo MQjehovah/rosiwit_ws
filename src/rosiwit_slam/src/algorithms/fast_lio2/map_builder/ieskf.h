@@ -81,6 +81,12 @@ public:
     void setPhysicalClamp(bool en) { State::physical_clamp_enable = en; }
     // 状态速度物理上限(m/s); <=0 关闭。坏配准把速度打爆后的最后一道刹车(见 update)。
     void setMaxVel(double v) { m_max_vel = v; }
+    /// [诊断] 逐帧日志 (trace_frames) 用: 轮速 yaw 约束被丢弃/施加时打印, 不改行为.
+    void setTrace(bool en) { m_trace = en; }
+    /// [诊断] 最近一次迭代中 LiDAR 信息矩阵旋转块的 λmin/λmax (<0 = 本帧无有效迭代),
+    /// 以及最弱旋转方向在世界系竖直轴上的分量 (→1 表示退化方向就是纯转角).
+    double lastRotRatio() const { return m_last_rot_ratio; }
+    double lastWeakYaw() const { return m_last_weak_yaw; }
     void setLossFunction(loss_func func) { m_loss_func = func; }
     void setStopFunction(stop_func func) { m_stop_func = func; }
 
@@ -111,6 +117,11 @@ public:
     void updateSpeedAlong(const V2D &h, double v_meas, double sigma);
     /// 水平速度零约束 (静止检测/ZUPT): v_x = v_y = 0.
     void updateHorizontalVelocityZero(double sigma);
+    /// 轮速速度观测 (2026-12-04): 世界系水平速度的 2 维量测, 只作用 v_x / v_y.
+    /// 速度没有别的量测 (激光只观测位姿), 在电梯这类退化场景里会错到 1 m/s 以上,
+    /// 位姿跟着滑、去畸变跟着错. @param p_floor 速度协方差下限 (m/s): 过程噪声很小,
+    /// P_vv 稳态 ~1e-9, 不抬高则增益 ~1e-7 等于没加 (同 updateOdomPos 的做法).
+    void updateHorizontalVelocity(const V2D &v_meas, double sigma, double p_floor = 0.0);
     /// 重力方向倾斜约束 (2 维, 只作用于 roll/pitch).
     /// up_world 由**车体系**加速度计方向经当前姿态旋到世界系; 与点云无关,
     /// 因此不会像地面法向那样自指.
@@ -140,6 +151,9 @@ private:
     double m_last_dt = 0.1;          // 上次 predict 的 dt (s), 供单帧位姿限幅使用
     double m_max_step_factor = 2.0;  // 单帧位移上限 = factor * max_vel * dt
     double m_max_rot_step_deg = 30.0; // 单帧转角上限 (deg)
+    bool m_trace = false;             // [诊断] trace_frames
+    double m_last_rot_ratio = -1.0;   // [诊断] 旋转块 λmin/λmax
+    double m_last_weak_yaw = 0.0;     // [诊断] 最弱旋转方向的竖直轴分量
     State m_x;
     M21D m_P;
     loss_func m_loss_func;

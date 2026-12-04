@@ -250,12 +250,22 @@ void IESKF::updateYawDelta(double dpsi, double yaw_ref, double sigma,
     Eigen::Matrix<double, 1, 21> A = Eigen::Matrix<double, 1, 21>::Zero();
     A(0, 2) = 1.0;
     const double r = dpsi - d_now;
-    if (std::fabs(r) > 1.0) return;      // 超过 57deg 视为野值, 直接丢
+    if (std::fabs(r) > 1.0) {            // 超过 57deg 视为野值, 直接丢
+        if (m_trace)
+            std::cout << "[MAPTR] Y drop dpsi=" << dpsi << " d_now=" << d_now
+                      << " r=" << r << std::endl;
+        return;
+    }
     // 协方差下限: 与位置同理, FAST-LIO 的姿态协方差也被雷达压到极小
     // (实测 P_yaw≈5e-9, 即 sigma=0.004deg), 量测增益只有 5e-5, 角度约束进不来.
     if (p_floor > 0.0) {
         const double f2 = p_floor * p_floor;
         if (m_P(2, 2) < f2) m_P(2, 2) = f2;
+    }
+    if (m_trace) {
+        // 逐帧日志: 轮速转角 dpsi vs EKF 本帧已转过的角度 d_now, 以及约束前的姿态方差.
+        std::cout << "[MAPTR] Y dpsi=" << dpsi << " d_now=" << d_now << " r=" << r
+                  << " p22=" << m_P(2, 2) << " sig=" << sigma << std::endl;
     }
     const double Rm = sigma * sigma;
     const double S = (A * m_P * A.transpose())(0, 0) + Rm;
@@ -322,6 +332,35 @@ void IESKF::updateHorizontalVelocityZero(double sigma)
     const M21D I = M21D::Identity();
     const M21D IKH = I - K * H;
     m_P = IKH * m_P * IKH.transpose() + K * Rm * K.transpose();
+}
+
+void IESKF::updateHorizontalVelocity(const V2D &v_meas, double sigma, double p_floor)
+{
+    // 2 维量测: 世界系水平速度应等于轮速里程计 (位姿窗口差分) 的速度. 只作用 v_x / v_y,
+    // 不引入位置或 yaw 量测 (那两项由 updateOdomPos / updateYawDelta 负责).
+    Eigen::Matrix<double, 2, 21> A = Eigen::Matrix<double, 2, 21>::Zero();
+    A(0, 12) = 1.0;   // v.x
+    A(1, 13) = 1.0;   // v.y
+    const V2D r = v_meas - m_x.v.head<2>();
+    const Eigen::Matrix2d R = Eigen::Matrix2d::Identity() * (sigma * sigma);
+    // 协方差下限: 与 updateOdomPos 同理. 激光把位姿协方差压到极小, 过程噪声又很小
+    // (acc_noise 0.002), P_vv 稳态 ~1e-9 (sigma 3e-5 m/s), 量测增益只有 ~1e-7.
+    if (p_floor > 0.0) {
+        const double f2 = p_floor * p_floor;
+        if (m_P(12, 12) < f2) m_P(12, 12) = f2;
+        if (m_P(13, 13) < f2) m_P(13, 13) = f2;
+    }
+    if (m_trace) {
+        std::cout << "[MAPTR] V meas=" << v_meas.x() << "," << v_meas.y()
+                  << " sig=" << sigma << " p=" << m_P(12, 12) << "," << m_P(13, 13) << std::endl;
+    }
+    const Eigen::Matrix2d S = A * m_P * A.transpose() + R;
+    const Eigen::Matrix<double, 21, 2> K = m_P * A.transpose() * S.inverse();
+    m_x += K * r;
+    m_x.clampPhysical();
+    const M21D I = M21D::Identity();
+    const M21D IKA = I - K * A;
+    m_P = IKA * m_P * IKA.transpose() + K * R * K.transpose();
 }
 
 void IESKF::updateForwardSpeed(double v_meas, double sigma)
@@ -438,6 +477,8 @@ void IESKF::updatePlanar(double z_ref, const M3D &r_flat, bool lock_roll_pitch)
 
 void IESKF::update()
 {
+    m_last_rot_ratio = -1.0;   // [诊断] 本帧尚无有效迭代
+    m_last_weak_yaw = 0.0;
     State predict_x = m_x;
     SharedState shared_data;
     shared_data.iter_num = 0;
@@ -481,6 +522,17 @@ void IESKF::update()
                 const Eigen::Matrix<double, 6, 6> V = es.eigenvectors();
                 const Eigen::Matrix<double, 6, 1> ev = es.eigenvalues();
                 const double ev_max = std::max(ev(5), 1e-9);
+                // [诊断] 旋转块单独看: 比值低 = 几何退化; 最弱旋转方向越接近世界竖直轴
+                // (→1), 说明这一帧的转角越没被点云约束住. 旋转扰动在 IMU 系, 先转到世界系.
+                {
+                    Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 3, 3>> es_rot(
+                        shared_data.H.block<3, 3>(0, 0));
+                    if (es_rot.info() == Eigen::Success) {
+                        const double rmax = std::max(es_rot.eigenvalues()(2), 1e-12);
+                        m_last_rot_ratio = es_rot.eigenvalues()(0) / rmax;
+                        m_last_weak_yaw = std::fabs((m_x.r_wi * es_rot.eigenvectors().col(0))(2));
+                    }
+                }
                 int n_deg = 0;
                 Eigen::Matrix<double, 6, 1> d0 = Eigen::Matrix<double, 6, 1>::Zero();
                 Eigen::Matrix<double, 6, 6> weak_dirs = Eigen::Matrix<double, 6, 6>::Zero();

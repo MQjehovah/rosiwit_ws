@@ -4,10 +4,19 @@
 
 #include <cmath>
 #include <iostream>
+#include <cstdio>
 #include <Eigen/Geometry>
 #include <Eigen/Eigenvalues>
 
 namespace rosiwit_slam {
+
+// [诊断] 逐帧日志的时间戳. ROS 时间 ~1.8e9, cout 默认 6 位有效数字会把它打成
+// 1.79631e+09 (所有帧一个值), 必须定点输出.
+static std::string traceTime(double t) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.3f", t);
+    return buf;
+}
 
 bool FastLio2Frontend::init(const std::string& config_path) {
     if (!parseFastLio2Config(config_path, m_config)) {
@@ -22,6 +31,7 @@ bool FastLio2Frontend::init(const std::string& config_path) {
     m_kf->setAccelBiasMax(m_config.accel_bias_max);
     m_kf->setMaxVel(m_config.max_state_velocity);   // 速度安全网 (见 IESKF::update)
     m_kf->setPhysicalClamp(m_config.physical_clamp_enable);   // [开关] 物理限幅总开关
+    m_kf->setTrace(m_config.trace_frames);                    // [诊断] 轮速 yaw 约束逐帧日志
     m_builder = std::make_shared<MapBuilder>(m_config, m_kf);
     m_inited = true;
     return true;
@@ -273,6 +283,7 @@ void FastLio2Frontend::onLidar(const LidarFrame& f) {
         bool ok = false; double speed = 0.0, yaw_rate = 0.0, lat = 0.0;
         double px = 0.0, py = 0.0;   // odom 位姿 (odom 系; 仅用于相对位移约束)
         double yaw_odom = 0.0;       // odom 位姿的 yaw, 用于换算到世界系
+        double odom_time = -1.0;     // 该 odom 样本自己的时间 (轮速速度观测的窗口按它去重)
         {
             std::lock_guard<std::mutex> lk(m_odom_mu);
             if (m_odom_buffer.size() >= 2) {
@@ -291,6 +302,7 @@ void FastLio2Frontend::onLidar(const LidarFrame& f) {
                     px = b->trans.x();
                     py = b->trans.y();
                     yaw_odom = std::atan2(b->rot(1, 0), b->rot(0, 0));
+                    odom_time = b->time;
                     ok = true;
                 }
             }
@@ -300,8 +312,9 @@ void FastLio2Frontend::onLidar(const LidarFrame& f) {
             ok && (m_config.odom_fuse || m_config.odom_gate ||
                    m_config.odom_speed_sigma > 0.0 ||
                    m_config.odom_travel_sigma > 0.0 ||
+                   m_config.odom_velocity_sigma > 0.0 ||
                    m_config.zupt_speed_thresh > 0.0),
-            speed, yaw_rate, lat, px, py, yaw_odom);
+            speed, yaw_rate, lat, px, py, yaw_odom, odom_time);
     }
 
     // 地面跟随: 世界系地面平面 (法向 + d). z 用"传感器正下方地面高度"这个绝对量测,
@@ -426,7 +439,14 @@ bool FastLio2Frontend::getClouds(CloudType::Ptr& body, CloudType::Ptr& world) {
 }
 
 bool FastLio2Frontend::getKeyFrame(KeyFrame& out) {
-    if (!m_inited || m_skip_output || m_builder->status() != BuilderStatus::MAPPING || !m_current_cloud) return false;
+    if (!m_inited || m_skip_output || m_builder->status() != BuilderStatus::MAPPING || !m_current_cloud) {
+        if (m_config.trace_frames)
+            std::cout << "[MAPTR] K early inited=" << (m_inited ? 1 : 0)
+                      << " skip=" << (m_skip_output ? 1 : 0)
+                      << " mapping=" << (m_builder && m_builder->status() == BuilderStatus::MAPPING ? 1 : 0)
+                      << " cloud=" << (m_current_cloud ? 1 : 0) << std::endl;
+        return false;
+    }
 
     // 诊断: 打印**当前实际在用**的 IMU-雷达外参 (rpy 度)。esti_il=true 时这里是 EKF 在线
     // 估计出来的值 (会随运动收敛); false 时就是配置里的定值。约每 100 帧 (≈10s) 一条。
@@ -444,6 +464,7 @@ bool FastLio2Frontend::getKeyFrame(KeyFrame& out) {
     }
 
     const auto& x = m_kf->x();
+    double trace_dt = -1.0, trace_dr = -1.0;   // [诊断] 距上一个关键帧的平移 (m) / 旋转 (deg)
     if (m_has_last_kf) {
         double dt = (x.t_wi - m_last_kf_pose.trans).norm();
         // r_wi 经过多次 EKF 乘法更新后会累积 ~1e-8 的正交性误差,
@@ -452,7 +473,12 @@ bool FastLio2Frontend::getKeyFrame(KeyFrame& out) {
         Eigen::Quaterniond dq(x.r_wi * m_last_kf_pose.rot.transpose());
         dq.normalize();
         double drot = Sophus::SO3d(dq).log().norm();
+        trace_dt = dt;
+        trace_dr = drot * 180.0 / M_PI;
         if (dt < m_keyframe_trans_thresh && drot < m_keyframe_rot_thresh) {
+            if (m_config.trace_frames)
+                std::cout << "[MAPTR] K t=" << traceTime(m_last_lidar_time) << " id=- dt=" << trace_dt
+                          << " dr=" << trace_dr << std::endl;
             return false;
         }
     }
@@ -463,6 +489,21 @@ bool FastLio2Frontend::getKeyFrame(KeyFrame& out) {
     out.pose.vel    = x.v;
     out.cloud       = LidarProcessor::transformCloud(m_current_cloud, x.r_il, x.t_il);
     out.id          = "kf_" + std::to_string(m_frame_counter++);
+
+    // [诊断] 逐帧日志: 关键帧产生时刻的 EKF 位姿 (与落盘的 xzmap 位姿逐个对照).
+    // id 为 kf_N 时, xzmap 里的 key_frame_id = N+1.
+    if (m_config.trace_frames) {
+        const M3D &R = x.r_wi;
+        const double r2d = 180.0 / M_PI;
+        std::cout << "[MAPTR] K t=" << traceTime(m_last_lidar_time) << " id=" << out.id
+                  << " dt=" << trace_dt << " dr=" << trace_dr
+                  << " pose=" << x.t_wi.x() << "," << x.t_wi.y()
+                  << "," << std::atan2(R(1, 0), R(0, 0)) * r2d
+                  << "," << std::atan2(R(2, 1), R(2, 2)) * r2d
+                  << "," << std::asin(std::max(-1.0, std::min(1.0, -R(2, 0)))) * r2d
+                  << " npts=" << out.cloud->size()
+                  << std::endl;
+    }
     out.timestamp   = static_cast<int64_t>(m_last_lidar_time * 1e6);
 
     m_last_kf_pose = out.pose;

@@ -225,6 +225,12 @@ if(CATKIN_ENABLE_TESTING)
         target_link_libraries(test_pose_fusion rosiwit_slam_ros1_lib)
     endif()
 
+    # 2026-12-04: 建图前端的轮速速度观测 (里程计位姿窗口差分 -> ESKF 水平速度)
+    catkin_add_gtest(test_wheel_velocity_fuse ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_wheel_velocity_fuse.cpp)
+    if(TARGET test_wheel_velocity_fuse)
+        target_link_libraries(test_wheel_velocity_fuse rosiwit_slam_ros1_lib)
+    endif()
+
     catkin_add_gtest(test_overlay_map_maintainer ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_overlay_map_maintainer.cpp)
     if(TARGET test_overlay_map_maintainer)
         target_link_libraries(test_overlay_map_maintainer rosiwit_slam_ros1_lib)

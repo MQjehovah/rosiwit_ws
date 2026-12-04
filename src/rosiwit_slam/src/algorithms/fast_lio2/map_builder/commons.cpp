@@ -143,6 +143,11 @@ bool parseFastLio2Config(const std::string& config_path, Config& out_cfg) {
         out_cfg.odom_sigma_yaw = get("odom_sigma_yaw").as<double>(out_cfg.odom_sigma_yaw);
         out_cfg.odom_sigma_yaw_p_floor =
             get("odom_sigma_yaw_p_floor").as<double>(out_cfg.odom_sigma_yaw_p_floor);
+        // ---- 轮速速度观测 (里程计位姿窗口差分 -> 水平速度, 见 wheel_velocity_obs.h) ----
+        out_cfg.odom_velocity_sigma =
+            get("odom_velocity_sigma").as<double>(out_cfg.odom_velocity_sigma);
+        out_cfg.odom_velocity_p_floor =
+            get("odom_velocity_p_floor").as<double>(out_cfg.odom_velocity_p_floor);
         // ---- 轮速标定 (尺度) ----
         out_cfg.odom_calib_yaw_scale =
             get("odom_calib_yaw_scale").as<double>(out_cfg.odom_calib_yaw_scale);
@@ -159,6 +164,7 @@ bool parseFastLio2Config(const std::string& config_path, Config& out_cfg) {
         out_cfg.near_search_num  = get_alias("nearest_search_points","near_search_num").as<int>(out_cfg.near_search_num);
         out_cfg.ieskf_max_iter   = get_alias("iekf_max_iterations","ieskf_max_iter").as<int>(out_cfg.ieskf_max_iter);
         out_cfg.min_effective_points = get("min_effective_points").as<int>(out_cfg.min_effective_points);
+        out_cfg.trace_frames = get("trace_frames").as<bool>(out_cfg.trace_frames);
         out_cfg.official_p_update = get_input("official_p_update","official_p_update").as<bool>(out_cfg.official_p_update);
         out_cfg.degenerate_skip = get_input("degenerate_skip","degenerate_skip").as<bool>(out_cfg.degenerate_skip);
         out_cfg.degenerate_min_effective_points =

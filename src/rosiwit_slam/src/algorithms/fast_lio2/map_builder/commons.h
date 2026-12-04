@@ -65,6 +65,10 @@ struct Config
     // legacy(mapping_interface.cpp:2292) 是 50 —— 几何退化场景(窄区/视野受限)下
     // 只有几个有效点, 用它们做更新会让近秩亏的 H 把状态拖向不可观测方向(实测窄区漂移)。
     int min_effective_points = 1;
+    // [诊断] 逐帧日志 [MAPTR]: 每帧一行 (IMU 预测位姿 -> LiDAR 更新后 -> 轮速约束后),
+    // 外加关键帧判定与轮速 yaw 约束的增益. 只打印, 不改任何行为; 默认关,
+    // 排查建图漂移 / 关键帧异常时在现场 yaml 的 mapping.frontend 下打开.
+    bool trace_frames = false;
     // 退化诊断阈值: H 的 λmin/λmax 低于此值的方向记为退化 (检测始终执行).
     double degenerate_eigen_ratio = 0.02;
     // [开关] 退化保护, 默认关 = 官方语义:
@@ -89,6 +93,12 @@ struct Config
     double odom_sigma_pos_p_floor = 0.05;  // m, 位置协方差下限 (否则增益只有 1e-4)
     double odom_sigma_yaw = 0.002;       // rad, 每帧转角噪声 (~0.11deg)
     double odom_sigma_yaw_p_floor = 0.01;  // rad, 姿态协方差下限
+
+    // ---- 轮速速度观测 (2026-12-04, 见 wheel_velocity_obs.h): 里程计位姿窗口差分 -> 世界系水平速度 ----
+    // 速度原本没有任何量测 (激光只观测位姿, 上面的 fuse 只约束位置/转角增量), 电梯里实测
+    // 车静止速度错到 1.3 m/s、位姿 4 s 滑 1.0 m. 有轮速先验时每帧施加; 0 = 关闭.
+    double odom_velocity_sigma = 0.0;      // m/s, 行驶时速度观测噪声
+    double odom_velocity_p_floor = 0.1;    // m/s, 速度协方差下限 (P_vv 稳态 ~1e-9, 不抬高则量测无效)
 
     // ---- 轮速标定 (尺度, 默认 1.0 = 不改动) ----
     double odom_calib_yaw_scale = 1.0;      // 陀螺净转角 / 轮速净转角
@@ -138,7 +148,9 @@ struct Config
     double map_insert_spin_range = 0.0;       // 自转/低速时的入图距离上限 (0=同 max)
     double map_insert_spin_speed = 0.20;      // m/s, 低于此视为"低速"
     double map_insert_spin_yaw_rate = 15.0;   // deg/s, 高于此视为"自转"
-    // 静止检测 (ZUPT): 轮速速度低于阈值连续 zupt_frames 帧后, 约束水平速度=0.
+    // 静止检测 (ZUPT). 2026-12-04 起由轮速速度观测使用 (需 odom_velocity_sigma > 0): 里程计位姿
+    // 窗口差分出的车速低于该阈值时按停车处理 —— 观测取 0, 噪声用 zupt_sigma. 0 = 关 (停车也用行驶噪声).
+    // zupt_frames 已不使用: 停车判据由 OdomVelWindow 按里程计更新周期给出 (连续两个周期位置不变).
     double zupt_speed_thresh = 0.0;   // m/s, 0=关
     int    zupt_frames = 5;
     double zupt_sigma = 0.03;         // m/s
