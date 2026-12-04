@@ -25,17 +25,28 @@ LowScoreEvidence ev(double improve, int consistent_cnt, double coverage) {
 }
 }  // namespace
 
-// ICP 明显更优 (残差下降 > 3×margin): 不要求多帧一致, 直接采纳匹配位姿 (原有行为).
+// ICP 明显更优 (残差下降 > 3×margin) 且扫描整体被地图解释: 不要求多帧一致, 直接采纳匹配位姿.
 // 抓的错: 新分支抢在它前面, 把明显更好的解也当成 "保留预测位姿".
 TEST(LowScoreArbitration, MatchMuchBetterIsUsed) {
-    EXPECT_EQ(arbitrateLowScore(ev(0.5, 0, 0.0), kMargin, kConsistent, kMinCoverage),
+    EXPECT_EQ(arbitrateLowScore(ev(0.5, 0, 0.90), kMargin, kConsistent, kMinCoverage),
               LowScoreVerdict::kUseMatch);
 }
 
 // ICP 更优 (> margin) 且修正方向连续一致: 采纳 (原有行为).
 TEST(LowScoreArbitration, MatchBetterAndConsistentIsUsed) {
-    EXPECT_EQ(arbitrateLowScore(ev(0.2, 2, 0.0), kMargin, kConsistent, kMinCoverage),
+    EXPECT_EQ(arbitrateLowScore(ev(0.2, 2, 0.90), kMargin, kConsistent, kMinCoverage),
               LowScoreVerdict::kUseMatch);
+}
+
+// ICP 改善很大, 但整帧扫描大部分对不上地图 (不打折的覆盖率只有 0.21): 没有证据, 拒绝.
+// 实测 (切图实验, 种子错 90°, 出舱后的走廊): 位姿偏 5 m, 地图只解释扫描的 20~23%, 但动态滤波
+// 先删掉了 "离地图远" 的 73% 的点, 剩下的点被 ICP 对齐后残差明显下降 -> 原实现照样接收,
+// 位姿错着也永远不判丢. 抓的错: 接收判据只看动态滤波之后的那部分点.
+TEST(LowScoreArbitration, MatchBetterButScanUnexplainedIsRejected) {
+    EXPECT_EQ(arbitrateLowScore(ev(0.5, 0, 0.21), kMargin, kConsistent, kMinCoverage),
+              LowScoreVerdict::kReject);
+    EXPECT_EQ(arbitrateLowScore(ev(0.2, 2, 0.21), kMargin, kConsistent, kMinCoverage),
+              LowScoreVerdict::kReject);
 }
 
 // ICP 更优但修正方向还不一致: 拒绝 (原有行为, 防相似结构之间的跳变).

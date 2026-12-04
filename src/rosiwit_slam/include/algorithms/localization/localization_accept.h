@@ -10,11 +10,16 @@
 //
 // 三种结论:
 //   kUseMatch   ICP 明显更优, 或更优且修正方向多帧一致 —— 采纳匹配位姿 (原有行为).
-//   kKeepPrior  ICP 无力再改善 (改善 <= margin, 含负值), 且扫描在预测位姿上已被地图解释
-//               (不打折的覆盖率达标) —— 预测位姿本身就是证据: 保留它, 不采纳本帧修正.
+//   kKeepPrior  ICP 无力再改善 (改善 <= margin, 含负值) —— 预测位姿与 ICP 位姿同样解释这片
+//               扫描, 预测位姿本身就是证据: 保留它, 不采纳本帧修正.
 //               注意新息门 (Mahalanobis / 新息上限) 已在之前对 ICP 结果做过, 走到这里说明
 //               ICP 位姿离预测位姿不远.
-//   kReject     其余: 既没有更好的解, 预测位姿也解释不了扫描 (如未建图区域).
+//   kReject     其余: 扫描整体对不上地图 (不打折的覆盖率 < min_coverage), 或改善与一致性都不够.
+//
+// 前提 (2026-12-04): 任何低分接收都要求整帧扫描至少有 min_coverage 被地图解释. 低分帧的
+// 匹配与打分都发生在动态滤波之后, 离地图远的点已被删掉; 只看剩下的点等于把反对的证据
+// 滤掉了 —— 实测 (切图实验, 种子错 90°) 位姿偏 5 m 时走廊里 89~98% 的帧照样 "被接收",
+// 位姿错着也永远不判丢.
 //
 // 不引入新的调参量: "更优" 沿用 residual_margin, "解释得了" 沿用 min_coverage (与直接采纳
 // 匹配是同一条覆盖率线).
@@ -47,14 +52,19 @@ inline bool residualImprovement(double res_prior, double res_icp, double& improv
 /// @param min_coverage      覆盖率门限 (config: accept.min_coverage), 对不打折的覆盖率
 inline LowScoreVerdict arbitrateLowScore(const LowScoreEvidence& e, double residual_margin,
                                          int consistent_frames, double min_coverage) {
+    // 前提: 整帧扫描至少有 min_coverage 被地图解释 (不打折的覆盖率). 低分帧的匹配与打分都发生在
+    // 动态滤波之后 —— 离地图远的点已被删掉, 只看剩下的点等于把反对的证据滤掉了: 实测 (切图实验,
+    // 种子错 90°) 位姿偏 5 m 时走廊里 89~98% 的帧照样 "被接收", 位姿错着也永远不判丢.
+    // 扫描整体对不上地图就没有证据, 不谈改善.
+    if (!(e.coverage >= min_coverage)) return LowScoreVerdict::kReject;
     if (e.improve > 3.0 * residual_margin) return LowScoreVerdict::kUseMatch;
-    if (e.improve > residual_margin && e.consistent_cnt >= consistent_frames)
-        return LowScoreVerdict::kUseMatch;
-    // ICP 无力再改善 (含 "结果反而更差"): 预测位姿与 ICP 位姿同样解释这片扫描.
-    // 扫描在预测位姿上被地图解释得够多, 它本身就是证据; 解释不了 (未建图区域) 则没有证据.
-    if (e.improve <= residual_margin && e.coverage >= min_coverage)
-        return LowScoreVerdict::kKeepPrior;
-    return LowScoreVerdict::kReject;
+    if (e.improve > residual_margin) {
+        return (e.consistent_cnt >= consistent_frames) ? LowScoreVerdict::kUseMatch
+                                                       : LowScoreVerdict::kReject;
+    }
+    // ICP 无力再改善 (含 "结果反而更差"): 预测位姿与 ICP 位姿同样解释这片扫描, 而扫描已被
+    // 地图解释够多 —— 预测位姿本身就是证据.
+    return LowScoreVerdict::kKeepPrior;
 }
 
 }  // namespace rosiwit_slam

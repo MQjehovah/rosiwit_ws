@@ -534,6 +534,7 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         m_monitor_cfg.degraded_fitness   = getv<double>(moc, "degraded_fitness", m_monitor_cfg.degraded_fitness);
         m_monitor_cfg.localized_patience = getv<int>(moc, "localized_patience", m_monitor_cfg.localized_patience);
         m_monitor_cfg.scrutiny_frames    = getv<int>(moc, "scrutiny_frames", m_monitor_cfg.scrutiny_frames);
+        m_monitor_cfg.weak_lock_frames    = getv<int>(moc, "weak_lock_frames", m_monitor_cfg.weak_lock_frames);
         m_monitor_cfg.lost_patience      = getv<int>(moc, "lost_patience", m_monitor_cfg.lost_patience);
         m_consensus_trans_m   = getv<double>(moc, "consensus_trans_m", m_consensus_trans_m);
         m_consensus_yaw_deg   = getv<double>(moc, "consensus_yaw_deg", m_consensus_yaw_deg);
@@ -1857,7 +1858,7 @@ void LocalizationPipeline::setMapImpl(const std::string& map_name) {
     };
     m_status = INIT;
     m_seed_pending = false;
-    m_healthy_streak = 0;
+    m_acq = AcquisitionState();
     m_scrutiny_frames = 0;
     m_unhealthy_streak = 0;
     m_inconsistent_streak = 0;
@@ -2022,7 +2023,7 @@ void LocalizationPipeline::setMapData(const MapData& data) {
     m_cancel_set_map.store(false);
     m_status = INIT;
     m_seed_pending = false;
-    m_healthy_streak = 0;
+    m_acq = AcquisitionState();
     m_scrutiny_frames = 0;
     m_unhealthy_streak = 0;
     m_inconsistent_streak = 0;
@@ -3158,7 +3159,7 @@ bool LocalizationPipeline::tryBoundedRecovery(const CloudType::Ptr& scan) {
         if (m_fusion) m_fusion->reset(m_pose);
     }
     m_monitor->reset();
-    m_healthy_streak = 0;
+    m_acq = AcquisitionState();
     m_unhealthy_streak = 0;
     m_has_cached_target = false;
     resetSessionMap();
@@ -3255,7 +3256,7 @@ void LocalizationPipeline::adoptPoseRelock(const PoseStamped& pose, const char* 
     m_hyp_ambiguous_prev = false;
     // 这里不动走廊状态: 调用方决定是"保留走廊只清累计" (沿轴重锁, onAnchor)
     // 还是"完整重置" (绝对重锚/换图, resetCorridorState)。
-    m_healthy_streak = 0;
+    m_acq = AcquisitionState();
     m_unhealthy_streak = 0;
     diag::log('I', "LocPipeline",
               std::string("adopt relock (") + tag + ") pos=(" +
@@ -3467,9 +3468,11 @@ bool LocalizationPipeline::acceptMatch(const MatchResult& res, const CloudType::
     m_corr_prev_valid = true;
 
     ev.consistent_cnt = m_consistent_cnt;
-    // 不打折的覆盖率 (fitness_all): 扫描在匹配位姿上被地图解释的比例. 走到 "ICP 无力再改善"
-    // 那一步时, 匹配位姿与预测位姿对这片扫描同样吻合, 所以它也是预测位姿处的解释比例.
-    ev.coverage = res.fitness_all;
+    // 不打折的覆盖率 (fitness_all): 整帧扫描 (动态滤波前) 被地图解释的比例. 低分帧的匹配与打分
+    // 都发生在动态滤波之后, 离地图远的点已被删掉 —— 只看剩下的点等于把反对的证据滤掉了
+    // (实测位姿偏 5 m 时走廊里 89~98% 的帧照样 "被接收"). 所以它是任何低分接收的前提.
+    // 不填 fitness_all 的匹配器退回用它自己的 fitness.
+    ev.coverage = (res.fitness_all >= 0.0) ? res.fitness_all : res.fitness;
     const LowScoreVerdict verdict = arbitrateLowScore(
         ev, m_accept_cfg.residual_margin, m_accept_cfg.consistent_frames,
         m_accept_cfg.min_coverage);
@@ -3759,7 +3762,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             // 正常 tracking 不停：当前若已有位姿，继续用本地 GICP/运动先验；
             // 全局线程只负责在后台找候选。没有位姿时才等待全局 seed。
             m_seed_pending = false;
-            m_healthy_streak = 0;
+            m_acq = AcquisitionState();
             m_unhealthy_streak = 0;
             m_status = INIT;
         }
@@ -3833,7 +3836,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             // 清空后窗口内样本不足 -> d2 超过卡方门限 -> acceptMatch 每帧都拒
             // -> 无法累积 -> 状态永远停在 INIT (实测拉偏 1m 后 accepted=0 死锁).
             // 只有在换图 (setMapData) 时才需要重置.
-            m_healthy_streak = 0;
+            m_acq = AcquisitionState();
             m_unhealthy_streak = 0;
             m_inconsistent_streak = 0;
             m_scrutiny_frames = 0;
@@ -4058,7 +4061,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             }
             if (recovered) {
                 m_status = INIT;
-                m_healthy_streak = 0;
+                m_acq = AcquisitionState();
                 m_unhealthy_streak = 0;
                 m_initialized = true;
                 m_seed_pending = false;
@@ -5339,7 +5342,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         if (!scrutiny_ok) {
             m_status = INIT;
             m_scrutiny_frames = 0;
-            m_healthy_streak = 0;
+            m_acq = AcquisitionState();
             std::ostringstream os;
             os << "seed scrutiny failed: fitness=" << res.fitness
                << " < " << m_global_cfg.relocation_fitness
@@ -5432,30 +5435,40 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             }
         }
     } else {
-        // INIT / 重定位后：必须连续高置信帧才恢复 LOCALIZED。
+        // INIT / 重定位后：假设位姿 (种子 + 跟踪) 要被持续验证才恢复 LOCALIZED
+        // (判据与单测见 localization_health.h).
+        //   强证据: 得分达到恢复线, 连续 localized_patience 帧 (原有行为).
+        //   弱证据: 得分被点数打折, 但被接收且地图解释了扫描的 >= 恢复线;
+        //          验证收支 (验证帧 +1, 无证据帧 -1) 累计到 weak_lock_frames.
+        // 舱内切图 (2026-12-04 实测): 扫描被地图解释 98% 以上, 位姿跟住了, 但点数少, 得分
+        // 0.11~0.17 到不了恢复线 —— 原来整个乘梯过程 (40 s) 锁不上, 直到出舱才恢复.
         // 恢复/重定位接受线保持独立参数 global.relocation_fitness，不要用 credible_fitness 下盖。
-        const bool init_healthy =
-            !seed_failed && res.converged && accepted &&
-            res.fitness >= m_global_cfg.relocation_fitness;
+        const double cov_honest_acq = (res.fitness_all >= 0.0) ? res.fitness_all : res.fitness;
+        const AcqEvidence acq = classifyAcquisitionFrame(
+            seed_failed, res.converged, accepted, res.fitness, cov_honest_acq,
+            m_global_cfg.relocation_fitness);
+        bool locked_weak = false;
+        const bool init_healthy = updateAcquisition(
+            m_acq, acq, m_monitor_cfg.localized_patience, m_monitor_cfg.weak_lock_frames, locked_weak);
         if (init_healthy) {
-            ++m_healthy_streak;
             m_unhealthy_streak = 0;
-            if (m_status != LOCALIZED &&
-                m_healthy_streak >= std::max(1, m_monitor_cfg.localized_patience)) {
+            if (m_status != LOCALIZED) {
                 m_status = LOCALIZED;
                 m_ever_localized = true;   // 只有真正定位成功过, 才允许开会话地图
-                m_scrutiny_frames = std::max(0, m_monitor_cfg.scrutiny_frames);
+                // 观察期要求每帧 fitness >= relocation_fitness, 弱证据锁定进不去; 弱证据的
+                // 持续性 (验证收支攒满 weak_lock_frames) 已经起了同样的复核作用.
+                m_scrutiny_frames = locked_weak ? 0 : std::max(0, m_monitor_cfg.scrutiny_frames);
                 {
                     std::lock_guard<std::mutex> lk(m_global_mu);
                     m_global_request = false;
                 }
-                diag::log('I', "LocPipeline", "localized after " +
-                          std::to_string(m_healthy_streak) + " healthy frames");
-                FlightRecorder::instance().event("LOCALIZED",
-                                                 "healthy_frames=" + std::to_string(m_healthy_streak));
+                std::ostringstream os;
+                os << "localized after " << (locked_weak ? m_acq.weak_streak : m_acq.strong_streak)
+                   << (locked_weak ? " weak-evidence balance (scan explained by map)" : " healthy frames");
+                diag::log('I', "LocPipeline", os.str());
+                FlightRecorder::instance().event("LOCALIZED", os.str());
             }
         } else {
-            m_healthy_streak = 0;
             // 关键: 本帧不硬坏 (fitness >= lost_fitness) 时必须归零, 否则在 INIT 里
             // 间歇性坏帧会一直累计, 几十秒后"凭空"判 LOST (实机 13:48 就是这样丢的).
             if (hard_unhealthy) {
@@ -5498,7 +5511,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                       << " innov_yaw=" << innov_yaw_deg
                       << " inconsistent=" << m_inconsistent_streak
                       << " scrutiny=" << m_scrutiny_frames
-                      << " healthy=" << m_healthy_streak
+                      << " healthy=" << m_acq.strong_streak << " weak=" << m_acq.weak_streak
                       << " unhealthy=" << m_unhealthy_streak
                       << " coast=" << m_coast_count
                       << " have_last=" << (m_have_last_accepted ? 1 : 0)

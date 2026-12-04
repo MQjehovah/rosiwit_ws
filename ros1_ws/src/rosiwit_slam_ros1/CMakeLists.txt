@@ -237,6 +237,12 @@ if(CATKIN_ENABLE_TESTING)
         target_link_libraries(test_accept_arbitration rosiwit_slam_ros1_lib)
     endif()
 
+    # 2026-12-04: 初始化阶段的锁定判定 (强/弱证据, 舱内切图后能重新锁定)
+    catkin_add_gtest(test_acquisition ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_acquisition.cpp)
+    if(TARGET test_acquisition)
+        target_link_libraries(test_acquisition rosiwit_slam_ros1_lib)
+    endif()
+
     catkin_add_gtest(test_overlay_map_maintainer ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_overlay_map_maintainer.cpp)
     if(TARGET test_overlay_map_maintainer)
         target_link_libraries(test_overlay_map_maintainer rosiwit_slam_ros1_lib)

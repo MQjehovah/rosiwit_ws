@@ -25,6 +25,7 @@
 #include "algorithms/localization/smoother/fixed_lag_smoother.h"
 #include "algorithms/localization/corridor_monitor.h"
 #include "algorithms/localization/corridor_relock.h"
+#include "algorithms/localization/localization_health.h"
 #include "algorithms/localization/dynamic/voxel_visibility_filter.h"
 #include "algorithms/localization/landmark/landmark_axis_tracker.h"
 #include "slam_core/i_map_store.h"
@@ -608,7 +609,8 @@ private:
     double m_reseed_radius = 5.0;
     // 状态机连续帧计数：健康帧累计到 localized_patience -> LOCALIZED；
     // 不健康帧累计到 lost_patience -> LOST。LOCALIZED 不因单帧异常回到 INIT。
-    int m_healthy_streak = 0;
+    // m_acq: 初始化阶段的锁定计数 (强/弱证据各自的连续帧数, 判据见 localization_health.h).
+    AcquisitionState m_acq;
     int m_unhealthy_streak = 0;
     // 匹配位姿与融合输出持续分歧帧数 (创新过大但 ESKF 一直拒收 -> 判定定位不可信)
     int m_inconsistent_streak = 0;
