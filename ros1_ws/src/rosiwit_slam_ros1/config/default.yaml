@@ -15,7 +15,7 @@
 #       14004361: global.input.gyro_scale = 1.0 (现场系数一律 1.0, 未标定)
 #       14003AO7: matcher.match_z_min = 0.15  (裁掉地面/贴地点)
 #       14003AO7: matcher.inlier_dist = 0.3   (出厂值, 未改)
-#       14003AO7: local_map.radius = 60.0     (仓库默认 20: 目标裁剪半径)
+#       14003AO7: local_map.radius = 60.0     (与仓库默认一致: 目标裁剪半径)
 #       14003AO7: local_map.max_keyframes = 24 (仓库默认 96: 参与拼目标的关键帧数)
 #   ★2026-11-30 事故: 把整份 default.yaml 覆盖到 AO7, 带过去 radius 20 /
 #     max_keyframes 96, 目标拼接方式变了 -> fit 1.000 掉到 0.690, 走两步判丢。
@@ -495,7 +495,7 @@ localization:
     #   use_map_keyframes=true + voxel_resolution=0.1 -> 0.1m
     #   默认 false = 旧行为 (从工作图分块)。
     use_map_keyframes: false
-    radius: 20.0   # radius_submap 裁剪半径(m): 约等于原 96 个关键帧的覆盖, 实测按目标点数再调
+    radius: 60.0   # radius_submap 裁剪半径(m): 约等于原 96 个关键帧的覆盖, 实测按目标点数再调
     cell_size: 10.0
     max_keyframes: 24   # keyframe_submap: 最近关键帧数上限 (15->24: 兼顾子图覆盖与单帧耗时)
     cache_move: 15.0    # 目标重建触发半径(m): 距当前目标中心 >= 此值 -> 后台预建新目标,

@@ -40,3 +40,5 @@ ros1_ws/src/xzrobot_ros_dependency/*
 artifacts/
 .superpowers/
 src/FASTLIO2_ROS2/
+
+dist/
