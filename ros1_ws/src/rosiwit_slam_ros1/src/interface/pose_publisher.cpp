@@ -89,6 +89,8 @@ void Ros1SlamInterface::publishCurrPose() {
     // C2b: 2D 激光约束 (只在 DEGRADED/LOST 且曾定位成功过时介入, 内部自带节流).
     // 2D 匹配是纯计算, 投到 cpu lane: 在发布线程上跑会直接顶住位姿/TF.
     schedulePlanarJob();
+    // 2D 激光 AMCL (电梯期间维持定位): 同样是纯计算, 投到池线程, 内部自带节流.
+    scheduleAmclJob();
 
     SlamOutput out;
     const bool got_out = engine_.latestOutput(out);
@@ -178,6 +180,8 @@ Ros1SlamInterface::PoseTickResult Ros1SlamInterface::publishLocalizationPose(
         cz = curr_pose_.z;
         cq = curr_pose_.q;
     }
+    // AMCL 播种用的"新鲜度": 这之后发布的位姿才是核心吃到新初值 (切图/重定位) 之后的位姿.
+    amcl_pose_pub_wall_.store(ros::WallTime::now().toSec());
 
     geometry_msgs::PoseStamped ps;
     ps.header.frame_id = kMapFrame;

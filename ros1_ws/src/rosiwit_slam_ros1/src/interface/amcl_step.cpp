@@ -1,0 +1,294 @@
+// ============================================================================
+// amcl_step.cpp — 2D 激光 AMCL (仓库自实现: algorithms/localization/amcl)
+//
+// 电梯期间维持定位 (2026-12-05). 轿厢里斜装的 3D 雷达对 0.3m 体素底图 fitness ~0.13, 3D 匹配
+// 给不出证据; 2D 激光在离地 0.115m 看到完整的三面墙 (离散 ±1cm). 这里用 /scan (车体系点, 与平面
+// 约束共用缓存) 对静态栅格 (/switch_map 载入的 PGM) 做粒子滤波, 位姿经 SlamAlgorithm::
+// onAbsoluteMsg (与 /absolute_pose 同一入口: base -> 核心体系 + 协方差变换) 交给核心的绝对约束
+// 通路. 核心侧: 各方向可信的绝对观测 = "强锚", 3D 匹配失败的帧也算强证据
+// (见 localization_health.h / test_absolute_anchor.cpp).
+//
+// 这是一个**算法**单元 (与 planar_constraint.cpp 同类), 跑在池线程, 最新优先.
+// 线程: amcl_ 与 amcl_* 计数只在 amclStep 里读写; 输入来自几处缓存 ——
+//   扫描点   planar_mu_      (io 线程 laserScanCB 写)
+//   里程计   amcl_odom_mu_   (io 线程 chassisOdomCB 写)
+//   开关     amcl_gate_mu_   (io 线程 liftTypeCB 写应用层的 lift_type)
+//   播种位姿 currentPoseSnapshot() (tick 写) + engine_.poseJumpSeq() (服务线程写, atomic)
+//
+// 开关 (elevator_2d_gate.h, 应用层 lift_type): 1 (电梯前准备点) 打开, 0/-1 关闭. 关着时整个步骤
+//   不做任何计算. 打开时从当前位姿重新播种. 关闭时若 3D 还没恢复健康, 2D 位姿最多再提供
+//   amcl_handover_timeout_ 秒, 期间一旦 3D 健康就停 —— 退梯完成后 3D 接管.
+// 播种: 切图 / 重定位 / 初始位姿都走 SlamAlgorithm::applyInitPose -> poseJumpSeq()+1. 发现序号
+//   变化 (或静态图快照换了) 就记一笔, 等这之后**发布出来的**位姿 (即核心已经吃到新初值的位姿)
+//   再播种 —— 不在服务线程里挂钩子, 也不拿旧图的位姿播种.
+// 提供位姿的策略:
+//   先看有没有观测支撑: 扫描被地图解释的程度 (explained) >= min_explained 才提供. 图里没有 2D 雷达
+//     看到的墙时 (回放实测: 某测试图的 PGM 里电梯厅没有墙, explained ~0.05) 位姿只是里程计推算.
+//   3D 不健康 (未锁定, 或匹配度低于降级线 —— 轿厢内就是这种): 每次滤波器更新都提供给核心,
+//     位姿由绝对强锚支撑.
+//   3D 健康: 2D 位姿只在"连续两次与核心位姿偏差超标"且自身可信时以低频提供 (纠偏),
+//     平时不干扰 3D 的解; 滤波器本身也降频 (只为发现偏差).
+// ============================================================================
+#include "ros1_slam_interface.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <iostream>
+#include <sstream>
+
+#include <boost/make_shared.hpp>
+
+#include "internal.h"
+
+using namespace rosiwit_slam;
+using namespace rosiwit_slam_ros1::interface_internal;
+
+namespace rosiwit_slam_ros1 {
+
+namespace {
+/// 角度归一到 (-pi, pi]
+double amclNormAngle(double a) {
+    while (a > M_PI) a -= 2.0 * M_PI;
+    while (a < -M_PI) a += 2.0 * M_PI;
+    return a;
+}
+constexpr double kUntrustedVarTrans = 1.0;   // z: 2D 雷达观测不到 (sigma 1m, 核心不会采纳)
+constexpr double kUntrustedVarRot = 0.25;    // roll/pitch: 同上 (sigma 0.5rad)
+const char* phaseName(Elevator2dPhase p) {
+    return p == Elevator2dPhase::Active ? "active" : (p == Elevator2dPhase::Handover ? "handover" : "off");
+}
+}  // namespace
+
+void Ros1SlamInterface::scheduleAmclJob() {
+    if (!amcl_enabled_) return;
+    if (amcl_job_busy_.exchange(true)) return;
+    // 滤波器更新几 ms, 换图时建似然场几十 ms: 不放在发布线程上 (会顶住位姿/TF)
+    aux_jobs_.submit(engine_, "pool", "amcl_step",
+        [this] { amclStep(); },
+        [this] { amcl_job_busy_.store(false); });
+}
+
+void Ros1SlamInterface::amclStep() {
+    if (!amcl_enabled_) return;
+    if (slam_mode_ != SlamMode::LOCALIZATION) return;
+    if (map_switch_busy_.load()) return;
+    // 核心没开绝对约束 (localization.absolute.enabled=false) 时 onAbsolute 是空操作: 提供了也白提供.
+    static bool warned_no_absolute = false;
+    if (!engine_.useAbsolute() && !warned_no_absolute) {
+        warned_no_absolute = true;
+        ROS_WARN("[ros1_slam] localization.elevator.mode=amcl but localization.absolute.enabled=false:"
+                 " the AMCL pose is ignored by the core");
+        return;
+    }
+
+    // ---- 0. 开关 (应用层 lift_type): 关着时不做任何计算 ----
+    const auto st = engine_.localizationStatus();
+    // "3D 健康" = 已锁定且匹配度不低于降级线. 轿厢内 fitness ~0.13, 属于不健康.
+    const bool healthy3d = (st == rosiwit_slam::ILocalization::LOCALIZED &&
+                            engine_.getMatchingDegree() >= loc_degrade_matching_);
+    const double wall = ros::WallTime::now().toSec();
+    bool feed_ok = false;
+    Elevator2dPhase phase = Elevator2dPhase::Off;
+    {
+        std::lock_guard<std::mutex> lk(amcl_gate_mu_);
+        feed_ok = amcl_gate_.feedAllowed(healthy3d, wall);   // 交接期间 3D 一恢复健康 -> 关闭
+        phase = amcl_gate_.phase;
+        amcl_area_type_ = amcl_gate_.area_type;
+    }
+    if (phase == Elevator2dPhase::Off) return;
+    // 应用层刚打开 -> 从当前位姿重新播种 (每次乘梯重新开始, 不沿用上一次的粒子云)
+    if (amcl_want_seed_.exchange(false)) {
+        amcl_seed_need_ = true;
+        amcl_seed_wall_ = std::max(amcl_seed_wall_, amcl_want_seed_wall_.load());
+    }
+
+    // 3D 健康时滤波器降频: 没到间隔就不取新扫描 (缓存只留最新一份, 下次取到的就是最新的)
+    if (healthy3d && amcl_seeded_ && !amcl_seed_need_ &&
+        wall - amcl_last_update_wall_ < 1.0 / std::max(0.5, amcl_healthy_update_hz_)) {
+        return;
+    }
+
+    // ---- 1. 新扫描 (与平面约束共用点缓存) ----
+    std::vector<rosiwit_slam::PlanarPoint> pts;
+    {
+        std::lock_guard<std::mutex> lk(planar_mu_);
+        if (planar_scan_seq_ == amcl_scan_seq_) return;
+        pts = planar_pts_base_;
+        amcl_scan_stamp_ = planar_pts_stamp_;
+        amcl_scan_seq_ = planar_scan_seq_;
+    }
+    if (pts.size() < 30) return;
+
+    // ---- 2. 静态栅格: 快照换了 (切图) 就重建似然场, 并回到"未播种" ----
+    const GridMsgPtr snap = staticMapSnapshot();   // 共享快照, 不拷贝
+    if (!snap || snap->data.empty() || snap->info.width <= 0 || snap->info.height <= 0) return;
+    if (snap != amcl_grid_msg_) {
+        rosiwit_slam::PlanarGrid g;
+        g.width = static_cast<int>(snap->info.width);
+        g.height = static_cast<int>(snap->info.height);
+        g.resolution = snap->info.resolution;
+        g.origin_x = snap->info.origin.position.x;
+        g.origin_y = snap->info.origin.position.y;
+        g.data = snap->data;   // -1 未知 / 0 自由 / 100 占据, 行 0 = 最小 y (与 PlanarGrid 约定一致)
+        const auto t0 = std::chrono::steady_clock::now();
+        amcl_cfg_ = rosiwit_slam::AmclConfig();
+        amcl_cfg_.min_particles = std::max(10, amcl_min_particles_);
+        amcl_cfg_.max_particles = std::max(amcl_cfg_.min_particles, amcl_max_particles_);
+        // elevator.amcl.* 里配了的算法参数 (没配的保持 AmclConfig 的默认值)
+        if (amcl_sigma_hit_ > 0.0) amcl_cfg_.laser_sigma_hit = amcl_sigma_hit_;
+        if (amcl_max_beams_ > 0) amcl_cfg_.laser_max_beams = amcl_max_beams_;
+        if (amcl_odom_alpha_ >= 0.0) {
+            amcl_cfg_.odom_alpha1 = amcl_cfg_.odom_alpha2 = amcl_odom_alpha_;
+            amcl_cfg_.odom_alpha3 = amcl_cfg_.odom_alpha4 = amcl_odom_alpha_;
+        }
+        if (!amcl_recovery_) amcl_cfg_.recovery_alpha_slow = amcl_cfg_.recovery_alpha_fast = 0.0;
+        amcl_.configure(amcl_cfg_);
+        amcl_.setMap(g);
+        amcl_grid_msg_ = snap;
+        amcl_seeded_ = false;
+        amcl_seed_need_ = true;
+        amcl_seed_wall_ = wall;
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t0).count();
+        std::cout << "[amcl] map " << g.width << "x" << g.height << " res=" << g.resolution
+                  << " origin=(" << g.origin_x << "," << g.origin_y
+                  << "): likelihood field built in " << ms << " ms" << std::endl;
+    }
+
+    // ---- 3. 里程计 (只取增量; 先于播种设置, 播种时参考点会复位到最新里程计) ----
+    {
+        std::lock_guard<std::mutex> lk(amcl_odom_mu_);
+        if (amcl_odom_valid_) amcl_.setOdometry(amcl_odom_x_, amcl_odom_y_, amcl_odom_yaw_);
+    }
+
+    // ---- 4. 播种 / 重新播种 ----
+    const uint32_t jump = engine_.poseJumpSeq();
+    if (jump != amcl_jump_seq_) {
+        amcl_jump_seq_ = jump;
+        amcl_seed_need_ = true;
+        amcl_seed_wall_ = wall;
+    }
+    if (!amcl_seeded_) amcl_seed_need_ = true;
+    if (amcl_seed_need_) {
+        // 等这次跳变**之后**发布的位姿 (核心已经吃到新初值), 不拿旧位姿播种
+        if (amcl_pose_pub_wall_.load() < amcl_seed_wall_) return;
+        const Xz3dPose cp = currentPoseSnapshot();
+        if (!std::isfinite(cp.x) || !std::isfinite(cp.y) || !std::isfinite(cp.yaw)) return;
+        const double syaw = amcl_init_sigma_yaw_deg_ * M_PI / 180.0;
+        amcl_.initPose(cp.x, cp.y, cp.yaw,
+                       amcl_init_sigma_xy_ * amcl_init_sigma_xy_, 0.0,
+                       amcl_init_sigma_xy_ * amcl_init_sigma_xy_, syaw * syaw);
+        amcl_seeded_ = true;
+        amcl_seed_need_ = false;
+        amcl_updates_ = 0;
+        amcl_dev_streak_ = 0;
+        std::cout << "[amcl] seeded at (" << cp.x << ", " << cp.y << ", "
+                  << cp.yaw * 180.0 / M_PI << "deg) sigma_xy=" << amcl_init_sigma_xy_
+                  << " sigma_yaw=" << amcl_init_sigma_yaw_deg_ << "deg" << std::endl;
+    }
+
+    // ---- 5. 滤波器更新 ----
+    amcl_last_update_wall_ = wall;
+    if (!amcl_.update(pts)) return;
+    ++amcl_updates_;
+    const rosiwit_slam::AmclEstimate e = amcl_.estimate();
+    if (!e.valid) return;
+
+    // 诊断: 1Hz 状态行 + (debug_publish 时) 粒子云
+    const Xz3dPose cp = currentPoseSnapshot();
+    const double dxy = std::hypot(e.x - cp.x, e.y - cp.y);
+    const double dyaw = std::fabs(amclNormAngle(e.yaw - cp.yaw));
+    if (wall - amcl_last_log_wall_ >= 1.0) {
+        amcl_last_log_wall_ = wall;
+        std::ostringstream os;
+        os << "[amcl] gate=" << phaseName(phase) << " area_type=" << amcl_area_type_
+           << " lift(cur_floor/reach/valid)=" << lift_is_current_floor_.load() << "/"
+           << lift_is_reach_.load() << "/" << lift_valid_.load()
+           << " est=(" << e.x << ", " << e.y << ", " << e.yaw * 180.0 / M_PI
+           << "deg) sd=(" << std::sqrt(std::max(0.0, e.cov_xx)) << ", "
+           << std::sqrt(std::max(0.0, e.cov_yy)) << ", "
+           << std::sqrt(std::max(0.0, e.cov_yaw)) * 180.0 / M_PI
+           << "deg) cw=" << e.cluster_weight << " n=" << e.particles
+           << " L=" << e.avg_likelihood << " expl=" << e.explained << " neff=" << e.n_effective
+           << " inject=" << amcl_.recoveryFraction()
+           << " vs_core=(" << dxy << "m, " << dyaw * 180.0 / M_PI
+           << "deg) 3d=" << (healthy3d ? "healthy" : "weak")
+           << " updates=" << amcl_updates_;   // 带时间戳: 回放分析按这一行对齐
+        ROS_INFO_STREAM(os.str());
+        if (debug_publish_ && amcl_particles_puber_.getNumSubscribers() > 0) {
+            geometry_msgs::PoseArray pa;
+            pa.header.frame_id = kMapFrame;
+            pa.header.stamp = amcl_scan_stamp_;
+            pa.poses.reserve(amcl_.particles().size());
+            for (const rosiwit_slam::AmclParticle& p : amcl_.particles()) {
+                geometry_msgs::Pose q;
+                q.position.x = p.x;
+                q.position.y = p.y;
+                q.position.z = cp.z;
+                q.orientation.z = std::sin(0.5 * p.yaw);
+                q.orientation.w = std::cos(0.5 * p.yaw);
+                pa.poses.push_back(q);
+            }
+            amcl_particles_puber_.publish(pa);
+        }
+    }
+
+    // ---- 6. 提供给核心 ----
+    // 调试话题 (debug_publish): 每次滤波器更新都发, 回放时用来和参考位姿逐帧比较
+    if (debug_publish_ && amcl_pose_puber_.getNumSubscribers() > 0) {
+        geometry_msgs::PoseWithCovarianceStamped d;
+        d.header.frame_id = kMapFrame;
+        d.header.stamp = amcl_scan_stamp_;
+        d.pose.pose.position.x = e.x;
+        d.pose.pose.position.y = e.y;
+        d.pose.pose.orientation.z = std::sin(0.5 * e.yaw);
+        d.pose.pose.orientation.w = std::cos(0.5 * e.yaw);
+        d.pose.covariance[0] = e.cov_xx;
+        d.pose.covariance[7] = e.cov_yy;
+        d.pose.covariance[35] = e.cov_yaw;
+        amcl_pose_puber_.publish(d);
+    }
+    if (!feed_ok) return;
+    // 没有观测支撑的位姿不提供: 扫描没被地图解释 (图里没有 2D 雷达看到的墙, 或位姿错了) 时似然平坦,
+    // 粒子云不散开、协方差照样很小, 但位姿其实只是里程计推算 —— 不能当成"各方向可信"交给核心.
+    // 回放实测 (map3d 的 PGM 里电梯厅没有墙): 电梯厅里 explained ~0.05, 轿厢内 ~0.9, 出舱 1s 内掉到 ~0.1.
+    if (e.explained < amcl_min_explained_) return;
+    if (amcl_updates_ < amcl_min_updates_) return;
+    const bool deviated = dxy > amcl_feed_min_trans_ || dyaw > amcl_feed_min_yaw_;
+    amcl_dev_streak_ = deviated ? (amcl_dev_streak_ + 1) : 0;
+    if (healthy3d) {
+        // 3D 定位健康: 只有 2D 位姿自身可信 (与核心的绝对强锚同一口径: absolute.strong_*),
+        // 且连续两次与核心位姿偏差超标时才低频提供 (防单帧误匹配)
+        const bool trusted =
+            std::sqrt(std::max(e.cov_xx, e.cov_yy)) <= amcl_strong_sigma_ &&
+            std::sqrt(std::max(0.0, e.cov_yaw)) <= amcl_strong_yaw_sigma_;
+        if (!trusted || amcl_dev_streak_ < 2) return;
+        if (wall - amcl_last_feed_wall_ < 1.0 / std::max(0.1, amcl_healthy_feed_hz_)) return;
+    }
+
+    // 位姿是 base 系 (扫描点已换到 base_link); 协方差 (ROS 顺序 x,y,z,rx,ry,rz):
+    // 平面与航向来自粒子云 (含不可观方向的大 sigma), z/roll/pitch 2D 雷达观测不到 -> 不可信.
+    // 核心按方向采纳: 不可信的方向不会被它拉走; 各方向都可信 = 强锚.
+    geometry_msgs::PoseWithCovarianceStamped m;
+    m.header.frame_id = kMapFrame;
+    m.header.stamp = amcl_scan_stamp_;   // 扫描时刻 (核心的有效窗 0.5s)
+    m.pose.pose.position.x = e.x;
+    m.pose.pose.position.y = e.y;
+    m.pose.pose.position.z = cp.z;
+    m.pose.pose.orientation.z = std::sin(0.5 * e.yaw);
+    m.pose.pose.orientation.w = std::cos(0.5 * e.yaw);
+    m.pose.covariance[0] = std::max(0.0, e.cov_xx);
+    m.pose.covariance[1] = e.cov_xy;
+    m.pose.covariance[6] = e.cov_xy;
+    m.pose.covariance[7] = std::max(0.0, e.cov_yy);
+    m.pose.covariance[14] = kUntrustedVarTrans;
+    m.pose.covariance[21] = kUntrustedVarRot;
+    m.pose.covariance[28] = kUntrustedVarRot;
+    m.pose.covariance[35] = std::max(0.0, e.cov_yaw);
+    engine_.onAbsoluteMsg(
+        boost::make_shared<geometry_msgs::PoseWithCovarianceStamped>(m));
+    amcl_last_feed_wall_ = wall;
+}
+
+} // namespace rosiwit_slam_ros1

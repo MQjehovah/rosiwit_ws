@@ -3,6 +3,7 @@
 // (常速外推速度≈0), EKF 要做到: 直推/侧推速度可测、打滑样本被卡方门控拒收、
 // 匹配锚定不破坏速度状态、轮子抱死时优雅降级(与旧行为一致)。
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <cmath>
 #include "algorithms/localization/motion_prior/ekf_motion_prior.h"
 
@@ -281,4 +282,56 @@ TEST(EkfPrior, YawInnovationStillDrivesBiasLearning) {
     const double up_true = bias_drift.dot(cfg.up_body);
     EXPECT_NEAR(b.dot(cfg.up_body), up_true, 1e-3)
         << "yaw 新息未被学习: b·up=" << b.dot(cfg.up_body) << " 期望≈" << up_true;
+}
+
+// 对照 (2026-12-05): 绝对锚 (onAnchor) 的航向新息不学进零偏. 场景与上一用例相同, 只把 onMatch
+// 换成 onAnchor —— 3D 匹配没被接收、位姿由绝对观测 (2D 激光 AMCL) 支撑的帧走这条路.
+// 2D 激光锚的航向可观性弱 (小空间里 2~3deg, 且是慢漂移), 锚的航向与陀螺积分之间的差不能当成
+// 零偏观测: 否则乘梯期间零偏估计会跟着锚的航向游走, 出梯后 3D 接管时的预测已经带了错误的零偏.
+// 重锚本身照常: 预测航向每帧跟到锚上, 不会被未学到的零偏带着漂走.
+TEST(EkfPrior, AnchorYawInnovationIsNotLearnedAsGyroBias) {
+    MotionPriorConfig cfg = ekfCfg();
+    cfg.use_gravity = false;
+    cfg.imu_calib_samples = 50;
+    cfg.gyro_bias_gain = 1.0;
+    const double tilt = 39.37 * M_PI / 180.0;
+    const M3D R_mount = Eigen::AngleAxisd(tilt, V3D::UnitX()).toRotationMatrix();
+    cfg.up_body = (R_mount.transpose() * V3D::UnitZ()).normalized();
+    cfg.up_body_valid = true;
+
+    EkfMotionPrior prior;
+    prior.configure(cfg);
+    PoseStamped p0;
+    p0.time = 0.0;
+    p0.rot = R_mount;
+    prior.reset(p0);
+
+    const V3D bias_drift(0.0, 0.0, 0.02);
+    const double dt_imu = 0.005;
+    double t = 0.0;
+    double max_yaw_err = 0.0;
+    V3D b_cal = V3D::Zero();
+    for (int k = 0; k < 1000; ++k) {
+        for (int i = 0; i < 20; ++i) {
+            t += dt_imu;
+            IMUSample s;
+            s.time = t;
+            s.gyro = (k >= 2) ? bias_drift : V3D::Zero();
+            s.acc = cfg.up_body * 9.81;
+            prior.onImu(s);
+        }
+        PoseStamped fused = prior.predict(t);
+        const M3D R_base = fused.rot * R_mount.transpose();
+        max_yaw_err = std::max(max_yaw_err, std::fabs(std::atan2(R_base(1, 0), R_base(0, 0))));
+        // 锚的航向 = 真值 (机器人静止), 其余姿态照抄先验
+        fused.rot = R_mount;
+        prior.onAnchor(fused);
+        if (k == 5) b_cal = prior.gyroBias();   // 开机静态标定已完成 (50 个样本): 之后的零偏只应来自学习
+    }
+    const V3D b = prior.gyroBias();
+    EXPECT_NEAR(b.dot(cfg.up_body), b_cal.dot(cfg.up_body), 1e-9)
+        << "绝对锚的航向新息被学成了零偏: b·up=" << b.dot(cfg.up_body)
+        << " 标定值=" << b_cal.dot(cfg.up_body);
+    // 未学到的零偏 (0.02 rad/s) 在一帧 (0.1s) 内只会让预测偏 0.002 rad
+    EXPECT_LT(max_yaw_err, 0.01) << "重锚没有生效, 预测航向被零偏带着漂走: " << max_yaw_err;
 }

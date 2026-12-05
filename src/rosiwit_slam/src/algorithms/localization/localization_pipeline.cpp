@@ -743,6 +743,8 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         m_abs_cfg.sigma_max = getv<double>(abc, "sigma_max", m_abs_cfg.sigma_max);
         m_abs_cfg.yaw_sigma_max = getv<double>(abc, "yaw_sigma_max", m_abs_cfg.yaw_sigma_max);
         m_abs_cfg.reset_trans = getv<double>(abc, "reset_trans", m_abs_cfg.reset_trans);
+        m_abs_cfg.strong_sigma = getv<double>(abc, "strong_sigma", m_abs_cfg.strong_sigma);
+        m_abs_cfg.strong_yaw_sigma = getv<double>(abc, "strong_yaw_sigma", m_abs_cfg.strong_yaw_sigma);
     }
     m_store_name = getv<std::string>(loc, "map_store", m_store_name);
     m_store_leaf = getv<double>(loc, "map_store_leaf", m_store_leaf);
@@ -4599,6 +4601,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     }
 
     out_pose.time = f.end_time;
+    m_abs_strong = false;
     // L19 绝对约束 (2026-11-30): 按协方差的主方向采纳 —— 只跟随可信方向。
     // 反光板/2D 约束常各向异性 (同一横截面的反光板: 横向准、沿视线方向弱),
     // 各向同性混合会把沿廊位置一起拽偏; 修正量大时直接重锚, 而不是"慢慢混"。
@@ -4624,13 +4627,33 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             }
             d = es.eigenvectors() * (g.asDiagonal() * e_hat);
         }
-        const double yaw_sigma = std::sqrt(std::max(0.0, m_abs_cov(2, 2)));
+        // 航向不确定度 = 旋转协方差在**重力轴**上的分量 (up_body: 体系内的"上", 来自安装外参).
+        // 不能直接取 cov(2,2): 核心体系 = 雷达系, 雷达斜装时体系 z 轴不是重力轴 —— 绝对观测在 base 系里
+        // "绕水平轴不可信"的大方差转到体系后会混进 z 分量 (本机俯装 43deg: 0.25 -> z 分量 0.117,
+        // sigma 0.34rad). 与 EKF 先验学零偏时只取重力轴分量是同一个道理.
+        V3D up_abs = V3D::UnitZ();
+        {
+            std::lock_guard<std::mutex> prior_lk(m_prior_mu);
+            if (m_motion_cfg.up_body_valid) up_abs = m_motion_cfg.up_body;
+        }
+        const M3D Crot_abs = m_abs_cov.block<3, 3>(0, 0);
+        const double yaw_sigma = std::sqrt(std::max(0.0, up_abs.dot(Crot_abs * up_abs)));
         Eigen::Quaterniond q_cur(out_pose.rot);
         const Eigen::Quaterniond q_abs(Eigen::Quaterniond(m_abs_pose.rot).normalized());
         const Eigen::Quaterniond qe(q_cur.conjugate() * q_abs);
         const double dyaw_deg =
             std::fabs(2.0 * std::atan2(qe.vec().norm(), std::fabs(qe.w()))) * 57.2957795;
         if (dyaw_deg <= m_abs_cfg.max_yaw_deg) {
+            // 绝对强锚 (2026-12-05): 这个观测通过了航向门限、确实被本帧消费; 若平面内所有平移
+            // 方向 (地图系 x-y 协方差的最大特征值) 和航向的 sigma 都足够小, 本帧位姿就是由它
+            // 支撑的 —— 状态机据此把它算作强证据, 不再看 3D 匹配的得分 (见 localization_health.h).
+            {
+                const double a = C(0, 0), b = C(0, 1), c = C(1, 1);
+                const double lam_max = 0.5 * (a + c) +
+                                       std::sqrt(std::max(0.0, 0.25 * (a - c) * (a - c) + b * b));
+                m_abs_strong = absoluteIsStrongAnchor(std::sqrt(std::max(0.0, lam_max)), yaw_sigma,
+                                                      m_abs_cfg.strong_sigma, m_abs_cfg.strong_yaw_sigma);
+            }
             if (d.norm() > m_abs_cfg.reset_trans) {
                 // 大修正: 完整重锚, 避免"这一帧混合、下一帧被先验拉回"。
                 PoseStamped np = m_abs_pose;
@@ -4642,6 +4665,14 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 if (yaw_sigma <= m_abs_cfg.yaw_sigma_max) {
                     out_pose.rot =
                         q_cur.slerp(m_abs_cfg.alpha, q_abs).normalized().toRotationMatrix();
+                }
+                // 本帧 3D 匹配没被接收时, 下面的融合/先验锚定 (if (accepted)) 不会执行, 先验的
+                // 位置锚点留在旧处 -> 下一帧 guess 又从旧锚点出发, 这次修正等于白做 (实测: 输出
+                // 永远停在离绝对观测一半距离处). 与被接收帧同样把先验锚定到输出位姿 (onAnchor:
+                // 重锚 + 速度观测照常, 不学陀螺零偏 —— 绝对锚的航向可观性弱于 3D 匹配).
+                if (!accepted) {
+                    std::lock_guard<std::mutex> prior_lk(m_prior_mu);
+                    if (m_prior) m_prior->onAnchor(out_pose);   // 重锚 + 速度观测, 不学陀螺零偏
                 }
             }
         }
@@ -5337,8 +5368,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     // 这里在锁定初期就要求同样的高置信, 失败直接退回 INIT 等下一次真种子.
     if (m_status == LOCALIZED && m_scrutiny_frames > 0) {
         const bool scrutiny_ok =
-            res.converged && accepted &&
-            res.fitness >= m_global_cfg.relocation_fitness;
+            (res.converged && accepted &&
+             res.fitness >= m_global_cfg.relocation_fitness) || m_abs_strong;
         if (!scrutiny_ok) {
             m_status = INIT;
             m_scrutiny_frames = 0;
@@ -5405,7 +5436,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         // (2026-12-04) 不再按可见点数设"中性帧"窗口: 点少不等于证据不足 —— 靠站/贴墙时
         // 扫描在预测位姿上与墙吻合, 会被接收判据按 "预测位姿本身就是证据" 接收; 真正对不上
         // 的帧计入丢失计数, lost_patience 帧后照常判丢 (不会无限 coast)。
-        if (hard_unhealthy || base_unhealthy || consensus_unhealthy) {
+        // (2026-12-05) 绝对强锚帧 (位姿由各方向可信的绝对观测支撑) 不计丢失: 轿厢里 3D 匹配
+        // fitness ~0.13, 但 2D 激光 AMCL 的绝对位姿是准的, 这类帧不能被 3D 匹配判丢。
+        if (!m_abs_strong && (hard_unhealthy || base_unhealthy || consensus_unhealthy)) {
             ++m_unhealthy_streak;
         } else {
             m_unhealthy_streak = 0;
@@ -5446,7 +5479,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         const double cov_honest_acq = (res.fitness_all >= 0.0) ? res.fitness_all : res.fitness;
         const AcqEvidence acq = classifyAcquisitionFrame(
             seed_failed, res.converged, accepted, res.fitness, cov_honest_acq,
-            m_global_cfg.relocation_fitness);
+            m_global_cfg.relocation_fitness, m_abs_strong);
         bool locked_weak = false;
         const bool init_healthy = updateAcquisition(
             m_acq, acq, m_monitor_cfg.localized_patience, m_monitor_cfg.weak_lock_frames, locked_weak);
@@ -5471,7 +5504,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         } else {
             // 关键: 本帧不硬坏 (fitness >= lost_fitness) 时必须归零, 否则在 INIT 里
             // 间歇性坏帧会一直累计, 几十秒后"凭空"判 LOST (实机 13:48 就是这样丢的).
-            if (hard_unhealthy) {
+            if (hard_unhealthy && !m_abs_strong) {
                 ++m_unhealthy_streak;
             } else {
                 m_unhealthy_streak = 0;
@@ -5513,6 +5546,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                       << " scrutiny=" << m_scrutiny_frames
                       << " healthy=" << m_acq.strong_streak << " weak=" << m_acq.weak_streak
                       << " unhealthy=" << m_unhealthy_streak
+                      << " abs_strong=" << (m_abs_strong ? 1 : 0)
                       << " coast=" << m_coast_count
                       << " have_last=" << (m_have_last_accepted ? 1 : 0)
                       << " rejection=" << reject_reason << std::endl;

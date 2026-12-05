@@ -150,6 +150,67 @@ TEST(Acquisition, WeakLockCanBeDisabled) {
     EXPECT_EQ(s.strong_streak, kPatience);
 }
 
+// ---- 绝对强锚 (2026-12-05): 位姿由可信绝对观测支撑的帧 ----
+//
+// 背景: 轿厢里斜装 3D 雷达对 0.3m 体素底图的匹配 fitness ~0.13, 3D 匹配本身给不出证据;
+// 但 2D 激光 AMCL (仓库自实现, algorithms/localization/amcl) 对栅格图的位姿在轿厢里
+// 各方向 sigma 只有几厘米 / 2~3°. 这种帧的位姿由绝对观测支撑, 与 3D 匹配的好坏无关,
+// 应当算强证据: INIT 中连续 localized_patience 帧即锁定, LOCALIZED 中不计丢失.
+// "可信" = 平面内最大平移 sigma <= strong_sigma 且 航向 sigma <= strong_yaw_sigma (任一 <= 0 = 关闭).
+
+TEST(Acquisition, TrustedAbsoluteIsStrongAnchor) {
+    EXPECT_TRUE(absoluteIsStrongAnchor(0.08, 0.03, 0.15, 0.06));
+    EXPECT_TRUE(absoluteIsStrongAnchor(0.15, 0.06, 0.15, 0.06));     // 边界
+}
+
+// 任一方向不可信 (走廊沿廊 sigma 大 / 航向多峰): 不是强锚.
+TEST(Acquisition, UntrustedDirectionIsNotStrongAnchor) {
+    EXPECT_FALSE(absoluteIsStrongAnchor(0.30, 0.03, 0.15, 0.06));    // 某个平移方向弱
+    EXPECT_FALSE(absoluteIsStrongAnchor(0.05, 0.20, 0.15, 0.06));    // 航向弱
+    EXPECT_FALSE(absoluteIsStrongAnchor(0.05, 0.03, 0.0, 0.06));     // 关闭 (<= 0)
+    EXPECT_FALSE(absoluteIsStrongAnchor(0.05, 0.03, 0.15, 0.0));
+}
+
+// 3D 匹配失败 (种子被拒 / 没收敛 / 没接收 / 得分 0.13), 但有可信绝对锚 -> 强证据.
+TEST(Acquisition, AbsoluteAnchorMakesFailedScanMatchStrong) {
+    EXPECT_EQ(classifyAcquisitionFrame(true, false, false, 0.13, 0.13, kReloc, true),
+              AcqEvidence::kStrong);
+}
+
+// 没有绝对锚: 行为不变 (同一帧是 "没有证据").
+TEST(Acquisition, WithoutAbsoluteAnchorBehaviorUnchanged) {
+    EXPECT_EQ(classifyAcquisitionFrame(true, false, false, 0.13, 0.13, kReloc, false),
+              AcqEvidence::kNone);
+    EXPECT_EQ(classifyAcquisitionFrame(true, false, false, 0.13, 0.13, kReloc),
+              AcqEvidence::kNone);
+    EXPECT_EQ(cabinFrame(), AcqEvidence::kWeak);
+}
+
+// 绝对强锚连续 localized_patience 帧 -> 锁定, 走强证据通道 (不是弱证据的持续通道).
+TEST(Acquisition, AbsoluteAnchorLocksAfterPatience) {
+    AcquisitionState s;
+    bool weak = true;
+    const AcqEvidence e = classifyAcquisitionFrame(false, false, false, 0.13, 0.13, kReloc, true);
+    for (int i = 0; i < kPatience - 1; ++i)
+        EXPECT_FALSE(updateAcquisition(s, e, kPatience, kWeakFrames, weak));
+    EXPECT_TRUE(updateAcquisition(s, e, kPatience, kWeakFrames, weak));
+    EXPECT_FALSE(weak);
+    EXPECT_EQ(s.strong_streak, kPatience);
+}
+
+// 绝对强锚与普通强证据/无证据交替 (AMCL 尚未收敛的帧不给绝对位姿): 强证据计数按连续帧算,
+// 会被中间的无证据帧清零 —— 这是预期行为, 锁定时机取决于绝对锚是否连续.
+TEST(Acquisition, AbsoluteAnchorStreakResetsWhenAnchorMissing) {
+    AcquisitionState s;
+    bool weak = false;
+    const AcqEvidence anchored = classifyAcquisitionFrame(false, false, false, 0.13, 0.13, kReloc, true);
+    const AcqEvidence missing = classifyAcquisitionFrame(false, false, false, 0.13, 0.13, kReloc, false);
+    updateAcquisition(s, anchored, kPatience, kWeakFrames, weak);
+    updateAcquisition(s, anchored, kPatience, kWeakFrames, weak);
+    EXPECT_FALSE(updateAcquisition(s, missing, kPatience, kWeakFrames, weak));
+    EXPECT_EQ(s.strong_streak, 0);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

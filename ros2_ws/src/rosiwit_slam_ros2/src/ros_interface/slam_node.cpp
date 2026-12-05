@@ -833,7 +833,12 @@ void SlamNode::absoluteCB(const geometry_msgs::msg::PoseWithCovarianceStamped::S
     }
     if (!base_imu.valid) return;
     pose = composeRight(pose, base_imu);   // map<-base -> map<-imu
-    cov = transformCovariance(cov, base_imu.R);
+    // Covariance into the core body frame (2026-12-05, same fix as ROS1 absoluteCB):
+    //   rotation block: rotation vectors change frame by the INVERSE transform
+    //     (theta_imu = R^T * theta_base); translation block is a map-frame quantity and is
+    //     NOT rotated. The old R*cov*R^T on both blocks broke tilted mounts (gravity-axis
+    //     yaw sigma wrong, z variance leaking into the horizontal axes).
+    cov.block<3, 3>(0, 0) = base_imu.R.transpose() * cov.block<3, 3>(0, 0) * base_imu.R;
     m_algo->onAbsolute(pose, cov);
 }
 

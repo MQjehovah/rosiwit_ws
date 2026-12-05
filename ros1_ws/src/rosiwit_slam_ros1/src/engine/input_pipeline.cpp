@@ -218,7 +218,16 @@ void SlamAlgorithm::absoluteCB(const geometry_msgs::PoseWithCovarianceStamped::C
     const RigidTransform base_imu = baseImu();
     if (!computeBaseFrames(/*blocking=*/false) || !base_imu.valid) return;
     p = composeRight(p, base_imu);   // map<-base -> map<-imu
-    cov = transformCovariance(cov, base_imu.R);
+    // 协方差换到核心体系 (2026-12-05 修):
+    //   旋转块: 旋转矢量按 base <- imu 的**逆**变换换系 (theta_imu = R^T * theta_base).
+    //     原来与平移块一起做 R·cov·R^T, 把旋转矢量当成了随体系正变换的矢量 —— 雷达只有 yaw
+    //     安装角时 z 轴不变所以没暴露; 斜装时 (本机俯装 43deg + yaw 90deg) 重力轴分量整个错掉.
+    //   平移块: **不转**. 它是 map 系里的位置不确定度 (ROS 约定: 位置协方差表达在
+    //     header.frame_id = map 的轴上), 流水线也按 map 系的特征方向采纳. 原来整块旋转时,
+    //     雷达斜装会把 z 方向的大方差混进水平方向 (本机水平 sigma 被抬到 >= 0.68m, 超过采纳上限
+    //     0.4), 各向异性的绝对观测 (反光板 / 2D 激光 AMCL) 一个方向都采纳不了
+    //     (舱内切图回放实测: 强锚一次都没触发).
+    cov.block<3, 3>(0, 0) = base_imu.R.transpose() * cov.block<3, 3>(0, 0) * base_imu.R;
     algo_->onAbsolute(p, cov);
 }
 

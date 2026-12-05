@@ -64,11 +64,27 @@ enum class AcqEvidence { kNone, kWeak, kStrong };
 
 inline AcqEvidence classifyAcquisitionFrame(bool seed_failed, bool converged, bool accepted,
                                             double fitness, double fitness_all,
-                                            double relocation_fitness) {
+                                            double relocation_fitness,
+                                            bool abs_strong = false) {
+    // 绝对强锚 (2026-12-05): 本帧位姿由各方向都可信的绝对观测支撑, 与 3D 匹配的结果无关.
+    // 轿厢里 3D 雷达对底图 fitness ~0.13, 匹配本身给不出证据; 2D 激光 AMCL 的位姿却是准的.
+    if (abs_strong) return AcqEvidence::kStrong;
     if (seed_failed || !converged || !accepted) return AcqEvidence::kNone;
     if (fitness >= relocation_fitness) return AcqEvidence::kStrong;
     if (fitness_all >= relocation_fitness) return AcqEvidence::kWeak;
     return AcqEvidence::kNone;
+}
+
+/// 绝对观测能否单独支撑本帧位姿 ("绝对强锚"): 平面内所有平移方向与航向的不确定度都在门限内.
+///   planar_sigma_max: 平面内平移协方差的最大特征值开方 (最大方向的 sigma)
+///   yaw_sigma:        航向 sigma
+///   strong_sigma / strong_yaw_sigma: 门限 (m / rad); 任一 <= 0 = 关闭绝对强锚.
+/// 走廊里沿廊方向 sigma 大、航向多峰时圆方差大 —— 都不是强锚, 不能拿不可信的方向当证据.
+/// 调用方保证这个观测确实被本帧消费了 (在有效窗内, 航向差在门限内).
+inline bool absoluteIsStrongAnchor(double planar_sigma_max, double yaw_sigma,
+                                   double strong_sigma, double strong_yaw_sigma) {
+    if (!(strong_sigma > 0.0) || !(strong_yaw_sigma > 0.0)) return false;
+    return planar_sigma_max <= strong_sigma && yaw_sigma <= strong_yaw_sigma;
 }
 
 struct AcquisitionState {

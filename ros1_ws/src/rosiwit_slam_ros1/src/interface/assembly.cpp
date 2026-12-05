@@ -112,6 +112,51 @@ Ros1SlamInterface::Ros1SlamInterface(ros::NodeHandle& nh, ros::NodeHandle& pnh,
             const YAML::Node pc = yc["localization"]["planar_constraint"];
             if (pc["enabled"]) planar_constraint_enabled_ = pc["enabled"].as<bool>();
         }
+        // 2026-12-05: 电梯期间的 2D 定位 (配置段 localization.elevator). mode: none = 关闭; amcl = 默认.
+        // "可信"口径与核心的绝对强锚共用 localization.absolute.strong_* (同一份 YAML, 核心直接读).
+        elevator_mode_ = "amcl";
+        if (yc["localization"] && yc["localization"]["elevator"]) {
+            const YAML::Node el = yc["localization"]["elevator"];
+            if (el["mode"]) elevator_mode_ = el["mode"].as<std::string>();
+            if (el["handover_timeout"]) amcl_handover_timeout_ = el["handover_timeout"].as<double>();
+            if (el["init_sigma_xy"]) amcl_init_sigma_xy_ = el["init_sigma_xy"].as<double>();
+            if (el["init_sigma_yaw_deg"]) amcl_init_sigma_yaw_deg_ = el["init_sigma_yaw_deg"].as<double>();
+            if (el["min_updates"]) amcl_min_updates_ = el["min_updates"].as<int>();
+            if (el["healthy_update_hz"]) amcl_healthy_update_hz_ = el["healthy_update_hz"].as<double>();
+            if (el["healthy_feed_hz"]) amcl_healthy_feed_hz_ = el["healthy_feed_hz"].as<double>();
+            if (el["feed_min_trans"]) amcl_feed_min_trans_ = el["feed_min_trans"].as<double>();
+            if (el["feed_min_yaw"]) amcl_feed_min_yaw_ = el["feed_min_yaw"].as<double>();
+            if (el["min_explained"]) amcl_min_explained_ = el["min_explained"].as<double>();
+            if (el["amcl"]) {
+                const YAML::Node am = el["amcl"];
+                if (am["min_particles"]) amcl_min_particles_ = am["min_particles"].as<int>();
+                if (am["max_particles"]) amcl_max_particles_ = am["max_particles"].as<int>();
+                if (am["sigma_hit"]) amcl_sigma_hit_ = am["sigma_hit"].as<double>();
+                if (am["max_beams"]) amcl_max_beams_ = am["max_beams"].as<int>();
+                if (am["odom_alpha"]) amcl_odom_alpha_ = am["odom_alpha"].as<double>();
+                if (am["recovery"]) amcl_recovery_ = am["recovery"].as<bool>();
+            }
+        }
+        amcl_enabled_ = (elevator_mode_ == "amcl");
+        if (!amcl_enabled_ && elevator_mode_ != "none") {
+            ROS_WARN_STREAM("[ros1_slam] localization.elevator.mode='" << elevator_mode_
+                             << "' unknown (none | amcl) -> treated as none");
+        }
+        if (yc["localization"] && yc["localization"]["absolute"]) {
+            const YAML::Node ab = yc["localization"]["absolute"];
+            if (ab["strong_sigma"]) amcl_strong_sigma_ = ab["strong_sigma"].as<double>();
+            if (ab["strong_yaw_sigma"]) amcl_strong_yaw_sigma_ = ab["strong_yaw_sigma"].as<double>();
+        }
+        std::cout << "[ros1_slam] elevator: mode=" << elevator_mode_ << (amcl_enabled_ ? "" : " (2D localization off)")
+                  << " core_absolute=" << (engine_.useAbsolute() ? "on" : "off")
+                  << " handover_timeout=" << amcl_handover_timeout_
+                  << " init_sigma_xy=" << amcl_init_sigma_xy_
+                  << " init_sigma_yaw=" << amcl_init_sigma_yaw_deg_ << "deg"
+                  << " particles=" << amcl_min_particles_ << "~" << amcl_max_particles_ << std::endl;
+        if (amcl_enabled_ && !engine_.useAbsolute()) {
+            ROS_WARN("[ros1_slam] localization.elevator.mode=amcl but localization.absolute.enabled=false:"
+                     " the 2D pose is ignored by the core");
+        }
     } catch (const std::exception& e) {
         ROS_WARN_STREAM("[ros1_slam] config parse failed: " << e.what());
     }
@@ -146,6 +191,8 @@ void Ros1SlamInterface::initPub() {
     overlay_map_puber_ = nh_.advertise<sensor_msgs::PointCloud2>("slam/debug/overlay_map", 1, true);
     session_map_puber_ = nh_.advertise<sensor_msgs::PointCloud2>("slam/debug/session_map", 1, true);
     loc_stats_puber_ = nh_.advertise<std_msgs::String>("/slam/debug/loc_stats", 10);
+    amcl_particles_puber_ = nh_.advertise<geometry_msgs::PoseArray>("slam/debug/amcl_particles", 5);
+    amcl_pose_puber_ = nh_.advertise<geometry_msgs::PoseWithCovarianceStamped>("slam/debug/amcl_pose", 10);
     // [偏离 legacy] 这里加 latching: 厂商原版是非 latched, 靠 1Hz 重发兜底,
     // 但 App/导航在两次重发之间启动会短暂"地图空白"。latching 对消费端无副作用。
     realtime_grid_map_puber_ = nh_.advertise<nav_msgs::OccupancyGrid>("/map", 1, true);

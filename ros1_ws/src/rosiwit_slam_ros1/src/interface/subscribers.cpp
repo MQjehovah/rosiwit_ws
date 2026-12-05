@@ -34,9 +34,9 @@ void Ros1SlamInterface::laserScanCB(const sensor_msgs::LaserScan::ConstPtr& msg)
     // 旧实现只用它做雷达频率统计 (legacy.cpp:209 -> laserScanCallBack)
     const ros::Time now = ros::Time::now();
 
-    // C2b: 同时缓存 base 系 2D 点, 供平面匹配约束使用 (只在定位模式下).
+    // C2b: 同时缓存 base 系 2D 点, 供平面匹配约束 / AMCL 使用 (只在定位模式下).
     // 过滤与导航侧一致: 丢弃过近的自反射和过远的噪声.
-    if (planar_constraint_enabled_ && slam_mode_ == SlamMode::LOCALIZATION &&
+    if ((planar_constraint_enabled_ || amcl_enabled_) && slam_mode_ == SlamMode::LOCALIZATION &&
         msg && msg->ranges.size() >= 20) {
         geometry_msgs::TransformStamped tf;
         bool have_tf = !msg->header.frame_id.empty() &&
@@ -69,10 +69,11 @@ void Ros1SlamInterface::laserScanCB(const sensor_msgs::LaserScan::ConstPtr& msg)
                 pts.push_back({p.x(), p.y()});
             }
             if (pts.size() >= 60) {
-                // slam_pub 线程正在 planarConstraintStep 里读这两个成员
+                // slam_pub 线程正在 planarConstraintStep / amclStep 里读这两个成员
                 std::lock_guard<std::mutex> lk(planar_mu_);
                 planar_pts_base_.swap(pts);
                 planar_pts_stamp_ = msg->header.stamp;
+                ++planar_scan_seq_;   // 有新扫描: AMCL 据此决定是否更新
             }
         }
     }
@@ -94,6 +95,17 @@ void Ros1SlamInterface::chassisOdomCB(const nav_msgs::Odometry::ConstPtr& msg) {
     last_odom_x_ = msg->pose.pose.position.x;
     last_odom_y_ = msg->pose.pose.position.y;
     last_odom_t_ = msg->header.stamp.toSec();
+    // AMCL 的运动模型输入: 里程计累计位姿 (任意固定坐标系, 滤波器只取增量)
+    if (amcl_enabled_) {
+        const auto& q = msg->pose.pose.orientation;
+        const double yaw = std::atan2(2.0 * (q.w * q.z + q.x * q.y),
+                                      1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+        std::lock_guard<std::mutex> lk(amcl_odom_mu_);
+        amcl_odom_x_ = msg->pose.pose.position.x;
+        amcl_odom_y_ = msg->pose.pose.position.y;
+        amcl_odom_yaw_ = yaw;
+        amcl_odom_valid_ = std::isfinite(yaw);
+    }
 }
 
 void Ros1SlamInterface::voOdomCB(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg) {
@@ -131,14 +143,56 @@ void Ros1SlamInterface::voOdomCB(const geometry_msgs::PoseWithCovarianceStamped:
 }
 
 void Ros1SlamInterface::liftStateCB(const std_msgs::String::ConstPtr& msg) {
-    lift_state_ = msg->data;   // 旧实现 localiza_ptr_->setCurrLiftState(lift_state); 核心无此接口
+    // 旧实现: localiza_ptr_->setCurrLiftState(lift_state) —— JSON {"isCurrentFloor","isLiftReach","valid"},
+    // 旧定位在"电梯不在当前地图楼层"时暂停处理. 这里不参与决策, 只解析出来进 AMCL 的诊断日志.
+    lift_state_ = msg->data;
+    int cur = -1, reach = -1, valid = -1;
+    try {
+        const YAML::Node j = YAML::Load(msg->data);
+        if (j && j.IsMap()) {
+            if (j["isCurrentFloor"] && j["isCurrentFloor"].IsScalar()) cur = j["isCurrentFloor"].as<bool>() ? 1 : 0;
+            if (j["isLiftReach"] && j["isLiftReach"].IsScalar()) reach = j["isLiftReach"].as<bool>() ? 1 : 0;
+            if (j["valid"] && j["valid"].IsScalar()) valid = j["valid"].as<bool>() ? 1 : 0;
+        }
+    } catch (const std::exception& e) {
+        static std::string last_bad;
+        if (last_bad != msg->data) {
+            last_bad = msg->data;
+            std::cout << "[ros1_slam] lift/state: not JSON (" << e.what() << "): " << msg->data << std::endl;
+        }
+    }
+    lift_is_current_floor_.store(cur);
+    lift_is_reach_.store(reach);
+    lift_valid_.store(valid);
 }
 
 void Ros1SlamInterface::liftTypeCB(const std_msgs::String::ConstPtr& msg) {
-    if (lift_type_ != msg->data) {
-        lift_type_ = msg->data;
-        std::cout << "[ros1_slam] lift_type = " << lift_type_ << std::endl;
+    if (lift_type_ == msg->data) return;
+    lift_type_ = msg->data;
+    int area_type = -1;
+    if (!rosiwit_slam::parseAreaType(msg->data, area_type)) {
+        std::cout << "[ros1_slam] lift_type: cannot parse (need a number or {\"area_type\": N}): "
+                  << msg->data << std::endl;
+        return;
     }
+    // 电梯期间 2D 定位的开关 (2026-12-05, 沿用旧 xz_3d_slam 的协议):
+    //   1 = 电梯前准备点 -> 打开 AMCL (并从当前位姿重新播种); 0 / -1 -> 关闭, 等 3D 接管.
+    const double now = ros::WallTime::now().toSec();
+    bool changed = false, opened = false;
+    {
+        std::lock_guard<std::mutex> lk(amcl_gate_mu_);
+        changed = amcl_gate_.onAreaType(area_type, now, amcl_handover_timeout_);
+        opened = changed && amcl_gate_.phase == rosiwit_slam::Elevator2dPhase::Active;
+    }
+    if (opened) {
+        amcl_want_seed_wall_.store(now);
+        amcl_want_seed_.store(true);
+    }
+    std::cout << "[ros1_slam] lift_type = " << msg->data << " (area_type " << area_type << ")"
+              << (changed ? (opened ? " -> 2D localization ON (elevator)"
+                                     : " -> 2D localization OFF, waiting for 3D")
+                          : "")
+              << std::endl;
 }
 
 } // namespace rosiwit_slam_ros1

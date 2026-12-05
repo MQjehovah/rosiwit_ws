@@ -69,6 +69,7 @@ endif()
 set(ROSIWIT_ROS1_LIB_SOURCES
     src/interface/realtime_grid.cpp
     src/interface/planar_constraint.cpp
+    src/interface/amcl_step.cpp
     src/interface/mode_state.cpp
     src/interface/subscribers.cpp
     src/interface/internal.cpp
@@ -241,6 +242,24 @@ if(CATKIN_ENABLE_TESTING)
     catkin_add_gtest(test_acquisition ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_acquisition.cpp)
     if(TARGET test_acquisition)
         target_link_libraries(test_acquisition rosiwit_slam_ros1_lib)
+    endif()
+
+    # 2026-12-05: AMCL 自实现 (电梯期间用 2D 激光对栅格维持定位)
+    catkin_add_gtest(test_amcl_localizer ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_amcl_localizer.cpp)
+    if(TARGET test_amcl_localizer)
+        target_link_libraries(test_amcl_localizer rosiwit_slam_ros1_lib)
+    endif()
+
+    # 2026-12-05: 绝对强锚 —— 3D 匹配失效的帧由可信绝对观测支撑 (流水线级)
+    catkin_add_gtest(test_absolute_anchor ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_absolute_anchor.cpp)
+    if(TARGET test_absolute_anchor)
+        target_link_libraries(test_absolute_anchor rosiwit_slam_ros1_lib)
+    endif()
+
+    # 2026-12-05: 电梯期间 2D 定位的开关 (应用层 lift_type 协议, 含 3D 接管的交接)
+    catkin_add_gtest(test_elevator_gate ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_elevator_gate.cpp)
+    if(TARGET test_elevator_gate)
+        target_link_libraries(test_elevator_gate rosiwit_slam_ros1_lib)
     endif()
 
     catkin_add_gtest(test_overlay_map_maintainer ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_overlay_map_maintainer.cpp)

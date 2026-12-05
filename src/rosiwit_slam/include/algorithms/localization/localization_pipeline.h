@@ -656,6 +656,9 @@ private:
     Eigen::Matrix<double, 6, 6> m_abs_cov = Eigen::Matrix<double, 6, 6>::Identity();
     double m_abs_time = -1.0;
     bool m_has_abs = false;
+    // 本帧消费的绝对观测是否为 "强锚" (各方向可信, 位姿由它支撑; 见 localization_health.h).
+    // 只在 onLidar 的跟踪线程里读写.
+    bool m_abs_strong = false;
 
     // L8: 统一地图存储底座 (可选; 算法经 IMapStore 取数据)
     std::unique_ptr<IMapStore> m_store;

@@ -586,6 +586,13 @@ struct AbsoluteConfig {
     double sigma_max = 0.4;      // 平移方向采纳上限 (m)
     double yaw_sigma_max = 0.10; // yaw 采纳上限 (rad ≈ 5.7°)
     double reset_trans = 0.5;    // 修正量超过此值: 完整重锚 (reset 先验/融合/子图)
+    // 绝对强锚 (2026-12-05, 电梯期间 2D 激光 AMCL): 被本帧消费的绝对观测若平面内所有方向的
+    // sigma <= strong_sigma 且航向 sigma <= strong_yaw_sigma, 本帧位姿就算由它支撑 —— 算强证据
+    // (INIT 中连续 localized_patience 帧锁定, LOCALIZED 中不计丢失), 不看 3D 匹配的得分.
+    // 轿厢里 3D 匹配 fitness ~0.13, 只有这条通路能让位姿被认可. 任一 <= 0 = 关闭.
+    // 取值: AMCL 收敛后平面 sigma 3~11cm、航向 1~3deg (0.02~0.05rad).
+    double strong_sigma = 0.15;      // m
+    double strong_yaw_sigma = 0.06;  // rad (≈ 3.4°)
 };
 
 // ==================== 地图维护 (map_maintainer) ====================

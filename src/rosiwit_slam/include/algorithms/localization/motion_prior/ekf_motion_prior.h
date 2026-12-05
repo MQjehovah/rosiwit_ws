@@ -40,6 +40,8 @@ public:
     void onOdom(const PoseStamped& odom) override;
     PoseStamped predict(double t) override;
     void onMatch(const PoseStamped& pose) override;
+    /// 绝对锚重锚: 同 onMatch, 但不学习陀螺零偏 (见 IMotionPrior::onAnchor)
+    void onAnchor(const PoseStamped& pose) override;
     bool gyroDelta(double t0, double t1, Eigen::Quaterniond& dq) override;
 
     // 测试/诊断
@@ -59,6 +61,8 @@ private:
     /// 延迟锚定: 把位姿锚到 pose(时刻 t_a ≤ 最新 IMU 时刻), 并把旧历史链上
     /// (t_a, now] 的**相对运动**整体接到新锚点上 (历史尾部重锚).
     void reanchorHistory(const PoseStamped& pose);
+    /// onMatch / onAnchor 的公共部分; learn_bias=false 时不做陀螺零偏的在线微调
+    void updateFromPose(const PoseStamped& pose, bool learn_bias);
     MotionPriorConfig m_cfg;
     PoseStamped m_pose;
 

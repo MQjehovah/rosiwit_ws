@@ -873,7 +873,7 @@ localization:
 
   # ---- 绝对约束融合 (L19): 门控互补融合 ----
   absolute:
-    enabled: true   # 是否启用绝对约束 (反光板节点发 /absolute_pose)
+    enabled: true   # 是否启用绝对约束 (反光板节点发 /absolute_pose; 2D 激光 AMCL 也走这条通路)
     topic: /absolute_pose # 绝对位姿话题
     window: 0.5               # 观测有效窗口(s)
     alpha: 0.5                # 融合权重
@@ -883,6 +883,60 @@ localization:
     yaw_sigma_max: 0.10       # yaw 采纳上限 (rad)
     reset_trans: 0.5          # 修正量超过此值: 完整重锚 (reset 先验/融合/子图)
     max_yaw_deg: 30.0
+    # ---- 绝对强锚 (2026-12-05, 电梯期间 2D 激光 AMCL) ----
+    # 被本帧消费的绝对观测, 若平面内所有方向的 sigma <= strong_sigma 且航向 sigma <=
+    # strong_yaw_sigma, 本帧位姿就算由它支撑 —— 算强证据: 初始化中连续 monitor.localized_patience
+    # 帧即锁定, 已锁定时不因 3D 匹配失败而计丢失. 不看 3D 匹配的得分.
+    # 为什么需要: 轿厢里斜装 3D 雷达对底图的 fitness 只有 ~0.13, 3D 匹配给不出证据, 切图后
+    # 整个乘梯过程锁不上 (靠弱证据收支要 ~10s); 而 2D 激光对三面墙的位姿是准的.
+    # 取值依据: AMCL 回放实测 (轿厢内原地转 + 倒车出舱): 平面 sigma 中位 3~4cm、最大 5~7cm; 航向中位 2~3deg,
+    #   转动瞬间 5~6deg. 任一 <= 0 = 关闭.
+    strong_sigma: 0.15            # m
+    strong_yaw_sigma: 0.06        # rad (≈ 3.4°)
+
+  # ---- 电梯 (elevator): 电梯期间的 2D 定位 (2026-12-05) ----
+  # mode: none  = 关闭, 不做 2D 定位, 定位全程只靠 3D.
+  #       amcl  = 2D 激光粒子滤波 (默认, 仓库自实现 algorithms/localization/amcl): 用 /scan 对栅格图
+  #               (切图载入的 PGM, 0.05m) 定位, 位姿经上面的绝对约束通路进入核心 (所以 absolute.enabled
+  #               必须为 true, 否则核心不收).
+  # 为什么需要: 轿厢里斜装的 3D 雷达对底图的匹配度只有 ~0.13, 3D 定位给不出证据; 2D 激光在离地
+  #   0.115m 看到轿厢完整的三面墙. (实测数据见 docs/superpowers/plans/2026-12-05-scan-grid-elevator-localization.md)
+  # 开关由应用层的 lift_type 控制 (沿用旧 xz_3d_slam 的协议, std_msgs/String, 纯数字或
+  #   {"area_type": N}): 1 = 到达电梯前准备点 -> 打开 (进梯 / 乘梯 / 退梯期间由它维持定位);
+  #   0 = 出梯后到达电梯前的点, -1 = 正常状态 -> 关闭, 3D 接管. 关闭时若 3D 定位还没恢复健康
+  #   (刚出舱门), 2D 位姿最多再提供 handover_timeout 秒, 期间一旦 3D 健康就停.
+  # 打开时从核心当前位姿重新播种; 切图 / 重定位后自动重新播种. 关着时不占 CPU.
+  # 提供位姿的策略:
+  #   3D 不健康 (未锁定, 或匹配度 < 降级线; 轿厢内就是这种) -> 每次滤波器更新都提供给核心,
+  #     各方向可信的 2D 位姿 = 核心的"绝对强锚", 3D 匹配失败的帧也算强证据;
+  #   3D 健康 -> 滤波器降频只为发现偏差; 2D 位姿自身可信 (absolute.strong_*) 且连续两次与
+  #              核心位姿偏差超过 feed_min_* 时才以 healthy_feed_hz 提供 (纠偏), 平时不干扰 3D 的解.
+  # 需要 TF: base_link <- /scan 的 frame_id (把扫描点换到车体系).
+  # 单测: test_amcl_localizer / test_absolute_anchor / test_elevator_gate;
+  # 诊断: 日志 [amcl] 行 (1Hz), 话题 slam/debug/amcl_pose (每次更新) / amcl_particles (debug_publish).
+  elevator:
+    mode: amcl
+    handover_timeout: 3.0       # 应用层关闭后, 等 3D 接管的最多时间 (s)
+    init_sigma_xy: 0.3           # 播种位置 sigma (m): 切图初值 / 核心位姿的位置精度
+    init_sigma_yaw_deg: 10.0     # 播种航向 sigma (deg): 航向由上层给, 先验可信. 不要设大:
+                                 # 轿厢近正方形, 航向差 90° 的解同样 100% 贴墙, 只能靠先验区分
+    min_updates: 5               # 播种后至少更新这么多帧才向核心提供位姿
+    healthy_update_hz: 5.0       # 3D 健康时滤波器更新频率上限 (省 CPU)
+    healthy_feed_hz: 1.0         # 3D 健康时向核心提供位姿的频率上限
+    feed_min_trans: 0.15         # 3D 健康时: 与核心位姿偏差超过它才提供 (m)
+    feed_min_yaw: 0.12           #   同上 (rad)
+    min_explained: 0.4           # 扫描被地图解释的程度 (0~1, 与环境无关) 低于它就不提供:
+                                 # 图里没有 2D 雷达看到的墙时 (回放实测: 轿厢内 0.81~0.92, 倒车出舱降到
+                                 # 0.57~0.66, 某测试图没建墙的电梯厅 ~0.05) 粒子云不散开、协方差照样小,
+                                 # 但位姿只是里程计推算, 不能当"可信"交给核心
+    amcl:                        # 滤波器参数 (不配的用代码默认值)
+      min_particles: 500
+      max_particles: 3000        # 从偏 0.3m/15° 的种子收敛到 ~5cm/1.3° 实测约 10 帧 (15Hz 扫描)
+      sigma_hit: 0.1             # 似然场 sigma (m). 参考实现默认 0.2; 实测 0.1 位置偏差最小, 收敛速度相同
+      max_beams: 60              # 参与打分的束数 (等间隔抽稀; 参考实现默认 30)
+      odom_alpha: 0.2            # 里程计模型噪声 alpha1..4 (同一个值; 前进 / 倒车对称, 同参考实现)
+      recovery: true             # 丢失后注入随机粒子找回 (主模式似然比基线降 >15% 才注入; 回放里轿厢内
+                                 #   和倒车出舱全程为 0)
 
   # ---- 地图维护 (map_maintainer: overlay) —— 非破坏性: 原图冻结, 变化存为叠加层 ----
   maintainer:

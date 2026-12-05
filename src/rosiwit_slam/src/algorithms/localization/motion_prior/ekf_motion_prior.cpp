@@ -453,6 +453,14 @@ void EkfMotionPrior::reanchorHistory(const PoseStamped& pose) {
 }
 
 void EkfMotionPrior::onMatch(const PoseStamped& pose) {
+    updateFromPose(pose, /*learn_bias=*/true);
+}
+
+void EkfMotionPrior::onAnchor(const PoseStamped& pose) {
+    updateFromPose(pose, /*learn_bias=*/false);
+}
+
+void EkfMotionPrior::updateFromPose(const PoseStamped& pose, bool learn_bias) {
     // 速度弱观测: 激光位移/间隔 -> 体系速度 (大测量噪声, 慢学习)
     if (m_last_match_time >= 0.0 && pose.time > m_last_match_time) {
         const double dt = pose.time - m_last_match_time;
@@ -478,7 +486,9 @@ void EkfMotionPrior::onMatch(const PoseStamped& pose) {
             // 根因; 实测自旋窗口内 raw gz 全程 ~0.000x, 传感器根本没转)。
             // 位姿单次跳变不是零偏 (零偏是持续的角速度误差) —— 跳过本次学习,
             // 等连续匹配流 (dt<0.15s) 恢复后再吸收, 那时的小新息才是零偏的真观测。
-            if (dt < 0.15) {
+            // 绝对锚 (learn_bias=false) 不学: 2D 锚的航向分辨率只有 2~3deg 且是慢漂移,
+            // 会被当成零偏学进去 (见 IMotionPrior::onAnchor)。
+            if (learn_bias && dt < 0.15) {
                 const double dtb = std::min(dt, 0.15);
                 // 新息必须同时刻: 旧实现拿先验"现在"的姿态与 t_a 的匹配姿态比, 两者差
                 // ω·(now - t_a) (回放 ~10°), 会被错记成零偏把真实转速吃掉.

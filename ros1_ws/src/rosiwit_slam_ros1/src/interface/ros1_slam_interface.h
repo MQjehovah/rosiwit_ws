@@ -30,16 +30,21 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <map>
 #include <mutex>
 #include <thread>
 #include <string>
 #include <vector>
 
+#include <geometry_msgs/PoseArray.h>
+
 #include "aux_jobs.h"
 #include "control_loop.h"
 #include "slam_core/slam_types.h"
 #include "localization/planar_scan_matcher.hpp"
+#include "localization/amcl/amcl_localizer.h"
+#include "algorithms/localization/elevator_2d_gate.h"
 #include "xzrobot_ros_dependency/CommonBoolService.h"
 #include "xzrobot_ros_dependency/CommonIntRequestService.h"
 #include "xzrobot_ros_dependency/Relocation.h"
@@ -169,6 +174,7 @@ private:
     void scheduleGlobalMapJob();
     void scheduleOverlayMapJob();
     void schedulePlanarJob();
+    void scheduleAmclJob();
     // 池任务体: 构造并就地 publish
     void buildScanMessages();
     void buildGridMessage();
@@ -189,6 +195,9 @@ private:
     /// C2b: 2D 激光约束. 只在 DEGRADED/LOST 且曾定位成功过时介入,
     /// 连续两次匹配一致才纠偏 (防止单帧误匹配把位姿拉飞).
     void planarConstraintStep();
+    /// 2D 激光 AMCL (仓库自实现): /scan 对静态栅格的粒子滤波, 位姿经核心绝对约束通路进入流水线.
+    /// 电梯期间 3D 匹配失效, 由它维持定位 (2026-12-05, 见 amcl_step.cpp).
+    void amclStep();
     /// 切图/未定位阶段的零点位姿 slam/info (1 = INIT, 0,0,0)
     void publishZeroPoseInfo();
 
@@ -409,6 +418,8 @@ private:
     // ---- C2b: 2D 激光平面约束 ----
     std::vector<rosiwit_slam::PlanarPoint> planar_pts_base_;  // base 系 2D 点
     ros::Time planar_pts_stamp_;
+    // 扫描序号 (planar_mu_ 内): 激光回调每换一次点集 +1; 平面约束/AMCL 据此判断有没有新扫描
+    uint64_t planar_scan_seq_ = 0;
     // planar 状态: 激光回调 (io 线程) 写点集, slam_pub 线程跑匹配/纠偏 -> 一把锁
     mutable std::mutex planar_mu_;
     ros::Time planar_last_try_;
@@ -431,6 +442,71 @@ private:
     ros::Time last_planar_applied_;
     double last_planar_x_ = 0.0, last_planar_y_ = 0.0;
     int planar_apply_repeats_ = 0;
+
+    // ---- 2D 激光 AMCL (2026-12-05, 仓库自实现 algorithms/localization/amcl) ----
+    // 电梯期间用 /scan 对静态栅格维持定位, 位姿经 SlamAlgorithm::onAbsoluteMsg (与 /absolute_pose
+    // 同一入口) 交给核心. 配置在 localization.elevator (mode: amcl); 算法本体与状态只在池线程的 amclStep 里
+    // 读写 (amcl_job_busy_ 保证同时只有一个), 输入来自三处缓存:
+    //   扫描点  planar_mu_     (io 线程 laserScanCB 写)
+    //   里程计  amcl_odom_mu_  (io 线程 chassisOdomCB 写)
+    //   播种位姿 currentPoseSnapshot() (tick 写) + engine_.poseJumpSeq() (服务线程写, atomic)
+    // 打开/关闭由应用层控制 (elevator_2d_gate.h): lift_type=1 (电梯前准备点) 打开, 0/-1 关闭;
+    // 关闭后若 3D 还没恢复健康, 2D 位姿最多再提供 amcl_handover_timeout_ 秒等 3D 接管.
+    // ---- 电梯期间的 2D 定位 (配置段 localization.elevator.*, 2026-12-05) ----
+    //   mode: none = 关闭 (不做 2D 定位);
+    //         amcl = 本仓库自实现的粒子滤波 (默认): 位姿走核心的绝对约束通路.
+    //   打开/关闭的时机由应用层控制 (elevator_2d_gate.h): lift_type=1 (电梯前准备点) 打开, 0/-1 关闭;
+    //   关闭后若 3D 还没恢复健康, 2D 位姿最多再提供 handover_timeout 秒等 3D 接管.
+    std::string elevator_mode_;                 // 配置里的原文 (没配 = amcl)
+    bool amcl_enabled_ = false;                 // mode == amcl (派生)
+    double amcl_handover_timeout_ = 3.0;        // 应用层关闭后, 等 3D 接管的最多时间 (s)
+    double amcl_init_sigma_xy_ = 0.3;        // 播种位置 sigma (m): 切图初值的位置精度
+    double amcl_init_sigma_yaw_deg_ = 10.0;  // 播种航向 sigma (deg): 航向由上层给, 先验可信
+    int amcl_min_updates_ = 5;               // 播种后至少更新这么多帧才向核心提供位姿
+    double amcl_healthy_update_hz_ = 5.0;    // 3D 健康时滤波器更新频率上限 (省 CPU)
+    double amcl_healthy_feed_hz_ = 1.0;      // 3D 健康时向核心提供位姿的频率上限
+    double amcl_feed_min_trans_ = 0.15;      // 3D 健康时: 与核心位姿偏差超过它才提供 (m)
+    double amcl_feed_min_yaw_ = 0.12;        //   同上 (rad)
+    double amcl_min_explained_ = 0.4;        // 扫描被地图解释的程度低于它就不向核心提供 (位姿没有观测支撑)
+    int amcl_max_particles_ = 3000;
+    int amcl_min_particles_ = 500;
+    // AMCL 算法参数 (elevator.amcl.*; 没配的用 AmclConfig 的默认值)
+    double amcl_sigma_hit_ = -1.0;              // 似然场 sigma (m); <0 = 用默认 0.1
+    int amcl_max_beams_ = 0;                    // 参与打分的束数上限; 0 = 用默认 60
+    double amcl_odom_alpha_ = -1.0;             // 里程计模型噪声 alpha1..4 (同一个值); <0 = 用默认 0.2
+    bool amcl_recovery_ = true;                 // 随机粒子恢复 (丢失后注入随机粒子)
+    // 2D 位姿"可信"的口径, 与核心绝对强锚共用 localization.absolute.strong_* (单一来源)
+    double amcl_strong_sigma_ = 0.15;
+    double amcl_strong_yaw_sigma_ = 0.06;
+    rosiwit_slam::AmclLocalizer amcl_;
+    rosiwit_slam::AmclConfig amcl_cfg_;       // 建似然场时按配置生成, 交给 amcl_
+    GridMsgPtr amcl_grid_msg_;               // 建似然场时的静态图快照: 指针变了 = 切图
+    uint64_t amcl_scan_seq_ = 0;             // 已处理的扫描序号
+    ros::Time amcl_scan_stamp_;
+    bool amcl_seeded_ = false;               // 当前地图上已播种
+    bool amcl_seed_need_ = false;            // 切图/重定位/换图后待播种
+    double amcl_seed_wall_ = 0.0;            // 待播种的发现时刻 (墙钟秒): 等这之后发布的位姿
+    uint32_t amcl_jump_seq_ = 0;             // 上次看到的 engine_.poseJumpSeq()
+    int amcl_updates_ = 0;                   // 本次播种以来的滤波器更新次数
+    int amcl_dev_streak_ = 0;                // 与核心位姿偏差连续超标的扫描数
+    double amcl_last_feed_wall_ = 0.0;
+    double amcl_last_update_wall_ = 0.0;
+    double amcl_last_log_wall_ = 0.0;
+    std::atomic<bool> amcl_job_busy_{false};
+    std::atomic<double> amcl_pose_pub_wall_{0.0};   // tick 写: 最近一次发布定位位姿的墙钟时刻
+    std::mutex amcl_odom_mu_;
+    bool amcl_odom_valid_ = false;
+    double amcl_odom_x_ = 0.0, amcl_odom_y_ = 0.0, amcl_odom_yaw_ = 0.0;
+    // 开关 (应用层 lift_type): io 线程写, 池线程读/改
+    std::mutex amcl_gate_mu_;
+    rosiwit_slam::Elevator2dGate amcl_gate_;
+    std::atomic<bool> amcl_want_seed_{false};          // 打开时请求重新播种 (下一次乘梯从当前位姿重新开始)
+    std::atomic<double> amcl_want_seed_wall_{0.0};
+    // lift/state (JSON) 的三个布尔, 只用于诊断日志: -1 未知, 0 假, 1 真
+    std::atomic<int> lift_is_current_floor_{-1}, lift_is_reach_{-1}, lift_valid_{-1};
+    int amcl_area_type_ = -1;                 // 诊断日志用 (amclStep 里读)
+    ros::Publisher amcl_particles_puber_;    // slam/debug/amcl_particles  PoseArray 1Hz (debug_publish)
+    ros::Publisher amcl_pose_puber_;         // slam/debug/amcl_pose       PoseWithCovarianceStamped 每次更新
     ros::Publisher warning_code_puber_;       // slam_warning_code String       10 (T7)
 
     // "最新优先": 上一份还在算就丢掉本帧 (点云/栅格都是最新状态才有意义)
