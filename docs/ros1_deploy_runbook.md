@@ -305,3 +305,90 @@ sudo systemctl restart xzrobot
 ```
 
 源码树回滚：`tar xzf $B/src_before.tgz -C ~/rosiwit_ws` 后重新编译。
+
+## 10. 2026-12-06 待部署：跟踪线程过载修复（`d7a914b`，**尚未部署**）
+
+背景与根因见 `docs/superpowers/plans/2026-12-05-tracking-overload-fix.md`：扩展建图一动车，`rt_grid` 线程拿着跟踪线程的锁
+（`core_mu_`）等栅格线程、再按值拷贝整张旧图（67 MB），跟踪线程每秒只处理 28 个 IMU，里程计发散。
+要部署的三个提交：`541d972`（基础层优先级/命名）、`da38555`（摘锁 + 跟踪线程优先 + 打爆告警日志）、`d7a914b`（发散会话不并入旧图）。
+
+### 10.1 动手前必须确认
+
+**设备上没有别的会话在作业。** 2026-12-06 00:10 核实时另一个会话正在这台设备上做实机验证
+（22:18 传 `5a59a02` 源码 → 22:24 编译 → 22:36 装核心库并重启节点 → 00:07 仍在写 `~/slam_deploy/verify/abs_log.txt`）。
+此时替换二进制 / 重启服务会打断对方，所以这次没有部署。检查：
+
+```bash
+who; ls -lat --time-style=long-iso ~/slam_deploy/verify | head -4; pgrep -af 'catkin|cc1plus|make '   # 最近几分钟没在写、没在编译
+```
+
+### 10.2 现状（00:10 只读核实）
+
+- 源码树 `~/rosiwit_ws` = `5a59a02`。本次要改的 33 个文件：13 个 md5 与 `5a59a02` 一致，6 个新文件不存在，
+  14 个只是 CRLF 行尾不同（上次部署带过去的）。**包叠上去正好等于 `d7a914b`。**
+- 已装产物：节点 + `librosiwit_slam_ros1_lib.so` = 20:01（`b2c3a11`）；`librosiwit_slam.so` = 22:36（`5a59a02`）；
+  `librosiwit_common.so` = 11-20 原装。
+- `devel` 里 00:10 只有 22:24 编出的 `librosiwit_slam.so`，没有节点二进制（22:24 那次只编了核心库）→ 这次是全量编译（约 15 分钟），
+  **装之前先 `ls -la --time-style=long-iso` 确认 4 个产物都是这次编的**，别把旧产物装回去。
+- 本次**不改 `default.yaml`**，不需要 §9.2 第 6 步的配置合并。
+
+### 10.3 步骤
+
+部署包在本机 `%LOCALAPPDATA%\Temp\opencode\deploy_14004361_1206\`：`deploy_d7a914b.tgz`（md5 `c30424958f0d4c218801269daf0265df`）、
+`md5_base.txt`（解包前核对设备树）、`md5_head.txt`（解包后核对）、`files.txt`。传法同 §9.1（本机 HTTP → base64 → 每行 3000 字符 → `base64 -d` → `md5sum`）。
+
+```bash
+# 1) 解包前核对: 在 ~/rosiwit_ws 下逐行比 md5_base.txt。预期 same 13 / absent 6 / DIFF 14 (仅行尾)。
+#    出现预期之外的差异 = 设备本地改动, 先弄清再覆盖。
+# 2) 备份 (4 个已装产物 + 将被覆盖的源码)
+B=~/slam_deploy/backup_1206; mkdir -p $B/bin
+cp -p /opt/ros/melodic/lib/rosiwit_slam_ros1/rosiwit_slam_ros1_node /opt/ros/melodic/lib/librosiwit_slam.so \
+      /opt/ros/melodic/lib/librosiwit_slam_ros1_lib.so /opt/ros/melodic/lib/librosiwit_common.so $B/bin/
+cp /opt/ros/melodic/share/rosiwit_slam_ros1/config/default.yaml $B/installed_default.yaml
+tar czf $B/src_before.tgz -C ~/rosiwit_ws --ignore-failed-read -T /tmp/files.txt
+# 3) 传包 -> md5sum 对上 -> 解包 -> 逐文件核对 md5_head.txt (应全 OK)
+tar xzf /tmp/deploy_d7a914b.tgz -C ~/rosiwit_ws && (cd ~/rosiwit_ws && md5sum -c /tmp/md5_head.txt | grep -vc ': OK$')   # 应输出 0
+# 4) 编译 (同 §1; 这次会重编 rosiwit_common)
+# 5) 装产物: 比上次多一个 librosiwit_common.so (rosiwit_common 的 Thread 构造函数 / LaneSpec 布局变了)
+D=~/rosiwit_ws/ros1_ws/devel; O=/opt/ros/melodic/lib
+for p in "$D/lib/rosiwit_slam_ros1/rosiwit_slam_ros1_node:$O/rosiwit_slam_ros1/rosiwit_slam_ros1_node" \
+         "$D/lib/librosiwit_slam.so:$O/librosiwit_slam.so" \
+         "$D/lib/librosiwit_slam_ros1_lib.so:$O/librosiwit_slam_ros1_lib.so" \
+         "$D/lib/librosiwit_common.so:$O/librosiwit_common.so"; do
+  src=${p%%:*}; dst=${p##*:}
+  sudo install -m 775 -o xzrobot -g xzrobot "$src" "$dst.new" && sudo mv -f "$dst.new" "$dst" || { echo "FAILED $dst"; break; }
+done
+sudo systemctl restart xzrobot
+```
+
+ABI 提醒：工作区里没有别的包链接 `rosiwit_common`（`rosiwit_navigation_ros1` / `rosiwit_perception_ros1` 都不用），
+设备上已装的工具程序（`bag_stitch_map` / `map_cleanup` / `repair_map_grid`）也不涉及改过布局的类，所以只替换上面 4 个产物即可。
+今后若有别的包链接 `rosiwit_common`，必须和它一起重编。
+
+### 10.4 验证时看什么
+
+| 看哪里 | 期望 |
+|---|---|
+| 节点启动日志 | `[slam_algo] tracking thread (slam_fe) nice=-5`；若是 `nice=0 (wanted -5: no CAP_SYS_NICE; …)` 说明节点没权限调低 nice，后台线程仍已降档 |
+| `ps -eLo ni,comm -p $(pgrep -f rosiwit_slam_ros1_node)` | 能看到 `slam_fe`、`rt_grid`(10)、`slam_grid`(10)、`slam_be`/`slam_be_loop`(5)、`pool_0..2`(5) |
+| 扩展建图动车时 `[slam_algo] input 1s:` | `dropped_oldest+0`、`pending` 个位数；**不应出现** `TRACKING OVERLOADED` |
+| 若出现 `[slam_algo] TRACKING OVERLOADED` | 这是告警日志（不上报故障码）。`core_lock_wait_ms` 大 = 还有线程占着核心锁；`busy_ms` 远大于 `cpu_ms` = 抢不到 CPU |
+| 保存后 `/slam/mode_switch 0` | 不再出现 `resetCore FAILED (core busy)` |
+| 里程计发散时 | 日志 `[SlamPipeline] MAPPING DIVERGED`；扩展建图保存被拒，返回 `MAP_EXTEND_SESSION_DIVERGED`，旧图不变 |
+| 回放同一段录包做定位 | 定位行为与部署前一致（本次没改定位链路的算法） |
+
+**根因是否真被修掉只有实车能证明**（回放是定位链路，复现不了建图模式）：需要在设备上再跑一次扩展建图并动车。
+
+### 10.5 回滚
+
+```bash
+B=~/slam_deploy/backup_1206
+for f in bin/rosiwit_slam_ros1_node:rosiwit_slam_ros1/rosiwit_slam_ros1_node bin/librosiwit_slam.so:librosiwit_slam.so \
+         bin/librosiwit_slam_ros1_lib.so:librosiwit_slam_ros1_lib.so bin/librosiwit_common.so:librosiwit_common.so; do
+  sudo install -m 775 -o xzrobot -g xzrobot $B/${f%%:*} /opt/ros/melodic/lib/${f##*:}.new && sudo mv -f /opt/ros/melodic/lib/${f##*:}.new /opt/ros/melodic/lib/${f##*:}
+done
+cat $B/installed_default.yaml > /opt/ros/melodic/share/rosiwit_slam_ros1/config/default.yaml
+sudo systemctl restart xzrobot
+```
+
+源码树回滚：`tar xzf $B/src_before.tgz -C ~/rosiwit_ws` 后重新编译。
