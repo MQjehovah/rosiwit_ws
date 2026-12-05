@@ -35,6 +35,9 @@
     <div v-else-if="plugin.kind === 'device' && !state.robotShadow" class="pc-empty">
       等待 {{ plugin.topic }}…
     </div>
+    <div v-else-if="plugin.kind === 'slamstate' && !state.slamState" class="pc-empty">
+      等待 {{ plugin.topic }}…
+    </div>
 
     <div v-else-if="plugin.kind === 'status'" class="pc-body">
       <div class="badges">
@@ -84,6 +87,8 @@
         <pre class="diag-pre">{{ slamRaw }}</pre>
       </details>
     </div>
+
+    <SlamStateBody v-else-if="plugin.kind === 'slamstate'" />
 
     <div v-else class="pc-body">
       <div class="badges">
@@ -154,6 +159,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { state, type PluginItem } from '../../ros/app'
+import SlamStateBody from './SlamStateBody.vue'
 
 const props = defineProps<{ plugin: PluginItem; mode: 'sidebar' | 'canvas' }>()
 const emit = defineEmits<{
@@ -185,7 +191,12 @@ const locClass = computed(() => ({
 
 const ageLabel = computed(() => {
   if (!props.plugin.enabled) return '未订阅'
-  const t = props.plugin.kind === 'status' ? state.slamTime : state.shadowTime
+  const t =
+    props.plugin.kind === 'status'
+      ? state.slamTime
+      : props.plugin.kind === 'slamstate'
+        ? state.slamStateTime
+        : state.shadowTime
   if (!t) return '等待数据…'
   return `${(Math.max(0, nowTick.value - t) / 1000).toFixed(1)}s 前`
 })

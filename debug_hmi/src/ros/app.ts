@@ -18,6 +18,7 @@ import { floatIntensityColors } from './decode'
 import type { LoadedMap } from './mapFile'
 import { limitCloud, parseMapFile } from './mapFile'
 import { deleteDisplayMapCache, loadDisplayMapCache, saveDisplayMapCache } from './mapCache'
+import { parseSlamState, type SlamState } from './slamState'
 import { TfTree } from './tf'
 
 const LAN_URL = 'ws://192.168.1.100:9100'
@@ -45,7 +46,7 @@ export type LayerKey = 'tf' | 'logs' | 'trail'
 export type RendererKind = 'points' | 'grid' | 'laser' | 'path' | 'polygon' | 'json' | 'status' | 'image'
 
 /** 插件 = 绑定一个话题的可视化卡片；系统本身不自动订阅它。 */
-export type PluginKind = 'status' | 'device'
+export type PluginKind = 'status' | 'device' | 'slamstate'
 export type PluginDock = 'left' | 'canvas'
 
 export interface PluginItem {
@@ -155,6 +156,12 @@ export const state = reactive({
   /** /device/robot_shadow 解析后的设备状态 */
   robotShadow: null as Record<string, any> | null,
   shadowTime: 0,
+  /** /slam/debug/state 解析后的调试状态 (SLAM 状态插件); 每秒一条 */
+  slamState: null as SlamState | null,
+  slamStateTime: 0,
+  slamStateRaw: '',
+  /** 调试状态里的匹配度, 1Hz 一点, 保留最近 180 点 (~3 分钟); null = 那一秒没有值 */
+  slamFitnessHistory: [] as Array<number | null>,
 
   displays: [] as DisplayItem[],
   /** 插件实例：默认存在但未订阅，需要手动开启 */
@@ -582,6 +589,17 @@ const PLUGIN_DEFS: PluginItem[] = [
     y: 24,
     w: 320,
   },
+  {
+    id: 'plugin-slamstate',
+    kind: 'slamstate',
+    title: 'SLAM 状态',
+    topic: '/slam/debug/state',
+    enabled: false,
+    dock: 'left',
+    x: 32,
+    y: 32,
+    w: 360,
+  },
 ]
 
 function loadPlugins(): PluginItem[] {
@@ -814,6 +832,7 @@ export function emitTopicGrid(topic: string, grid: GridData): void {
 
 const TOPIC_CATALOG: Record<string, string> = {
   '/slam/info': 'xzrobot_ros_dependency/SlamInfo',
+  '/slam/debug/state': 'std_msgs/String',
   '/slam_warning_code': 'std_msgs/String',
   '/curr_localization_pose': 'geometry_msgs/PoseStamped',
   '/curr_scan_point': 'sensor_msgs/PointCloud2',
@@ -1080,6 +1099,26 @@ function registerHandlers(): void {
     } catch (e) {
       pushLog('warn', `robot_shadow 解析失败：${(e as Error).message}`)
     }
+  })
+
+  // SLAM 状态插件 (/slam/debug/state, std_msgs/String): 解析见 slamState.ts
+  let lastSlamStateWarn = 0
+  ros.onTopic('/slam/debug/state', (msg) => {
+    const raw = typeof msg?.data === 'string' ? msg.data : ''
+    const parsed = parseSlamState(raw)
+    if (!parsed) {
+      const now = performance.now()
+      if (now - lastSlamStateWarn > 5000) {
+        lastSlamStateWarn = now
+        pushLog('warn', '/slam/debug/state 内容无法解析（SLAM 节点版本可能不带这个话题）')
+      }
+      return
+    }
+    state.slamState = parsed
+    state.slamStateTime = Date.now()
+    state.slamStateRaw = raw
+    state.slamFitnessHistory.push(parsed.localization?.match.fitness ?? null)
+    if (state.slamFitnessHistory.length > 180) state.slamFitnessHistory.shift()
   })
 
   ros.onTopic('/rosout_agg', (msg) => {

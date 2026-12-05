@@ -27,7 +27,7 @@ mv ~/.local/node-v18.20.4-linux-x64 ~/.local/node
 
 ./dev.sh install       # npm install
 ./dev.sh dev           # vite，监听 0.0.0.0:5173
-./dev.sh test          # 解码 / TF / PCD 单测（不连设备）
+./dev.sh test          # 解码 / TF / PCD / 导航点 / SLAM 调试状态解析单测（不连设备）
 ./dev.sh bridge-test   # debug_bridge 端到端测试（demo + WebSocket + protobuf）
 ./dev.sh build         # vue-tsc + 生产构建
 ```
@@ -49,7 +49,7 @@ cp .env.example .env.local
 - **系统只自动订阅 TF**（`/tf`、`/tf_static`），用于坐标转换；其他所有话题都要在左栏手动订阅。
 - 左栏分三个 tab：
   - **话题**：添加任意 ROS 话题，自动识别类型，按类型给出可用渲染方式和参数（点云/栅格/激光/路径/多边形/图像/JSON）。
-  - **插件**：绑定话题的可视化卡片（定位状态 `/slam/info`、设备信息 `/device/robot_shadow`），默认不订阅；点「订阅」才开始收数据。插件可以拖到中间画布，也可以点「画布」投放，位置会记住。
+  - **插件**：绑定话题的可视化卡片（定位状态 `/slam/info`、设备信息 `/device/robot_shadow`、SLAM 状态 `/slam/debug/state`），默认不订阅；点「订阅」才开始收数据。插件可以拖到中间画布，也可以点「画布」投放，位置会记住。
   - **工具**：设备控制、初始位姿、模式切换等操作。
 - 底部日志面板默认也不订阅 `/rosout_agg`，点面板里的「订阅」才开始收设备日志（本机日志始终显示）。
 - 显示项、颜色、频率、插件开关和画布位置都存到 localStorage，刷新后保留。
@@ -111,6 +111,19 @@ sudo systemctl restart xzrobot
 当前版本的 SLAM 节点只在“进模式”时尝试发一次 `/global_map`，地图还没装好时会错过。
 遇到这种情况，直接在左侧加载本机 PCD 地图即可，不需要走话题。
 
+## SLAM 调试状态
+
+`/slam/debug/state`（`std_msgs/String`，1 Hz）是 SLAM 节点发的**带格式 JSON**，一个话题看全：
+定位状态 / 位姿 / 匹配度 / 是否在长走廊 / 各功能开关的**实际生效值**（会话子图、自更新、桥接、沿廊重锁…）/
+地图更新事件 / 内存，加上跟踪线程（激光-惯性里程计）上一秒的健康度和这台机器**实际生效的配置**。
+它取代了原来的 `/slam/debug/loc_stats`（一行压缩 JSON，键名是缩写）。字段说明见仓库
+`docs/superpowers/specs/2026-12-06-slam-debug-state-design.md`。
+
+用「插件」里的 **SLAM 状态** 卡片看：徽章（模式 / 定位状态 / 匹配度 / 长走廊 / 跟踪线程被打爆 / 建图发散）、
+位姿、开关指示、匹配度曲线（最近 3 分钟）、匹配明细、跟踪线程、生效配置，可展开原始 JSON。
+
+同样受 SLAM 节点 `global.debug_publish` 控制（仓库默认开）；节点版本不带这个话题时卡片一直显示“等待”。
+
 ## 本地 PCD
 
 点云显示项（`PointCloud2` / `PointCloud`）的数据源可以切换成「本地 PCD」，
@@ -131,7 +144,7 @@ python3 xzmap_to_pcd.py ~/Downloads/map.xzmap -o ~/Downloads/map_0.3m.pcd --voxe
 - **顶栏**：连接胶囊（改地址 / 局域网 / 远程隧道 / 断开）、左右栏开关。
 - **左栏**（三个 tab）
   - **话题**：选择/刷新话题，自动识别类型，添加后按类型显示可用渲染方式与参数（数据源、点大小、颜色、着色、体素、上限、频率、抓取、实时速率/流量）。
-  - **插件**：定位状态（`/slam/info`）、设备信息（`/device/robot_shadow`）卡片；默认未订阅，点「订阅」后开始收数据。拖卡片左上角 `⠿` 到画布即可浮在主视图，位置会保存；「收回」放回左栏。
+  - **插件**：定位状态（`/slam/info`）、设备信息（`/device/robot_shadow`）、SLAM 状态（`/slam/debug/state`，见下节）卡片；默认未订阅，点「订阅」后开始收数据。拖卡片左上角 `⠿` 到画布即可浮在主视图，位置会保存；「收回」放回左栏。
   - **工具**：设备控制、初始位姿、模式切换/结束建图/dump recorder。
 - **中间三维视图**：拖动旋转、右键平移、滚轮缩放；双击放置初始位姿；`M` 测距、`F` 适配、`T` 顶视；
   右下角工具条（顶视/适配/跟随/测距/截图）。
@@ -198,6 +211,7 @@ debug_hmi/
 │   ├── ros/
 │   │   ├── bridge.ts    # debug_bridge 客户端（WebSocket + protobuf）
 │   │   ├── debugRos.ts  # 内置流（TF/状态/日志）到旧话题 API 的兼容层
+│   │   ├── slamState.ts # /slam/debug/state 的解析（snake_case → 前端类型）
 │   │   ├── proto/debug_bridge.json # 由 debug_bridge/proto 生成
 │   │   ├── decode.ts    # PointCloud2 / PointCloud / OccupancyGrid / LaserScan / Path / Polygon
 │   │   ├── mapFile.ts   # 标准 PCD 解析（ascii / binary / binary_compressed）

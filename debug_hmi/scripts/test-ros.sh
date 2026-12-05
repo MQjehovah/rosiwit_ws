@@ -23,9 +23,12 @@ trap 'rm -rf "$out"' EXIT
 ./node_modules/.bin/esbuild src/ros/mapFile.ts --bundle --format=esm --outfile="$out/mapFile.mjs" >/dev/null
 ./node_modules/.bin/esbuild src/ros/bridge.ts --bundle --format=esm --outfile="$out/bridge.mjs" >/dev/null
 ./node_modules/.bin/esbuild src/ros/debugRos.ts --bundle --format=esm --outfile="$out/debugRos.mjs" >/dev/null
-cp tests/ros.test.mjs tests/pcd.test.mjs tests/navgoal.test.mjs "$out/"
+./node_modules/.bin/esbuild src/ros/slamState.ts --bundle --format=esm --outfile="$out/slamState.mjs" >/dev/null
+cp tests/ros.test.mjs tests/pcd.test.mjs tests/navgoal.test.mjs tests/slamstate.test.mjs "$out/"
 cp -r tests/fixtures "$out/" 2>/dev/null || true
 node "$out/ros.test.mjs"
 node "$out/pcd.test.mjs"
 # 导航点下发 (2026-12-02): publish -> setNavGoal -> protobuf wire (cwd = 项目根)
 node "$out/navgoal.test.mjs"
+# /slam/debug/state 解析 (2026-12-06)
+node "$out/slamstate.test.mjs"
