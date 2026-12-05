@@ -234,3 +234,74 @@ localization:
   先在设备上看 `[maint] cluster_rej` 再定。
 - **`persistency_cov`** 在 `w=8/会话`、`anchor=128` 下需要 **16 个会话** 才会 >0，
   前期一直是 0.000 属正常。
+
+## 9. 2026-12-05 更新：14004361 经远程终端通道升级到 `b2c3a11`（电梯 2D 定位）
+
+设备 14004361 连不到本机、AO3 和 192.168.31.34（IP 是 192.168.1.100 / 192.168.12.1 / 4G），
+只能走 **terminal MCP**（`connect_terminal` → `send_command`）。§0 里"文件只能走 OSS"不再成立：
+终端通道本身就能传文件。
+
+### 9.1 通道用法（实测）
+
+- 先 `stty -echo; set +o emacs; set +o vi`：不关回显时，回显会和输出交错，读不准。
+- **传文件**：本机起 HTTP 服务 → 脚本运行时 `fetch` → base64 → 每行 3000 字符
+  `printf '%s' '...' >> /tmp/x.b64` → 设备 `base64 -d`。约 83 ms/行，1 MB 源码包（base64 后 1.36 MB）约 40 s。
+  探针实测 100~3800 字符/行内容完好；每一步都用 `md5sum` 对本地校验。
+- **读大段输出**：MCP 缓冲区里输出块会重复出现，直接拼接会切碎长行。要每行带编号和校验和
+  （`awk` 打 `R<行号> L<长度> S<校验和> D<数据>`），读取端按长度取数据、校验通过才收。
+- **别用 `rostopic hz | grep -m1`**：会把远程终端会话挂死，要 `disconnect_terminal` 后重连。
+  测频率用 `timeout -s INT 6 rostopic echo /slam/info | grep -c '^---$'`。
+
+### 9.2 步骤
+
+1. **先弄清设备现状**（只读）：`~/rosiwit_ws` 是 rsync 来的源码树（不是 git 仓库）。用"逐文件 md5 对 git 历史"
+   的办法确定它对应哪个提交：这次是 `db06cbb` + 一处 `services.cpp` 热补丁（设备上有 `.bak_20261204_212621`）。
+2. 传 HEAD 的逐文件 md5 清单，在设备上比对，确认差异**恰好**等于这两个包里上游改过的文件
+   （`git diff --stat <基线> HEAD -- src/rosiwit_slam ros1_ws/src/rosiwit_slam_ros1`），没有设备本地改动才会被覆盖。
+3. 备份：`tar czf ~/slam_deploy/backup_1205/src_before.tgz` + 已安装的 `default.yaml` + 三个已部署二进制。
+4. 传源码包 → `tar xzf … -C ~/rosiwit_ws --exclude='__pycache__'` → 再比一次清单（应全同）。
+5. 设备原生编译（同 §1），这次约 8 分钟。
+6. **配置不能直接覆盖**：设备上的 `default.yaml` 是现场版，和任何提交都不一样（丢了注释 + 16 处特调）。
+   做法：取回设备版 → 找最接近的提交当基线（`8238594`）→ 以 HEAD 文本为底写入 16 处现场值 →
+   语义校验（合并结果 == HEAD 全部键值 + 16 处覆盖）→ 上传安装。
+7. 二进制：`sudo install … <目标>.new` 再 `sudo mv -f`（原子替换，运行中的进程不受影响），然后
+   `sudo systemctl restart xzrobot`。重启后 App 自己切回原地图并定位。
+
+### 9.3 现场特调（14004361，相对仓库默认；设备端专用，不回写仓库）
+
+| 键 | 仓库 | 设备 |
+|---|---|---|
+| `localization.matcher.inlier_dist` | 0.3 | 0.4 |
+| `localization.matcher.match_z_min` | 0.15 | −10.0 |
+| `localization.local_map.max_keyframes` | 24 | 96 |
+| `localization.local_map.radius` | 20（HEAD 已是 60） | 60 |
+| `localization.maintainer.max_rmse` | 0.20 | 0.25 |
+| `localization.maintainer.write_min_fitness` | 0.60 | 0.75 |
+| `localization.fusion.trans_update_mode` | 0 | 1 |
+| `localization.accept.mode` | 0 | 1 |
+| `localization.corridor.relock_enabled` | true | false |
+| `localization.submap.enabled` | true | false |
+| `localization.session_map.enabled` | true | false |
+| `localization.session_map.max_keyframes` | 400 | 96 |
+| `localization.experimental.corridor_landmark.enabled` | false | true |
+| `localization.experimental.corridor_landmark.max_offset_m` | 2.5 | 6.0 |
+| `localization.experimental.corridor_landmark.search_radius_m` | 3.0 | 8.0 |
+| `localization.experimental.corridor_landmark.shadow` | true | false |
+
+### 9.4 验证结果
+
+`/xz_3d_slam` 在、9 个服务在、`/slam/info` 约 16 Hz、启动 3 帧内 LOCALIZED（fitness 0.99）、
+节点日志 0 错误、SLAM 节点约占单核 80%。
+
+### 9.5 回滚
+
+```bash
+B=~/slam_deploy/backup_1205
+sudo install -m 775 -o xzrobot -g xzrobot $B/bin/rosiwit_slam_ros1_node /opt/ros/melodic/lib/rosiwit_slam_ros1/rosiwit_slam_ros1_node.new && sudo mv -f /opt/ros/melodic/lib/rosiwit_slam_ros1/rosiwit_slam_ros1_node.new /opt/ros/melodic/lib/rosiwit_slam_ros1/rosiwit_slam_ros1_node
+sudo install -m 775 -o xzrobot -g xzrobot $B/bin/librosiwit_slam.so /opt/ros/melodic/lib/librosiwit_slam.so.new && sudo mv -f /opt/ros/melodic/lib/librosiwit_slam.so.new /opt/ros/melodic/lib/librosiwit_slam.so
+sudo install -m 775 -o xzrobot -g xzrobot $B/bin/librosiwit_slam_ros1_lib.so /opt/ros/melodic/lib/librosiwit_slam_ros1_lib.so.new && sudo mv -f /opt/ros/melodic/lib/librosiwit_slam_ros1_lib.so.new /opt/ros/melodic/lib/librosiwit_slam_ros1_lib.so
+cat $B/installed_default.yaml > /opt/ros/melodic/share/rosiwit_slam_ros1/config/default.yaml
+sudo systemctl restart xzrobot
+```
+
+源码树回滚：`tar xzf $B/src_before.tgz -C ~/rosiwit_ws` 后重新编译。
