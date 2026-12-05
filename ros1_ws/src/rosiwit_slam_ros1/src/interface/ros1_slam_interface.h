@@ -40,6 +40,7 @@
 #include <geometry_msgs/PoseArray.h>
 
 #include "aux_jobs.h"
+#include "debug_state.h"
 #include "control_loop.h"
 #include "slam_core/slam_types.h"
 #include "localization/planar_scan_matcher.hpp"
@@ -400,7 +401,7 @@ private:
     std::mutex map_pub_mu_;   // /global_map 与 /slam/debug/overlay_map 共用整图缓冲
     ros::Publisher grip_map_puber_;
     ros::Publisher overlay_map_puber_;        // debug/overlay_map  地图自更新叠加层 (latched, 1Hz)
-    ros::Publisher loc_stats_puber_;          // debug/loc_stats   定位状态 JSON (1Hz)
+    ros::Publisher debug_state_puber_;         // /slam/debug/state  调试状态 JSON (1Hz, 见 debug_state.h)
     ros::Publisher session_map_puber_;        // debug/session_map  会话地图       (latched, 1Hz)
     double overlay_anchor_ = 128.0;           // maintainer.persistency_anchor (只用于日志统计)
     ros::Time last_aux_map_pub_;           // global_grid_map   OccupancyGrid 1 latch (/map 兼容别名, debug 才发一帧)

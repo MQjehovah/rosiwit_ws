@@ -34,6 +34,7 @@
 #include <tf2_ros/transform_listener.h>
 
 #include "frame_utils.h"
+#include "site_config.h"
 #include "tracking_health.h"
 #include "slam_core/i_slam_algorithm.h"
 #include "slam_core/slam_base.h"
@@ -82,6 +83,12 @@ public:
 
     const std::string& configPath() const { return config_path_; }
 
+    /// 现场配置 (2026-12-06): 机器自带的覆盖文件叠在出厂默认上之后的情况 (供日志与调试状态话题用)。
+    /// configPath() = 实际生效的文件 (有覆盖且落盘成功时是生成的那份, 否则就是出厂默认)。
+    const SiteConfigReport& siteConfigReport() const { return site_report_; }
+    const std::string& factoryConfigPath() const { return factory_config_path_; }
+    const std::string& siteConfigLocation() const { return site_config_location_; }
+
     // ---- 帧名 / 话题名 ----
     const std::string& worldFrame() const { return cfg_.world_frame; }
     const std::string& bodyFrame() const { return cfg_.body_frame; }
@@ -95,6 +102,8 @@ public:
 
     // 这些原本来自 legacy JSON, 现在统一来自同一份 YAML
     double rtGridPublishHz() const { return cfg_.rt_grid_map_publish_hz; }
+    /// 传感器输入队列的容量 (供 /slam/debug/state 报告积压上限)
+    static constexpr size_t inputCapacity() { return kInputCapacity; }
     const std::string& slamInitType() const { return cfg_.slam_init_type; }
     bool debugPublish() const { return cfg_.debug_publish; }
     bool isDebug() const { return cfg_.is_debug; }
@@ -112,6 +121,8 @@ public:
     bool latestOutput(rosiwit_slam::SlamOutput& out) const;
     /// 丢掉最近一次核心输出快照 (切图时清掉上一张图的位姿，避免旧输出被重发)
     void clearLatestOutput();
+    /// 跟踪线程最近一个 1 秒窗口的健康度 (供 /slam/debug/state)。还没结算过窗口时返回 false。
+    bool trackingWindow(TrackingWindow& w, bool& overloaded) const;
     /// 注意: getGlobalMap() 是**无锁只读**(旧行为, 给诊断用);
     /// 结构操作/JIT 重建期间要读整图, 用 getCoreGlobalMap() (持结构锁)。
     bool getGlobalMap(rosiwit_slam::PointVec& out) const;
@@ -355,6 +366,12 @@ private:
     Cfg cfg_;
 
     std::string config_path_;
+    // 现场配置: 出厂默认的路径 / 参数 ~site_config (文件或目录) / 叠加结果 (见 engine/site_config.h)
+    std::string factory_config_path_;
+    std::string site_config_location_;
+    SiteConfigReport site_report_;
+    /// 确定出厂默认并把现场配置叠上去, 结果写进 config_path_。在 loadInputConfig() 最前面调用。
+    void applySiteConfig();
     // 安装外参 (来源 URDF/TF/启动参数): 启动时解析一次, 建核心/重建核心后统一注入.
     // 禁止任何转换假设"雷达正装" —— 偏航轴 up_body 也由它推导 (slam_types.h: imuYawRate).
     Eigen::Matrix3d mount_r_bl_ = Eigen::Matrix3d::Identity();
@@ -402,6 +419,11 @@ private:
     bool fe_overloaded_ = false;
     std::chrono::steady_clock::time_point fe_last_log_{};
     std::chrono::steady_clock::time_point fe_last_alarm_{};
+    // 最近一个窗口的快照 (跟踪线程写, 调试状态的发布线程读)
+    mutable std::mutex fe_win_mu_;
+    TrackingWindow fe_last_window_;
+    bool fe_last_overloaded_ = false;
+    bool fe_have_window_ = false;
 
     mutable std::mutex out_mutex_;
     rosiwit_slam::SlamOutput latest_;

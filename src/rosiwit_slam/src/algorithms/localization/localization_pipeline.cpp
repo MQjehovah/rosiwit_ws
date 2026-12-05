@@ -45,6 +45,7 @@
 
 #include "slam_core/map_files.h"
 #include "slam_core/diagnostics.h"
+#include "slam_core/debug_json.h"
 #include <sstream>
 
 namespace rosiwit_slam {
@@ -5875,83 +5876,204 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
 }
 
 std::string LocalizationPipeline::debugStatsJson() {
-    std::ostringstream os;
-    os << std::fixed << std::setprecision(3);
+    // 2026-12-06 重写 (/slam/debug/state): 带格式、键名全称、状态用单词、布尔 true/false、
+    // "没有的值"输出 null。字段说明见 docs/superpowers/specs/2026-12-06-slam-debug-state-design.md。
+    // 以前是手拼的一行压缩 JSON (fit / tratio / canchor ...), 现场没法直接看, NaN 还会写出非法 JSON。
+    // 这是 1Hz 的诊断出口: 跟踪线程写的状态在这里不加锁逐字段读 (与原实现相同), 不进跟踪路径。
     size_t sm_size = 0;
     {
         std::lock_guard<std::mutex> lk(m_session_map_mu);
         sm_size = m_session_map.size();
     }
-    size_t tgt_pts = 0;
-    if (m_cached_target) tgt_pts = m_cached_target->size();
-    const FusionDiag fd = fusionDiag();   // 方向性更新诊断 (shadow 模式观察用)
+    const size_t tgt_pts = m_cached_target ? m_cached_target->size() : 0;
+    const FusionDiag fd = fusionDiag();
     bool reanchor_valid = false;
     {
         std::lock_guard<std::mutex> lk(m_reanchor_mu);
         reanchor_valid = m_reanchor_valid;
     }
-    os << "{\"status\":" << static_cast<int>(m_status.load())
-       << ",\"on_submap\":" << (m_on_submap ? 1 : 0)
-       << ",\"target_source\":\"" << (m_on_submap ? "joint" : "working_map") << "\""
-       << ",\"target_pts\":" << tgt_pts
-       << ",\"session_map_size\":" << sm_size
-       << ",\"fitness_base\":" << m_fitness_base.load()
-       << ",\"reanchor_valid\":" << (reanchor_valid ? 1 : 0)
-       << ",\"anchor_weak_streak\":" << m_anchor_weak_streak
-       << ",\"anchor_ok_streak\":" << m_anchor_ok_streak
-       << ",\"fit\":" << m_last_match.fitness
-       << ",\"visible\":" << m_last_match.visible
-       << ",\"inliers\":" << m_last_match.inliers
-       << ",\"correspondences\":" << m_last_match.correspondences
-       << ",\"w_support\":" << m_last_match.w_support
-       << ",\"degenerate\":" << (m_last_match.degenerate ? 1 : 0)
-        << ",\"tratio\":" << m_last_match.trans_ratio
-        << ",\"tweak_x\":" << m_last_match.trans_weak_dir.x()
-        << ",\"tweak_y\":" << m_last_match.trans_weak_dir.y()
-        << ",\"sigma_axis\":" << m_last_match.trans_sigma_axis
-        << ",\"corridor\":" << static_cast<int>(m_corridor_out.state)
-        << ",\"tgt_base_only\":"
-        << ((m_corridor_base_only && m_corridor_out.state == CorridorState::Corridor) ? 1 : 0)
-        << ",\"ctravel\":" << m_corridor_out.axis_travel
-        << ",\"canchor\":" << m_corridor_out.since_anchor_m
-        << ",\"dir_gain_weak\":" << fd.dir_gain_weak
-        << ",\"dir_gain_strong\":" << fd.dir_gain_strong
-        << ",\"dir_chi2_trans\":" << fd.dir_chi2_trans
-        << ",\"shadow_trans_diff\":" << fd.shadow_trans_diff
-       << ",\"pose_x\":" << m_pose.trans.x()
-       << ",\"pose_y\":" << m_pose.trans.y()
-       << ",\"pose_yaw\":" << std::atan2(m_pose.rot(1, 0), m_pose.rot(0, 0)) * 57.2957795
-       // ★内存归因 (2026-11-30): 每个子系统的实际条目数/估算占用, 用于回答
-       //   "内存到底在哪"。数值只求量级正确, 变化趋势比绝对值更有用。
-       << ",\"evt\":{\"save_req\":" << m_save_req_n.load()
-       << ",\"save_ok\":" << m_save_ok_n.load()
-       << ",\"save_fail\":" << m_save_fail_n.load()
-       << ",\"flush_kfs\":" << m_flush_kfs_n.load()
-       << ",\"ver_geo\":" << (m_maintainer ? m_maintainer->version().geo : 0)
-       << ",\"ver_weight\":" << (m_maintainer ? m_maintainer->version().weight : 0)
-       << ",\"ver_evidence\":" << (m_maintainer ? m_maintainer->version().evidence : 0)
-       << ",\"settle_leaving\":" << m_settle_kfs[0].load()
-       << ",\"settle_anchored\":" << m_settle_kfs[1].load()
-       << ",\"settle_session_end\":" << m_settle_kfs[2].load()
-       << ",\"settle_map_switch\":" << m_settle_kfs[3].load()
-       << ",\"grid_ok\":" << m_grid_ok_n.load()
-       << ",\"grid_fail\":" << m_grid_fail_n.load()
-       << ",\"stale_jobs\":" << m_stale_jobs.load()
-       << ",\"map_gen\":" << m_map_gen.load()
-       << ",\"save_err\":\"" << [this]{ std::lock_guard<std::mutex> g(m_save_evt_mu); return m_save_last_err; }() << "\"}"
-       << ",\"mem\":{\"model\":{\"pts\":" << (m_model ? m_model->size() : 0)
-       << ",\"meta_mb\":"
-       << static_cast<double>((m_model ? m_model->meta.size() : 0) * sizeof(VoxelMeta)) / (1024.0 * 1024.0)
-       << ",\"pts_mb\":"
-       << static_cast<double>((m_model ? m_model->size() : 0) * sizeof(PointType)) / (1024.0 * 1024.0)
-       << "},\"store\":{\"pts\":" << (m_store ? m_store->size() : 0)
-       << ",\"pts_mb\":"
-       << static_cast<double>((m_store ? m_store->size() : 0) * sizeof(PointType)) / (1024.0 * 1024.0)
-       << "},\"maintainer\":" << (m_maintainer ? m_maintainer->memStatsJson() : "{}")
-       << ",\"provider\":" << (m_local_map ? m_local_map->memStatsJson() : "{}")
-       << ",\"reloc\":" << (m_relocalizer ? m_relocalizer->memStatsJson() : "{}")
-       << "}";
-    return os.str();
+    std::string last_save_error;
+    {
+        std::lock_guard<std::mutex> g(m_save_evt_mu);
+        last_save_error = m_save_last_err;
+    }
+    const Status status = m_status.load();
+    const MatchResult lm = m_last_match;
+    const PoseStamped pose = m_pose;
+    const CorridorState corridor = m_corridor_out.state;
+    const double axis_travel = m_corridor_out.axis_travel;
+    const double since_anchor = m_corridor_out.since_anchor_m;
+    const bool have_maintainer = static_cast<bool>(m_maintainer);
+
+    auto statusName = [](Status s) {
+        switch (s) {
+            case LOCALIZED: return "LOCALIZED";
+            case LOST: return "LOST";
+            default: return "INIT";
+        }
+    };
+    auto corridorName = [](CorridorState s) {
+        switch (s) {
+            case CorridorState::Corridor: return "Corridor";
+            case CorridorState::Suspect: return "Suspect";
+            default: return "Normal";
+        }
+    };
+
+    JsonWriter w;
+    // "<0 = 没有" 的量: 没有时输出 null
+    auto numOrNull = [&w](const char* key, double v) {
+        if (std::isfinite(v) && v >= 0.0) w.num(key, v);
+        else w.field(key, "null");
+    };
+    // 子系统自己给的压缩 JSON (memStatsJson): 校验并按当前深度重新缩进后并进来
+    auto embed = [&w](const char* key, const std::string& compact) {
+        w.beginObject(key);
+        std::string frag;
+        if (!compact.empty() && reindentJson(compact, w.memberLevel() - 1, true, frag)) {
+            w.rawMembers(frag);
+        } else if (!compact.empty() && compact != "{}") {
+            w.str("error", "unparseable stats from module");
+        }
+        w.endObject();
+    };
+
+    w.beginObject();
+    w.str("status", statusName(status));
+
+    w.beginObject("pose");
+    w.num("x_m", pose.trans.x());
+    w.num("y_m", pose.trans.y());
+    w.num("z_m", pose.trans.z());
+    w.num("yaw_deg", std::atan2(pose.rot(1, 0), pose.rot(0, 0)) * 57.29577951308232);
+    w.endObject();
+
+    // 开关: 报**实际生效**的值 (不是照抄配置文件)。例: maintainer.enabled 这个配置键核心并不读,
+    // "自更新"是否真的在跑取决于有没有维护器、是不是影子模式。
+    w.beginObject("switches");
+    w.boolean("session_submap", m_session_map_enabled);
+    w.boolean("submap_bridge_active", m_on_submap);              // 当前匹配目标 = 底图 ∪ 子图
+    w.boolean("self_update", have_maintainer && !m_maintainer_cfg.shadow);
+    w.boolean("self_update_shadow", have_maintainer && m_maintainer_cfg.shadow);
+    w.str("map_maintainer", m_maintainer_name);
+    w.boolean("corridor_relock", m_corridor_relock_cfg.enabled);
+    w.boolean("corridor_blocks_map_write", m_corridor_block_write);
+    w.boolean("corridor_base_only", m_corridor_base_only);
+    w.boolean("dynamic_removal", m_dynamic_removal_cfg.enabled);
+    w.str("pose_fusion", m_fusion_name);
+    w.str("relocalizer", m_relocalizer_name);
+    w.boolean("absolute", m_abs_cfg.enabled);
+    w.endObject();
+
+    w.beginObject("match");
+    w.num("fitness", lm.fitness);                                // 当前帧匹配度
+    numOrNull("fitness_base", m_fitness_base.load());            // 背景基线 (后台算)
+    w.integer("visible_points", lm.visible);
+    w.integer("correspondences", lm.correspondences);
+    w.integer("inliers", lm.inliers);
+    numOrNull("static_support", lm.w_support);                   // 位姿被已确认结构支撑的比例
+    w.boolean("degenerate", lm.degenerate);
+    w.num("trans_ratio", lm.trans_ratio);                        // 平移可观测性, 越小越退化
+    w.beginArray("trans_weak_dir");                              // 弱方向 (世界系 xy)
+    w.value(lm.trans_weak_dir.x());
+    w.value(lm.trans_weak_dir.y());
+    w.endArray();
+    numOrNull("trans_sigma_axis_m", lm.trans_sigma_axis);        // 沿弱方向的不确定度
+    w.str("target_source", m_on_submap ? "joint" : "working_map");
+    w.integer("target_points", static_cast<long long>(tgt_pts));
+    w.integer("session_map_points", static_cast<long long>(sm_size));
+    w.endObject();
+
+    w.beginObject("corridor");
+    w.str("state", corridorName(corridor));                      // Normal | Suspect | Corridor
+    w.boolean("in_long_corridor", corridor == CorridorState::Corridor);
+    w.boolean("base_only_target",
+              m_corridor_base_only && corridor == CorridorState::Corridor);
+    w.num("axis_travel_m", axis_travel);
+    w.num("since_anchor_m", since_anchor);
+    w.endObject();
+
+    w.beginObject("anchor");
+    w.boolean("reanchor_valid", reanchor_valid);
+    w.integer("weak_streak", m_anchor_weak_streak);
+    w.integer("ok_streak", m_anchor_ok_streak);
+    w.endObject();
+
+    w.beginObject("fusion");                                     // 位姿融合诊断
+    w.integer("accepted", fd.accepted);
+    w.integer("rejected_chi2", fd.rejected_chi2);
+    w.integer("rejected_in_place", fd.rejected_in_place);
+    w.integer("relative_accepted", fd.relative_accepted);
+    w.integer("relative_reanchored", fd.relative_reanchored);
+    w.integer("relative_rejected", fd.relative_rejected);
+    w.integer("absolute_updates", fd.absolute_updates);
+    w.integer("axis_updates", fd.axis_updates);
+    w.integer("bias_clamped", fd.bias_clamped);
+    numOrNull("last_chi2", fd.last_chi2);
+    numOrNull("last_rel_chi2", fd.last_rel_chi2);
+    numOrNull("last_abs_gain", fd.last_abs_gain);
+    w.num("gain_trans", fd.last_gain_trans);
+    w.num("gain_rot", fd.last_gain_rot);
+    w.num("gain_yaw", fd.last_gain_yaw);
+    w.num("applied_trans_m", fd.applied_trans);
+    w.num("applied_rot_deg", fd.applied_rot_deg);
+    w.num("last_rel_residual_m", fd.last_rel_residual);
+    w.num("odom_weight", fd.odom_weight);
+    w.num("yaw_bias_deg_per_s", fd.yaw_bias * 57.29577951308232);
+    numOrNull("dir_gain_weak", fd.dir_gain_weak);               // ≈0 = 沿廊方向不跟
+    numOrNull("dir_gain_strong", fd.dir_gain_strong);
+    numOrNull("dir_chi2_trans", fd.dir_chi2_trans);
+    numOrNull("shadow_trans_diff_m", fd.shadow_trans_diff);
+    w.num("last_axis_offset_m", fd.last_axis_offset);
+    w.num("last_axis_applied_m", fd.last_axis_applied);
+    w.num("last_abs_applied_m", fd.last_abs_applied);
+    w.endObject();
+
+    w.beginObject("map_update");
+    w.beginObject("events");
+    w.integer("save_requested", static_cast<long long>(m_save_req_n.load()));
+    w.integer("save_ok", static_cast<long long>(m_save_ok_n.load()));
+    w.integer("save_failed", static_cast<long long>(m_save_fail_n.load()));
+    w.str("last_save_error", last_save_error);
+    w.integer("flushed_keyframes", static_cast<long long>(m_flush_kfs_n.load()));
+    w.integer("settled_on_leaving", static_cast<long long>(m_settle_kfs[0].load()));
+    w.integer("settled_on_anchor", static_cast<long long>(m_settle_kfs[1].load()));
+    w.integer("settled_on_session_end", static_cast<long long>(m_settle_kfs[2].load()));
+    w.integer("settled_on_map_switch", static_cast<long long>(m_settle_kfs[3].load()));
+    w.integer("grid_ok", static_cast<long long>(m_grid_ok_n.load()));
+    w.integer("grid_failed", static_cast<long long>(m_grid_fail_n.load()));
+    w.integer("stale_jobs", static_cast<long long>(m_stale_jobs.load()));
+    w.integer("map_generations", static_cast<long long>(m_map_gen.load()));
+    w.endObject();
+    w.beginObject("map_version");
+    w.integer("geometry", m_maintainer ? static_cast<long long>(m_maintainer->version().geo) : 0);
+    w.integer("weight", m_maintainer ? static_cast<long long>(m_maintainer->version().weight) : 0);
+    w.integer("evidence", m_maintainer ? static_cast<long long>(m_maintainer->version().evidence) : 0);
+    w.endObject();
+    w.endObject();
+
+    // ★内存归因 (2026-11-30): 每个子系统的实际条目数/估算占用, 用于回答"内存到底在哪"。
+    //   数值只求量级正确, 变化趋势比绝对值更有用。
+    const double kMb = 1024.0 * 1024.0;
+    const size_t model_pts = m_model ? m_model->size() : 0;
+    const size_t store_pts = m_store ? m_store->size() : 0;
+    w.beginObject("memory");
+    w.beginObject("model");
+    w.integer("points", static_cast<long long>(model_pts));
+    w.num("meta_mb", static_cast<double>(m_model ? m_model->meta.size() : 0) * sizeof(VoxelMeta) / kMb);
+    w.num("points_mb", static_cast<double>(model_pts) * sizeof(PointType) / kMb);
+    w.endObject();
+    w.beginObject("store");
+    w.integer("points", static_cast<long long>(store_pts));
+    w.num("points_mb", static_cast<double>(store_pts) * sizeof(PointType) / kMb);
+    w.endObject();
+    embed("maintainer", m_maintainer ? m_maintainer->memStatsJson() : std::string());
+    embed("local_map", m_local_map ? m_local_map->memStatsJson() : std::string());
+    embed("relocalizer", m_relocalizer ? m_relocalizer->memStatsJson() : std::string());
+    w.endObject();
+
+    w.endObject();
+    return w.str();
 }
 
 ILocalization::Status LocalizationPipeline::getStatus() {

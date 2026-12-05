@@ -85,12 +85,20 @@ std::string makeTempDir()
     return d ? std::string(d) : std::string("/tmp");
 }
 
-// 调试 JSON 里 "fitness_base":<值> 的数值
+// 调试 JSON (/slam/debug/state) 里 "fitness_base": <值> 的数值。
+// 2026-12-06 JSON 改成带格式后: 值前有空格; 还没算出来时是 null -> 返回 false。
 bool fitnessBaseFromJson(const std::string& js, double& out)
 {
-    const size_t k = js.find("\"fitness_base\":");
+    static const std::string kKey = "\"fitness_base\":";
+    const size_t k = js.find(kKey);
     if (k == std::string::npos) return false;
-    out = std::atof(js.c_str() + k + 15);
+    size_t p = k + kKey.size();                           // 键 (含冒号) 之后
+    while (p < js.size() && (js[p] == ' ' || js[p] == '\t')) ++p;
+    if (js.compare(p, 4, "null") == 0) return false;      // 还没算出来
+    char* end = nullptr;
+    const double v = std::strtod(js.c_str() + p, &end);
+    if (end == js.c_str() + p) return false;
+    out = v;
     return true;
 }
 
@@ -223,12 +231,12 @@ TEST(FitnessBaseProbe, DestructorIsSafeWhileJobInFlight)
 TEST(FitnessBaseProbe, NotComputedWhileNeverLocalized)
 {
     Fixture fx;
-    double cov = -2.0;
     {
         LocalizationPipeline lp;
         ASSERT_TRUE(lp.init(fx.cfg));
         lp.setMap(fx.pcd);
-        // 不给初始位姿, 喂的是离地图很远的扫描: 永远不会 LOCALIZED -> 不应投递, fitness_base 保持 -1
+        // 不给初始位姿, 喂的是离地图很远的扫描: 永远不会 LOCALIZED -> 不应投递,
+        // 调试 JSON 里的 fitness_base 应是 null ("没有值")
         for (int i = 0; i < 80; ++i) {
             LidarFrame f;
             f.cloud.reset(new CloudType());
@@ -238,10 +246,12 @@ TEST(FitnessBaseProbe, NotComputedWhileNeverLocalized)
             lp.onLidar(f);
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
-        cov = -2.0;
-        ASSERT_TRUE(fitnessBaseFromJson(lp.debugStatsJson(), cov));
+        double cov = -2.0;
+        // 解析函数对 null 返回 false: 从未定位就不该有 fitness_base
+        EXPECT_FALSE(fitnessBaseFromJson(lp.debugStatsJson(), cov))
+            << "从未定位时不该有 fitness_base: " << lp.debugStatsJson();
+        EXPECT_NE(lp.debugStatsJson().find("\"fitness_base\": null"), std::string::npos);
     }
-    EXPECT_LT(cov, 0.0) << "从未定位时不该有 fitness_base, 实际 " << cov;
 }
 
 int main(int argc, char** argv) {

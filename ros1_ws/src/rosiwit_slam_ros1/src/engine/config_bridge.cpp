@@ -177,6 +177,58 @@ void printCompatDiagnostics(const std::string& base_yaml, const std::string& inj
 } // namespace
 
 // ---------- 配置装配的三个入口 (构造函数只负责按顺序调用) ----------
+
+void SlamAlgorithm::applySiteConfig() {
+    // 出厂默认 = ~config_file (或 ~config_path) 指的文件; 没给就回到包里的 default.yaml。
+    // 留在上一轮生成的文件上时不能当基底 —— 与 prepareCoreConfig() 的判断保持一致。
+    const bool param_empty = config_path_.empty();
+    if (param_empty || config_path_.find("compat_legacy.yaml") != std::string::npos ||
+        config_path_.find("core_extrinsic.yaml") != std::string::npos) {
+        factory_config_path_ = ros::package::getPath("rosiwit_slam_ros1") + "/config/default.yaml";
+        if (param_empty) {
+            ROS_WARN_STREAM("[slam_algo] ROS1 输入: ~config_file 未设置, 核心 YAML 回落到 "
+                            << factory_config_path_);
+        }
+    } else {
+        factory_config_path_ = config_path_;
+    }
+    // 现场配置: 机器自带的覆盖文件 (config.yaml / config.yml / config.json), 随机器走、不随版本刷掉。
+    // 位置默认 /opt/xzrobot/config/rosiwit_slam; 参数 ~site_config 可以指到别的文件或目录 (设为空串 = 不用)。
+    pnh_.param<std::string>("site_config", site_config_location_, kDefaultSiteConfigDir);
+
+    std::string error;
+    // 合并结果放内存盘 (tmpfs): 核心每次重建都会重读这个路径
+    config_path_ = materializeEffectiveConfig(factory_config_path_, site_config_location_,
+                                              "/dev/shm/rosiwit_slam", site_report_, error);
+
+    // 结果必须打日志 (std::cout + endl: roslaunch 下 ROS_INFO 是块缓冲的): 现场靠它确认"到底生效了什么"。
+    std::cout << "[slam_algo] config: factory=" << factory_config_path_
+              << " | site=" << (site_report_.path.empty() ? "(none)" : site_report_.path)
+              << " state=" << (site_report_.state == SiteConfigReport::State::Applied ? "applied"
+                              : site_report_.state == SiteConfigReport::State::Invalid ? "INVALID" : "none")
+              << " applied=" << site_report_.applied
+              << " unknown=" << site_report_.unknownKeys.size()
+              << " rejected=" << site_report_.rejected.size()
+              << " -> effective=" << config_path_ << std::endl;
+    for (const auto& k : site_report_.unknownKeys) {
+        ROS_WARN_STREAM("[slam_algo] config: site key not in factory defaults (typo?): " << k);
+    }
+    for (const auto& r : site_report_.rejected) {
+        ROS_ERROR_STREAM("[slam_algo] config: site key rejected, factory value kept: " << r);
+    }
+    for (const auto& ig : site_report_.ignored) {
+        ROS_WARN_STREAM("[slam_algo] config: more than one site config file, ignored: " << ig);
+    }
+    if (site_report_.state == SiteConfigReport::State::Invalid) {
+        ROS_ERROR_STREAM("[slam_algo] config: site config is INVALID (" << site_report_.path
+                         << "): " << site_report_.error << " -> using factory defaults");
+    }
+    if (!error.empty()) {
+        ROS_ERROR_STREAM("[slam_algo] config: cannot write the effective config (" << error
+                         << ") -> using factory defaults");
+    }
+}
+
 void SlamAlgorithm::initCalibrationConfig() {
     pnh_.param<bool>("online_calibration", online_calib_enabled_, true);
     bool calib_apply = false;
@@ -196,6 +248,7 @@ void SlamAlgorithm::loadInputConfig(bool& vo_enabled, bool& odom_enabled,
                                         bool& absolute_enabled) {
     pnh_.param<std::string>("config_file", config_path_, "");
     if (config_path_.empty()) pnh_.param<std::string>("config_path", config_path_, "");
+    applySiteConfig();   // 出厂默认 + 现场配置 -> config_path_ 指向实际生效的文件
 
     cfg_.imu_topic   = "/imu";
     cfg_.lidar_topic = "/velodyne_points";

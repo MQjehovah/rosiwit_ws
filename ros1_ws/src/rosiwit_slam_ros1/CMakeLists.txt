@@ -172,6 +172,34 @@ if(CATKIN_ENABLE_TESTING)
         target_link_libraries(test_mapping_sanity rosiwit_slam_ros1_lib)
     endif()
 
+    # /slam/debug/state 的 JSON 写入器 (纯计算)
+    catkin_add_gtest(test_debug_json ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_debug_json.cpp)
+    if(TARGET test_debug_json)
+        target_link_libraries(test_debug_json rosiwit_slam_ros1_lib)
+    endif()
+
+    # 现场配置覆盖 (机器自带的配置叠在出厂默认上)
+    catkin_add_gtest(test_site_config test/test_site_config.cpp)
+    if(TARGET test_site_config)
+        target_link_libraries(test_site_config rosiwit_slam_ros1_lib)
+        target_compile_definitions(test_site_config PRIVATE
+            ROSIWIT_ROS1_CONFIG_DIR="${CMAKE_CURRENT_SOURCE_DIR}/config")
+    endif()
+
+    # /slam/debug/state 的 localization 段: 人可读、开关报实际生效值
+    catkin_add_gtest(test_localization_debug_state ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_localization_debug_state.cpp)
+    if(TARGET test_localization_debug_state)
+        target_link_libraries(test_localization_debug_state rosiwit_slam_ros1_lib)
+        target_compile_definitions(test_localization_debug_state PRIVATE
+            ROSIWIT_ROS1_CONFIG_DIR="${CMAKE_CURRENT_SOURCE_DIR}/config")
+    endif()
+
+    # /slam/debug/state 顶层文档的组装
+    catkin_add_gtest(test_debug_state test/test_debug_state.cpp)
+    if(TARGET test_debug_state)
+        target_link_libraries(test_debug_state rosiwit_slam_ros1_lib)
+    endif()
+
     catkin_add_gtest(test_realtime_grid test/test_realtime_grid.cpp)
     if(TARGET test_realtime_grid)
         target_link_libraries(test_realtime_grid rosiwit_slam_ros1_lib)

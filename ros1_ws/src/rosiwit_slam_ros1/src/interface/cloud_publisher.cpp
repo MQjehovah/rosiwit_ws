@@ -59,17 +59,32 @@ void Ros1SlamInterface::startPub() {
         (mode == SlamMode::MAPPING && have_imu_.load() && have_laser_.load());
     if (scan_wanted) scheduleScanJob();
 
-    // 1Hz 调试出口: 定位状态 JSON (独立于 session_map 订阅者; 有订阅就发)。
-    //   内容: 是否桥接(on_submap)、目标构成(target_source)、目标点数、fitness_base、
-    //   anchor 连续计数、当前匹配 fitness/可见/内点、session_map 大小、位姿。
-    if (debug_publish_ && loc_stats_puber_.getNumSubscribers() > 0) {
-        static ros::Time last_loc_stats_pub;
-        const ros::Time now_ls = ros::Time::now();
-        if (last_loc_stats_pub.isZero() || (now_ls - last_loc_stats_pub).toSec() >= 1.0) {
-            last_loc_stats_pub = now_ls;
+    // 1Hz 调试出口: /slam/debug/state (有订阅就发)。带格式的人可读 JSON:
+    //   定位状态/位姿/匹配度/长走廊/开关/地图更新/内存 (核心) + 跟踪线程健康度 (引擎) + 生效的配置 (本层)。
+    if (debug_publish_ && debug_state_puber_.getNumSubscribers() > 0) {
+        static ros::Time last_debug_state_pub;
+        const ros::Time now_ds = ros::Time::now();
+        if (last_debug_state_pub.isZero() || (now_ds - last_debug_state_pub).toSec() >= 1.0) {
+            last_debug_state_pub = now_ds;
+            // 各部分的来源: stamp/mode/map/features/config 在本层, tracking 在引擎, 其余在核心。
+            // 组装与格式见 debug_state.h (结构说明: docs/superpowers/specs/2026-12-06-slam-debug-state-design.md)。
+            DebugStateInputs in;
+            in.stamp = now_ds.toSec();
+            in.mode = engine_.pipelineMode();
+            in.map = mapName();
+            in.have_tracking = engine_.trackingWindow(in.tracking, in.tracking_overloaded);
+            in.tracking_capacity = engine_.inputCapacity();
+            in.elevator_2d = elevator_mode_;
+            in.absolute = engine_.useAbsolute();
+            in.visual_odom = engine_.useVo();
+            in.factory_config = engine_.factoryConfigPath();
+            in.site_config_location = engine_.siteConfigLocation();
+            in.site = engine_.siteConfigReport();
+            in.effective_config = engine_.configPath();
+            in.core_json = engine_.debugStatsJson();
             std_msgs::String st;
-            st.data = engine_.debugStatsJson();
-            if (!st.data.empty()) loc_stats_puber_.publish(st);
+            st.data = buildDebugStateJson(in);
+            if (!st.data.empty()) debug_state_puber_.publish(st);
         }
     }
 

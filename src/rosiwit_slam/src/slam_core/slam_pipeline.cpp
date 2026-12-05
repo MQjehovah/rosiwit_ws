@@ -7,6 +7,7 @@
 #include <cstring>
 #include "slam_core/slam_pipeline.h"
 #include "slam_core/slam_factory.h"
+#include "slam_core/debug_json.h"
 #include "algorithms/map_store/voxel_map_store.h"
 #include <yaml-cpp/yaml.h>
 #include <iostream>
@@ -1210,8 +1211,29 @@ uint64_t SlamPipeline::workingMapRevision() const {
 }
 
 std::string SlamPipeline::debugStatsJson() {
-    if (!m_localization) return "";
-    return m_localization->debugStatsJson();
+    // /slam/debug/state 的核心部分 (2026-12-06): { "localization": {...}, "mapping": {...} }。
+    // 接口层用 reindentJson(..., unwrap=true) + JsonWriter::rawMembers 把它的成员并进顶层文档。
+    // 未 init 时也输出完整结构 (localization 为空对象), 不再返回空串。
+    JsonWriter w;
+    w.beginObject();
+    w.beginObject("localization");
+    if (m_localization) {
+        const std::string loc = m_localization->debugStatsJson();
+        std::string frag;
+        if (!loc.empty() && reindentJson(loc, w.memberLevel() - 1, true, frag)) {
+            w.rawMembers(frag);
+        } else if (!loc.empty()) {
+            w.str("error", "unparseable localization stats");
+        }
+    }
+    w.endObject();
+    w.beginObject("mapping");
+    w.integer("keyframes", m_frame_count);                    // 本会话接受的关键帧数 (诊断读取不加锁)
+    w.boolean("extend_session", m_extending.load());
+    w.boolean("diverged", m_mapping_latch.diverged());        // 见 slam_core/mapping_sanity.h
+    w.endObject();
+    w.endObject();
+    return w.str();
 }
 
 bool SlamPipeline::getSessionMapCloud(PointVec& out) {

@@ -91,10 +91,24 @@ void SlamAlgorithm::logInputStats() {
         ROS_INFO_STREAM("[slam_algo] tracking recovered: " << describeTracking(w, kInputCapacity));
     }
     fe_overloaded_ = overloaded;
+    {
+        std::lock_guard<std::mutex> lk(fe_win_mu_);
+        fe_last_window_ = w;
+        fe_last_overloaded_ = overloaded;
+        fe_have_window_ = true;
+    }
 
     fe_prev_stats_ = st;
     fe_prev_imu_in_ = imu_in;
     fe_prev_lidar_in_ = lidar_in;
+}
+
+bool SlamAlgorithm::trackingWindow(TrackingWindow& w, bool& overloaded) const {
+    std::lock_guard<std::mutex> lk(fe_win_mu_);
+    if (!fe_have_window_) return false;
+    w = fe_last_window_;
+    overloaded = fe_last_overloaded_;
+    return true;
 }
 
 // 调用方 (frontendLoop) 已持 core_mu_: 跟踪线程对核心的访问整段只拿一次锁, 中间不放手,

@@ -1,0 +1,295 @@
+// ============================================================================
+// site_config.h — 现场配置: 机器自带的配置文件叠在出厂默认上 (纯计算, 无 ROS)
+//
+// 背景 (2026-12-06): 包里的 default.yaml 是出厂默认, 随版本覆盖。现场调参以前只能直接改
+// 安装目录里的 default.yaml, 每次升级都要人工做三方合并, 合错就丢调参 (14004361 有 16 处)。
+// 改成: 机器自己的配置放 /opt/xzrobot/config/rosiwit_slam/config.{yaml,yml,json}, 启动时
+// 叠在默认上, 生成一份"实际生效"的 YAML 给核心和接口层读 (它们只认一个文件路径)。
+//
+// 规则:
+//   * 文件格式: YAML 或 JSON (JSON 是合法的 YAML, 同一个解析器)。
+//   * 深合并: 两边都是映射就递归; 其余**整体替换** (数组不合并)。
+//   * 出厂默认里没有的键: 照常写入 (核心读缺失键时用的是代码里的缺省值, 新键可能是有意加的),
+//     但记进 unknownKeys 提示可能有拼写错误。
+//   * 类型相容 = 按读取方 (yaml-cpp) 的转换规则, 现场值能读成出厂值的类型。
+//     不相容的键**不应用** (保留出厂值), 记进 rejected —— 否则节点会在第一次读到它时抛异常。
+//     (yaml-cpp 不区分带引号和不带引号的标量, 所以 "0.4" 和 0.4 等价。)
+//   * 现场文件写坏了: 节点照常启动, 用出厂默认, state=Invalid。
+// ============================================================================
+#pragma once
+
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdio>
+#include <exception>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <yaml-cpp/yaml.h>
+
+namespace rosiwit_slam_ros1 {
+
+struct SiteConfigReport {
+    enum class State { None, Applied, Invalid };
+    State state = State::None;
+    std::string path;                        // 实际加载的现场文件 (None 时为空)
+    std::string error;                       // 解析失败原因 (Invalid)
+    int applied = 0;                         // 覆盖掉的叶子键数 (整个数组算 1 个)
+    std::vector<std::string> unknownKeys;    // 出厂默认里没有的键 (已写入, 但可能有拼写错误)
+    std::vector<std::string> rejected;       // 类型不相容、没有应用的键 (出厂值保留)
+    std::vector<std::string> ignored;        // 同目录下其它被忽略的候选文件
+};
+
+/// pathOrDir 是文件就用它; 是目录就在里面找 config.yaml / config.yml / config.json (按此顺序)。
+/// 都没有返回空串。同时存在多个时, 其余的记进 ignored。
+inline std::string findSiteConfigFile(const std::string& pathOrDir,
+                                      std::vector<std::string>* ignored = nullptr) {
+    if (ignored) ignored->clear();
+    if (pathOrDir.empty()) return "";
+    struct stat st;
+    if (::stat(pathOrDir.c_str(), &st) != 0) return "";
+    if (!S_ISDIR(st.st_mode)) return pathOrDir;
+    static const char* kNames[] = {"config.yaml", "config.yml", "config.json"};
+    std::string found;
+    for (const char* name : kNames) {
+        const std::string p = pathOrDir + "/" + name;
+        if (::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+            if (found.empty()) found = p;
+            else if (ignored) ignored->push_back(p);
+        }
+    }
+    return found;
+}
+
+namespace site_config_detail {
+
+enum class Kind { Null, Bool, Int, Double, String, Seq, Map };
+
+inline const char* kindName(Kind k) {
+    switch (k) {
+        case Kind::Bool: return "bool";
+        case Kind::Int: return "int";
+        case Kind::Double: return "double";
+        case Kind::String: return "string";
+        case Kind::Seq: return "array";
+        case Kind::Map: return "object";
+        default: return "null";
+    }
+}
+
+inline Kind kindOf(const YAML::Node& n) {
+    if (!n || n.IsNull()) return Kind::Null;
+    if (n.IsMap()) return Kind::Map;
+    if (n.IsSequence()) return Kind::Seq;
+    if (!n.IsScalar()) return Kind::Null;
+    bool b = false;
+    if (YAML::convert<bool>::decode(n, b)) return Kind::Bool;
+    int i = 0;
+    if (YAML::convert<int>::decode(n, i)) return Kind::Int;
+    double d = 0.0;
+    if (YAML::convert<double>::decode(n, d)) return Kind::Double;
+    return Kind::String;
+}
+
+/// 现场值按读取方的转换规则能不能读成 kind 类型
+inline bool readableAs(const YAML::Node& ov, Kind kind) {
+    if (!ov) return false;
+    switch (kind) {
+        case Kind::Bool: {
+            if (!ov.IsScalar()) return false;
+            bool b = false;
+            return YAML::convert<bool>::decode(ov, b);
+        }
+        case Kind::Int: {
+            if (!ov.IsScalar()) return false;
+            int i = 0;
+            return YAML::convert<int>::decode(ov, i);
+        }
+        case Kind::Double: {
+            if (!ov.IsScalar()) return false;
+            double d = 0.0;
+            return YAML::convert<double>::decode(ov, d);
+        }
+        case Kind::String: return ov.IsScalar();
+        case Kind::Seq: return ov.IsSequence();
+        case Kind::Map: return ov.IsMap();
+        case Kind::Null: return false;      // 调用方先处理
+    }
+    return false;
+}
+
+inline int countLeaves(const YAML::Node& n) {
+    if (n.IsMap()) {
+        int total = 0;
+        for (const auto& it : n) total += countLeaves(it.second);
+        return total;
+    }
+    return 1;                               // 标量、数组都算 1 个
+}
+
+inline std::string describe(const YAML::Node& n) {
+    if (!n) return "null";
+    if (n.IsMap()) return "object";
+    if (n.IsSequence()) return "array";
+    return "scalar '" + n.Scalar() + "'";
+}
+
+/// 把 ov 叠到 def 上 (def 被原地修改)
+inline void overlay(YAML::Node& def, const YAML::Node& ov, const std::string& path,
+                    SiteConfigReport& r) {
+    const Kind ovKind = kindOf(ov);
+    if (ovKind == Kind::Null) {
+        r.rejected.push_back(path + ": null is not supported (factory value kept)");
+        return;
+    }
+    const Kind defKind = kindOf(def);
+    if (defKind == Kind::Map && ovKind == Kind::Map) {
+        for (const auto& it : ov) {
+            const std::string key = it.first.as<std::string>();
+            const std::string child = path.empty() ? key : path + "." + key;
+            const YAML::Node constView = def;          // const 访问: 查缺失键不会顺手创建
+            if (constView[key]) {
+                YAML::Node childNode = def[key];
+                overlay(childNode, it.second, child, r);
+            } else {
+                def[key] = it.second;
+                r.applied += countLeaves(it.second);
+                r.unknownKeys.push_back(child);
+            }
+        }
+        return;
+    }
+    // 出厂值是 null/缺失 (空占位): 现场值是什么类型都行
+    const Kind want = (defKind == Kind::Null) ? ovKind : defKind;
+    if (readableAs(ov, want)) {
+        def = ov;
+        r.applied += 1;
+        return;
+    }
+    r.rejected.push_back(path + ": expected " + kindName(want) + ", got " + describe(ov) +
+                         " (factory value kept)");
+}
+
+}  // namespace site_config_detail
+
+/// 读出厂默认 + 现场覆盖, 深合并到 merged。不抛异常。
+///   pathOrDir 为空 / 找不到文件: state=None, merged=出厂默认, 返回 true
+///   现场文件解析失败等:        state=Invalid, merged=出厂默认, 返回 true
+///   出厂默认读不了:            返回 false (merged 无效)
+inline bool loadEffectiveConfig(const std::string& factoryPath, const std::string& pathOrDir,
+                                YAML::Node& merged, SiteConfigReport& report) {
+    report = SiteConfigReport();
+    try {
+        merged = YAML::LoadFile(factoryPath);
+    } catch (const std::exception& e) {
+        report.error = std::string("cannot load factory config: ") + e.what();
+        return false;
+    }
+    const std::string site = findSiteConfigFile(pathOrDir, &report.ignored);
+    if (site.empty()) return true;
+    report.path = site;
+    try {
+        const YAML::Node ov = YAML::LoadFile(site);
+        if (!ov || !ov.IsMap()) {
+            report.state = SiteConfigReport::State::Invalid;
+            report.error = "site config root must be an object, got " +
+                           site_config_detail::describe(ov);
+            merged = YAML::LoadFile(factoryPath);      // overlay 可能已经改了一半: 重新读
+            return true;
+        }
+        site_config_detail::overlay(merged, ov, "", report);
+        report.state = SiteConfigReport::State::Applied;
+    } catch (const std::exception& e) {
+        report.state = SiteConfigReport::State::Invalid;
+        report.error = e.what();
+        report.applied = 0;
+        report.unknownKeys.clear();
+        report.rejected.clear();
+        try {
+            merged = YAML::LoadFile(factoryPath);
+        } catch (const std::exception& e2) {
+            report.error += std::string(" (and factory config reload failed: ") + e2.what() + ")";
+            return false;
+        }
+    }
+    return true;
+}
+
+/// 把合并结果写成 YAML (给核心读)。返回 false 时 error 带原因。
+inline bool writeConfigYaml(const YAML::Node& node, const std::string& outPath, std::string& error) {
+    try {
+        YAML::Emitter out;
+        out.SetIndent(2);
+        out.SetSeqFormat(YAML::Flow);       // 数组保持 [a, b] 一行
+        out.SetDoublePrecision(15);         // 默认只有 6 位有效数字, 会把 0.123456789 舍成 0.123457
+        out << node;
+        if (!out.good()) {
+            error = std::string("yaml emitter: ") + out.GetLastError();
+            return false;
+        }
+        std::ofstream f(outPath, std::ios::trunc);
+        if (!f.good()) {
+            error = "cannot open " + outPath + " for writing";
+            return false;
+        }
+        f << "# generated by rosiwit_slam_ros1: factory defaults + site config. Do not edit.\n";
+        f << out.c_str() << "\n";
+        f.close();
+        if (!f.good()) {
+            error = "write failed: " + outPath;
+            return false;
+        }
+        return true;
+    } catch (const std::exception& e) {
+        error = e.what();
+        return false;
+    }
+}
+
+namespace site_config_detail {
+
+inline bool makeDir(const std::string& dir) {
+    return ::mkdir(dir.c_str(), 0755) == 0 || errno == EEXIST;
+}
+
+}  // namespace site_config_detail
+
+/// 现场配置的落盘目录建不出来时的退路
+constexpr const char* kSiteConfigFallbackDir = "/tmp/rosiwit_slam";
+
+/// 现场配置的默认位置 (目录): 里面的 config.yaml / config.yml / config.json 任选一个
+constexpr const char* kDefaultSiteConfigDir = "/opt/xzrobot/config/rosiwit_slam";
+
+/// 读出厂默认 + 现场覆盖; 有覆盖时把合并结果写到 <writableDir>/config.effective.<pid>.yaml
+/// (目录建不出来就退回 /tmp/rosiwit_slam)。返回核心/接口层应该读的文件:
+/// 有覆盖且写盘成功 = 合并文件; 否则 = factoryPath。不抛异常; 写盘失败的原因在 error 里。
+inline std::string materializeEffectiveConfig(const std::string& factoryPath,
+                                               const std::string& pathOrDir,
+                                               const std::string& writableDir,
+                                               SiteConfigReport& report, std::string& error) {
+    error.clear();
+    YAML::Node merged;
+    if (!loadEffectiveConfig(factoryPath, pathOrDir, merged, report)) return factoryPath;
+    // 没有现场文件 / 现场文件坏了 / 一个键都没覆盖上: 直接读出厂默认
+    if (report.state != SiteConfigReport::State::Applied || report.applied == 0) return factoryPath;
+
+    std::string dir = writableDir;
+    if (dir.empty() || !site_config_detail::makeDir(dir)) {
+        dir = kSiteConfigFallbackDir;
+        if (!site_config_detail::makeDir(dir)) {
+            error = "cannot create config output directory (tried '" + writableDir + "' and '" + dir + "')";
+            return factoryPath;
+        }
+    }
+    char pid[32];
+    std::snprintf(pid, sizeof(pid), "%d", static_cast<int>(::getpid()));
+    const std::string out = dir + "/config.effective." + pid + ".yaml";
+    if (!writeConfigYaml(merged, out, error)) return factoryPath;
+    return out;
+}
+
+}  // namespace rosiwit_slam_ros1

@@ -240,8 +240,9 @@ bool SlamAlgorithm::getOverlayCloud(rosiwit_slam::PointVec& out) {
 }
 
 std::string SlamAlgorithm::debugStatsJson() {
-    if (algo_raw_) return algo_raw_->debugStatsJson();
-    return "";
+    // 持 core_mu_: 发布线程读核心对象期间, resetCore 可能正在换掉里面的模块 (原来不持锁, 是竞态)
+    std::lock_guard<std::mutex> core_lk(core_mu_);
+    return algo_raw_ ? algo_raw_->debugStatsJson() : std::string();
 }
 
 bool SlamAlgorithm::getSessionMapCloud(rosiwit_slam::PointVec& out) {

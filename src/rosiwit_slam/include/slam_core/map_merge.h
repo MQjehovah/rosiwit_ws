@@ -113,7 +113,9 @@ inline MapMergeStats mergeExtendedMap(CloudType::Ptr& merged_cloud,
                  (new_cloud ? new_cloud->size() : 0) + 16);
 
     // 旧图先入 (重复体素保留旧图的点)
-    const Eigen::Matrix4f T = poseToMatrix(init_pose);
+    // (写全限定名: localization_stage_types.h 里也有一个同名 poseToMatrix (返回 Matrix4d),
+    //  两个头一起包含时, 只靠上面的 using-directive 会歧义)
+    const Eigen::Matrix4f T = map_merge_detail::poseToMatrix(init_pose);
     appendCloud(merged_cloud, prior_cloud, nullptr, v, &seen);
     st.prior_pts = merged_cloud->size();
     appendCloud(merged_cloud, new_cloud, &T, v, &seen);

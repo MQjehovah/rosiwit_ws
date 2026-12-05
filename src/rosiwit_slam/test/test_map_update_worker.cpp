@@ -432,6 +432,13 @@ TEST(OverlayMaintainerLockFreeViews, ConcurrentWritesAndLockFreeReads)
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         w.flush();
+        // 读线程至少读过一次再停: 上面这段在机器空闲时只有十几毫秒, 读线程可能一次都没被调度到,
+        // reads==0 会让用例假红 (2026-12-06 全量并行时偶发)。最多等 5s, 读不到照样判失败。
+        const auto t_read = std::chrono::steady_clock::now();
+        while (reads.load() == 0 &&
+               std::chrono::steady_clock::now() - t_read < std::chrono::seconds(5)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
         stop.store(true);
         reader.join();
         EXPECT_GT(w.stats().done, 0u);
