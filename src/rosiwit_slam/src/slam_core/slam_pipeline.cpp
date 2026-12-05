@@ -898,6 +898,22 @@ void SlamPipeline::pushBackendTask(BackendTask task, const KeyFrame& kf) {
 
 // ==================== 建图管线 ====================
 
+void SlamPipeline::noteMappingOdometry(const PoseStamped& odom) {
+    // 前端状态物理上不可能 (速度超上限 / 非有限) -> 本会话锁存为发散。
+    // 现场教训 (14004361): 跟踪线程被打爆 -> IMU 断流 -> 末端速度 -1500 m/s, 位姿跑到 24 km 外,
+    // 保存时这段会话照样被并进了旧图。锁存后 finalizeExtendMapping 拒绝合并。
+    if (m_mapping_latch.feed(odom)) {
+        std::cerr << "[SlamPipeline] MAPPING DIVERGED: " << m_mapping_latch.describe()
+                  << " | 本会话的位姿/点云不可信, 不会并入旧图 (扩展建图保存将被拒绝)" << std::endl;
+    }
+}
+
+bool SlamPipeline::isMappingDiverged(std::string* why) const {
+    if (!m_mapping_latch.diverged()) return false;
+    if (why) *why = m_mapping_latch.describe();
+    return true;
+}
+
 bool SlamPipeline::handleMapping(const SyncPackage& pkg, SlamOutput& out) {
     if (!m_frontend) return false;
     // m_direct_imu: IMU 已在 onImu 里实时喂给前端 (LIVO), 这里不能再喂一遍.
@@ -908,6 +924,7 @@ bool SlamPipeline::handleMapping(const SyncPackage& pkg, SlamOutput& out) {
 
     PoseStamped odom;
     if (!m_frontend->getOdometry(odom)) return false;
+    noteMappingOdometry(odom);
 
     KeyFrame kf;
     if (m_frontend->getKeyFrame(kf)) {
@@ -1382,6 +1399,7 @@ bool SlamPipeline::resetForNewMapping(const std::string& config_path) {
     m_have_map_kf = false;
     m_last_map_kf = PoseStamped();
     m_kf_skip_log = 0;
+    m_mapping_latch.reset();   // 发散锁存是按会话算的
     //
     // 1) 停后端 worker: stopAsync() 只置停止并 detach, 不 join (后端可能正卡在 optimize).
     //    worker 只持有自己的 shared_ptr<IBackend/IMapManager/AnchorState>, 不会访问本对象,
@@ -1488,6 +1506,7 @@ bool SlamPipeline::beginExtendMapping(const MapData& prior, const GridInfo& prio
     m_have_map_kf = false;
     m_last_map_kf = PoseStamped();
     m_kf_skip_log = 0;
+    m_mapping_latch.reset();   // 新会话: 上一轮的发散不带到这一轮
     std::cout << "[SlamPipeline] extend mapping started: prior pts=" << prior_cloud->size()
               << " kfs=" << prior.keyframes.size() << " init=(" << init_pose.trans.x() << ", "
               << init_pose.trans.y() << ", " << std::atan2(init_pose.rot(1, 0), init_pose.rot(0, 0))
@@ -1497,6 +1516,21 @@ bool SlamPipeline::beginExtendMapping(const MapData& prior, const GridInfo& prio
 
 bool SlamPipeline::finalizeExtendMapping(MapMergeStats& out) {
     if (!m_extending.load() || !m_map_mgr) return false;
+
+    {   // 发散的会话不并入旧图 (2026-12-05): 旧图原样保留, 失败由调用方报给 App。
+        // 现场 (14004361): 跟踪线程被打爆 -> IMU 断流 -> 末端速度 -1500 m/s, 这段会话照样
+        // 被合并进了旧图并覆盖写盘。已成功合并过的 (重复保存) 不受影响。
+        const bool finalized = [this] {
+            std::lock_guard<std::mutex> lk(m_extend_mu);
+            return m_extend_finalized;
+        }();
+        std::string why;
+        if (!finalized && isMappingDiverged(&why)) {
+            std::cerr << "[SlamPipeline] extend map merge REFUSED: " << why
+                      << " | 本会话已发散, 不并入旧图 (旧图未被修改)" << std::endl;
+            return false;
+        }
+    }
 
     MapData prior;
     PoseStamped init;
@@ -1538,6 +1572,17 @@ bool SlamPipeline::finalizeExtendMapping(MapMergeStats& out) {
                 kf.pose.trans = m_anchor->anchor.rot * kf.pose.trans + m_anchor->anchor.trans;
                 kf.pose.rot = m_anchor->anchor.rot * kf.pose.rot;
             }
+        }
+    }
+    {   // 关键帧轨迹物理上走不出来 (时间窗内平均速度超限 / 非有限) 同样拒绝
+        std::vector<PoseStamped> traj;
+        traj.reserve(session_kfs.size());
+        for (const auto& kf : session_kfs) traj.push_back(kf.pose);
+        std::string why;
+        if (!trajectoryIsPlausible(traj, m_mapping_sanity, &why)) {
+            std::cerr << "[SlamPipeline] extend map merge REFUSED: " << why << " ("
+                      << traj.size() << " keyframes) | 不并入旧图 (旧图未被修改)" << std::endl;
+            return false;
         }
     }
     std::vector<Observation> session_obs;

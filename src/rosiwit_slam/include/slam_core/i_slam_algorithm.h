@@ -148,6 +148,9 @@ public:
     virtual bool finalizeExtendMapping(MapMergeStats& /*out*/) { return false; }
     /// 当前是否处于扩展建图会话中。
     virtual bool isExtending() const { return false; }
+    /// 建图会话是否已发散 (前端状态物理上不可能; 见 slam_core/mapping_sanity.h)。
+    /// 发散的会话**不允许并入旧图**; why (可空) 带回一句原因。
+    virtual bool isMappingDiverged(std::string* /*why*/ = nullptr) const { return false; }
     /// 有界等待后台线程退出 (进程退出前调用)。
     /// 后端的线程是"放弃(detach)"语义 —— 只持有 shared 状态, 对象析构安全, 但进程
     /// 退出时它们可能还在跑 (例如卡在一次 Ceres 优化里)。退出前给一个上限等一等,

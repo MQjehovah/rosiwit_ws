@@ -166,6 +166,12 @@ if(CATKIN_ENABLE_TESTING)
         endif()
     endforeach()
 
+    # 建图会话的物理合理性 (纯计算): 里程计发散锁存 + 关键帧轨迹判据
+    catkin_add_gtest(test_mapping_sanity ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_mapping_sanity.cpp)
+    if(TARGET test_mapping_sanity)
+        target_link_libraries(test_mapping_sanity rosiwit_slam_ros1_lib)
+    endif()
+
     catkin_add_gtest(test_realtime_grid test/test_realtime_grid.cpp)
     if(TARGET test_realtime_grid)
         target_link_libraries(test_realtime_grid rosiwit_slam_ros1_lib)

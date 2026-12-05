@@ -497,6 +497,26 @@ bool Ros1SlamInterface::doStopMap(
     // 旧: mapping_ptr_->saveMap(folderPath, "map") -> 等价于 saveMap("<dir>/map")
     const std::string base = xzMapBase(req.map_dir);
 
+    // 发散的会话不并入旧图 (2026-12-05)。
+    //   扩展建图: 拒绝合并, 旧图原样保留, 给 App 明确的错误。
+    //   普通新建图: 按约定"保存不得被质量门拦截", 照常保存, 只打 ERROR 让现场看得到。
+    //   现场 (14004361): 跟踪线程被打爆 -> 里程计发散 (末端速度 -1500 m/s) 的会话被合并进了旧图并覆盖写盘。
+    {
+        std::string why;
+        const bool diverged = engine_.isMappingDiverged(&why);
+        if (diverged && engine_.isExtending()) {
+            res.success = false;
+            res.error = "MAP_EXTEND_SESSION_DIVERGED";
+            ROS_ERROR_STREAM("[ros1_slam] /stop_map_operation: 扩展建图会话已发散, 拒绝并入旧图 "
+                             "(旧图未被修改): " << why);
+            return true;
+        }
+        if (diverged) {
+            ROS_ERROR_STREAM("[ros1_slam] /stop_map_operation: 本轮建图已发散, 这张地图不可信 "
+                             "(按约定不拦截保存): " << why);
+        }
+    }
+
     // 扩展建图: 先把本会话并入旧图 (点云/观测/关键帧)。之后的栅格质量门限、
     // xzmap 导出、pgm 生成看到的都是合并图; finalize 幂等, 重复存图不会二次合并。
     if (engine_.isExtending()) {

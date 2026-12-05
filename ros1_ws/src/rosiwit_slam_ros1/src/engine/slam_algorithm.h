@@ -199,6 +199,8 @@ public:
     bool finalizeExtendMap(rosiwit_slam::MapMergeStats& out);
     /// 当前核心是否处于扩展建图会话中。
     bool isExtending() const;
+    /// 本轮建图会话是否已发散 (前端状态物理上不可能)。发散的扩展会话不会被并入旧图。
+    bool isMappingDiverged(std::string* why = nullptr) const;
     /// 飞行记录仪手动落盘; 返回文件路径(空=无数据) —— /slam/dump_recorder 服务用
     std::string dumpFlightRecorder(const std::string& reason);
     bool getGridInfo(rosiwit_slam::GridInfo& out) const;

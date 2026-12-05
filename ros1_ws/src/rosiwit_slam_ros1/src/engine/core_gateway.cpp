@@ -378,6 +378,11 @@ bool SlamAlgorithm::isExtending() const {
     return algo_raw_ && algo_raw_->isExtending();
 }
 
+bool SlamAlgorithm::isMappingDiverged(std::string* why) const {
+    std::lock_guard<std::mutex> core_lk(core_mu_);
+    return algo_raw_ && algo_raw_->isMappingDiverged(why);
+}
+
 bool SlamAlgorithm::resetCore() {
     // 重建会替换核心内部对象: 必须与"装载地图/导出整图"互斥。
     // 200ms 拿不到就明确失败 (调用方是 ROS 服务线程, 不能在这里挂住 spinner)。

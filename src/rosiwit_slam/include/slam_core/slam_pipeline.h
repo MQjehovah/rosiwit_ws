@@ -18,6 +18,7 @@
 #include "slam_core/i_loop_closure.h"
 #include "slam_core/i_map_manager.h"
 #include "slam_core/i_localization.h"
+#include "slam_core/mapping_sanity.h"
 #include "algorithms/visual/visual_constraint_source.h"
 
 namespace rosiwit_slam {
@@ -144,6 +145,8 @@ public:
     /// 关键帧缓存给 exportMapData。幂等。
     bool finalizeExtendMapping(MapMergeStats& out) override;
     bool isExtending() const override { return m_extending.load(); }
+    /// 建图会话是否已发散 (2026-12-05)。发散的会话不会被并入旧图。
+    bool isMappingDiverged(std::string* why = nullptr) const override;
     bool saveGridMap(const std::string& pgm_path, const std::string& yaml_path, double resolution) override;
     bool dumpMapData(const std::string& dir) override;
     /// 与 saveGridMap 同一条生成路径 (逐帧观测 + 地面处理), 结果给实时 /map 用 (按值, 持锁版)。
@@ -193,6 +196,14 @@ public:
     std::atomic<int> m_kf_skip_log{0};        // 本轮会话内被发散门丢掉的关键帧计数 (日志用)
     std::atomic<int> m_backend_null_drop_n{0}; // pipeline 成员, 每次重建重新计数
     // (都用 atomic: 旧前端线程 abandon 后可能还有一帧在 handleMapping 里)
+
+    // 建图会话发散锁存 (2026-12-05, 见 slam_core/mapping_sanity.h): 前端估计速度超过物理上限
+    // (或状态非有限) 即锁存, 到下一次会话 (resetForNewMapping / beginExtendMapping) 才清。
+    // 现场教训: 跟踪线程被打爆 -> IMU 断流 -> 里程计发散, 保存时照样并进了旧图。
+    DivergenceLatch m_mapping_latch{5.0};
+    MappingSanityConfig m_mapping_sanity;
+    /// 每帧里程计过一遍发散锁存 (handleMapping 里调)。
+    void noteMappingOdometry(const PoseStamped& odom);
 
     ~SlamPipeline() override;
 
