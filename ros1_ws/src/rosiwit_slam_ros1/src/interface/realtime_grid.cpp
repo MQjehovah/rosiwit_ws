@@ -25,14 +25,14 @@ void RealtimeGrid::setGridSource(GridSource s) {
     m_grid_source_ = std::move(s);
 }
 
-void RealtimeGrid::start(double hz) {
+void RealtimeGrid::start(double hz, int nice) {
     if (m_thread_) return;   // 已经在跑
     const double rate = (hz > 0.0) ? hz : 1.0;
     const auto period = std::chrono::microseconds(
         static_cast<int64_t>(1e6 / rate));
     // PeriodicThread: sleep_until(next += period), 单次重算超时不会累积漂移
     m_thread_.reset(new rosiwit_common::PeriodicThread(
-        "rt_grid", period, [this] { runOnce(); }));
+        "rt_grid", period, [this] { runOnce(); }, nice));
 }
 
 void RealtimeGrid::stop() {
@@ -62,10 +62,10 @@ void RealtimeGrid::runOnce() {
     }
     if (!gsrc) return;
     try {
-        rosiwit_slam::GridInfo info;
-        // 直接取核心生成好的栅格 (与存 pgm 同一条路径, 有逐帧地面处理)
-        if (gsrc(info)) {
-            m_slot_.publish(std::make_shared<const rosiwit_slam::GridInfo>(std::move(info)));
+        std::shared_ptr<const rosiwit_slam::GridInfo> snap;
+        // 直接取核心生成好的栅格 (与存 pgm 同一条路径, 有逐帧地面处理); 快照原样转交, 不拷贝
+        if (gsrc(snap) && snap) {
+            m_slot_.publish(std::move(snap));
         }
     } catch (const std::exception& e) {
         ROS_WARN_STREAM_THROTTLE(5.0, "[realtime_grid] build failed: " << e.what());

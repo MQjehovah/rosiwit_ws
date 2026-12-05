@@ -7,7 +7,9 @@
 #include "slam_core/map_data.h"
 #include "slam_core/map_merge.h"
 #include "slam_core/i_localization.h"
+#include "slam_core/i_map_manager.h"
 #include <cstdint>
+#include <memory>
 
 namespace rosiwit_common { class IExecutor; }
 
@@ -63,6 +65,15 @@ public:
     /// 生成并返回 2D 占据栅格 (与 saveGridMap 内部**同一条路径**: 逐帧观测 + 地面处理)。
     /// 供实时 /map 使用, 保证"实时看到的"与"存下来的 pgm"一致。
     virtual bool getRealtimeGrid(double /*resolution*/, rosiwit_slam::GridInfo& /*out*/) { return false; }
+    /// 实时栅格的异步句柄 (2026-12-05)。调用方在**核心锁内**只做这一次调用 (O(1)),
+    /// 之后的 setGridTransform / requestRealtimeGrid / pollRealtimeGrid 都拿着返回的强引用
+    /// 在锁外做: 地图管理器在核心重建之后仍然存活, 不会读到被拆掉一半的对象。
+    /// 以前取实时栅格的整个过程都在调用方的核心锁里等栅格线程、再按值拷贝整张图 ——
+    /// 而跟踪线程每个 IMU 都要那把锁 (扩展建图一动车跟踪线程就停摆)。
+    /// session_to_map (可空): 出栅格前要施加的 会话系 -> 地图系 变换。没有地图管理器时返回空。
+    virtual std::shared_ptr<IMapManager> realtimeGridSource(Eigen::Affine3d* /*session_to_map*/) {
+        return nullptr;
+    }
     /// 按需触发一次全局重定位 (上层 /global_localization 调用)
     virtual void requestRelocalization() {}
     /// 运行时切换 2D 栅格生成策略 (GridMapFactory 注册名); 默认不支持

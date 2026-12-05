@@ -162,7 +162,7 @@ Ros1SlamInterface::Ros1SlamInterface(ros::NodeHandle& nh, ros::NodeHandle& pnh,
     }
     // **实时 /map 走核心的 generateGridMap 路径** (逐帧观测 + 地面处理), 与存 pgm 完全一致。
     // 之前是自己拿合并后的全局点云 gen->build(), 没有地面处理 -> 实时图有地面噪点而 pgm 干净。
-    realtime_grid_.setGridSource([this](rosiwit_slam::GridInfo& out) {
+    realtime_grid_.setGridSource([this](std::shared_ptr<const rosiwit_slam::GridInfo>& out) {
         if (slam_mode_ != SlamMode::MAPPING) return false;   // 非建图模式没必要算
         // 没人订阅 /map 时不做全量栅格重建: ray casting 是 O(点数) 的重活,
         // 0.05/0.3 反复重建都会挤占后端线程. 最终 0.05 图由 save_grid_map 服务生成.
@@ -172,7 +172,8 @@ Ros1SlamInterface::Ros1SlamInterface(ros::NodeHandle& nh, ros::NodeHandle& pnh,
     // 重算频率与发布频率一致 (旧实现是"发布前若变了就重算")
     realtime_grid_.start(static_cast<double>(engine_.rtGridPublishHz() > 0
                                                  ? engine_.rtGridPublishHz()
-                                                 : 1));
+                                                 : 1),
+                         rosiwit_common::kNiceHeavyBackground);   // 2026-12-05: 重活档 (它取栅格时曾占住跟踪线程的锁)
 }
 
 Ros1SlamInterface::~Ros1SlamInterface() {

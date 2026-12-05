@@ -56,32 +56,50 @@ void SlamAlgorithm::logInputStats() {
     // 以前每 1000 帧才打一条累计值, 关停后丢帧(rejected_closed)完全不可见。
     // 2026-11 修正: imu/lidar 入队数曾是**累计值**(排查 bag 时 200Hz IMU 显示
     // "imu+20373/s" 误导过判断), 改为与其他字段一致的增量。
-    static auto last_log = std::chrono::steady_clock::now();
-    static rosiwit_common::ChannelStats prev;
-    static unsigned long prev_imu_in = 0, prev_lidar_in = 0;
+    // 只在跟踪线程 (frontendLoop) 上调用。
     const auto now = std::chrono::steady_clock::now();
-    if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_log).count() < 1000) {
+    if (std::chrono::duration_cast<std::chrono::milliseconds>(now - fe_last_log_).count() < 1000) {
         return;
     }
-    last_log = now;
+    fe_last_log_ = now;
     const auto st = input_.stats();
     const unsigned long imu_in = input_imu_in_.load();
     const unsigned long lidar_in = input_lidar_in_.load();
+    const unsigned long d_oldest = static_cast<unsigned long>(st.dropped_oldest - fe_prev_stats_.dropped_oldest);
+    const unsigned long d_newest = static_cast<unsigned long>(st.dropped_newest - fe_prev_stats_.dropped_newest);
+    const unsigned long d_cleared = static_cast<unsigned long>(st.cleared - fe_prev_stats_.cleared);
+    const unsigned long d_rejected = static_cast<unsigned long>(st.rejected_closed - fe_prev_stats_.rejected_closed);
     ROS_INFO("[slam_algo] input 1s: imu+%lu lidar+%lu | dropped_oldest+%lu dropped_newest+%lu "
              "cleared+%lu rejected+%lu | pending=%zu peak=%zu",
-             imu_in - prev_imu_in, lidar_in - prev_lidar_in,
-             static_cast<unsigned long>(st.dropped_oldest - prev.dropped_oldest),
-             static_cast<unsigned long>(st.dropped_newest - prev.dropped_newest),
-             static_cast<unsigned long>(st.cleared - prev.cleared),
-             static_cast<unsigned long>(st.rejected_closed - prev.rejected_closed),
-             input_.size(), st.peak);
-    prev = st;
-    prev_imu_in = imu_in;
-    prev_lidar_in = lidar_in;
+             static_cast<unsigned long>(imu_in - fe_prev_imu_in_),
+             static_cast<unsigned long>(lidar_in - fe_prev_lidar_in_),
+             d_oldest, d_newest, d_cleared, d_rejected, input_.size(), st.peak);
+
+    // 跟踪线程健康度 (2026-12-05): 每秒结算一次。丢了帧、或积压到了容量的 1/4, 就是
+    // 跟踪线程被打爆 (里程计马上要发散) —— 打 WARN, 并带上时间去向:
+    //   core_lock_wait 大 -> 别的线程占着核心锁 (锁的问题); busy 远大于 cpu -> 抢不到 CPU (调度的问题)。
+    // 切模式时主动 clear 掉的帧不算。恢复后打一行 INFO。
+    const TrackingWindow w = fe_meter_.take(input_.size(), d_oldest + d_newest, d_cleared);
+    const bool overloaded = trackingOverloaded(w, kInputCapacity);
+    const bool first = !fe_overloaded_;
+    const bool due = std::chrono::duration_cast<std::chrono::seconds>(now - fe_last_alarm_).count() >= 5;
+    if (overloaded && (first || due)) {
+        fe_last_alarm_ = now;
+        ROS_WARN_STREAM("[slam_algo] TRACKING OVERLOADED (跟踪线程被打爆): "
+                        << describeTracking(w, kInputCapacity));
+    } else if (!overloaded && fe_overloaded_) {
+        ROS_INFO_STREAM("[slam_algo] tracking recovered: " << describeTracking(w, kInputCapacity));
+    }
+    fe_overloaded_ = overloaded;
+
+    fe_prev_stats_ = st;
+    fe_prev_imu_in_ = imu_in;
+    fe_prev_lidar_in_ = lidar_in;
 }
 
-void SlamAlgorithm::processImu(const sensor_msgs::Imu::ConstPtr& msg) {
-    std::lock_guard<std::mutex> core_lk(core_mu_);
+// 调用方 (frontendLoop) 已持 core_mu_: 跟踪线程对核心的访问整段只拿一次锁, 中间不放手,
+// 别的线程也就没机会在"喂了一半 IMU"的时候插进来把锁抢走。
+void SlamAlgorithm::processImuLocked(const sensor_msgs::Imu::ConstPtr& msg) {
     if (online_calib_enabled_) {
         std::lock_guard<std::mutex> lk(calib_mutex_);
         online_time_calib_.addImu(msg->header.stamp.toSec(), msg->angular_velocity.z);
@@ -138,8 +156,8 @@ void SlamAlgorithm::processImu(const sensor_msgs::Imu::ConstPtr& msg) {
     if (algo_) algo_->onImu(s);
 }
 
-void SlamAlgorithm::processLidar(const sensor_msgs::PointCloud2::ConstPtr& msg) {
-    std::lock_guard<std::mutex> core_lk(core_mu_);
+// 调用方 (frontendLoop) 已持 core_mu_
+void SlamAlgorithm::processLidarLocked(const sensor_msgs::PointCloud2::ConstPtr& msg) {
     if (!algo_) return;
 
     // FREE/idle 不跑算法，也不做昂贵的 PointCloud2 -> PCL 转换。

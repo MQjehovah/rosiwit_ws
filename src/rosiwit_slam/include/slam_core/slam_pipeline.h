@@ -146,8 +146,10 @@ public:
     bool isExtending() const override { return m_extending.load(); }
     bool saveGridMap(const std::string& pgm_path, const std::string& yaml_path, double resolution) override;
     bool dumpMapData(const std::string& dir) override;
-    /// 与 saveGridMap 同一条生成路径 (逐帧观测 + 地面处理), 结果给实时 /map 用。
+    /// 与 saveGridMap 同一条生成路径 (逐帧观测 + 地面处理), 结果给实时 /map 用 (按值, 持锁版)。
     bool getRealtimeGrid(double resolution, rosiwit_slam::GridInfo& out) override;
+    /// 实时 /map 的无锁版入口: 给出地图管理器的强引用与坐标变换, 等待/取快照由调用方在核心锁外做。
+    std::shared_ptr<IMapManager> realtimeGridSource(Eigen::Affine3d* session_to_map) override;
     /// 按需触发一次全局重定位 (转发给定位流水线)
     void requestRelocalization() override;
     void setExecutor(rosiwit_common::IExecutor* ex) override;

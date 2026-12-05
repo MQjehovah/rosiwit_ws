@@ -34,6 +34,7 @@ inline void createDirectoriesPortable(const std::string& path) {
 
 #include "slam_core/voxel_downsample.h"
 #include "slam_core/grid_merge.h"
+#include "rosiwit_common/thread.hpp"
 #include <unordered_set>
 #include <pcl/io/pcd_io.h>
 #include <pcl/filters/voxel_grid.h>
@@ -902,8 +903,14 @@ static void cropToKnown(rosiwit_slam::GridInfo& g, int margin) {
 }
 
 void PcdMapManager::setGridTransform(const Eigen::Affine3d& T) {
-    std::lock_guard<std::mutex> lock(m_mutex_);
+    // 独立小锁 (2026-12-05): 不和 addSubMap / 旧图栅格争 m_mutex_。
+    std::lock_guard<std::mutex> lock(m_grid_T_mu_);
     m_grid_T_ = T;
+}
+
+Eigen::Affine3d PcdMapManager::gridTransform() const {
+    std::lock_guard<std::mutex> lock(m_grid_T_mu_);
+    return m_grid_T_;
 }
 
 // 锁外构建 (只用快照数据): T 非单位时把会话观测变换到地图系, 再 ray cast + 后处理 + 旧图联合 + 裁剪。
@@ -954,10 +961,10 @@ bool PcdMapManager::buildFinalGridLike(double resolution, GridInfo& out) {
     GridPostConfig post;
     std::string gen_name;
     double save_voxel = 0.3;
-    Eigen::Affine3d T;
-    GridInfo prior;
+    std::shared_ptr<const GridInfo> prior;
     bool has_prior = false;
     {
+        // 地图锁只在这里短暂持有 (拷观测列表 = 一堆 shared_ptr; 旧图栅格是共享快照, 不拷贝)
         std::lock_guard<std::mutex> lock(m_mutex_);
         if (!global_map_ || global_map_->empty()) return false;
         observations = observations_;
@@ -965,13 +972,14 @@ bool PcdMapManager::buildFinalGridLike(double resolution, GridInfo& out) {
         post = grid_post_cfg_;
         gen_name = grid_gen_name_;
         save_voxel = save_voxel_;
-        T = m_grid_T_;
         has_prior = m_has_prior_grid_;
         prior = m_prior_grid_;
     }
+    const Eigen::Affine3d T = gridTransform();
     cfg.resolution = resolution;
     cfg.point_spacing = save_voxel;
-    return buildGridLockedFree(observations, cfg, post, gen_name, save_voxel, T, prior, has_prior, out);
+    return buildGridLockedFree(observations, cfg, post, gen_name, save_voxel, T,
+                               prior ? *prior : GridInfo(), has_prior, out);
 }
 
 bool PcdMapManager::requestRealtimeGrid(double resolution) {
@@ -986,14 +994,17 @@ bool PcdMapManager::requestRealtimeGrid(double resolution) {
     return true;
 }
 
-bool PcdMapManager::pollRealtimeGrid(GridInfo& out) {
+bool PcdMapManager::pollRealtimeGrid(std::shared_ptr<const GridInfo>& out) {
     std::lock_guard<std::mutex> lk(m_grid_mu);
     if (!m_grid_result) return false;
-    out = *m_grid_result;
+    out = m_grid_result;   // 共享不可变快照: 只拷指针
     return true;
 }
 
 void PcdMapManager::gridWorker() {
+    // 重活线程: 认得出名字、排在跟踪线程后面 (2026-12-05)
+    rosiwit_common::setCurrentThreadName("slam_grid");
+    rosiwit_common::setCurrentThreadNice(rosiwit_common::kNiceHeavyBackground);
     for (;;) {
         double res = 0.05;
         {
@@ -1008,12 +1019,13 @@ void PcdMapManager::gridWorker() {
         GridPostConfig post;
         std::string gen_name;
         double save_voxel = 0.3;
-        Eigen::Affine3d T;
-        GridInfo prior;
+        std::shared_ptr<const GridInfo> prior;
         bool has_prior = false;
         uint64_t revision = 0;
         {
-            // 核心锁只在这里短暂持有 (拷观测列表 = 一堆 shared_ptr)
+            // 地图锁只在这里短暂持有 (拷观测列表 = 一堆 shared_ptr)。
+            // 2026-12-05 以前这里还按值拷贝旧图栅格: 扩展建图 = 在地图锁里拷 67 MB,
+            // 关键帧入图 (addSubMap) 与取栅格变换的线程全被它挡住。
             std::lock_guard<std::mutex> lock(m_mutex_);
             if (!global_map_ || global_map_->empty()) continue;
             observations = observations_;
@@ -1022,10 +1034,10 @@ void PcdMapManager::gridWorker() {
             post = grid_post_cfg_;
             gen_name = grid_gen_name_;
             save_voxel = save_voxel_;
-            T = m_grid_T_;
             has_prior = m_has_prior_grid_;
             prior = m_prior_grid_;
         }
+        const Eigen::Affine3d T = gridTransform();
         cfg.resolution = res;
         cfg.point_spacing = save_voxel;
 
@@ -1059,7 +1071,8 @@ void PcdMapManager::gridWorker() {
         }
 
         GridInfo info;
-        if (!buildGridLockedFree(sel, cfg, post, gen_name, save_voxel, T, prior, has_prior, info))
+        if (!buildGridLockedFree(sel, cfg, post, gen_name, save_voxel, T,
+                                 prior ? *prior : GridInfo(), has_prior, info))
             continue;
         std::shared_ptr<const GridInfo> done;
         if (windowed) {
@@ -1076,7 +1089,9 @@ void PcdMapManager::gridWorker() {
 }
 
 // 把局部重建结果整块并进常驻整图 (bbox 自动扩, 本次没覆盖到的格子保留旧值)。
-// 返回整图快照 (拷贝, 调用方拿到的不会在下一轮被改写)。
+// 返回整图快照。2026-12-05 写时复制: 快照就是常驻整图本身 (共享, 不拷贝);
+// 下一轮要改它而上一轮的快照还有人拿着时, 先复制一份再改 —— 交出去的永远不可变。
+//   以前每轮都 make_shared 拷一份整图: 扩展建图 = 每秒在 m_grid_mu 里拷 67 MB。
 std::shared_ptr<const GridInfo> PcdMapManager::mergeRealtimeWindow(
     const GridInfo& local, const Eigen::Vector3d& center, double R) {
     (void)center; (void)R;   // 窗口只用来选观测; 选中的观测能看到的范围整块并入
@@ -1084,10 +1099,16 @@ std::shared_ptr<const GridInfo> PcdMapManager::mergeRealtimeWindow(
     const double res = local.resolution;
     if (!m_rt_full || std::abs(m_rt_full->resolution - res) > 1e-9 || m_rt_full->data.empty()) {
         m_rt_full = std::make_shared<GridInfo>(local);   // 首帧: 整个局部结果作为底图
-        return std::make_shared<const GridInfo>(*m_rt_full);
+        return m_rt_full;
+    }
+    // 写时复制: 常驻整图可能就是上一轮交付出去的快照。引用里除了自己 (m_rt_full) 和结果槽
+    // (m_grid_result, 上一轮交付的是同一个对象) 还有别人 -> 外面有读者还拿着它, 先复制再改。
+    const long self_refs = (m_grid_result.get() == m_rt_full.get()) ? 2 : 1;
+    if (static_cast<long>(m_rt_full.use_count()) > self_refs) {
+        m_rt_full = std::make_shared<GridInfo>(*m_rt_full);
     }
     GridInfo& full = *m_rt_full;
-    if (local.data.empty()) return std::make_shared<const GridInfo>(full);
+    if (local.data.empty()) return m_rt_full;
     // 整图需要覆盖的世界范围 = 旧整图 ∪ 本次局部结果
     const double lx0 = local.origin_x, ly0 = local.origin_y;
     const double lx1 = lx0 + local.width * res, ly1 = ly0 + local.height * res;
@@ -1132,7 +1153,7 @@ std::shared_ptr<const GridInfo> PcdMapManager::mergeRealtimeWindow(
                 local.data[static_cast<size_t>(y) * local.width + x];
         }
     }
-    return std::make_shared<const GridInfo>(full);
+    return m_rt_full;
 }
 
 void PcdMapManager::resetRealtimeGridCache() {
@@ -1215,8 +1236,10 @@ bool PcdMapManager::setPriorGrid(const GridInfo& grid) {
         return false;
     }
     {
+        // 锁内只做一次整图拷贝 (交给地图的那一份从此不可变); 之后出栅格取它都是 O(1)
+        auto snap = std::make_shared<const GridInfo>(grid);
         std::lock_guard<std::mutex> lock(m_mutex_);
-        m_prior_grid_ = grid;
+        m_prior_grid_ = std::move(snap);
         m_has_prior_grid_ = true;
         m_grid_w = 0;   // 栅格缓存作废 (下次重建会叠上旧图)
         m_grid_h = 0;
@@ -1228,15 +1251,15 @@ bool PcdMapManager::setPriorGrid(const GridInfo& grid) {
 }
 
 void PcdMapManager::overlayPriorGrid(GridInfo& info) {
-    GridInfo prior;
+    std::shared_ptr<const GridInfo> prior;
     {
         std::lock_guard<std::mutex> lock(m_mutex_);
-        if (!m_has_prior_grid_ || m_prior_grid_.data.empty()) return;
-        prior = m_prior_grid_;
+        if (!m_has_prior_grid_ || !m_prior_grid_ || m_prior_grid_->data.empty()) return;
+        prior = m_prior_grid_;   // 共享快照: 锁内不拷贝, 旧图栅格本身不会被改写
     }
     // unionGrid: 画布先扩到 旧图 ∪ 本会话 的世界范围, 再把旧图补到 unknown 格上。
     // 只 overlay 不扩画布会把存出来的图缩成"新扫区域"大小 (实机 2026-12-01).
-    const size_t copied = rosiwit_slam::unionGrid(info, prior);
+    const size_t copied = rosiwit_slam::unionGrid(info, *prior);
     if (copied) {
         std::cout << "[PcdMapManager] prior grid merged: " << copied << " cells (" << info.width
                   << "x" << info.height << ")" << std::endl;

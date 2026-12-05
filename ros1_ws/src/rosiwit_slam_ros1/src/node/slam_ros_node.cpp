@@ -20,7 +20,9 @@ std::vector<rosiwit_common::LaneSpec> makeLanes(ros::NodeHandle & pnh)
     // 只保留一条"线程池": 装的是业务相关性小 / 可丢帧的活
     // (点云转换、栅格渲染、2D 匹配、在线标定)。
     // 串行的管理操作 (载图/切模式/存图) 不在这里, 它们在 ControlLoop 上顺序执行。
-    {"pool", pool_threads, 16, rosiwit_common::LaneOverflow::kReject},
+    {"pool", pool_threads, 16, rosiwit_common::LaneOverflow::kReject,
+     // 2026-12-05: 池线程降为后台档 —— 整机过载时它们不能和跟踪线程 (LIO) 平权抢 CPU
+     rosiwit_common::kNiceBackground},
   };
 }
 

@@ -295,14 +295,32 @@ bool SlamAlgorithm::getCoreGlobalMap(PointVec& out) {
     return algo_raw_ && algo_raw_->getGlobalMap(out);
 }
 
-bool SlamAlgorithm::getRealtimeGrid(double resolution, GridInfo& out) {
-    // 建栅格是"整图结构读" (秒级): 用 core_excl_mu_ 的 try_lock, 重建/存图期间直接跳过
-    // 本周期, 既不会读到被 resetCore 换掉的实例, 也不会把输入热路径堵住几秒。
-    std::unique_lock<std::timed_mutex> excl(core_excl_mu_, std::try_to_lock);
-    if (!excl.owns_lock()) { return false; }
-    std::lock_guard<std::mutex> core_lk(core_mu_);
-    if (!algo_raw_) return false;
-    return algo_raw_->getRealtimeGrid(resolution, out);
+bool SlamAlgorithm::getRealtimeGrid(double resolution, std::shared_ptr<const GridInfo>& out) {
+    // 2026-12-05 重写 (14004361 现场: 扩展建图一动车里程计发散)。
+    // 以前: try_lock(core_excl_mu_) + lock(core_mu_) 把**整个过程**包住 ——
+    //   里面要等栅格线程放锁 (mergeRealtimeWindow 持 m_grid_mu 拷整图)、再按值拷贝整张图
+    //   (扩展建图 = 整张旧图 67 MB)。跟踪线程 (slam_fe) 每个 IMU 都要 core_mu_,
+    //   于是每秒被这条线程锁住几百毫秒 -> 输入队列打满、IMU 成百地丢 (实测每秒只处理 28 个)。
+    //   mode_switch(0) 里的 resetCore 只等 core_excl_mu_ 200ms, 也在这里失败过。
+    // 现在: 核心锁内只取一个强引用句柄 (O(1)); 设变换 / 投请求 / 等结果全在锁外。
+    //   句柄让地图管理器在核心重建之后仍存活; 重建过就按代号丢弃这一张 (旧会话的图, 不发)。
+    std::shared_ptr<rosiwit_slam::IMapManager> mm;
+    Eigen::Affine3d session_to_map = Eigen::Affine3d::Identity();
+    uint64_t generation = 0;
+    {
+        std::lock_guard<std::mutex> core_lk(core_mu_);
+        if (!algo_raw_) return false;
+        generation = core_generation_.load();
+        mm = algo_raw_->realtimeGridSource(&session_to_map);
+    }
+    if (!mm) return false;
+    mm->setGridTransform(session_to_map);
+    mm->requestRealtimeGrid(resolution);
+    std::shared_ptr<const GridInfo> snap;
+    if (!mm->pollRealtimeGrid(snap)) return false;
+    if (generation != core_generation_.load()) return false;
+    out = std::move(snap);
+    return true;
 }
 
 bool SlamAlgorithm::getPoseCov(PoseStamped& out, Eigen::Matrix<double, 6, 6>& cov) const {

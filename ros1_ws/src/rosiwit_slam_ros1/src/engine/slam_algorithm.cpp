@@ -120,22 +120,44 @@ void SlamAlgorithm::shutdown()
 
 void SlamAlgorithm::frontendLoop(rosiwit_common::CancelToken token)
 {
+    // ★跟踪线程优先 (2026-12-05)。这条线程是唯一消费 IMU/雷达帧的线程 (激光-惯性里程计在这里跑):
+    //   它被打爆 = 丢 IMU = 里程计发散 (14004361 实测: 扩展建图一动车每秒只处理 28 个 IMU)。
+    //   整机过载时它必须排在后台线程前面:
+    //     - 尽量 nice(-5): 需要 CAP_SYS_NICE, 设不上就保持 0 (不算错误);
+    //     - 后台线程 (栅格重建 / 发布 / 后端) 各自降了优先级 (kNiceBackground / kNiceHeavyBackground)。
+    //   不碰 SCHED_FIFO/RR (系统级实时优先级让整机硬重启过, 见部署手册 §4.1)。
+    //   结果**必须打日志**: 优先级没生效时要看得出来。
+    const int fe_nice = rosiwit_common::setCurrentThreadNice(rosiwit_common::kNiceTracking);
+    std::cout << "[slam_algo] tracking thread (slam_fe) nice=" << fe_nice
+              << (fe_nice <= rosiwit_common::kNiceTracking
+                      ? "" : " (wanted -5: no CAP_SYS_NICE; background threads are lowered instead)")
+              << std::endl;
     while (!token.cancelled()) {
         auto item = input_.pop_for(std::chrono::milliseconds(10));
         if (!item.has_value()) {
             if (input_.closed()) { break; }
             continue;
         }
-        if (item->kind == InputKind::IMU) {
-            processImu(item->imu);
-        } else {
-            processLidar(item->lidar);
-        }
-        // 建图前端: 有活就推进 (原来在 50Hz 定时器里做的事, 现在跟着帧走)
+        // 一帧只拿一次 core_mu_, 从头持到尾 (喂帧 + 推进流水线)。
+        // 等锁时间 / 处理时间记进健康度: 打爆告警靠这两个数区分"别人占着锁"和"自己慢"。
+        using Ms = std::chrono::duration<double, std::milli>;
+        const auto t_lock = TrackingMeter::Clock::now();
         {
             std::lock_guard<std::mutex> lk(core_mu_);
+            const auto t_run = TrackingMeter::Clock::now();
+            fe_meter_.addWait(Ms(t_run - t_lock).count());
+            if (item->kind == InputKind::IMU) {
+                processImuLocked(item->imu);
+                fe_meter_.addImu();
+            } else {
+                processLidarLocked(item->lidar);
+                fe_meter_.addLidar();
+            }
+            // 建图前端: 有活就推进 (原来在 50Hz 定时器里做的事, 现在跟着帧走)
             if (base_) { while (base_->tryPopAndProcess()) {} }
+            fe_meter_.addBusy(Ms(TrackingMeter::Clock::now() - t_run).count());
         }
+        fe_meter_.noteQueueSize(input_.size());
         logInputStats();
     }
 }

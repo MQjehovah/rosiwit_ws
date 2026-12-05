@@ -18,6 +18,7 @@
 #include <sensor_msgs/PointCloud2.h>
 
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <condition_variable>
 #include <deque>
@@ -33,6 +34,7 @@
 #include <tf2_ros/transform_listener.h>
 
 #include "frame_utils.h"
+#include "tracking_health.h"
 #include "slam_core/i_slam_algorithm.h"
 #include "slam_core/slam_base.h"
 #include "slam_core/slam_types.h"
@@ -116,8 +118,10 @@ public:
     /// 同上, 直接写进调用方复用的 CloudType (省整图中转拷贝)。
     bool getGlobalMap(rosiwit_slam::CloudType& out) const;
     bool getCoreGlobalMap(rosiwit_slam::PointVec& out);
-    /// 实时栅格: 走核心 generateGridMap (逐帧观测 + 地面处理), 与存 pgm 同一条路径。
-    bool getRealtimeGrid(double resolution, rosiwit_slam::GridInfo& out);
+    /// 实时栅格 (给实时 /map): 走核心 generateGridMap 路径 (逐帧观测 + 地面处理), 与存 pgm 同一条路径。
+    /// 交出的是共享的不可变快照 (不拷贝整图)。**核心锁内只取句柄**, 等栅格线程 / 取快照都在锁外:
+    /// 跟踪线程每个 IMU 都要那把锁, 以前整个过程都在锁里 (2026-12-05, 见 core_gateway.cpp)。
+    bool getRealtimeGrid(double resolution, std::shared_ptr<const rosiwit_slam::GridInfo>& out);
     /// **唯一的初始位姿入口** (/initialpose 话题与 /switch_map、/relocation 服务都走这里)。
     /// 负责: ① insane 值归零(可选) ② z 归零(可选, 旧实现的 /switch_map 约定)
     ///       ③ 车身(base_link) -> 雷达 的安装变换换算 ④ setInitPose。
@@ -324,12 +328,12 @@ private:
     void voCB(const nav_msgs::Odometry::ConstPtr& msg);
     void absoluteCB(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg);
     void onOutput(const rosiwit_slam::SlamOutput& out);
-    /// 真正的帧处理 (只在 FrontEnd 线程上跑)
-    void processImu(const sensor_msgs::Imu::ConstPtr& msg);
+    /// 真正的帧处理 (只在跟踪线程 frontendLoop 上跑; **调用方已持 core_mu_**)
+    void processImuLocked(const sensor_msgs::Imu::ConstPtr& msg);
     unsigned long gyro_spike_dropped_ = 0;   // 陀螺尖峰丢弃计数
     unsigned long imu_acc_dropped_ = 0;      // 加速度异常 (尖峰/掉零) 丢弃计数
-    void processLidar(const sensor_msgs::PointCloud2::ConstPtr& msg);
-    /// FrontEnd: 唯一消费帧的线程 (运动先验 + 匹配 + 建图前端)
+    void processLidarLocked(const sensor_msgs::PointCloud2::ConstPtr& msg);
+    /// 跟踪线程: 唯一消费帧的线程 (激光-惯性里程计在这里跑)。整机过载时它必须排在后台线程前面。
     void frontendLoop(rosiwit_common::CancelToken token);
 
     // 传感器输入队列: ROS 回调只入队, 重处理在独立线程串行执行。
@@ -386,6 +390,16 @@ private:
     std::atomic<uint64_t> input_lidar_in_{0};
     std::atomic<uint64_t> input_imu_done_{0};
     std::atomic<uint64_t> input_lidar_done_{0};
+
+    // 跟踪线程健康度 (2026-12-05): 一秒窗口的 丢帧/积压/等锁/处理/CPU, 打爆了打 WARN。
+    // 只在跟踪线程 (frontendLoop -> logInputStats) 里读写。
+    TrackingMeter fe_meter_;
+    rosiwit_common::ChannelStats fe_prev_stats_;
+    uint64_t fe_prev_imu_in_ = 0;
+    uint64_t fe_prev_lidar_in_ = 0;
+    bool fe_overloaded_ = false;
+    std::chrono::steady_clock::time_point fe_last_log_{};
+    std::chrono::steady_clock::time_point fe_last_alarm_{};
 
     mutable std::mutex out_mutex_;
     rosiwit_slam::SlamOutput latest_;

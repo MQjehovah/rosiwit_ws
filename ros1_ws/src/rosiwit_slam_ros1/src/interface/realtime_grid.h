@@ -36,10 +36,12 @@ public:
 
     /// 改为直接取**已经生成好的栅格** (走核心 generateGridMap): 与存 pgm 完全同一条路径,
     /// 因此实时 /map 不会有地面噪点。设置后 setSource 的点云路径不再使用。
-    using GridSource = std::function<bool(rosiwit_slam::GridInfo&)>;
+    /// 2026-12-05: 交出来的是共享的不可变快照 (不再按值出图): 扩展建图的整图是 67 MB。
+    using GridSource = std::function<bool(std::shared_ptr<const rosiwit_slam::GridInfo>&)>;
     void setGridSource(GridSource s);
 
-    void start(double hz);  // hz <= 0 时按 1.0 处理; 重复调用无副作用
+    // hz <= 0 时按 1.0 处理; 重复调用无副作用。nice: 线程优先级 (0 = 不碰, 见 rosiwit_common::kNice*)
+    void start(double hz, int nice = 0);
     void stop();            // 幂等; 析构时自动调用
 
     /// 有结果就拷到 out 并返回 true; 从没算出过返回 false

@@ -36,8 +36,10 @@ public:
     virtual bool buildFinalGridLike(double /*resolution*/, GridInfo& /*out*/) { return false; }
     virtual void unlockForMapping() {}
     virtual bool requestRealtimeGrid(double /*resolution*/) { return false; }
-    virtual bool pollRealtimeGrid(GridInfo& /*out*/) { return false; }
-    /// 扩展建图: 会话系 -> 地图系 的变换 (出栅格前应用)
+    /// 取最近一次完成的栅格。按共享指针交付**不可变快照** (O(1), 不拷贝整图):
+    /// 调用方拿到的对象在后续重建中不会被改写, 出锁后仍可安全使用。
+    virtual bool pollRealtimeGrid(std::shared_ptr<const GridInfo>& /*out*/) { return false; }
+    /// 扩展建图: 会话系 -> 地图系 的变换 (出栅格前应用)。不与其他地图操作争锁。
     virtual void setGridTransform(const Eigen::Affine3d& /*T*/) {}
     /// 扩展建图: 会话系 -> 地图系 的变换 (出栅格前应用, 否则栅格与 scan/位姿对不上)
     virtual GridInfo getGridInfo() const { return {}; }

@@ -56,7 +56,9 @@ public:
     ///   之前 getRealtimeGrid 在 core_mu_ 内同步跑全量 ray cast (ARM 上 200~250ms, 每秒一次),
     ///   前端处理与此互斥 -> 位姿输出按秒卡顿。
     bool requestRealtimeGrid(double resolution);
-    bool pollRealtimeGrid(GridInfo& out);
+    /// 取最近一次完成的图: 共享的不可变快照 (2026-12-05 之前是整图按值拷贝 —— 扩展建图时
+    /// 就是每秒拷一遍整张旧图 67 MB, 而且调用方是在跟踪线程的锁里调的)。
+    bool pollRealtimeGrid(std::shared_ptr<const GridInfo>& out);
     void setGridTransform(const Eigen::Affine3d& T) override;
     /// 把一张已有点云灌进累加器 (载图 / 扩展建图的旧图部分)
     bool saveGridMap(const std::string& pgm_path, const std::string& yaml_path,
@@ -95,7 +97,9 @@ private:
     // 扩展建图: 旧图 2D 栅格。射线证据只有本会话的帧, 出栅格时先用新结果,
     // 新图 unknown 的格子用旧图补 (否则旧区域的 free space 会变成 unknown,
     // nav 把 unknown 当障碍, 扩完图旧区域就走不了了)。
-    GridInfo m_prior_grid_;
+    // 不可变快照 (2026-12-05): 以前是按值成员, 每次出栅格都要在地图锁里拷一遍整张旧图
+    // (实测 67 MB); 现在换图只换指针, 拷贝 O(1)。
+    std::shared_ptr<const GridInfo> m_prior_grid_;
     bool m_has_prior_grid_ = false;
     /// 把旧图栅格叠到 info 上 (只填空 unknown 格)。
     void overlayPriorGrid(GridInfo& info);
@@ -161,7 +165,12 @@ private:
                                                         const Eigen::Vector3d& center, double R);
     void resetRealtimeGridCache();             // 换图/载图/扩展合并后清常驻整图
     GridPostConfig grid_post_cfg_;      // 最终 PGM 的 2D 后处理管道
-    Eigen::Affine3d m_grid_T_ = Eigen::Affine3d::Identity();   // 会话系 -> 地图系 (扩展建图, finalize 后置回单位)
+    // 会话系 -> 地图系 (扩展建图, finalize 后置回单位)。
+    // 2026-12-05: 独立小锁。以前和 global_map_/submaps_ 共用 m_mutex_, 而取实时栅格的线程
+    // 是**拿着跟踪线程的锁**来设它的 —— 关键帧入图 (addSubMap) 一起, 跟踪线程就停摆。
+    mutable std::mutex m_grid_T_mu_;
+    Eigen::Affine3d m_grid_T_ = Eigen::Affine3d::Identity();
+    Eigen::Affine3d gridTransform() const;
     GridPostConfig grid_realtime_post_cfg_;
     std::vector<Observation> observations_;   // 逐帧观测(原点+世界系扫描), 供射线类策略使用
     // 观测帧无界增长: 每个关键帧一份世界系点云, 长时建图会线性吃内存 (每个点 48B)。

@@ -58,6 +58,7 @@ void BackendWorker::start() {
     auto self = shared_from_this();
     // 存活计数: stopAsync() 是 abandon 语义, 进程退出前要靠它做有界等待 (I6)
     auto inflight = &m_inflight;
+    // 2026-12-05: 两条都是后台线程, 降优先级 —— 优化/入图/回环检测都不能和跟踪线程 (LIO) 平权
     m_thread.reset(new rosiwit_common::Thread("slam_be",
         [self, inflight](rosiwit_common::CancelToken token) {
             ++(*inflight);
@@ -66,7 +67,7 @@ void BackendWorker::start() {
                 ~Dec() { --(*p); }
             } dec{inflight};
             self->run(token);
-        }));
+        }, rosiwit_common::kNiceBackground));
     m_loop_thread.reset(new rosiwit_common::Thread("slam_be_loop",
         [self, inflight](rosiwit_common::CancelToken token) {
             ++(*inflight);
@@ -75,7 +76,7 @@ void BackendWorker::start() {
                 ~Dec() { --(*p); }
             } dec{inflight};
             self->runLoop(token);
-        }));
+        }, rosiwit_common::kNiceBackground));
 }
 
 void BackendWorker::push(BackendTask task, const KeyFrame& kf) {
@@ -1636,21 +1637,33 @@ void SlamPipeline::requestRelocalization() {
     if (m_localization) m_localization->requestRelocalization();
 }
 
-bool SlamPipeline::getRealtimeGrid(double resolution, rosiwit_slam::GridInfo& out) {
-    // 2026-12-02 B-I6: 构建改为异步 (PcdMapManager 自己的线程), 这里只投请求 + 取上一次结果。
-    //   核心锁 (core_mu_) 不再被 200~250ms 的 ray cast 占住。
-    if (!m_map_mgr) return false;
-    if (m_extending.load()) {
-        bool finalized = false;
-        PoseStamped T;
-        { std::lock_guard<std::mutex> lk(m_extend_mu); finalized = m_extend_finalized; T = m_extend_have_corr ? m_extend_corr : m_extend_init; }
-        Eigen::Affine3d A = finalized ? Eigen::Affine3d::Identity() : rigidAffine(T.rot, T.trans);
-        m_map_mgr->setGridTransform(A);
-    } else {
-        m_map_mgr->setGridTransform(Eigen::Affine3d::Identity());
+std::shared_ptr<IMapManager> SlamPipeline::realtimeGridSource(Eigen::Affine3d* session_to_map) {
+    if (!m_map_mgr) return nullptr;
+    if (session_to_map) {
+        *session_to_map = Eigen::Affine3d::Identity();
+        if (m_extending.load()) {
+            bool finalized = false;
+            PoseStamped T;
+            { std::lock_guard<std::mutex> lk(m_extend_mu); finalized = m_extend_finalized; T = m_extend_have_corr ? m_extend_corr : m_extend_init; }
+            if (!finalized) *session_to_map = rigidAffine(T.rot, T.trans);
+        }
     }
-    m_map_mgr->requestRealtimeGrid(resolution);
-    return m_map_mgr->pollRealtimeGrid(out);   // 没有已完成的图时返回 false, 发布层保留上一帧
+    return m_map_mgr;
+}
+
+bool SlamPipeline::getRealtimeGrid(double resolution, rosiwit_slam::GridInfo& out) {
+    // 持锁版 (存图前的质量统计在用): 结果按值拷贝给调用方。
+    // 实时 /map **不走这里** —— 调用方是在核心锁里调的, 而这里要等栅格线程放锁;
+    // 2026-12-05 起实时路径用 realtimeGridSource(), 在锁外等、按共享快照取。
+    Eigen::Affine3d A;
+    const std::shared_ptr<IMapManager> mm = realtimeGridSource(&A);
+    if (!mm) return false;
+    mm->setGridTransform(A);
+    mm->requestRealtimeGrid(resolution);
+    std::shared_ptr<const rosiwit_slam::GridInfo> snap;
+    if (!mm->pollRealtimeGrid(snap)) return false;   // 没有已完成的图时, 发布层保留上一帧
+    out = *snap;
+    return true;
 }
 
 bool SlamPipeline::setGridMapGenerator(const std::string& name) {

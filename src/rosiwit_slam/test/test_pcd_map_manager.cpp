@@ -1,5 +1,12 @@
 #include <gtest/gtest.h>
 #include <cstdio>
+#include <atomic>
+#include <chrono>
+#include <future>
+#include <memory>
+#include <thread>
+#include <vector>
+#include <Eigen/Geometry>
 #include "algorithms/pcd_map_manager/pcd_map_manager.h"
 
 using namespace rosiwit_slam;
@@ -113,6 +120,151 @@ TEST(PcdMapManagerTest, AddSubMapEmptyCloudReturnsFalse) {
     kf.cloud.reset(new CloudType());
     kf.pose.trans = V3D::Zero();
     EXPECT_FALSE(mgr.addSubMap(kf));
+}
+
+// ---------------------------------------------------------------------------
+// 实时栅格快照与锁 (2026-12-05)
+// 现场 (14004361): 扩展建图一动车, 跟踪线程每秒只处理 28 个 IMU -> 里程计发散。
+// 取实时栅格的那条线程拿着跟踪线程的锁 (core_mu_) 等栅格线程、再整图按值拷贝
+// (扩展模式 = 整张旧图 67 MB, 每秒 2~3 遍)。这里锁住四件事:
+//   1) 快照按共享指针交付: 取快照不拷贝;
+//   2) 交付出去的快照不可变: 下一轮重建改不了它;
+//   3) 旧图栅格 (prior) 是交进来那一刻的快照;
+//   4) setGridTransform 不排在地图锁后面 (它以前和关键帧入图共用一把锁)。
+// ---------------------------------------------------------------------------
+static void fillWall(CloudType& cloud, float x, float y0, float y1, float z) {
+    for (float y = y0; y <= y1; y += 0.05f) cloud.push_back(mkPt(x, y, z));
+}
+
+static bool addWallKeyFrame(PcdMapManager& mgr, double origin_x,
+                            const std::vector<float>& wall_x_local) {
+    KeyFrame kf;
+    kf.cloud.reset(new CloudType());
+    for (float wx : wall_x_local) fillWall(*kf.cloud, wx, -3.0f, 3.0f, 0.6f);
+    kf.pose.trans = V3D(origin_x, 0.0, 0.0);
+    return mgr.addSubMap(kf);
+}
+
+static bool waitRealtimeGrid(PcdMapManager& mgr, std::shared_ptr<const GridInfo>& out,
+                             const GridInfo* not_this = nullptr, int timeout_ms = 10000) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < until) {
+        std::shared_ptr<const GridInfo> cur;
+        if (mgr.pollRealtimeGrid(cur) && cur && cur.get() != not_this) {
+            out = cur;
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return false;
+}
+
+TEST(PcdMapManagerTest, RealtimeGridPollHandsOutSharedSnapshot) {
+    PcdMapManager mgr;
+    ASSERT_TRUE(mgr.init("nonexistent.yaml"));
+    ASSERT_TRUE(addWallKeyFrame(mgr, 0.0, {2.0f}));
+    ASSERT_TRUE(mgr.requestRealtimeGrid(0.05));
+    std::shared_ptr<const GridInfo> a, b;
+    ASSERT_TRUE(waitRealtimeGrid(mgr, a));
+    ASSERT_TRUE(mgr.pollRealtimeGrid(b));
+    EXPECT_EQ(a.get(), b.get());            // 同一份快照, 不是各拷一份整图
+    ASSERT_NE(a->data.empty(), true);
+    EXPECT_GT(a->width, 0);
+    EXPECT_DOUBLE_EQ(a->resolution, 0.05);
+}
+
+TEST(PcdMapManagerTest, RealtimeGridSnapshotIsImmutableAcrossBuilds) {
+    PcdMapManager mgr;
+    ASSERT_TRUE(mgr.init("nonexistent.yaml"));
+    // 第一轮: 原点在 0, 两面墙把画布撑到 x=20 附近
+    ASSERT_TRUE(addWallKeyFrame(mgr, 0.0, {2.0f, 20.0f}));
+    ASSERT_TRUE(mgr.requestRealtimeGrid(0.05));
+    std::shared_ptr<const GridInfo> a;
+    ASSERT_TRUE(waitRealtimeGrid(mgr, a));
+    const GridInfo a_copy = *a;             // 交付那一刻的内容
+
+    // 第二轮: 原点挪到 20, 多一个障碍 -> 画布内已有格子的值要变
+    KeyFrame kf;
+    kf.cloud.reset(new CloudType());
+    fillWall(*kf.cloud, 0.0f, 5.0f, 6.0f, 0.6f);
+    kf.pose.trans = V3D(20.0, 0.0, 0.0);
+    ASSERT_TRUE(mgr.addSubMap(kf));
+    ASSERT_TRUE(mgr.requestRealtimeGrid(0.05));
+    std::shared_ptr<const GridInfo> b;
+    ASSERT_TRUE(waitRealtimeGrid(mgr, b, a.get()));   // 等到"不是 a"的新快照
+
+    // 已经交出去的 a 一个字节都不能变
+    EXPECT_EQ(a->width, a_copy.width);
+    EXPECT_EQ(a->height, a_copy.height);
+    EXPECT_DOUBLE_EQ(a->origin_x, a_copy.origin_x);
+    EXPECT_DOUBLE_EQ(a->origin_y, a_copy.origin_y);
+    EXPECT_EQ(a->data, a_copy.data);
+    // b 确实是新一轮的结果
+    EXPECT_TRUE(b->width != a->width || b->height != a->height || b->data != a->data);
+}
+
+TEST(PcdMapManagerTest, PriorGridIsTakenAsASnapshot) {
+    PcdMapManager mgr;
+    ASSERT_TRUE(mgr.init("nonexistent.yaml"));
+    GridInfo prior;
+    prior.width = 40;
+    prior.height = 40;
+    prior.resolution = 0.05;
+    prior.origin_x = -1.0;
+    prior.origin_y = -1.0;
+    prior.data.assign(1600, 0);             // 旧图: 一片 free
+    ASSERT_TRUE(mgr.setPriorGrid(prior));
+    prior.data[7] = 37;                     // 调用方之后改自己那一份
+
+    CloudType::Ptr cloud(new CloudType());
+    cloud->push_back(mkPt(0.5f, 0.5f, 0.6f));
+    cloud->width = 1;
+    cloud->height = 1;
+    GridInfo out;
+    ASSERT_TRUE(mgr.generateGridFromCloud(cloud, 0.05, out, /*final_quality=*/true,
+                                          /*use_prior_grid=*/true));
+    int n37 = 0;
+    for (const auto v : out.data) { if (v == 37) ++n37; }
+    EXPECT_EQ(n37, 0);                      // 地图里的旧图是交进来那一刻的内容
+    EXPECT_GT(out.data.size(), 1600u);      // 且确实并进来了 (画布不小于旧图)
+}
+
+TEST(PcdMapManagerTest, SetGridTransformDoesNotWaitForTheMapLock) {
+    PcdMapManager mgr;
+    ASSERT_TRUE(mgr.init("nonexistent.yaml"));
+    // 另一条线程把一大帧关键帧并入地图: addSubMap 整段时间持有地图锁
+    KeyFrame kf;
+    kf.cloud.reset(new CloudType());
+    const int kPts = 2500000;
+    kf.cloud->reserve(kPts);
+    unsigned seed = 12345u;
+    for (int i = 0; i < kPts; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        const float fx = static_cast<float>(seed % 4000) * 0.01f;      // [0, 40) m
+        seed = seed * 1664525u + 1013904223u;
+        const float fy = static_cast<float>(seed % 4000) * 0.01f;
+        kf.cloud->push_back(mkPt(fx, fy, 0.5f));
+    }
+    kf.pose.trans = V3D::Zero();
+    double hold_ms = 0.0;
+    std::atomic<bool> entered{false};
+    auto holder = std::async(std::launch::async, [&] {
+        entered = true;                          // 马上进锁
+        const auto t0 = std::chrono::steady_clock::now();
+        mgr.addSubMap(kf);
+        hold_ms = std::chrono::duration<double, std::milli>(
+                      std::chrono::steady_clock::now() - t0).count();
+    });
+    while (!entered.load()) { std::this_thread::yield(); }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));   // 已在锁里
+    const auto t1 = std::chrono::steady_clock::now();
+    mgr.setGridTransform(Eigen::Affine3d::Identity());            // 以前: 排在地图锁后面
+    const double wait_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - t1).count();
+    holder.wait();
+    // 自检: 这一帧必须真的把地图锁占住足够久, 否则本用例说明不了任何问题
+    ASSERT_GT(hold_ms, 100.0) << "addSubMap too fast (" << hold_ms << " ms): 用例失效, 加大点数";
+    EXPECT_LT(wait_ms, 30.0) << "setGridTransform 等了地图锁 " << wait_ms << " ms";
 }
 
 // catkin_add_gtest 只链 GTEST_LIBRARIES (不含 gtest_main)
