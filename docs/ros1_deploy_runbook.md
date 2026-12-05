@@ -264,6 +264,7 @@ localization:
 6. **配置不能直接覆盖**：设备上的 `default.yaml` 是现场版，和任何提交都不一样（丢了注释 + 16 处特调）。
    做法：取回设备版 → 找最接近的提交当基线（`8238594`）→ 以 HEAD 文本为底写入 16 处现场值 →
    语义校验（合并结果 == HEAD 全部键值 + 16 处覆盖）→ 上传安装。
+   （2026-12-06 起改用现场配置文件，这一步不再需要，见 §11；在设备迁移到现场配置之前仍然适用。）
 7. 二进制：`sudo install … <目标>.new` 再 `sudo mv -f`（原子替换，运行中的进程不受影响），然后
    `sudo systemctl restart xzrobot`。重启后 App 自己切回原地图并定位。
 
@@ -306,11 +307,13 @@ sudo systemctl restart xzrobot
 
 源码树回滚：`tar xzf $B/src_before.tgz -C ~/rosiwit_ws` 后重新编译。
 
-## 10. 2026-12-06 待部署：跟踪线程过载修复（`d7a914b`，**尚未部署**）
+## 10. 2026-12-06 待部署：跟踪线程过载修复 + 调试状态话题 + 现场配置（部署包按 `93be89c` 生成，**尚未部署**）
 
 背景与根因见 `docs/superpowers/plans/2026-12-05-tracking-overload-fix.md`：扩展建图一动车，`rt_grid` 线程拿着跟踪线程的锁
 （`core_mu_`）等栅格线程、再按值拷贝整张旧图（67 MB），跟踪线程每秒只处理 28 个 IMU，里程计发散。
-要部署的三个提交：`541d972`（基础层优先级/命名）、`da38555`（摘锁 + 跟踪线程优先 + 打爆告警日志）、`d7a914b`（发散会话不并入旧图）。
+要部署的提交：`541d972`（基础层优先级/命名）、`da38555`（摘锁 + 跟踪线程优先 + 打爆告警日志）、`d7a914b`（发散会话不并入旧图）、
+`58a6fbc`（`/slam/debug/state` + 现场配置，设计见 `docs/superpowers/specs/2026-12-06-slam-debug-state-design.md`）。
+`93be89c` 是 HMI 插件，不进设备源码树；部署包按它生成，设备源码范围内的内容与 `58a6fbc` 相同。
 
 ### 10.1 动手前必须确认
 
@@ -324,8 +327,9 @@ who; ls -lat --time-style=long-iso ~/slam_deploy/verify | head -4; pgrep -af 'ca
 
 ### 10.2 现状（00:10 只读核实）
 
-- 源码树 `~/rosiwit_ws` = `5a59a02`。本次要改的 33 个文件：13 个 md5 与 `5a59a02` 一致，6 个新文件不存在，
-  14 个只是 CRLF 行尾不同（上次部署带过去的）。**包叠上去正好等于 `d7a914b`。**
+- 源码树 `~/rosiwit_ws` = `5a59a02`。部署包共 48 个文件。其中 33 个在 00:10 核实过：13 个 md5 与 `5a59a02` 一致，6 个新文件不存在，
+  14 个只是 CRLF 行尾不同（上次部署带过去的）。后加的 15 个（`58a6fbc`）**没有在设备上核对**，解包前用 `md5_base.txt` 逐行比。
+  **包叠上去正好等于 `93be89c`。**
 - 已装产物：节点 + `librosiwit_slam_ros1_lib.so` = 20:01（`b2c3a11`）；`librosiwit_slam.so` = 22:36（`5a59a02`）；
   `librosiwit_common.so` = 11-20 原装。
 - `devel` 里 00:10 只有 22:24 编出的 `librosiwit_slam.so`，没有节点二进制（22:24 那次只编了核心库）→ 这次是全量编译（约 15 分钟），
@@ -334,7 +338,7 @@ who; ls -lat --time-style=long-iso ~/slam_deploy/verify | head -4; pgrep -af 'ca
 
 ### 10.3 步骤
 
-部署包在本机 `%LOCALAPPDATA%\Temp\opencode\deploy_14004361_1206\`：`deploy_d7a914b.tgz`（md5 `c30424958f0d4c218801269daf0265df`）、
+部署包在本机 `%LOCALAPPDATA%\Temp\opencode\deploy_14004361_1206\`：`deploy_93be89c.tgz`（48 个文件，md5 `2381961c430a226b44d841ae6d4b9c51`）、
 `md5_base.txt`（解包前核对设备树）、`md5_head.txt`（解包后核对）、`files.txt`。传法同 §9.1（本机 HTTP → base64 → 每行 3000 字符 → `base64 -d` → `md5sum`）。
 
 ```bash
@@ -347,7 +351,7 @@ cp -p /opt/ros/melodic/lib/rosiwit_slam_ros1/rosiwit_slam_ros1_node /opt/ros/mel
 cp /opt/ros/melodic/share/rosiwit_slam_ros1/config/default.yaml $B/installed_default.yaml
 tar czf $B/src_before.tgz -C ~/rosiwit_ws --ignore-failed-read -T /tmp/files.txt
 # 3) 传包 -> md5sum 对上 -> 解包 -> 逐文件核对 md5_head.txt (应全 OK)
-tar xzf /tmp/deploy_d7a914b.tgz -C ~/rosiwit_ws && (cd ~/rosiwit_ws && md5sum -c /tmp/md5_head.txt | grep -vc ': OK$')   # 应输出 0
+tar xzf /tmp/deploy_93be89c.tgz -C ~/rosiwit_ws && (cd ~/rosiwit_ws && md5sum -c /tmp/md5_head.txt | grep -vc ': OK$')   # 应输出 0
 # 4) 编译 (同 §1; 这次会重编 rosiwit_common)
 # 5) 装产物: 比上次多一个 librosiwit_common.so (rosiwit_common 的 Thread 构造函数 / LaneSpec 布局变了)
 D=~/rosiwit_ws/ros1_ws/devel; O=/opt/ros/melodic/lib
@@ -370,6 +374,8 @@ ABI 提醒：工作区里没有别的包链接 `rosiwit_common`（`rosiwit_navig
 | 看哪里 | 期望 |
 |---|---|
 | 节点启动日志 | `[slam_algo] tracking thread (slam_fe) nice=-5`；若是 `nice=0 (wanted -5: no CAP_SYS_NICE; …)` 说明节点没权限调低 nice，后台线程仍已降档 |
+| 节点启动日志 `[slam_algo] config:` | 设备上还没有现场配置文件时：`site=(none) state=none applied=0 … -> effective=<安装目录里的 default.yaml>`（与部署前行为完全一样）。之后按 §11.2 加现场文件，期望 `state=applied applied=15 unknown=0 rejected=0` |
+| `rostopic list \| grep slam/debug` | 有 `/slam/debug/state`，不再有 `/slam/debug/loc_stats`；`timeout -s INT 4 rostopic echo -n 1 /slam/debug/state \| head -40` 能看到带格式的 JSON |
 | `ps -eLo ni,comm -p $(pgrep -f rosiwit_slam_ros1_node)` | 能看到 `slam_fe`、`rt_grid`(10)、`slam_grid`(10)、`slam_be`/`slam_be_loop`(5)、`pool_0..2`(5) |
 | 扩展建图动车时 `[slam_algo] input 1s:` | `dropped_oldest+0`、`pending` 个位数；**不应出现** `TRACKING OVERLOADED` |
 | 若出现 `[slam_algo] TRACKING OVERLOADED` | 这是告警日志（不上报故障码）。`core_lock_wait_ms` 大 = 还有线程占着核心锁；`busy_ms` 远大于 `cpu_ms` = 抢不到 CPU |
@@ -392,3 +398,51 @@ sudo systemctl restart xzrobot
 ```
 
 源码树回滚：`tar xzf $B/src_before.tgz -C ~/rosiwit_ws` 后重新编译。
+
+## 11. 2026-12-06 现场配置：机器自带的覆盖文件（随机器走，不随版本刷掉；**尚未部署**）
+
+设计见 `docs/superpowers/specs/2026-12-06-slam-debug-state-design.md` 第二节。
+
+### 11.1 机制
+
+- 包里的 `default.yaml` 是**出厂默认**，升级时原样覆盖，不再手工合并。
+- 机器自己的调参放 `/opt/xzrobot/config/rosiwit_slam/` 下的 **`config.yaml` / `config.yml` / `config.json` 任选一个**
+  （按此顺序取第一个存在的，同时有多个时其余的只提示、不应用）。YAML 和 JSON 都行。参数 `~site_config` 可指到别的文件或目录，设为空串 = 不用。
+- 启动时：出厂默认 ⊕ 现场配置（深合并；数组整体替换）→ 写到 `/dev/shm/rosiwit_slam/config.effective.<pid>.yaml` →
+  核心和接口层都读这一份。没有现场文件时不生成文件，行为与以前完全相同。
+- 出厂默认里没有的键：照常写入，但 WARN 提示可能有拼写错误。类型不相容的键（按读取方的转换规则读不成出厂值的类型）：
+  **不应用**，保留出厂值，ERROR。现场文件写坏了：节点照常启动、用出厂默认、ERROR。
+- **节点不会因为配置有问题而拒绝启动**，所以升级后必须看一眼启动日志里的 `applied=`：
+
+```
+[slam_algo] config: factory=<出厂默认> | site=<现场文件|(none)> state=applied|none|INVALID applied=15 unknown=0 rejected=0 -> effective=<实际读的文件>
+```
+
+  同样的信息在 `/slam/debug/state` 的 `config` 段里（HMI 的「SLAM 状态」卡片会显示）。
+
+### 11.2 14004361 迁移步骤（未执行；设备上有别的会话在作业时不要做）
+
+候选文件：本机 `%LOCALAPPDATA%\Temp\opencode\deploy_14004361_1206\config.json`（15 项；`local_map.radius` 已与出厂默认相同，
+不在其中；上游已删的 `absolute.max_trans` 没写）。它由"设备现装配置的副本（`b2c3a11` 部署时）vs 出厂默认 (HEAD)"比对生成，
+**上线前要和设备上此刻的实际文件重新核对**（另一个会话 22:36 之后可能改过安装目录里的 `default.yaml`）。
+
+```bash
+# 1) 取回设备现装的 default.yaml, 和要部署版本的出厂默认做语义比对, 生成并自检 config.json
+#    (本机 WSL: deploy_14004361_1206/gen_site_config.sh <出厂默认所在的提交>; 脚本会打印 15 项覆盖和自检结果)
+# 2) 传到设备 (终端通道, 同 §9.1):
+sudo mkdir -p /opt/xzrobot/config/rosiwit_slam
+sudo install -m 644 -o xzrobot -g xzrobot /tmp/config.json /opt/xzrobot/config/rosiwit_slam/config.json
+python -m json.tool /opt/xzrobot/config/rosiwit_slam/config.json > /dev/null && echo json_ok   # 设备上是 python2: 语法检查
+# 3) 先不动安装目录里的 default.yaml (现场配置叠在它上面结果不变), 重启后核对:
+sudo systemctl restart xzrobot
+grep -a '\[slam_algo\] config:' /tmp/*/<uuid>/xz_3d_slam-23-stdout.log | tail -1     # 期望: state=applied applied=15 unknown=0 rejected=0
+# 4) 核对无误后, 把安装目录里的 default.yaml 换回出厂默认 (从部署包 / git show <提交>:ros1_ws/src/rosiwit_slam_ros1/config/default.yaml),
+#    再重启, 再核对一次 applied=15, 并确认定位行为与迁移前一致
+```
+
+之后升级不再需要 §9.2 第 6 步的配置三方合并：部署 = 出厂 `default.yaml` 原样覆盖 + 现场文件不动。回滚 = 把现场文件改个名字。
+
+### 11.3 部署包已按最终提交重新生成
+
+部署包 `deploy_93be89c.tgz`（§10.3）已包含跟踪线程过载修复、调试状态话题和现场配置三部分，共 48 个文件。
+§10.2 里 00:10 的设备树核对只覆盖前 33 个文件，解包前要用新的 `md5_base.txt` 重新核对一遍。
