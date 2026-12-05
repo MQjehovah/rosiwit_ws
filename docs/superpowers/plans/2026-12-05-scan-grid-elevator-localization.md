@@ -67,9 +67,11 @@
       所以流水线级用例单独成文件）
 - [x] 3. ROS 层：`amcl_step.cpp`、`subscribers.cpp`、`pose_publisher.cpp`、`assembly.cpp`、`ros1_slam_interface.h`
 - [x] 4. `default.yaml`：`localization.elevator`（`mode: none | amcl`）、`localization.absolute.strong_*`
-- [ ] 5. 全量测试
+- [x] 5. 全量测试：582 项，0 错误，1 项失败——`test_overlay_map_maintainer` 里的计时断言
+      `AnnotateWithinBudgetAdvancesInBoundedSlices`（每片 < 25 ms，实测 34.1 ms）。该模块本次未改动；
+      单独重跑 5/5、整包 43/43、12 路 CPU 负载下 5/5 通过，未能复现，判为并行跑时的计时抖动，未处理
 - [x] 6. 回放验证（见下）
-- [ ] 7. 设备端编译 / 实车
+- [ ] 7. 设备端编译 / 实车：AO3 构建机不在线（ping 不通），未做；ROS2 接口层的同步修改未编译
 
 ## 开发过程中被数据推翻的假设（留档）
 
