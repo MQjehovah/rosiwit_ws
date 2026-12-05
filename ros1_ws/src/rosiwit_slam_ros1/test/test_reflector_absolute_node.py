@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Offline tests for scripts/reflector_absolute_node.py.
+
+No ROS installation needed: rospy / sensor_msgs / geometry_msgs are stubbed
+before the node module is loaded. Run from this directory:
+
+    python3 -m unittest test_reflector_absolute_node
+"""
+import importlib.util
+import math
+import os
+import sys
+import types
+import unittest
+
+NODE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..',
+                         'scripts', 'reflector_absolute_node.py')
+
+# The two fixed high-intensity clusters seen every frame on 14004361's
+# Vanjee 722: ~0.12 m from the lidar origin, 7 and 11 points.
+LIDAR_ARTIFACTS = [(-0.11, 0.06, -0.02, 150.0)] * 7 + [(0.10, 0.06, -0.02, 150.0)] * 11
+IDENTITY_MOUNT = {'x': 0.0, 'y': 0.0, 'z': 0.0, 'roll': 0.0, 'pitch': 0.0, 'yaw': 0.0}
+
+
+class _Stamp(object):
+    def __init__(self, t=0.0):
+        self.t = float(t)
+
+    def to_sec(self):
+        return self.t
+
+
+class _Header(object):
+    def __init__(self, t=0.0):
+        self.stamp = _Stamp(t)
+        self.frame_id = 'map'
+
+
+class _Position(object):
+    def __init__(self, x=0.0, y=0.0, z=0.0):
+        self.x, self.y, self.z = x, y, z
+
+
+class _Orientation(object):
+    def __init__(self, z=0.0, w=1.0):
+        self.x = self.y = 0.0
+        self.z, self.w = z, w
+
+
+class _Pose(object):
+    def __init__(self):
+        self.position = _Position()
+        self.orientation = _Orientation()
+
+
+class _PoseStamped(object):
+    def __init__(self, x=0.0, y=0.0, yaw=0.0, t=0.0):
+        self.header = _Header(t)
+        self.pose = _Pose()
+        self.pose.position.x = x
+        self.pose.position.y = y
+        self.pose.orientation.z = math.sin(yaw / 2.0)
+        self.pose.orientation.w = math.cos(yaw / 2.0)
+
+
+class _PoseWithCovarianceStamped(object):
+    def __init__(self):
+        self.header = _Header()
+        self.pose = types.SimpleNamespace(pose=_Pose(), covariance=[0.0] * 36)
+
+
+class _PointCloud2(object):
+    def __init__(self, points, t=0.0):
+        self.header = _Header(t)
+        self._points = list(points)
+
+
+class _Publisher(object):
+    def __init__(self, sink):
+        self._sink = sink
+
+    def publish(self, msg):
+        self._sink.append(msg)
+
+
+class _FakeRospy(types.ModuleType):
+    def __init__(self):
+        types.ModuleType.__init__(self, 'rospy')
+        self.params = {}
+        self.published = []
+        self.logs = []
+
+    def get_param(self, name, default=None):
+        return self.params if name == '~' else self.params.get(name, default)
+
+    def Publisher(self, topic, type, queue_size):
+        return _Publisher(self.published)
+
+    def Subscriber(self, *args, **kwargs):
+        return None
+
+    def on_shutdown(self, cb):
+        pass
+
+    def init_node(self, *args, **kwargs):
+        pass
+
+    def spin(self):
+        pass
+
+    def _log(self, fmt, *args):
+        self.logs.append(fmt % args if args else fmt)
+
+    def loginfo(self, fmt, *args):
+        self._log(fmt, *args)
+
+    def logwarn(self, fmt, *args):
+        self._log(fmt, *args)
+
+    def logerr(self, fmt, *args):
+        self._log(fmt, *args)
+
+    def logwarn_throttle(self, period, fmt, *args):
+        self._log(fmt, *args)
+
+    def loginfo_throttle(self, period, fmt, *args):
+        self._log(fmt, *args)
+
+
+def load_node_with_stubs():
+    """Import the node module against fake ROS modules.
+
+    Returns (node_module, fake_rospy). The fake rospy holds the private
+    parameter dict (``params``) and everything published on /absolute_pose
+    (``published``).
+    """
+    fake_rospy = _FakeRospy()
+    sensor_msgs = types.ModuleType('sensor_msgs')
+    sensor_msgs.msg = types.ModuleType('sensor_msgs.msg')
+    sensor_msgs.msg.PointCloud2 = _PointCloud2
+    sensor_msgs.point_cloud2 = types.ModuleType('sensor_msgs.point_cloud2')
+    sensor_msgs.point_cloud2.read_points = (
+        lambda msg, field_names=None, skip_nans=False: iter(msg._points))
+    geometry_msgs = types.ModuleType('geometry_msgs')
+    geometry_msgs.msg = types.ModuleType('geometry_msgs.msg')
+    geometry_msgs.msg.PoseWithCovarianceStamped = _PoseWithCovarianceStamped
+    geometry_msgs.msg.PoseStamped = _PoseStamped
+    stubs = {'rospy': fake_rospy,
+             'sensor_msgs': sensor_msgs,
+             'sensor_msgs.msg': sensor_msgs.msg,
+             'sensor_msgs.point_cloud2': sensor_msgs.point_cloud2,
+             'geometry_msgs': geometry_msgs,
+             'geometry_msgs.msg': geometry_msgs.msg}
+    saved = dict((k, sys.modules.get(k)) for k in stubs)
+    sys.modules.update(stubs)
+    try:
+        spec = importlib.util.spec_from_file_location('reflector_absolute_node', NODE_PATH)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                sys.modules.pop(key, None)
+            else:
+                sys.modules[key] = value
+    return module, fake_rospy
+
+
+def reflectors(*xy):
+    return [{'x': x, 'y': y} for x, y in xy]
+
+
+class ReflectorNodeTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.module, cls.rospy = load_node_with_stubs()
+
+    def setUp(self):
+        self.rospy.params = {}
+        self.rospy.published = []
+        self.rospy.logs = []
+        self.node = self.module.ReflectorNode()
+
+    def make_node(self, **params):
+        self.rospy.params = dict(params)
+        self.rospy.published = []
+        self.node = self.module.ReflectorNode()
+        return self.node
+
+    def cloud(self, points, t=100.0):
+        return self.module.PointCloud2(points, t)
+
+    def pose_msg(self, x=0.0, y=0.0, yaw=0.0, t=100.0):
+        return self.module.PoseStamped(x, y, yaw, t)
+
+    # ---- detect ----
+    def test_detect_ignores_returns_closer_than_min_range(self):
+        # Break: dropping the range filter -> the two ~0.12 m lidar artifacts
+        # come back as reflector candidates in every frame.
+        node = self.make_node(min_range=0.3)
+        dets = node.detect(self.cloud(LIDAR_ARTIFACTS + [(3.0, 0.5, -0.1, 200.0)] * 5))
+        self.assertEqual(1, len(dets))
+        self.assertAlmostEqual(3.0, dets[0][0], places=5)
+        self.assertAlmostEqual(0.5, dets[0][1], places=5)
+
+    # ---- match: association gates ----
+    def test_match_ignores_known_reflectors_beyond_max_match_range(self):
+        # Break: matching against every known reflector -> a far pair with the
+        # same geometry wins (50 m false fix) because it is enumerated first.
+        node = self.make_node(max_match_range=15.0)
+        node.known = [(60.0, 0.0), (60.0, 2.0), (10.0, 0.0), (10.0, 2.0)]
+        node.pose = (0.0, 0.0, 0.0, 100.0)
+        m = node.match([(10.0, 0.0), (10.0, 2.0)])
+        self.assertIsNotNone(m)
+        self.assertLess(math.hypot(m[0], m[1]), 0.05)
+
+    def test_match_rejects_fit_with_position_correction_over_limit(self):
+        # Break: no correction gate -> a 2-point fit shifted by one reflector
+        # spacing (3 m) is accepted because every 2-point fit has zero residual.
+        node = self.make_node(max_correction=2.0)
+        node.known = [(5.0, 0.0), (5.0, 3.0), (5.0, 6.0)]
+        node.pose = (0.0, 0.0, 0.0, 100.0)
+        m = node.match([(5.0, 3.0), (5.0, 6.0)])
+        self.assertIsNotNone(m)
+        self.assertLess(math.hypot(m[0], m[1]), 0.05)
+
+    def test_match_prefers_three_reflector_agreement_over_exact_two_point_alias(self):
+        # Four reflectors in a rectangle. Three are seen (B, C, D). Two-point
+        # fits are always exact, and (A,B)->(C,D) is an exact alias 3 m away
+        # that no residual or range gate can reject; it is enumerated first.
+        # Break: smallest-residual selection -> the 3 m alias wins.
+        node = self.make_node(max_correction=5.0)
+        node.known = [(0.0, 0.0), (4.0, 0.0), (0.0, 3.0), (4.0, 3.0)]
+        node.pose = (0.0, 0.0, 0.0, 100.0)
+        m = node.match([(4.0, 0.0), (0.0, 3.0), (4.0, 3.0)])
+        self.assertIsNotNone(m)
+        self.assertLess(math.hypot(m[0], m[1]), 0.1)
+
+    # ---- match: covariance orientation ----
+    def test_match_bearing_is_line_of_sight_from_estimated_pose(self):
+        # Robot at (50,0), reflectors at (50,5),(52,5): the line of sight from
+        # the estimated pose to the reflector mean (51,5) is atan2(5,1) = 78.7deg.
+        # Break: bearing taken from the correction vector (rx,ry) ~ (0,0) -> it
+        # becomes the map-origin-to-reflector direction, atan2(5,51) = 5.6deg.
+        node = self.make_node()
+        node.known = [(50.0, 5.0), (52.0, 5.0)]
+        node.pose = (50.0, 0.0, 0.0, 100.0)
+        m = node.match([(50.0, 5.0), (52.0, 5.0)])
+        self.assertIsNotNone(m)
+        self.assertAlmostEqual(math.degrees(math.atan2(5.0, 1.0)),
+                               math.degrees(m[4]), places=1)
+
+    # ---- cloud_cb end to end ----
+    def test_cloud_cb_publishes_pose_from_nearby_reflectors_only(self):
+        # Break: any of the three gates missing -> the published pose is the
+        # 50 m false fix, or nothing is published.
+        node = self.make_node(min_range=0.3, max_match_range=15.0,
+                              lidar_in_base=IDENTITY_MOUNT,
+                              reflectors=reflectors((60.0, 0.0), (60.0, 2.0),
+                                                    (10.0, 0.0), (10.0, 2.0)))
+        node.pose_cb(self.pose_msg(0.0, 0.0, 0.0, 100.0))
+        pts = (LIDAR_ARTIFACTS + [(10.0, 0.0, -0.1, 200.0)] * 5
+               + [(10.0, 2.0, -0.1, 200.0)] * 5)
+        node.cloud_cb(self.cloud(pts, 100.0))
+        self.assertEqual(1, len(self.rospy.published))
+        msg = self.rospy.published[0]
+        self.assertAlmostEqual(0.0, msg.pose.pose.position.x, places=5)
+        self.assertAlmostEqual(0.0, msg.pose.pose.position.y, places=5)
+
+    def test_cloud_cb_publishes_nothing_when_only_far_reflectors_are_known(self):
+        # Break: no range gate -> the far pair is matched, 50 m away.
+        node = self.make_node(min_range=0.3, max_match_range=15.0,
+                              lidar_in_base=IDENTITY_MOUNT,
+                              reflectors=reflectors((60.0, 0.0), (60.0, 2.0)))
+        node.pose_cb(self.pose_msg(0.0, 0.0, 0.0, 100.0))
+        pts = [(10.0, 0.0, -0.1, 200.0)] * 5 + [(10.0, 2.0, -0.1, 200.0)] * 5
+        node.cloud_cb(self.cloud(pts, 100.0))
+        self.assertEqual([], self.rospy.published)
+
+    def test_published_covariance_is_weak_along_line_of_sight(self):
+        # Reflectors mostly to the LEFT of the robot (bearing 78.7deg): the
+        # range (weak) axis is ~y, the lateral (strong) axis ~x.
+        # Hand-derived: cov[7]/cov[0] = 0.0217/0.0033 = 6.6 (> 4).
+        # Break: wrong bearing (5.6deg) swaps the axes -> ratio 0.15.
+        node = self.make_node(lidar_in_base=IDENTITY_MOUNT,
+                              reflectors=reflectors((50.0, 5.0), (52.0, 5.0)))
+        node.pose_cb(self.pose_msg(50.0, 0.0, 0.0, 100.0))
+        pts = [(0.0, 5.0, -0.1, 200.0)] * 5 + [(2.0, 5.0, -0.1, 200.0)] * 5
+        node.cloud_cb(self.cloud(pts, 100.0))
+        self.assertEqual(1, len(self.rospy.published))
+        cov = self.rospy.published[0].pose.covariance
+        self.assertGreater(cov[7], 4.0 * cov[0])
+
+    # ---- calibrate ----
+    def test_calibrate_ignores_near_lidar_artifacts(self):
+        # Break: range filter applied only on the locate path -> calibrate
+        # records the two artifacts as reflectors next to the real one.
+        node = self.make_node(mode='calibrate', min_range=0.3,
+                              lidar_in_base=IDENTITY_MOUNT)
+        for i in range(30):
+            t = 100.0 + 0.5 * i
+            node.pose_cb(self.pose_msg(0.0, 0.0, 0.0, t))
+            node.cloud_cb(self.cloud(LIDAR_ARTIFACTS + [(10.0, 0.0, -0.1, 200.0)] * 5, t))
+        stable = node.stable()
+        self.assertEqual(1, len(stable))
+        self.assertAlmostEqual(10.0, stable[0][0], places=3)
+        self.assertAlmostEqual(0.0, stable[0][1], places=3)
+
+
+if __name__ == '__main__':
+    unittest.main()

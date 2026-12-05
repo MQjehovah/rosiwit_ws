@@ -62,6 +62,17 @@ class ReflectorNode(object):
         self.sigma_range = float(p.get('sigma_range', 0.15)) # 沿视线 (距离) 标准差 m
         self.sigma_yaw = float(p.get('sigma_yaw', 0.02))     # yaw 标准差 rad
         self.pose_timeout = float(p.get('pose_timeout', 1.0))
+        # 近距固定反光: 实机 14004361 雷达系 ±0.12m 处每帧两个高强簇 (7/11 点), 不是场景
+        # 反光板。距雷达小于 min_range 的点不参与检测。
+        self.min_range = float(p.get('min_range', 0.3))
+        # 关联门限 (2026-12-05): 2 点刚体配准对任意 2 点恒零残差, 穷举全部已知反光板会
+        # 配到远处同几何的反光板对 (bag 回放: 残差 0.06m 但修正量 30~100m, 全是假匹配)。
+        #   max_match_range    只关联当前位姿该距离内的已知反光板
+        #   max_correction     绝对位姿相对当前位姿的平移修正上限 (m), 超过丢弃
+        #   max_correction_deg yaw 修正上限 (deg)
+        self.max_match_range = float(p.get('max_match_range', 20.0))
+        self.max_correction = float(p.get('max_correction', 10.0))
+        self.max_correction_deg = float(p.get('max_correction_deg', 20.0))
 
         # ---- lidar -> base_footprint 静态外参 (URDF: base_link->lidar + base_footprint z=0.07) ----
         lb = p.get('lidar_in_base', {}) or {}
@@ -104,12 +115,16 @@ class ReflectorNode(object):
     def detect(self, msg):
         """强度阈值 + 3D 邻接聚类 -> lidar 系质心列表"""
         pts = []
+        r2_min = self.min_range * self.min_range
         try:
             gen = pc2.read_points(msg, field_names=('x', 'y', 'z', 'intensity'),
                                   skip_nans=True)
             for p in gen:
-                if p[3] >= self.intensity_min:
-                    pts.append((p[0], p[1], p[2]))
+                if p[3] < self.intensity_min:
+                    continue
+                if r2_min > 0.0 and p[0] * p[0] + p[1] * p[1] + p[2] * p[2] < r2_min:
+                    continue
+                pts.append((p[0], p[1], p[2]))
         except Exception as e:
             rospy.logwarn_throttle(5.0, '[reflector] read_points: %s', e)
             return []
@@ -185,29 +200,49 @@ class ReflectorNode(object):
 
         方向约定: 检测点是用"当前位姿"搬到 map 系的, 带着当前位姿的误差 E;
         C = E^-1, 所以绝对位姿 = C ∘ 当前位姿。
-        bearing: 估计位姿 (rx,ry) 到匹配反光板均值的视线方向 (map 系) —— 该方向
-        靠距离约束, 比横向弱, 用于输出各向异性协方差。"""
-        best, nk = None, len(self.known)
-        best_pts = None
+        bearing: 估计的绝对位姿 (C ∘ 当前位姿) 到匹配反光板均值的视线方向 (map 系) ——
+        该方向靠距离约束, 比横向弱, 用于输出各向异性协方差。
+        (2026-12-05 修复: 之前从修正量 (rx,ry) 起算, 得到的是"地图原点到反光板"的方向,
+        与机器人位置无关, 协方差弱轴指向固定错误方向, 融合层信错了方向。)
+        门限 (2026-12-05): 已知反光板只取当前位姿 max_match_range 内的; 平移/yaw 修正
+        超过 max_correction / max_correction_deg 的关联丢弃; 剩余候选优先点数最多的
+        (2 点配准恒零残差, 只有 >=3 点的残差才有一致性意义), 同点数取残差最小。"""
+        px, py = self.pose[0], self.pose[1]
+        near = [k for k in self.known
+                if math.hypot(k[0] - px, k[1] - py) <= self.max_match_range]
+        nk = len(near)
+        yaw_lim = math.radians(self.max_correction_deg)
+        best = None            # (n_pts, rms, (x, y, yaw), kk)
         for r in range(self.min_reflectors, min(len(det_map), nk) + 1):
             for kc in itertools.combinations(range(nk), r):
                 for dc in itertools.combinations(range(len(det_map)), r):
                     for perm in itertools.permutations(dc):
-                        kk = [self.known[i] for i in kc]
+                        kk = [near[i] for i in kc]
                         dd = [det_map[i] for i in perm]
                         x, y, yaw, res = self.solve(dd, kk)
-                        if best is None or res < best[3]:
-                            best = (x, y, yaw, res)
-                            best_pts = kk
-        if best is None or best[3] > self.residual_max:
+                        if res > self.residual_max or abs(yaw) > yaw_lim:
+                            continue
+                        c, s = math.cos(yaw), math.sin(yaw)
+                        dx = c * px - s * py + x - px
+                        dy = s * px + c * py + y - py
+                        if math.hypot(dx, dy) > self.max_correction:
+                            continue
+                        if best is None or r > best[0] or (r == best[0] and res < best[1]):
+                            best = (r, res, (x, y, yaw), kk)
+        if best is None:
             return None
-        x, y, yaw, res = best
+        x, y, yaw = best[2]
+        res = best[1]
+        # 绝对位姿 = C ∘ 当前位姿; 视线方向从它量到匹配反光板均值。
+        c, s = math.cos(yaw), math.sin(yaw)
+        est_x = c * px - s * py + x
+        est_y = s * px + c * py + y
         bearing = 0.0
-        if best_pts:
-            mx = sum(p[0] for p in best_pts) / len(best_pts)
-            my = sum(p[1] for p in best_pts) / len(best_pts)
-            if math.hypot(mx - x, my - y) > 1e-3:
-                bearing = math.atan2(my - y, mx - x)
+        kk = best[3]
+        mx = sum(p[0] for p in kk) / len(kk)
+        my = sum(p[1] for p in kk) / len(kk)
+        if math.hypot(mx - est_x, my - est_y) > 1e-3:
+            bearing = math.atan2(my - est_y, mx - est_x)
         return (x, y, yaw, res, bearing)
 
     # ---------- 主回调 ----------
@@ -228,6 +263,8 @@ class ReflectorNode(object):
             return
         m = self.match(det_map)
         if m is None:
+            rospy.loginfo_throttle(5.0, '[reflector] %d det but no gated match',
+                                   len(det_map))
             return
         rx, ry, yaw_c, rms, bearing = m
         # 绝对位姿 = C ∘ 当前位姿

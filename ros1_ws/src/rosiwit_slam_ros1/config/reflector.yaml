@@ -29,6 +29,12 @@ sigma_range: 0.15                # 沿视线 (距离) 标准差 (m): 同一横�
                                  # 纵向靠距离约束, 比横向弱 -> 融合层按方向采纳
 sigma_yaw: 0.02                  # yaw 标准差 (rad)
 pose_timeout: 1.0                # 位姿超过该时间(s)未更新就不处理
+min_range: 0.3                  # 忽略距雷达小于该值的点(m): 实机雷达系 ±0.12m 有两个固定高强簇
+# 关联门限 (2026-12-05): 2 点刚体配准对任意 2 点恒零残差, 穷举全部已知反光板会配到
+# 远处同几何的反光板对 (bag 回放: 残差 0.06m 但修正量 30~100m, 全是假匹配)。
+max_match_range: 20.0           # 只关联当前位姿该距离内的已知反光板(m); 应大于最远检测距离 + 沿廊漂移
+max_correction: 10.0            # 绝对位姿相对当前位姿的平移修正上限(m), 超过丢弃
+max_correction_deg: 20.0        # yaw 修正上限(deg)
 
 # lidar -> base_footprint 静态外参 (URDF: base_link->lidar xyz .4145/.0193/.9144,
 # rpy 39.37/1.13/89.9, base_footprint->base_link z=0.07, 已合并到 z)
