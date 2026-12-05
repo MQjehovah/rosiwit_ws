@@ -277,3 +277,211 @@ TEST(EkfFusionDirectional, AxisHoldGrowsCovThenAnchors) {
     EXPECT_GT(std::fabs(f.predict(5.0).trans.dot(weak)), 0.05)
         << "锚回: 释放 hold 后沿轴修正要生效";
 }
+
+// ================= 绝对观测 (反光板 / 2D 激光): 估计器里的一次观测更新 =================
+// 绝对位姿是"带协方差的平面位置 + 航向观测", 增益 K = P/(P+R) 由**它自己的协方差**决定,
+// 不借扫描匹配的可观测性.
+// 抓的错 (2026-12-05 长走廊反光贴): 旧实现把绝对修正先混进输出位姿, 再把它当作扫描匹配
+// 结果喂给融合层 (带的是匹配的协方差). 走廊里匹配沿廊增益为 0, 混进去的那份沿廊修正
+// 就被当成"不可观"一起丢掉 —— 1 m 以内的沿廊偏差永远修不掉.
+
+namespace {
+// 绝对观测的协方差: 旋转 [roll, pitch, yaw], 平移 [x, y, z]. 平面 / 航向 sigma 由参数给;
+// 没观测的自由度 (z / roll / pitch) 填 1.0 (不可信).
+Eigen::Matrix<double, 6, 6> makeAbsCov(double xy_sigma, double yaw_sigma) {
+    Eigen::Matrix<double, 6, 6> C = Eigen::Matrix<double, 6, 6>::Identity();
+    C(2, 2) = yaw_sigma * yaw_sigma;
+    C(3, 3) = C(4, 4) = xy_sigma * xy_sigma;
+    return C;
+}
+
+Eigen::Vector3d rpyDeg(const Eigen::Matrix3d& R) {
+    return Eigen::Vector3d(std::atan2(R(2, 1), R(2, 2)),
+                           std::asin(std::max(-1.0, std::min(1.0, -R(2, 0)))),
+                           std::atan2(R(1, 0), R(0, 0))) * 180.0 / M_PI;
+}
+}  // namespace
+
+// 走廊态 (沿弱轴 hold): 扫描匹配的沿廊新息被丢弃, 而反光贴观测说车沿廊偏了 0.8 m.
+// 沿弱轴的绝对修正要落到位姿上 (增益来自它自己的 σ=5 cm); 横向 (新息为 0) 不动.
+TEST(EkfFusionAbsolute, CorrectsHeldAxisWithItsOwnCovariance) {
+    Eigen::Vector3d weak, strong;
+    const auto scan_cov = makeRotatedCovVar(0.30, &weak, &strong);
+    EkfPoseFusion f;
+    auto cfg = makeCfg(1);
+    cfg.degenerate_trans_ratio = 0.06;
+    f.configure(cfg);
+    f.reset(makePose(0, 0, 0, 0));
+    f.setAlongAxisHold(true);
+
+    MatchResult res;
+    res.converged = true;
+    res.trans_ratio = 0.01;      // 沿廊退化
+    res.fitness = 0.9;
+    const Eigen::Vector3d truth = 0.8 * weak;
+    const auto abs_cov = makeAbsCov(0.05, 0.02);
+    for (int k = 1; k <= 20; ++k) {
+        const PoseStamped s = f.predict(0.1 * k);   // 匹配沿廊看不见: 返回的就是猜测位姿
+        f.onMatch(s, scan_cov, res);
+        f.onAbsolute(makePose(truth.x(), truth.y(), 0.0, 0.1 * k), abs_cov);
+    }
+    EXPECT_EQ(f.diag().absolute_updates, 20);
+    const PoseStamped out = f.predict(2.0);
+    EXPECT_NEAR(out.trans.dot(weak), 0.8, 0.02) << "沿弱轴的绝对修正要落到位姿上";
+    EXPECT_NEAR(out.trans.dot(strong), 0.0, 1e-6) << "横向新息为 0, 不能动";
+}
+
+// 2D 观测 (反光板 / AMCL) 只观测平面位置和航向. z / roll / pitch 有的节点填大方差, 有的填 0
+// (反光板节点就是 0) —— 无论怎么填, 这三个自由度都不能被它改动.
+TEST(EkfFusionAbsolute, LeavesUnobservedDofAlone) {
+    EkfPoseFusion f;
+    f.configure(makeCfg(1));
+    PoseStamped p0 = makePose(1.0, 2.0, 0.0, 0.0);
+    p0.trans.z() = 0.9;                       // 雷达离地高度
+    p0.rot = Eigen::AngleAxisd(3.0 * M_PI / 180.0, Eigen::Vector3d::UnitX()).toRotationMatrix();
+    f.reset(p0);
+    Eigen::Matrix<double, 6, 6> cov = Eigen::Matrix<double, 6, 6>::Zero();   // z / roll / pitch 填 0
+    cov(2, 2) = 0.02 * 0.02;
+    cov(3, 3) = cov(4, 4) = 0.05 * 0.05;
+
+    // 观测: 位置 +0.3 m, 航向 +5deg; z 填 0、姿态水平 (2D 节点的典型填法)
+    f.onAbsolute(makePose(1.3, 2.0, 5.0 * M_PI / 180.0, 0.1), cov);
+    const PoseStamped out = f.predict(0.1);
+    EXPECT_GT(out.trans.x(), 1.1) << "平面位置按协方差增益采纳";
+    EXPECT_NEAR(out.trans.z(), 0.9, 1e-9) << "2D 观测不观测 z, 即使它把 z 方差填成 0";
+    const Eigen::Vector3d rpy = rpyDeg(out.rot);
+    EXPECT_NEAR(rpy.x(), 3.0, 1e-6) << "roll 不动";
+    EXPECT_NEAR(rpy.y(), 0.0, 1e-6) << "pitch 不动";
+    EXPECT_GT(rpy.z(), 2.0) << "航向按协方差增益采纳 (K = P/(P+R) = 0.8 -> 4deg)";
+    EXPECT_LT(rpy.z(), 5.0);
+}
+
+// 观测更新后协方差只在被观测的方向上收缩 (平面 x/y、航向), z / roll / pitch 原样 ——
+// 下一次观测的增益才算得对.
+TEST(EkfFusionAbsolute, ShrinksCovarianceOnlyInObservedDirections) {
+    EkfPoseFusion f;
+    f.configure(makeCfg(1));
+    f.reset(makePose(1.0, 2.0, 0.0, 0.0));
+    Eigen::Matrix<double, 6, 6> P0, P1;
+    ASSERT_TRUE(f.getCov(P0));
+    f.onAbsolute(makePose(1.0, 2.0, 0.0, 0.1), makeAbsCov(0.05, 0.02));
+    ASSERT_TRUE(f.getCov(P1));
+    EXPECT_LT(P1(3, 3), 0.6 * P0(3, 3)) << "x 被观测, 收缩";
+    EXPECT_LT(P1(4, 4), 0.6 * P0(4, 4)) << "y 被观测, 收缩";
+    EXPECT_LT(P1(2, 2), 0.5 * P0(2, 2)) << "航向被观测, 收缩";
+    EXPECT_NEAR(P1(5, 5), P0(5, 5), 1e-12) << "z 没被观测";
+    EXPECT_NEAR(P1(0, 0), P0(0, 0), 1e-12) << "roll 没被观测";
+    EXPECT_NEAR(P1(1, 1), P0(1, 1), 1e-12) << "pitch 没被观测";
+}
+
+// ================= 平移协方差: 完整的平面 2x2 (2026-12-05) =================
+// 对角 P 表达不了"沿廊不准、横向准": 走廊里沿弱轴不可观, 横向每帧都被观测. 旧实现只能整个
+// 平移协方差都不收缩 ("对角 P 无法只保住弱方向"), 于是 P 不随走廊变长, 也给不出方向性 ——
+// 出走廊后估计器不知道"沿廊不确定", 下游 (accept 的 Mahalanobis 门) 也看不到各向异性.
+
+namespace {
+// 斜走廊匹配协方差, 弱/强方向的方差都可调 (makeRotatedCovVar 的强方向固定 0.01).
+Eigen::Matrix<double, 6, 6> makeRotatedCovBoth(double weak_var, double strong_var,
+                                               Eigen::Vector3d* weak_out = nullptr,
+                                               Eigen::Vector3d* strong_out = nullptr) {
+    const double a = M_PI / 4.0;
+    Eigen::Matrix3d V;
+    V << std::cos(a), -std::sin(a), 0.0,
+         std::sin(a),  std::cos(a), 0.0,
+         0.0,          0.0,         1.0;
+    Eigen::Matrix<double, 6, 6> cov = Eigen::Matrix<double, 6, 6>::Identity();
+    for (int i = 0; i < 3; ++i) cov(i, i) = 1e-4;
+    cov.block<3, 3>(3, 3) = V * Eigen::Vector3d(weak_var, strong_var, strong_var).asDiagonal() * V.transpose();
+    if (weak_out) *weak_out = V.col(0);
+    if (strong_out) *strong_out = V.col(1);
+    return cov;
+}
+}  // namespace
+
+// hold 帧: 横向 (强方向) 每帧都被观测, 协方差收缩; 沿廊 (弱方向) 没被观测, 保持不变.
+TEST(EkfFusionPlanarCov, HoldShrinksOnlyTheObservedDirection) {
+    Eigen::Vector3d weak, strong;
+    const auto cov = makeRotatedCovVar(0.30, &weak, &strong);   // 弱方向 sigma≈0.55 m, 在 45° 上
+    EkfPoseFusion f;
+    auto cfg = makeCfg(1);
+    cfg.degenerate_trans_ratio = 0.06;
+    f.configure(cfg);
+    f.reset(makePose(0, 0, 0, 0));
+    f.setAlongAxisHold(true);
+    MatchResult res;
+    res.converged = true;
+    res.trans_ratio = 0.10;
+    res.fitness = 0.9;
+    Eigen::Matrix<double, 6, 6> P0, P1;
+    ASSERT_TRUE(f.getCov(P0));
+    for (int k = 1; k <= 10; ++k) f.onMatch(makePose(0.0, 0.0, 0.0, 0.1 * k), cov, res);
+    ASSERT_TRUE(f.getCov(P1));
+    const double s0 = strong.dot(P0.block<3, 3>(3, 3) * strong);
+    const double s1 = strong.dot(P1.block<3, 3>(3, 3) * strong);
+    const double w0 = weak.dot(P0.block<3, 3>(3, 3) * weak);
+    const double w1 = weak.dot(P1.block<3, 3>(3, 3) * weak);
+    EXPECT_LT(s1, 0.8 * s0) << "横向每帧都被观测: 要收缩";
+    EXPECT_GE(w1, 0.9 * w0) << "沿廊没被观测: 不收缩";
+}
+
+// 平面块是完整的: 斜走廊 (弱方向 45°) 下沿廊与横向的方差不同, 世界 x/y 之间必须有交叉项.
+TEST(EkfFusionPlanarCov, PlanarBlockCarriesCrossTermsInDiagonalCorridor) {
+    Eigen::Vector3d weak, strong;
+    const auto cov = makeRotatedCovVar(0.30, &weak, &strong);
+    EkfPoseFusion f;
+    auto cfg = makeCfg(1);
+    cfg.degenerate_trans_ratio = 0.06;
+    f.configure(cfg);
+    f.reset(makePose(0, 0, 0, 0));
+    f.setAlongAxisHold(true);
+    MatchResult res;
+    res.converged = true;
+    res.trans_ratio = 0.10;
+    res.fitness = 0.9;
+    for (int k = 1; k <= 10; ++k) f.onMatch(makePose(0.0, 0.0, 0.0, 0.1 * k), cov, res);
+    Eigen::Matrix<double, 6, 6> P;
+    ASSERT_TRUE(f.getCov(P));
+    EXPECT_GT(std::fabs(P(3, 4)), 0.2 * P(3, 3)) << "弱方向在 45° 上: x/y 交叉项不能丢";
+    const double s = strong.dot(P.block<3, 3>(3, 3) * strong);
+    const double w = weak.dot(P.block<3, 3>(3, 3) * weak);
+    EXPECT_GT(w, 10.0 * s) << "沿廊方差远大于横向";
+    // 合法性: 平面块对称、正定
+    EXPECT_NEAR(P(3, 4), P(4, 3), 1e-15);
+    EXPECT_GT(P(3, 3) * P(4, 4) - P(3, 4) * P(4, 3), 0.0);
+    EXPECT_GT(P(3, 3), 0.0);
+}
+
+// 出走廊后, 各向同性的绝对观测沿 (刚才不可观的) 弱轴的增益大于横向 —— P 如实记录了
+// "沿廊不确定". 对角近似在这里失效: 观测的基与 P 的轴不对齐时它给两个世界轴同样的增益.
+TEST(EkfFusionPlanarCov, AbsoluteGainIsLargerAlongTheUnobservedAxis) {
+    Eigen::Vector3d weak, strong;
+    // hold 期间横向匹配很准 (sigma 1cm): 10 帧后横向先验收敛到协方差下限; 沿廊一直没被观测.
+    // (横向匹配 sigma 取 10cm 时对比是 2 倍: 0.6 对 0.29 —— 对比度取决于横向被观测得多准.)
+    const auto cov = makeRotatedCovBoth(0.30, 1e-4, &weak, &strong);
+    const auto abs_cov = makeAbsCov(0.05, 0.02);
+    // 同样的走廊历史, 两个滤波器实例: 一个给沿廊 0.8 m 的绝对观测, 一个给横向 0.8 m.
+    Eigen::Vector3d along = Eigen::Vector3d::Zero(), across = Eigen::Vector3d::Zero();
+    for (int which = 0; which < 2; ++which) {
+        EkfPoseFusion f;
+        auto cfg = makeCfg(1);
+        cfg.degenerate_trans_ratio = 0.06;
+        f.configure(cfg);
+        f.reset(makePose(0, 0, 0, 0));
+        f.setAlongAxisHold(true);
+        MatchResult res;
+        res.converged = true;
+        res.trans_ratio = 0.10;
+        res.fitness = 0.9;
+        for (int k = 1; k <= 10; ++k) f.onMatch(makePose(0.0, 0.0, 0.0, 0.1 * k), cov, res);
+        f.setAlongAxisHold(false);                      // 出走廊
+        const Eigen::Vector3d target = 0.8 * (which == 0 ? weak : strong);
+        f.onAbsolute(makePose(target.x(), target.y(), 0.0, 2.0), abs_cov);
+        const PoseStamped out = f.predict(2.0);
+        if (which == 0) along = out.trans;
+        else across = out.trans;
+    }
+    const double ga = along.dot(weak) / 0.8;
+    const double gs = across.dot(strong) / 0.8;
+    EXPECT_GT(ga, 0.3) << "沿廊刚才不可观 (P 大): 绝对观测基本采纳";
+    EXPECT_LT(gs, 0.5 * ga) << "横向刚被匹配观测过 (P 小): 增益明显更低";
+}

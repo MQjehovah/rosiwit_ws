@@ -1,6 +1,6 @@
 // src/algorithms/localization/fusion/ekf_pose_fusion.cpp
 #include "algorithms/localization/fusion/ekf_pose_fusion.h"
-#include "algorithms/localization/fusion/directional_update.h"
+#include "algorithms/localization/fusion/trans_cov_update.h"
 #include <algorithm>
 #include <cmath>
 
@@ -59,7 +59,8 @@ void EkfPoseFusion::reset(const PoseStamped& pose) {
     m_theta = rotToRpy(pose.rot);
     m_v.setZero();
     m_v_cov = Eigen::Matrix2d::Identity();
-    m_P.setConstant(0.05);
+    m_P_rot.setConstant(0.05);
+    m_Pt = Eigen::Matrix3d::Identity() * 0.05;
     m_time = pose.time;
     m_valid = true;
     m_anchor_yaw_next = true;   // 注入/重初始化后: 第一帧高匹配可直接锚定 yaw
@@ -164,13 +165,13 @@ void EkfPoseFusion::onImu(const IMUSample& s) {
             ? m_w_s.cross(m_cfg.lever_arm) : Eigen::Vector3d::Zero();
         m_p += m_R * (v_sensor + orbit) * dt;
     }
-    // 协方差扩散
-    m_P.head<3>().array() += m_cfg.process_rot * dt;
-    m_P.tail<3>().array() += m_cfg.process_trans * dt;
+    // 协方差扩散 (平移各向同性; 走廊里的各向异性来自"哪些方向被观测", 不是过程噪声本身)
+    m_P_rot.array() += m_cfg.process_rot * dt;
+    m_Pt.diagonal().array() += m_cfg.process_trans * dt;
     // yaw 与残余零偏的联合扩散: θ' = θ + (ω - b)dt, b' = b + w
     //   Var(θ') = Var(θ) + dt²·P_b - 2dt·Cov(θ,b);  Cov(θ',b) = Cov(θ,b) - dt·P_b
     // (process_rot 已在上一行加过; 这里只补与零偏相关的三项)
-    m_P(2) += m_P_bg * dt * dt - 2.0 * m_P_theta_bg * dt;
+    m_P_rot(2) += m_P_bg * dt * dt - 2.0 * m_P_theta_bg * dt;
     m_P_theta_bg -= m_P_bg * dt;
     m_P_bg += kBgYawRw * dt;
     m_v_cov += Eigen::Matrix2d::Identity() * (0.5 * dt);
@@ -335,50 +336,58 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
         m_last_match_yaw = yaw_now;
         m_have_last_match = true;
     }
-    // ---- 方向性平移更新 (2026-11-30 长走廊; 0=legacy 1=directional 2=shadow) ----
+    // ---- 平移观测更新 (2026-11-30 长走廊; 0=legacy 1=directional 2=shadow) ----
+    // directional (2026-12-05 改为完整协方差): K = P (P+R)⁻¹, 增益在 K 自己的特征基里限幅,
+    // 后验 P⁺ = G P G 保留交叉项 (trans_cov_update.h). P 为对角且与 R 同轴时, 与旧的逐方向
+    // 标量增益 (directional_update.h) 数值一致; 完整协方差下还能表达"沿廊不准、横向准".
     const bool dir_mode = (m_cfg.trans_update_mode == 1 || m_cfg.trans_update_mode == 2);
-    DirectionalTransResult dres;
+    TransUpdateResult tres;
+    bool use_dir = false;
+    bool axis_hold = false;
     if (dir_mode) {
-        dres = directionalTransUpdate(e_trans, m_P, R_trans, m_cfg.gain_trans,
-                                      m_cfg.trans_cov_floor, in_place);
-    }
-    const bool use_dir = (m_cfg.trans_update_mode == 1) && dres.ok;
-    // ---- 退化/走廊: 沿轴不修 (2026-12-03, degeneracy-aware) ----
-    // 走廊态 (corridor monitor) 或平移退化帧里, 弱方向不做任何平移修正:
-    // 增益置 0、delta 去掉弱方向分量、协方差不收缩 —— 让 P 随过程噪声增长;
-    // 出走廊/特征恢复可观时, 正常增益把累计漂移锚回来 (标准 solution remapping)。
-    const bool axis_hold =
-        use_dir && (m_axis_hold ||
-                    (m_cfg.degenerate_trans_ratio > 0.0 && res.trans_ratio >= 0.0 &&
-                     res.trans_ratio < m_cfg.degenerate_trans_ratio));
-    if (axis_hold) {
-        int iw = 0;
-        if (dres.eigvals(1) > dres.eigvals(iw)) iw = 1;
-        if (dres.eigvals(2) > dres.eigvals(iw)) iw = 2;
-        Eigen::Vector3d vw = dres.eigvecs.col(iw);
-        vw.z() = 0.0;
-        if (vw.norm() > 1e-6) {
-            vw.normalize();
-            dres.delta -= vw * vw.dot(dres.delta);
-            dres.gain(iw) = 0.0;
+        // ---- 退化/走廊: 沿轴不修 (2026-12-03, degeneracy-aware) ----
+        // 走廊态 (corridor monitor) 或平移退化帧里, 匹配协方差最弱的特征方向 (投到水平面)
+        // 视为"没被观测": 增益为 0, 协方差在该方向不收缩 —— P 随过程噪声沿廊变长;
+        // 其余 (横向) 方向照常修正、收缩. 出走廊/特征恢复可观时, 增益把累计漂移锚回来
+        // (标准 solution remapping). (对角 P 时代只能整个平移协方差都不缩.)
+        Eigen::Vector3d weak_dir = Eigen::Vector3d::Zero();
+        if (R_trans.allFinite() && e_trans.allFinite() && m_Pt.allFinite()) {
+            Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es(0.5 * (R_trans + R_trans.transpose()));
+            if (es.info() == Eigen::Success) {
+                int iw = 0;
+                if (es.eigenvalues()(1) > es.eigenvalues()(iw)) iw = 1;
+                if (es.eigenvalues()(2) > es.eigenvalues()(iw)) iw = 2;
+                Eigen::Vector3d vw = es.eigenvectors().col(iw);
+                vw.z() = 0.0;
+                if (vw.norm() > 1e-6) weak_dir = vw.normalized();
+            }
         }
+        const bool hold_requested =
+            m_axis_hold ||
+            (m_cfg.degenerate_trans_ratio > 0.0 && res.trans_ratio >= 0.0 &&
+             res.trans_ratio < m_cfg.degenerate_trans_ratio);
+        axis_hold = (m_cfg.trans_update_mode == 1) && hold_requested &&
+                    weak_dir.squaredNorm() > 1e-12;
+        tres = transCovUpdate(m_Pt, R_trans, e_trans, m_cfg.gain_trans, m_cfg.trans_cov_floor,
+                              axis_hold, weak_dir);
+        use_dir = (m_cfg.trans_update_mode == 1) && tres.ok;
     }
     // ---- 卡方门控 ----
     double chi2 = 0.0;
-    for (int i = 0; i < 3; ++i) chi2 += e_rot(i) * e_rot(i) / (m_P(i) + Rdiag(i));
+    for (int i = 0; i < 3; ++i) chi2 += e_rot(i) * e_rot(i) / (m_P_rot(i) + Rdiag(i));
     if (use_dir) {
-        chi2 += dres.chi2;   // 方向性方差 (弱方向的大方差会把新息吃掉)
+        chi2 += tres.chi2;   // 方向性 (完整协方差): 弱方向的大方差会把新息吃掉
     } else {
         for (int i = 0; i < 3; ++i) {
             const double r = std::max(R_trans(i, i), m_cfg.trans_cov_floor);
-            chi2 += e_trans(i) * e_trans(i) / (m_P(3 + i) + r);
+            chi2 += e_trans(i) * e_trans(i) / (m_Pt(i, i) + r);
         }
     }
     m_diag.last_chi2 = chi2;
     if (m_cfg.chi2_gate > 0.0 && chi2 > m_cfg.chi2_gate) {
         ++m_diag.rejected_chi2;
-        m_P.tail<3>().array() += 0.02;   // 拒收后放宽, 让下一帧更容易通过
-        m_P.head<3>().array() += 0.005;
+        m_Pt.diagonal().array() += 0.02;   // 拒收后放宽, 让下一帧更容易通过
+        m_P_rot.array() += 0.005;
         m_time = pose.time;
         return;
     }
@@ -389,10 +398,10 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
     // 陀螺接管。"弱观测"由协方差识别, 不靠阈值。
     Eigen::Matrix<double, 6, 1> gain;
     for (int i = 0; i < 3; ++i) {
-        gain(i) = std::min(m_cfg.gain_rot, m_P(i) / (m_P(i) + Rdiag(i)));
+        gain(i) = std::min(m_cfg.gain_rot, m_P_rot(i) / (m_P_rot(i) + Rdiag(i)));
         gain(3 + i) = std::min(m_cfg.gain_trans,
-                               m_P(3 + i) /
-                                   (m_P(3 + i) + std::max(R_trans(i, i), m_cfg.trans_cov_floor)));
+                               m_Pt(i, i) /
+                                   (m_Pt(i, i) + std::max(R_trans(i, i), m_cfg.trans_cov_floor)));
     }
     Eigen::Vector3d d_rot = gain.head<3>().asDiagonal() * e_rot;
     // ---- yaw 与残余零偏 b_yaw 的联合标量更新 (观测 z=θ_yaw, H=[1 0]) ----
@@ -407,18 +416,18 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
         k_yaw = 1.0;
         d_rot.z() = e_rot.z();
     } else {
-        const double S_yaw = m_P(2) + Rdiag(2);
+        const double S_yaw = m_P_rot(2) + Rdiag(2);
         db_yaw = (m_P_theta_bg / S_yaw) * e_rot.z();
     }
 
     Eigen::Vector3d d_trans = gain.tail<3>().asDiagonal() * e_trans;
     // 方向性修正 (或 shadow 对照)
-    if (dir_mode && dres.ok) {
-        m_diag.shadow_trans_diff = (dres.delta - d_trans).norm();
-        m_diag.dir_gain_weak = dres.gain.minCoeff();
-        m_diag.dir_gain_strong = dres.gain.maxCoeff();
-        m_diag.dir_chi2_trans = dres.chi2;
-        if (use_dir) d_trans = dres.delta;
+    if (dir_mode && tres.ok) {
+        m_diag.shadow_trans_diff = (tres.K * e_trans - d_trans).norm();
+        m_diag.dir_gain_weak = tres.gain.minCoeff();
+        m_diag.dir_gain_strong = tres.gain.maxCoeff();
+        m_diag.dir_chi2_trans = tres.chi2;
+        if (use_dir) d_trans = tres.K * e_trans;   // 沿轴不修已含在 K 里 (弱方向行列为 0)
     } else {
         m_diag.shadow_trans_diff = -1.0;
         m_diag.dir_gain_weak = -1.0;
@@ -458,40 +467,19 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
     }
     m_R = Eigen::Quaterniond(m_R).normalized().toRotationMatrix();
     m_theta = rotToRpy(m_R);
-    // 历史尾部同步重锚 (下一次延迟观测要用修正后的链)
-    if (delayed) {
-        for (auto& e : m_hist) {
-            if (e.first <= pose.time) continue;
-            const Eigen::Vector3d rel_p = S_a.rot.transpose() * (e.second.trans - S_a.trans);
-            const Eigen::Matrix3d rel_R = S_a.rot.transpose() * e.second.rot;
-            e.second.trans = p_fix + R_fix * rel_p;
-            e.second.rot = R_fix * rel_R;
-        }
-        while (!m_hist.empty() && m_hist.front().first < pose.time) m_hist.pop_front();
-        // 在缓冲起点补一条"匹配时刻、修正后"的状态: predict(t_a) 必须精确回到 t_a.
-        // 否则 t_a 落在起点之前, predict 只能回退到最新状态 = now, 转弯时位姿超前
-        // 一个处理延迟 (墙歪的根因).
-        PoseStamped at_a;
-        at_a.time = pose.time;
-        at_a.trans = p_fix;
-        at_a.rot = R_fix;
-        if (!m_hist.empty() && m_hist.front().first == pose.time) {
-            m_hist.front().second = at_a;
-        } else {
-            m_hist.push_front(std::make_pair(pose.time, at_a));
-        }
-    }
+    // 历史尾部同步重锚 (下一次延迟观测要用修正后的链; 说明见 reanchorHistory)
+    if (delayed) reanchorHistory(pose.time, S_a, p_fix, R_fix);
     // ---- 协方差更新 ----
     // 原地旋转帧 (in_place): 平移修正已被置零, 这里也不能收缩平移协方差 ——
     // 否则"没做平移观测"却降低了不确定度, 下一帧匹配增益被高估。
-    const double P2_prev = m_P(2);   // 更新前的 yaw 方差 (yaw 块单独按 k_yaw 处理)
+    const double P2_prev = m_P_rot(2);   // 更新前的 yaw 方差 (yaw 块单独按 k_yaw 处理)
     for (int i = 0; i < 3; ++i) {
-        m_P(i) = (1.0 - gain(i)) * m_P(i) + m_cfg.rot_cov_floor;
+        m_P_rot(i) = (1.0 - gain(i)) * m_P_rot(i) + m_cfg.rot_cov_floor;
     }
     {
         // yaw 与残余零偏联合更新 P' = (I-KH)P, H=[1 0]:
         //   Pθθ'=(1-Kθ)Pθθ;  Pθb'=(1-Kθ)Pθb;  Pbb'=Pbb-Kb·Pθb  (Kb=Pθb/(Pθθ+R), 为负)
-        m_P(2) = (1.0 - k_yaw) * P2_prev + m_cfg.rot_cov_floor;
+        m_P_rot(2) = (1.0 - k_yaw) * P2_prev + m_cfg.rot_cov_floor;
         if (k_yaw >= 1.0) {
             m_P_theta_bg = 0.0;            // 重新锚定: yaw 与零偏不再相关
         } else {
@@ -509,22 +497,23 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
         m_diag.yaw_bias = m_bg_yaw;
     }
     if (!in_place) {
-        if (axis_hold) {
-            // 退化/走廊帧: 平移协方差不收缩 (对角 P 无法只保住弱方向; 保守不缩),
-            // 过程噪声在 onImu 里继续加 -> P 随时间增长, 出走廊时锚回增益自然变大。
-        } else if (use_dir) {
-            // 平移块按方向性增益收缩 (对角近似, 见 directional_update.h)
-            m_P = directionalTransCovUpdate(m_P, dres.gain, dres.eigvecs,
-                                            m_cfg.trans_cov_floor);
+        if (use_dir) {
+            // 完整协方差的方向性更新. 沿轴不修 (axis_hold) 已含在里面: 弱方向的行列为 0,
+            // 后验在该方向不收缩、其余方向照常 —— P 于是沿走廊变长 (横向准、沿廊不准).
+            m_Pt = tres.cov_post;
         } else {
-            for (int i = 3; i < 6; ++i) {
-                m_P(i) = (1.0 - gain(i)) * m_P(i) + m_cfg.trans_cov_floor;
-            }
+            // legacy (按世界轴逐轴增益): 对角 P 时就是 (1-k)·p + floor (与旧规则一致);
+            // 完整 P 取 G P G + floor·I.
+            const Eigen::Matrix3d G =
+                (Eigen::Vector3d::Ones() - gain.tail<3>()).cwiseSqrt().asDiagonal();
+            const Eigen::Matrix3d Pn = G * m_Pt * G;
+            m_Pt = 0.5 * (Pn + Pn.transpose()) +
+                   Eigen::Matrix3d::Identity() * m_cfg.trans_cov_floor;
         }
     }
     m_time = pose.time;
     ++m_diag.accepted;
-    m_diag.last_gain_trans = use_dir ? dres.gain.minCoeff() : gain(3);   // 方向性: 弱方向有效增益
+    m_diag.last_gain_trans = use_dir ? tres.gain.minCoeff() : gain(3);   // 方向性: 弱方向有效增益
     m_diag.last_gain_rot = gain(0);
     m_diag.applied_trans = d_trans.norm();
     m_diag.applied_rot_deg = d_rot.norm() * 180.0 / M_PI;
@@ -589,9 +578,9 @@ void EkfPoseFusion::onAxisObservation(const Eigen::Vector3d& axis, double offset
     if (!u.allFinite() || u.norm() < 0.2) return;
     u.normalize();
 
-    // 对角先验在轴上的投影方差 -> 标量 Kalman 增益
-    double p_uu = 0.0;
-    for (int i = 0; i < 3; ++i) p_uu += u(i) * u(i) * std::max(0.0, m_P(3 + i));
+    // 先验在轴上的投影方差 -> 标量 Kalman 增益 (完整协方差: p_uu = uᵀ P u)
+    const Eigen::Vector3d Pu = m_Pt * u;
+    const double p_uu = std::max(0.0, u.dot(Pu));
     const double s = p_uu + sigma * sigma;
     if (!(s > 1e-12) || !(p_uu > 1e-12)) return;
 
@@ -603,16 +592,21 @@ void EkfPoseFusion::onAxisObservation(const Eigen::Vector3d& axis, double offset
     beta = std::max(0.0, std::min(1.0, beta));  // 只允许"少用", 不放大
     if (!std::isfinite(beta) || beta <= 0.0) return;
 
-    // 状态修正: m_p += beta * (P u / S) * offset
-    Eigen::Vector3d dp = Eigen::Vector3d::Zero();
-    for (int i = 0; i < 3; ++i) {
-        dp(i) = beta * (m_P(3 + i) * u(i) / s) * offset;
-    }
+    // 状态修正: m_p += beta * (P u / S) * offset (对角 P 时就是逐轴的 P_i·u_i/S·offset)
+    const Eigen::Vector3d dp = beta * (Pu / s) * offset;
     m_p += dp;
-    // 协方差: P_i -= beta * (P_i u_i)^2 / S (对角近似)
-    for (int i = 0; i < 3; ++i) {
-        const double pu = m_P(3 + i) * u(i);
-        m_P(3 + i) = std::max(m_cfg.trans_cov_floor, m_P(3 + i) - beta * pu * pu / s);
+    // 协方差: P -= beta * (P u)(P u)ᵀ / S (对角 P 时退化为逐轴的 P_i - beta·(P_i u_i)²/S),
+    // 再抬到特征值下限 (对角 P 时就是逐轴的 max(P_i, floor))
+    {
+        Eigen::Matrix3d Pn = m_Pt - beta * (Pu * Pu.transpose()) / s;
+        Pn = 0.5 * (Pn + Pn.transpose());
+        Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> ep(Pn);
+        if (ep.info() == Eigen::Success) {
+            Eigen::Vector3d lp = ep.eigenvalues();
+            for (int i = 0; i < 3; ++i) lp(i) = std::max(lp(i), m_cfg.trans_cov_floor);
+            Pn = ep.eigenvectors() * lp.asDiagonal() * ep.eigenvectors().transpose();
+        }
+        m_Pt = 0.5 * (Pn + Pn.transpose());
     }
     // 历史尾部同步: 下一帧的延迟观测回退到的是修正前的链, 只修正最近 0.5s,
     // 避免把很久以前(修正不适用)的位姿一起挪走。
@@ -668,9 +662,7 @@ void EkfPoseFusion::onRelative(const PoseStamped& pose,
     }
     r /= 3.0;
     // 位置协方差均值 -> 标量增益, 上限 gain_trans
-    double p = 0.0;
-    for (int i = 0; i < 3; ++i) p += m_P(3 + i);
-    p /= 3.0;
+    const double p = m_Pt.trace() / 3.0;
 
     // 新息门控: 平滑但错误的 LIO 不能每帧都拉满 max_correction_trans
     const double chi2 = e.squaredNorm() / std::max(p + r, 1e-9);
@@ -758,10 +750,127 @@ PoseStamped EkfPoseFusion::predict(double t) const {
     return out;
 }
 
+void EkfPoseFusion::reanchorHistory(double t_a, const PoseStamped& S_a,
+                                    const Eigen::Vector3d& p_fix, const Eigen::Matrix3d& R_fix) {
+    for (auto& e : m_hist) {
+        if (e.first <= t_a) continue;
+        const Eigen::Vector3d rel_p = S_a.rot.transpose() * (e.second.trans - S_a.trans);
+        const Eigen::Matrix3d rel_R = S_a.rot.transpose() * e.second.rot;
+        e.second.trans = p_fix + R_fix * rel_p;
+        e.second.rot = R_fix * rel_R;
+    }
+    while (!m_hist.empty() && m_hist.front().first < t_a) m_hist.pop_front();
+    // 在缓冲起点补一条"观测时刻、修正后"的状态: predict(t_a) 必须精确回到 t_a.
+    // 否则 t_a 落在起点之前, predict 只能回退到最新状态 = now, 转弯时位姿超前
+    // 一个处理延迟 (墙歪的根因).
+    PoseStamped at_a;
+    at_a.time = t_a;
+    at_a.trans = p_fix;
+    at_a.rot = R_fix;
+    if (!m_hist.empty() && m_hist.front().first == t_a) {
+        m_hist.front().second = at_a;
+    } else {
+        m_hist.push_front(std::make_pair(t_a, at_a));
+    }
+}
+
+void EkfPoseFusion::onAbsolute(const PoseStamped& pose,
+                               const Eigen::Matrix<double, 6, 6>& cov) {
+    if (!m_valid) {
+        reset(pose);
+        return;
+    }
+    // ---- 延迟观测: 与 onMatch 同款, 先把状态退回到观测时刻 t_a ----
+    // 绝对观测的时间戳是传感器采样时刻, 早于帧末/处理时刻; 不回退的话新息里混着
+    // v·(now - t_a) 与 ω·(now - t_a), 被当成位置/航向误差往回拉 (onMatch 同一处的修复).
+    PoseStamped S_a;
+    Eigen::Matrix3d dR_rel = Eigen::Matrix3d::Identity();
+    Eigen::Vector3d dp_rel = Eigen::Vector3d::Zero();
+    const bool delayed = histAt(pose.time, S_a);
+    if (delayed) {
+        dR_rel = S_a.rot.transpose() * m_R;
+        dp_rel = S_a.rot.transpose() * (m_p - S_a.trans);
+    } else {
+        S_a.trans = m_p;
+        S_a.rot = m_R;
+    }
+    // ---- 新息 (与观测同时刻): 平面位置 + 绕重力轴的航向 ----
+    Eigen::Vector3d e_trans = pose.trans - S_a.trans;
+    e_trans.z() = 0.0;                 // 2D 观测不观测 z
+    Eigen::Vector3d up = m_up_valid ? m_up_body
+                                    : (m_cfg.up_body_valid ? m_cfg.up_body
+                                                           : Eigen::Vector3d::UnitZ());
+    if (!up.allFinite() || up.norm() < 1e-9) up = Eigen::Vector3d::UnitZ();
+    up.normalize();
+    const Eigen::Vector3d e_rot = rotLog(pose.rot * S_a.rot.transpose());
+    const double e_yaw = e_rot.dot(up);
+    // ---- 观测噪声: 平移取协方差的平面块 (world 系); z 没被观测 (无论提供方怎么填, 反光板节点
+    // 填的是 0); 航向取旋转协方差在重力轴上的分量 ----
+    Eigen::Matrix3d R_trans = Eigen::Matrix3d::Zero();
+    R_trans.topLeftCorner<2, 2>() = cov.block<2, 2>(3, 3);
+    if (!R_trans.allFinite() || R_trans.cwiseAbs().maxCoeff() < 1e-12) {
+        R_trans = Eigen::Matrix3d::Identity() * 0.01;      // 没给协方差: 按 10 cm
+    }
+    // z 的占位方差取平面块均值: 它的增益被下面的 hold 精确置零, 但下限处理是相对 R 的最小
+    // 特征值做的 —— 取均值保证最小特征值来自平面块, 占位值不影响平面块的比例.
+    R_trans(2, 2) = 0.5 * (R_trans(0, 0) + R_trans(1, 1));
+    Eigen::Matrix3d C_rot = cov.block<3, 3>(0, 0);
+    C_rot = 0.5 * (C_rot + C_rot.transpose());
+    if (!C_rot.allFinite()) C_rot = Eigen::Matrix3d::Identity();
+    const double R_yaw = std::max(up.dot(C_rot * up), m_cfg.rot_cov_floor);
+    // ---- 增益 K = P (P+R)⁻¹ (完整协方差, trans_cov_update.h); 航向绕重力轴 ----
+    // 不做卡方门控、不做单帧限幅: 这两样是给"可能错配的扫描匹配"准备的. 绝对观测稀疏而权威,
+    // 它的信任度就是自己的协方差; 错观测的完整性要在观测源头保证 (>=3 块反光板的残差自检).
+    const TransUpdateResult tres =
+        transCovUpdate(m_Pt, R_trans, e_trans, m_cfg.gain_trans, m_cfg.trans_cov_floor,
+                       /*hold_valid=*/true, Eigen::Vector3d::UnitZ());
+    Eigen::Vector3d d_trans = Eigen::Vector3d::Zero();
+    if (tres.ok) {
+        d_trans = tres.K * e_trans;
+        d_trans.z() = 0.0;                     // z 没被观测
+        m_Pt = tres.cov_post;
+        m_diag.last_abs_gain = tres.gain(1);   // 平面内较小的那个增益 (z 方向恒为 0, 不计)
+    } else {
+        for (int i = 0; i < 2; ++i) {          // 回退: 按世界轴
+            const double r = std::max(R_trans(i, i), m_cfg.trans_cov_floor);
+            const double k = std::min(m_cfg.gain_trans, m_Pt(i, i) / (m_Pt(i, i) + r));
+            d_trans(i) = k * e_trans(i);
+            m_Pt(i, i) = (1.0 - k) * m_Pt(i, i) + m_cfg.trans_cov_floor;
+        }
+        m_diag.last_abs_gain = -1.0;
+    }
+    const double p_yaw = up.cwiseAbs2().dot(m_P_rot);
+    const double k_yaw =
+        (p_yaw + R_yaw > 1e-12) ? std::min(m_cfg.gain_rot, p_yaw / (p_yaw + R_yaw)) : 0.0;
+    // ---- 应用: 先修到 t_a 的状态, 再把 (t_a, now] 的相对运动接回来 (与 onMatch 同一写法) ----
+    const Eigen::Vector3d p_fix = S_a.trans + d_trans;
+    const Eigen::Matrix3d R_fix =
+        Eigen::AngleAxisd(k_yaw * e_yaw, up).toRotationMatrix() * S_a.rot;
+    if (delayed) {
+        m_p = p_fix + R_fix * dp_rel;
+        m_R = R_fix * dR_rel;
+    } else {
+        m_p = p_fix;
+        m_R = R_fix;
+    }
+    m_R = Eigen::Quaterniond(m_R).normalized().toRotationMatrix();
+    m_theta = rotToRpy(m_R);
+    if (delayed) reanchorHistory(pose.time, S_a, p_fix, R_fix);   // 历史尾部同步重锚 (同 onMatch)
+    // ---- 协方差: 航向沿重力轴收缩 (roll/pitch 原样); 不学陀螺零偏 (绝对锚的航向可观性弱) ----
+    for (int i = 0; i < 3; ++i) {
+        const double u2 = up(i) * up(i);
+        m_P_rot(i) = (1.0 - k_yaw * u2) * m_P_rot(i) + m_cfg.rot_cov_floor * u2;
+    }
+    m_P_theta_bg *= (1.0 - k_yaw);
+    ++m_diag.absolute_updates;
+    m_diag.last_abs_applied = d_trans.norm();
+}
+
 bool EkfPoseFusion::getCov(Eigen::Matrix<double, 6, 6>& out) const {
     if (!m_valid) return false;
     out.setZero();
-    for (int i = 0; i < 6; ++i) out(i, i) = m_P(i);
+    for (int i = 0; i < 3; ++i) out(i, i) = m_P_rot(i);
+    out.block<3, 3>(3, 3) = m_Pt;   // 平移块是完整的 (平面 2x2 含交叉项), 下游的 Mahalanobis 门据此各向异性
     return true;
 }
 

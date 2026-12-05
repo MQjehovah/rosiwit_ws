@@ -37,6 +37,10 @@ struct FusionDiag {
     int    axis_updates = 0;           // 被采纳的沿轴观测数
     double last_axis_offset = 0.0;     // 最近一次沿轴观测的原始修正量 (m)
     double last_axis_applied = 0.0;    // 最近一次实际应用的沿轴修正量 (m)
+    // ---- 绝对观测 (反光板 / 2D 激光 AMCL / UWB ..., 2026-12-05) ----
+    int    absolute_updates = 0;      // 被采纳的绝对观测数
+    double last_abs_applied = 0.0;    // 最近一次绝对观测实际应用的平移修正 (m)
+    double last_abs_gain = -1.0;      // 最近一次绝对观测的最小方向增益 (≈0 = 观测自报不可信)
 };
 
 /// 位姿融合层: 把"配准结果(观测)"变成"位姿(状态)".
@@ -93,6 +97,14 @@ public:
     /// max_step = 单帧应用上限 (m)。默认忽略 (direct 实现由管道直接软应用)。
     virtual void onAxisObservation(const Eigen::Vector3d& /*axis*/, double /*offset*/,
                                    double /*sigma*/, double /*max_step*/) {}
+
+    /// 绝对位姿观测 (反光板 / 2D 激光 AMCL / UWB ..., 2026-12-05): 平面位置 + 绕重力轴的航向,
+    /// 带协方差. 融合层把它当作一次普通的观测更新 —— 增益 K = P/(P+R) 由**观测自己的协方差**
+    /// 决定, 不借扫描匹配的可观测性 (走廊里匹配沿廊增益为 0: 绝对修正若混进匹配位姿, 就被
+    /// 当成"不可观"一起丢掉). 不 reset、不做创新门限 (完整性由观测自身保证); 没观测的自由度
+    /// (z / roll / pitch) 不动. 默认忽略 (direct 实现: 由管道直接采纳).
+    virtual void onAbsolute(const PoseStamped& /*pose*/,
+                            const Eigen::Matrix<double, 6, 6>& /*cov*/) {}
 
     /// t 时刻位姿 (推进 + 外推)
     virtual PoseStamped predict(double t) const = 0;

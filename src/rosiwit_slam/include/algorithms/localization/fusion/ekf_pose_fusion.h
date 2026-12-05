@@ -10,10 +10,12 @@ namespace rosiwit_slam {
 
 /// eskf: IMU/odom 推进 + 带协方差的匹配观测做增益修正。
 ///
-/// v1 状态 (9): p(3) / v_body(2) / θ(3 小角度)；协方差对角维护。
+/// v1 状态 (9): p(3) / v_body(2) / θ(3 小角度)；协方差: 姿态对角维护, 位置的平面块是完整的
+/// 2×2 (2026-12-05: 表达"沿廊不准、横向准")。
 ///   - 推进: onImu 用陀螺积分姿态、用 v 推进位置
 ///   - odom: z = R(θ_odom)ᵀ·Δp_odom/dt (体体系, 与 imu_ekf 先验同一套写法)
-///   - 匹配: χ² 门控 + 增益 K = P/(P+R) + 单帧修正限幅
+///   - 匹配: χ² 门控 + 增益 K = P/(P+R) + 单帧修正限幅 (trans_cov_update.h)
+///   - 绝对观测 (onAbsolute): 同一套增益, 不限幅、不做 χ² 门控
 ///
 /// 设计目标不是"更准", 而是**让一次错配不可能造成瞬移**: 1 m 的错配最多
 /// 走 max_correction_trans (默认 0.15 m), 并计入 rejected/chi2 诊断。
@@ -46,6 +48,9 @@ public:
     void onAxisObservation(const Eigen::Vector3d& axis, double offset,
                            double sigma, double max_step) override;
 
+    void onAbsolute(const PoseStamped& pose,
+                    const Eigen::Matrix<double, 6, 6>& cov) override;
+
     PoseStamped predict(double t) const override;
 
     bool getCov(Eigen::Matrix<double, 6, 6>& out) const override;
@@ -57,6 +62,10 @@ private:
     static Eigen::Matrix3d yawToRot(double yaw);
     /// 延迟观测用: 历史插值, t ∈ [front, back] 时返回该时刻的滤波器状态
     bool histAt(double t, PoseStamped& out) const;
+    /// 观测修正后把历史缓冲同步重锚到修正后的链 (下一次延迟观测要用):
+    /// t_a 之后的条目按 S_a -> (p_fix, R_fix) 搬过去, t_a 之前的裁掉, 起点补一条 t_a 时刻的修正后状态.
+    void reanchorHistory(double t_a, const PoseStamped& S_a,
+                         const Eigen::Vector3d& p_fix, const Eigen::Matrix3d& R_fix);
 
     PoseFusionConfig m_cfg;
 
@@ -74,8 +83,11 @@ private:
     Eigen::Vector2d m_v = Eigen::Vector2d::Zero();   // 体体系速度 [vx, vy]
     Eigen::Matrix2d m_v_cov = Eigen::Matrix2d::Identity();
 
-    // 位姿协方差 (对角): 0..2 = 姿态(rpy, rad^2), 3..5 = 位置(m^2)
-    Eigen::Matrix<double, 6, 1> m_P = Eigen::Matrix<double, 6, 1>::Constant(0.1);
+    // 位姿协方差: m_P_rot = 姿态 (rpy, rad², 对角); m_Pt = 位置 (world 系 m², 完整 3×3 ——
+    // 平面块是完整的 2×2, 能表达"沿廊不准、横向准"; 2026-12-05 长走廊, 原来只有对角线,
+    // 走廊里只好整个平移协方差都不收缩)
+    Eigen::Vector3d m_P_rot = Eigen::Vector3d::Constant(0.1);
+    Eigen::Matrix3d m_Pt = Eigen::Matrix3d::Identity() * 0.1;
 
     double m_last_imu_time = -1.0;
     bool   m_have_imu = false;

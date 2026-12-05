@@ -92,8 +92,12 @@ Eigen::Matrix<double, 6, 6> trustedAbsCov() {
     return C;
 }
 
-// 把地图和配置写到 /tmp, 返回配置路径; 失败返回空串. extra 追加在 absolute 段末尾.
-std::string writeFiles(const std::string& tag, const CloudType::Ptr& map, const std::string& extra) {
+// 把地图和配置写到 /tmp, 返回配置路径; 失败返回空串. extra 追加在 absolute 段末尾 (所以 extra 里
+// localization 下的键要退回 2 空格缩进).
+// local_map: global (默认) 模式下管道假定匹配器自带全图 (经地图账本), 本夹具没有账本, 匹配器
+// 实际拿不到目标 —— 扫描匹配恒失败. 需要"匹配被接受"的测试用 radius_submap.
+std::string writeFiles(const std::string& tag, const CloudType::Ptr& map, const std::string& extra,
+                       const std::string& local_map = "global") {
     const std::string base = "/tmp/rosiwit_test_absolute_anchor_" + tag;
     const std::string pcd = base + ".pcd";
     const std::string cfg = base + ".yaml";
@@ -103,7 +107,7 @@ std::string writeFiles(const std::string& tag, const CloudType::Ptr& map, const 
          "  pipeline:\n"
          "    relocalizer: none\n"
          "    motion_prior: constant_velocity\n"
-         "    local_map: global\n"
+         "    local_map: " << local_map << "\n"
          "    matcher: pp_icp\n"
          "    monitor: threshold\n"
          "    map_maintainer: none\n"
@@ -124,7 +128,6 @@ std::string writeFiles(const std::string& tag, const CloudType::Ptr& map, const 
          "    enabled: true\n"
          "    window: 0.5\n"
          "    alpha: 0.5\n"
-         "    max_trans: 2.0\n"
          "    max_yaw_deg: 30.0\n"
       << extra;
     f.close();
@@ -145,6 +148,67 @@ void feedFrame(LocalizationPipeline& lp, int i, bool with_abs,
     }
     lp.onLidar(f);
 }
+
+// ---- 长走廊 + 反光贴 (2026-12-05) ----
+// 合成一条长走廊: 两侧平行长墙 (y = 0 / y = 3), x ∈ [-20, 120]. 沿廊 (x) 平移不可观测 ——
+// 匹配沿 x 是退化的, 但两侧墙的覆盖率很高, 帧照常被接受. 长走廊里反光贴要补的正是这一维.
+CloudType::Ptr makeCorridor() {
+    CloudType::Ptr c(new CloudType());
+    for (double x = -20.0; x <= 120.0; x += 0.1)
+        for (double z = 0.0; z <= 2.5; z += 0.1) {
+            c->push_back(mkPoint(static_cast<float>(x), 0.0f, static_cast<float>(z)));
+            c->push_back(mkPoint(static_cast<float>(x), 3.0f, static_cast<float>(z)));
+        }
+    return c;
+}
+
+// 机器人在 (5, 1.5) 朝 +x 时看到的走廊 (车体系, 前后 8 m 内), 与地图一致 (完美观测).
+CloudType::Ptr corridorScan() {
+    CloudType::Ptr c(new CloudType());
+    for (double dx = -8.0; dx <= 8.0; dx += 0.2)
+        for (double z = 0.0; z <= 2.5; z += 0.2) {
+            c->push_back(mkPoint(static_cast<float>(dx), -1.5f, static_cast<float>(z)));
+            c->push_back(mkPoint(static_cast<float>(dx), 1.5f, static_cast<float>(z)));
+        }
+    return c;
+}
+
+// 每帧扫描匹配都被接受 (沿廊退化), 同时有一个各方向可信的绝对观测说车沿廊在 seed + 0.8 m 处
+// (修正量 < reset_trans). 0.1s 一帧, 共 20 帧; 结束位姿写到 out.
+bool runCorridorAbsolute(int trans_update_mode, const std::string& tag, PoseStamped* out) {
+    const CloudType::Ptr map = makeCorridor();
+    // extra 接在 absolute 段 (2 空格) 的键之后: 退回 2 空格缩进才是 localization 下的键.
+    const std::string extra =
+        "  local_map:\n    radius: 20.0\n"
+        "  pose_fusion: eskf\n  fusion:\n    trans_update_mode: " +
+        std::to_string(trans_update_mode) + "\n";
+    const std::string cfg = writeFiles(tag, map, extra, "radius_submap");
+    if (cfg.empty()) return false;
+    LocalizationPipeline lp;
+    if (!lp.init(cfg)) return false;
+    lp.setMap("/tmp/rosiwit_test_absolute_anchor_" + tag + ".pcd");
+    lp.setInitPose(makePose(5.0, 1.5, 0.0, 0.0));     // 种子: 沿廊差 0.8 m, 横向准确
+    for (int i = 0; i < 20; ++i) {
+        LidarFrame f;
+        f.cloud = corridorScan();                     // 每帧新建 (管道可能就地处理点云)
+        f.start_time = i * 0.1;
+        f.end_time = i * 0.1 + 0.1;
+        PoseStamped a = makePose(5.8, 1.5, 0.0, 0.0);
+        a.time = f.start_time;
+        lp.onAbsolute(a, trustedAbsCov());
+        lp.onLidar(f);
+    }
+    return lp.getPose(*out);
+}
+
+// 带高度和横滚的位姿 (core 系): 验证"2D 观测没观测的自由度不被改动"用.
+PoseStamped makeTilted(double x, double y) {
+    PoseStamped p = makePose(x, y, 0.9, 0.0, 0.0);      // 雷达离地 0.9 m
+    p.rot = p.rot * Eigen::AngleAxisd(3.0 * M_PI / 180.0, V3D::UnitX()).toRotationMatrix();
+    return p;
+}
+
+double rollDeg(const M3D& R) { return std::atan2(R(2, 1), R(2, 2)) * 180.0 / M_PI; }
 
 }  // namespace
 
@@ -252,6 +316,86 @@ TEST(AbsoluteAnchorTest, TiltedMountYawSigmaUsesGravityAxis) {
     }
     EXPECT_GE(localised_at, 0) << "斜装雷达下各方向可信的绝对观测没有被当成强锚";
     EXPECT_EQ(lp.getStatus(), ILocalization::LOCALIZED);
+}
+
+// 长走廊反光贴 (2026-12-05): 走廊帧被接受但沿廊退化; 反光贴观测说车沿廊偏了 0.8 m (< reset_trans).
+// 修正量 < reset_trans 的绝对修正必须落到位姿上 —— 由它自己的协方差决定增益, 而不是被扫描匹配
+// "沿廊不可观"的 (近) 零增益吃掉.
+// 抓的错: 旧实现把混入绝对修正的 out_pose 当作扫描匹配结果喂给融合层 (带的是匹配的协方差).
+// 方向性模式 (14004361 现场配置) 下沿廊分量被 axis_hold 整个丢掉, 输出位姿停在种子处.
+TEST(AbsoluteAnchorTest, CorridorReflectorsCorrectAlongCorridorDirectional) {
+    PoseStamped e;
+    ASSERT_TRUE(runCorridorAbsolute(1, "corridor_dir", &e));
+    EXPECT_NEAR(e.trans.x(), 5.8, 0.05) << "沿廊的绝对修正 (< reset_trans) 要落到位姿上";
+    EXPECT_NEAR(e.trans.y(), 1.5, 0.03) << "横向本来是准的, 不能动";
+}
+
+// 出厂默认是 legacy 模式 (trans_update_mode 0): 沿廊的大方差落在世界 x 轴上, 增益同样≈0.
+// 同一个错与融合模式无关.
+TEST(AbsoluteAnchorTest, CorridorReflectorsCorrectAlongCorridorLegacy) {
+    PoseStamped e;
+    ASSERT_TRUE(runCorridorAbsolute(0, "corridor_legacy", &e));
+    EXPECT_NEAR(e.trans.x(), 5.8, 0.05) << "沿廊的绝对修正 (< reset_trans) 要落到位姿上";
+    EXPECT_NEAR(e.trans.y(), 1.5, 0.03);
+}
+
+// ---- 2D 观测没观测的自由度 (z / roll / pitch) 不被采纳 ----
+// 反光板 / AMCL 这类 2D 观测只观测平面位置和航向; 反光板节点发的位姿是 z=0、姿态水平.
+
+// 大修正走整体重锚: 旧实现直接拿整份观测当位姿 -> z 被拉到 0、横滚被拉平.
+TEST(AbsoluteAnchorTest, RelockKeepsUnobservedDofFromCurrentPose) {
+    const CloudType::Ptr map = makeScene();
+    const std::string cfg = writeFiles("relock_dof", map, "");
+    ASSERT_FALSE(cfg.empty());
+    LocalizationPipeline lp;
+    ASSERT_TRUE(lp.init(cfg));
+    lp.setMap("/tmp/rosiwit_test_absolute_anchor_relock_dof.pcd");
+    lp.setInitPose(makeTilted(3.0, 3.0));
+    for (int i = 0; i < 10; ++i) {
+        LidarFrame f;
+        f.cloud = makeGarbageScan(1500, 7u + static_cast<unsigned>(i));
+        f.start_time = i * 0.1;
+        f.end_time = i * 0.1 + 0.1;
+        PoseStamped a = makePose(5.0, 3.0, 0.0, 0.0, 0.0);      // +2 m (-> 整体重锚); z=0、水平
+        a.time = f.start_time;
+        lp.onAbsolute(a, trustedAbsCov());
+        lp.onLidar(f);
+    }
+    PoseStamped e;
+    ASSERT_TRUE(lp.getPose(e));
+    EXPECT_NEAR(e.trans.x(), 5.0, 0.05) << "平面位置被观测: 采纳";
+    EXPECT_NEAR(e.trans.z(), 0.9, 1e-6) << "z 没被观测: 沿用当前位姿";
+    EXPECT_NEAR(rollDeg(e.rot), 3.0, 1e-6) << "横滚没被观测: 沿用当前位姿";
+}
+
+// 小修正路径 (未被接收的帧 / direct 融合): 节点把没观测的自由度报成 0 方差, 旧实现据此把
+// 它们当成"可信"一并采纳 —— z 和横滚每帧被拉向观测值一半.
+TEST(AbsoluteAnchorTest, SmallCorrectionIgnoresUnobservedDof) {
+    const CloudType::Ptr map = makeScene();
+    const std::string cfg = writeFiles("small_dof", map, "");
+    ASSERT_FALSE(cfg.empty());
+    LocalizationPipeline lp;
+    ASSERT_TRUE(lp.init(cfg));
+    lp.setMap("/tmp/rosiwit_test_absolute_anchor_small_dof.pcd");
+    lp.setInitPose(makeTilted(3.0, 3.0));
+    Eigen::Matrix<double, 6, 6> C = Eigen::Matrix<double, 6, 6>::Zero();   // 反光板节点的填法: 只有 x/y/yaw
+    C(2, 2) = 0.02 * 0.02;
+    C(3, 3) = C(4, 4) = 0.05 * 0.05;
+    for (int i = 0; i < 10; ++i) {
+        LidarFrame f;
+        f.cloud = makeGarbageScan(1500, 7u + static_cast<unsigned>(i));
+        f.start_time = i * 0.1;
+        f.end_time = i * 0.1 + 0.1;
+        PoseStamped a = makePose(3.3, 3.0, 0.0, 0.0, 0.0);      // +0.3 m (< reset_trans); z=0、水平
+        a.time = f.start_time;
+        lp.onAbsolute(a, C);
+        lp.onLidar(f);
+    }
+    PoseStamped e;
+    ASSERT_TRUE(lp.getPose(e));
+    EXPECT_GT(e.trans.x(), 3.2) << "平面位置被观测: 采纳";
+    EXPECT_NEAR(e.trans.z(), 0.9, 1e-6) << "z 没被观测, 即使观测把 z 方差报成 0";
+    EXPECT_NEAR(rollDeg(e.rot), 3.0, 1e-6) << "横滚没被观测, 即使观测把旋转方差报成 0";
 }
 
 int main(int argc, char** argv) {

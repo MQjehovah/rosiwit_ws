@@ -420,7 +420,7 @@ localization:
     enabled: false  # 是否启用绝对约束
     window: 0.5               # 观测有效窗口(s)
     alpha: 0.5                # 融合权重
-    max_trans: 2.0            # 创新门限(m)
+    # max_trans 已删除 (2026-12-05): 自 a46802a 起核心里就没有代码使用它.
     max_yaw_deg: 30.0
     topic: absolute_pose # 绝对位姿话题
     datum_x: 0.0 # 绝对源系到地图系x偏移(m)

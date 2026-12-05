@@ -738,7 +738,6 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         m_abs_cfg.enabled   = getv<bool>(abc, "enabled", m_abs_cfg.enabled);
         m_abs_cfg.window    = getv<double>(abc, "window", m_abs_cfg.window);
         m_abs_cfg.alpha     = getv<double>(abc, "alpha", m_abs_cfg.alpha);
-        m_abs_cfg.max_trans = getv<double>(abc, "max_trans", m_abs_cfg.max_trans);
         m_abs_cfg.max_yaw_deg = getv<double>(abc, "max_yaw_deg", m_abs_cfg.max_yaw_deg);
         m_abs_cfg.sigma_max = getv<double>(abc, "sigma_max", m_abs_cfg.sigma_max);
         m_abs_cfg.yaw_sigma_max = getv<double>(abc, "yaw_sigma_max", m_abs_cfg.yaw_sigma_max);
@@ -4607,17 +4606,21 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     // 各向同性混合会把沿廊位置一起拽偏; 修正量大时直接重锚, 而不是"慢慢混"。
     if (m_abs_cfg.enabled && m_has_abs &&
         std::fabs(f.end_time - m_abs_time) < m_abs_cfg.window) {
-        const Eigen::Vector3d e = m_abs_pose.trans - out_pose.trans;
-        Eigen::Matrix3d C = m_abs_cov.block<3, 3>(3, 3);
-        if (!C.allFinite() || C.cwiseAbs().maxCoeff() < 1e-12) {
-            C = Eigen::Matrix3d::Identity() * 0.01;
+        // 2D 观测 (2026-12-05): 反光板 / 2D 激光这类绝对观测只约束平面位置 (map 系 x/y) 和
+        // 绕重力轴的航向. z / roll / pitch 没被观测 —— 无论提供方把它们的方差填成 0 (反光板
+        // 节点) 还是大数, 都不采纳, 沿用当前位姿. (旧实现按 3D 处理: 重锚时 z 被拉到 0、
+        // 横滚被拉平; 小修正路径每帧拉一半.)
+        const Eigen::Vector2d e2 = (m_abs_pose.trans - out_pose.trans).head<2>();
+        Eigen::Matrix2d C2 = m_abs_cov.block<2, 2>(3, 3);
+        if (!C2.allFinite() || C2.cwiseAbs().maxCoeff() < 1e-12) {
+            C2 = Eigen::Matrix2d::Identity() * 0.01;
         }
-        Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es(0.5 * (C + C.transpose()));
-        Eigen::Vector3d d = Eigen::Vector3d::Zero();
+        Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> es(0.5 * (C2 + C2.transpose()));
+        Eigen::Vector2d d2 = Eigen::Vector2d::Zero();
         if (es.info() == Eigen::Success) {
-            const Eigen::Vector3d e_hat = es.eigenvectors().transpose() * e;
-            Eigen::Vector3d g = Eigen::Vector3d::Zero();
-            for (int i = 0; i < 3; ++i) {
+            const Eigen::Vector2d e_hat = es.eigenvectors().transpose() * e2;
+            Eigen::Vector2d g = Eigen::Vector2d::Zero();
+            for (int i = 0; i < 2; ++i) {
                 const double sigma = std::sqrt(std::max(0.0, es.eigenvalues()(i)));
                 if (sigma <= m_abs_cfg.sigma_max) {
                     g(i) = m_abs_cfg.alpha *
@@ -4625,7 +4628,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                                               std::max(1e-6, m_abs_cfg.sigma_max));
                 }
             }
-            d = es.eigenvectors() * (g.asDiagonal() * e_hat);
+            d2 = es.eigenvectors() * (g.asDiagonal() * e_hat);
         }
         // 航向不确定度 = 旋转协方差在**重力轴**上的分量 (up_body: 体系内的"上", 来自安装外参).
         // 不能直接取 cov(2,2): 核心体系 = 雷达系, 雷达斜装时体系 z 轴不是重力轴 —— 绝对观测在 base 系里
@@ -4638,33 +4641,51 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         }
         const M3D Crot_abs = m_abs_cov.block<3, 3>(0, 0);
         const double yaw_sigma = std::sqrt(std::max(0.0, up_abs.dot(Crot_abs * up_abs)));
-        Eigen::Quaterniond q_cur(out_pose.rot);
-        const Eigen::Quaterniond q_abs(Eigen::Quaterniond(m_abs_pose.rot).normalized());
-        const Eigen::Quaterniond qe(q_cur.conjugate() * q_abs);
-        const double dyaw_deg =
-            std::fabs(2.0 * std::atan2(qe.vec().norm(), std::fabs(qe.w()))) * 57.2957795;
+        // 航向新息 = 相对转动 (body 系) 在重力轴上的分量, 带符号. 不用总转角: 观测是水平的,
+        // 车在坡上时总转角里混着没被观测的 roll/pitch.
+        double dyaw = 0.0;
+        {
+            const Eigen::AngleAxisd aa(out_pose.rot.transpose() * m_abs_pose.rot);
+            Eigen::Vector3d axis = aa.axis();
+            if (axis.allFinite()) dyaw = aa.angle() * axis.dot(up_abs);
+        }
+        const double dyaw_deg = std::fabs(dyaw) * 57.2957795;
         if (dyaw_deg <= m_abs_cfg.max_yaw_deg) {
             // 绝对强锚 (2026-12-05): 这个观测通过了航向门限、确实被本帧消费; 若平面内所有平移
             // 方向 (地图系 x-y 协方差的最大特征值) 和航向的 sigma 都足够小, 本帧位姿就是由它
             // 支撑的 —— 状态机据此把它算作强证据, 不再看 3D 匹配的得分 (见 localization_health.h).
             {
-                const double a = C(0, 0), b = C(0, 1), c = C(1, 1);
+                const double a = C2(0, 0), b = C2(0, 1), c = C2(1, 1);
                 const double lam_max = 0.5 * (a + c) +
                                        std::sqrt(std::max(0.0, 0.25 * (a - c) * (a - c) + b * b));
                 m_abs_strong = absoluteIsStrongAnchor(std::sqrt(std::max(0.0, lam_max)), yaw_sigma,
                                                       m_abs_cfg.strong_sigma, m_abs_cfg.strong_yaw_sigma);
             }
-            if (d.norm() > m_abs_cfg.reset_trans) {
-                // 大修正: 完整重锚, 避免"这一帧混合、下一帧被先验拉回"。
-                PoseStamped np = m_abs_pose;
+            if (d2.norm() > m_abs_cfg.reset_trans) {
+                // 大修正: 完整重锚, 避免"这一帧混合、下一帧被先验拉回"。只采纳被观测的量
+                // (平面位置 + 航向); z / roll / pitch 沿用当前位姿.
+                PoseStamped np = out_pose;
                 np.time = f.end_time;
+                np.trans.head<2>() = m_abs_pose.trans.head<2>();
+                np.rot = out_pose.rot * Eigen::AngleAxisd(dyaw, up_abs).toRotationMatrix();
                 adoptPoseRelock(np, "absolute");
                 out_pose = m_pose;
+            } else if (accepted && m_fusion && m_fusion->name() != "direct") {
+                // eskf 且本帧匹配被接收 (2026-12-05 长走廊反光贴): 交给估计器做一次观测更新, 不在这里
+                // 混进 out_pose. 下面的融合更新把 out_pose 当作扫描匹配结果 (带的是匹配的协方差) ——
+                // 走廊里匹配沿廊增益为 0, 混进去的沿廊修正就被当成"不可观"丢掉 (reset_trans 以下的
+                // 沿廊偏差修不掉). 按时间先后: 绝对观测 (采样时刻) 先于扫描匹配 (帧末) 处理,
+                // 估计器才能回退到采样时刻 (见 EkfPoseFusion::onAbsolute).
+                std::lock_guard<std::mutex> fk(m_fusion_mu);
+                m_fusion->onAbsolute(m_abs_pose, m_abs_cov);
             } else {
-                out_pose.trans += d;
+                out_pose.trans.head<2>() += d2;
                 if (yaw_sigma <= m_abs_cfg.yaw_sigma_max) {
-                    out_pose.rot =
-                        q_cur.slerp(m_abs_cfg.alpha, q_abs).normalized().toRotationMatrix();
+                    // 只转航向 (绕重力轴), 不做 3D slerp: 那会把没被观测的 roll/pitch 也拉向观测值.
+                    out_pose.rot = (Eigen::Quaterniond(out_pose.rot) *
+                                    Eigen::Quaterniond(Eigen::AngleAxisd(m_abs_cfg.alpha * dyaw, up_abs)))
+                                       .normalized()
+                                       .toRotationMatrix();
                 }
                 // 本帧 3D 匹配没被接收时, 下面的融合/先验锚定 (if (accepted)) 不会执行, 先验的
                 // 位置锚点留在旧处 -> 下一帧 guess 又从旧锚点出发, 这次修正等于白做 (实测: 输出

@@ -876,8 +876,8 @@ localization:
     enabled: true   # 是否启用绝对约束 (反光板节点发 /absolute_pose; 2D 激光 AMCL 也走这条通路)
     topic: /absolute_pose # 绝对位姿话题
     window: 0.5               # 观测有效窗口(s)
-    alpha: 0.5                # 融合权重
-    max_trans: 2.0            # 创新门限(m)
+    alpha: 0.5                # 融合权重 (只用于: 未被接收的帧 / direct 模式的小修正混合, 以及"大修正"的判定)
+    # max_trans 已删除 (2026-12-05): 自 a46802a 起就没有代码使用它. 核心不对绝对观测做平移创新门限.
     # 方向性采纳 (2026-11-30): 只跟随 σ<=sigma_max 的平移方向; 大修正直接重锚。
     sigma_max: 0.4            # 平移方向采纳上限 (m)
     yaw_sigma_max: 0.10       # yaw 采纳上限 (rad)
