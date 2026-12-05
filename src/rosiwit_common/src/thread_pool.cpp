@@ -1,5 +1,7 @@
 #include "rosiwit_common/thread_pool.hpp"
 
+#include "rosiwit_common/thread.hpp"
+
 #include <algorithm>
 #include <cstdio>
 #include <exception>
@@ -15,12 +17,13 @@ ThreadPool::ThreadPool(std::vector<LaneSpec> lanes)
     lane->name = spec.name;
     lane->capacity = std::max<size_t>(1, spec.capacity);
     lane->overflow = spec.overflow;
+    lane->nice = spec.nice;
     lane_by_name_[spec.name] = lane;
     lanes_.push_back(lane);
     const int n = std::max(1, spec.threads);
     lane->threads.reserve(static_cast<size_t>(n));
     for (int i = 0; i < n; ++i) {
-      lane->threads.emplace_back([this, lane]() { workerLoop(lane); });
+      lane->threads.emplace_back([this, lane, i]() { workerLoop(lane, i); });
     }
   }
 }
@@ -59,8 +62,11 @@ void ThreadPool::finishJob(const Job & job, bool ok)
   }
 }
 
-void ThreadPool::workerLoop(std::shared_ptr<Lane> lane)
+void ThreadPool::workerLoop(std::shared_ptr<Lane> lane, int index)
 {
+  // 线程名 = lane 名 + 序号 (截到 15 字符): top -H / perf 记录里能认出是哪条 lane
+  setCurrentThreadName(lane->name + "_" + std::to_string(index));
+  if (lane->nice != 0) { setCurrentThreadNice(lane->nice); }
   for (;;) {
     Job job;
     {

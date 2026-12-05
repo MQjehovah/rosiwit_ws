@@ -24,7 +24,8 @@ class PeriodicThread
 public:
   using Tick = std::function<void()>;
 
-  PeriodicThread(std::string name, std::chrono::microseconds period, Tick tick);
+  PeriodicThread(std::string name, std::chrono::microseconds period, Tick tick,
+                 int nice = 0);
   ~PeriodicThread();
 
   PeriodicThread(const PeriodicThread &) = delete;

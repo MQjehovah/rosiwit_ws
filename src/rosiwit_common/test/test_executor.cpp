@@ -4,7 +4,14 @@
 #include <chrono>
 #include <thread>
 #include <vector>
+#include <set>
+#include <string>
 
+#if defined(__linux__)
+#include <pthread.h>
+#endif
+
+#include "rosiwit_common/thread.hpp"
 #include "rosiwit_common/thread_pool.hpp"
 
 using namespace rosiwit_common;
@@ -175,6 +182,74 @@ TEST(ThreadPool, PriorityRunsHighFirst)
   ASSERT_EQ(order.size(), 2u);
   EXPECT_EQ(order[0], 9);
 }
+
+// ---------------------------------------------------------------------------
+// lane 优先级与线程名 (2026-12-05)。后台 lane (发布 / 栅格渲染 / 2D 匹配) 与跟踪线程
+// 平权时会拖垮跟踪; 另外 pool 线程以前没有名字, 设备上按线程看 CPU 分不清谁是谁。
+// ---------------------------------------------------------------------------
+
+TEST(ThreadPool, LaneNiceIsAppliedToEveryWorker)
+{
+  ThreadPool pool({{"bg", 2, 16, LaneOverflow::kReject, kNiceBackground}});
+  std::atomic<int> n0{999};
+  std::atomic<int> n1{999};
+  pool.submit("bg", {"a", 0}, [&](CancelToken) {
+    n0 = currentThreadNice();
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+    while (std::chrono::steady_clock::now() < until) {      // 占住一条线程
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  });
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (n0.load() == 999 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  pool.submit("bg", {"b", 0}, [&](CancelToken) { n1 = currentThreadNice(); });   // 落到另一条线程
+  pool.shutdown(true);
+  EXPECT_EQ(n0.load(), kNiceBackground);
+  EXPECT_EQ(n1.load(), kNiceBackground);
+}
+
+TEST(ThreadPool, LaneWithoutNiceKeepsInheritedPriority)
+{
+  ThreadPool pool({{"plain", 1, 16, LaneOverflow::kReject}});
+  std::atomic<int> seen{999};
+  pool.submit("plain", {"j", 0}, [&](CancelToken) { seen = currentThreadNice(); });
+  pool.shutdown(true);
+  EXPECT_EQ(seen.load(), currentThreadNice());
+}
+
+#if defined(__linux__)
+TEST(ThreadPool, WorkersAreNamedAfterTheirLane)
+{
+  ThreadPool pool({{"pool", 2, 16, LaneOverflow::kReject}});
+  std::mutex mu;
+  std::set<std::string> names;
+  std::atomic<int> arrived{0};
+  std::atomic<bool> release{false};
+  for (int i = 0; i < 2; ++i) {
+    pool.submit("pool", {"j", 0}, [&](CancelToken) {
+      char name[16] = {0};
+      pthread_getname_np(pthread_self(), name, sizeof(name));
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        names.insert(name);
+      }
+      arrived.fetch_add(1);
+      while (!release.load()) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+    });
+  }
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (arrived.load() < 2 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  release = true;
+  pool.shutdown(true);
+  // top -H / perf 记录里能按 lane 名认出线程 (pthread 名字上限 15 字符)
+  const std::set<std::string> expected{"pool_0", "pool_1"};
+  EXPECT_EQ(names, expected);
+}
+#endif
 
 int main(int argc, char ** argv)
 {

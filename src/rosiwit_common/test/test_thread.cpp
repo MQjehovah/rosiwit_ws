@@ -101,6 +101,65 @@ TEST(Thread, AbandonDoesNotBlockDestructor)
 }
 
 
+// ---------------------------------------------------------------------------
+// 线程优先级 (nice)。背景 (2026-12-05): 整机过载时栅格重建/发布/后端这些后台线程
+// 与跑激光-惯性里程计的跟踪线程平权, 跟踪线程被拖到每秒只处理 28 个 IMU。
+// 后台线程必须在创建时降优先级, 跟踪线程尽量提优先级。
+// ---------------------------------------------------------------------------
+
+TEST(Thread, NiceIsAppliedToTheWorkerThread)
+{
+  std::atomic<int> seen{999};
+  Thread t("bg", [&](CancelToken) { seen = currentThreadNice(); }, kNiceHeavyBackground);
+  t.join();
+  EXPECT_EQ(seen.load(), kNiceHeavyBackground);   // 调高 nice 不需要特权, 必须生效
+}
+
+TEST(Thread, DefaultKeepsInheritedPriority)
+{
+  std::atomic<int> seen{999};
+  Thread t("plain", [&](CancelToken) { seen = currentThreadNice(); });
+  t.join();
+  EXPECT_EQ(seen.load(), currentThreadNice());    // 没指定 nice 就不碰
+}
+
+TEST(Thread, UnprivilegedNegativeNiceIsHarmless)
+{
+  // 跟踪线程想 nice(-5): 没有 CAP_SYS_NICE 时设不上, 线程必须照常运行, 优先级不低于原来的值
+  std::atomic<int> seen{999};
+  std::atomic<bool> ran{false};
+  Thread t("track", [&](CancelToken) { seen = currentThreadNice(); ran = true; }, kNiceTracking);
+  t.join();
+  const int parent = currentThreadNice();
+  EXPECT_TRUE(ran.load());
+  EXPECT_TRUE(seen.load() == kNiceTracking || seen.load() >= parent);
+}
+
+TEST(Thread, LowerNiceMeansHigherPriority)
+{
+  // 档位约定必须成立: 跟踪 < 普通 < 后台 < 重活 (nice 越小优先级越高)
+  EXPECT_LT(kNiceTracking, 0);
+  EXPECT_LT(0, kNiceBackground);
+  EXPECT_LT(kNiceBackground, kNiceHeavyBackground);
+}
+
+TEST(PeriodicThread, NiceIsAppliedToTheTickThread)
+{
+  std::atomic<int> seen{999};
+  std::atomic<bool> got{false};
+  PeriodicThread p("bg", std::chrono::milliseconds(10), [&] {
+    if (!got.exchange(true)) { seen = currentThreadNice(); }
+  }, kNiceBackground);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!got.load() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  p.requestStop();
+  p.join();
+  ASSERT_TRUE(got.load());
+  EXPECT_EQ(seen.load(), kNiceBackground);
+}
+
 int main(int argc, char ** argv)
 {
   testing::InitGoogleTest(&argc, argv);

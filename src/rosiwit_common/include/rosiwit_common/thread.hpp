@@ -21,13 +21,31 @@
 namespace rosiwit_common
 {
 
+// ---- 线程优先级 (nice) ----
+// 只用普通调度策略里的 nice (同进程线程之间比较), **不碰 SCHED_FIFO/RR**:
+// 系统级实时优先级曾让整机硬重启 (docs/ros1_deploy_runbook.md §4.1)。
+// 背景 (2026-12-05): 整机过载时栅格重建/发布/后端与跑激光-惯性里程计的跟踪线程平权,
+// 跟踪线程被拖到每秒只处理 28 个 IMU, 里程计发散。后台线程创建时降优先级。
+inline constexpr int kNiceTracking = -5;         // 跟踪线程: 调低 nice 需要 CAP_SYS_NICE, 设不上就保持 0
+inline constexpr int kNiceBackground = 5;        // 后台: 发布 / 后端优化 / 地图维护
+inline constexpr int kNiceHeavyBackground = 10;  // 重活: 栅格重建
+
+/// 当前线程的 nice (非 Linux 恒为 0)
+int currentThreadNice();
+/// 把当前线程的 nice 设为 target, 返回读回的实际值。调高 (正值) 总是允许;
+/// 调低需要特权, 拿不到时保持原值 —— 调用方不能把它当错误。
+int setCurrentThreadNice(int target);
+/// 线程名写进 OS (top -H / perf 按名字认线程; 上限 15 字符, 超出截断)
+void setCurrentThreadName(const std::string & name);
+
 class Thread
 {
 public:
   using Body = std::function<void(CancelToken)>;
 
   /// body 在独立线程里执行; 返回后线程结束。body 抛异常会被捕获并打到 stderr。
-  Thread(std::string name, Body body);
+  /// nice: 0 = 不碰 (继承创建线程的值); 非 0 = 线程启动时设成该值 (见 kNice*)。
+  Thread(std::string name, Body body, int nice = 0);
   ~Thread();
 
   Thread(const Thread &) = delete;
@@ -55,6 +73,7 @@ public:
 private:
   std::string name_;
   Body body_;
+  int nice_ = 0;
   CancellationSource source_;
   std::thread thread_;
 };

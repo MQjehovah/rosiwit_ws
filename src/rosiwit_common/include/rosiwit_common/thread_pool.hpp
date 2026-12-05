@@ -65,6 +65,7 @@ private:
     std::string name;
     size_t capacity = 16;
     LaneOverflow overflow = LaneOverflow::kReject;
+    int nice = 0;
     std::mutex mu;
     std::condition_variable cv_job;     // 有活干/要退出
     std::condition_variable cv_space;   // 有空间 (kBlock 用)
@@ -73,7 +74,7 @@ private:
     std::vector<std::thread> threads;
   };
 
-  void workerLoop(std::shared_ptr<Lane> lane);
+  void workerLoop(std::shared_ptr<Lane> lane, int index);
   /// 队尾里挑优先级最高的 (同优先级取最早); 空则 false。
   static bool takeBest(Lane & lane, Job & out);
   void finishJob(const Job & job, bool ok);

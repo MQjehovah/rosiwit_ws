@@ -42,6 +42,7 @@ struct LaneSpec
   int threads = 1;                 // 1 = 串行 lane (顺序执行所有任务)
   size_t capacity = 16;
   LaneOverflow overflow = LaneOverflow::kReject;
+  int nice = 0;                    // 工作线程的 nice (rosiwit_common::kNice*); 0 = 不碰
 };
 
 struct JobOptions

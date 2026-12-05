@@ -8,7 +8,8 @@
 namespace rosiwit_common
 {
 
-PeriodicThread::PeriodicThread(std::string name, std::chrono::microseconds period, Tick tick)
+PeriodicThread::PeriodicThread(std::string name, std::chrono::microseconds period, Tick tick,
+                               int nice)
 : period_(std::max<std::chrono::microseconds>(period, std::chrono::microseconds(1)))
 {
   auto * ticks = &ticks_;
@@ -44,7 +45,7 @@ PeriodicThread::PeriodicThread(std::string name, std::chrono::microseconds perio
           std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
       }
-    }));
+    }, nice));
 }
 
 PeriodicThread::~PeriodicThread()
