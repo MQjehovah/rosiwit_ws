@@ -675,8 +675,9 @@ bool Ros1SlamInterface::doStopMap(
     // 现场 /switch_map_pro FAILED。这里把 image 改回正式文件名。
     {
         const std::string yaml_path = base + ".yaml";
-        const size_t slash = base.find_last_of('/');
-        const std::string img = ((slash == std::string::npos) ? base : base.substr(slash + 1)) + ".pgm";
+        // 2026-12-04: image 写绝对路径。旧加载器/App 在非地图目录的 cwd 下解析
+        // 相对路径会找不到 pgm; base 是 /stop_map_operation 传入的绝对地图路径。
+        const std::string img = base + ".pgm";
         std::ifstream fin(yaml_path);
         std::string text, line;
         while (std::getline(fin, line)) {
