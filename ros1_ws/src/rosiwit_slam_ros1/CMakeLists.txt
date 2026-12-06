@@ -296,6 +296,12 @@ if(CATKIN_ENABLE_TESTING)
         target_link_libraries(test_ieskf_wheel_speed rosiwit_slam_ros1_lib)
     endif()
 
+    # 2026-12-06: 激光量测噪声按后验方差因子定标 (协方差自洽)
+    catkin_add_gtest(test_ieskf_noise_scaling ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_ieskf_noise_scaling.cpp)
+    if(TARGET test_ieskf_noise_scaling)
+        target_link_libraries(test_ieskf_noise_scaling rosiwit_slam_ros1_lib)
+    endif()
+
     # 2026-12-04: 低分帧的接收仲裁 (预测位姿本身已被地图解释时保留预测位姿)
     catkin_add_gtest(test_accept_arbitration ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_accept_arbitration.cpp)
     if(TARGET test_accept_arbitration)

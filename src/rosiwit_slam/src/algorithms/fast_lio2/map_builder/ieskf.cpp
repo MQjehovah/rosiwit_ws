@@ -630,7 +630,37 @@ void IESKF::update()
     // L.block<3, 3>(6, 6) = JrInv(delta.segment<3>(6));
     L.block<3, 3>(0, 0) = Jr(delta.segment<3>(0));
     L.block<3, 3>(6, 6) = Jr(delta.segment<3>(6));
-    m_P = L * H.ldlt().solve(M21D::Identity()) * L.transpose();
+
+    // [D2] 激光量测噪声按后验方差因子定标 (最小二乘里标准的 sigma_hat^2 = v^T P v / (m - n)):
+    // 收敛点上的加权残差平方和比配置的噪声大 s2 倍时, 激光信息就只值 1/s2. 配置的 lidar_cov_inv
+    // 是被认为的下限噪声, 所以只放大不缩小. 残差方程不足以估计方差 (rows <= 6) 时不动.
+    // 不缩放时与原公式逐位一致.
+    double s2 = 1.0;
+    if (m_scale_lidar_noise && any_valid_iter && shared_data.rows > 6) {
+        s2 = std::max(1.0, shared_data.chi2 / static_cast<double>(shared_data.rows - 6));
+    }
+    if (s2 > 1.0) {
+        // 在最后一次线性化点上 (H/b 就是那里求的) 重解, 先验项不动, 激光项按 1/s2:
+        //   inc = -(P^-1 + H_lidar/s2)^-1 (P^-1 * delta_lin + b_lidar/s2)
+        // 与循环里同一套约定: inc 是相对线性化点的修正, 当前状态已经加过上一次的 inc (= delta), 只补差值.
+        const V21D delta_lin = (m_x - predict_x) - delta;   // 线性化点相对预测状态的偏差
+        M21D J = M21D::Identity();
+        J.block<3, 3>(0, 0) = JrInv(delta_lin.segment<3>(0));
+        J.block<3, 3>(6, 6) = JrInv(delta_lin.segment<3>(6));
+        const M21D Pinv = m_P.inverse();
+        M21D Hs = J.transpose() * Pinv * J;
+        V21D bs = J.transpose() * Pinv * delta_lin;
+        Hs.block<12, 12>(0, 0) += shared_data.H / s2;
+        bs.block<12, 1>(0, 0) += shared_data.b / s2;
+        const V21D step = -Hs.ldlt().solve(bs) - delta;
+        m_x += step;
+        m_x.clampPhysical();
+        L.block<3, 3>(0, 0) = Jr(step.segment<3>(0));
+        L.block<3, 3>(6, 6) = Jr(step.segment<3>(6));
+        m_P = L * Hs.ldlt().solve(M21D::Identity()) * L.transpose();
+    } else {
+        m_P = L * H.ldlt().solve(M21D::Identity()) * L.transpose();
+    }
 
     // 物理速度限幅 (安全网): 状态速度超物理上限(清洁机器人 ~1m/s, 默认 3m/s 留余量)
     // 视为被坏更新污染 -> 截断。防止一次错配把速度打爆后位姿狂奔

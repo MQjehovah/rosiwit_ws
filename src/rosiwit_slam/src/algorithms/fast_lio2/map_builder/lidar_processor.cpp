@@ -675,6 +675,8 @@ double LidarProcessor::robustWeight(double residual) const
 void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
 {
     m_trace_valid = true;   // [诊断] 本帧是否产生有效的 LiDAR 约束 (见 process 末尾的逐帧日志)
+    share_data.chi2 = 0.0;  // [D2] 本次线性化点上的加权威残差平方和 (与 H/b 同一次求值)
+    share_data.rows = 0;
     int size = m_cloud_down_lidar->size();
 #ifdef MP_EN
     omp_set_num_threads(MP_PROC_NUM);
@@ -906,6 +908,9 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
             }
             share_data.H += J.transpose() * m_config.lidar_cov_inv * m_effect_weight[i] * J;
             share_data.b += J.transpose() * m_config.lidar_cov_inv * m_effect_weight[i] * norm_p.intensity;
+            share_data.chi2 += m_config.lidar_cov_inv * m_effect_weight[i] *
+                                norm_p.intensity * norm_p.intensity;
+            ++share_data.rows;
         }
         return;
     }
@@ -935,6 +940,8 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
             }
             share_data.H += J.transpose() * m_config.lidar_cov_inv * w * J;
             share_data.b += J.transpose() * m_config.lidar_cov_inv * w * residual;
+            share_data.chi2 += m_config.lidar_cov_inv * w * residual * residual;
+            ++share_data.rows;
         }
         else
         {
@@ -954,6 +961,8 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
             }
             share_data.H += J3.transpose() * m_config.lidar_cov_inv * w * J3;
             share_data.b += J3.transpose() * m_config.lidar_cov_inv * w * r3;
+            share_data.chi2 += m_config.lidar_cov_inv * w * r3.squaredNorm();
+            share_data.rows += 3;
         }
     }
 }

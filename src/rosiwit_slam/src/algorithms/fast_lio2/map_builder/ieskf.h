@@ -22,6 +22,10 @@ public:
     double res = 1e10;
     bool valid = false;
     size_t iter_num = 0;
+    // [D2] 本次线性化点上的加权威残差平方和 sum w_i * lidar_cov_inv * r_i^2 与残差方程数
+    // (点到面每点 1 行, 点到点每点 3 行). 配置的量测噪声如实时 chi2/(rows-6) ≈ 1.
+    double chi2 = 0.0;
+    int rows = 0;
 };
 struct Input
 {
@@ -77,6 +81,9 @@ public:
     /// [开关] 弱方向自适应降权 (0 = 关闭, 只检测): gain_k = clamp((r_k/thr)^0.25, gain, 1).
     /// 没有删除路径, 该方向至少保留 gain 的信息量.
     void setDegenerateGain(double g) { m_degenerate_gain = g; }
+    /// [D2] 激光量测噪声按后验方差因子定标: IEKF 收敛后 s2 = max(1, chi2/(rows-6)),
+    /// 激光信息矩阵与右端项按 1/s2 缩放后再解一次. 只放大不缩小. 默认关.
+    void setScaleLidarNoiseByResiduals(bool en) { m_scale_lidar_noise = en; }
     void setAccelBiasMax(double v) { State::accel_bias_max = std::max(0.01, v); }
     void setPhysicalClamp(bool en) { State::physical_clamp_enable = en; }
     // 状态速度物理上限(m/s); <=0 关闭。坏配准把速度打爆后的最后一道刹车(见 update)。
@@ -151,6 +158,7 @@ private:
     double m_degenerate_eigen_ratio = 0.02;
     bool m_official_p_update = true;
     double m_degenerate_gain = 0.0;   // 0 = 关闭降权 (只检测)
+    bool m_scale_lidar_noise = false; // [D2] 激光量测噪声按后验方差因子定标
     double m_max_vel = 3.0;
     double m_last_dt = 0.1;          // 上次 predict 的 dt (s), 供单帧位姿限幅使用
     double m_max_step_factor = 2.0;  // 单帧位移上限 = factor * max_vel * dt
