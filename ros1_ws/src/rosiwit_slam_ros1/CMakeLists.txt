@@ -121,6 +121,12 @@ install(TARGETS repair_map_grid RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINA
 add_executable(bench_matcher src/tools/bench_matcher.cpp)
 target_link_libraries(bench_matcher rosiwit_slam_ros1_lib)
 
+# 离线确定性建图基准: bag -> 核心 (与节点同一个核心、同一份点云转换), 不依赖墙钟时序.
+# 开发工具, 不安装.
+add_executable(bench_mapping src/tools/bench_mapping.cpp)
+target_link_libraries(bench_mapping rosiwit_slam_ros1_lib ${catkin_LIBRARIES})
+add_dependencies(bench_mapping ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+
 add_executable(map_cleanup src/tools/map_cleanup.cpp)
 target_link_libraries(map_cleanup rosiwit_slam_ros1_lib)
 add_dependencies(map_cleanup ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})

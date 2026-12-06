@@ -610,6 +610,7 @@ void LidarProcessor::process(SyncPackage &package)
     if (m_config.trace_frames) {
         auto yawDeg = [](const M3D &R) { return std::atan2(R(1, 0), R(0, 0)) * 180.0 / M_PI; };
         const State &fin = m_kf->x();
+        const M21D P_now = m_kf->P();   // (诊断快照)
         // ROS 时间 ~1.8e9, cout 默认 6 位有效数字会把它打成 1.79631e+09 (所有帧一个值), 必须定点输出
         char tbuf[32];
         std::snprintf(tbuf, sizeof(tbuf), "%.3f", package.cloud_end_time);
@@ -629,6 +630,9 @@ void LidarProcessor::process(SyncPackage &package)
                   << "," << fin.v.x() << "," << fin.v.y() << "," << fin.bg.z()
                   << " odo=" << m_odom_pos_x << "," << m_odom_pos_y << "," << m_odom_yaw_abs * 180.0 / M_PI
                   << "," << m_odom_v_fwd << "," << m_odom_yaw_rate * 180.0 / M_PI
+                  // P = 更新后协方差对角元 (世界系 x,y,z 位置方差; x,y,z 速度方差), 一致性核对用
+                  << " P=" << P_now(3, 3) << "," << P_now(4, 4) << "," << P_now(5, 5)
+                  << "," << P_now(12, 12) << "," << P_now(13, 13) << "," << P_now(14, 14)
                   << std::endl;
     }
 

@@ -27,6 +27,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
+#include "engine/cloud_convert.h"
 #include "slam_core/slam_factory.h"
 #include "slam_core/slam_pipeline.h"
 
@@ -35,6 +36,13 @@ namespace rosiwit_slam_ros1 {
 using namespace rosiwit_slam;
 
 CloudType::Ptr SlamAlgorithm::ros2Pcl(const sensor_msgs::PointCloud2::ConstPtr& msg,
+                                      int filter_num, double min_r, double max_r,
+                                      double scan_period_ms) {
+    return pointCloud2ToCore(msg, filter_num, min_r, max_r, scan_period_ms);
+}
+
+// 函数体与重构前逐字一致 (由 SlamAlgorithm::ros2Pcl 原样搬出, 离线基准工具共用这一份).
+CloudType::Ptr pointCloud2ToCore(const sensor_msgs::PointCloud2::ConstPtr& msg,
                                    int filter_num, double min_r, double max_r,
                                    double scan_period_ms) {
     CloudType::Ptr cloud(new CloudType());
