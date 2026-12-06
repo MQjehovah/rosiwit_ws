@@ -284,6 +284,12 @@ if(CATKIN_ENABLE_TESTING)
         target_link_libraries(test_wheel_velocity_fuse rosiwit_slam_ros1_lib)
     endif()
 
+    # 2026-12-06: 建图前端的轮速量测 (里程计位姿 -> 沿行进方向的速度标量 / 停车零速)
+    catkin_add_gtest(test_wheel_odometry ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_wheel_odometry.cpp)
+    if(TARGET test_wheel_odometry)
+        target_link_libraries(test_wheel_odometry rosiwit_slam_ros1_lib)
+    endif()
+
     # 2026-12-04: 低分帧的接收仲裁 (预测位姿本身已被地图解释时保留预测位姿)
     catkin_add_gtest(test_accept_arbitration ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_accept_arbitration.cpp)
     if(TARGET test_accept_arbitration)
