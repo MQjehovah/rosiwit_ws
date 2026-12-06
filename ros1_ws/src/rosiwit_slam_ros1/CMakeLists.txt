@@ -290,6 +290,12 @@ if(CATKIN_ENABLE_TESTING)
         target_link_libraries(test_wheel_odometry rosiwit_slam_ros1_lib)
     endif()
 
+    # 2026-12-06: IESKF 沿给定方向的速度标量量测 (轮速速度观测进 EKF)
+    catkin_add_gtest(test_ieskf_wheel_speed ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_ieskf_wheel_speed.cpp)
+    if(TARGET test_ieskf_wheel_speed)
+        target_link_libraries(test_ieskf_wheel_speed rosiwit_slam_ros1_lib)
+    endif()
+
     # 2026-12-04: 低分帧的接收仲裁 (预测位姿本身已被地图解释时保留预测位姿)
     catkin_add_gtest(test_accept_arbitration ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_accept_arbitration.cpp)
     if(TARGET test_accept_arbitration)

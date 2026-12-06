@@ -318,6 +318,27 @@ void IESKF::updateSpeedAlong(const V2D &h, double v_meas, double sigma)
     m_P = IKH * m_P * IKH.transpose() + K * (K.transpose() * Rm);
 }
 
+void IESKF::updateSpeedAlong(const V3D &dir_imu, double speed, double sigma)
+{
+    // 轮速速度量测 (标准的里程计速度更新, 推广到任意安装角):
+    //   h(x) = (r_wi * dir_imu)^T * v_w
+    //   dh/ddtheta = r_wi^T (a_w x v_w)   (r_wi <- r_wi * Exp(dtheta))
+    //   dh/dv      = a_w^T
+    const V3D a_w = m_x.r_wi * dir_imu;
+    Eigen::Matrix<double, 1, 21> H = Eigen::Matrix<double, 1, 21>::Zero();
+    H.segment<3>(0) = (m_x.r_wi.transpose() * a_w.cross(m_x.v)).transpose();
+    H.segment<3>(12) = a_w.transpose();
+    const double Rm = std::max(sigma * sigma, 1e-12);
+    const double r = speed - a_w.dot(m_x.v);
+    const double S = (H * m_P * H.transpose())(0, 0) + Rm;
+    const Eigen::Matrix<double, 21, 1> K = m_P * H.transpose() / S;
+    m_x += K * r;
+    m_x.clampPhysical();
+    const M21D I = M21D::Identity();
+    const M21D IKH = I - K * H;
+    m_P = IKH * m_P * IKH.transpose() + K * (K.transpose() * Rm);
+}
+
 void IESKF::updateHorizontalVelocityZero(double sigma)
 {
     Eigen::Matrix<double, 2, 21> H = Eigen::Matrix<double, 2, 21>::Zero();

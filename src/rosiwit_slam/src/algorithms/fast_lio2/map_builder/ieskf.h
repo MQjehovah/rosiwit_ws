@@ -115,6 +115,10 @@ public:
     void updateForwardSpeed(double v_meas, double sigma);
     /// 沿给定世界方向 ĥ 的速度标量约束: ĥ·v_xy = v_meas (只作用速度, 1 维).
     void updateSpeedAlong(const V2D &h, double v_meas, double sigma);
+    /// 轮速速度量测 (2026-12-06): 速度在行进方向 (IMU 系单位向量) 上的投影 = 轮速.
+    /// 1 维标量量测, 含姿态误差的雅可比 (误差约定 r_wi <- r_wi*Exp(dtheta), 与 updateGround 相同).
+    /// 见 docs/superpowers/specs/2026-12-06-wheel-odometry-mapping-design.md D1.
+    void updateSpeedAlong(const V3D &dir_imu, double speed, double sigma);
     /// 水平速度零约束 (静止检测/ZUPT): v_x = v_y = 0.
     void updateHorizontalVelocityZero(double sigma);
     /// 轮速速度观测 (2026-12-04): 世界系水平速度的 2 维量测, 只作用 v_x / v_y.
