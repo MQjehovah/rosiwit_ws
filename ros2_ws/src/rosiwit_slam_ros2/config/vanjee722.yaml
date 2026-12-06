@@ -85,23 +85,21 @@ global:
     dist_thresh: 0.4 # ScanContext距离阈值
     candidate_ratio: 0.3 # 候选比例
 mapping:
-  # 建图链路怎么用 /odom: none(不用) | gate(只做更新门限) | fuse(位姿: 相对位移+相对转角)
+  # 建图链路怎么用 /odom: none(不用; 手持建图仪等没有轮速的设备) | fuse(轮速速度量测进 EKF, 2026-12-06 重做)
+  #   | factor(只给后端加因子). gate 已删除 (用轮速去卡激光更新属于门控): 核心读到 gate 会报错并按 none 处理.
   odom_mode: none
   frontend:
     # 地面跟随: 不锁 z/roll/pitch, 用地面法向把 v.z 软约束到坡面分量.
     use_point_timestamp: true
-    odom_consistency_gate: false
     # =====================================================================
-    # 轮速 odom (odom_mode=fuse 时生效): 只用位姿, 即"窗口内相对位移 + 相对转角"
-    # 不用 twist 的速度/角速度 —— 它们是位姿微分的产物, 噪声远大于位姿本身.
+    # 轮速量测 (odom_mode=fuse 时生效): 里程计位姿在"位置发生更新"的时刻之间差分出速度大小,
+    # 沿行进方向的速度标量进 EKF; 停车时水平零速. 不用 twist, 不用轮速航向, 不需要安装外参.
+    # 旧的 odom_win_* / odom_calib_* / odom_consistency_gate 已删除 (留着不报错, 不生效).
     # =====================================================================
-    odom_win_len: 1.0             # s,   窗口长度 (位移/转角共用)
-    odom_win_pos_sigma: 0.10      # m,   相对位移噪声
-    odom_win_pos_p_floor: 0.05    # m,   位置协方差下限 (不抬则增益只有 1e-4)
-    odom_win_yaw_sigma: 0.01      # rad, 相对转角噪声 (~0.6 deg)
-    odom_win_yaw_p_floor: 0.01    # rad, 姿态协方差下限
-    odom_calib_yaw_scale: 1.0     # 陀螺净转角 / 轮速净转角
-    odom_calib_dist_scale: 1.0    # 已知长度 / 该段轮速位移
+    wheel_speed_sigma: 0.05        # m/s, 行驶时轮速量测噪声 (0 = 不出行驶速度量测; 停车零速另由 wheel_zero_sigma 控制, 全部关闭用 odom_mode: none)
+    wheel_zero_sigma: 0.03         # m/s, 停车零速观测噪声
+    # 激光量测噪声按后验方差因子定标: IEKF 收敛后 chi2/(rows-6) > 1 时, 激光信息按 1/s2 缩放 (只放大不缩小).
+    scale_lidar_noise_by_residuals: true
     ground_follow_z: false
     ground_vz_sigma: 0.05
     gravity_align: true # 是否用重力方向初始化姿态
@@ -149,6 +147,9 @@ mapping:
     genz_planarity_threshold: 0.1
     genz_kernel: 0.5
     genz_near_dist_sq: 1.0
+    # 非平面点不做 point-to-point 残差 (FAST-LIO 语义). GenZ-ICP 原文的 true 会让长走廊沿轴停滞
+    # (该残差在三个平移方向各加同样的信息量, 误差却来自地图采样; 见 default.yaml 同键说明).
+    genz_point_to_point: false
     official_p_update: true
   loop_closure:
     odom_gate_m: 20

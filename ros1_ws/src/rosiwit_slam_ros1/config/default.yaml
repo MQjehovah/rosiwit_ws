@@ -171,20 +171,51 @@ global:
     dist_thresh: 0.4 # ScanContext距离阈值
     candidate_ratio: 0.3 # 候选比例
 mapping:
+  # 建图前端怎么用轮式里程计 (/odom):
+  #   fuse   = 轮速速度观测进 IESKF (行驶时沿行进方向的速度标量 + 停车零速), 每帧在激光更新之后、入图之前施加.
+  #            有 /odom 的轮式底盘用这个. 收不到 /odom 时等同于 none, 手持建图仪误配成 fuse 也安全.
+  #   factor = 只给后端 pose graph 加轮速因子, 前端不用.
+  #   none   = 前端不用轮速 (手持建图仪这类没有里程计的设备).
+  # 现场调参写 /opt/xzrobot/config/rosiwit_slam/config.json 的 mapping.odom_mode, 不要改本文件.
+  odom_mode: fuse
   frontend:
     gravity_align: true # 是否用重力方向初始化姿态
     lidar_cov_inv: 5000.0 # 激光观测信息矩阵权重
     robust_kernel: cauchy # 鲁棒核类型 none|huber|cauchy|tukey
     robust_scale: 0.5 # 鲁棒核尺度
     robust_floor: 0.1 # 鲁棒权重下限
-    # ---- GenZ 自适应加权 (2026-11-19 从 genz_noclamp 那次移植) ----
-    # 作用: 按"近/远距离 + 局部平面性"自适应加权点到面残差, 长廊/隧道等退化环境
-    #       不被大片平面点带偏。核心默认 false; 那次真机建图用的是 true。
+    # ---- 轮速量测 (mapping.odom_mode: fuse 时生效) ----
+    # 轮速 = 里程计"位置发生更新"的事件之间的差分 (不用轮速航向, 不需要安装外参):
+    #   wheel_speed_sigma  行驶时速度标量的量测噪声 (m/s)
+    #   wheel_zero_sigma   停车零速观测噪声 (m/s)
+    #   wheel_min_span / wheel_max_span  差分窗口的最短/最长时距 (s, >= 2 个编码器周期)
+    #   wheel_stop_span    距最近一次位置更新超过它判停车 (s)
+    #   wheel_min_speed    低于它行进方向没有意义, 不出速度 (m/s)
+    wheel_speed_sigma: 0.05
+    wheel_zero_sigma: 0.03
+    wheel_min_span: 0.10
+    wheel_max_span: 0.20
+    wheel_stop_span: 0.25
+    wheel_min_speed: 0.05
+    # ---- 激光量测噪声按后验方差因子定标 ----
+    # IEKF 收敛后 chi2/(rows-6) (加权威残差平方和 / 自由度) 比配置的噪声大 s2 倍时, 本帧激光信息按 1/s2 缩放 (只放大不缩小).
+    # 配置的 lidar_cov_inv 是测距白噪声, 不含配准/关联误差; 不定标时滤波器认为速度 sigma 0.0065 m/s,
+    # 实际每帧被改 0.02~0.03 m/s (2026-12-05 回放实测), 帧间位置差分直接变成速度.
+    scale_lidar_noise_by_residuals: true
+    # ---- GenZ 加权 (2026-11-19 从 genz_noclamp 那次移植; 2026-12-07 修订) ----
+    # 按邻域协方差的平面度分类: 平面点走点到面 + Geman-McClure 鲁棒权. 协方差平面度比 "5 点共面
+    # 拟合" 宽松, 远处地面点也能用上, 所以 z 比官方 FAST-LIO 路径稳 (整包 z 范围 0.08 m vs 1.6 m).
     # 官方非 GenZ 等价于 near_dist_sq=5.0; GenZ 用 1.0。
     enable_genz_weight: true
     genz_planarity_threshold: 0.1
     genz_kernel: 0.5
     genz_near_dist_sq: 1.0
+    # 非平面点是否做 point-to-point 残差 (GenZ-ICP 原文是 true).
+    # 2026-12-07 回放定位: 该残差对最近单个地图点, 在三个平移方向各加同样的信息量, 但它的误差来自
+    # 地图采样 (点入图的位置跟着当前估计走) 而不是测距. 长走廊里它占沿车头"信息"的 55~65%, 把速度
+    # 一路往回拖: 出厂配置 17 段卡住, 关掉后 fuse/none 都是 0 段. 所以出厂取 false (FAST-LIO 语义:
+    # 平面度不够的点直接丢), 不要改回 true.
+    genz_point_to_point: false
     dynamic_removal: false # 是否剔除动态障碍物点 (对齐 Livox)
     persist_thresh: 2 # 动态点持久确认帧数
     persist_window: 20 # 动态点确认窗口帧数
@@ -195,10 +226,12 @@ mapping:
     local_map_size: 300 # 局部地图立方体边长(m)
     detection_range: 60 # 雷达有效检测距离(m)
     map_move_threshold: 1.5 # 局部地图滑动窗口阈值比例
-    acc_noise: 0.05 # 加速度计白噪声 (对齐 Livox)
-    gyro_noise: 0.05 # 陀螺白噪声 (对齐 Livox)
-    acc_bias_random_persistencyalk: 0.001 # 加速度计零偏随机游走 (对齐 Livox)
-    gyro_bias_random_persistencyalk: 0.001 # 陀螺零偏随机游走 (对齐 Livox)
+    # IMU 噪声是 FAST-LIO 的 Livox 默认值, 不是这颗万集 IMU 的实测值; 标定后在这里或现场配置里改.
+    # (2026-12-07 之前这两个键名被误替换成 *_random_persistencyalk, 解析不到, 一直在用代码默认值)
+    acc_noise: 0.05 # 加速度计白噪声
+    gyro_noise: 0.05 # 陀螺白噪声
+    acc_bias_random_walk: 0.001 # 加速度计零偏随机游走
+    gyro_bias_random_walk: 0.001 # 陀螺零偏随机游走
     imu_init_samples: 100 # IMU静止初始化样本数 (对齐 Livox)
     nearest_search_points: 5 # 近邻搜索点数
     iekf_max_iterations: 5 # IEKF最大迭代次数
