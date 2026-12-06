@@ -179,6 +179,8 @@ bool parseFastLio2Config(const std::string& config_path, Config& out_cfg) {
             out_cfg.genz_kernel =
                 get_input("genz_kernel", "genz_kernel").as<double>(out_cfg.genz_kernel);
         out_cfg.genz_near_dist_sq = get_input("genz_near_dist_sq","genz_near_dist_sq").as<double>(out_cfg.genz_near_dist_sq);
+        out_cfg.genz_point_to_point =
+            get_input("genz_point_to_point", "genz_point_to_point").as<bool>(out_cfg.genz_point_to_point);
         out_cfg.robust_scale  = get("robust_scale").as<double>(out_cfg.robust_scale);
         out_cfg.robust_floor  = get("robust_floor").as<double>(out_cfg.robust_floor);
         out_cfg.dynamic_removal = get("dynamic_removal").as<bool>(out_cfg.dynamic_removal);

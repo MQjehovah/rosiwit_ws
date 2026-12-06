@@ -529,6 +529,8 @@ void LidarProcessor::process(SyncPackage &package)
         auto yawDeg = [](const M3D &R) { return std::atan2(R(1, 0), R(0, 0)) * 180.0 / M_PI; };
         const State &fin = m_kf->x();
         const M21D P_now = m_kf->P();   // (诊断快照)
+        const M3D TI = m_kf->lastLidarTransInfo();
+        const double inv = (m_config.lidar_cov_inv > 0.0) ? m_config.lidar_cov_inv : 1.0;
         // ROS 时间 ~1.8e9, cout 默认 6 位有效数字会把它打成 1.79631e+09 (所有帧一个值), 必须定点输出
         char tbuf[32];
         std::snprintf(tbuf, sizeof(tbuf), "%.3f", package.cloud_end_time);
@@ -550,6 +552,18 @@ void LidarProcessor::process(SyncPackage &package)
                   // P = 更新后协方差对角元 (世界系 x,y,z 位置方差; x,y,z 速度方差), 一致性核对用
                   << " P=" << P_now(3, 3) << "," << P_now(4, 4) << "," << P_now(5, 5)
                   << "," << P_now(12, 12) << "," << P_now(13, 13) << "," << P_now(14, 14)
+                  // TI = LiDAR 信息矩阵平移块 (世界系 xx,xy,xz,yy,yz,zz) 换算成"有效点数" (除以 lidar_cov_inv)
+                  // Ppre = LiDAR 更新前的先验协方差 (IMU 传播后, 未含轮速量测): 位置水平块 xx,xy,yy 与速度水平块 xx,xy,yy
+                  << " TI=" << TI(0, 0) / inv << "," << TI(0, 1) / inv << "," << TI(0, 2) / inv
+                  << "," << TI(1, 1) / inv << "," << TI(1, 2) / inv << "," << TI(2, 2) / inv
+                  << " Ppre=" << P_before(3, 3) << "," << P_before(3, 4) << "," << P_before(4, 4)
+                  << "," << P_before(12, 12) << "," << P_before(12, 13) << "," << P_before(13, 13)
+                  // PT = 点到面/点到点 点数; I = 两者各自沿车头的信息量 (不含 lidar_cov_inv);
+                  // D = 两者各自"想要"的沿车头位移 (cm, = -rhs/info, 最后一次线性化点上)
+                  << " PT=" << m_trace_n_planar << "," << m_trace_n_p2p
+                  << " I=" << m_trace_info_planar << "," << m_trace_info_p2p
+                  << " D=" << (m_trace_info_planar > 1e-12 ? -100.0 * m_trace_rhs_planar / m_trace_info_planar : 0.0)
+                  << "," << (m_trace_info_p2p > 1e-12 ? -100.0 * m_trace_rhs_p2p / m_trace_info_p2p : 0.0)
                   << std::endl;
     }
 
@@ -593,6 +607,17 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
     m_trace_valid = true;   // [诊断] 本帧是否产生有效的 LiDAR 约束 (见 process 末尾的逐帧日志)
     share_data.chi2 = 0.0;  // [D2] 本次线性化点上的加权威残差平方和 (与 H/b 同一次求值)
     share_data.rows = 0;
+    // [诊断] 车头方向 (世界系水平单位向量): 雷达系 -y, 与逐帧日志里 parse_trace 的约定一致
+    const bool tr_on = m_config.trace_frames;
+    V3D tr_h = V3D::Zero();
+    if (tr_on) {
+        // 车头 = 与 IMU x 轴 (雷达 x 轴, 水平) 垂直的水平方向; 与 parse_trace 的 yaw-90deg 同一约定
+        const V3D hb(state.r_wi(1, 0), -state.r_wi(0, 0), 0.0);
+        const double hn = hb.norm();
+        if (hn > 1e-6) tr_h = hb / hn;
+    }
+    m_trace_n_planar = m_trace_n_p2p = 0;
+    m_trace_info_planar = m_trace_info_p2p = m_trace_rhs_planar = m_trace_rhs_p2p = 0.0;
     int size = m_cloud_down_lidar->size();
 #ifdef MP_EN
     omp_set_num_threads(MP_PROC_NUM);
@@ -680,6 +705,11 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
                 m_norm_vec->points[i].intensity = pd2;
                 m_point_residual[i] = pd2;
             }
+            else if (!m_config.genz_point_to_point)
+            {
+                // 平面结构但离平面太远: 与原始 FAST-LIO 一致, 丢点
+                m_point_selected_flag[i] = false;
+            }
             else
             {
                 // 平面结构但距离超限 -> 降级为 point-to-point
@@ -692,6 +722,11 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
                 m_norm_vec->points[i].intensity = dist;
                 m_point_residual[i] = dist;
             }
+        }
+        else if (!m_config.genz_point_to_point)
+        {
+            // 非平面点: 默认丢弃 (FAST-LIO 语义, 见 Config::genz_point_to_point 的说明)
+            m_point_selected_flag[i] = false;
         }
         else
         {
@@ -815,6 +850,12 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
                 J.block<1, 3>(0, 6) = C;
                 J.block<1, 3>(0, 9) = D;
             }
+            if (tr_on) {
+                const double nh = norm_vec.dot(tr_h);
+                m_trace_info_planar += m_effect_weight[i] * nh * nh;
+                m_trace_rhs_planar += m_effect_weight[i] * nh * norm_p.intensity;
+                ++m_trace_n_planar;
+            }
             share_data.H += J.transpose() * m_config.lidar_cov_inv * m_effect_weight[i] * J;
             share_data.b += J.transpose() * m_config.lidar_cov_inv * m_effect_weight[i] * norm_p.intensity;
             share_data.chi2 += m_config.lidar_cov_inv * m_effect_weight[i] *
@@ -847,6 +888,12 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
                 J.block<1, 3>(0, 6) = C;
                 J.block<1, 3>(0, 9) = D;
             }
+            if (tr_on) {
+                const double nh = norm_vec.dot(tr_h);
+                m_trace_info_planar += w * nh * nh;
+                m_trace_rhs_planar += w * nh * residual;
+                ++m_trace_n_planar;
+            }
             share_data.H += J.transpose() * m_config.lidar_cov_inv * w * J;
             share_data.b += J.transpose() * m_config.lidar_cov_inv * w * residual;
             share_data.chi2 += m_config.lidar_cov_inv * w * residual * residual;
@@ -867,6 +914,13 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
             {
                 J3.block<3, 3>(0, 6) = -state.r_wi * state.r_il * Sophus::SO3d::hat(laser_p_vec);
                 J3.block<3, 3>(0, 9) = state.r_wi;
+            }
+            // 点到点 (仅 genz_point_to_point=true 时会有非平面点到这里): 平移块雅可比是 I,
+            // 每个点在三个平移方向各加 w 的信息量
+            if (tr_on) {
+                m_trace_info_p2p += w;
+                m_trace_rhs_p2p += w * r3.dot(tr_h);
+                ++m_trace_n_p2p;
             }
             share_data.H += J3.transpose() * m_config.lidar_cov_inv * w * J3;
             share_data.b += J3.transpose() * m_config.lidar_cov_inv * w * r3;

@@ -2,7 +2,7 @@
 //
 // 建图前端的配置键 (docs/superpowers/specs/2026-12-06-wheel-odometry-mapping-design.md D4/D6):
 //   mapping.odom_mode: none | fuse | factor  (gate 已删除 -> 报错并按 none)
-//   mapping.frontend.wheel_* / scale_lidar_noise_by_residuals
+//   mapping.frontend.wheel_* / scale_lidar_noise_by_residuals / genz_point_to_point
 #include <gtest/gtest.h>
 
 #include <cstdio>
@@ -31,6 +31,7 @@ mapping:
     wheel_stop_span: 0.4
     wheel_min_speed: 0.08
     scale_lidar_noise_by_residuals: false
+    genz_point_to_point: true
 )";
 
 }  // namespace
@@ -47,9 +48,11 @@ TEST(MappingFrontendConfig, ReadsOdomModeAndWheelKeys) {
     EXPECT_DOUBLE_EQ(cfg.wheel_stop_span, 0.4);
     EXPECT_DOUBLE_EQ(cfg.wheel_min_speed, 0.08);
     EXPECT_FALSE(cfg.scale_lidar_noise_by_residuals);
+    EXPECT_TRUE(cfg.genz_point_to_point);
 }
 
-// 配置里没写: 轮速融合关 (手持建图仪这类没有 /odom 的设备), 激光噪声定标开, 窗口取设计值.
+// 配置里没写: 轮速融合关 (手持建图仪这类没有 /odom 的设备), 激光噪声定标开, 窗口取设计值,
+// GenZ 非平面点不做点到点残差.
 TEST(MappingFrontendConfig, DefaultsWhenAbsent) {
     Config cfg;
     ASSERT_TRUE(parseFastLio2Config(writeTempYaml("fl2_empty.yaml", "global:\n  input:\n    lidar_min_range: 0.5\n"), cfg));
@@ -62,6 +65,7 @@ TEST(MappingFrontendConfig, DefaultsWhenAbsent) {
     EXPECT_DOUBLE_EQ(cfg.wheel_stop_span, 0.25);
     EXPECT_DOUBLE_EQ(cfg.wheel_min_speed, 0.05);
     EXPECT_TRUE(cfg.scale_lidar_noise_by_residuals);
+    EXPECT_FALSE(cfg.genz_point_to_point);
 }
 
 TEST(MappingFrontendConfig, RemovedGateModeFallsBackToNone) {

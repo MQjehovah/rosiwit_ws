@@ -302,6 +302,12 @@ if(CATKIN_ENABLE_TESTING)
         target_link_libraries(test_mapping_frontend_config rosiwit_slam_ros1_lib)
     endif()
 
+    # 2026-12-07: GenZ 非平面点默认不做点到点残差 (走廊沿轴停滞的根因)
+    catkin_add_gtest(test_lidar_genz_p2p ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_lidar_genz_p2p.cpp)
+    if(TARGET test_lidar_genz_p2p)
+        target_link_libraries(test_lidar_genz_p2p rosiwit_slam_ros1_lib)
+    endif()
+
     # 2026-12-07: 轮速量测在激光更新之后施加 (之前会与地图入图形成只朝后转的棘轮)
     catkin_add_gtest(test_lidar_wheel_fusion ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_lidar_wheel_fusion.cpp)
     if(TARGET test_lidar_wheel_fusion)

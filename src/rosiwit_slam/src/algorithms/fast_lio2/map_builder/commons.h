@@ -66,7 +66,7 @@ struct Config
     // 只有几个有效点, 用它们做更新会让近秩亏的 H 把状态拖向不可观测方向(实测窄区漂移)。
     int min_effective_points = 1;
     // [诊断] 逐帧日志 [MAPTR]: 每帧一行 (IMU 预测位姿 -> LiDAR 更新后 -> 轮速量测与地面约束后),
-    // 外加更新后协方差对角元. 只打印, 不改任何行为; 默认关,
+    // 外加本帧激光信息矩阵平移块 / 更新前后协方差对角元. 只打印, 不改任何行为; 默认关,
     // 排查建图漂移 / 走廊停滞时在现场 yaml 的 mapping.frontend 下打开.
     bool trace_frames = false;
     // 退化诊断阈值: H 的 λmin/λmax 低于此值的方向记为退化 (检测始终执行).
@@ -140,12 +140,18 @@ struct Config
     V3D t_il = V3D::Zero();
 
     double lidar_cov_inv = 5000.0;
-    // GenZ-ICP 自适应权重: 平面点走 point-to-plane, 非平面点走 point-to-point(3行),
-    // 用 sqrt(alpha) 混合. 长走廊退化时比单纯点面更稳.
+    // GenZ-ICP 加权: 按邻域协方差的平面度分类, 平面点走 point-to-plane + Geman-McClure 鲁棒权.
+    // 协方差平面度比"5 点共面拟合"宽松, 远处地面点也能用上, 所以 z 比 FAST-LIO 原始路径稳
+    // (实测整包 z 范围 0.08 m vs 1.6 m).
     bool enable_genz_weight = false;
     double genz_planarity_threshold = 0.1;
     double genz_kernel = 0.5;
     double genz_near_dist_sq = 1.0;   // GenZ 近邻平方距离门限 (m^2); 官方非GenZ=5.0
+    // 非平面点是否做 point-to-point 残差 (对最近单个地图点, 3 行, 平移块雅可比是 I).
+    // GenZ-ICP 原文是 true; 这里默认 false (FAST-LIO 语义: 平面度不够的点丢弃), 因为该残差在三个
+    // 平移方向各加同样的信息量, 而它的误差来自地图采样 (点入图的位置跟着当前估计走) 而不是测距:
+    // 长走廊里它占沿车头"信息"的 55~65%, 把速度一路往回拖到停滞 (2026-12-07 回放实测).
+    bool genz_point_to_point = false;
     std::string robust_kernel = "none";
     double robust_scale = 0.5;
     double robust_floor = 0.1;
