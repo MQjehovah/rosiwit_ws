@@ -65,9 +65,9 @@ struct Config
     // legacy(mapping_interface.cpp:2292) 是 50 —— 几何退化场景(窄区/视野受限)下
     // 只有几个有效点, 用它们做更新会让近秩亏的 H 把状态拖向不可观测方向(实测窄区漂移)。
     int min_effective_points = 1;
-    // [诊断] 逐帧日志 [MAPTR]: 每帧一行 (IMU 预测位姿 -> LiDAR 更新后 -> 轮速约束后),
-    // 外加关键帧判定与轮速 yaw 约束的增益. 只打印, 不改任何行为; 默认关,
-    // 排查建图漂移 / 关键帧异常时在现场 yaml 的 mapping.frontend 下打开.
+    // [诊断] 逐帧日志 [MAPTR]: 每帧一行 (IMU 预测位姿 -> LiDAR 更新后 -> 轮速量测与地面约束后),
+    // 外加更新后协方差对角元. 只打印, 不改任何行为; 默认关,
+    // 排查建图漂移 / 走廊停滞时在现场 yaml 的 mapping.frontend 下打开.
     bool trace_frames = false;
     // 退化诊断阈值: H 的 λmin/λmax 低于此值的方向记为退化 (检测始终执行).
     double degenerate_eigen_ratio = 0.02;
@@ -82,27 +82,20 @@ struct Config
     double init_z = 0.0;  // IMU body 世界 z 初值; 设成 IMU 离地高度使 footprint z=0
     bool undistort_enable = true;
     bool esti_il = false;
-    // 建图 odom 使用方式: none | gate | fuse (来自 mapping.odom_mode)
-    bool odom_fuse = false;
-    bool odom_gate = false;
+    // 建图链路的轮速用法 (mapping.odom_mode): none | fuse | factor. gate 已删除 -> none.
+    std::string odom_mode = "none";
+    bool odom_fuse = false;          // odom_mode == fuse: 轮速速度量测进 EKF (wheel_odometry.h)
 
-    // ---- 轮速 odom 量测 (odom_mode=fuse): 每帧更新, 和 IMU 一样 ----
-    // 用"上一帧到本帧"的位姿增量: Δp_ekf ≡ Δp_odom, Δyaw_ekf ≡ Δyaw_odom.
-    // 不用 twist (位姿微分噪声), 不用窗口 (窗口会把 10Hz 的约束降成 1Hz).
-    double odom_sigma_pos = 0.02;        // m, 每帧位移噪声
-    double odom_sigma_pos_p_floor = 0.05;  // m, 位置协方差下限 (否则增益只有 1e-4)
-    double odom_sigma_yaw = 0.002;       // rad, 每帧转角噪声 (~0.11deg)
-    double odom_sigma_yaw_p_floor = 0.01;  // rad, 姿态协方差下限
+    // ---- 轮速速度量测 (odom_mode=fuse, 见 wheel_odometry.h): 沿行进方向的速度标量进 EKF ----
+    double wheel_speed_sigma = 0.05;   // m/s, 行驶时轮速量测噪声 (0 = 不出行驶速度量测; 停车零速另由 wheel_zero_sigma 控制, 全部关闭用 mapping.odom_mode: none)
+    double wheel_zero_sigma = 0.03;    // m/s, 停车零速观测噪声
+    double wheel_min_span = 0.10;      // s, 差分窗口最短时距 (>= 2 个编码器周期)
+    double wheel_max_span = 0.20;      // s, 差分窗口最长时距
+    double wheel_stop_span = 0.25;     // s, 距最近一次位置更新超过它判停车
+    double wheel_min_speed = 0.05;     // m/s, 低于它行进方向没有意义, 不出速度
 
-    // ---- 轮速速度观测 (2026-12-04, 见 wheel_velocity_obs.h): 里程计位姿窗口差分 -> 世界系水平速度 ----
-    // 速度原本没有任何量测 (激光只观测位姿, 上面的 fuse 只约束位置/转角增量), 电梯里实测
-    // 车静止速度错到 1.3 m/s、位姿 4 s 滑 1.0 m. 有轮速先验时每帧施加; 0 = 关闭.
-    double odom_velocity_sigma = 0.0;      // m/s, 行驶时速度观测噪声
-    double odom_velocity_p_floor = 0.1;    // m/s, 速度协方差下限 (P_vv 稳态 ~1e-9, 不抬高则量测无效)
-
-    // ---- 轮速标定 (尺度, 默认 1.0 = 不改动) ----
-    double odom_calib_yaw_scale = 1.0;      // 陀螺净转角 / 轮速净转角
-    double odom_calib_dist_scale = 1.0;     // 已知长度 / 该段轮速位移
+    // ---- 激光量测噪声按后验方差因子定标 (IESKF::setScaleLidarNoiseByResiduals) ----
+    bool scale_lidar_noise_by_residuals = true;
 
     // 地面跟随: 不锁 z/roll/pitch, 只用世界系地面法向把 v.z 软约束到坡面分量.
     bool ground_follow_z = false;
@@ -113,13 +106,6 @@ struct Config
     double planar_lock_z = 0.0;
     // true = 同时锁 roll/pitch (移动底盘); false = 只锁 z (保留坡道姿态)
     bool planar_lock_roll_pitch = true;
-    // 轮速一致性门控 (LIO 位移远超轮速时暂停 LiDAR). 实测对窄道错层无效,
-    // 默认关闭; 保留给'轮速可信但 LIO 会滑'的场合.
-    bool odom_consistency_gate = false;
-    // 轮速位置硬钳位: 0.5s 窗口内 LIO 位移 > 1.5x轮速+0.3m 时把位置钳回,
-    // 并同步压速度. 实测窄道 7s 内滑 22m, 暂停 LiDAR 无效, 必须钳位置.
-    // 注: 旧的 odom_position_clamp / odom_scale_xy 已删除 —— 硬钳位实测会把正常段
-    // 也钳弯 (300-435m 偏差 16.9->22.2), 现在的 odom_win_pos_* 窗口位移约束是它的替代.
     double ground_vz_sigma = 0.30;   // v.z 软约束标准差 (m/s)
     double flat_z_max = 0.0;   // [安全开关] |z| 硬钳位上限 (m), 0=关
     // 地面 z 约束改成"锚定平面"(历史平面参数): 平面在锚点时刻冻结, 本帧 z 目标由
@@ -136,24 +122,12 @@ struct Config
     bool update_gate_enable = false;
     bool ground_tilt_only = false;
     double init_rot_cov = 1.0;
-    // 沿车头速度标量约束 (m/s, 0=关): v·ĥ = 轮速里程/Δt.
-    // 只用 odom 的里程, 不用它的 yaw. 针对长走廊沿轴无观测的滑行.
-    double odom_speed_sigma = 0.0;
-    // 沿"行进方向"的速度标量约束 (m/s, 0=关). 行进方向由 LIO 自身位移的低通给出,
-    // 不用车体轴(安装外参未标定), 也不用轮速 yaw; 只取轮速的标量速度(里程可信).
-    double odom_travel_sigma = 0.0;
     // 入图距离限制 (m, 0=不限制). 自转/低速时只把近处点入图, 避免远端点被角度
     // 误差扫成扇形 (实测原地自转 |w|~60deg/s 时 60m 外扫出大片拖影).
     double map_insert_max_range = 0.0;        // 正常行驶时的入图距离上限 (0=不限)
     double map_insert_spin_range = 0.0;       // 自转/低速时的入图距离上限 (0=同 max)
     double map_insert_spin_speed = 0.20;      // m/s, 低于此视为"低速"
     double map_insert_spin_yaw_rate = 15.0;   // deg/s, 高于此视为"自转"
-    // 静止检测 (ZUPT). 2026-12-04 起由轮速速度观测使用 (需 odom_velocity_sigma > 0): 里程计位姿
-    // 窗口差分出的车速低于该阈值时按停车处理 —— 观测取 0, 噪声用 zupt_sigma. 0 = 关 (停车也用行驶噪声).
-    // zupt_frames 已不使用: 停车判据由 OdomVelWindow 按里程计更新周期给出 (连续两个周期位置不变).
-    double zupt_speed_thresh = 0.0;   // m/s, 0=关
-    int    zupt_frames = 5;
-    double zupt_sigma = 0.03;         // m/s
     // [开关] 无有效点时的协方差更新方式:
     //   true  = 官方语义: 即使本帧没有有效约束也按 H/b 更新 P (H=I, b=0)
     //   false = rosiwit 旧行为: 直接 return, 不重写 P

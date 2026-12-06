@@ -13,7 +13,8 @@
 //
 // 阶梯里程计 (编码器更新率低于发布率, 大量样本位置重复): 只在位置真的变了的更新事件之间差分,
 // 端点没有相位误差. 窗口至少 min_span (>= 2 个编码器周期), 至多 max_span.
-// 停车: 距最近一次位置更新 >= stop_span -> 零速 (调用方施加水平零速).
+// 停车: 距最近一次位置更新 >= stop_span, 且数据流还在 (最近一条样本距今 <= stop_span) -> 零速 (调用方施加水平零速);
+// 数据流中断期间不出任何量测.
 // 速度低于 min_speed 时行进方向没有意义, 不出速度.
 // 纯 Eigen, 无 ROS/PCL 依赖. push (里程计线程) 与 at (跟踪线程) 由调用方加锁.
 #pragma once
@@ -71,15 +72,18 @@ public:
     }
 
     /// t 时刻的观测. 只用不晚于 t 的事件.
+    /// 停车判定的前提是数据流还在: 最近一条样本距 t 不超过 stop_span. 数据流断了 (CAN 掉线 / 驱动重启)
+    /// 就分不清"停车"和"没数据", 中断期间既不出速度也不出零速 (行驶中的假零速会把滤波器速度往 0 拖).
     Observation at(double t) const {
         Observation o;
         if (!have_last_) return o;
+        const bool stream_alive = (t - last_t_) <= cfg_.stop_span;
         if (last_event_t_ < 0.0) {                       // 从头就没动过
-            if (t - first_t_ >= cfg_.stop_span) o.kind = Kind::Stopped;
+            if (stream_alive && t - first_t_ >= cfg_.stop_span) o.kind = Kind::Stopped;
             return o;
         }
-        if (t - last_event_t_ >= cfg_.stop_span) {       // 动过, 已停下
-            o.kind = Kind::Stopped;
+        if (t - last_event_t_ >= cfg_.stop_span) {       // 动过, 已停下 (且数据流还在)
+            if (stream_alive) o.kind = Kind::Stopped;
             return o;
         }
         const Event* b = nullptr;                        // 最新一个不晚于 t 的事件

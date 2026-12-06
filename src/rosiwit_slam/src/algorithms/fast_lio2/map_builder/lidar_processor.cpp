@@ -29,13 +29,50 @@ LidarProcessor::LidarProcessor(Config &config, std::shared_ptr<IESKF> kf) : m_co
                t_delta.norm() < m_config.pos_std_threshold;
     });
 
-    // 轮速速度观测: 行驶/停车噪声、停车阈值、轮距尺度 (odom_velocity_sigma=0 时 process() 不施加)
-    rosiwit_slam::WheelVelocityObs::Config wv;
-    wv.sigma_move = m_config.odom_velocity_sigma;
-    wv.sigma_stop = m_config.zupt_sigma;
-    wv.stop_thresh = m_config.zupt_speed_thresh;
-    wv.dist_scale = m_config.odom_calib_dist_scale;
-    m_wheel_vel.configure(wv);
+    // 轮速量测 (mapping.odom_mode: fuse): 里程计位姿 -> 沿行进方向的速度标量 / 停车零速 (wheel_odometry.h)
+    rosiwit_slam::WheelOdometry::Config wo;
+    wo.min_span = m_config.wheel_min_span;
+    wo.max_span = m_config.wheel_max_span;
+    wo.stop_span = m_config.wheel_stop_span;
+    wo.min_speed = m_config.wheel_min_speed;
+    m_wheel_odometry.configure(wo);
+    // [D2] 激光量测噪声按后验方差因子定标 (IESKF::update)
+    m_kf->setScaleLidarNoiseByResiduals(m_config.scale_lidar_noise_by_residuals);
+}
+
+void LidarProcessor::pushWheelOdom(double t, const V3D &trans_odom, const M3D &rot_odom_imu) {
+    // 里程计线程调用; process() 在跟踪线程读. 两个线程会并发进入, 这里加锁.
+    std::lock_guard<std::mutex> lk(m_wheel_mu);
+    m_wheel_odometry.push(t, trans_odom, rot_odom_imu);
+}
+
+void LidarProcessor::applyWheelOdometry(double t) {
+    // 轮速量测 (mapping.odom_mode: fuse): 每帧在激光更新**之后**、入图之前施加 (process 里的顺序).
+    // 为什么不是激光更新之前: 速度量测通过 P 的位置-速度协方差也会推位置. 放在激光更新前, 每帧位置
+    // 先被往前推, 再被激光拉回到地图的沿轴结构上, 而地图正是按拉回后的位姿入图的 —— 回拉被记进地图,
+    // 前推不被记, 长走廊里 (激光沿轴约束弱) 成了只朝后转的棘轮: 2026-12-05 回放 120-130s 位移比 0.81,
+    // 130.3s 单帧沿车头回拉 -2.3 cm. 放到激光更新之后, 下一帧的先验与地图一致, 新息无偏 (同一段 0.94,
+    // 30-50s 的 0.93/0.96 也消失). IMU 传播 0.1s 的位置误差只有毫米级, 激光更新不需要轮速来改善初值.
+    // 没有轮速数据时不出任何量测.
+    m_trace_wheel_kind = 0;
+    m_trace_wheel_speed = 0.0;
+    if (!m_config.odom_fuse ||
+        (m_config.wheel_speed_sigma <= 0.0 && m_config.wheel_zero_sigma <= 0.0)) {
+        return;
+    }
+    rosiwit_slam::WheelOdometry::Observation obs;
+    {
+        std::lock_guard<std::mutex> lk(m_wheel_mu);
+        obs = m_wheel_odometry.at(t);
+    }
+    if (obs.kind == rosiwit_slam::WheelOdometry::Kind::Stopped && m_config.wheel_zero_sigma > 0.0) {
+        m_kf->updateHorizontalVelocityZero(m_config.wheel_zero_sigma);
+        m_trace_wheel_kind = 1;
+    } else if (obs.kind == rosiwit_slam::WheelOdometry::Kind::Speed && m_config.wheel_speed_sigma > 0.0) {
+        m_kf->updateSpeedAlong(obs.dir_imu, obs.speed, m_config.wheel_speed_sigma);
+        m_trace_wheel_kind = 2;
+        m_trace_wheel_speed = obs.speed;
+    }
 }
 
 void LidarProcessor::trimCloudMap()
@@ -373,6 +410,7 @@ void LidarProcessor::process(SyncPackage &package)
         m_prev_yaw_valid = true;
     }
 
+    // 轮速量测在激光更新之后、入图之前施加 (顺序的原因见 applyWheelOdometry)
     const State before = m_kf->x();
     const M21D P_before = m_kf->P();
     m_kf->update();
@@ -390,22 +428,10 @@ void LidarProcessor::process(SyncPackage &package)
         const double dr = Sophus::SO3d(after.r_wi * before.r_wi.transpose()).log().norm();
         const double dba = (after.ba - before.ba).norm();
         const double dbg = (after.bg - before.bg).norm();
-        // 有轮式 odom 时用它的速度/yaw 速度收紧门限; 没有时退回固定门限.
-        // 门限按**实际帧间隔**收紧: 旧实现按固定 0.1s 且系数 2.0, 在 1m/s 时允许
-        // 0.35m/帧 (=3.5m/s), 窄道沿轴滑移每帧 0.3m 全部合规, 累计 0.5s 就 6.8m
-        // (实测 428s LIO 位移是轮速的 6.8 倍). 这里用实测 dt 和 1.5 倍余量.
-        const double frame_dt = (m_last_cloud_end > 0.0)
-                                    ? std::max(0.02, std::min(0.3, package.cloud_end_time - m_last_cloud_end))
-                                    : 0.1;
-        // 速度门限同样收紧: 旧值在 0.5m/s 时允许 1.4m/s 误差, IMU 按错速度积分
-        // 2s 就是 3m (实测 436-450s LIO 位移是轮速的 5 倍).
-        double kMaxDv = m_odom_prior ? std::max(0.35, 1.2 * m_odom_speed + 0.25) : 2.0;
-        double kMaxDt = m_odom_prior
-                            ? std::max(0.06, 1.5 * m_odom_speed * frame_dt + 0.04)
-                            : 0.5;
-        double kMaxDr = m_odom_prior
-                            ? std::max(0.12, 1.5 * m_odom_yaw_rate * frame_dt + 0.06)
-                            : 0.35;
+        // 单帧门限 (固定值, 与轮速无关: 这里不再用轮速去卡激光更新).
+        const double kMaxDv = 2.0;   // m/s
+        const double kMaxDt = 0.5;   // m
+        const double kMaxDr = 0.35;  // rad
         // 偏置门控不能只在轮式 odom 模式生效; 阈值放宽, 避免把正常
         // 空洞后重新收敛的 LiDAR 更新全部拒掉, 只拦真正的坏帧。
         // 偏置门控同样改成"只有把偏置推得更大才拒": 偏置已经跑偏时, 想把它拉回
@@ -443,40 +469,8 @@ void LidarProcessor::process(SyncPackage &package)
         m_kf->x().clampPhysical();
     }
     after_upd = m_kf->x();
-    // 沿车头速度标量约束: 只钉"车头方向走了多快", 用轮速的里程, 不用它的 yaw.
-    // 长走廊沿轴无观测时位姿会沿走廊滑 (实测静止段仍以 0.3m/s 前滑).
-    if (m_config.odom_speed_sigma > 0.0 && m_odom_prior) {
-        m_kf->updateForwardSpeed(m_odom_v_fwd, m_config.odom_speed_sigma);
-        m_kf->x().clampPhysical();
-    }
-
-    // ---- 行进方向 (世界系) + 沿行进方向的标量速度约束 ----
-    {
-        const V2D p_now(m_kf->x().t_wi.x(), m_kf->x().t_wi.y());
-        if (m_prev_pos_valid) {
-            const V2D dp = p_now - m_prev_pos;
-            const double n = dp.norm();
-            if (n > 0.03) {
-                const V2D u = dp / n;
-                if (!m_travel_valid) { m_travel_dir = u; m_travel_valid = true; }
-                else {
-                    V2D b = m_travel_dir * 0.7 + u * 0.3;
-                    if (b.norm() > 1e-6) m_travel_dir = b / b.norm();
-                }
-            }
-        }
-        m_prev_pos = p_now;
-        m_prev_pos_valid = true;
-    }
-    if (m_config.odom_travel_sigma > 0.0 && m_odom_prior && m_travel_valid) {
-        const double v = m_odom_v_fwd;   // 外部标量速度 (如 2D 建图速度)
-        if (std::fabs(v) > 0.10) {
-            const V2D h = (v >= 0.0) ? m_travel_dir
-                                     : V2D(-m_travel_dir.x(), -m_travel_dir.y());
-            m_kf->updateSpeedAlong(h, std::fabs(v), m_config.odom_travel_sigma);
-            m_kf->x().clampPhysical();
-        }
-    }
+    // 轮速量测: 激光更新之后、入图之前 (顺序的原因见 applyWheelOdometry)
+    applyWheelOdometry(package.cloud_end_time);
 
     // 坡道感知的垂直速度软先验: 轮速沿车体 x, 世界 z 分量 = R(2,0)*v_fwd.
     // 没有这个约束时, IMU z 零偏会以 0.8m/s 上限把 z 积分到 -100;
@@ -525,86 +519,10 @@ void LidarProcessor::process(SyncPackage &package)
         }
     }
 
-    // 轮式 odom 紧耦合 (每帧, 和 IMU 一样): 用"上一帧->本帧"的位姿增量
-    //   Δp_ekf ≡ Δp_odom   (旋到世界系后可标定尺度)
-    //   Δyaw_ekf ≡ Δyaw_odom
-    // 不用 twist (它是位姿微分出来的, 50Hz 抖 ±8deg/s), 也不用窗口
-    // (窗口会把 10Hz 的约束降成 1Hz, 打不过 10Hz 的雷达更新).
-    if (m_odom_fuse && m_odom_prior) {
-        const double t = package.cloud_end_time;
-        const auto &xs = m_kf->x();
-        const double yaw_ekf = std::atan2(xs.r_wi(1, 0), xs.r_wi(0, 0));
-        const V2D p_ekf(xs.t_wi.x(), xs.t_wi.y());
-        if (!m_pos_init) {
-            m_pos_init = true;
-            m_odom_t_prev = t;
-            m_odom_pos_prev = V2D(m_odom_pos_x, m_odom_pos_y);
-            m_ekf_pos_prev = p_ekf;
-            m_odom_yaw_prev = m_odom_yaw_abs;
-            m_ekf_yaw_prev = yaw_ekf;
-        } else {
-            const double dt = t - m_odom_t_prev;
-            if (dt > 1e-3 && dt < 1.0) {
-                // 两系 yaw 偏置 (每帧重估, 跟随缓慢漂移)
-                const double psi = std::atan2(std::sin(yaw_ekf - m_odom_yaw_abs),
-                                              std::cos(yaw_ekf - m_odom_yaw_abs));
-                const double dpsi = std::atan2(
-                    std::sin(m_odom_yaw_abs - m_odom_yaw_prev),
-                    std::cos(m_odom_yaw_abs - m_odom_yaw_prev));
-                const V2D d_raw(m_odom_pos_x - m_odom_pos_prev.x(),
-                                m_odom_pos_y - m_odom_pos_prev.y());
-                // odom 源可能比雷达慢 (如 /laser_odom 6Hz vs 雷达 10Hz):
-                // 位姿没变就跳过本帧, 否则会被误当成"这一帧没有位移"而把位姿钉住.
-                if (d_raw.norm() > 1e-9 || std::fabs(dpsi) > 1e-12) {
-                    const double c = std::cos(psi), s = std::sin(psi);
-                    const double ds = m_config.odom_calib_dist_scale;
-                    const V2D d_meas(ds * (c * d_raw.x() - s * d_raw.y()),
-                                     ds * (s * d_raw.x() + c * d_raw.y()));
-                    m_kf->updateOdomPos(d_meas, m_ekf_pos_prev,
-                                        m_config.odom_sigma_pos,
-                                        m_config.odom_sigma_pos_p_floor);
-                    m_kf->updateYawDelta(dpsi * m_config.odom_calib_yaw_scale,
-                                         m_ekf_yaw_prev, m_config.odom_sigma_yaw,
-                                         m_config.odom_sigma_yaw_p_floor);
-                    static int fuse_log = 0;
-                    if (++fuse_log % 100 == 0) {
-                        const V2D d_ekf(m_kf->x().t_wi.x() - m_ekf_pos_prev.x(),
-                                        m_kf->x().t_wi.y() - m_ekf_pos_prev.y());
-                        std::cout << "[FLIO2] odom fuse |d_odom|=" << d_meas.norm()
-                                  << " |d_ekf|=" << d_ekf.norm()
-                                  << " dyaw=" << dpsi * 180.0 / M_PI
-                                  << " dt=" << dt << std::endl;
-                    }
-                }
-            }
-            m_odom_t_prev = t;
-            m_odom_pos_prev = V2D(m_odom_pos_x, m_odom_pos_y);
-            m_odom_yaw_prev = m_odom_yaw_abs;
-            m_ekf_pos_prev = V2D(m_kf->x().t_wi.x(), m_kf->x().t_wi.y());
-            m_ekf_yaw_prev = std::atan2(m_kf->x().r_wi(1, 0), m_kf->x().r_wi(0, 0));
-        }
-    }
-
-    // 轮速速度观测 (2026-12-04, 每帧; odom_velocity_sigma>0 且有轮速先验): 里程计位姿在窗口内
-    // 差分出的车体速度, 旋到世界系后作为水平速度的 2 维量测; 车停时是零速观测 (ZUPT).
-    // 速度原本没有任何量测: 激光只观测位姿, 上面的 fuse 只约束位置/转角增量. 电梯里 (有效点
-    // 50~100, yaw 退化) 速度被激光更新带偏到 1 m/s 以上没人拉回, 车静止位姿 4 s 滑了 1.0 m,
-    // 去畸变也用了这个错速度 (remap_20261203 逐帧日志). 与位置融合同一个 yaw 对齐:
-    // v_world = R(yaw_ekf)·v_body = R(yaw_ekf - yaw_odom)·R(yaw_odom)·v_body.
-    if (m_config.odom_velocity_sigma > 0.0 && m_odom_prior) {
-        V2D v_meas = V2D::Zero();
-        double sigma = 0.0;
-        const double yaw_ekf = std::atan2(m_kf->x().r_wi(1, 0), m_kf->x().r_wi(0, 0));
-        if (m_wheel_vel.push(m_odom_time > 0.0 ? m_odom_time : package.cloud_end_time,
-                             V2D(m_odom_pos_x, m_odom_pos_y), m_odom_yaw_abs, yaw_ekf,
-                             v_meas, sigma)) {
-            m_kf->updateHorizontalVelocity(v_meas, sigma, m_config.odom_velocity_p_floor);
-        }
-    }
 
     // [诊断] 逐帧日志 (mapping.frontend.trace_frames): 每帧一行, 角度单位 deg.
-    //   pre = IMU 传播到帧尾 (LiDAR 更新前)   upd = LiDAR 更新之后 (含门限回滚)
-    //   fin = 轮速/地面等约束全部施加之后     odo = 本帧使用的轮速里程计位姿与速度
+    //   pre = LiDAR 更新之前 (IMU 传播的结果)  upd = LiDAR 更新之后 (含门限回滚)
+    //   fin = 轮速量测与地面等约束全部施加之后  w = 本帧轮速量测 (0 无, 1 停车零速, 2 速度 + 速度大小)
     //   rot = LiDAR 信息矩阵旋转块的 λmin/λmax (几何可观测性), wy = 最弱方向的竖直轴分量
     //   res = 有效点到面平均残差 (m)
     if (m_config.trace_frames) {
@@ -628,15 +546,13 @@ void LidarProcessor::process(SyncPackage &package)
                   << "," << after_upd.bg.z()
                   << " fin=" << fin.t_wi.x() << "," << fin.t_wi.y() << "," << yawDeg(fin.r_wi)
                   << "," << fin.v.x() << "," << fin.v.y() << "," << fin.bg.z()
-                  << " odo=" << m_odom_pos_x << "," << m_odom_pos_y << "," << m_odom_yaw_abs * 180.0 / M_PI
-                  << "," << m_odom_v_fwd << "," << m_odom_yaw_rate * 180.0 / M_PI
+                  << " w=" << m_trace_wheel_kind << "," << m_trace_wheel_speed
                   // P = 更新后协方差对角元 (世界系 x,y,z 位置方差; x,y,z 速度方差), 一致性核对用
                   << " P=" << P_now(3, 3) << "," << P_now(4, 4) << "," << P_now(5, 5)
                   << "," << P_now(12, 12) << "," << P_now(13, 13) << "," << P_now(14, 14)
                   << std::endl;
     }
 
-    m_last_cloud_end = package.cloud_end_time;
     incrCloudMap();
 }
 
@@ -788,13 +704,6 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
             m_norm_vec->points[i].intensity = dist;
             m_point_residual[i] = dist;
         }
-    }
-
-    // 轮速一致性门控: LIO 短窗口位移远超轮速 -> 本帧不更新 (只保留 IMU 预测).
-    if (!m_odom_consistency_ok) {
-        share_data.valid = false;
-        m_trace_valid = false;
-        return;
     }
 
     int effect_feat_num = 0;

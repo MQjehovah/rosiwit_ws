@@ -1,12 +1,13 @@
 #pragma once
 #include "commons.h"
 #include "ieskf.h"
-#include "wheel_velocity_obs.h"
+#include "wheel_odometry.h"
 #include "ikd_Tree.h"
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/common/transforms.h>
 #include <unordered_map>
 #include <cmath>
+#include <mutex>
 
 struct LocalMap
 {
@@ -20,24 +21,9 @@ class LidarProcessor
 public:
     LidarProcessor(Config &config, std::shared_ptr<IESKF> kf);
 
-    /// odom_time: 本帧所用里程计样本自己的时间 (s); 轮速速度观测的窗口按它去重 (<=0 时用帧尾时间).
-    void setOdomPrior(bool valid, double v_fwd, double yaw_rate, double v_lat = 0.0,
-                      double pos_x = 0.0, double pos_y = 0.0, double yaw_odom = 0.0,
-                      double odom_time = -1.0) {
-        m_odom_prior = valid;
-        m_odom_speed = std::fabs(v_fwd);   // 门限用速度模长
-        m_odom_v_fwd = v_fwd;
-        m_odom_v_lat = v_lat;
-        m_odom_yaw_rate = yaw_rate;
-        m_odom_pos_x = pos_x;
-        m_odom_pos_y = pos_y;
-        m_odom_yaw_abs = yaw_odom;
-        m_odom_time = odom_time;
-    }
-    void setOdomFuse(bool fuse) { m_odom_fuse = fuse; }
-    /// 轮速一致性: false 时本帧不做 LiDAR 更新 (位姿交给 IMU + fuse 顶住),
-    /// 用于窄道里 LiDAR 沿轴滑移 (实测位移是轮速的 4~6 倍) 的时刻.
-    void setOdomConsistency(bool ok) { m_odom_consistency_ok = ok; }
+    /// 轮式里程计位姿: IMU 原点在 odom 系的位置, IMU 系在 odom 系的旋转 (rosiwit_slam::PoseStamped 的字段).
+    /// 里程计线程调用; process() 在跟踪线程取用 (mapping.odom_mode: fuse), 内部加锁.
+    void pushWheelOdom(double t, const V3D &trans_odom, const M3D &rot_odom_imu);
     /// 地面跟随: n_world 是**世界系**地面法向 (朝上). 用它把 v.z 软约束到
     /// v_h 在坡面上的垂直分量, 从而 z 真实跟随坡面而不积分漂移.
     void setGroundPlane(bool valid, const V3D &n_world, bool enabled = true,
@@ -94,37 +80,14 @@ private:
     std::unordered_map<long, long> m_voxel_last_frame;
     std::unordered_map<long, int> m_voxel_free;   // L3a: 体素"被穿过"计数
     long m_frame_idx = 0;
-    double m_last_cloud_end = -1.0;   // 上一帧已处理点云结束时间, 用于识别空洞后首帧
-    bool m_odom_consistency_ok = true;
-    bool m_odom_prior = false;
-    double m_odom_speed = 0.0;
-    double m_odom_v_fwd = 0.0;
-    // 行进方向 (世界系单位向量, 由 LIO 位移低通) —— 用于标量速度约束
-    V2D m_travel_dir = V2D(1.0, 0.0);
-    bool m_travel_valid = false;
-    V2D m_prev_pos = V2D::Zero();
-    bool m_prev_pos_valid = false;
+    // 轮速量测 (mapping.odom_mode: fuse, 见 wheel_odometry.h): push 在里程计线程, at 在跟踪线程
+    std::mutex m_wheel_mu;
+    rosiwit_slam::WheelOdometry m_wheel_odometry;
     // 帧间角速度 (deg/s), 供入图距离限制判断是否在自转
     double m_prev_yaw = 0.0;
     double m_prev_yaw_t = -1.0;
     bool m_prev_yaw_valid = false;
     double m_cur_yaw_rate_dps = 0.0;
-    double m_odom_v_lat = 0.0;
-    double m_odom_yaw_rate = 0.0;
-    bool m_odom_fuse = false;
-    // 轮速 odom 每帧增量约束: 记住上一帧的 odom 位姿与 EKF 位姿
-    double m_odom_pos_x = 0.0;
-    double m_odom_pos_y = 0.0;
-    double m_odom_yaw_abs = 0.0;   // odom 位姿的绝对 yaw (用于换算到世界系)
-    bool   m_pos_init = false;
-    V2D    m_odom_pos_prev = V2D::Zero();
-    V2D    m_ekf_pos_prev = V2D::Zero();
-    double m_odom_yaw_prev = 0.0;
-    double m_ekf_yaw_prev = 0.0;
-    double m_odom_t_prev = -1.0;
-    // 轮速速度观测 (2026-12-04): 里程计位姿窗口差分 -> 世界系水平速度 (wheel_velocity_obs.h).
-    rosiwit_slam::WheelVelocityObs m_wheel_vel;
-    double m_odom_time = -1.0;      // 本帧所用里程计样本自己的时间
     // 坡地 z 安全先验: 2D SLAM 的 base z 是平地基准, 只作为"防跑飞"参考,
     // 用 50m 死区, 正常坡道 (实测 450s 内 z 约 -6..13m) 完全不受影响。
     bool m_z_ref_valid = false;
@@ -143,6 +106,17 @@ private:
     // [诊断] trace_frames: 本帧 LiDAR 更新的结果 (updateLossFunc 写, process 末尾打印)
     int    m_trace_eff = -1;      // 有效点到面约束数
     int    m_trace_size = 0;      // 降采样后的扫描点数
-    bool   m_trace_valid = true;  // false = 本帧更新被一致性/点数/退化判据跳过
+    bool   m_trace_valid = true;  // false = 本帧没有产生有效的 LiDAR 约束 (有效点不足 / 退化跳过); 门限回滚另见 rej=
     double m_trace_res = -1.0;    // 有效点的平均 |残差| (m)
+    int m_trace_wheel_kind = 0;   // 本帧轮速量测: 0 无, 1 停车零速, 2 速度
+    double m_trace_wheel_speed = 0.0;   // 本帧轮速量测的速度大小 (m/s)
+    // [诊断] 沿车头方向把 LiDAR 信息拆成 点到面 / 点到点 两部分 (不含 lidar_cov_inv): 点数,
+    // 信息量 sum w (n.h)^2 (点到点为 sum w), 右端 sum w (n.h) r (点到点为 sum w r.h)
+    int m_trace_n_planar = 0, m_trace_n_p2p = 0;
+    double m_trace_info_planar = 0.0, m_trace_info_p2p = 0.0;
+    double m_trace_rhs_planar = 0.0, m_trace_rhs_p2p = 0.0;
+
+    // 轮速量测: 取 t 时刻的观测 (停车零速 / 沿行进方向的速度标量) 施加进 EKF.
+    // 由 process() 在激光更新之后、入图之前调用 (顺序的原因见 applyWheelOdometry).
+    void applyWheelOdometry(double t);
 };

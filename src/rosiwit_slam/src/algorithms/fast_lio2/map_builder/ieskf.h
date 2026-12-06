@@ -82,57 +82,35 @@ public:
     /// 没有删除路径, 该方向至少保留 gain 的信息量.
     void setDegenerateGain(double g) { m_degenerate_gain = g; }
     /// [D2] 激光量测噪声按后验方差因子定标: IEKF 收敛后 s2 = max(1, chi2/(rows-6)),
-    /// 激光信息矩阵与右端项按 1/s2 缩放后再解一次. 只放大不缩小. 默认关.
+    /// 激光信息矩阵与右端项按 1/s2 缩放后再解一次. 只放大不缩小.
+    /// IESKF 类内缺省是关; Config::scale_lidar_noise_by_residuals 与出厂 default.yaml 是开.
     void setScaleLidarNoiseByResiduals(bool en) { m_scale_lidar_noise = en; }
     void setAccelBiasMax(double v) { State::accel_bias_max = std::max(0.01, v); }
     void setPhysicalClamp(bool en) { State::physical_clamp_enable = en; }
     // 状态速度物理上限(m/s); <=0 关闭。坏配准把速度打爆后的最后一道刹车(见 update)。
     void setMaxVel(double v) { m_max_vel = v; }
-    /// [诊断] 逐帧日志 (trace_frames) 用: 轮速 yaw 约束被丢弃/施加时打印, 不改行为.
-    void setTrace(bool en) { m_trace = en; }
     /// [诊断] 最近一次迭代中 LiDAR 信息矩阵旋转块的 λmin/λmax (<0 = 本帧无有效迭代),
     /// 以及最弱旋转方向在世界系竖直轴上的分量 (→1 表示退化方向就是纯转角).
     double lastRotRatio() const { return m_last_rot_ratio; }
     double lastWeakYaw() const { return m_last_weak_yaw; }
+    /// [诊断] 最近一次有效迭代里 LiDAR 信息矩阵的平移块 (世界系 3x3, 含权重, 未做任何缩放);
+    /// 本帧无有效迭代时为零矩阵. 用于逐帧日志看沿车头/横向各有多少有效点.
+    const M3D &lastLidarTransInfo() const { return m_last_lidar_trans_info; }
     void setLossFunction(loss_func func) { m_loss_func = func; }
     void setStopFunction(stop_func func) { m_stop_func = func; }
 
     void predict(const Input &inp, double dt, const M12D &Q);
 
     void update();
-    /// 轮速相对位移约束: 使"窗口内 EKF 位移"与"odom 位移"一致.
-    /// 只约束相对量, 不需要 map<->odom 对齐, 因此不会把 odom 的慢漂灌进地图.
-    /// @param d_meas odom 在该窗口内的水平位移
-    /// @param p_ref  窗口起点的 EKF 水平位置
-    void updateOdomPos(const V2D &d_meas, const V2D &p_ref, double sigma,
-                       double p_floor = 0.0);
     /// 垂直速度软约束: 车体在坡上 v.z 仍然是小量, 长时间累积会变成 z 漂移.
     /// 每帧把 v.z 轻拉向 0, sigma 取 0.5m/s, 不影响正常爬坡分量.
-    /// 窗口内相对转角约束: yaw(now) - yaw(窗口起点) 应等于 dpsi.
-    /// 比"用瞬时 yaw 率"稳得多: 轮速 odom 的 twist.angular.z 在 50Hz 上抖动 ±8 deg/s,
-    /// 但它的**位姿 yaw** 在 1s 窗口上与陀螺积分相关系数 0.999 (实测 300 个窗口).
-    /// @param dpsi    轮速 odom 在窗口内的转角 (rad, 已去 wrap)
-    /// @param yaw_ref 窗口起点的 EKF yaw (rad)
-    void updateYawDelta(double dpsi, double yaw_ref, double sigma,
-                        double p_floor = 0.0);
     void updateVerticalVelocity(double target_vz, double sigma);
-    /// 沿车头方向的速度标量约束: (cosψ,sinψ)·v_xy = v_meas.
-    /// 只用轮速 odom 的**里程**, 不用它的 yaw (实测 yaw 只有真值 0.64 倍).
-    /// 用于压制长走廊沿轴无观测导致的"静止滑行".
-    void updateForwardSpeed(double v_meas, double sigma);
-    /// 沿给定世界方向 ĥ 的速度标量约束: ĥ·v_xy = v_meas (只作用速度, 1 维).
-    void updateSpeedAlong(const V2D &h, double v_meas, double sigma);
     /// 轮速速度量测 (2026-12-06): 速度在行进方向 (IMU 系单位向量) 上的投影 = 轮速.
     /// 1 维标量量测, 含姿态误差的雅可比 (误差约定 r_wi <- r_wi*Exp(dtheta), 与 updateGround 相同).
     /// 见 docs/superpowers/specs/2026-12-06-wheel-odometry-mapping-design.md D1.
     void updateSpeedAlong(const V3D &dir_imu, double speed, double sigma);
-    /// 水平速度零约束 (静止检测/ZUPT): v_x = v_y = 0.
+    /// 水平速度零约束 (轮速停车零速 ZUPT): 世界系 v_x = v_y = 0.
     void updateHorizontalVelocityZero(double sigma);
-    /// 轮速速度观测 (2026-12-04): 世界系水平速度的 2 维量测, 只作用 v_x / v_y.
-    /// 速度没有别的量测 (激光只观测位姿), 在电梯这类退化场景里会错到 1 m/s 以上,
-    /// 位姿跟着滑、去畸变跟着错. @param p_floor 速度协方差下限 (m/s): 过程噪声很小,
-    /// P_vv 稳态 ~1e-9, 不抬高则增益 ~1e-7 等于没加 (同 updateOdomPos 的做法).
-    void updateHorizontalVelocity(const V2D &v_meas, double sigma, double p_floor = 0.0);
     /// 重力方向倾斜约束 (2 维, 只作用于 roll/pitch).
     /// up_world 由**车体系**加速度计方向经当前姿态旋到世界系; 与点云无关,
     /// 因此不会像地面法向那样自指.
@@ -163,9 +141,9 @@ private:
     double m_last_dt = 0.1;          // 上次 predict 的 dt (s), 供单帧位姿限幅使用
     double m_max_step_factor = 2.0;  // 单帧位移上限 = factor * max_vel * dt
     double m_max_rot_step_deg = 30.0; // 单帧转角上限 (deg)
-    bool m_trace = false;             // [诊断] trace_frames
     double m_last_rot_ratio = -1.0;   // [诊断] 旋转块 λmin/λmax
     double m_last_weak_yaw = 0.0;     // [诊断] 最弱旋转方向的竖直轴分量
+    M3D m_last_lidar_trans_info = M3D::Zero();  // [诊断] LiDAR 信息矩阵平移块
     State m_x;
     M21D m_P;
     loss_func m_loss_func;

@@ -67,9 +67,26 @@ bool parseFastLio2Config(const std::string& config_path, Config& out_cfg) {
                 om = gmap_node["odom_mode"].as<std::string>();
             else
                 om = get_input("odom_mode", "odom_mode").as<std::string>("");
+            // 取值 none | fuse | factor. gate (用轮速去卡激光更新) 已删除, 报错并按 none 处理.
+            // 没写这个键是合法的 (旧配置 / 没有轮速的设备): 静默按 none.
+            if (om.empty()) {
+                om = "none";
+            } else if (om != "fuse" && om != "factor" && om != "none") {
+                std::cerr << "[FastLio2 Config] mapping.odom_mode '" << om << "'"
+                          << (om == "gate" ? " 已删除 (用轮速去卡激光更新属于门控)" : " 不认识")
+                          << ", 按 none 处理 (可选 none | fuse | factor)" << std::endl;
+                om = "none";
+            }
+            out_cfg.odom_mode = om;
             out_cfg.odom_fuse = (om == "fuse");
-            if (om != "gate" && om != "fuse" && om != "factor") om = "none";
-            out_cfg.odom_gate = (om == "gate");
+            out_cfg.wheel_speed_sigma = get("wheel_speed_sigma").as<double>(out_cfg.wheel_speed_sigma);
+            out_cfg.wheel_zero_sigma = get("wheel_zero_sigma").as<double>(out_cfg.wheel_zero_sigma);
+            out_cfg.wheel_min_span = get("wheel_min_span").as<double>(out_cfg.wheel_min_span);
+            out_cfg.wheel_max_span = get("wheel_max_span").as<double>(out_cfg.wheel_max_span);
+            out_cfg.wheel_stop_span = get("wheel_stop_span").as<double>(out_cfg.wheel_stop_span);
+            out_cfg.wheel_min_speed = get("wheel_min_speed").as<double>(out_cfg.wheel_min_speed);
+            out_cfg.scale_lidar_noise_by_residuals =
+                get("scale_lidar_noise_by_residuals").as<bool>(out_cfg.scale_lidar_noise_by_residuals);
             out_cfg.ground_follow_z =
                 get_input("ground_follow_z", "ground_follow_z").as<bool>(out_cfg.ground_follow_z);
             out_cfg.planar_lock_enable =
@@ -81,9 +98,6 @@ bool parseFastLio2Config(const std::string& config_path, Config& out_cfg) {
             out_cfg.planar_lock_roll_pitch =
                 get_input("planar_lock_roll_pitch", "planar_lock_roll_pitch")
                     .as<bool>(out_cfg.planar_lock_roll_pitch);
-            out_cfg.odom_consistency_gate =
-                get_input("odom_consistency_gate", "odom_consistency_gate")
-                    .as<bool>(out_cfg.odom_consistency_gate);
             out_cfg.ground_vz_sigma =
                 get_input("ground_vz_sigma", "ground_vz_sigma").as<double>(out_cfg.ground_vz_sigma);
             out_cfg.flat_z_max =
@@ -109,12 +123,6 @@ bool parseFastLio2Config(const std::string& config_path, Config& out_cfg) {
             out_cfg.init_rot_cov =
                 get_input("init_rot_cov", "init_rot_cov")
                     .as<double>(out_cfg.init_rot_cov);
-            out_cfg.odom_speed_sigma =
-                get_input("odom_speed_sigma", "odom_speed_sigma")
-                    .as<double>(out_cfg.odom_speed_sigma);
-            out_cfg.odom_travel_sigma =
-                get_input("odom_travel_sigma", "odom_travel_sigma")
-                    .as<double>(out_cfg.odom_travel_sigma);
             out_cfg.map_insert_max_range =
                 get_input("map_insert_max_range", "map_insert_max_range")
                     .as<double>(out_cfg.map_insert_max_range);
@@ -127,32 +135,7 @@ bool parseFastLio2Config(const std::string& config_path, Config& out_cfg) {
             out_cfg.map_insert_spin_yaw_rate =
                 get_input("map_insert_spin_yaw_rate", "map_insert_spin_yaw_rate")
                     .as<double>(out_cfg.map_insert_spin_yaw_rate);
-            out_cfg.zupt_speed_thresh =
-                get_input("zupt_speed_thresh", "zupt_speed_thresh")
-                    .as<double>(out_cfg.zupt_speed_thresh);
-            out_cfg.zupt_frames =
-                get_input("zupt_frames", "zupt_frames").as<int>(out_cfg.zupt_frames);
-            out_cfg.zupt_sigma =
-                get_input("zupt_sigma", "zupt_sigma").as<double>(out_cfg.zupt_sigma);
         }
-        // 轮速融合权重 (可配; 默认值等于原先的硬编码 0.2/0.10/0.05)
-        // ---- 轮速 odom 量测 (fuse, 每帧) ----
-        out_cfg.odom_sigma_pos = get("odom_sigma_pos").as<double>(out_cfg.odom_sigma_pos);
-        out_cfg.odom_sigma_pos_p_floor =
-            get("odom_sigma_pos_p_floor").as<double>(out_cfg.odom_sigma_pos_p_floor);
-        out_cfg.odom_sigma_yaw = get("odom_sigma_yaw").as<double>(out_cfg.odom_sigma_yaw);
-        out_cfg.odom_sigma_yaw_p_floor =
-            get("odom_sigma_yaw_p_floor").as<double>(out_cfg.odom_sigma_yaw_p_floor);
-        // ---- 轮速速度观测 (里程计位姿窗口差分 -> 水平速度, 见 wheel_velocity_obs.h) ----
-        out_cfg.odom_velocity_sigma =
-            get("odom_velocity_sigma").as<double>(out_cfg.odom_velocity_sigma);
-        out_cfg.odom_velocity_p_floor =
-            get("odom_velocity_p_floor").as<double>(out_cfg.odom_velocity_p_floor);
-        // ---- 轮速标定 (尺度) ----
-        out_cfg.odom_calib_yaw_scale =
-            get("odom_calib_yaw_scale").as<double>(out_cfg.odom_calib_yaw_scale);
-        out_cfg.odom_calib_dist_scale =
-            get("odom_calib_dist_scale").as<double>(out_cfg.odom_calib_dist_scale);
         out_cfg.gyro_scale       = get_input("gyro_scale","gyro_scale").as<double>(out_cfg.gyro_scale);
         out_cfg.max_state_velocity =
             get_alias("max_state_velocity","max_state_velocity").as<double>(out_cfg.max_state_velocity);

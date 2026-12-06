@@ -119,6 +119,17 @@ TEST(WheelOdometry, GapClearsHistory) {
     EXPECT_NEAR(o.speed, 0.5, 1e-9);
 }
 
+// 数据流在行驶中断掉 (CAN 掉线 / 驱动重启): 没有新样本就分不清"停车"还是"没数据". 中断期间既不能
+// 出速度, 也不能当成停车发零速 —— 行驶中的假零速会把滤波器速度往 0 拖 (走廊里就是停滞).
+// 只有数据流还在 (最近一条样本距查询时刻不超过 stop_span) 时才允许判停车.
+TEST(WheelOdometry, StreamGapWhileMovingGivesNoMeasurement) {
+    WheelOdometry obs;
+    const double t = feedStairStep(obs, 20, V3D::Zero(), 0.03, 3, V3D(1, 0, 0));   // 行驶到 t, 样本也到 t
+    EXPECT_EQ(obs.at(t + 0.10).kind, Kind::Speed);     // 停车驻留时间之内沿用最后一段事件
+    EXPECT_EQ(obs.at(t + 0.30).kind, Kind::None);      // 数据流断了: 不是停车, 不出量测
+    EXPECT_EQ(obs.at(t + 5.0).kind, Kind::None);
+}
+
 // 倒车: 行进方向指向后, 速度大小非负.
 TEST(WheelOdometry, BackwardMotionGivesBackwardDirection) {
     WheelOdometry obs;

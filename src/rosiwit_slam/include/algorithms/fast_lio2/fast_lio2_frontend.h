@@ -34,7 +34,7 @@ private:
     // push_back/erase 同一个 vector 会造成数据竞争 (丢样本/堆损坏/同包两次结果分叉).
     std::mutex m_imu_mu;
     std::mutex m_odom_mu;
-    std::vector<PoseStamped, Eigen::aligned_allocator<PoseStamped>> m_odom_buffer;   // 轮式 odom (建图门限用)
+    std::vector<PoseStamped, Eigen::aligned_allocator<PoseStamped>> m_odom_buffer;   // 轮式 odom (后端轮速因子用: 关键帧时刻插值出 wheel_pose)
     bool m_z_lock_valid = false;
     double m_z_lock = 0.0;   // pose 模式下固定的 IMU body 高度
     // 平地 z 保持 + 坡度解锁
@@ -52,15 +52,6 @@ private:
     const char* m_ground_diag = "init";
     size_t m_ground_npts = 0;
     double m_ground_nz = 0.0;
-    // 轮速一致性检查 (每 0.5s 比较一次 LIO 与 /odom 的位移)
-    double m_consist_t = -1.0;
-    V3D m_consist_lio = V3D::Zero();
-    V3D m_consist_odom = V3D::Zero();
-    double m_consist_bad_until = -1.0;
-    // 10s 累计漂移判据 (防慢滑: 每 0.5s 都不超阈值但一直累积)
-    double m_consist_cum_t = -1.0;
-    double m_consist_sum_lio = 0.0;
-    double m_consist_sum_odom = 0.0;
     bool m_ground_h0_valid = false;
     double m_ground_z_target = 0.0;
     double m_ground_z_anchor = 0.0;

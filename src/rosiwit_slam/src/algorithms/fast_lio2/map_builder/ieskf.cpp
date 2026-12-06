@@ -210,73 +210,6 @@ void IESKF::predict(const Input &inp, double dt, const M12D &Q)
     m_P = m_F * m_P * m_F.transpose() + m_G * Q * m_G.transpose();
 }
 
-void IESKF::updateOdomPos(const V2D &d_meas, const V2D &p_ref, double sigma,
-                          double p_floor)
-{
-    // 2 维量测: 窗口内水平位移应与 odom 一致. 只约束相对量, 无绝对位置约束.
-    Eigen::Matrix<double, 2, 21> A = Eigen::Matrix<double, 2, 21>::Zero();
-    A(0, 3) = 1.0;   // t_wi.x
-    A(1, 4) = 1.0;   // t_wi.y
-    Eigen::Vector2d r;
-    r(0) = d_meas.x() - (m_x.t_wi.x() - p_ref.x());
-    r(1) = d_meas.y() - (m_x.t_wi.y() - p_ref.y());
-    Eigen::Matrix2d R = Eigen::Matrix2d::Identity() * (sigma * sigma);
-    // 协方差下限: FAST-LIO 每帧被上千个点面约束压到亚毫米级 (实测 Pxx≈1.4e-7),
-    // 此时任何 1Hz 的位移量测增益只有 1e-4 量级, 等于没约束. 先把位置协方差
-    // 抬到不低于 p_floor^2, 轮速位移才真正能拉住 (常见做法: covariance flooring).
-    if (p_floor > 0.0) {
-        const double f2 = p_floor * p_floor;
-        if (m_P(3, 3) < f2) m_P(3, 3) = f2;
-        if (m_P(4, 4) < f2) m_P(4, 4) = f2;
-    }
-    const Eigen::Matrix2d S = A * m_P * A.transpose() + R;
-    const Eigen::Matrix<double, 21, 2> K = m_P * A.transpose() * S.inverse();
-    m_x += K * r;
-    m_x.clampPhysical();
-    const M21D I = M21D::Identity();
-    const M21D IKA = I - K * A;
-    m_P = IKA * m_P * IKA.transpose() + K * R * K.transpose();
-}
-
-void IESKF::updateYawDelta(double dpsi, double yaw_ref, double sigma,
-                           double p_floor)
-{
-    // 1 维: (yaw_now - yaw_ref) 应等于 dpsi. 姿态扰动的世界系 z 分量对 yaw 的
-    // 雅可比为 1 (小角度), 所以 A 只在旋转块的第 3 个分量上取 1.
-    const M3D &R = m_x.r_wi;
-    const double yaw_now = std::atan2(R(1, 0), R(0, 0));
-    const double d_now = std::atan2(std::sin(yaw_now - yaw_ref),
-                                    std::cos(yaw_now - yaw_ref));
-    Eigen::Matrix<double, 1, 21> A = Eigen::Matrix<double, 1, 21>::Zero();
-    A(0, 2) = 1.0;
-    const double r = dpsi - d_now;
-    if (std::fabs(r) > 1.0) {            // 超过 57deg 视为野值, 直接丢
-        if (m_trace)
-            std::cout << "[MAPTR] Y drop dpsi=" << dpsi << " d_now=" << d_now
-                      << " r=" << r << std::endl;
-        return;
-    }
-    // 协方差下限: 与位置同理, FAST-LIO 的姿态协方差也被雷达压到极小
-    // (实测 P_yaw≈5e-9, 即 sigma=0.004deg), 量测增益只有 5e-5, 角度约束进不来.
-    if (p_floor > 0.0) {
-        const double f2 = p_floor * p_floor;
-        if (m_P(2, 2) < f2) m_P(2, 2) = f2;
-    }
-    if (m_trace) {
-        // 逐帧日志: 轮速转角 dpsi vs EKF 本帧已转过的角度 d_now, 以及约束前的姿态方差.
-        std::cout << "[MAPTR] Y dpsi=" << dpsi << " d_now=" << d_now << " r=" << r
-                  << " p22=" << m_P(2, 2) << " sig=" << sigma << std::endl;
-    }
-    const double Rm = sigma * sigma;
-    const double S = (A * m_P * A.transpose())(0, 0) + Rm;
-    const Eigen::Matrix<double, 21, 1> K = m_P * A.transpose() / S;
-    m_x += K * r;
-    m_x.clampPhysical();
-    const M21D I = M21D::Identity();
-    const M21D IKA = I - K * A;
-    m_P = IKA * m_P * IKA.transpose() + K * Rm * K.transpose();
-}
-
 void IESKF::updateTilt(const V3D &up_world, double sigma)
 {
     // 与 updateGround 的姿态部分同构, 但 up_world 来自加速度计, 不含位姿信息.
@@ -297,25 +230,6 @@ void IESKF::updateTilt(const V3D &up_world, double sigma)
     const M21D I = M21D::Identity();
     const M21D IKH = I - K * H;
     m_P = IKH * m_P * IKH.transpose() + K * Rm * K.transpose();
-}
-
-void IESKF::updateSpeedAlong(const V2D &h, double v_meas, double sigma)
-{
-    const double n = h.norm();
-    if (n < 1e-9) return;
-    const double cx = h.x() / n, cy = h.y() / n;
-    Eigen::Matrix<double, 1, 21> H = Eigen::Matrix<double, 1, 21>::Zero();
-    H(0, 12) = cx;
-    H(0, 13) = cy;
-    const double Rm = std::max(sigma * sigma, 1e-6);
-    const double r = v_meas - (cx * m_x.v.x() + cy * m_x.v.y());
-    const double S = (H * m_P * H.transpose())(0, 0) + Rm;
-    const Eigen::Matrix<double, 21, 1> K = m_P * H.transpose() / S;
-    m_x += K * r;
-    m_x.clampPhysical();
-    const M21D I = M21D::Identity();
-    const M21D IKH = I - K * H;
-    m_P = IKH * m_P * IKH.transpose() + K * (K.transpose() * Rm);
 }
 
 void IESKF::updateSpeedAlong(const V3D &dir_imu, double speed, double sigma)
@@ -353,55 +267,6 @@ void IESKF::updateHorizontalVelocityZero(double sigma)
     const M21D I = M21D::Identity();
     const M21D IKH = I - K * H;
     m_P = IKH * m_P * IKH.transpose() + K * Rm * K.transpose();
-}
-
-void IESKF::updateHorizontalVelocity(const V2D &v_meas, double sigma, double p_floor)
-{
-    // 2 维量测: 世界系水平速度应等于轮速里程计 (位姿窗口差分) 的速度. 只作用 v_x / v_y,
-    // 不引入位置或 yaw 量测 (那两项由 updateOdomPos / updateYawDelta 负责).
-    Eigen::Matrix<double, 2, 21> A = Eigen::Matrix<double, 2, 21>::Zero();
-    A(0, 12) = 1.0;   // v.x
-    A(1, 13) = 1.0;   // v.y
-    const V2D r = v_meas - m_x.v.head<2>();
-    const Eigen::Matrix2d R = Eigen::Matrix2d::Identity() * (sigma * sigma);
-    // 协方差下限: 与 updateOdomPos 同理. 激光把位姿协方差压到极小, 过程噪声又很小
-    // (acc_noise 0.002), P_vv 稳态 ~1e-9 (sigma 3e-5 m/s), 量测增益只有 ~1e-7.
-    if (p_floor > 0.0) {
-        const double f2 = p_floor * p_floor;
-        if (m_P(12, 12) < f2) m_P(12, 12) = f2;
-        if (m_P(13, 13) < f2) m_P(13, 13) = f2;
-    }
-    if (m_trace) {
-        std::cout << "[MAPTR] V meas=" << v_meas.x() << "," << v_meas.y()
-                  << " sig=" << sigma << " p=" << m_P(12, 12) << "," << m_P(13, 13) << std::endl;
-    }
-    const Eigen::Matrix2d S = A * m_P * A.transpose() + R;
-    const Eigen::Matrix<double, 21, 2> K = m_P * A.transpose() * S.inverse();
-    m_x += K * r;
-    m_x.clampPhysical();
-    const M21D I = M21D::Identity();
-    const M21D IKA = I - K * A;
-    m_P = IKA * m_P * IKA.transpose() + K * R * K.transpose();
-}
-
-void IESKF::updateForwardSpeed(double v_meas, double sigma)
-{
-    // 1 维量测: 车头方向的水平速度. ĥ 取当前 yaw, 只对 v_x/v_y 求导
-    // (yaw 本身的误差由姿态通道负责, 这里不引入 yaw 量测).
-    const double psi = std::atan2(m_x.r_wi(1, 0), m_x.r_wi(0, 0));
-    const double c = std::cos(psi), s = std::sin(psi);
-    Eigen::Matrix<double, 1, 21> H = Eigen::Matrix<double, 1, 21>::Zero();
-    H(0, 12) = c;
-    H(0, 13) = s;
-    const double R = std::max(sigma * sigma, 1e-6);
-    const double r = v_meas - (c * m_x.v.x() + s * m_x.v.y());
-    const double S = (H * m_P * H.transpose())(0, 0) + R;
-    const Eigen::Matrix<double, 21, 1> K = m_P * H.transpose() / S;
-    m_x += K * r;
-    m_x.clampPhysical();
-    const M21D I = M21D::Identity();
-    const M21D IKH = I - K * H;
-    m_P = IKH * m_P * IKH.transpose() + K * (K.transpose() * R);
 }
 
 void IESKF::updateVerticalVelocity(double target_vz, double sigma)
@@ -500,6 +365,7 @@ void IESKF::update()
 {
     m_last_rot_ratio = -1.0;   // [诊断] 本帧尚无有效迭代
     m_last_weak_yaw = 0.0;
+    m_last_lidar_trans_info.setZero();
     State predict_x = m_x;
     SharedState shared_data;
     shared_data.iter_num = 0;
@@ -515,6 +381,7 @@ void IESKF::update()
         if (!shared_data.valid)
             break;
         any_valid_iter = true;
+        m_last_lidar_trans_info = shared_data.H.block<3, 3>(3, 3);
         H.setZero();
         b.setZero();
         delta = m_x - predict_x;

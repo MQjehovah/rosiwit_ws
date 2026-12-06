@@ -31,7 +31,6 @@ bool FastLio2Frontend::init(const std::string& config_path) {
     m_kf->setAccelBiasMax(m_config.accel_bias_max);
     m_kf->setMaxVel(m_config.max_state_velocity);   // 速度安全网 (见 IESKF::update)
     m_kf->setPhysicalClamp(m_config.physical_clamp_enable);   // [开关] 物理限幅总开关
-    m_kf->setTrace(m_config.trace_frames);                    // [诊断] 轮速 yaw 约束逐帧日志
     m_builder = std::make_shared<MapBuilder>(m_config, m_kf);
     m_inited = true;
     return true;
@@ -157,6 +156,9 @@ void FastLio2Frontend::onWheelOdom(const PoseStamped& odom) {
         m_odom_buffer.push_back(odom);
         while (m_odom_buffer.size() > 600) m_odom_buffer.erase(m_odom_buffer.begin());
     }
+    // 轮速量测 (mapping.odom_mode: fuse): 建图前端按位姿差分出速度标量进 EKF (LidarProcessor 内部加锁)
+    if (m_builder && m_builder->lidar_processor())
+        m_builder->lidar_processor()->pushWheelOdom(odom.time, odom.trans, odom.rot);
 }
 
 
@@ -178,62 +180,6 @@ void FastLio2Frontend::onLidar(const LidarFrame& f) {
     }
     m_skip_output = false;
 
-    if (m_config.odom_consistency_gate) {
-    // 轮速一致性检查: 每 0.5s 比较 LIO 与 /odom 的水平位移. 窄道里 LiDAR 沿轴滑移时
-    // 实测 LIO 位移是轮速的 4~6 倍 (428s/446s). 超过 2 倍 + 0.5m 就暂停 LiDAR 更新
-    // 1.5s, 让 IMU + fuse 顶住, 出了坏窗口再恢复.
-    {
-        if (m_consist_t < 0.0) {
-            m_consist_t = f.end_time;
-            m_consist_lio = m_kf->x().t_wi;
-            std::lock_guard<std::mutex> lk(m_odom_mu);
-            if (!m_odom_buffer.empty()) m_consist_odom = m_odom_buffer.back().trans;
-        } else if (f.end_time - m_consist_t >= 0.5) {
-            V3D odom_now = m_consist_odom;
-            {
-                std::lock_guard<std::mutex> lk(m_odom_mu);
-                for (const auto& o : m_odom_buffer) {
-                    if (o.time <= f.end_time) odom_now = o.trans;
-                }
-            }
-            const V3D d_lio = m_kf->x().t_wi - m_consist_lio;
-            const V3D d_odom = odom_now - m_consist_odom;
-            const double dl = std::hypot(d_lio.x(), d_lio.y());
-            const double dodo = std::hypot(d_odom.x(), d_odom.y());
-            if (dodo > 0.3 && dl > 2.0 * dodo + 0.5) {
-                if (f.end_time > m_consist_bad_until) {
-                    std::cout << "[FLIO2] odom inconsistency: lio=" << dl
-                              << "m odom=" << dodo << "m in 0.5s -> pause lidar 1.5s"
-                              << std::endl;
-                }
-                m_consist_bad_until = f.end_time + 3.0;
-            }
-            // 10s 累计: 每 0.5s 的比值都合规但长期偏移, 同样判异常
-            if (m_consist_cum_t < 0.0) m_consist_cum_t = f.end_time;
-            m_consist_sum_lio += dl;
-            m_consist_sum_odom += dodo;
-            if (f.end_time - m_consist_cum_t >= 10.0) {
-                if (m_consist_sum_odom > 3.0 &&
-                    std::fabs(m_consist_sum_lio - m_consist_sum_odom) >
-                        2.5 + 0.5 * m_consist_sum_odom) {
-                    std::cout << "[FLIO2] odom cumulative drift: lio=" << m_consist_sum_lio
-                              << "m odom=" << m_consist_sum_odom
-                              << "m in 10s -> pause lidar 3s" << std::endl;
-                    m_consist_bad_until = f.end_time + 3.0;
-                }
-                m_consist_cum_t = f.end_time;
-                m_consist_sum_lio = 0.0;
-                m_consist_sum_odom = 0.0;
-            }
-            m_consist_t = f.end_time;
-            m_consist_lio = m_kf->x().t_wi;
-            m_consist_odom = odom_now;
-        }
-        m_builder->lidar_processor()->setOdomConsistency(f.end_time > m_consist_bad_until);
-    }
-    } else {
-        m_builder->lidar_processor()->setOdomConsistency(true);
-    }
 
     ::Vec<::IMUData> fast_imus;
     {
@@ -278,44 +224,6 @@ void FastLio2Frontend::onLidar(const LidarFrame& f) {
     fast_pkg.cloud_end_time = f.end_time;
     fast_pkg.imus = std::move(fast_imus);
 
-    // 轮式 odom 先验: 只用相邻两帧的相对位移/yaw 速度, 不依赖 TF 外参.
-    if (m_builder && m_builder->lidar_processor()) {
-        bool ok = false; double speed = 0.0, yaw_rate = 0.0, lat = 0.0;
-        double px = 0.0, py = 0.0;   // odom 位姿 (odom 系; 仅用于相对位移约束)
-        double yaw_odom = 0.0;       // odom 位姿的 yaw, 用于换算到世界系
-        double odom_time = -1.0;     // 该 odom 样本自己的时间 (轮速速度观测的窗口按它去重)
-        {
-            std::lock_guard<std::mutex> lk(m_odom_mu);
-            if (m_odom_buffer.size() >= 2) {
-                auto pick = [&](double t) -> const PoseStamped* {
-                    const PoseStamped* best = nullptr;
-                    for (const auto& o : m_odom_buffer) {
-                        if (o.time <= t) best = &o;
-                    }
-                    return best ? best : &m_odom_buffer.front();
-                };
-                const PoseStamped* b = pick(f.end_time);
-                if (b && std::abs(b->time - f.end_time) < 0.5) {
-                    speed = b->vel.x();        // 带符号: 倒车不再丢失
-                    yaw_rate = b->vel.y();
-                    lat = b->vel.z();          // twist.linear.y -> 侧向速度
-                    px = b->trans.x();
-                    py = b->trans.y();
-                    yaw_odom = std::atan2(b->rot(1, 0), b->rot(0, 0));
-                    odom_time = b->time;
-                    ok = true;
-                }
-            }
-        }
-        m_builder->lidar_processor()->setOdomFuse(m_config.odom_fuse);
-        m_builder->lidar_processor()->setOdomPrior(
-            ok && (m_config.odom_fuse || m_config.odom_gate ||
-                   m_config.odom_speed_sigma > 0.0 ||
-                   m_config.odom_travel_sigma > 0.0 ||
-                   m_config.odom_velocity_sigma > 0.0 ||
-                   m_config.zupt_speed_thresh > 0.0),
-            speed, yaw_rate, lat, px, py, yaw_odom, odom_time);
-    }
 
     // 地面跟随: 世界系地面平面 (法向 + d). z 用"传感器正下方地面高度"这个绝对量测,
     // 不做 vz 积分 —— 积分在有坡度误估时会 20s 累积出几米 (实测 430s +3.9m)。
