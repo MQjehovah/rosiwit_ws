@@ -1,12 +1,15 @@
 // tools/bench_mapping.cpp
-// 离线确定性建图基准: 把 bag 里的 IMU / 点云 / 轮式里程计按录制顺序、在同一个线程里同步喂给核心
-// (SlamPipeline —— 与节点同一个核心、同一份点云转换), 不依赖墙钟时序:
-// 同一份 bag + 同一份配置必然得到同一条轨迹。改建图前端 (激光-惯性里程计 / 轮速融合) 前后,
-// 在同一 bag 上用它比轨迹。
+// 离线建图基准: 把 bag 里的 IMU / 点云 / 轮式里程计按录制顺序、在同一个线程里同步喂给核心
+// (SlamPipeline —— 与节点同一个核心、同一份点云转换), 不依赖墙钟时序. 改建图前端 (激光-惯性里程计 /
+// 轮速融合) 前后, 在同一 bag 上用它比轨迹.
+// 可复现性 (2026-12-07 实测): 前端不是逐位确定的 —— ikd-tree 的后台重建线程异步换根, 查询时的树结构
+// 随时序变化, 同配置两次运行的差别从 1e-6 rad 起步. 平稳段指标差 <= 0.02; 但滤波器处在"卡住/不卡住"
+// 临界点的段落里, 这种差别会被放大成不同结果 (GenZ 点到点残差导致的走廊停滞就是这样: 同配置有的次
+// 卡 10 段, 有的次 0 段). 所以一个配置至少跑两次; 结果对微小扰动敏感本身就是缺陷的证据.
 //
 // 用法: bench_mapping <bag> <config.yaml> <out_prefix> [--start S] [--end S] [--no-odom]
 // 输出:
-//   <out_prefix>.lio.csv   每帧前端位姿: t_stamp,t_bag,x,y,z,yaw_rad,pitch_rad,roll_rad (雷达/IMU 系, 世界坐标)
+//   <out_prefix>.lio.csv   每帧前端位姿 (未经后端回环修正): t_stamp,t_bag,x,y,z,yaw_rad,pitch_rad,roll_rad (雷达/IMU 系, 世界坐标)
 //   <out_prefix>.odom.csv  轮式里程计位姿: t_stamp,t_bag,x,y,yaw_rad (与 /odom 消息一致, odom 系)
 //
 // 输入转换与节点逐字一致:
@@ -159,9 +162,13 @@ int main(int argc, char** argv) {
     } ctx;
     ctx.lio_csv = lio_csv;
     algo->setOutputCallback([&ctx](const SlamOutput& o) {
-        // 每个同步包处理完回调一次; 位姿时刻取前端给的位姿时间, 没有就取本帧帧尾
-        const double t = o.pose.time > 0.0 ? o.pose.time : ctx.frame_end;
-        writePose(ctx.lio_csv, t, o.pose.rot, o.pose.trans);
+        // 记前端自己的位姿 (out.odom_pose), 不是 out.pose: 后者叠了后端回环优化的 anchor
+        // (slam_pipeline.cpp: out.pose = poseMul(anchor, odom)), anchor 由后端线程异步更新,
+        // 按它记录会依赖线程时序 —— 整包跑三次三个结果 (实测). 前端才是这里要量的对象.
+        // 位姿时刻取前端给的位姿时间, 没有就取本帧帧尾
+        const PoseStamped& p = (o.has_odom_pose && o.odom_pose.time > 0.0) ? o.odom_pose : o.pose;
+        const double t = p.time > 0.0 ? p.time : ctx.frame_end;
+        writePose(ctx.lio_csv, t, p.rot, p.trans);
         ++ctx.rows;
     });
     // 建图前端由同步层驱动: 与引擎 frontendLoop 一样, 每喂一条输入就推进一次流水线
