@@ -36,6 +36,15 @@ target_include_directories(rosiwit_navigation PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/algorithms/support)
 target_compile_options(rosiwit_navigation PRIVATE -pipe)
 
+# ---- Eigen (NMPC / EKF) ----
+find_package(Eigen3 QUIET)
+if(Eigen3_FOUND)
+    target_link_libraries(rosiwit_navigation PUBLIC Eigen3::Eigen)
+else()
+    # ROS Melodic / Ubuntu 18.04 默认路径
+    target_include_directories(rosiwit_navigation PUBLIC /usr/include/eigen3)
+endif()
+
 # ---- 安装 (供 add_subdirectory 之外的可选安装) ----
 install(TARGETS rosiwit_navigation
     ARCHIVE DESTINATION lib LIBRARY DESTINATION lib RUNTIME DESTINATION bin)

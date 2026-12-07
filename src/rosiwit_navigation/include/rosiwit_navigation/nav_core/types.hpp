@@ -187,6 +187,18 @@ struct ControllerConfig
   double mppi_control_weight = 0.03;
   double mppi_speed_weight = 2.0;
   double mppi_goal_weight = 1.5;
+  // ---- NMPC (ignored by other controllers) ----
+  int nmpc_horizon = 25;
+  int nmpc_iterations = 3;
+  double nmpc_weight_path = 10.0;
+  double nmpc_weight_heading = 6.0;
+  double nmpc_weight_velocity = 4.0;
+  double nmpc_weight_accel = 0.5;
+  double nmpc_weight_jerk = 0.5;
+  double nmpc_weight_alpha = 0.3;
+  double nmpc_weight_obstacle = 50.0;
+  double nmpc_obstacle_dist = 0.35;
+  double nmpc_goal_tolerance = 0.10;
   // ---- TEB (定时弹性带) ----
   double teb_weight_path = 20.0;
   double teb_weight_obstacle = 30.0;

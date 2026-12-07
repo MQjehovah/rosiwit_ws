@@ -64,6 +64,9 @@
 #include "rosiwit_navigation/nav_core/costmap_layers.hpp"
 #include "rosiwit_navigation/nav_core/action_task.hpp"
 #include "rosiwit_navigation/nav_core/coverage_grid.hpp"
+#include "rosiwit_navigation/nav_core/motion_metrics.hpp"
+#include "rosiwit_navigation/nav_core/pose_ekf.hpp"
+#include "rosiwit_navigation/nav_core/speed_profile.hpp"
 #include "rosiwit_navigation/nav_core/footprint.hpp"
 #include "rosiwit_navigation/nav_core/localization_health.hpp"
 #include "rosiwit_navigation/nav_core/path_centering.hpp"
@@ -240,6 +243,18 @@ private:
     pnh_.param<double>("mppi_control_weight", mppi_control_weight_, 0.03);
     pnh_.param<double>("mppi_speed_weight", mppi_speed_weight_, 2.0);
     pnh_.param<double>("mppi_goal_weight", mppi_goal_weight_, 1.5);
+    // NMPC (path_controller_name=nmpc 时生效)
+    pnh_.param<int>("nmpc_horizon", nmpc_horizon_, 25);
+    pnh_.param<int>("nmpc_iterations", nmpc_iterations_, 3);
+    pnh_.param<double>("nmpc_weight_path", nmpc_weight_path_, 10.0);
+    pnh_.param<double>("nmpc_weight_heading", nmpc_weight_heading_, 6.0);
+    pnh_.param<double>("nmpc_weight_velocity", nmpc_weight_velocity_, 4.0);
+    pnh_.param<double>("nmpc_weight_accel", nmpc_weight_accel_, 0.5);
+    pnh_.param<double>("nmpc_weight_jerk", nmpc_weight_jerk_, 0.5);
+    pnh_.param<double>("nmpc_weight_alpha", nmpc_weight_alpha_, 0.3);
+    pnh_.param<double>("nmpc_weight_obstacle", nmpc_weight_obstacle_, 50.0);
+    pnh_.param<double>("nmpc_obstacle_dist", nmpc_obstacle_dist_, 0.35);
+    pnh_.param<double>("nmpc_goal_tolerance", nmpc_goal_tolerance_, 0.10);
 
     pnh_.param<std::string>("global_frame", global_frame_, "map");
     pnh_.param<std::string>("robot_frame", robot_frame_, "base_link");
@@ -259,6 +274,16 @@ private:
     pnh_.param<std::string>("local_costmap_topic", local_costmap_topic_, "/local_costmap");
     pnh_.param<std::string>("goal_status_topic", goal_status_topic_, "/goal_status");
     pnh_.param<std::string>("diagnostics_topic", diagnostics_topic_, "/nav_diagnostics");
+    // 运动指标 (jerk/横向加速度/跟踪误差/停车次数): 只读日志, 不影响控制
+    pnh_.param<bool>("motion_metrics_enabled", motion_metrics_enabled_, true);
+    pnh_.param<std::string>("motion_metrics_csv", motion_metrics_csv_, "");
+    // 位姿 EKF + 时延补偿 (默认关闭, 实车标定噪声后再开)
+    pnh_.param<bool>("pose_ekf_enabled", pose_ekf_enabled_, false);
+    pose_ekf_cfg_.var_v = pnh_.param<double>("pose_ekf_var_v", pose_ekf_cfg_.var_v);
+    pose_ekf_cfg_.var_w = pnh_.param<double>("pose_ekf_var_w", pose_ekf_cfg_.var_w);
+    pose_ekf_cfg_.var_pose = pnh_.param<double>("pose_ekf_var_pose", pose_ekf_cfg_.var_pose);
+    pose_ekf_cfg_.var_yaw = pnh_.param<double>("pose_ekf_var_yaw", pose_ekf_cfg_.var_yaw);
+    pose_ekf_.setConfig(pose_ekf_cfg_);
     pnh_.param<std::string>("tracked_obstacles_topic", tracked_obstacles_topic_,
                             "/tracked_obstacles");
 
@@ -899,6 +924,21 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     c.mppi_goal_weight = mppi_goal_weight_;
   }
 
+  void applyNmpcParams(core::ControllerConfig & c)
+  {
+    c.nmpc_horizon = nmpc_horizon_;
+    c.nmpc_iterations = nmpc_iterations_;
+    c.nmpc_weight_path = nmpc_weight_path_;
+    c.nmpc_weight_heading = nmpc_weight_heading_;
+    c.nmpc_weight_velocity = nmpc_weight_velocity_;
+    c.nmpc_weight_accel = nmpc_weight_accel_;
+    c.nmpc_weight_jerk = nmpc_weight_jerk_;
+    c.nmpc_weight_alpha = nmpc_weight_alpha_;
+    c.nmpc_weight_obstacle = nmpc_weight_obstacle_;
+    c.nmpc_obstacle_dist = nmpc_obstacle_dist_;
+    c.nmpc_goal_tolerance = nmpc_goal_tolerance_;
+  }
+
   bool initController(const std::string & name,
                       std::unique_ptr<core::IControllerStrategy> & out,
                       bool allow_reverse)
@@ -993,11 +1033,18 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     cfg.lqr_feedforward_preview =
       pnh_.param<double>("lqr_feedforward_preview_m", cfg.lqr_feedforward_preview);
     path_max_lat_accel_ = pnh_.param<double>("path_max_lat_accel", path_max_lat_accel_);
+    path_max_jerk_ = pnh_.param<double>("path_max_jerk", path_max_jerk_);
+    path_max_decel_ = pnh_.param<double>("path_max_decel", path_max_decel_);
+    path_curvature_window_ =
+      pnh_.param<double>("path_curvature_window", path_curvature_window_);
+    speed_profile_backend_ =
+      pnh_.param<std::string>("speed_profile_backend", speed_profile_backend_);
     cfg.footprint_sample_spacing = footprint_sample_spacing_;
     cfg.path_resample_step = path_resample_step_;
     cfg.allow_reverse = allow_reverse;
     cfg.debug_probe = controller_debug_probe_;
     applyMppiParams(cfg);
+    applyNmpcParams(cfg);
     out->initialize(cfg);
     out->setVelocityLimit(max_velocity_x_, max_velocity_theta_);
     return true;
@@ -1771,6 +1818,19 @@ private:
     cmd_vel_pub_.publish(out);
     if (mb_) { mb_->publishCmdVel(out); }
     last_published_cmd_ = out;
+    if (motion_metrics_enabled_) {
+      core::MotionSample sample;
+      sample.t = now.toSec();
+      sample.pose = toCorePose(current_pose_);
+      sample.cmd = toCoreVelocity(out);
+      const size_t idx = controller_strategy_
+        ? controller_strategy_->getCurrentWaypointIndex() : 0;
+      if (!current_core_path_.points.empty() && idx < current_core_path_.points.size()) {
+        sample.ref_v = current_core_path_.points[idx].velocity_x;
+        sample.has_ref = true;
+      }
+      motion_metrics_.add(sample);
+    }
     last_published_nonzero_ = (std::fabs(out.linear.x) > 1e-4 ||
                                std::fabs(out.angular.z) > 1e-4);
     // 输入命令本来就是零 (停车/等待/规划中) 时, 安全层的 0 不算"被挡住"
@@ -2276,6 +2336,47 @@ private:
   core::TimedTrajectory applySpeedProfile(core::Path & path, double vmax) const
   {
     if (path.points.size() < 2) { return core::TimedTrajectory(); }
+    if (speed_profile_backend_ == "jerk") {
+      core::SpeedProfileLimits limits;
+      limits.max_v = std::max(0.05, vmax);
+      limits.max_accel = std::max(0.10, max_accel_x_);
+      limits.max_decel = std::max(0.10, path_max_decel_);
+      limits.max_jerk = std::max(0.10, path_max_jerk_);
+      limits.max_lat_accel = std::max(0.05, path_max_lat_accel_);
+      limits.max_w = std::max(0.05, max_velocity_theta_);
+      limits.curvature_window_m = std::max(0.05, path_curvature_window_);
+      const core::SpeedProfileResult prof = core::computeSpeedProfile(path, limits);
+      if (prof.valid && prof.points.size() == path.points.size()) {
+        core::TimedTrajectory traj;
+        traj.points.resize(path.points.size());
+        for (size_t i = 0; i < path.points.size(); ++i) {
+          core::TimedPoint & tp = traj.points[i];
+          tp.pose = path.points[i].pose;
+          tp.s = prof.points[i].s;
+          tp.t = prof.points[i].t;
+          tp.v = prof.points[i].v;
+          tp.w = prof.points[i].w;
+          const double orig = path.points[i].velocity_x;
+          if (std::fabs(orig) < 1e-6) {
+            path.points[i].velocity_x = 0.0;
+            tp.v = 0.0;
+            tp.w = 0.0;
+            continue;
+          }
+          // 与 legacy 一致: 保方向下限定 0.12, 倒车段末端的参考航向才不会被翻 180°.
+          const double sign = orig > 0.0 ? 1.0 : -1.0;
+          const double v = std::max(std::fabs(prof.points[i].v), 0.12);
+          path.points[i].velocity_x = sign * v;
+          tp.v = sign * v;
+          tp.w = tp.v * prof.points[i].kappa;
+        }
+        traj.duration = prof.duration;
+        traj.valid = true;
+        return traj;
+      }
+      ROS_WARN_THROTTLE(2.0, "[speed_profile] jerk backend invalid (%s), fallback legacy",
+                        prof.error.c_str());
+    }
     core::TrajectoryLimits limits;
     limits.max_v = std::max(0.05, vmax);
     limits.max_accel = std::max(0.10, max_accel_x_);
@@ -2351,6 +2452,7 @@ private:
     // 换路径必须同时刷新 ROS 与 core 两份 (见 2026-11-03 20:34:45 的旧路径坑).
     current_path_ = ros_path;
     current_core_path_ = core_path;
+    motion_metrics_.setPath(current_core_path_);
 
     // 反馈里的段号: 当前正在跑的段 (多段时逐段 +1).
     action_goal_.path_segment_index = static_cast<long>(follow_segment_index_);
@@ -3577,6 +3679,7 @@ private:
        << ",\"x\":" << odom_pose_.pose.position.x
        << ",\"y\":" << odom_pose_.pose.position.y
        << ",\"yaw\":" << (yawFromQuat(odom_pose_.pose.orientation) * 57.2957795) << "}"
+       << ",\"metrics\":" << motion_metrics_.toJsonSummary()
        << "}";
     std_msgs::String msg;
     msg.data = os.str();
@@ -4590,6 +4693,7 @@ private:
       }
     }
     current_core_path_ = planned;   // 旋转段执行器读取 velocity_x==0 标记
+    motion_metrics_.setPath(current_core_path_);
 
     // 直接把核心路径交给控制器, 不能用 toCorePath(ROS Path) 转一圈: ROS
     // Path 没有前进/倒车方向字段, 会把 Hybrid A* 的反向段丢成“前进”.
@@ -4599,24 +4703,11 @@ private:
     }
     // A2: 时间参数化 (cusp/旋转段/末段由轨迹接管; 控制器可选消费)
     {
-      core::TrajectoryLimits limits;
-      limits.max_v = action_speed_ > 0.01
+      const double vmax = action_speed_ > 0.01
           ? std::min(action_speed_, max_velocity_x_) : max_velocity_x_;
-      limits.max_accel = max_accel_x_;
-      limits.max_w = max_velocity_theta_;
-      limits.max_alpha = max_accel_theta_;
-      limits.max_lat_accel = std::max(0.05, path_max_lat_accel_);
-      const core::TimedTrajectory traj = planners::parameterizeTrajectory(planned, limits);
+      const core::TimedTrajectory traj = applySpeedProfile(current_core_path_, vmax);
       if (controller_strategy_ && traj.valid &&
           traj.points.size() == current_core_path_.points.size()) {
-        // 把速度剖面写回路径: LQR 直接按 |velocity_x| 跟随; 其他控制器按方向用.
-        for (size_t i = 0; i < current_core_path_.points.size(); ++i) {
-          const double orig = current_core_path_.points[i].velocity_x;
-          if (std::fabs(orig) < 1e-6) { current_core_path_.points[i].velocity_x = 0.0; continue; }
-          const double sign = orig > 0.0 ? 1.0 : -1.0;
-          current_core_path_.points[i].velocity_x =
-              sign * std::max(std::fabs(traj.points[i].v), 0.12);
-        }
         std::lock_guard<std::mutex> cl(controller_mu_);
         controller_strategy_->setPath(current_core_path_);
         controller_strategy_->setTrajectory(traj);
@@ -5900,10 +5991,37 @@ private:
         global_frame_, robot_frame_, ros::Time(0), ros::Duration(0.1));
       current_pose_.header.stamp = tf.header.stamp;
       current_pose_.header.frame_id = global_frame_;
-      current_pose_.pose.position.x = tf.transform.translation.x;
-      current_pose_.pose.position.y = tf.transform.translation.y;
+      double px = tf.transform.translation.x;
+      double py = tf.transform.translation.y;
+      double pyaw = yawFromQuat(tf.transform.rotation);
+      if (pose_ekf_enabled_) {
+        const double t = (tf.header.stamp.isZero() ? ros::Time::now() : tf.header.stamp).toSec();
+        const core::Pose2D raw{px, py, pyaw};
+        const core::VelocityCommand cmd = toCoreVelocity(last_published_cmd_);
+        if (!pose_ekf_.initialized()) {
+          pose_ekf_.reset(raw, t, cmd);
+        } else {
+          const double dt = t - last_ekf_t_;
+          if (dt <= 1e-6) {
+            // TF 没更新 (控制频率高于定位): 不预测, 只做测量修正
+          } else if (dt < 0.5) {
+            pose_ekf_.predict(cmd, dt);
+          } else {
+            // 定位中断后恢复: 直接重置, 避免用旧速度外推一大段
+            pose_ekf_.reset(raw, t, cmd);
+          }
+          pose_ekf_.update(raw, t);
+        }
+        last_ekf_t_ = t;
+        const core::Pose2D f = pose_ekf_.pose();
+        px = f.x;
+        py = f.y;
+        pyaw = f.theta;
+      }
+      current_pose_.pose.position.x = px;
+      current_pose_.pose.position.y = py;
       current_pose_.pose.position.z = tf.transform.translation.z;
-      current_pose_.pose.orientation = tf.transform.rotation;
+      current_pose_.pose.orientation = quatFromYaw(pyaw);
       recordPoseSample(ros::Time::now());
       return true;
     } catch (tf2::TransformException & ex) {
@@ -6172,6 +6290,15 @@ private:
     safety_monitor_.reset();
     is_navigating_ = false;
     is_paused_ = false;
+    if (motion_metrics_enabled_ && motion_metrics_.summary().samples > 0) {
+      ROS_INFO("[metrics] %s", motion_metrics_.toJsonSummary().c_str());
+      if (!motion_metrics_csv_.empty()) {
+        if (!motion_metrics_.writeCsv(motion_metrics_csv_)) {
+          ROS_WARN("[metrics] cannot write %s", motion_metrics_csv_.c_str());
+        }
+      }
+    }
+    motion_metrics_.reset();
     current_core_path_.points.clear();
     last_motion_stamp_ = ros::Time();
     safety_stop_since_ = ros::Time();
@@ -6332,6 +6459,17 @@ private:
   double mppi_control_weight_ = 0.03;
   double mppi_speed_weight_ = 2.0;
   double mppi_goal_weight_ = 1.5;
+  int nmpc_horizon_ = 25;
+  int nmpc_iterations_ = 3;
+  double nmpc_weight_path_ = 10.0;
+  double nmpc_weight_heading_ = 6.0;
+  double nmpc_weight_velocity_ = 4.0;
+  double nmpc_weight_accel_ = 0.5;
+  double nmpc_weight_jerk_ = 0.5;
+  double nmpc_weight_alpha_ = 0.3;
+  double nmpc_weight_obstacle_ = 50.0;
+  double nmpc_obstacle_dist_ = 0.35;
+  double nmpc_goal_tolerance_ = 0.10;
 
   bool safety_enabled_ = true;
   double safety_self_filter_radius_ = 0.10;
@@ -6365,6 +6503,13 @@ private:
 
   // ---- 指令整形 / 死手 / 遥控仲裁 ----
   core::VelocityShaper velocity_shaper_;
+  core::MotionMetrics motion_metrics_;
+  bool motion_metrics_enabled_ = true;
+  std::string motion_metrics_csv_;
+  core::PoseEkf pose_ekf_;
+  core::PoseEkfConfig pose_ekf_cfg_;
+  bool pose_ekf_enabled_ = false;
+  double last_ekf_t_ = 0.0;
   ros::Time last_cmd_stamp_;
   ros::Time last_control_tick_;   // 上一拍控制开始时刻 (延迟保护)
   uint64_t map_seq_ = 0;          // /map 版本号 (静态层整图拷贝去重)
@@ -6494,6 +6639,10 @@ private:
   core::Footprint planner_footprint_;        // 规划用轮廓 = 车体 + margin
   double path_resample_step_ = 0.08;
   double path_max_lat_accel_ = 1.0;   // 速度剖面的横向加速度上限 (m/s^2)
+  double path_max_jerk_ = 2.0;        // jerk 上限 (m/s^3)
+  double path_max_decel_ = 0.6;       // 制动减速度上限 (m/s^2)
+  double path_curvature_window_ = 0.25;  // 曲率估计窗口 (m)
+  std::string speed_profile_backend_ = "jerk";  // legacy | jerk
   bool plan_goal_yaw_from_bearing_ = true;
   bool path_centering_enabled_ = true;
   double path_centering_max_shift_ = 0.15;

@@ -36,6 +36,19 @@ mppi_control_weight: 0.03
 mppi_speed_weight: 1.0
 mppi_goal_weight: 1.5
 
+# NMPC (path_controller_name=nmpc 时生效)
+nmpc_horizon: 25
+nmpc_iterations: 3
+nmpc_weight_path: 10.0
+nmpc_weight_heading: 6.0
+nmpc_weight_velocity: 4.0
+nmpc_weight_accel: 0.5
+nmpc_weight_jerk: 0.5
+nmpc_weight_alpha: 0.3
+nmpc_weight_obstacle: 50.0
+nmpc_obstacle_dist: 0.35
+nmpc_goal_tolerance: 0.10
+
 # 加权 A* 倍率: 膨胀代价大时防搜索退化 (窄通道实测 12.8s->3.4s)
 planner_heuristic_weight: 2.0
 planner_max_iterations: 200000
@@ -332,4 +345,19 @@ lqr_kappa_filter: 0.5      # kappa 一阶低通, 1=关
 lqr_lat_accel: 0.8         # 曲率限速的横向加速度 (m/s^2)
 lqr_feedforward_preview_m: 0.25  # 前馈曲率预瞄距离 (不要随速度放大, 否则切弯)
 path_max_lat_accel: 0.8    # 速度剖面的横向加速度上限 (m/s^2)
+# ---- 速度规划 (jerk-limited) ----
+# legacy = 旧 trajectory_parameterizer; jerk = 新 SpeedProfile (曲率+侧向加速度+jerk)
+speed_profile_backend: "jerk"
+path_max_jerk: 2.0         # m/s^3
+path_max_decel: 0.6        # m/s^2
+path_curvature_window: 0.25  # 曲率估计窗口 (m)
+# ---- 运动指标 (只读日志, 不影响控制) ----
+motion_metrics_enabled: true
+motion_metrics_csv: ""     # 非空时每次任务结束写 CSV
+# ---- 位姿 EKF + 时延补偿 (实车标定噪声后再开) ----
+pose_ekf_enabled: false
+pose_ekf_var_v: 0.02
+pose_ekf_var_w: 0.05
+pose_ekf_var_pose: 0.01
+pose_ekf_var_yaw: 0.01
 lqr_path_smooth_window_m: 0.0  # 路径预平滑; 内部弓字有折返, 默认关

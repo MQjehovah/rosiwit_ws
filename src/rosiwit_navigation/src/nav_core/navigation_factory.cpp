@@ -9,6 +9,7 @@
 #include "teb_controller.hpp"
 #include "mppi_controller.hpp"
 #include "lqr_controller.hpp"
+#include "nmpc_controller.hpp"
 #include "rosiwit_navigation/nav_core/rpp_controller.hpp"
 
 namespace rosiwit_navigation {
@@ -53,6 +54,9 @@ NavigationFactory::createController(const std::string & name)
   if (name == "teb") {
     return std::make_unique<controllers::TebController>();
   }
+  if (name == "nmpc") {
+    return std::make_unique<controllers::NmpcController>();
+  }
   return nullptr;
 }
 
@@ -63,7 +67,7 @@ std::vector<std::string> NavigationFactory::listPlanners()
 
 std::vector<std::string> NavigationFactory::listControllers()
 {
-  return {"pure_pursuit", "diff_drive", "dwa", "teb", "mppi", "rpp", "lqr"};
+  return {"pure_pursuit", "diff_drive", "dwa", "teb", "mppi", "rpp", "lqr", "nmpc"};
 }
 
 } // namespace nav_core
