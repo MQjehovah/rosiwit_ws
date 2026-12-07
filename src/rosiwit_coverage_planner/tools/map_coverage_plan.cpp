@@ -41,7 +41,8 @@
 #include <vector>
 
 #include "coverage_planner/polygon_coverage_planner.hpp"
-#include "rows_coverage.hpp"
+#include "coverage_planner/zone_coverage_planner.hpp"
+#include "coverage_planner/zone_partition.hpp"
 
 using coverage_planner::PolygonCoverageConfig;
 using coverage_planner::PolygonCoveragePlanner;
@@ -228,21 +229,26 @@ int main(int argc, char ** argv) {
     reachAll.setTo(255, reach);
 
     if (rowsMode) {
-      mapcov_rows::RowStats rs;
-      int roomCount = 0;
-      const double splitR =
-        std::getenv("MAPCOV_ROOM_SPLIT") ? std::atof(std::getenv("MAPCOV_ROOM_SPLIT")) : 0.30;
-      std::vector<coverage_planner::Pose2D> poses =
-        mapcov_rows::planRoomsRows(reach, sweep, res, map.height, originX, originY,
-                                   splitR, &rs, &roomCount);
-      if (poses.empty()) {
+      coverage_planner::GridGeometry geom{res, originX, originY, map.height};
+      coverage_planner::ZoneConfig zcfg;
+      zcfg.split_radius =
+        std::getenv("MAPCOV_ROOM_SPLIT") ? std::atof(std::getenv("MAPCOV_ROOM_SPLIT")) : 0.25;
+      coverage_planner::ZonePartitioner partitioner(geom);
+      std::vector<coverage_planner::Zone> zones = partitioner.partition(reach, zcfg);
+
+      coverage_planner::ZonePlanConfig pcfg;
+      pcfg.sweep_width = sweep;
+      pcfg.overlap = 0.05;
+      coverage_planner::ZoneCoveragePlanner planner(geom);
+      coverage_planner::ZonePlanResult plan = planner.planZones(zones, reach, pcfg);
+      if (plan.poses.empty()) {
         std::printf("region #%d: rows planner empty\n", ri + 1);
         continue;
       }
       ++pieceId;
       const cv::Scalar col = colors[pieceId % 6];
       std::vector<cv::Point> polyline;
-      for (const auto & q : poses) {
+      for (const auto & q : plan.poses) {
         const int cx = (int)std::lround((q.x - originX) / res);
         const int cy = map.height - 1 - (int)std::lround((q.y - originY) / res);
         polyline.push_back(cv::Point(cx, cy));
@@ -258,47 +264,44 @@ int main(int argc, char ** argv) {
       if (!polyline.empty()) {
         cv::circle(overlay, polyline.front(), 6, cv::Scalar(255, 0, 0), -1);
       }
-      const double len = polyLength(poses);
-      const int turns = mapcov_rows::countSharpTurns(poses);
+      const double len = polyLength(plan.poses);
       totalLen += len;
-      totalTurns += turns;
-      totalSwaths += rs.lanes;
+      totalTurns += plan.stats.turns;
+      totalSwaths += plan.stats.lanes;
 
-      // 分区可视化: 每个房间一种颜色
+      // 分区可视化: 每个分区一种颜色
       {
-        std::vector<mapcov_rows::RoomInfo> roomList =
-          mapcov_rows::segmentRooms(reach, splitR, res);
-        totalRooms += (int)roomList.size();
+        totalRooms += (int)zones.size();
         const cv::Scalar roomColors[12] = {
           cv::Scalar(255, 120, 120), cv::Scalar(120, 255, 120), cv::Scalar(120, 120, 255),
           cv::Scalar(255, 255, 120), cv::Scalar(255, 120, 255), cv::Scalar(120, 255, 255),
           cv::Scalar(200, 150, 90), cv::Scalar(90, 200, 150), cv::Scalar(150, 90, 200),
           cv::Scalar(220, 180, 140), cv::Scalar(140, 220, 180), cv::Scalar(180, 140, 220)};
-        for (size_t k = 0; k < roomList.size(); ++k) {
+        for (size_t k = 0; k < zones.size(); ++k) {
           const cv::Scalar rc = roomColors[k % 12];
-          double sx = 0, sy = 0;
-          int cnt = 0;
-          for (int y = 0; y < map.height; ++y) for (int x = 0; x < map.width; ++x) {
-            if (!roomList[k].mask.at<uchar>(y, x)) continue;
-            cv::Vec3b & px = overlay.at<cv::Vec3b>(y, x);
-            px = cv::Vec3b((uchar)((px[0] + rc[0]) / 2), (uchar)((px[1] + rc[1]) / 2),
-                           (uchar)((px[2] + rc[2]) / 2));
-            sx += x; sy += y; ++cnt;
+          const cv::Mat & zm = zones[k].mask;
+          for (int y = 0; y < map.height; ++y) {
+            for (int x = 0; x < map.width; ++x) {
+              if (!zm.at<uchar>(y, x)) continue;
+              cv::Vec3b & px = overlay.at<cv::Vec3b>(y, x);
+              px = cv::Vec3b((uchar)((px[0] + rc[0]) / 2), (uchar)((px[1] + rc[1]) / 2),
+                             (uchar)((px[2] + rc[2]) / 2));
+            }
           }
-          if (cnt > 0) {
-            cv::putText(overlay, std::to_string(k + 1),
-                        cv::Point((int)(sx / cnt), (int)(sy / cnt)),
-                        cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 0, 0), 2);
-          }
-          std::printf("  room #%zu area=%.1f m2\n", k + 1, roomList[k].area);
+          const cv::Point cc = geom.worldToCell(zones[k].centroid);
+          cv::putText(overlay, std::to_string(k + 1), cc,
+                      cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 0, 0), 2);
+          std::printf("  zone #%zu area=%.1f m2 neighbors=%zu\n",
+                      k + 1, zones[k].area, zones[k].neighbors.size());
         }
         cv::imwrite(prefix + "_rooms.png", overlay);
       }
 
-      std::printf("region #%d rows: rooms=%d poses=%zu len=%.1f lanes=%d intervals=%d turns=%d"
-                  " rot_move=%d rot_sweep=%d bfs=%d/%d\n",
-                  ri + 1, roomCount, poses.size(), len, rs.lanes, rs.intervals, turns,
-                  rs.rot_move, rs.rot_sweep, rs.bfs_calls, rs.bfs_points);
+      std::printf("region #%d rows: zones=%zu poses=%zu len=%.1f lanes=%d intervals=%d"
+                  " turns=%d rot=%d move=%d bfs=%d/%d\n",
+                  ri + 1, zones.size(), plan.poses.size(), len, plan.stats.lanes,
+                  plan.stats.intervals, plan.stats.turns, plan.stats.rotations,
+                  plan.stats.moving_turns, plan.stats.bfs_calls, plan.stats.bfs_points);
       continue;
     }
 
@@ -458,7 +461,7 @@ int main(int argc, char ** argv) {
     }
   }
   const double pathInFree = pathSamples > 0 ? (double)pathFree / (double)pathSamples : 0.0;
-  const int sharpTurns = mapcov_rows::countSharpTurns(allPoses);
+  const int sharpTurns = coverage_planner::countSharpTurns(allPoses);
 
   // 更准确的带宽覆盖率: 每个可达格到最近路径点的距离 <= sweep/2
   double covBand = 0.0;

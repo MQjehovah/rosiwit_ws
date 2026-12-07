@@ -69,7 +69,6 @@ if(ROSIWIT_COVERAGE_STANDALONE)
         foreach(ts ${TEST_SOURCES})
             get_filename_component(tname ${ts} NAME_WE)
             add_executable(${tname} ${ts})
-            target_include_directories(${tname} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
             target_link_libraries(${tname} PRIVATE rosiwit_coverage_planner
                 ${COV_GTEST_LIBS})
             add_test(NAME ${tname} COMMAND ${tname})
