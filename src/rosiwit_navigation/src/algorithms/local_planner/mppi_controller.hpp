@@ -23,7 +23,7 @@ public:
 
   bool initialize(const core::ControllerConfig& config) override;
   void setPath(const core::Path& path) override;
-  void setTrajectory(const core::TimedTrajectory& traj) override { traj_ = traj; }
+  void setTrajectory(const core::TimedTrajectory& traj) override;
   core::VelocityCommand computeVelocityCommand(
     const core::Pose2D& current_pose,
     const core::VelocityCommand& current_velocity) override;
@@ -50,12 +50,21 @@ private:
   static core::Pose2D integrate(
     const core::Pose2D& pose, double v, double w, double dt);
   void resetNominal();
+  /// Rebuild ref_v_profile_ (path-indexed reference speed from traj_ by arc
+  /// length).  Called when the path or trajectory changes.
+  void rebuildSpeedProfile();
 
   std::string name_;
   core::Logger logger_;
   core::ControllerConfig cfg_;
   core::Path path_;
   core::TimedTrajectory traj_;   // 可选: 时间参数化轨迹 (speed critic 目标)
+  /// 按 path_ 点索引的参考速度 (由 traj_ 按弧长重采样). 空 = 无轨迹.
+  std::vector<double> ref_v_profile_;
+  /// 上一控制周期的位姿: 用于把最近点前进量限制在"本周期实际移动距离"内,
+  /// 防止 U 型回折处 idx 每拍向窗口最远处冲浪、跳到相邻车道.
+  core::Pose2D last_progress_pose_;
+  bool has_last_progress_{false};
   core::CostmapGrid local_costmap_;
   core::ObstacleArray obstacles_;
   core::Footprint footprint_;
