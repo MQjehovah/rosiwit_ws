@@ -102,28 +102,21 @@ public:
     void setStopFunction(stop_func func) { m_stop_func = func; }
 
     void predict(const Input &inp, double dt, const M12D &Q);
-    /// 垂直速度软约束: 车体在坡上 v.z 仍然是小量, 长时间累积会变成 z 漂移.
-    /// 每帧把 v.z 轻拉向 0, sigma 取 0.5m/s, 不影响正常爬坡分量.
-    void updateVerticalVelocity(double target_vz, double sigma);
 
     void update();
     /// 轮速速度量测 (2026-12-06): 速度在行进方向 (IMU 系单位向量) 上的投影 = 轮速.
-    /// 1 维标量量测, 含姿态误差的雅可比 (误差约定 r_wi <- r_wi*Exp(dtheta), 与 updateGround 相同).
+    /// 1 维标量量测, 含姿态误差的雅可比 (误差约定 r_wi <- r_wi*Exp(dtheta)).
     /// 见 docs/superpowers/specs/2026-12-06-wheel-odometry-mapping-design.md D1.
     void updateSpeedAlong(const V3D &dir_imu, double speed, double sigma);
     /// 水平速度零约束 (轮速停车零速 ZUPT): 世界系 v_x = v_y = 0.
     void updateHorizontalVelocityZero(double sigma);
-    /// 重力方向倾斜约束 (2 维, 只作用于 roll/pitch).
-    /// up_world 由**车体系**加速度计方向经当前姿态旋到世界系; 与点云无关,
-    /// 因此不会像地面法向那样自指.
-    void updateTilt(const V3D &up_world, double sigma);
-    /// 地面 3-DoF 量测 (LeGO-LOAM 式): 用地平面法向约束 roll/pitch, 用地面高度约束 z.
-    /// n_world 是世界系地面法向; z_target 是传感器高度期望 (地面 + h0).
-    void updateGround(const V3D &n_world, double z_target, double sigma_tilt, double sigma_z);
 
-    /// 位置级 z 弱先验: 把 t_wi.z 软拉向 z_target (sigma 米), 不动 roll/pitch/yaw.
-    /// 用于地面高度里程计兜住 z 的慢漂, 避免自由积分.
+    /// 位置级 z 标量量测: h(x) = t_wi.z, 把 t_wi.z 拉向 z_target (sigma 米), 不动 roll/pitch/yaw.
     void updateZ(double z_target, double sigma);
+    /// 地面运动学量测 (LidarProcessor::applyGround, 设计文档 D7): 传感器沿地面平行移动, h(x) = n·v = 0.
+    /// n 是世界系地面法向 (点云量出, 这里当常量; 姿态误差的雅可比与 updateSpeedAlong 同一约定). 平地即
+    /// v.z ≈ 0, 坡道自动是 v·tan(坡度). sigma 是沿法向的速度噪声 (m/s).
+    void updateFloorVelocity(const V3D &n_world, double sigma);
 
     /// 平面约束 (平地假设): z 锁到 z_ref, v.z=0; lock_roll_pitch 时把 roll/pitch
     /// 对齐到 r_flat 但保留当前 yaw. 与 odom 模式无关, 坡道上由调用方按坡度解锁.

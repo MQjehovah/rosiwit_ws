@@ -59,7 +59,6 @@ global:
     acc_scale_normalize: false
     imu_gap_reset: false
     imu_max_prop_dt: 0.0
-    ground_tilt_only: false
     planar_lock_enable: false
     planar_lock_z: 0.0
     planar_lock_roll_pitch: true
@@ -101,7 +100,7 @@ mapping:
     # 激光量测噪声按后验方差因子定标: IEKF 收敛后 chi2/(rows-6) > 1 时, 激光信息按 1/s2 缩放 (只放大不缩小).
     scale_lidar_noise_by_residuals: true
     ground_follow_z: false
-    ground_vz_sigma: 0.05
+    ground_vz_sigma: 0.02
     gravity_align: true # 是否用重力方向初始化姿态
     lidar_cov_inv: 5000.0 # 激光观测信息矩阵权重
     # 方向性退化检测阈值: H 位姿块 λmin/λmax 低于此值的方向视为退化

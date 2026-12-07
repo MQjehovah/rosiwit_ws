@@ -97,8 +97,17 @@ struct Config
     // ---- 激光量测噪声按后验方差因子定标 (IESKF::setScaleLidarNoiseByResiduals) ----
     bool scale_lidar_noise_by_residuals = true;
 
-    // 地面跟随: 不锁 z/roll/pitch, 只用世界系地面法向把 v.z 软约束到坡面分量.
+    // ---- 地面量测 (GroundEstimator + LidarProcessor::applyGround, 设计文档 D7) ----
+    // 用本帧扫描估计脚下地面 (法向 + 离地高度), 施加运动学约束"传感器沿地面平行移动" n·v = 0:
+    // 平地即 v.z ≈ 0, 坡道自动是 v·tan(坡度). 与位姿、与地图都无关, 没有会积累的参考量.
+    // 出厂 false (2026-12-07 同一二进制 A/B): 稠密扫描下激光自己的 z 已经对 (那个 0.37 m 是真坡道),
+    // 开着后坡道上的 z 变成"坡度 x 路程"的积分, 坡度里 0.3~0.5° 的姿态误差在 38 m 坡道上就是 0.2~0.3 m
+    // (fuse 坡道深度 0.375 -> 0.64 m); 稀疏扫描下 z 的漂移来自姿态误差 (1~3°), 开关两种都是 +2.1 m.
     bool ground_follow_z = false;
+    double ground_vz_sigma = 0.02;   // 沿地面法向的速度量测噪声 (m/s): 法向 0.3~1° 的误差 x 车速
+    double ground_min_range = 1.2;   // 参与地面拟合的最近距离 (m): 要超过车体自身在扫描里的范围
+    double ground_max_range = 12.0;  // 最远距离 (m): 更远的地面点入射角小、入图位姿误差大
+    double ground_min_height = 0.3;  // 传感器离地至少这么高 (m): 更近的"平面"是车体自身, 不是地面
     // [开关] 平面约束 (锁 z + roll/pitch): 调用 IESKF::updatePlanar,
     // z 固定到 planar_lock_z (<=0 时用 init_z), roll/pitch 对齐到首帧平地姿态,
     // 保留 yaw. 默认 false; 平地/无坡度场景用.
@@ -106,13 +115,7 @@ struct Config
     double planar_lock_z = 0.0;
     // true = 同时锁 roll/pitch (移动底盘); false = 只锁 z (保留坡道姿态)
     bool planar_lock_roll_pitch = true;
-    double ground_vz_sigma = 0.30;   // v.z 软约束标准差 (m/s)
     double flat_z_max = 0.0;   // [安全开关] |z| 硬钳位上限 (m), 0=关
-    // 地面 z 约束改成"锚定平面"(历史平面参数): 平面在锚点时刻冻结, 本帧 z 目标由
-    // 旧平面 + 传感器离地高度推出. 若用本帧现拟合的平面, 点云与平面随位姿一起平移,
-    // 残差恒等于标定误差 (实测全程 -0.29..-0.59m), 约束退化成一个只往下推的棘轮.
-    double ground_anchor_dt = 1.0;    // 重锚间隔 (s), <=0 表示只在首次/门控时锚定
-    double ground_drift_max = 0.15;   // 平面一致性门控 (m): 偏离超过即判为坡度/地形变化
     // 加计零偏限幅 (m/s^2). MEMS 实测零偏在 0.02~0.1 量级; 放到 1.0 会让它变成
     // 误差吸收器 (实测 450-550s |ba| 顶到 1.0, 同时速度虚报 1.5~1.9 m/s).
     // 默认 1.0 = 保持原有行为, 收紧需显式配置.
@@ -120,7 +123,6 @@ struct Config
     // [开关] 物理限幅 / 整帧更新门控 / 初始姿态协方差
     bool physical_clamp_enable = false;
     bool update_gate_enable = false;
-    bool ground_tilt_only = false;
     double init_rot_cov = 1.0;
     // 入图距离限制 (m, 0=不限制). 自转/低速时只把近处点入图, 避免远端点被角度
     // 误差扫成扇形 (实测原地自转 |w|~60deg/s 时 60m 外扫出大片拖影).

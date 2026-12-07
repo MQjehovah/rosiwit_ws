@@ -4,7 +4,7 @@
 
 **Goal:** 把建图前端的轮速融合换成标准的"轮速速度量测"，让激光量测噪声按残差定标，并去掉 GenZ 点到点残差在走廊沿轴注入的假信息，消除长走廊里沿轴卡住的问题。
 
-**Architecture:** 纯 Eigen 的 `WheelOdometry` 把里程计位姿序列变成"沿行进方向的速度标量 / 停车零速"观测；`IESKF` 新增标量速度量测更新并在激光更新后按后验方差因子缩放激光信息；`LidarProcessor` 每帧在激光更新之后、入图之前施加轮速量测，非平面点默认不进法方程；旧的位移/转角伪量测、协方差下限、轮速门控全部删除。
+**Architecture:** 纯 Eigen 的 `WheelOdometry` 把里程计位姿序列变成"沿行进方向的速度标量 / 停车零速"观测；`IESKF` 新增标量速度量测更新并在激光更新后按后验方差因子缩放激光信息；`LidarProcessor` 每帧在激光更新之后、入图之前施加轮速量测；非平面点的点到点残差按 GenZ-LIO 定权（标量残差 + 含地图离散化方差的协方差，自适应切换不设开关，第二轮取代了"默认丢非平面点"）；地面估计重做（`GroundEstimator` + 沿地面平行移动的速度约束），出厂仍关；旧的位移/转角伪量测、协方差下限、轮速门控、旧地面"锚定平面 + 门控"全部删除。
 
 **Tech Stack:** C++17 / Eigen / yaml-cpp / gtest（catkin）；验证用 `tools/bench_mapping.cpp`（离线基准，记录前端位姿）与实时回放。
 
@@ -162,3 +162,55 @@
   - 应该修：配置里没写 `odom_mode` 时误报"不认识"（改为静默按 `none`，新增 2 个用例看 stderr）；trace 里 `Ppre` 的注释；"`wheel_speed_sigma` 0 = 关闭轮速融合"的说法（0 只关行驶速度量测）。
   - 建议：`H(4,4)==0` 的断言改成相对量；补"平面但离面太远 → 丢点"的用例；删掉没有读者的 `IESKF::setTrace/m_trace`、只写不读的 `m_last_cloud_end`；若干过时注释；plan 里任务编号与 `w=` 格式。
   - 未处理（如实记录）：ROS2 薄层里的 `gate` 残留与死键（无 ROS2 环境）；D2 在"最后一次 loss 调用返回 invalid"的罕见帧上 s2 取 1；出厂默认里既有的速度/单帧步长限幅（非本次引入）。
+
+### Task 11: GenZ 混合量测按 GenZ-LIO 定权，删除点到点开关（2026-12-07 第二轮，spec D6）
+
+用户否决"关掉点到点"（"自动切换点到点、点到面配准是 GenZ 的特点"），要求先学论文，并要求直接去掉点到点开关。
+
+- [x] 学习 GenZ-ICP（RA-L 2025, arXiv 2411.06766）与官方代码（Registration.cpp、VoxelHashMap.cpp），以及作者
+  后续的 GenZ-LIO（T-FR 2026, arXiv 2603.16273, HybridMetricUpdate.cpp）：KF 里点到点是回退（不丢点）、残差取
+  L2 范数标量、R_po = λ_po(R_norm + R_disc)，不再用 α 权重。
+- [x] **写失败测试** `test_lidar_genz_p2p`（重写为 8 个用例）：非平面点每点 1 行、只在残差方向有信息；权重
+  = geman(ρ²)/[λ_po(2σ² + 间距²)]（八面体、离面点、孤立点各一个数值用例）；重合点不出残差；邻居不足走点到点；
+  配置里残留 `genz_point_to_point: false` 被忽略（`StalePointToPointKeyIsIgnored`，先红后绿）。
+- [x] **实现**：`updateLossFunc` 非平面分支（分类时邻居不足 → 点到点；累积时标量残差 uᵀJ₃、协方差含邻居间距²）；
+  `neighborSpacing()`；`Config::genz_p2p_cov_scale = 0.05`；删除 `genz_point_to_point`（Config、解析、ROS1/ROS2 yaml）。
+- [x] 旧 `esti_plane`（A·n=−1 最小二乘 + 0.1 m 容差）把 0.1 m 的正八面体当成平面：测试场景改用 0.3 m。
+- [x] trace 扩展（只在 `trace_frames` 下）：`Z=`（竖直方向点到面/点到点拆分）、`A=`（z/v.z/ba.z/俯仰更新前后）、
+  `S=`（D2 因子）、`G=`（地面），每 10 帧一次的 `PC`/`PD` 逐点落盘。
+- [x] 离线基准（每配置 3 次 ×2 批，无 trace）：fuse 239.6–239.7 m / 最低 0.98 / 0 卡住 / z 0.375–0.378（真实坡道）/
+  终点 (−0.3,−0.4)~(−0.3,−0.5)，六次一致；none 五次 239.7–239.8 m / 0.93 / 0 卡住 / z 0.278，一次 236.2 m / 0.80
+  （坡道段的非确定性，spec R10）。稀疏代理：开 209.6 m/7 段（两批一致），关（A/B）213.4 m/7 段
+  （旧 3 行点到点 195 m/14 段），原始 FAST-LIO 选点发散。
+- [ ] 真实节点回放 ≥ 2 次（Task 14）。
+
+### Task 12: z 的真相与鲁棒核形状（spec 6.1）
+
+- [x] trace 分解：z 的变化来自 IMU 传播（v_z 持续 −1 cm/s），点到点行的竖直信息占比 0.8–2.7%、想要的 z 位移零均值。
+- [x] 同一二进制 A/B 平面点权重形状：四次 k=0.5 跟上坡道且平地无假象；sqrt（旧移植）压平坡道（0.09）；
+  k=2 / 不用核在平地漂出 +0.28 / +0.82 m 假平台。
+- [x] 坡道取证：去回同一位置 z 重合 1–2 cm；分扇区地面拟合的法向在车头调转前后同向倾斜（0.6–0.85°，朝 +y
+  下坡）；IMU 俯仰下坡/上坡相差 ~1–1.8°；离地高度全程 0.965–0.976 m。
+- [x] 更正："z 范围 0.08 m 很稳"是把坡道压平，yaml 注释、spec、汇报里都已改正。
+
+### Task 13: 地面量测重做（spec D7）
+
+- [x] **写失败测试** `test_ground_estimator`（14 个）：平地/斜装+航向/车体/货物/坡道/稀疏/位姿平移不变/无地面/
+  内点太少/窄楔形/距离窗/车体占多数/地面几乎看不见/只有车体；`test_lidar_ground`（3 个）：平地 v_z 被压到 0、
+  坡道给出爬坡分量且修正沿法向、出厂关。
+- [x] **实现**：`GroundEstimator`（分扇区取最低 + 最低层做初值 + 内点迭代 + 8 项有效性）；`applyGround` →
+  `IESKF::updateFloorVelocity`（n·v = 0，含姿态雅可比）；删除旧地面代码（frontend 的 estimateGroundNormal 与
+  锚定平面块、LidarProcessor 的 setGroundPlane/v.z 软约束、IESKF 的 updateTilt/updateGround/updateVerticalVelocity、
+  4 个旧配置键）。
+- [x] 被数据否定的设计（留作记录）："地面高度参考 + 沿坡度积分"的 z 量测：一圈积累 0.28 m，none 模式卡住
+  （350–370 s 位移比 0.21）；"最低 20% 做初值"：地面点太少时车体被卷进初值。
+- [x] A/B 后出厂仍关：fuse 坡道 0.375 → 0.64 m（σ=0.02~0.10 都是），none 0.278 → 0.41 m，稀疏 +2.1 → +2.18 m（σ=0.02~0.3
+  剖面相同）。ROS1 `default.yaml` 与 5 份 ROS2 yaml：`ground_follow_z: false`，新键 `ground_vz_sigma/ground_min_range/
+  ground_max_range/ground_min_height`。
+
+### Task 14: 收尾（2026-12-07 第二轮）
+
+- [ ] 全量测试（强制全量重编）。
+- [ ] 真实节点回放 ≥ 2 次（仓库 `default.yaml`，全包）。
+- [ ] spec（D6/D7/6.1/6.2/R11–R13）、plan、RESULTS.md 更新。
+- [ ] 按任务拆分提交（`559fb641` 的"默认丢点"被 Task 11 取代）；不推送、不部署（设备 14004361 被别的会话占用）。

@@ -147,6 +147,33 @@ long LidarProcessor::voxelKey(const PointType &p, double voxel_size)
     return ((ix & M) << 42) | ((iy & M) << 21) | (iz & M);
 }
 
+void LidarProcessor::applyGround(const CloudType::Ptr &cloud)
+{
+    const State &xs = m_kf->x();
+    m_ground_result = GroundEstimator::Result();
+    m_ground_valid = false;
+    // 在世界系 (重力对齐) 里估计脚下地面: 法向与位姿平移、与地图都无关.
+    if (!m_ground_estimator.estimate(cloud, xs.r_wi * xs.r_il, xs.t_wi + xs.r_wi * xs.t_il, xs.t_wi, m_config,
+                                     m_ground_result))
+        return;   // 这一帧看不到足够的地: 没有量测
+    m_ground_valid = true;
+    m_ground_normal = m_ground_result.normal_w;
+    // 运动学约束: 传感器沿地面平行移动, n·v = 0. 平地即 v.z ≈ 0, 坡道自动是 v·tan(坡度); 与位姿平移、与地图
+    // 都无关, 没有会积累的参考量. 开/关的实测代价见 Config::ground_follow_z (出厂关).
+    // (试过"地面高度参考 + 沿坡度积分"的 z 量测: 参考一圈下来积累 0.28 m 误差, 持续残差通过 P 的交叉项
+    //  给速度注入偏差, none 模式直接卡住 —— 2026-12-07 实测, 已放弃.)
+    m_kf->updateFloorVelocity(m_ground_normal, m_config.ground_vz_sigma);
+
+    // 诊断: 每 100 帧一行 (trace_frames 时每 10 帧)
+    static int g_log = 0;
+    if (++g_log % 100 == 0 || (m_config.trace_frames && g_log % 10 == 0)) {
+        const GroundEstimator::Result &g = m_ground_result;
+        std::cout << "[FLIO2] ground n_inl=" << g.n_inliers << " sec=" << g.n_sectors << " rms=" << g.rms
+                  << " slope_deg=" << std::acos(std::min(1.0, m_ground_normal.z())) * 180.0 / M_PI
+                  << " height=" << g.height << " v.n=" << m_ground_normal.dot(xs.v) << std::endl;
+    }
+}
+
 void LidarProcessor::incrCloudMap()
 {
     if (m_cloud_down_lidar->empty())
@@ -495,26 +522,10 @@ void LidarProcessor::process(SyncPackage &package)
         m_kf->updatePlanar(zref, m_planar_r_flat, m_config.planar_lock_roll_pitch);
     }
 
-    if (m_ground_follow) {
-        const auto &xs = m_kf->x();
-        // [通用] 只做坡度感知的 vz 软约束: 用世界系地面法向把 v.z 钉到
-        //   vz = -(n_x v_x + n_y v_y)/n_z
-        // 平地 vz≈0, 坡道 vz=速度×坡度. 不做任何 z 锚定/平地假设, 因此
-        // 多层地面/1m 下坡会自然跟随; 地面法向只随姿态变化, 不随 z 漂移.
-        if (m_ground_valid && m_ground_normal.z() > 0.85) {
-            const double nz = m_ground_normal.z();
-            const double vz = std::max(-1.0, std::min(1.0,
-                -(m_ground_normal.x() * xs.v.x() +
-                  m_ground_normal.y() * xs.v.y()) / nz));
-            m_kf->updateVerticalVelocity(vz, m_config.ground_vz_sigma);
-        }
-        m_kf->x().clampPhysical();
-    }
-    else if (m_config.ground_tilt_only && m_ground_valid && m_ground_normal.z() > 0.85) {
-        // [开关] ground_follow_z=false 时是否仍用地面法向约束 roll/pitch
-        m_kf->updateTilt(m_ground_normal, 0.02);
-        m_kf->x().clampPhysical();
-    }
+    // 地面量测 (设计文档 D7): 激光更新、轮速之后, 入图之前 —— 与轮速量测同一个位置, 入图的点用的是
+    // 施加过全部量测的位姿.
+    if (m_config.ground_follow_z)
+        applyGround(package.cloud);
 
     // [新增] 平地 z 安全边界: 现场基本平地, |z| 超过 flat_z_max 直接拉回并清零 v.z.
     if (m_config.flat_z_max > 0.0) {
@@ -533,6 +544,8 @@ void LidarProcessor::process(SyncPackage &package)
     //   res = 有效点到面平均残差 (m)
     if (m_config.trace_frames) {
         auto yawDeg = [](const M3D &R) { return std::atan2(R(1, 0), R(0, 0)) * 180.0 / M_PI; };
+        auto pitchDeg = [](const M3D &R) { return std::asin(std::max(-1.0, std::min(1.0, -R(2, 0)))) * 180.0 / M_PI; };
+        auto rollDeg = [](const M3D &R) { return std::atan2(R(2, 1), R(2, 2)) * 180.0 / M_PI; };
         const State &fin = m_kf->x();
         const M21D P_now = m_kf->P();   // (诊断快照)
         const M3D TI = m_kf->lastLidarTransInfo();
@@ -570,6 +583,21 @@ void LidarProcessor::process(SyncPackage &package)
                   << " I=" << m_trace_info_planar << "," << m_trace_info_p2p
                   << " D=" << (m_trace_info_planar > 1e-12 ? -100.0 * m_trace_rhs_planar / m_trace_info_planar : 0.0)
                   << "," << (m_trace_info_p2p > 1e-12 ? -100.0 * m_trace_rhs_p2p / m_trace_info_p2p : 0.0)
+                  // Z = 竖直方向 (世界系 z) 点到面/点到点 各自的信息量与"想要"的 z 位移 (cm)
+                  << " Z=" << m_trace_info_planar_z << "," << m_trace_info_p2p_z
+                  << "," << (m_trace_info_planar_z > 1e-12 ? -100.0 * m_trace_rhs_planar_z / m_trace_info_planar_z : 0.0)
+                  << "," << (m_trace_info_p2p_z > 1e-12 ? -100.0 * m_trace_rhs_p2p_z / m_trace_info_p2p_z : 0.0)
+                  // A = 竖直通道: z / v.z / ba.z 在 LiDAR 更新前后 (pre, upd), 以及 pitch/roll (deg) 更新前后
+                  << " A=" << before.t_wi.z() << "," << after_upd.t_wi.z()
+                  << "," << before.v.z() << "," << after_upd.v.z()
+                  << "," << after_upd.ba.z()
+                  << "," << pitchDeg(before.r_wi) << "," << pitchDeg(after_upd.r_wi)
+                  << "," << rollDeg(before.r_wi) << "," << rollDeg(after_upd.r_wi)
+                  // S = [D2] 方差因子 (激光信息整体按 1/S 缩放)
+                  << " S=" << m_kf->lastNoiseScale()
+                  // G = 地面量测: 本帧地面是否有效, 内点数, 离地高度, 法向 z 分量
+                  << " G=" << (m_ground_valid ? 1 : 0) << "," << m_ground_result.n_inliers
+                  << "," << m_ground_result.height << "," << m_ground_normal.z()
                   << std::endl;
     }
 

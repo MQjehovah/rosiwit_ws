@@ -308,6 +308,16 @@ if(CATKIN_ENABLE_TESTING)
         target_link_libraries(test_lidar_genz_p2p rosiwit_slam_ros1_lib)
     endif()
 
+    # 2026-12-07: 地面量测 (脚下地面的平面 -> 法向 + 离地高度) 与它在建图前端里的接线
+    catkin_add_gtest(test_ground_estimator ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_ground_estimator.cpp)
+    if(TARGET test_ground_estimator)
+        target_link_libraries(test_ground_estimator rosiwit_slam_ros1_lib)
+    endif()
+    catkin_add_gtest(test_lidar_ground ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_lidar_ground.cpp)
+    if(TARGET test_lidar_ground)
+        target_link_libraries(test_lidar_ground rosiwit_slam_ros1_lib)
+    endif()
+
     # 2026-12-07: 轮速量测在激光更新之后施加 (之前会与地图入图形成只朝后转的棘轮)
     catkin_add_gtest(test_lidar_wheel_fusion ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_lidar_wheel_fusion.cpp)
     if(TARGET test_lidar_wheel_fusion)

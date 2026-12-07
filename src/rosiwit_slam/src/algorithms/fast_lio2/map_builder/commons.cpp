@@ -89,6 +89,16 @@ bool parseFastLio2Config(const std::string& config_path, Config& out_cfg) {
                 get("scale_lidar_noise_by_residuals").as<bool>(out_cfg.scale_lidar_noise_by_residuals);
             out_cfg.ground_follow_z =
                 get_input("ground_follow_z", "ground_follow_z").as<bool>(out_cfg.ground_follow_z);
+            // ground_anchor_dt / ground_drift_max / ground_tilt_only 已删除 (2026-12-07, 旧的"锚定平面 +
+            // 门控"实现); 配置里残留时静默忽略. ground_vz_sigma 保留键名, 语义改为沿地面法向的速度噪声.
+            out_cfg.ground_vz_sigma =
+                get("ground_vz_sigma").as<double>(out_cfg.ground_vz_sigma);
+            out_cfg.ground_min_range =
+                get("ground_min_range").as<double>(out_cfg.ground_min_range);
+            out_cfg.ground_max_range =
+                get("ground_max_range").as<double>(out_cfg.ground_max_range);
+            out_cfg.ground_min_height =
+                get("ground_min_height").as<double>(out_cfg.ground_min_height);
             out_cfg.planar_lock_enable =
                 get_input("planar_lock_enable", "planar_lock_enable")
                     .as<bool>(out_cfg.planar_lock_enable);
@@ -98,16 +108,8 @@ bool parseFastLio2Config(const std::string& config_path, Config& out_cfg) {
             out_cfg.planar_lock_roll_pitch =
                 get_input("planar_lock_roll_pitch", "planar_lock_roll_pitch")
                     .as<bool>(out_cfg.planar_lock_roll_pitch);
-            out_cfg.ground_vz_sigma =
-                get_input("ground_vz_sigma", "ground_vz_sigma").as<double>(out_cfg.ground_vz_sigma);
             out_cfg.flat_z_max =
                 get_input("flat_z_max", "flat_z_max").as<double>(out_cfg.flat_z_max);
-            out_cfg.ground_anchor_dt =
-                get_input("ground_anchor_dt", "ground_anchor_dt")
-                    .as<double>(out_cfg.ground_anchor_dt);
-            out_cfg.ground_drift_max =
-                get_input("ground_drift_max", "ground_drift_max")
-                    .as<double>(out_cfg.ground_drift_max);
             out_cfg.accel_bias_max =
                 get_input("accel_bias_max", "accel_bias_max")
                     .as<double>(out_cfg.accel_bias_max);
@@ -117,9 +119,6 @@ bool parseFastLio2Config(const std::string& config_path, Config& out_cfg) {
             out_cfg.update_gate_enable =
                 get_input("update_gate_enable", "update_gate_enable")
                     .as<bool>(out_cfg.update_gate_enable);
-            out_cfg.ground_tilt_only =
-                get_input("ground_tilt_only", "ground_tilt_only")
-                    .as<bool>(out_cfg.ground_tilt_only);
             out_cfg.init_rot_cov =
                 get_input("init_rot_cov", "init_rot_cov")
                     .as<double>(out_cfg.init_rot_cov);

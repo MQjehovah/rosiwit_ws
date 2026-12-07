@@ -1,5 +1,6 @@
 #pragma once
 #include "commons.h"
+#include "ground_estimator.h"
 #include "ieskf.h"
 #include "wheel_odometry.h"
 #include "ikd_Tree.h"
@@ -24,15 +25,6 @@ public:
     /// 轮式里程计位姿: IMU 原点在 odom 系的位置, IMU 系在 odom 系的旋转 (rosiwit_slam::PoseStamped 的字段).
     /// 里程计线程调用; process() 在跟踪线程取用 (mapping.odom_mode: fuse), 内部加锁.
     void pushWheelOdom(double t, const V3D &trans_odom, const M3D &rot_odom_imu);
-    /// 地面跟随: n_world 是**世界系**地面法向 (朝上). 用它把 v.z 软约束到
-    /// v_h 在坡面上的垂直分量, 从而 z 真实跟随坡面而不积分漂移.
-    void setGroundPlane(bool valid, const V3D &n_world, bool enabled = true,
-                        double z_target = 0.0) {
-        m_ground_follow = enabled;
-        m_ground_z_target = z_target;
-        m_ground_valid = valid;
-        if (valid) m_ground_normal = n_world;
-    }
 
     void trimCloudMap();
 
@@ -56,7 +48,13 @@ public:
 
     void collectGlobalMap(std::vector<PointType, Eigen::aligned_allocator<PointType>> &points);
 
+    /// [诊断] 最近一帧的地面是否有效, 以及地面法向 (世界系, 朝上).
+    bool groundValid() const { return m_ground_valid; }
+    const V3D &groundNormal() const { return m_ground_normal; }
+
 private:
+    /// 地面量测 (设计文档 D7): 用本帧扫描估计脚下地面, 施加"沿地面平行移动"的速度约束.
+    void applyGround(const CloudType::Ptr &cloud);
     Config m_config;
     LocalMap m_local_map;
     std::shared_ptr<IESKF> m_kf;
@@ -95,15 +93,12 @@ private:
     // 用 50m 死区, 正常坡道 (实测 450s 内 z 约 -6..13m) 完全不受影响。
     bool m_z_ref_valid = false;
     double m_z_ref_offset = 0.0;
-    // 地面跟随: 世界系地面法向, 用来把 v.z 软约束到坡面分量 (不锁 z/roll/pitch)
-    bool m_ground_follow = false;
-    int m_degenerate_count = 0;   // 连续退化帧数 (degenerate_skip 开启时统计)
+    // 地面量测 (设计文档 D7): 最近一帧地面是否有效与法向 (世界系). 见 applyGround.
     bool m_ground_valid = false;
     V3D m_ground_normal = V3D::UnitZ();
-    V3D m_ground_normal_prev = V3D::UnitZ();
-    bool m_ground_z_init = false;
-    double m_ground_z_ref = 0.0;   // 兼容旧字段
-    double m_ground_z_target = 0.0; // 传感器正下方地面高度 + h0
+    GroundEstimator m_ground_estimator;
+    GroundEstimator::Result m_ground_result;
+    int m_degenerate_count = 0;   // 连续退化帧数 (degenerate_skip 开启时统计)
     M3D m_planar_r_flat = M3D::Identity();  // 平面约束的 roll/pitch 参考
     bool m_planar_r_valid = false;
     // [诊断] trace_frames: 本帧 LiDAR 更新的结果 (updateLossFunc 写, process 末尾打印)

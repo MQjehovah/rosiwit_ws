@@ -43,28 +43,8 @@ private:
     bool m_flat_ground_valid = false;
     V3D m_flat_z_axis = V3D::UnitZ();
     V3D m_flat_ground_normal = V3D::UnitZ();
-    // 地面跟随: 世界系地面法向 (交给 LidarProcessor 做 v.z 软先验)
-    bool m_ground_valid = false;
-    V3D m_ground_normal_w = V3D::UnitZ();
-    double m_ground_last_ok = -1.0;
-    double m_ground_h0 = 0.0;      // 传感器离地高度 (起始标定)
-    // 地面估计诊断: 失败原因 / 选点数 / 法向 z (用于判断"地面跟随"为什么没生效)
-    const char* m_ground_diag = "init";
-    size_t m_ground_npts = 0;
-    double m_ground_nz = 0.0;
-    bool m_ground_h0_valid = false;
-    double m_ground_z_target = 0.0;
-    double m_ground_z_anchor = 0.0;
-    bool m_ground_z_anchor_valid = false;
-    // 锚定平面 (历史平面参数): 锚点时刻的位姿 + 该帧拟合出的法向.
-    // 本帧的 z 目标 = 锚定平面在 (x,y) 处的高度, 与本帧位姿无关 —— 这样 z 漂移
-    // 才会产生非零残差, 而不是像"现拟合现用"那样残差恒为常数.
-    V3D m_plane_anchor_p = V3D::Zero();
-    V3D m_plane_anchor_n = V3D::UnitZ();
-    double m_plane_anchor_t = -1.0;
-    bool m_plane_anchor_valid = false;
-    int m_ground_gate_hits = 0;   // 平面一致性门控触发次数
-    bool estimateGroundNormal(const CloudType::Ptr& cloud, V3D& normal, double& plane_d);
+    // (地面跟随的旧实现在这里: "天底夹角 60~84°"选点 + 锚定平面 + 门控, 2026-12-07 删除.
+    //  地面量测现在在 LidarProcessor::applyGround, 选点在 GroundEstimator.)
     CloudType::Ptr m_current_cloud;
     bool m_skip_output = false;   // 本帧因 IMU 空洞被跳过, 不产出 odom/keyframe
     double m_last_lidar_time = 0.0;

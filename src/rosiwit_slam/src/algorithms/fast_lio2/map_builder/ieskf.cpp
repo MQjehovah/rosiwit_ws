@@ -210,28 +210,6 @@ void IESKF::predict(const Input &inp, double dt, const M12D &Q)
     m_P = m_F * m_P * m_F.transpose() + m_G * Q * m_G.transpose();
 }
 
-void IESKF::updateTilt(const V3D &up_world, double sigma)
-{
-    // 与 updateGround 的姿态部分同构, 但 up_world 来自加速度计, 不含位姿信息.
-    const V3D n = up_world.normalized();
-    Eigen::Matrix<double, 2, 21> H = Eigen::Matrix<double, 2, 21>::Zero();
-    Eigen::Vector2d r = Eigen::Vector2d::Zero();
-    const V3D e_w(n.y(), -n.x(), 0.0);
-    const V3D e_b = m_x.r_wi.transpose() * e_w;
-    r(0) = e_b.x();
-    r(1) = e_b.y();
-    H(0, 0) = 1.0;
-    H(1, 1) = 1.0;
-    const Eigen::Matrix2d Rm = Eigen::Matrix2d::Identity() * std::max(sigma * sigma, 1e-8);
-    const Eigen::Matrix2d S = H * m_P * H.transpose() + Rm;
-    const Eigen::Matrix<double, 21, 2> K = m_P * H.transpose() * S.inverse();
-    m_x += K * r;
-    m_x.clampPhysical();
-    const M21D I = M21D::Identity();
-    const M21D IKH = I - K * H;
-    m_P = IKH * m_P * IKH.transpose() + K * Rm * K.transpose();
-}
-
 void IESKF::updateSpeedAlong(const V3D &dir_imu, double speed, double sigma)
 {
     // 轮速速度量测 (标准的里程计速度更新, 推广到任意安装角):
@@ -269,55 +247,24 @@ void IESKF::updateHorizontalVelocityZero(double sigma)
     m_P = IKH * m_P * IKH.transpose() + K * Rm * K.transpose();
 }
 
-void IESKF::updateVerticalVelocity(double target_vz, double sigma)
+void IESKF::updateFloorVelocity(const V3D &n_world, double sigma)
 {
-    // 软约束 v.z 到 target_vz: 平地 target=0, 坡道 target=轮速*sin(pitch).
-    // 只抑制 z 零偏长期积分, 不会把真实坡道压平.
+    // 地面运动学约束: 传感器沿地面平行移动, n·v = 0. n = r_wi * n_b 由点云量出, 这里当常量;
+    //   d(n·v) = n·dv + dtheta·(n_b x (r_wi^T v))     (r_wi <- r_wi * Exp(dtheta), 与 updateSpeedAlong 同一约定)
+    const V3D n = n_world.normalized();
+    const V3D n_b = m_x.r_wi.transpose() * n;
     Eigen::Matrix<double, 1, 21> H = Eigen::Matrix<double, 1, 21>::Zero();
-    H(0, 14) = 1.0;
-    const Eigen::Matrix<double, 1, 1> R =
-        Eigen::Matrix<double, 1, 1>::Identity() * (sigma * sigma);
-    const Eigen::Matrix<double, 1, 1> r =
-        Eigen::Matrix<double, 1, 1>::Identity() * (target_vz - m_x.v.z());
-    const Eigen::Matrix<double, 1, 1> S = H * m_P * H.transpose() + R;
-    const Eigen::Matrix<double, 21, 1> K = m_P * H.transpose() * S.inverse();
-    m_x += K * r(0, 0);
+    H.segment<3>(0) = n_b.cross(m_x.r_wi.transpose() * m_x.v).transpose();
+    H.segment<3>(12) = n.transpose();
+    const double Rm = sigma * sigma;
+    const double r = -n.dot(m_x.v);   // 量测值是 0
+    const double S = (H * m_P * H.transpose())(0, 0) + Rm;
+    const Eigen::Matrix<double, 21, 1> K = m_P * H.transpose() / S;
+    m_x += K * r;
     m_x.clampPhysical();
     const M21D I = M21D::Identity();
     const M21D IKH = I - K * H;
-    m_P = IKH * m_P * IKH.transpose() + K * R * K.transpose();
-}
-
-void IESKF::updateGround(const V3D &n_world, double z_target,
-                        double sigma_tilt, double sigma_z)
-{
-    // 3 维量测: 绕 x/y 的姿态误差 (把地面法向拉回竖直) + z 位置误差.
-    // 不做位姿硬写, 走标准 EKF (H/K/P 更新), 与 FAST-LIO 的其它量测同构.
-    Eigen::Matrix<double, 3, 21> H = Eigen::Matrix<double, 3, 21>::Zero();
-    Eigen::Vector3d r = Eigen::Vector3d::Zero();
-    Eigen::Matrix3d R = Eigen::Matrix3d::Zero();
-    R(0, 0) = sigma_tilt * sigma_tilt;
-    R(1, 1) = sigma_tilt * sigma_tilt;
-    R(2, 2) = sigma_z * sigma_z;
-
-    // 世界系下把 n 转到 +z 的小角度旋转向量
-    const V3D e_w = V3D(n_world.y(), -n_world.x(), 0.0);
-    const V3D e_b = m_x.r_wi.transpose() * e_w;   // 转到 body 系
-    r(0) = e_b.x();
-    r(1) = e_b.y();
-    H(0, 0) = 1.0;
-    H(1, 1) = 1.0;
-    r(2) = z_target - m_x.t_wi.z();
-    H(2, 5) = 1.0;
-
-    const Eigen::Matrix3d S = H * m_P * H.transpose() + R;
-    const Eigen::Matrix<double, 21, 3> K = m_P * H.transpose() * S.inverse();
-    const V21D dx = K * r;
-    m_x += dx;
-    m_x.clampPhysical();
-    const M21D I = M21D::Identity();
-    const M21D IKH = I - K * H;
-    m_P = IKH * m_P * IKH.transpose() + K * R * K.transpose();
+    m_P = IKH * m_P * IKH.transpose() + K * (K.transpose() * Rm);
 }
 
 void IESKF::updateZ(double z_target, double sigma)
