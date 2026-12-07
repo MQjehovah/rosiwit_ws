@@ -97,8 +97,94 @@ bool TebLocalController::initialize(const core::ControllerConfig & config)
     g2o_registered = true;
   }
   planner_.initialize(tcfg_, &obstacles_, robot_model_);
+  // 动态障碍预测: 默认 1.5s / 0.5s 一采, 只预测 8m 内 (覆盖 TEB 的 6m 前瞻)。
+  core::ObstaclePredictorConfig pcfg;
+  pcfg.horizon = 1.5;
+  pcfg.sample_times = {0.0, 0.5, 1.0, 1.5};
+  pcfg.max_range = 8.0;
+  predictor_.setConfig(pcfg);
   init_done_ = true;
   return true;
+}
+
+void TebLocalController::setTrackedObstacles(
+  const std::vector<core::ObstacleMotion> & obstacles)
+{
+  tracked_obstacles_ = obstacles;
+}
+
+void TebLocalController::setPredictedObstacles(const core::PredictionFrame & frame)
+{
+  predicted_frame_ = frame;
+  // 注入帧默认 5 拍有效 (~0.5s @10Hz): 节点偶尔漏发一帧不会让避让走廊
+  // 在"有/无"之间抖动, 节点彻底停发后也能在 0.5s 内自然失效。
+  predicted_frame_ttl_ = frame.empty() ? 0 : 5;
+}
+
+void TebLocalController::setPredictionHorizon(double horizon)
+{
+  if (!(horizon > 0.0)) { return; }
+  core::ObstaclePredictorConfig pcfg = predictor_.config();
+  pcfg.horizon = horizon;
+  pcfg.sample_times.clear();  // 按 dt 从 0 重新生成采样时刻
+  predictor_.setConfig(pcfg);
+}
+
+std::string TebLocalController::getDiagnostics() const
+{
+  return "teb: obstacles=" + std::to_string(obstacles_.size()) +
+         " predicted=" + std::to_string(predicted_count_) +
+         " tracks=" + std::to_string(tracked_obstacles_.size());
+}
+
+void TebLocalController::appendPredictedObstacles(
+  const core::Pose2D & pose, double stamp)
+{
+  predicted_count_ = 0;
+  if (!predict_dynamic_ || max_prediction_obstacles_ == 0) { return; }
+
+  core::PredictionFrame frame;
+  if (predicted_frame_ttl_ > 0) {
+    frame = predicted_frame_;   // 节点侧已算好: 复用, 且逐拍递减 TTL
+    --predicted_frame_ttl_;
+    if (predicted_frame_ttl_ <= 0) { predicted_frame_ = core::PredictionFrame(); }
+  } else if (!tracked_obstacles_.empty()) {
+    // 控制器自己预测: 用的是本拍最新位姿, 不会因为节点定时器错位而滞后。
+    frame = predictor_.predict(tracked_obstacles_, pose, stamp);
+  } else {
+    return;
+  }
+  if (frame.empty()) { return; }
+
+  // 把 t>0 的预测点铺成"移动障碍走廊"。t=0 的当前位置已经由局部 costmap
+  // (static/scan/track 层) 表达, 不再重复加, 避免同一个点双倍加权。
+  struct Candidate { double x; double y; double d2; };
+  std::vector<Candidate> cands;
+  cands.reserve(frame.tracks.size() * 3);
+  for (const auto & tr : frame.tracks) {
+    // 静止目标已经由局部 costmap 的 static/scan/track 层表达, 再加一遍等于
+    // 给同一点双倍权重; 只铺真正会移动的障碍的走廊。
+    if (!tr.moving) { continue; }
+    for (const auto & p : tr.points) {
+      if (p.t <= 1e-6) { continue; }
+      const double dx = p.x - pose.x;
+      const double dy = p.y - pose.y;
+      cands.push_back(Candidate{p.x, p.y, dx * dx + dy * dy});
+    }
+  }
+  if (cands.empty()) { return; }
+  // 由近到远取前 N 个: 远端的预测点对当前决策不重要, 但会拖慢优化。
+  const size_t keep = std::min(cands.size(), max_prediction_obstacles_);
+  if (keep < cands.size()) {
+    std::partial_sort(
+      cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(keep), cands.end(),
+      [](const Candidate & a, const Candidate & b) {return a.d2 < b.d2;});
+  }
+  for (size_t i = 0; i < keep; ++i) {
+    obstacles_.push_back(
+      boost::make_shared<teb_local_planner::PointObstacle>(cands[i].x, cands[i].y));
+  }
+  predicted_count_ = keep;
 }
 
 void TebLocalController::setPath(const core::Path & path)
@@ -214,6 +300,11 @@ core::VelocityCommand TebLocalController::computeVelocityCommand(
     }
   }
   // HomotopyClassPlanner 在 initialize 时持有 &obstacles_ 指针, 原地更新即可
+
+  // 动态障碍: 把每条轨迹未来时刻的位置也当成 PointObstacle 塞进同一个容器,
+  // 官方 TEB 的绕行/减速就会把"障碍将去哪里"一起考虑 (走廊式避让)。
+  appendPredictedObstacles(pose, clock_);
+  clock_ += cfg_.control_dt > 1e-3 ? cfg_.control_dt : 0.1;
 
   geometry_msgs::Twist start_vel;
   start_vel.linear.x = current_velocity.linear_x;

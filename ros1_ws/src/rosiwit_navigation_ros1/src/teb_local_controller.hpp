@@ -18,6 +18,7 @@
 #include <teb_local_planner/teb_config.h>
 
 #include "rosiwit_navigation/nav_core/i_controller.hpp"
+#include "rosiwit_navigation/nav_core/obstacle_predictor.hpp"
 
 namespace rosiwit_navigation
 {
@@ -44,8 +45,29 @@ public:
   bool supportsFootprint() const override { return true; }
   bool supportsMultiDirection() const override { return false; }
 
+  // ---- 动态障碍 (轨迹预测 -> TEB 障碍容器) ----
+  // 两种接法, 任选其一:
+  //   1) setTrackedObstacles(): 给一帧带速度的跟踪障碍, 控制器每拍用当前位姿
+  //      自己预测 (推荐: 位姿永远是最新的, 节点侧只需一行转换).
+  //   2) setPredictedObstacles(): 节点侧已经预测好, 直接注入预测帧.
+  void setTrackedObstacles(const std::vector<core::ObstacleMotion> & obstacles);
+  void setPredictedObstacles(const core::PredictionFrame & frame);
+  bool hasTrackedObstacles() const { return !tracked_obstacles_.empty(); }
+  /// 总开关 (默认开)。
+  void setDynamicObstaclePrediction(bool enable) { predict_dynamic_ = enable; }
+  bool dynamicObstaclePrediction() const { return predict_dynamic_; }
+  /// 预测时长 (s); 会同步裁掉超过它的采样时刻。
+  void setPredictionHorizon(double horizon);
+  /// 每拍最多往 TEB 里加多少个预测点障碍 (默认 120)。
+  void setMaxPredictionObstacles(size_t n) { max_prediction_obstacles_ = n; }
+  /// 最近一拍真实加入 TEB 的预测点数量 (诊断用)。
+  size_t predictedObstacleCount() const { return predicted_count_; }
+  std::string getDiagnostics() const override;
+
 private:
   void updateProgress(const core::Pose2D & pose);
+  /// 把动态障碍在未来时刻的位置铺成 PointObstacle 追加到 obstacles_。
+  void appendPredictedObstacles(const core::Pose2D & pose, double stamp);
 
   core::ControllerConfig cfg_;
   core::Path path_;
@@ -59,6 +81,16 @@ private:
   double max_vw_ = 1.0;
   double goal_tol_ = 0.1;
   bool init_done_ = false;
+
+  // 动态障碍预测
+  core::ObstaclePredictor predictor_;
+  std::vector<core::ObstacleMotion> tracked_obstacles_;
+  core::PredictionFrame predicted_frame_;
+  int predicted_frame_ttl_ = 0;          ///< 注入帧还能消费几拍 (防过期走廊)
+  bool predict_dynamic_ = true;
+  size_t max_prediction_obstacles_ = 120;
+  size_t predicted_count_ = 0;
+  double clock_ = 0.0;                   ///< 内部单调时钟 (由 control_dt 累加)
 };
 
 }  // namespace controllers
