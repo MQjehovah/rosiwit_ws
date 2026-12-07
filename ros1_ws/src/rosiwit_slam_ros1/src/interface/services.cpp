@@ -497,23 +497,14 @@ bool Ros1SlamInterface::doStopMap(
     // 旧: mapping_ptr_->saveMap(folderPath, "map") -> 等价于 saveMap("<dir>/map")
     const std::string base = xzMapBase(req.map_dir);
 
-    // 发散的会话不并入旧图 (2026-12-05)。
-    //   扩展建图: 拒绝合并, 旧图原样保留, 给 App 明确的错误。
-    //   普通新建图: 按约定"保存不得被质量门拦截", 照常保存, 只打 ERROR 让现场看得到。
-    //   现场 (14004361): 跟踪线程被打爆 -> 里程计发散 (末端速度 -1500 m/s) 的会话被合并进了旧图并覆盖写盘。
+    // 发散的会话: 只报警(日志), 不拦截落盘 (2026-12-07 用户口径)。
+    //   扩展建图: 照常并入旧图并保存 —— 是否采用由现场判断, 不由软件拒绝。
+    //   普通新建图: 同样只记日志。不上故障码 (告警以日志为主)。
     {
         std::string why;
-        const bool diverged = engine_.isMappingDiverged(&why);
-        if (diverged && engine_.isExtending()) {
-            res.success = false;
-            res.error = "MAP_EXTEND_SESSION_DIVERGED";
-            ROS_ERROR_STREAM("[ros1_slam] /stop_map_operation: 扩展建图会话已发散, 拒绝并入旧图 "
-                             "(旧图未被修改): " << why);
-            return true;
-        }
-        if (diverged) {
-            ROS_ERROR_STREAM("[ros1_slam] /stop_map_operation: 本轮建图已发散, 这张地图不可信 "
-                             "(按约定不拦截保存): " << why);
+        if (engine_.isMappingDiverged(&why)) {
+            ROS_ERROR_STREAM("[ros1_slam] /stop_map_operation: 本轮建图已发散, 仍按要求保存 "
+                             "(地图内容不可信, 请复核): " << why);
         }
     }
 

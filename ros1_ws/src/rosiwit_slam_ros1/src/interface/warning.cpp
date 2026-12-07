@@ -109,6 +109,8 @@ void Ros1SlamInterface::tickFreqWindow(bool is_lidar) {
 }
 
 void Ros1SlamInterface::timerPublishWarningCode(const ros::TimerEvent&) {
+    // 建图会话发散 (2026-12-07): 只走日志 (触发时 SlamPipeline 已经打过 MAPPING DIVERGED,
+    // 保存时 /stop_map_operation 再打一条), 不上故障码 —— 用户口径: "主要日志, 不是故障码"。
     // 抑制窗口 (legacy.cpp:459-468): 只在 start_task 之后才生效
     if (warning_code_start_task_) {
         ++warning_code_suppress_ticks_;

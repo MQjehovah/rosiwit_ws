@@ -11,11 +11,27 @@
 //     io_spinner  (1 线程, 默认队列): 话题 + 定时器, 保持原有串行顺序
 //     srv_spinner (1 线程, 服务队列): 服务, 阻塞只影响服务自身
 // ============================================================================
+#include <malloc.h>
 #include <ros/ros.h>
 
 #include "node/slam_ros_node.h"
 
 int main(int argc, char** argv) {
+    // 长航时建图的内存 (2026-12-07, 14003AO7): 建图每秒都有多轮 5~40 MB 的临时缓冲
+    // (实时栅格/后处理/点云/消息) 在多个线程里分配释放。glibc 默认的动态 mmap 阈值会
+    // 把这些大块留在各线程的 arena 里不还给 OS —— 实测 28 分钟 RSS 1.6 -> 3.7 GB,
+    // smaps 里 25 个匿名映射 (arena) 占 2 GB, 主堆只有 19 MB; 会话结束后仍多占 1.1 GB。
+    // 固定策略: >=1 MB 走 mmap (free 即归还), 堆顶回落阈值 1 MB, arena 最多 2 个。
+#ifdef M_ARENA_MAX
+    mallopt(M_ARENA_MAX, 2);
+#endif
+#ifdef M_MMAP_THRESHOLD
+    mallopt(M_MMAP_THRESHOLD, 1 << 20);
+#endif
+#ifdef M_TRIM_THRESHOLD
+    mallopt(M_TRIM_THRESHOLD, 1 << 20);
+#endif
+
     ros::init(argc, argv, "rosiwit_slam_ros1");
     ros::NodeHandle nh;
     ros::NodeHandle pnh("~");

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <malloc.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -1080,11 +1081,16 @@ void PcdMapManager::gridWorker() {
         } else {
             done = std::make_shared<const GridInfo>(std::move(info));
         }
-        std::lock_guard<std::mutex> lk(m_grid_mu);
-        m_grid_result = done;
-        m_rt_built_revision = revision;
-        m_rt_built_res = res;
-        m_rt_built_T = T;
+        {
+            std::lock_guard<std::mutex> lk(m_grid_mu);
+            m_grid_result = done;
+            m_rt_built_revision = revision;
+            m_rt_built_res = res;
+            m_rt_built_T = T;
+        }
+        // 每轮重建都会临时分配 10~40 MB (data/hits/miss/frame_hit/后处理标签),
+        // 主动归还给 OS, 不要留在本线程的 arena 里 (2026-12-07, 14003AO7 内存)。
+        malloc_trim(0);
     }
 }
 
@@ -1140,17 +1146,24 @@ std::shared_ptr<const GridInfo> PcdMapManager::mergeRealtimeWindow(
         }
         full = std::move(nf);
     }
-    // 本次局部结果覆盖到的格子: 新值覆盖 (含 free); 没覆盖到的: 保留旧值
+    // 本次局部结果覆盖到的格子: 只写**已知**格 (free/occupied)。
+    // 局部重建只用了机器人周围 R+2m 内的观测, 它没看到的格子是 unknown —— 那不代表
+    // 地图上这块地方未知。整块覆盖会把已经知道的区域抹成灰色 (2026-12-07 现场:
+    // 建图走过之后身后的区域变灰)。局部刷新只带来新信息, 不擦除旧信息:
+    //   - 新的 free 仍会清掉旧的 occupied (动态障碍被后续观测清掉);
+    //   - 新的 occupied 覆盖旧的 free;
+    //   - unknown 保持旧值不变。
     const int offx = static_cast<int>(std::lround((lx0 - full.origin_x) / res));
     const int offy = static_cast<int>(std::lround((ly0 - full.origin_y) / res));
     for (int y = 0; y < local.height; ++y) {
         const int ty = y + offy;
         if (ty < 0 || ty >= full.height) continue;
         for (int x = 0; x < local.width; ++x) {
+            const int8_t v = local.data[static_cast<size_t>(y) * local.width + x];
+            if (v < 0) continue;   // 局部重建的 unknown 不覆盖
             const int tx = x + offx;
             if (tx < 0 || tx >= full.width) continue;
-            full.data[static_cast<size_t>(ty) * full.width + tx] =
-                local.data[static_cast<size_t>(y) * local.width + x];
+            full.data[static_cast<size_t>(ty) * full.width + tx] = v;
         }
     }
     return m_rt_full;

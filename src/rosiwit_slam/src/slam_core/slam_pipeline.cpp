@@ -900,9 +900,8 @@ void SlamPipeline::pushBackendTask(BackendTask task, const KeyFrame& kf) {
 // ==================== 建图管线 ====================
 
 void SlamPipeline::noteMappingOdometry(const PoseStamped& odom) {
-    // 前端状态物理上不可能 (速度超上限 / 非有限) -> 本会话锁存为发散。
-    // 现场教训 (14004361): 跟踪线程被打爆 -> IMU 断流 -> 末端速度 -1500 m/s, 位姿跑到 24 km 外,
-    // 保存时这段会话照样被并进了旧图。锁存后 finalizeExtendMapping 拒绝合并。
+    // 前端状态物理上不可能 (速度超上限 / 非有限) -> 本会话锁存为发散, 只报警。
+    // 现场教训 (14004361): 跟踪线程被打爆 -> IMU 断流 -> 末端速度 -1500 m/s, 位姿跑到 24 km 外。
     if (m_mapping_latch.feed(odom)) {
         std::cerr << "[SlamPipeline] MAPPING DIVERGED: " << m_mapping_latch.describe()
                   << " | 本会话的位姿/点云不可信, 不会并入旧图 (扩展建图保存将被拒绝)" << std::endl;
@@ -1539,18 +1538,16 @@ bool SlamPipeline::beginExtendMapping(const MapData& prior, const GridInfo& prio
 bool SlamPipeline::finalizeExtendMapping(MapMergeStats& out) {
     if (!m_extending.load() || !m_map_mgr) return false;
 
-    {   // 发散的会话不并入旧图 (2026-12-05): 旧图原样保留, 失败由调用方报给 App。
-        // 现场 (14004361): 跟踪线程被打爆 -> IMU 断流 -> 末端速度 -1500 m/s, 这段会话照样
-        // 被合并进了旧图并覆盖写盘。已成功合并过的 (重复保存) 不受影响。
+    {   // 发散的会话: 只留记录, 不再拒绝合并 (2026-12-07 用户口径: 发散后报警即可, 不阻挡落盘)。
+        // 现场 (14004361) 的教训是"发散要报出来"; 是否采用这张图由现场看告警决定。
         const bool finalized = [this] {
             std::lock_guard<std::mutex> lk(m_extend_mu);
             return m_extend_finalized;
         }();
         std::string why;
         if (!finalized && isMappingDiverged(&why)) {
-            std::cerr << "[SlamPipeline] extend map merge REFUSED: " << why
-                      << " | 本会话已发散, 不并入旧图 (旧图未被修改)" << std::endl;
-            return false;
+            std::cerr << "[SlamPipeline] extend map merge with a DIVERGED session: " << why
+                      << " | 按现场要求照常合并, 地图内容不可信" << std::endl;
         }
     }
 
@@ -1596,15 +1593,16 @@ bool SlamPipeline::finalizeExtendMapping(MapMergeStats& out) {
             }
         }
     }
-    {   // 关键帧轨迹物理上走不出来 (时间窗内平均速度超限 / 非有限) 同样拒绝
+    {   // 关键帧轨迹物理上走不出来 (时间窗内平均速度超限 / 非有限): 只留记录, 不拒绝合并
+        // (2026-12-07 用户口径: 发散后报警即可, 不阻挡落盘; 告警由 ROS 层报 20003013)。
         std::vector<PoseStamped> traj;
         traj.reserve(session_kfs.size());
         for (const auto& kf : session_kfs) traj.push_back(kf.pose);
         std::string why;
         if (!trajectoryIsPlausible(traj, m_mapping_sanity, &why)) {
-            std::cerr << "[SlamPipeline] extend map merge REFUSED: " << why << " ("
-                      << traj.size() << " keyframes) | 不并入旧图 (旧图未被修改)" << std::endl;
-            return false;
+            std::cerr << "[SlamPipeline] extend map merge with an IMPLAUSIBLE trajectory: " << why
+                      << " (" << traj.size()
+                      << " keyframes) | 按现场要求照常合并, 地图内容不可信" << std::endl;
         }
     }
     std::vector<Observation> session_obs;

@@ -1,7 +1,9 @@
 #include <gtest/gtest.h>
-#include <cstdio>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
 #include <future>
 #include <memory>
 #include <thread>
@@ -201,6 +203,64 @@ TEST(PcdMapManagerTest, RealtimeGridSnapshotIsImmutableAcrossBuilds) {
     EXPECT_EQ(a->data, a_copy.data);
     // b 确实是新一轮的结果
     EXPECT_TRUE(b->width != a->width || b->height != a->height || b->data != a->data);
+}
+
+TEST(PcdMapManagerTest, RealtimeWindowDoesNotEraseOlderKnownCells) {
+    // 现场 (14003AO7, 2026-12-07): 建图走过之后, 身后的区域在 /map 上变成灰色。
+    // 机制: 局部重建只用最新观测 R+2m 内的关键帧, 这些帧看不到的格子是 unknown;
+    //       旧实现把局部结果整块 (含 unknown) 盖到常驻整图上 -> 已经知道的格子被抹掉。
+    // 要求: 局部刷新只带来新信息 (occupied/free), 不能把已知格改成 unknown。
+    PcdMapManager mgr;
+    ASSERT_TRUE(mgr.init("nonexistent.yaml"));
+    ASSERT_TRUE(mgr.setGridMapGenerator("ray_casting"));
+
+    auto cellAt = [](const GridInfo& g, double wx, double wy) -> int {
+        const int cx = static_cast<int>(std::floor((wx - g.origin_x) / g.resolution));
+        const int cy = static_cast<int>(std::floor((wy - g.origin_y) / g.resolution));
+        if (cx < 0 || cy < 0 || cx >= g.width || cy >= g.height) return -2;   // 不在画布
+        return g.data[static_cast<size_t>(cy) * g.width + cx];
+    };
+
+    // 第一帧: 原点 (0,0), 南墙 x∈[0,2] y=-2.5 —— 射线扫过的中间区域会标成 free
+    KeyFrame kf1;
+    kf1.cloud.reset(new CloudType());
+    for (float x = 0.0f; x <= 2.0f; x += 0.05f) kf1.cloud->push_back(mkPt(x, -2.5f, 0.6f));
+    kf1.pose.trans = V3D::Zero();
+    ASSERT_TRUE(mgr.addSubMap(kf1));
+    ASSERT_TRUE(mgr.requestRealtimeGrid(0.05));
+    std::shared_ptr<const GridInfo> a;
+    ASSERT_TRUE(waitRealtimeGrid(mgr, a));
+
+    // 在"第一帧射线覆盖、第二帧射线不经过"的区域里找一个已知 free 格
+    double known_x = 0.0, known_y = 0.0;
+    bool found = false;
+    for (double wx = 0.2; wx <= 1.8 && !found; wx += 0.05) {
+        for (double wy = -1.6; wy <= -0.4 && !found; wy += 0.05) {
+            if (cellAt(*a, wx, wy) == 0) { known_x = wx; known_y = wy; found = true; }
+        }
+    }
+    ASSERT_TRUE(found) << "first frame: expected free cells along the rays (canvas "
+                       << a->width << "x" << a->height << " origin " << a->origin_x << ","
+                       << a->origin_y << ")";
+
+    // 第二帧: 原点挪到 (30,0), 距第一帧 30m > R+2=17m -> 第一帧不参与局部重建;
+    // 点云在车体系里落在 (-30,±2.5)/(+10,±2.5) (世界系 (0,±2.5)/(40,±2.5)):
+    // 包围盒罩住第一帧的区域, 但射线不经过那一格
+    KeyFrame kf2;
+    kf2.cloud.reset(new CloudType());
+    for (float y : {-2.5f, 2.5f}) {
+        for (float x : {-30.0f, 10.0f}) kf2.cloud->push_back(mkPt(x, y, 0.6f));
+    }
+    kf2.pose.trans = V3D(30.0, 0.0, 0.0);
+    ASSERT_TRUE(mgr.addSubMap(kf2));
+    ASSERT_TRUE(mgr.requestRealtimeGrid(0.05));
+    std::shared_ptr<const GridInfo> b;
+    ASSERT_TRUE(waitRealtimeGrid(mgr, b, a.get()));
+
+    EXPECT_EQ(cellAt(*b, known_x, known_y), 0)
+        << "a known free cell was erased by the local rebuild (world " << known_x << ","
+        << known_y << "; b canvas " << b->width << "x" << b->height << " origin "
+        << b->origin_x << "," << b->origin_y << ")";
 }
 
 TEST(PcdMapManagerTest, PriorGridIsTakenAsASnapshot) {
