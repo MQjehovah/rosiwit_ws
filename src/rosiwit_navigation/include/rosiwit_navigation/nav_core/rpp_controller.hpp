@@ -46,6 +46,10 @@ private:
   void updateProgress(const core::Pose2D & pose);
   size_t lookaheadIndex(double s) const;
   int dirAt(size_t i) const;
+  /// 预计算每点路径限速 (曲率 sqrt(a_lat/kappa) 与 w_max/kappa, 再做可达性反向积分).
+  void computeSpeedLimits();
+  /// 沿路径向前 brake_dist 弧长内允许的最低速度 (弯前提前减速).
+  double speedLimitAhead(double brake_dist) const;
 
   /// 沿指令弧的 footprint 扫掠检查。返回 [0,1]: 弧上能安全走完的比例
   /// (1 = 整段无碰撞, 0 = 起步就撞)。只用未膨胀障碍层判定。
@@ -61,6 +65,7 @@ private:
   core::ControllerConfig cfg_;
   core::Path path_;
   std::vector<double> s_;      // 累计弧长
+  std::vector<double> v_lim_;  // 每点路径限速 (m/s), 见 computeSpeedLimits()
   std::vector<uint8_t> lane_zone_;   // 每点车道标记, 见 updateLaneProfile()
   // 局部代价地图跨线程更新 (publishLocalCostmap 定时器写, 控制定时器读):
   // 用 shared_ptr + 原子换指针, 读侧只拷指针, 不拷贝 100KB 栅格。

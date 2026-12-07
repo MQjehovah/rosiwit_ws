@@ -266,6 +266,78 @@ void RppController::rebuild()
     }
     s_.push_back(acc);
   }
+  computeSpeedLimits();
+}
+
+// 路径限速: 与 trajectory_parameterizer 同口径 (0.25m 弧长窗口的 Menger 曲率),
+// 叠加 sqrt(a_lat/kappa) 与 w_max/kappa, 再做**向后的可达性积分**.
+// 这样限速在弯前就下降; 控制器按 speedLimitAhead() 提前减速, 不依赖 idx 是否
+// 已经走到弯里 (高速/时延下 idx 必然滞后, 只看当前点会带着 1.2m/s 冲进 0.4m 掉头).
+void RppController::computeSpeedLimits()
+{
+  const size_t n = path_.points.size();
+  v_lim_.assign(n, max_vx_);
+  if (n < 3) return;
+  const double a_lat = cfg_.lqr_lat_accel > 0.05 ? cfg_.lqr_lat_accel : 1.0;
+  const double w_max = max_vw_ > 0.05 ? max_vw_ : 0.5;
+  const double half = 0.25;
+  for (size_t i = 0; i < n; ++i) {
+    if (std::fabs(path_.points[i].velocity_x) < 0.1) { v_lim_[i] = 0.0; continue; }
+    size_t a = i, c = i;
+    double acc = 0.0;
+    while (a > 0 && acc < half) {
+      acc += std::hypot(path_.points[a].pose.x - path_.points[a - 1].pose.x,
+                        path_.points[a].pose.y - path_.points[a - 1].pose.y);
+      --a;
+    }
+    acc = 0.0;
+    while (c + 1 < n && acc < half) {
+      acc += std::hypot(path_.points[c + 1].pose.x - path_.points[c].pose.x,
+                        path_.points[c + 1].pose.y - path_.points[c].pose.y);
+      ++c;
+    }
+    const auto & pa = path_.points[a].pose;
+    const auto & pb = path_.points[i].pose;
+    const auto & pc = path_.points[c].pose;
+    const double ab = std::hypot(pb.x - pa.x, pb.y - pa.y);
+    const double bc = std::hypot(pc.x - pb.x, pc.y - pb.y);
+    const double ca = std::hypot(pc.x - pa.x, pc.y - pa.y);
+    const double area2 = std::fabs((pb.x - pa.x) * (pc.y - pa.y) -
+                                   (pc.x - pa.x) * (pb.y - pa.y));
+    double v = max_vx_;
+    if (ab > 1e-6 && bc > 1e-6 && ca > 1e-6 && area2 > 1e-9) {
+      const double kappa = 2.0 * area2 / (ab * bc * ca);
+      if (kappa > 1e-6) {
+        v = std::min(v, std::sqrt(a_lat / kappa));
+        v = std::min(v, w_max / kappa);
+      }
+    }
+    v_lim_[i] = v;
+  }
+  const double a_brake = std::max(0.1, max_ax_);
+  for (size_t i = n - 1; i-- > 0;) {
+    const double ds = s_[i + 1] - s_[i];
+    if (ds < 1e-6) continue;
+    const double reach = std::sqrt(v_lim_[i + 1] * v_lim_[i + 1] + 2.0 * a_brake * ds);
+    v_lim_[i] = std::min(v_lim_[i], reach);
+  }
+  for (size_t i = 1; i < n; ++i) {
+    const double ds = s_[i] - s_[i - 1];
+    if (ds < 1e-6) continue;
+    const double reach = std::sqrt(v_lim_[i - 1] * v_lim_[i - 1] + 2.0 * a_brake * ds);
+    v_lim_[i] = std::min(v_lim_[i], reach);
+  }
+}
+
+double RppController::speedLimitAhead(double brake_dist) const
+{
+  if (v_lim_.empty() || idx_ >= v_lim_.size()) return max_vx_;
+  const double target_s = s_cur_ + std::max(0.0, brake_dist);
+  double v = max_vx_;
+  for (size_t i = idx_; i < v_lim_.size() && s_[i] <= target_s; ++i) {
+    v = std::min(v, v_lim_[i]);
+  }
+  return v;
 }
 
 void RppController::reset()
@@ -290,18 +362,31 @@ double RppController::getProgress() const
 
 void RppController::updateProgress(const core::Pose2D & pose)
 {
-  // 单调推进: 只在前方 3m 窗口内找最近点, 防止 U 形路径跳段.
+  // 把位姿投影到路径折线上 (不是"最近顶点"): 切内角时最近顶点会停在弯顶,
+  // idx 滞后 2-3m, 后面的速度预瞄就会以为还在直道 -> 不减速 -> 越切越大.
+  // 投影到线段能给出准确的沿路径弧长, 且天然单调前进.
   if (path_.points.empty()) return;
-  const double window = 3.0;
-  size_t best = idx_;
-  double best_d = std::numeric_limits<double>::max();
-  for (size_t i = idx_; i < path_.points.size(); ++i) {
-    if (s_[i] - s_cur_ > window) break;
-    const auto & q = path_.points[i].pose;
-    const double d = std::hypot(q.x - pose.x, q.y - pose.y);
-    if (d < best_d) { best_d = d; best = i; }
+  const size_t n = path_.points.size();
+  size_t best_i = idx_;
+  double best_d2 = std::numeric_limits<double>::max();
+  double best_t = 0.0;
+  for (size_t i = idx_; i + 1 < n; ++i) {
+    if (s_[i] - s_[idx_] > 2.0) break;
+    const auto & a = path_.points[i].pose;
+    const auto & b = path_.points[i + 1].pose;
+    const double dx = b.x - a.x, dy = b.y - a.y;
+    const double l2 = dx * dx + dy * dy;
+    if (l2 < 1e-12) continue;
+    double t = ((pose.x - a.x) * dx + (pose.y - a.y) * dy) / l2;
+    t = std::max(0.0, std::min(1.0, t));
+    const double qx = a.x + t * dx, qy = a.y + t * dy;
+    const double d2 = (pose.x - qx) * (pose.x - qx) + (pose.y - qy) * (pose.y - qy);
+    if (d2 < best_d2) { best_d2 = d2; best_i = i; best_t = t; }
   }
-  if (best > idx_) { idx_ = best; s_cur_ = s_[best]; }
+  const double seg = s_[std::min(best_i + 1, n - 1)] - s_[best_i];
+  const double s_new = s_[best_i] + best_t * seg;
+  if (s_new > s_cur_) { s_cur_ = s_new; }
+  while (idx_ + 1 < n && s_[idx_ + 1] <= s_cur_) { ++idx_; }
 }
 
 size_t RppController::lookaheadIndex(double s) const
@@ -350,6 +435,10 @@ core::VelocityCommand RppController::computeVelocityCommand(
   const double la_max = cfg_.max_lookahead_distance > 0.0
       ? std::max(cfg_.max_lookahead_distance, la_min) : 0.9;
   const double la_time = cfg_.lookahead_time > 0.0 ? cfg_.lookahead_time : 1.5;
+  const double v_now = std::max(std::fabs(last_v_), 0.05);
+  const double brake_dist = v_now * 0.20 +
+      v_now * v_now / (2.0 * std::max(0.1, max_ax_)) + 0.20;
+  const double v_preview = std::min(max_vx_, speedLimitAhead(brake_dist));
   double L = cfg_.lookahead_distance > 0.0 ? cfg_.lookahead_distance : 0.6;
   if (cfg_.use_velocity_scaled_lookahead_dist) { L = std::fabs(last_v_) * la_time; }
   L = std::min(std::max(L, la_min), la_max);
@@ -383,12 +472,13 @@ core::VelocityCommand RppController::computeVelocityCommand(
   }
   align_dir_ = 0;
 
-  double v_ref = max_vx_;
-  // 曲率调速 (use_regulated_linear_velocity_scaling)
-  const double curvature = (L > 1e-3) ? 2.0 * std::sin(e_theta) / L : 0.0;
+  // 速度: 路径几何限速 + 弯前制动预瞄 (v_preview) 为主, 再叠加"航向偏差调速":
+  // 偏差大时降速让反馈有时间收敛 (冒进会左右摆, 尤其在起步/被甩出路径后).
+  double v_ref = v_preview;
   const double min_radius = cfg_.regulated_linear_scaling_min_radius > 0.0
       ? cfg_.regulated_linear_scaling_min_radius : 0.9;
   const double min_speed = std::max(0.05, cfg_.regulated_linear_scaling_min_speed);
+  const double curvature = (L > 1e-3) ? 2.0 * std::sin(e_theta) / L : 0.0;
   if (cfg_.use_regulated_linear_velocity_scaling && std::fabs(curvature) > 1e-3) {
     const double radius = 1.0 / std::fabs(curvature);
     const double scale = std::min(1.0, std::max(min_speed / std::max(0.05, max_vx_),

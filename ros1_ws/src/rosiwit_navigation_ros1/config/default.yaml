@@ -74,7 +74,8 @@ map_frame: "map"
 goal_tolerance_xy: 0.1
 goal_tolerance_yaw: 0.1
 
-# 前瞻距离 (实车 min/max_lookahead_dist=0.3/0.9)
+# 前瞻距离 (nav2 RPP: L = v*lookahead_time, 夹在 [min,max])
+# 车道间距 0.3-0.8m, 靠"弯前限速 + 投影进度"保证不切弯; 前瞻保持 nav2 默认量级.
 lookahead_distance: 0.6
 min_lookahead_distance: 0.3
 max_lookahead_distance: 0.9

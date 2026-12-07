@@ -614,12 +614,28 @@ rosparam set /xzrobot_driver/MaxXVel 1.2    # respawn 读参数服务器
 回滚：`cp $B/driver_calib.yaml /opt/xzrobot/configs/driver_calib.yaml` + `rosparam set MaxXVel 0.5` +
 恢复上一版导航（§13 的备份）+ 重启。
 
-### 14.2 路径控制器切换 nav2 RPP（2026-12-07 19:00）
+### 14.2 路径控制器切换 nav2 RPP（2026-12-07 19:00，20:00 修复）
 
 `path_controller_name: "rpp"`（单点导航仍 `controller_name: "lqr"`）；`door_lane_enabled: false`
 （内部 U 形会被窄口逻辑误判）；`rotate_to_heading_min_angle: 0.3925`（nav2 默认，0.10 会频繁原地转）。
 `beginFollowPath` 现在把速度剖面同时 `setPath` + `setTrajectory`，RPP 用它做速度前馈。
 RPP 的 `isGoalReached` 加了 `idx_+3 >= size`（闭环路径起点=终点，否则第一步就判到达）。
 
-离线 5L @1.2：延边 19.5 s/0.89 m/s/9.7 cm；内部 69.4 s/0.84 m/s/15.8 cm；无打转。
-完整任务预计约 1:45–2:00。切回 LQR：`path_controller_name: "lqr"` + `rosparam load`。
+**19:31 实车 seg1 “不沿路径走”**：按 path.json 三段单调匹配，seg0 横向 4–8 cm（很好），
+seg1 却到 1.2 m。原因是 `updateProgress` 取“最近顶点”，切内角时索引滞后 2–3 m，
+速度前馈一直按直道给 1.2 m/s → 0.40 m 半径掉头实际用 0.6–1.0 m/s 冲进去 → 切弯。
+之前离线 15.8 cm 是用控制器自身 idx 量误差，idx 滞后会把误差量小，不可信。
+
+**20:00 修复**：
+- `updateProgress` 改为**线段投影**（准确沿路径弧长，单调前进，cut 内角不滞后）；
+- `computeSpeedLimits()` 预计算每点 `min(vmax, sqrt(a_lat/κ), w_max/κ)` + 反向可达性积分；
+  `speedLimitAhead(v*0.2 + v²/2a + 0.2)` 取制动距离内最低速 → **进弯前就减速**；
+- 保留 `L=|v|*1.5` 与航向偏差调速。
+
+离线 5L @1.2（20 Hz + 100 ms；10 Hz + 200 ms 同样）：延边 25.3 s/0.69 m/s/4 cm；
+内部 98.1 s/0.59 m/s/**2 cm（p95 10 cm，max 11 cm）**；角加速度 0.6–1.2 都稳定；
+RPP 单测 3/3。完整任务预计 ~2:15–2:30。切回 LQR：`path_controller_name: "lqr"` + `rosparam load`。
+
+若现场稳定且要更快：**一次只动一个** —— 先把 `max_velocity_theta 1.0→1.2`
+（驱动实测能到 ~1.16 rad/s，掉头速度随之上到 ~0.48），再考虑
+`regulated_linear_scaling_min_radius 0.9→0.6`（减少掉头额外降速）。每次短程复核。
