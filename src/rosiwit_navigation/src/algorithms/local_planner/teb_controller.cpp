@@ -122,7 +122,9 @@ TebController::Band TebController::makeBand(const Pose2D & pose, double lateral_
   band.push_back(start);
 
   double travelled = 0.0;
-  for (size_t i = 1; i < path_.points.size() && band.size() + 1 < max_samples_; ++i) {
+  const size_t begin = std::max<size_t>(1, path_idx_);
+  size_t last_added = begin;
+  for (size_t i = begin; i < path_.points.size() && band.size() + 1 < max_samples_; ++i) {
     const Pose2D & q = path_.points[i].pose;
     const Pose2D & prev = path_.points[i - 1].pose;
     const double seg = std::hypot(q.x - prev.x, q.y - prev.y);
@@ -144,18 +146,38 @@ TebController::Band TebController::makeBand(const Pose2D & pose, double lateral_
     TebVertex v;
     v.x = q.x + nx * lateral_offset;
     v.y = q.y + ny * lateral_offset;
-    v.theta = q.theta;
+    // 参考朝向必须用**路径几何切线**, 不能信路径点自带 theta (app/CSV 常是 0):
+    // 否则带子会把车往 theta=0 (东) 拉, 一起步就跑飞. 对应 teb 的
+    // global_plan_overwrite_orientation=True.
+    {
+      const size_t ip = (i == 0) ? 0 : i - 1;
+      const size_t in = (i + 1 < path_.points.size()) ? i + 1 : i;
+      const double tx = path_.points[in].pose.x - path_.points[ip].pose.x;
+      const double ty = path_.points[in].pose.y - path_.points[ip].pose.y;
+      v.theta = (std::hypot(tx, ty) > 1e-4) ? std::atan2(ty, tx) : q.theta;
+    }
     v.dt = dt_ref_;
     band.push_back(v);
+    last_added = i;
   }
 
-  // 末端必须落在目标点上 (终点固定)
+  // 只有带子真的走到了路径末端, 才把最后一点钉到 goal.
+  // 闭环路径 (起点≈终点) 如果硬钉 goal, 会在 16m 的窗口末端接一段"跨过整个环路
+  // 回到起点"的假边, 优化器会把车往起点拉 -> 一起步就掉头跑飞.
   const Pose2D & goal = path_.points.back().pose;
-  if (band.size() >= 2) {
+  const bool reached_end = (last_added + 1 >= path_.points.size());
+  if (reached_end && band.size() >= 2) {
     TebVertex g;
     g.x = goal.x;
     g.y = goal.y;
     g.theta = goal.theta;
+    {
+      const size_t nn = path_.points.size();
+      const auto & p1 = path_.points[nn - 1].pose;
+      const auto & p0 = path_.points[nn - 2].pose;
+      const double tx = p1.x - p0.x, ty = p1.y - p0.y;
+      if (std::hypot(tx, ty) > 1e-4) { g.theta = std::atan2(ty, tx); }
+    }
     g.dt = dt_ref_;
     band.back() = g;
   }
@@ -362,7 +384,7 @@ size_t TebController::updatePathIndex(const Pose2D & pose)
   if (path_.points.empty()) { return 0; }
   size_t best = path_idx_;
   double best_d = std::numeric_limits<double>::max();
-  const size_t window_end = std::min(path_.points.size(), path_idx_ + 200);
+  const size_t window_end = std::min(path_.points.size(), path_idx_ + 60);
   for (size_t i = path_idx_; i < window_end; ++i) {
     const double d = std::hypot(path_.points[i].pose.x - pose.x,
                                 path_.points[i].pose.y - pose.y);
@@ -379,18 +401,18 @@ VelocityCommand TebController::computeVelocityCommand(const Pose2D & pose,
   if (!initialized_ || path_.points.size() < 2) { return {0.0, 0.0, 0.0}; }
 
   const Pose2D & goal = path_.points.back().pose;
-  if (std::hypot(goal.x - pose.x, goal.y - pose.y) < goal_tol_) {
+  // 闭环路径起点≈终点: 必须进度到末端, 否则第一拍就"到达"-> 原地不动.
+  if (path_idx_ + 3 >= path_.points.size() &&
+      std::hypot(goal.x - pose.x, goal.y - pose.y) < goal_tol_) {
     goal_reached_ = true;
     return {0.0, 0.0, 0.0};
   }
 
   // 与上一位姿差太多 (跳变/换任务) 时重建候选
-  if (candidates_.empty() ||
-      std::hypot(pose.x - last_pose_.x, pose.y - last_pose_.y) > 0.5) {
-    rebuildCandidates(pose);
-  }
   last_pose_ = pose;
   updatePathIndex(pose);
+  // 每拍从当前进度重建带: 带只是前方 ~16m 的滚动窗口, 不重建会被 prune 消耗掉.
+  rebuildCandidates(pose);
   if (candidates_.empty()) { return {0.0, 0.0, 0.0}; }
 
   // 起点锚定到当前位姿 (弹性带不跟机器人就会输出反向速度)
@@ -470,6 +492,8 @@ VelocityCommand TebController::computeVelocityCommand(const Pose2D & pose,
 bool TebController::isGoalReached(const Pose2D & pose) const
 {
   if (path_.points.empty()) { return true; }
+  // 闭环/首尾相接的路径: 起点就在终点旁边, 必须同时要求进度到末端.
+  if (path_idx_ + 3 < path_.points.size()) { return false; }
   const Pose2D & goal = path_.points.back().pose;
   return std::hypot(goal.x - pose.x, goal.y - pose.y) < goal_tol_;
 }
