@@ -42,7 +42,7 @@ core::TimedTrajectory parameterizeTrajectory(const core::Path & path,
   // 2) 速度上限: 曲率限速 + 角速度上限 + 旋转段 v=0
   //    曲率用弧长窗口 (前后各 0.25m), 不再用相邻 3 点: 2cm 点距时相邻 3 点只有
   //    4cm 基线, 地图栅格/轮廓提取的 3mm 锯齿会把 kappa 放大成尖峰, 速度跟着抖.
-  const double kappa_half = 0.25;
+  const double kappa_half = 0.15;
   auto curvatureAt = [&](size_t i) -> double {
     size_t a = i, c = i;
     double acc = 0.0;
@@ -100,6 +100,29 @@ core::TimedTrajectory parameterizeTrajectory(const core::Path & path,
     if (ds < 1e-6) { v[i] = 0.0; continue; }
     const double reach = std::sqrt(v[i + 1] * v[i + 1] + 2.0 * limits.max_accel * ds);
     v[i] = std::min(v[i], reach);
+  }
+  v[n - 1] = 0.0;
+
+  // 3b) 速度剖面平滑: 3 点平均 + 前/后向加速度重夹.
+  //     不加这一步时, 弯道前后的 "减速->加速" 是折线, 加速度符号在一点上瞬变,
+  //     即使末端 jerk 限制也会感觉"顿一下". 平滑后再夹一遍保证制动距离.
+  for (int pass = 0; pass < 2; ++pass) {
+    std::vector<double> vs = v;
+    for (size_t i = 1; i + 1 < n; ++i) {
+      v[i] = 0.25 * vs[i - 1] + 0.5 * vs[i] + 0.25 * vs[i + 1];
+    }
+    for (size_t i = 1; i < n; ++i) {
+      const double ds = traj.points[i].s - traj.points[i - 1].s;
+      if (ds < 1e-6) { v[i] = 0.0; continue; }
+      const double reach = std::sqrt(v[i - 1] * v[i - 1] + 2.0 * limits.max_accel * ds);
+      v[i] = std::min(v[i], reach);
+    }
+    for (size_t i = n - 1; i-- > 0;) {
+      const double ds = traj.points[i + 1].s - traj.points[i].s;
+      if (ds < 1e-6) { v[i] = 0.0; continue; }
+      const double reach = std::sqrt(v[i + 1] * v[i + 1] + 2.0 * limits.max_accel * ds);
+      v[i] = std::min(v[i], reach);
+    }
   }
   v[n - 1] = 0.0;
 

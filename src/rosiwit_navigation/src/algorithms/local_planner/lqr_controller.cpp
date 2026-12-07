@@ -159,6 +159,14 @@ void LqrController::setPath(const core::Path& path) {
   idx_ = 0;
   goal_reached_ = false;
   reverse_ = false;
+  // 累计弧长: 末端减速/段末减速用"沿路径剩余长度", 不能用到最后一个点的直线距离
+  // (闭环路径的起点就在终点旁边, 用直线距离会在起步时把速度压到 0.06 -> 起步爬 3-4s).
+  path_s_.assign(path_.points.size(), 0.0);
+  for (size_t i = 1; i < path_.points.size(); ++i) {
+    path_s_[i] = path_s_[i - 1] + std::hypot(
+        path_.points[i].pose.x - path_.points[i - 1].pose.x,
+        path_.points[i].pose.y - path_.points[i - 1].pose.y);
+  }
   // 新路径不能沿用上一条路径的加速度状态: 否则第一条命令会被
   // max_accel*dt 卡住 (从旧速度慢慢爬), 起步发肉.
   last_v_ = 0.0;
@@ -199,8 +207,12 @@ double LqrController::normAngle(double a) const {
 size_t LqrController::findNearest(const core::Pose2D& pose) const {
   if (path_.points.empty()) return 0;
   const size_t n = path_.points.size();
+  // 前向窗口只允许 ~0.5m (25 点 @2cm): 往返式清洁路径的相邻车道只隔 0.376m,
+  // 窗口开大 (以前 120 点=2.5m) 时, U 形掉头处"下一条车道"的点在欧氏距离上比
+  // 当前车道还没走完的弧线更近 -> 最近点直接跳到下一车道, 机器人切掉整个掉头
+  // (实测 1.2m/s 时横向 0.4-0.7m, 现场感觉"超调"). 不允许向前跳, 只能沿弧长推进.
   const size_t begin = idx_ > 2 ? idx_ - 2 : 0;
-  const size_t end = std::min(n, idx_ + 120);
+  const size_t end = std::min(n, idx_ + 25);
   size_t best = begin;
   double best_d = std::numeric_limits<double>::max();
   for (size_t i = begin; i < end; ++i) {
@@ -209,8 +221,10 @@ size_t LqrController::findNearest(const core::Pose2D& pose) const {
     const double d = dx * dx + dy * dy;
     if (d < best_d) { best_d = d; best = i; }
   }
-  if (best_d > 1.5 * 1.5) {   // 被推出窗口才回退全路径
-    for (size_t i = 0; i < n; ++i) {
+  // 被推出前向窗口才回退: 只向后找, 不向前跳 (否则又会跳到相邻车道).
+  if (best_d > 1.5 * 1.5) {
+    const size_t back = idx_ > 150 ? idx_ - 150 : 0;
+    for (size_t i = back; i < end; ++i) {
       const double dx = path_.points[i].pose.x - pose.x;
       const double dy = path_.points[i].pose.y - pose.y;
       const double d = dx * dx + dy * dy;
@@ -364,19 +378,20 @@ core::VelocityCommand LqrController::computeVelocityCommand(
   }
   // 航向偏差降速
   v_ref *= std::max(0.35, 1.0 - std::fabs(e_theta) / 1.2);
-  // 末端减速
-  const auto & end = path_.points.back().pose;
-  const double d_end = std::hypot(end.x - pose.x, end.y - pose.y);
-  if (d_end < 1.0) v_ref = std::min(v_ref, std::max(0.06, d_end));
+  // 末端减速: 用**沿路径的剩余弧长** (闭环路径的起点就在终点旁边, 用直线距离
+  // 会在起步时把速度压到 0.06, 实测起步爬 3.8s 才到 0.3m/s).
+  const double s_remaining = (!path_s_.empty() && idx_ < path_s_.size())
+      ? std::max(0.0, path_s_.back() - path_s_[idx_]) : 1.0e9;
+  if (s_remaining < 1.0) v_ref = std::min(v_ref, std::max(0.06, s_remaining));
   // 段末减速 (折返点): 方向即将翻转的那个点之前 0.6m 线性降速,
-  // 否则会以 0.3m/s 冲过折返点 ~15cm 才开始倒车 (窄走廊里就是贴墙).
+  // 同样用弧长, 不能用直线距离 (闭环起步会误判).
   {
     size_t k = idx_;
     while (k + 1 < path_.points.size() &&
            ((path_.points[k + 1].velocity_x < -0.1) == reverse_)) { ++k; }
-    const double d_leg = std::hypot(path_.points[k].pose.x - pose.x,
-                                    path_.points[k].pose.y - pose.y);
-    if (d_leg < 0.6) v_ref = std::min(v_ref, std::max(0.06, d_leg));
+    const double s_leg = (!path_s_.empty() && k < path_s_.size() && idx_ < path_s_.size())
+        ? std::max(0.0, path_s_[k] - path_s_[idx_]) : 1.0e9;
+    if (s_leg < 0.6) v_ref = std::min(v_ref, std::max(0.06, s_leg));
   }
   // 前方 0.35m 的车体轮廓代价: >=100 撞 -> 停; >60 贴边 -> 半速
   const int cost_ahead = aheadCost(pose, reverse_);

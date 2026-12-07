@@ -57,6 +57,7 @@ private:
   core::Logger logger_;
   core::ControllerConfig cfg_;
   core::Path path_;
+  std::vector<double> path_s_;   // 累计弧长 (末端/段末减速用)
   size_t idx_ = 0;
   double max_vx_ = 0.30;
   double max_vw_ = 0.50;
