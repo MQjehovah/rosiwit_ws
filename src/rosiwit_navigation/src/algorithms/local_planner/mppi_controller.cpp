@@ -196,7 +196,8 @@ core::VelocityCommand MppiController::computeVelocityCommand(
 {
   if (!initialized_ || path_.points.empty()) return {0.0, 0.0, 0.0};
 
-  if (pose.distanceTo(path_.points.back().pose) < goal_tol_) {
+  if (idx_ + 3 >= path_.points.size() &&
+      pose.distanceTo(path_.points.back().pose) < goal_tol_) {
     return {0.0, 0.0, 0.0};
   }
 
