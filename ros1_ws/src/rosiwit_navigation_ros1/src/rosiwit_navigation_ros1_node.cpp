@@ -75,6 +75,7 @@
 #include "crash_handler.h"
 #include "movebase_interface.h"
 #include "follow_path_sequence.h"
+#include "teb_local_controller.hpp"
 
 // 算法核心命名空间 (ROS2 薄层同样使用 rosiwit_navigation 前缀).
 using namespace rosiwit_navigation;
@@ -902,7 +903,12 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
                       std::unique_ptr<core::IControllerStrategy> & out,
                       bool allow_reverse)
   {
-    out = nav_core::NavigationFactory::createController(name);
+    if (name == "teb_local") {
+      out = std::unique_ptr<core::IControllerStrategy>(
+          new rosiwit_navigation::controllers::TebLocalController());
+    } else {
+      out = nav_core::NavigationFactory::createController(name);
+    }
     if (!out) return false;
     // footprint-aware 只对真正实现了 footprint 代价的控制器生效.
     // DWA 同样实现了矩形采样 (simulate() 里逐个 footprint 点算 clearance),

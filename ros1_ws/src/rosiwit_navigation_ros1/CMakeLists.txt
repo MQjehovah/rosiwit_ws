@@ -14,12 +14,12 @@ endif()
 find_package(catkin REQUIRED COMPONENTS
     roscpp nav_msgs geometry_msgs sensor_msgs std_msgs
     tf2 tf2_ros tf2_geometry_msgs std_srvs visualization_msgs
-    actionlib actionlib_msgs xzrobot_ros_dependency)
+    actionlib actionlib_msgs xzrobot_ros_dependency teb_local_planner)
 
 catkin_package(
     CATKIN_DEPENDS roscpp nav_msgs geometry_msgs sensor_msgs std_msgs
                    tf2 tf2_ros tf2_geometry_msgs std_srvs visualization_msgs
-                   actionlib actionlib_msgs xzrobot_ros_dependency)
+                   actionlib actionlib_msgs xzrobot_ros_dependency teb_local_planner)
 
 # ==================== 算法核心 (源码共享, 独立开发, 此处内联构建) ====================
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_navigation
@@ -32,6 +32,7 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_navigation
 # 行为状态机不在这里, 在算法核心 core::ActionTask。
 add_executable(rosiwit_navigation_ros1_node
     src/rosiwit_navigation_ros1_node.cpp
+    src/teb_local_controller.cpp
     src/movebase_protocol.cpp
     src/movebase_interface.cpp
     src/crash_handler.cpp)
@@ -62,6 +63,7 @@ set_target_properties(rosiwit_navigation_ros1_node PROPERTIES
     LINK_FLAGS "-rdynamic")
 target_link_libraries(rosiwit_navigation_ros1_node
     ${catkin_LIBRARIES}
+    teb_local_planner
     rosiwit_navigation)                # 核心库 (规划器/控制器/路径平滑/任务状态机)
 # movebase_interface.h 直接 include 了 xzrobot_ros_dependency 生成的头文件
 # (action: NaviCmdActionAction.h). 没有下面这行时, 并行构建 (-j) 不保证

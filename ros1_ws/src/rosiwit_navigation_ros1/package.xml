@@ -25,6 +25,7 @@
   <depend>actionlib</depend>
   <depend>actionlib_msgs</depend>
   <depend>xzrobot_ros_dependency</depend>
+  <depend>teb_local_planner</depend>
 
   <test_depend>gtest</test_depend>
 </package>
