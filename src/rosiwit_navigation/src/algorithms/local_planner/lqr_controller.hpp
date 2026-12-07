@@ -69,6 +69,10 @@ private:
   double control_dt_ = 0.10;
   double q_x_ = 5.0, q_y_ = 5.0, q_theta_ = 1.0;
   double r_v_ = 1.0, r_w_ = 1.0;
+  double tan_window_ = 0.15;      // 切线弧长窗口 (m)
+  double curv_window_ = 0.40;     // 曲率弧长窗口 (m)
+  double kappa_filter_ = 0.5;     // kappa 一阶低通 (1=关)
+  double path_smooth_window_ = 0.0;  // 路径预平滑窗口 (m, 0=关)
   double last_v_ = 0.0, last_w_ = 0.0;
   bool initialized_ = false;
   bool goal_reached_ = false;

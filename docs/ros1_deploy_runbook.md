@@ -519,3 +519,50 @@ sudo systemctl restart xzrobot
 
 彻底移回厂商/旧包：`sudo dpkg -r rosiwit-slam-ros1` 会把 `/opt/ros/melodic/lib/rosiwit_slam_ros1/` 和 share 里的包文件一起删掉，
 必须先有别的节点可用（vendor launch 备份是 `xz_3d_slam.launch.rosiwit_bak_20261020`），不要单独 `dpkg -r`。
+
+## 13. 2026-12-07：navi_cmd=3 多段执行 + LQR 贴线（14003AO3 已装）
+
+**问题**（见 §12 之后的排查）：5L 任务 path.json 有 3 段（延边 17.66 m / 内部 58.71 m / 收尾 3.93 m），
+旧节点只跟第 0 段就回 `result=1`，app 显示“任务完成”；速度被 `max_velocity_x=0.30` 收敛；
+LQR 横向/航向误差取 0.45 m 前视点、曲率用 ±4 点（按 5–6 cm 点距设计），现场路径 2.1 cm 点距，
+曲率/切线噪声变成车身左右摆（bag：`/cmd_vel` 角速度 3 s 峰峰值中位 0.19 rad/s；SLAM 位姿高频残差仅 5.7 mm）。
+
+**改动**（源码在仓库）：
+- `rosiwit_navigation_ros1_node.cpp`：`navi_cmd=3` 按厂商语义跑完 `path` 的所有段；
+  段间用现有全局规划器规划到下一段起点（目标朝向 = 下一段切线），拼成一条 FOLLOW_PATH；
+  只有最后一段完成才 `result=1`；`execution_path_segment_index` 为当前段；取消/失败清队列。
+  段起点的朝向/接头去重在 `src/follow_path_sequence.h`（纯逻辑，有单测）。
+- `lqr_controller`：横向/航向误差改最近点，切线/曲率改弧长窗口（`lqr_tangent_window_m=0.15`、
+  `lqr_curvature_window_m=0.40`），kappa 一阶低通 `lqr_kappa_filter=0.5`；可选
+  `lqr_path_smooth_window_m`（默认 0，内部弓字有折返先不开）。
+- `config/default.yaml`：`max_velocity_x 0.50`、`movebase_default_speed 0.50`；
+  **保留设备原有的** `controller_name: lqr`、`voxel_cloud_topic: /world_cloud`。
+
+**离线 A/B（5L seg0 仿真）**：0.3 m/s 航向 3s 峰峰值 10.4°→6.7°、横向 p95 16.7→6.3 cm；
+0.5 m/s 14.7°→7.4°、18.9→9.2 cm。0.8 m/s 未放开（航向 0.65 rad/s、直道 12 cm）。
+
+**构建/安装**（设备原生；`BUILD_SHARED_LIBS=ON`，要同时装 .so）：
+```bash
+cd ~/rosiwit_ws/ros1_ws && catkin_make --pkg rosiwit_navigation_ros1 -j2
+D=~/rosiwit_ws/ros1_ws/devel
+sudo install -m 775 -o xzrobot -g xzrobot $D/lib/rosiwit_navigation_ros1/rosiwit_navigation_ros1_node \
+  /opt/ros/melodic/lib/rosiwit_navigation_ros1/rosiwit_navigation_ros1_node.new
+sudo mv -f .../rosiwit_navigation_ros1_node.new .../rosiwit_navigation_ros1_node
+sudo install -m 775 -o xzrobot -g xzrobot $D/lib/librosiwit_navigation.so /opt/ros/melodic/lib/librosiwit_navigation.so.new
+sudo mv -f /opt/ros/melodic/lib/librosiwit_navigation.so.new /opt/ros/melodic/lib/librosiwit_navigation.so
+sudo install -m 644 -o xzrobot -g xzrobot ~/rosiwit_ws/ros1_ws/src/rosiwit_navigation_ros1/config/default.yaml \
+  /opt/ros/melodic/share/rosiwit_navigation_ros1/config/default.yaml
+source /opt/ros/melodic/setup.bash
+rosparam load /opt/ros/melodic/share/rosiwit_navigation_ros1/config/default.yaml /robot_move_base
+pkill -f 'rosiwit_navigation_ros1/rosiwit_navigation_ros1_node'   # roslaunch respawn=true, 2s
+```
+⚠ 只 kill 节点 respawn 时，roslaunch 不会重新执行 `<rosparam load>`；参数仍是 15:36 的旧值，
+必须先 `rosparam load`（或整机 `systemctl restart xzrobot`）。验证：
+`rosparam get /robot_move_base/max_velocity_x` = 0.50、`lqr_tangent_window_m` = 0.15；
+`strings 节点 | grep FAILED_SEGMENT_PLAN` 非空；SLAM 仍 LOCALIZED。
+
+**备份/回滚**：`~/slam_deploy/backup_1207_nav/`（旧节点、`librosiwit_navigation.so`、`installed_default.yaml`、`src_default.yaml`）。
+回滚：把这两个文件 `install ... .new && mv -f` 回去 + 恢复 `default.yaml` + `rosparam load` + kill 节点。
+
+**待验证（现场跑一条 5L 任务）**：三段全部执行、`result=1` 段号=2、用时约 3.5–4 min、
+无 nav ERROR/过载；bag 里 `/cmd_vel` 航向摆动和贴线误差按上面的指标复核。

@@ -74,6 +74,7 @@
 #include "movebase_protocol.h"
 #include "crash_handler.h"
 #include "movebase_interface.h"
+#include "follow_path_sequence.h"
 
 // 算法核心命名空间 (ROS2 薄层同样使用 rosiwit_navigation 前缀).
 using namespace rosiwit_navigation;
@@ -968,6 +969,13 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     cfg.lqr_q_theta = pnh_.param<double>("lqr_q_theta", cfg.lqr_q_theta);
     cfg.lqr_r_v = pnh_.param<double>("lqr_r_v", cfg.lqr_r_v);
     cfg.lqr_r_w = pnh_.param<double>("lqr_r_w", cfg.lqr_r_w);
+    cfg.lqr_tangent_window =
+      pnh_.param<double>("lqr_tangent_window_m", cfg.lqr_tangent_window);
+    cfg.lqr_curvature_window =
+      pnh_.param<double>("lqr_curvature_window_m", cfg.lqr_curvature_window);
+    cfg.lqr_kappa_filter = pnh_.param<double>("lqr_kappa_filter", cfg.lqr_kappa_filter);
+    cfg.lqr_path_smooth_window =
+      pnh_.param<double>("lqr_path_smooth_window_m", cfg.lqr_path_smooth_window);
     cfg.footprint_sample_spacing = footprint_sample_spacing_;
     cfg.path_resample_step = path_resample_step_;
     cfg.allow_reverse = allow_reverse;
@@ -2228,6 +2236,118 @@ private:
     return rev_out;
   }
 
+  // ---- navi_cmd=3 多段执行 ----
+  // path.json 的 "path" 是若干段 (延边 / 内部弓字 / 收尾). 厂商节点在一段结束后
+  // path_segment_index+1, 用 A* 连到下一段起点继续跟, 只有最后一段才 setSucceeded.
+  // 这里按同样语义执行; follow_segments_ 在 startActionFollowPath() 里填入.
+  static core::Path corePathFromPoses(const std::vector<core::Pose2D> & poses,
+                                      double v_nom)
+  {
+    core::Path p;
+    p.points.reserve(poses.size());
+    for (const auto & pose : poses) {
+      core::PathPoint pp;
+      pp.pose = pose;
+      pp.velocity_x = v_nom;
+      p.points.push_back(pp);
+    }
+    return p;
+  }
+
+  /// 把一段路径变成 FOLLOW_PATH 任务. apply_back_and_forth=true 时按
+  /// back_and_forth_enabled_/cusp_rotate_enabled_ 处理折返 (与旧行为一致).
+  void beginFollowPath(const core::Path & core_path_in, bool is_last_segment,
+                       bool apply_back_and_forth)
+  {
+    core::Path core_path = core_path_in;
+    if (core_path.points.size() < 2) {
+      ROS_ERROR("[movebase_iface] 跟踪路径点数不足 (%zu)", core_path.points.size());
+      failTask(movebase::RESULT_POSE_ERROR, "FAILED_POSE");
+      return;
+    }
+    if (apply_back_and_forth && (back_and_forth_enabled_ || cusp_rotate_enabled_)) {
+      std::vector<core::Pose2D> poses;
+      poses.reserve(core_path.points.size());
+      for (const auto & p : core_path.points) { poses.push_back(p.pose); }
+      std::vector<char> reverse_flags;
+      if (back_and_forth_enabled_) {
+        reverse_flags = buildBackAndForthPath(poses);
+      } else {
+        insertCuspRotationSegments(poses);
+      }
+      const double v_nom = std::max(0.05, max_velocity_x_);
+      core_path.points.clear();
+      core_path.points.reserve(poses.size());
+      for (size_t i = 0; i < poses.size(); ++i) {
+        core::PathPoint pp;
+        pp.pose = poses[i];
+        const bool rev = i < reverse_flags.size() && reverse_flags[i] != 0;
+        pp.velocity_x = rev ? -v_nom : v_nom;
+        core_path.points.push_back(pp);
+      }
+      if (core_path.points.size() < 2) {
+        failTask(movebase::RESULT_POSE_ERROR, "FAILED_POSE");
+        return;
+      }
+    }
+
+    nav_msgs::Path ros_path;
+    ros_path.header.frame_id = map_frame_;
+    ros_path.header.stamp = ros::Time::now();
+    for (const auto & pp : core_path.points) {
+      geometry_msgs::PoseStamped stamped;
+      stamped.header = ros_path.header;
+      stamped.pose.position.x = pp.pose.x;
+      stamped.pose.position.y = pp.pose.y;
+      stamped.pose.orientation = quatFromYaw(pp.pose.theta);
+      ros_path.poses.push_back(stamped);
+    }
+    // 换路径必须同时刷新 ROS 与 core 两份 (见 2026-11-03 20:34:45 的旧路径坑).
+    current_path_ = ros_path;
+    current_core_path_ = core_path;
+
+    // 反馈里的段号: 当前正在跑的段 (多段时逐段 +1).
+    action_goal_.path_segment_index = static_cast<long>(follow_segment_index_);
+
+    core::ActionTaskCommand task_command;
+    task_command.kind = core::ActionKind::FOLLOW_PATH;
+    // 中间段不做末端原地对齐: 下一段通常从另一个方向开始, 在这里转过去毫无意义;
+    // 最后一段沿用 path_final_rotate_.
+    task_command.final_rotate = is_last_segment ? path_final_rotate_ : false;
+    task_command.final_yaw = core_path.points.back().pose.theta;
+    if (!action_task_.start(task_command, toCorePose(current_pose_),
+                            ros::Time::now().toSec())) {
+      failTask(movebase::RESULT_PLAN_FAILED, "FAILED_PLAN");
+      return;
+    }
+
+    if (controller_strategy_) {
+      std::lock_guard<std::mutex> cl(controller_mu_);
+      controller_strategy_->setPath(current_core_path_);
+    }
+    global_path_pub_.publish(current_path_);
+
+    planning_active_ = false;
+    is_navigating_ = true;
+    is_paused_ = false;
+    m_need_initial_rotate_ = false;
+    ROS_INFO("[movebase_iface] 开始跟踪路径: 段 %zu/%zu, %zu 点, %.2f m%s",
+             follow_segment_index_ +
+                 static_cast<size_t>(follow_segments_.empty() ? 0 : 1),
+             follow_segments_.empty() ? 1 : follow_segments_.size(),
+             current_path_.poses.size(),
+             movebase::pathLength(posesOf(core_path)),
+             is_last_segment ? " (最后一段)" : "");
+  }
+
+  static std::vector<core::Pose2D> posesOf(const core::Path & path)
+  {
+    std::vector<core::Pose2D> out;
+    out.reserve(path.points.size());
+    for (const auto & p : path.points) { out.push_back(p.pose); }
+    return out;
+  }
+
   void startActionFollowPath()
   {
     // 沿清洁路径用 path_controller_name (LQR): 贴线精度高, 支持倒车段.
@@ -2237,7 +2357,6 @@ private:
       return;
     }
 
-    std::vector<core::Pose2D> path = action_cmd_.path;
     if (action_cmd_.use_file) {
       std::vector<std::vector<core::Pose2D>> segments;
       std::string error;
@@ -2250,84 +2369,140 @@ private:
         failTask(movebase::RESULT_FILE_ERROR, "FAILED_FILE");
         return;
       }
-      const size_t seg = std::min<size_t>(
-        static_cast<size_t>(action_cmd_.path_segment_index), segments.size() - 1);
-      path = movebase::slicePath(segments[seg], action_cmd_.path_index);
+      follow_segments_ = segments;
+      const size_t start = std::min<size_t>(
+        static_cast<size_t>(std::max<long>(0, action_cmd_.path_segment_index)),
+        segments.size() - 1);
+      follow_segment_index_ = start;
+      // path_index 只作用于起始段 (厂商语义), 切片后回写这一段.
+      follow_segments_[start] = movebase::slicePath(
+        follow_segments_[start], std::max<long>(0, action_cmd_.path_index));
+      if (follow_segments_[start].size() < 2) {
+        failTask(movebase::RESULT_POSE_ERROR, "FAILED_POSE");
+        return;
+      }
+      beginFollowPath(corePathFromPoses(follow_segments_[start],
+                                        std::max(0.05, max_velocity_x_)),
+                      follow_segment_index_ + 1 >= follow_segments_.size(),
+                      /*apply_back_and_forth=*/true);
+      return;
     }
-    if (path.size() < 2) {
-      ROS_ERROR("[movebase_iface] 跟踪路径点数不足 (%zu)", path.size());
+
+    follow_segments_.clear();
+    follow_segment_index_ = 0;
+    beginFollowPath(corePathFromPoses(action_cmd_.path, std::max(0.05, max_velocity_x_)),
+                    /*is_last_segment=*/true, /*apply_back_and_forth=*/true);
+  }
+
+  /// 起一个到"下一段起点"的异步规划 (连接段). 用 hybrid/A* 规划到下一段
+  /// 起点的位姿, 目标朝向 = 下一段起始切线 (pending_has_start_override_ 用来
+  /// 关掉 plan_goal_yaw_from_bearing_ 的覆盖).
+  void startSegmentConnectionPlan()
+  {
+    if (!task_active_) { return; }
+    if (follow_segment_index_ >= follow_segments_.size()) { return; }
+    const std::vector<core::Pose2D> & seg = follow_segments_[follow_segment_index_];
+    if (seg.size() < 2) {
       failTask(movebase::RESULT_POSE_ERROR, "FAILED_POSE");
       return;
     }
-    // 折返处理: 默认"原路倒车" (物理可行); cusp_rotate 是旧的原地掉头方案, 默认关.
+    // 先停车 (硬停), 同时清掉旧的 pending/在途规划; 不动 follow_segments_.
+    ensureController(path_controller_name_);
+    stopNavigation();
+
+    const core::Pose2D start = toCorePose(current_pose_);
+    const core::Pose2D & p0 = seg.front();
+    const double goal_yaw = movebase::segmentStartYaw(seg);
+    geometry_msgs::PoseStamped goal;
+    goal.header.frame_id = map_frame_;
+    goal.header.stamp = ros::Time::now();
+    goal.pose.position.x = p0.x;
+    goal.pose.position.y = p0.y;
+    goal.pose.orientation = quatFromYaw(goal_yaw);
+
+    pending_goal_ = goal;
+    pending_has_start_override_ = true;   // 关掉 bearing 覆盖, 保住目标朝向
+    pending_start_override_ = start;
+    pending_allow_initial_rotate_ = false;
+    segment_connection_active_ = true;
+    segment_connection_relaunch_ = false;
+    segment_connection_retries_ = 0;
+    plan_start_time_ = ros::Time::now().toSec();
+    ++plan_generation_;
+    planning_active_ = true;
+    ROS_INFO("[movebase_iface] 段 %zu 完成 -> 规划到下一段起点 (%.2f, %.2f, yaw=%.1fdeg)",
+             follow_segment_index_ + 1, p0.x, p0.y, goal_yaw * 57.2957795);
+    if (async_plan_future_.valid()) {
+      // 旧规划还在跑: 取消, 让 pollPlanning 丢掉旧结果后重发 (与 startPlanning 一致).
+      segment_connection_relaunch_ = true;
+      async_planner_->cancel();
+    } else {
+      launchPlan();
+    }
+  }
+
+  /// 连接规划结果: [连接路径] + [下一段], 作为一条 FOLLOW_PATH 交给 LQR.
+  void applySegmentConnection(const core::Path & route)
+  {
+    if (follow_segment_index_ >= follow_segments_.size()) { return; }
+    std::vector<core::Pose2D> seg_poses = follow_segments_[follow_segment_index_];
     std::vector<char> reverse_flags;
     if (back_and_forth_enabled_) {
-      reverse_flags = buildBackAndForthPath(path);
+      reverse_flags = buildBackAndForthPath(seg_poses);
     } else if (cusp_rotate_enabled_) {
-      insertCuspRotationSegments(path);
+      insertCuspRotationSegments(seg_poses);
     }
-
-    nav_msgs::Path ros_path;
-    ros_path.header.frame_id = map_frame_;
-    ros_path.header.stamp = ros::Time::now();
-    for (const auto & pose : path) {
-      geometry_msgs::PoseStamped stamped;
-      stamped.header = ros_path.header;
-      stamped.pose.position.x = pose.x;
-      stamped.pose.position.y = pose.y;
-      stamped.pose.orientation = quatFromYaw(pose.theta);
-      ros_path.poses.push_back(stamped);
+    const double v_nom = std::max(0.05, max_velocity_x_);
+    core::Path seg_path;
+    seg_path.points.reserve(seg_poses.size());
+    for (size_t i = 0; i < seg_poses.size(); ++i) {
+      core::PathPoint pp;
+      pp.pose = seg_poses[i];
+      const bool rev = i < reverse_flags.size() && reverse_flags[i] != 0;
+      pp.velocity_x = rev ? -v_nom : v_nom;
+      seg_path.points.push_back(pp);
     }
-    // 换路径必须同时刷新 ROS 与 core 两份。以前这里写的是
-    //   current_core_path_ = toCorePath(current_path_);
-    // 而 current_path_ 还是上一条 NAVIGATE 的旧路径（终点=当前位置）：
-    // 控制器收到旧路径后 isGoalReached() 立刻为真 -> navi_cmd=3 一步都不跟、
-    // 直接报 "goal reached"（实测 2026-11-03 20:34:45）。
-    current_path_ = ros_path;
-    // 用**带方向**的核心路径 (velocity_x<0 = 倒车段): 不能走 toCorePath(ROS Path),
-    // ROS Path 没有速度方向字段, 会把倒车段全变成前进 (机器人车头朝向反了).
-    {
-      core::Path core_path;
-      core_path.points.reserve(path.size());
-      const double v_nom = std::max(0.05, max_velocity_x_);
-      for (size_t i = 0; i < path.size(); ++i) {
-        core::PathPoint pp;
-        pp.pose = path[i];
-        const bool rev = i < reverse_flags.size() && reverse_flags[i] != 0;
-        pp.velocity_x = rev ? -v_nom : v_nom;
-        core_path.points.push_back(pp);
-      }
-      current_core_path_ = core_path;
-    }
-
-    core::ActionTaskCommand task_command;
-    task_command.kind = core::ActionKind::FOLLOW_PATH;
-    // 走完路径后的朝向: 以前完全没设 final_yaw, 到点就用"当时车头"收尾
-    // (实测 2026-10-31: 路径跟随后 yaw 与终点朝向差 125°, 任务却报 SUCCEEDED)。
-    task_command.final_rotate = path_final_rotate_;
-    task_command.final_yaw = path.back().theta;
-    if (!action_task_.start(task_command, toCorePose(current_pose_),
-                            ros::Time::now().toSec())) {
-      failTask(movebase::RESULT_PLAN_FAILED, "FAILED_PLAN");
+    if (seg_path.points.size() < 2) {
+      failTask(movebase::RESULT_POSE_ERROR, "FAILED_POSE");
       return;
     }
 
-    if (controller_strategy_) {
-      std::lock_guard<std::mutex> cl(controller_mu_);
-      if (!current_core_path_.points.empty()) {
-        controller_strategy_->setPath(current_core_path_);
-      } else {
-        controller_strategy_->setPath(toCorePath(current_path_));
-      }
-    }
-    global_path_pub_.publish(current_path_);
+    core::Path combined = movebase::composePathConnection(route, seg_path);
+    ROS_INFO("[movebase_iface] 连接段 %zu 点 + 段 %zu (%zu 点), 合计 %.2f m",
+             route.points.size(), follow_segment_index_ + 1,
+             seg_path.points.size(),
+             movebase::pathLength(posesOf(combined)));
+    beginFollowPath(combined,
+                    follow_segment_index_ + 1 >= follow_segments_.size(),
+                    /*apply_back_and_forth=*/false);
+  }
 
-    planning_active_ = false;
-    is_navigating_ = true;
-    is_paused_ = false;
-    m_need_initial_rotate_ = false;
-    ROS_INFO("[movebase_iface] 开始跟踪路径: %zu 点, %.2f m",
-             current_path_.poses.size(), movebase::pathLength(path));
+  /// 当前段完成时调用: 还有下一段就连接/续跟, 否则交回 finishTask.
+  bool startNextFollowSegment()
+  {
+    if (follow_segments_.empty()) { return false; }
+    if (follow_segment_index_ + 1 >= follow_segments_.size()) { return false; }
+    ++follow_segment_index_;
+    const std::vector<core::Pose2D> & seg = follow_segments_[follow_segment_index_];
+    if (seg.size() < 2) {
+      failTask(movebase::RESULT_POSE_ERROR, "FAILED_POSE");
+      return true;
+    }
+    const double dx = seg.front().x - current_pose_.pose.position.x;
+    const double dy = seg.front().y - current_pose_.pose.position.y;
+    const double dist = std::hypot(dx, dy);
+    if (dist <= std::max(goal_tolerance_xy_, 0.10)) {
+      // 下一段起点就在跟前 (闭环/首尾相接): 直接续跟, 不规划.
+      ROS_INFO("[movebase_iface] 段 %zu 起点就在 %.2fm 内 -> 直接续跟",
+               follow_segment_index_ + 1, dist);
+      beginFollowPath(corePathFromPoses(seg, std::max(0.05, max_velocity_x_)),
+                      follow_segment_index_ + 1 >= follow_segments_.size(),
+                      /*apply_back_and_forth=*/true);
+      return true;
+    }
+    segment_connection_retries_ = 0;
+    startSegmentConnectionPlan();
+    return true;
   }
 
   void startActionRotate()
@@ -2383,6 +2558,12 @@ private:
     action_goal_ = movebase::Goal();
     action_cmd_ = movebase::Decoded();
     action_traveled_.clear();
+    // 多段路径: 任务结束/取消时释放 (中间段切换不走 clearActionState, 不会误清).
+    follow_segments_.clear();
+    follow_segment_index_ = 0;
+    segment_connection_active_ = false;
+    segment_connection_relaunch_ = false;
+    segment_connection_retries_ = 0;
     resetRecovery();
     recovery_attempts_ = 0;
     if (controller_strategy_) {
@@ -4098,10 +4279,38 @@ private:
     // 结果属于旧目标: 丢弃。只有"仍在导航且有新目标"时才对最新目标重启规划,
     // 否则 /nav_stop 之后的旧结果会把车重新开出去 (见 stopNavigation 注释)。
     if (active_plan_generation_ != plan_generation_) {
-      if (is_navigating_ && !pending_goal_.header.frame_id.empty()) {
+      if (segment_connection_active_ && segment_connection_relaunch_) {
+        // 连接规划是"取消旧 future 后要重发": 丢掉旧结果, 起新的一代.
+        segment_connection_relaunch_ = false;
+        planning_active_ = true;
+        launchPlan();
+      } else if (segment_connection_active_) {
+        // 连接规划还没落地就被作废 (切图/取消/位姿跳变): 段队列已经没有意义.
+        segment_connection_active_ = false;
+        if (task_active_) { failTask(movebase::RESULT_POSE_ERROR, "FAILED_SEGMENT_PLAN"); }
+      } else if (is_navigating_ && !pending_goal_.header.frame_id.empty()) {
         planning_active_ = true;
         launchPlan();
       }
+      return;
+    }
+
+    // 段间连接: 结果不是 NAVIGATE 的路径, 而是"到下一段起点"的连接段.
+    if (segment_connection_active_) {
+      if (!result.is_ok()) {
+        ROS_ERROR("[movebase_iface] 段间连接规划失败: %s", result.error_message().c_str());
+        if (segment_connection_retries_ < 1) {
+          ++segment_connection_retries_;
+          startSegmentConnectionPlan();
+        } else {
+          segment_connection_active_ = false;
+          failTask(movebase::RESULT_PLAN_FAILED, "FAILED_SEGMENT_PLAN");
+        }
+        return;
+      }
+      segment_connection_active_ = false;
+      segment_connection_relaunch_ = false;
+      applySegmentConnection(result.value());
       return;
     }
 
@@ -5207,6 +5416,12 @@ private:
   {
     ROS_WARN("[nav] pose jump (%s, seq=%u): invalidate plan, stop and replan",
              why.c_str(), seq);
+    // 段间连接正在规划时切图/重定位: 旧坐标系下的连接段没有意义, 直接结束任务,
+    // 不能让 action 挂着一个永远不回来的规划 (is_navigating_=false, 看门狗也不动).
+    if (segment_connection_active_) {
+      segment_connection_active_ = false;
+      if (task_active_) { failTask(movebase::RESULT_POSE_ERROR, "FAILED_POSE_JUMP"); }
+    }
     // 1) 作废在途异步规划: 否则旧坐标系下的结果会被 applyPlanningResult 装回来
     if (planning_active_ || async_plan_future_.valid()) {
       planning_active_ = false;
@@ -5501,6 +5716,11 @@ private:
         xy_reached, controller_progress);
 
       if (task_status == core::ActionTaskStatus::SUCCEEDED) {
+        // 多段路径: 这一段完成但后面还有段 -> 连接/续跟, 先不要结束 action.
+        if (action_task_.kind() == core::ActionKind::FOLLOW_PATH &&
+            startNextFollowSegment()) {
+          return;
+        }
         // 打印末端航向与目标航向, 以后"到点朝向不对"能直接从日志看出来。
         const double cur_yaw = yawFromQuat(current_pose_.pose.orientation);
         const double goal_yaw = yawFromQuat(goal_pose_.pose.orientation);
@@ -6462,6 +6682,13 @@ private:
   movebase::Decoded action_cmd_;
   double action_speed_ = 0.0;
   std::vector<geometry_msgs::PoseStamped> action_traveled_;
+  // navi_cmd=3 多段执行: path.json 的 "path" 数组 + 当前段号 (从 goal 的
+  // path_segment_index 开始). 只在 action 任务内有效.
+  std::vector<std::vector<core::Pose2D>> follow_segments_;
+  size_t follow_segment_index_ = 0;
+  bool segment_connection_active_ = false;  // 正在规划"到下一段起点"的连接路径
+  bool segment_connection_relaunch_ = false;  // 取消旧 future 后要立刻重发连接规划
+  int segment_connection_retries_ = 0;
   bool pending_has_start_override_ = false;
   bool last_cmd_input_zero_ = false;      // 上一条"输入"命令是否为零
   bool last_safety_hard_stop_ = false;    // 上一条命令是否被安全层硬停

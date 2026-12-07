@@ -159,6 +159,11 @@ struct ControllerConfig
   double lqr_q_theta = 1.0;  // heading error weight
   double lqr_r_v = 1.0;      // linear velocity control weight
   double lqr_r_w = 1.0;      // angular velocity control weight
+  // 参考几何的弧长窗口 (m): 与路径点距无关, 2cm 和 5cm 点距行为一致.
+  double lqr_tangent_window = 0.15;    // 切线: 前后各 0.15 m
+  double lqr_curvature_window = 0.40;  // 曲率 (Menger): 前后各 0.40 m
+  double lqr_kappa_filter = 0.5;       // kappa 一阶低通系数, 1=关
+  double lqr_path_smooth_window = 0.0; // 路径预平滑 (m), 0=关
   /// 控制周期 (s): 模型型控制器 (LQR) 的离散 dt, 由 controller_frequency 决定.
   /// 不要再在控制器里硬编码 0.1 —— 改频率会让增益和实际周期不匹配.
   double control_dt = 0.1;

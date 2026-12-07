@@ -100,20 +100,59 @@ bool LqrController::initialize(const core::ControllerConfig& config) {
   q_theta_ = config.lqr_q_theta > 0 ? config.lqr_q_theta : 1.0;
   r_v_ = config.lqr_r_v > 0 ? config.lqr_r_v : 1.0;
   r_w_ = config.lqr_r_w > 0 ? config.lqr_r_w : 1.0;
+  tan_window_ = config.lqr_tangent_window > 0 ? config.lqr_tangent_window : 0.15;
+  curv_window_ = config.lqr_curvature_window > 0 ? config.lqr_curvature_window : 0.40;
+  kappa_filter_ = config.lqr_kappa_filter > 0 ? config.lqr_kappa_filter : 1.0;
+  kappa_filter_ = std::min(1.0, kappa_filter_);
+  path_smooth_window_ = std::max(0.0, config.lqr_path_smooth_window);
   // dt 由 controller_frequency 决定 (节点注入), 不再硬编码 0.1
   control_dt_ = config.control_dt > 1e-4 ? config.control_dt : 0.1;
   footprint_ = config.footprint;
   footprint_samples_ = core::sampleFootprint(footprint_, config.footprint_sample_spacing);
   initialized_ = true;
   LOG_INFO(logger_, "LQR initialized: vmax=%.2f wmax=%.2f dt=%.3f lookahead %.2f..%.2f "
-           "Q(%.1f,%.1f,%.1f) R(%.1f,%.1f) footprint=%zu samples=%zu",
+           "Q(%.1f,%.1f,%.1f) R(%.1f,%.1f) footprint=%zu samples=%zu "
+           "tangent=%.2fm curv=%.2fm kappa_lp=%.2f smooth=%.2fm",
            max_vx_, max_vw_, control_dt_, min_lookahead_, max_lookahead_,
-           q_x_, q_y_, q_theta_, r_v_, r_w_, footprint_.size(), footprint_samples_.size());
+           q_x_, q_y_, q_theta_, r_v_, r_w_, footprint_.size(), footprint_samples_.size(),
+           tan_window_, curv_window_, kappa_filter_, path_smooth_window_);
   return true;
 }
 
 void LqrController::setPath(const core::Path& path) {
   path_ = path;
+  // 可选: 参考路径空间平滑 (x/y 弧长窗口滑动平均), 只去栅格/轮廓提取留下的小锯齿,
+  // 不改变 0.1 m 以上的几何. 默认关 (cfg.lqr_path_smooth_window=0).
+  if (path_smooth_window_ > 0.0 && path_.points.size() >= 3) {
+    const size_t n = path_.points.size();
+    std::vector<core::PathPoint> sm(n);
+    std::vector<double> cum(n, 0.0);
+    for (size_t i = 1; i < n; ++i) {
+      cum[i] = cum[i - 1] + std::hypot(path_.points[i].pose.x - path_.points[i - 1].pose.x,
+                                       path_.points[i].pose.y - path_.points[i - 1].pose.y);
+    }
+    const double half = 0.5 * path_smooth_window_;
+    size_t a = 0, b = 0;
+    for (size_t i = 0; i < n; ++i) {
+      while (a < i && cum[i] - cum[a] > half) { ++a; }
+      while (b + 1 < n && cum[b + 1] - cum[i] <= half) { ++b; }
+      double sx = 0.0, sy = 0.0;
+      for (size_t j = a; j <= b; ++j) { sx += path_.points[j].pose.x; sy += path_.points[j].pose.y; }
+      sm[i].pose.x = sx / static_cast<double>(b - a + 1);
+      sm[i].pose.y = sy / static_cast<double>(b - a + 1);
+      sm[i].pose.theta = path_.points[i].pose.theta;
+      sm[i].velocity_x = path_.points[i].velocity_x;
+    }
+    // 重算切线作为朝向, 保留原来的前进/倒车标记
+    for (size_t i = 0; i < n; ++i) {
+      const size_t i0 = i > 0 ? i - 1 : 0;
+      const size_t i1 = (i + 1 < n) ? i + 1 : i;
+      const double dx = sm[i1].pose.x - sm[i0].pose.x;
+      const double dy = sm[i1].pose.y - sm[i0].pose.y;
+      if (std::hypot(dx, dy) > 1e-6) { sm[i].pose.theta = std::atan2(dy, dx); }
+    }
+    path_.points = sm;
+  }
   idx_ = 0;
   goal_reached_ = false;
   reverse_ = false;
@@ -121,6 +160,7 @@ void LqrController::setPath(const core::Path& path) {
   // max_accel*dt 卡住 (从旧速度慢慢爬), 起步发肉.
   last_v_ = 0.0;
   last_w_ = 0.0;
+  last_kappa_ = 0.0;
 }
 
 void LqrController::setLocalCostmap(const core::CostmapGrid& costmap) {
@@ -196,15 +236,23 @@ size_t LqrController::lookaheadIndex(size_t from, double dist) const {
 double LqrController::pathTangent(size_t i) const {
   const size_t n = path_.points.size();
   if (n < 2) return 0.0;
-  size_t a = i > 0 ? i - 1 : 0;
-  size_t b = std::min(n - 1, i + 1);
-  if (a == b) {
-    const auto & pa = path_.points[a].pose;
-    const auto & pb = path_.points[b].pose;
-    const double dx = pb.x - pa.x, dy = pb.y - pa.y;
-    if (std::hypot(dx, dy) > 1e-6) return std::atan2(dy, dx);
-    return pa.theta;
+  // 弧长窗口: 前后各 tan_window_ 米. 以前取相邻 1 点, 在 2cm 点距的稠密路径上
+  // 切线噪声 ~atan(3mm/40mm)=4°, 会直接变成航向参考的抖动.
+  size_t a = i;
+  size_t b = i;
+  double acc = 0.0;
+  while (a > 0 && acc < tan_window_) {
+    acc += std::hypot(path_.points[a].pose.x - path_.points[a - 1].pose.x,
+                      path_.points[a].pose.y - path_.points[a - 1].pose.y);
+    --a;
   }
+  acc = 0.0;
+  while (b + 1 < n && acc < tan_window_) {
+    acc += std::hypot(path_.points[b + 1].pose.x - path_.points[b].pose.x,
+                      path_.points[b + 1].pose.y - path_.points[b].pose.y);
+    ++b;
+  }
+  if (a == b) { b = std::min(n - 1, b + 1); a = b > 0 ? b - 1 : 0; }
   const auto & pa = path_.points[a].pose;
   const auto & pb = path_.points[b].pose;
   const double dx = pb.x - pa.x, dy = pb.y - pa.y;
@@ -214,10 +262,22 @@ double LqrController::pathTangent(size_t i) const {
 
 double LqrController::pathCurvature(size_t i) const {
   const size_t n = path_.points.size();
-  if (n < 9) return 0.0;
-  const size_t a = i > 4 ? i - 4 : 0;
-  const size_t b = i;
-  const size_t c = std::min(n - 1, i + 4);
+  if (n < 5) return 0.0;
+  // 弧长窗口: 前后各 curv_window_ 米. 原来的 ±4 点按 5~6cm 点距设计 (约 0.5m),
+  // 在 2cm 点距的路径上只有 0.17m, 曲率会被点列量化噪声放大, 前馈角速度跟着抖.
+  size_t a = i, b = i, c = i;
+  double acc = 0.0;
+  while (a > 0 && acc < curv_window_) {
+    acc += std::hypot(path_.points[a].pose.x - path_.points[a - 1].pose.x,
+                      path_.points[a].pose.y - path_.points[a - 1].pose.y);
+    --a;
+  }
+  acc = 0.0;
+  while (c + 1 < n && acc < curv_window_) {
+    acc += std::hypot(path_.points[c + 1].pose.x - path_.points[c].pose.x,
+                      path_.points[c + 1].pose.y - path_.points[c].pose.y);
+    ++c;
+  }
   const auto & pa = path_.points[a].pose;
   const auto & pb = path_.points[b].pose;
   const auto & pc = path_.points[c].pose;
@@ -236,23 +296,23 @@ core::VelocityCommand LqrController::computeVelocityCommand(
   // 1) 路径投影 (只在前向窗口内, 防止往返路径跳到回程)
   idx_ = std::max(idx_, findNearest(pose));
 
-  // 2) 前视点 + 参考曲率
+  // 2) 前视点只用来取曲率前馈 (preview); 误差用最近点 (标准 LQR 路径误差模型).
   const double v_now = std::fabs(vel.linear_x);
   double L = std::min(max_lookahead_,
                       std::max(min_lookahead_, v_now * lookahead_time_));
   const size_t la = lookaheadIndex(idx_, L);
-  const core::Pose2D ref = path_.points[la].pose;
-  const double tangent = pathTangent(la);
-  // 曲率用 ±4 点拟合 (0.05~0.06m 间距 -> ~0.5m 跨度): ±2 点只有 0.1m,
-  // 地图栅格抖动会让 kappa 尖峰, 直接变成角速度噪声. 并限幅到 |k|<=2
-  // (最小半径 0.5m), 否则掉头处 kappa≈10 会把前馈打满.
   double kappa = pathCurvature(la);
   kappa = std::max(-2.0, std::min(2.0, kappa));
+  if (kappa_filter_ < 1.0) {
+    kappa = kappa_filter_ * kappa + (1.0 - kappa_filter_) * last_kappa_;
+  }
   last_kappa_ = kappa;
 
   // 3) 方向: 节点把"原路返回"的段标成 velocity_x < 0 (折返改倒车).
   //    倒车时车头保持原朝向 = 切线 + π, 所以参考航向要加 π.
   reverse_ = path_.points[idx_].velocity_x < -0.1;
+  const core::Pose2D ref = path_.points[idx_].pose;
+  const double tangent = pathTangent(idx_);
   const double ref_yaw = reverse_ ? normAngle(tangent + M_PI) : tangent;
 
   // 4) 误差状态: 只取【横向 + 航向】. 沿路径方向的分量就是前视距离 L,

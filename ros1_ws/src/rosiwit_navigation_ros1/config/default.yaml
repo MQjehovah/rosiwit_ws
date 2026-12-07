@@ -14,7 +14,10 @@
 # docs/superpowers/specs/2026-10-21-ros1-movebase-interface-compat-design.md §9。
 # ============================================================
 # 速度限制 (实车 max_speed=0.8, speed_lim_w=0.5)
-max_velocity_x: 0.30
+# 2026-12-07 14003AO3: 0.30 -> 0.50. 离线 A/B: 0.5 时贴线/航向仍可控
+# (整圈横向 p95 9cm, 航向 3s 峰峰值 7.4°); 0.8 时航向摆动 0.65rad/s、
+# 直道误差 12cm, 需要更强的轨迹优化, 暂不放开.
+max_velocity_x: 0.50
 min_velocity_x: 0.0
 max_velocity_theta: 0.5
 
@@ -265,7 +268,7 @@ movebase_compat_enabled: true
 cmd_vel_topic: "/cmd_vel"
 movebase_cmd_vel_topic: "/movebase_cmd_vel"
 movebase_robot_footprint: [-0.262, -0.338, 0.644, -0.338, 0.644, 0.338, -0.262, 0.338]
-movebase_default_speed: 0.8
+movebase_default_speed: 0.5
 movebase_back_speed: 0.1
 movebase_rotate_speed: 0.5
 movebase_stuck_timeout: 60.0
@@ -312,3 +315,9 @@ lqr_q_y: 5.0
 lqr_q_theta: 1.0
 lqr_r_v: 1.0
 lqr_r_w: 1.0
+# 参考几何的弧长窗口 (m): 与路径点距无关 (现场 path.json 点距 2.1cm,
+# 旧版 ±4 点只有 0.17m, 曲率/切线会被点列量化噪声放大 -> 车身左右摆).
+lqr_tangent_window_m: 0.15
+lqr_curvature_window_m: 0.40
+lqr_kappa_filter: 0.5      # kappa 一阶低通, 1=关
+lqr_path_smooth_window_m: 0.0  # 路径预平滑; 内部弓字有折返, 默认关
