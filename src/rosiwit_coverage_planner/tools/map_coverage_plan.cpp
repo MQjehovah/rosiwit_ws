@@ -1,12 +1,24 @@
 // ============================================================================
 // map_coverage_plan — 从 ROS 栅格地图 (PGM) 自动提取可通行区域并做全覆盖规划
 //
-// 流程:
+// 流程 (默认 rows = 房间分割 + 整房间弓字):
 //   1. PGM -> 自由空间 (>=250), 形态学开运算去掉激光细射线伪自由
 //   2. 连通域, 取面积最大的若干块 (默认 1 块)
-//   3. 按机器人半宽腐蚀 -> 车心可达区域, 提取外轮廓 + 内部孔洞
-//   4. PolygonCoveragePlanner 生成覆盖路径 (sweep_width 行距)
+//   3. 按机器人半宽腐蚀 -> 车心可达区域
+//   4a. rows: 按门洞分割房间, 每个房间单一方向弓字, 房间最近邻连接
+//   4b. poly: 提取外轮廓 + 内部孔洞, 走 PolygonCoveragePlanner (单元分解)
 //   5. 输出 CSV + 叠加图 + 覆盖率/长度/转弯统计
+//
+// 环境变量:
+//   MAPCOV_METHOD=rows|poly        规划方法 (默认 rows)
+//   MAPCOV_ROOM_SPLIT=0.25         门洞分割腐蚀半径 m (rows)
+//   MAPCOV_EPS=0.15                轮廓简化 m (poly)
+//   MAPCOV_MIN_HOLE=0.3            忽略孔洞面积 m2 (poly)
+//   MAPCOV_MIN_PIECE=2.0           子块最小面积 m2 (poly)
+//   MAPCOV_HEADLAND=0              边带圈数 (poly)
+//   MAPCOV_UNKNOWN_CLEAR=0         未知区外扩裁剪 m (0=关闭)
+//   MAPCOV_AUTO_ANGLE=1            自动扫掠角 (poly)
+//   MAPCOV_STRICT_INSIDE=1         严格越界判定 (poly)
 //
 // 用法:
 //   map_coverage_plan <map.pgm> <out_prefix>
@@ -29,6 +41,7 @@
 #include <vector>
 
 #include "coverage_planner/polygon_coverage_planner.hpp"
+#include "rows_coverage.hpp"
 
 using coverage_planner::PolygonCoverageConfig;
 using coverage_planner::PolygonCoveragePlanner;
@@ -102,6 +115,9 @@ int main(int argc, char ** argv) {
   const double originX = argc > 9 ? std::atof(argv[9]) : -10.7551;
   const double originY = argc > 10 ? std::atof(argv[10]) : -15.629;
   const double res = argc > 11 ? std::atof(argv[11]) : 0.05;
+  const std::string method =
+    std::getenv("MAPCOV_METHOD") ? std::getenv("MAPCOV_METHOD") : "rows";
+  const bool rowsMode = (method == "rows");
 
   Pgm map;
   if (!loadPgm(mapPath, map)) { std::cerr << "load pgm failed: " << mapPath << "\n"; return 2; }
@@ -200,6 +216,7 @@ int main(int argc, char ** argv) {
 
   double totalLen = 0.0;
   long totalTurns = 0, totalUturns = 0, totalArcs = 0, totalSwaths = 0;
+  int totalRooms = 0;
   double totalCoveredArea = 0.0;
   int pieceId = 0;
 
@@ -209,6 +226,81 @@ int main(int argc, char ** argv) {
     cv::Mat reach;
     cv::erode(compMask, reach, kErode);
     reachAll.setTo(255, reach);
+
+    if (rowsMode) {
+      mapcov_rows::RowStats rs;
+      int roomCount = 0;
+      const double splitR =
+        std::getenv("MAPCOV_ROOM_SPLIT") ? std::atof(std::getenv("MAPCOV_ROOM_SPLIT")) : 0.30;
+      std::vector<coverage_planner::Pose2D> poses =
+        mapcov_rows::planRoomsRows(reach, sweep, res, map.height, originX, originY,
+                                   splitR, &rs, &roomCount);
+      if (poses.empty()) {
+        std::printf("region #%d: rows planner empty\n", ri + 1);
+        continue;
+      }
+      ++pieceId;
+      const cv::Scalar col = colors[pieceId % 6];
+      std::vector<cv::Point> polyline;
+      for (const auto & q : poses) {
+        const int cx = (int)std::lround((q.x - originX) / res);
+        const int cy = map.height - 1 - (int)std::lround((q.y - originY) / res);
+        polyline.push_back(cv::Point(cx, cy));
+        allPoses.push_back(q);
+        regionOfPose.push_back(pieceId);
+      }
+      for (size_t i = 1; i < polyline.size(); ++i) {
+        if (polyline[i] == polyline[i - 1]) continue;
+        cv::line(overlay, polyline[i - 1], polyline[i], col, 2, cv::LINE_AA);
+        cv::line(covered, polyline[i - 1], polyline[i], cv::Scalar(255),
+                 std::max(1, (int)std::lround(sweep / res)), cv::LINE_8);
+      }
+      if (!polyline.empty()) {
+        cv::circle(overlay, polyline.front(), 6, cv::Scalar(255, 0, 0), -1);
+      }
+      const double len = polyLength(poses);
+      const int turns = mapcov_rows::countSharpTurns(poses);
+      totalLen += len;
+      totalTurns += turns;
+      totalSwaths += rs.lanes;
+
+      // 分区可视化: 每个房间一种颜色
+      {
+        std::vector<mapcov_rows::RoomInfo> roomList =
+          mapcov_rows::segmentRooms(reach, splitR, res);
+        totalRooms += (int)roomList.size();
+        const cv::Scalar roomColors[12] = {
+          cv::Scalar(255, 120, 120), cv::Scalar(120, 255, 120), cv::Scalar(120, 120, 255),
+          cv::Scalar(255, 255, 120), cv::Scalar(255, 120, 255), cv::Scalar(120, 255, 255),
+          cv::Scalar(200, 150, 90), cv::Scalar(90, 200, 150), cv::Scalar(150, 90, 200),
+          cv::Scalar(220, 180, 140), cv::Scalar(140, 220, 180), cv::Scalar(180, 140, 220)};
+        for (size_t k = 0; k < roomList.size(); ++k) {
+          const cv::Scalar rc = roomColors[k % 12];
+          double sx = 0, sy = 0;
+          int cnt = 0;
+          for (int y = 0; y < map.height; ++y) for (int x = 0; x < map.width; ++x) {
+            if (!roomList[k].mask.at<uchar>(y, x)) continue;
+            cv::Vec3b & px = overlay.at<cv::Vec3b>(y, x);
+            px = cv::Vec3b((uchar)((px[0] + rc[0]) / 2), (uchar)((px[1] + rc[1]) / 2),
+                           (uchar)((px[2] + rc[2]) / 2));
+            sx += x; sy += y; ++cnt;
+          }
+          if (cnt > 0) {
+            cv::putText(overlay, std::to_string(k + 1),
+                        cv::Point((int)(sx / cnt), (int)(sy / cnt)),
+                        cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 0, 0), 2);
+          }
+          std::printf("  room #%zu area=%.1f m2\n", k + 1, roomList[k].area);
+        }
+        cv::imwrite(prefix + "_rooms.png", overlay);
+      }
+
+      std::printf("region #%d rows: rooms=%d poses=%zu len=%.1f lanes=%d intervals=%d turns=%d"
+                  " rot_move=%d rot_sweep=%d bfs=%d/%d\n",
+                  ri + 1, roomCount, poses.size(), len, rs.lanes, rs.intervals, turns,
+                  rs.rot_move, rs.rot_sweep, rs.bfs_calls, rs.bfs_points);
+      continue;
+    }
 
     // 腐蚀后可能分成多块: 每块 >= minPiece 都单独规划 (走廊/房间被门洞分开时不能漏)
     const double minPiece = std::getenv("MAPCOV_MIN_PIECE") ? std::atof(std::getenv("MAPCOV_MIN_PIECE")) : 2.0;
@@ -340,8 +432,7 @@ int main(int argc, char ** argv) {
   };
   cv::Mat reachU;
   cv::bitwise_or(reachAll, cv::Mat::zeros(reachAll.size(), CV_8UC1), reachU);
-  const double covReach = coverRatio(reachU);
-  cv::Mat cleanedAll(map.height, map.width, CV_8UC1, cv::Scalar(0));
+  const double covReach = coverRatio(reachU);  cv::Mat cleanedAll(map.height, map.width, CV_8UC1, cv::Scalar(0));
   for (int ri = 0; ri < useRegions; ++ri) cleanedAll.setTo(255, labels == comps[ri].label);
   const double covCleaned = coverRatio(cleanedAll);
   const double covRaw = coverRatio(freeMask);
@@ -367,6 +458,37 @@ int main(int argc, char ** argv) {
     }
   }
   const double pathInFree = pathSamples > 0 ? (double)pathFree / (double)pathSamples : 0.0;
+  const int sharpTurns = mapcov_rows::countSharpTurns(allPoses);
+
+  // 更准确的带宽覆盖率: 每个可达格到最近路径点的距离 <= sweep/2
+  double covBand = 0.0;
+  {
+    cv::Mat pathPix = cv::Mat::zeros(map.height, map.width, CV_8UC1);
+    cv::Point prev(-1, -1);
+    for (const auto & q : allPoses) {
+      const cv::Point p(
+        (int)std::lround((q.x - originX) / res),
+        map.height - 1 - (int)std::lround((q.y - originY) / res));
+      if (p.x < 0 || p.y < 0 || p.x >= map.width || p.y >= map.height) { prev = cv::Point(-1, -1); continue; }
+      pathPix.at<uchar>(p.y, p.x) = 255;
+      if (prev.x >= 0 && std::hypot(p.x - prev.x, p.y - prev.y) < 100) {
+        cv::line(pathPix, prev, p, cv::Scalar(255), 1, cv::LINE_8);
+      }
+      prev = p;
+    }
+    cv::Mat dist;
+    cv::distanceTransform(255 - pathPix, dist, cv::DIST_L2, 5);
+    const double rad = 0.5 * sweep / res + 0.5;
+    long reachCnt = 0, bandCnt = 0;
+    for (int y = 0; y < map.height; ++y) {
+      for (int x = 0; x < map.width; ++x) {
+        if (!reachU.at<uchar>(y, x)) continue;
+        ++reachCnt;
+        if (dist.at<float>(y, x) <= rad) ++bandCnt;
+      }
+    }
+    covBand = reachCnt > 0 ? (double)bandCnt / (double)reachCnt : 0.0;
+  }
 
   cv::imwrite(prefix + "_plan.png", overlay);
   cv::imwrite(prefix + "_covered.png", covered);
@@ -384,29 +506,33 @@ int main(int argc, char ** argv) {
   {
     std::ofstream out(prefix + "_summary.txt");
     out << "map=" << mapPath << "\n";
+    out << "method=" << method << "\n";
     out << "resolution=" << res << "\n";
     out << "sweep_width=" << sweep << "\n";
     out << "half_width=" << halfWidth << "\n";
     out << "turn_radius=" << turnRadius << "\n";
     out << "regions=" << useRegions << "\n";
     out << "pieces=" << pieceId << "\n";
+    out << "rooms=" << totalRooms << "\n";
     out << "path_length_m=" << totalLen << "\n";
     out << "poses=" << allPoses.size() << "\n";
     out << "turn_count=" << totalTurns << "\n";
     out << "uturn_count=" << totalUturns << "\n";
     out << "arc_turn_count=" << totalArcs << "\n";
     out << "swath_count=" << totalSwaths << "\n";
+    out << "sharp_turns=" << sharpTurns << "\n";
     out << "coverage_reachable=" << covReach * 100.0 << "\n";
+    out << "coverage_reachable_band=" << covBand * 100.0 << "\n";
     out << "coverage_cleaned_free=" << covCleaned * 100.0 << "\n";
     out << "coverage_raw_free=" << covRaw * 100.0 << "\n";
     out << "path_in_free=" << pathInFree * 100.0 << "\n";
   }
 
-  std::printf("\n=== TOTAL ===\n");
-  std::printf("regions=%d poses=%zu path=%.1f m turns=%ld uturns=%ld arcs=%ld swaths=%ld\n",
-              useRegions, allPoses.size(), totalLen, totalTurns, totalUturns, totalArcs, totalSwaths);
-  std::printf("coverage: reachable=%.2f%%  cleaned_free=%.2f%%  raw_free=%.2f%%  path_in_free=%.2f%%\n",
-              covReach * 100.0, covCleaned * 100.0, covRaw * 100.0, pathInFree * 100.0);
+  std::printf("\n=== TOTAL (%s) ===\n", method.c_str());
+  std::printf("regions=%d poses=%zu path=%.1f m sharp_turns=%d (turns=%ld) uturns=%ld arcs=%ld swaths=%ld\n",
+              useRegions, allPoses.size(), totalLen, sharpTurns, totalTurns, totalUturns, totalArcs, totalSwaths);
+  std::printf("coverage: reachable=%.2f%% band=%.2f%%  cleaned_free=%.2f%%  raw_free=%.2f%%  path_in_free=%.2f%%\n",
+              covReach * 100.0, covBand * 100.0, covCleaned * 100.0, covRaw * 100.0, pathInFree * 100.0);
   std::printf("wrote %s_plan.csv %s_plan.png %s_covered.png %s_summary.txt\n", prefix.c_str(), prefix.c_str(), prefix.c_str(), prefix.c_str());
   return 0;
 }
