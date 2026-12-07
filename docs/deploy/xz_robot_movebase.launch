@@ -1,0 +1,27 @@
+<launch>
+    <param name="/use_sim_time" value="false"/>
+
+    <!-- 导航后端配置开关 (2026-12-08)
+         切 "老节点" vs "新节点" 不改这个文件, 只改配置:
+           /opt/xzrobot/configs/nav_backend.env   内容 NAV_BACKEND=new 或 legacy
+         然后:  sudo systemctl daemon-reload && sudo systemctl restart xzrobot
+         - new    : rosiwit_navigation_ros1 (新栈, RPP/TEB)
+         - legacy : robot_movebase 原厂节点 (真 TEB + 全局规划 + 避障)
+    -->
+    <arg name="nav_backend" default="$(optenv NAV_BACKEND new)"/>
+
+    <group if="$(eval arg('nav_backend') == 'legacy')">
+        <node pkg="robot_movebase" type="robot_move_base" name="robot_move_base"
+              output="screen" respawn="true" respawn_delay="2">
+            <rosparam file="$(find robot_movebase)/config/robot_movebase_new.yaml" command="load"/>
+            <rosparam file="$(find robot_movebase)/config/robot_tebplanner.yaml" command="load"/>
+        </node>
+    </group>
+
+    <group unless="$(eval arg('nav_backend') == 'legacy')">
+        <node pkg="rosiwit_navigation_ros1" type="rosiwit_navigation_ros1_node"
+              name="robot_move_base" output="screen" respawn="true" respawn_delay="2">
+            <rosparam command="load" file="$(find rosiwit_navigation_ros1)/config/default.yaml"/>
+        </node>
+    </group>
+</launch>

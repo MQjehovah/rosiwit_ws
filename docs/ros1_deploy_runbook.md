@@ -649,3 +649,42 @@ RPP 单测 3/3。完整任务预计 ~2:15–2:30。切回 LQR：`path_controller
 
 离线：延边 26.1s/3.8cm；内部 87.0s/**3cm(p95 9cm, max 11cm)**；单测 3/3；
 设备 `.so 8e094cc7`。
+
+## 15. 导航后端配置切换（new / legacy，2026-12-08）
+
+现场要求「不改代码、通过配置切回原厂节点」。现在导航节点由
+/opt/ros/melodic/share/robot_movebase/launch/xz_robot_movebase.launch 里的
+
+av_backend 参数选择，默认值来自环境变量 NAV_BACKEND：
+
+| 值 | 运行的节点 | 说明 |
+|---|---|---|
+| 
+ew | osiwit_navigation_ros1_node | 新栈（RPP/TEB，当前贴线稳定版） |
+| legacy | obot_movebase（原厂） | 真 TEB + 全局规划 + 避障，最高 0.8 |
+
+切换（**不用改 launch**）：
+
+``bash
+# 切原厂节点
+echo 'NAV_BACKEND=legacy' | sudo tee /opt/xzrobot/configs/nav_backend.env
+sudo systemctl daemon-reload && sudo systemctl restart xzrobot
+
+# 切回新节点
+echo 'NAV_BACKEND=new' | sudo tee /opt/xzrobot/configs/nav_backend.env
+sudo systemctl daemon-reload && sudo systemctl restart xzrobot
+``
+
+环境变量通过 systemd drop-in
+/etc/systemd/system/xzrobot.service.d/20-nav-backend.conf
+（EnvironmentFile=-/opt/xzrobot/configs/nav_backend.env）注入，
+xzrobot-start 继承后 roslaunch 用 $(optenv NAV_BACKEND new) 读取。
+
+注意：ROS1 的 $(env VAR) **不支持默认值**，必须用 $(optenv VAR default)，
+否则会 Invalid <arg> tag 并让 xzrobot_start.py 在 movebase 这一步抛异常，
+后面的 SLAM/驱动也不会启动（2026-12-08 踩过）。
+
+仓库留档：docs/deploy/xz_robot_movebase.launch、docs/deploy/switch_nav_backend.sh。
+切到 legacy 后验证：pgrep -af robot_move_base 指向
+/opt/ros/melodic/lib/robot_movebase/robot_move_base，且
+osparam get /robot_move_base/use_teb_planner = true、max_v = 0.8。
