@@ -277,6 +277,7 @@ void RppController::computeSpeedLimits()
 {
   const size_t n = path_.points.size();
   v_lim_.assign(n, max_vx_);
+  kappa_.assign(n, 0.0);
   if (n < 3) return;
   const double a_lat = cfg_.lqr_lat_accel > 0.05 ? cfg_.lqr_lat_accel : 1.0;
   const double w_max = max_vw_ > 0.05 ? max_vw_ : 0.5;
@@ -302,19 +303,23 @@ void RppController::computeSpeedLimits()
     const double ab = std::hypot(pb.x - pa.x, pb.y - pa.y);
     const double bc = std::hypot(pc.x - pb.x, pc.y - pb.y);
     const double ca = std::hypot(pc.x - pa.x, pc.y - pa.y);
-    const double area2 = std::fabs((pb.x - pa.x) * (pc.y - pa.y) -
-                                   (pc.x - pa.x) * (pb.y - pa.y));
+    const double area2s = (pb.x - pa.x) * (pc.y - pa.y) -
+                          (pc.x - pa.x) * (pb.y - pa.y);
+    const double area2 = std::fabs(area2s);
     double v = max_vx_;
+    double kap = 0.0;
     if (ab > 1e-6 && bc > 1e-6 && ca > 1e-6 && area2 > 1e-9) {
-      const double kappa = 2.0 * area2 / (ab * bc * ca);
-      if (kappa > 1e-6) {
-        v = std::min(v, std::sqrt(a_lat / kappa));
-        // 角速度留 15% 余量: v=w_max/kappa 时 w 已打满, 没有任何修正能力,
-        // 实际会切内角; 取 0.85*w_max/kappa 时转弯半径仍等于路径半径, 但 w 有裕量.
-        v = std::min(v, 0.85 * w_max / kappa);
+      kap = 2.0 * area2s / (ab * bc * ca);   // 有符号: + 左转
+      const double ak = std::fabs(kap);
+      if (ak > 1e-6) {
+        v = std::min(v, std::sqrt(a_lat / ak));
+        // 角速度留少量余量: v=w_max/kappa 时 w 已打满, 没有任何修正能力.
+        // 现场要求转弯再快, 取 0.92 (w 留 8%): 0.4m 半径 + w_max=1.2 -> ~0.44 m/s.
+        v = std::min(v, 0.92 * w_max / ak);
       }
     }
     v_lim_[i] = v;
+    kappa_[i] = kap;
   }
   const double a_brake = std::max(0.1, max_ax_);
   for (size_t i = n - 1; i-- > 0;) {
@@ -521,9 +526,10 @@ core::VelocityCommand RppController::computeVelocityCommand(
   }
   v_ref = std::max(v_ref, min_speed);   // 防止任何调速把车压死
 
+  const double dt = cfg_.control_dt > 1e-3 ? cfg_.control_dt : 0.1;
   const double v_des = dir * v_ref;
-  double v = std::max(last_v_ - max_ax_ * 0.1,
-                      std::min(last_v_ + max_ax_ * 0.1, v_des));
+  double v = std::max(last_v_ - max_ax_ * dt,
+                      std::min(last_v_ + max_ax_ * dt, v_des));
 
   // ---- 门区直穿 (窄口 lane) ----
   // 窄口前 lane_engage_dist: 只限速 (偏差要在这里收敛完)
@@ -549,9 +555,20 @@ core::VelocityCommand RppController::computeVelocityCommand(
   }
 
   const double w_ff = (L > 1e-3) ? 2.0 * v * std::sin(e_theta) / L : 0.0;
-  const double w_des = std::max(-max_vw_, std::min(max_vw_, w_ff + 0.8 * e_y * v));
-  double w = std::max(last_w_ - max_aw_ * 0.1,
-                      std::min(last_w_ + max_aw_ * 0.1, w_des));
+  // 曲率前馈: 纯跟踪是"看到航向误差才转", 而角速度还有 1/accel_theta 的爬坡时间.
+  // 这里用**前方 0.25m 的曲率变化**提前给一点角速度, 让 w 在进弯前就开始爬,
+  // 出弯前提前回正 (稳态直道/定曲率时 kappa_pre-kappa_now=0, 不会重复计入).
+  double w_ff_curve = 0.0;
+  if (kappa_.size() == path_.points.size() && idx_ < kappa_.size()) {
+    const double pre = std::max(0.2, std::fabs(v) * 0.25);
+    const size_t iff = lookaheadIndex(s_cur_ + pre);
+    const double k_now = kappa_[idx_];
+    const double k_pre = kappa_[std::min(iff, kappa_.size() - 1)];
+    w_ff_curve = 0.7 * v * (k_pre - k_now);
+  }
+  const double w_des = std::max(-max_vw_, std::min(max_vw_, w_ff + 0.8 * e_y * v + w_ff_curve));
+  double w = std::max(last_w_ - max_aw_ * dt,
+                      std::min(last_w_ + max_aw_ * dt, w_des));
 
   // 窄口内冻结横向修正 (航向已经基本正了才冻结; 本来就歪的必须先转正)
   if (lane_zone == 1 && cfg_.lane_max_omega >= 0.0 &&

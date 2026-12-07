@@ -66,6 +66,7 @@ private:
   core::Path path_;
   std::vector<double> s_;      // 累计弧长
   std::vector<double> v_lim_;  // 每点路径限速 (m/s), 见 computeSpeedLimits()
+  std::vector<double> kappa_;  // 每点路径曲率 (1/m), 见 computeSpeedLimits()
   std::vector<uint8_t> lane_zone_;   // 每点车道标记, 见 updateLaneProfile()
   // 局部代价地图跨线程更新 (publishLocalCostmap 定时器写, 控制定时器读):
   // 用 shared_ptr + 原子换指针, 读侧只拷指针, 不拷贝 100KB 栅格。
