@@ -309,7 +309,9 @@ void RppController::computeSpeedLimits()
       const double kappa = 2.0 * area2 / (ab * bc * ca);
       if (kappa > 1e-6) {
         v = std::min(v, std::sqrt(a_lat / kappa));
-        v = std::min(v, w_max / kappa);
+        // 角速度留 15% 余量: v=w_max/kappa 时 w 已打满, 没有任何修正能力,
+        // 实际会切内角; 取 0.85*w_max/kappa 时转弯半径仍等于路径半径, 但 w 有裕量.
+        v = std::min(v, 0.85 * w_max / kappa);
       }
     }
     v_lim_[i] = v;
@@ -430,6 +432,19 @@ core::VelocityCommand RppController::computeVelocityCommand(
   }
 
   // ---- TRACK: 对齐 nav2_regulated_pure_pursuit_controller ----
+  // 时延补偿: 实测 "cmd_vel -> odom 响应" 约 0.16s, 1.2m/s 下就是 ~19cm 的位置差,
+  // 在 0.4m 半径掉头处足以切弯. 用底盘当前 (v,w) 把控制参考位姿前推 0.12s.
+  core::Pose2D cp = pose;
+  {
+    const double lag = 0.12;
+    const double cv = current_velocity.linear_x;
+    const double cw = current_velocity.angular_z;
+    if (std::fabs(cv) < 1.5 && std::fabs(cw) < 2.0) {
+      cp.x += cv * std::cos(cp.theta) * lag;
+      cp.y += cv * std::sin(cp.theta) * lag;
+      cp.theta = normAngle(cp.theta + cw * lag);
+    }
+  }
   // 前瞻: use_velocity_scaled_lookahead_dist -> L = v*lookahead_time, 夹在 [min,max]
   const double la_min = cfg_.min_lookahead_distance > 0.0 ? cfg_.min_lookahead_distance : 0.3;
   const double la_max = cfg_.max_lookahead_distance > 0.0
@@ -444,18 +459,18 @@ core::VelocityCommand RppController::computeVelocityCommand(
   L = std::min(std::max(L, la_min), la_max);
   const size_t la = lookaheadIndex(s_cur_ + L);
   const auto & ref = path_.points[la].pose;
-  const double dx = ref.x - pose.x;
-  const double dy = ref.y - pose.y;
+  const double dx = ref.x - cp.x;
+  const double dy = ref.y - cp.y;
   const double dist = std::hypot(dx, dy);
   const int dir = dirAt(idx_);
   const double heading_ref = (dist > 1e-3) ? std::atan2(dy, dx) : ref.theta;
-  double e_theta = normAngle(heading_ref - pose.theta);
+  double e_theta = normAngle(heading_ref - cp.theta);
   if (dir < 0) e_theta = normAngle(e_theta - M_PI);
 
   // 横向误差 (路径切向叉积)
   const auto & cur = path_.points[idx_].pose;
   const double tang = std::atan2(ref.y - cur.y + 1e-9, ref.x - cur.x + 1e-9);
-  const double e_y = std::sin(tang) * (pose.x - cur.x) - std::cos(tang) * (pose.y - cur.y);
+  const double e_y = std::sin(tang) * (cp.x - cur.x) - std::cos(tang) * (cp.y - cur.y);
 
   // rotate_to_heading (等价 nav2 rotation_shim / RPP use_rotate_to_heading):
   // 航向差超过 rotate_to_heading_min_angle 且车还没在走 -> 原地转到路径朝向,
@@ -472,14 +487,18 @@ core::VelocityCommand RppController::computeVelocityCommand(
   }
   align_dir_ = 0;
 
-  // 速度: 路径几何限速 + 弯前制动预瞄 (v_preview) 为主, 再叠加"航向偏差调速":
-  // 偏差大时降速让反馈有时间收敛 (冒进会左右摆, 尤其在起步/被甩出路径后).
+  // 速度: 路径几何限速 + 弯前制动预瞄 (v_preview) 为主.
+  // "航向偏差调速"只在**直道** (v_preview 还没被曲率压低) 时叠加:
+  // 弯里如果再用航向误差降到 0.2, 转弯半径变成 v/w=0.2m (路径是 0.4m),
+  // 反而会切内角, 然后为了回线左右摆. 弯里让曲率限速说了算.
   double v_ref = v_preview;
   const double min_radius = cfg_.regulated_linear_scaling_min_radius > 0.0
       ? cfg_.regulated_linear_scaling_min_radius : 0.9;
   const double min_speed = std::max(0.05, cfg_.regulated_linear_scaling_min_speed);
   const double curvature = (L > 1e-3) ? 2.0 * std::sin(e_theta) / L : 0.0;
-  if (cfg_.use_regulated_linear_velocity_scaling && std::fabs(curvature) > 1e-3) {
+  const bool curvature_limited = v_preview < 0.95 * max_vx_;
+  if (!curvature_limited && cfg_.use_regulated_linear_velocity_scaling &&
+      std::fabs(curvature) > 1e-3) {
     const double radius = 1.0 / std::fabs(curvature);
     const double scale = std::min(1.0, std::max(min_speed / std::max(0.05, max_vx_),
                                                 radius / min_radius));
@@ -490,8 +509,8 @@ core::VelocityCommand RppController::computeVelocityCommand(
     const size_t ti = std::min(idx_, traj_.points.size() - 1);
     v_ref = std::min(v_ref, std::max(0.05, std::fabs(traj_.points[ti].v)));
   }
-  const double reach = std::hypot(path_.points.back().pose.x - pose.x,
-                                  path_.points.back().pose.y - pose.y);
+  const double reach = std::hypot(path_.points.back().pose.x - cp.x,
+                                  path_.points.back().pose.y - cp.y);
   // 末段调速 (approach_velocity_scaling_dist / min_approach_linear_velocity)
   const double app_dist = cfg_.approach_velocity_scaling_dist > 0.0
       ? cfg_.approach_velocity_scaling_dist : 0.6;
@@ -543,7 +562,7 @@ core::VelocityCommand RppController::computeVelocityCommand(
 
   // 碰撞检测调速 (nav2 use_collision_detection): 沿指令弧 max_allowed_time_to_collision
   // 内会撞到真实障碍就按"弧上可安全行程比例"减速。(v,w) 同时缩放 -> 曲率不变。
-  const double clr = arcClearanceScale(pose, v, w);
+  const double clr = arcClearanceScale(cp, v, w);
   if (cfg_.use_collision_detection && clr < 1.0) {
     double k = std::max(0.0, clr);
     if (std::fabs(v) > 1e-6) { k = std::max(k, min_speed / std::fabs(v)); }
