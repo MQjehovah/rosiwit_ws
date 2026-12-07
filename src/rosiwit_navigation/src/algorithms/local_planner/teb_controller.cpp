@@ -107,23 +107,34 @@ void TebController::setVelocityLimit(double vx, double vw)
 
 TebController::Band TebController::makeBand(const Pose2D & pose, double lateral_offset) const
 {
+  (void)pose;   // 带不再以车位锚定, 起点用路径投影
   Band band;
   if (path_.points.size() < 2) {
     band.push_back({pose.x, pose.y, pose.theta, dt_ref_});
     return band;
   }
   const double spacing = std::max(0.10, std::min(0.60, max_vx_ * dt_ref_));
-  // 从机器人当前位姿起步 (弹性带必须锚在当前位姿, 否则输出会反向)
+  // 带的起点用**路径上离车最近的投影点**, 不用车位锚定: 车位锚定 + 高
+  // kinematics 权重会把整条带拖离路径 (实测直角弯后横向漂 1m 收不回).
+  // 横向误差交给 computeVelocityCommand 的 pure-pursuit 反馈去收.
+  const size_t i0 = std::min(path_idx_, path_.points.size() - 1);
   TebVertex start;
-  start.x = pose.x;
-  start.y = pose.y;
-  start.theta = pose.theta;
+  start.x = path_.points[i0].pose.x;
+  start.y = path_.points[i0].pose.y;
+  {
+    const size_t ip = (i0 == 0) ? 0 : i0 - 1;
+    const size_t in = (i0 + 1 < path_.points.size()) ? i0 + 1 : i0;
+    const double tx = path_.points[in].pose.x - path_.points[ip].pose.x;
+    const double ty = path_.points[in].pose.y - path_.points[ip].pose.y;
+    start.theta = (std::hypot(tx, ty) > 1e-4) ? std::atan2(ty, tx)
+                                              : path_.points[i0].pose.theta;
+  }
   start.dt = dt_ref_;
   band.push_back(start);
 
   double travelled = 0.0;
-  const size_t begin = std::max<size_t>(1, path_idx_);
-  size_t last_added = begin;
+  const size_t begin = i0 + 1;
+  size_t last_added = i0;
   for (size_t i = begin; i < path_.points.size() && band.size() + 1 < max_samples_; ++i) {
     const Pose2D & q = path_.points[i].pose;
     const Pose2D & prev = path_.points[i - 1].pose;
@@ -382,15 +393,25 @@ void TebController::rebuildCandidates(const Pose2D & pose)
 size_t TebController::updatePathIndex(const Pose2D & pose)
 {
   if (path_.points.empty()) { return 0; }
-  size_t best = path_idx_;
-  double best_d = std::numeric_limits<double>::max();
-  const size_t window_end = std::min(path_.points.size(), path_idx_ + 60);
+  // 投影到路径折线 (不是"最近顶点"): 直角弯切内角时最近顶点会停在弯顶,
+  // 进度/带起点滞后 1-2m, 带的前瞻点落到身后 -> 越切越大. 与 RPP 同款修复.
+  const size_t n = path_.points.size();
+  size_t best_i = path_idx_;
+  double best_d2 = std::numeric_limits<double>::max();
+  const size_t window_end = std::min(n - 1, path_idx_ + 120);
   for (size_t i = path_idx_; i < window_end; ++i) {
-    const double d = std::hypot(path_.points[i].pose.x - pose.x,
-                                path_.points[i].pose.y - pose.y);
-    if (d < best_d) { best_d = d; best = i; }
+    const Pose2D & a = path_.points[i].pose;
+    const Pose2D & b = path_.points[i + 1].pose;
+    const double dx = b.x - a.x, dy = b.y - a.y;
+    const double l2 = dx * dx + dy * dy;
+    if (l2 < 1e-12) { continue; }
+    double t = ((pose.x - a.x) * dx + (pose.y - a.y) * dy) / l2;
+    t = std::max(0.0, std::min(1.0, t));
+    const double qx = a.x + t * dx, qy = a.y + t * dy;
+    const double d2 = (pose.x - qx) * (pose.x - qx) + (pose.y - qy) * (pose.y - qy);
+    if (d2 < best_d2) { best_d2 = d2; best_i = i; }
   }
-  path_idx_ = std::max(path_idx_, best);
+  if (best_i > path_idx_) { path_idx_ = best_i; }
   return path_idx_;
 }
 
@@ -415,18 +436,15 @@ VelocityCommand TebController::computeVelocityCommand(const Pose2D & pose,
   rebuildCandidates(pose);
   if (candidates_.empty()) { return {0.0, 0.0, 0.0}; }
 
-  // 起点锚定到当前位姿 (弹性带不跟机器人就会输出反向速度)
+  // 裁剪: 丢掉离机器人过近的顶点, 保证 band[1] 在**前方**, 否则首段方向会朝后.
+  // (不要把 band.front() 改成车位: 带保持"路径投影"上, 横向误差交给 pure-pursuit 收)
   for (auto & band : candidates_) {
-    // 裁剪: 丢掉离机器人过近的顶点, 保证 band[1] 在**前方**, 否则首段方向会朝后
     size_t drop = 0;
     while (drop + 2 < band.size() &&
            std::hypot(band[drop + 1].x - pose.x, band[drop + 1].y - pose.y) < prune_distance_) {
       ++drop;
     }
     if (drop > 0) { band.erase(band.begin(), band.begin() + static_cast<std::ptrdiff_t>(drop)); }
-    band.front().x = pose.x;
-    band.front().y = pose.y;
-    band.front().theta = pose.theta;
   }
 
   double best_cost = 1e18;
@@ -466,12 +484,55 @@ VelocityCommand TebController::computeVelocityCommand(const Pose2D & pose,
   const double ds = std::hypot(band[1].x - band[0].x, band[1].y - band[0].y);
   const double dt = std::max(0.05, band[0].dt);
   double v_des = sign * std::min(max_vx_, ds / dt);
-  // 角速度用前两段加权平均, 避免单段 Δθ/dt 的跳变
-  double w_des = normAngle(band[1].theta - band[0].theta) / dt;
-  if (band.size() > 2) {
-    const double dt2 = std::max(0.05, band[1].dt);
-    const double w2 = normAngle(band[2].theta - band[1].theta) / dt2;
-    w_des = 0.65 * w_des + 0.35 * w2;
+
+  // 曲率限速 (与 RPP 同思路): 0.4m 半径掉头在 w_max=0.5 时必须降到 ~0.2,
+  // 否则 0.8 m/s 冲进 90° 弯会切出 1-2m. 用**原始路径**前方 1.2m 的转角估曲率.
+  {
+    const size_t nn = path_.points.size();
+    double arc = 0.0, dth = 0.0, prev_t = 0.0;
+    bool has_prev = false;
+    for (size_t i = path_idx_; i + 1 < nn; ++i) {
+      const auto & a = path_.points[i].pose;
+      const auto & b = path_.points[i + 1].pose;
+      const double seg = std::hypot(b.x - a.x, b.y - a.y);
+      if (seg < 1e-6) { continue; }
+      const double t = std::atan2(b.y - a.y, b.x - a.x);
+      if (has_prev) { dth += std::fabs(normAngle(t - prev_t)); }
+      prev_t = t;
+      has_prev = true;
+      arc += seg;
+      if (arc > 1.2) { break; }
+    }
+    if (arc > 1e-3) {
+      const double kappa = dth / arc;
+      if (kappa > 1e-3) {
+        const double v_cap = 0.85 * std::max(0.05, max_vw_) / kappa;
+        v_des = sign * std::min(std::fabs(v_des), v_cap);
+      }
+    }
+  }
+
+  // 角速度: 相对**实际车位**做 pure-pursuit 到带上的前瞻点. 带负责避障/平滑,
+  // 纯跟踪负责把横向/航向误差收回来 (只靠带的 Δθ 不会纠偏, 会平行跑偏).
+  const double L = std::min(0.9, std::max(0.3, std::fabs(last_v_) * 1.5));
+  size_t la = 1;
+  double acc = 0.0;
+  for (size_t i = 1; i < band.size(); ++i) {
+    acc += std::hypot(band[i].x - band[i - 1].x, band[i].y - band[i - 1].y);
+    la = i;
+    if (acc >= L) { break; }
+  }
+  double w_des = 0.0;
+  {
+    const double dx = band[la].x - pose.x;
+    const double dy = band[la].y - pose.y;
+    if (std::hypot(dx, dy) > 1e-3) {
+      const double e_theta = normAngle(std::atan2(dy, dx) - pose.theta);
+      const double tang = band[0].theta;
+      const double e_y = std::sin(tang) * (pose.x - band[0].x) -
+                         std::cos(tang) * (pose.y - band[0].y);
+      w_des = 2.0 * v_des * std::sin(e_theta) / std::max(0.15, L) + 0.8 * e_y * v_des;
+    }
   }
   w_des = std::min(max_vw_, std::max(-max_vw_, w_des));
   // 单拍加速度限幅 (与 rpp 一致): 控制器自己也不该一拍跳 0.3 m/s
