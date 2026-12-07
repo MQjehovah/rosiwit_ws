@@ -163,6 +163,9 @@ private:
     Eigen::Affine3d m_rt_built_T = Eigen::Affine3d::Identity();
     std::shared_ptr<const GridInfo> mergeRealtimeWindow(const GridInfo& local,
                                                         const Eigen::Vector3d& center, double R);
+    /// 生成/保存的 2D 图以常驻整图 (实时 /map 的底图) 为底, 只并入 info 的已知格。
+    /// 观测被 max_observation_points 截断后, 最终重建只覆盖最近一批帧 (2026-12-07 现场)。
+    void overlayRealtimeBase(GridInfo& info);
     void resetRealtimeGridCache();             // 换图/载图/扩展合并后清常驻整图
     GridPostConfig grid_post_cfg_;      // 最终 PGM 的 2D 后处理管道
     // 会话系 -> 地图系 (扩展建图, finalize 后置回单位)。

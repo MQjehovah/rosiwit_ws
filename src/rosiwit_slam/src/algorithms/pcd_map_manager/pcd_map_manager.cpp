@@ -730,6 +730,80 @@ bool PcdMapManager::getCorrectionAnchor(PoseStamped& out) {
 
 
 
+// 把 local 的已知格 (free/occupied) 并入 full: 画布不够就先扩 (旧内容搬到新位置,
+// 其余 unknown), local 的 unknown 不覆盖 full 的旧值。与实时 /map 局部窗口同一语义:
+// 局部/最近窗口重建没看到的格子不代表地图上未知, 不能整块覆盖 ——
+// 新的 free 仍清旧 occupied, 新的 occupied 盖旧 free。
+static void mergeKnownCells(rosiwit_slam::GridInfo& full,
+                            const rosiwit_slam::GridInfo& local) {
+    if (local.data.empty() || local.width <= 0 || local.height <= 0) return;
+    if (full.data.empty()) { full = local; return; }
+    const double res = local.resolution;
+    if (std::abs(full.resolution - res) > 1e-9) return;   // 调用方保证同分辨率
+    // 整图需要覆盖的世界范围 = 旧整图 ∪ 本次局部结果
+    const double lx0 = local.origin_x, ly0 = local.origin_y;
+    const double lx1 = lx0 + local.width * res, ly1 = ly0 + local.height * res;
+    const double fx0 = std::min(full.origin_x, lx0), fy0 = std::min(full.origin_y, ly0);
+    const double fx1 = std::max(full.origin_x + full.width * res, lx1);
+    const double fy1 = std::max(full.origin_y + full.height * res, ly1);
+    if (fx0 < full.origin_x - 1e-9 || fy0 < full.origin_y - 1e-9 ||
+        fx1 > full.origin_x + full.width * res + 1e-9 ||
+        fy1 > full.origin_y + full.height * res + 1e-9) {
+        // 整图 bbox 不够: 重新分配, 旧内容搬到新位置, 其余 unknown(-1)
+        rosiwit_slam::GridInfo nf;
+        nf.resolution = res;
+        nf.origin_x = fx0;
+        nf.origin_y = fy0;
+        nf.width = static_cast<int>(std::ceil((fx1 - fx0) / res - 1e-9));
+        nf.height = static_cast<int>(std::ceil((fy1 - fy0) / res - 1e-9));
+        nf.data.assign(static_cast<size_t>(nf.width) * nf.height, -1);
+        const int oox = static_cast<int>(std::lround((full.origin_x - fx0) / res));
+        const int ooy = static_cast<int>(std::lround((full.origin_y - fy0) / res));
+        for (int y = 0; y < full.height; ++y) {
+            const int ty = y + ooy;
+            if (ty < 0 || ty >= nf.height) continue;
+            for (int x = 0; x < full.width; ++x) {
+                const int tx = x + oox;
+                if (tx < 0 || tx >= nf.width) continue;
+                nf.data[static_cast<size_t>(ty) * nf.width + tx] =
+                    full.data[static_cast<size_t>(y) * full.width + x];
+            }
+        }
+        full = std::move(nf);
+    }
+    const int offx = static_cast<int>(std::lround((lx0 - full.origin_x) / res));
+    const int offy = static_cast<int>(std::lround((ly0 - full.origin_y) / res));
+    for (int y = 0; y < local.height; ++y) {
+        const int ty = y + offy;
+        if (ty < 0 || ty >= full.height) continue;
+        for (int x = 0; x < local.width; ++x) {
+            const int8_t v = local.data[static_cast<size_t>(y) * local.width + x];
+            if (v < 0) continue;
+            const int tx = x + offx;
+            if (tx < 0 || tx >= full.width) continue;
+            full.data[static_cast<size_t>(ty) * full.width + tx] = v;
+        }
+    }
+}
+
+// 生成/保存的 2D 图以常驻整图 (实时 /map 的底图) 为底, 只并入 info 的已知格。
+// 长时建图观测点超过 max_observation_points 后, 磁盘上的最终重建只看得见最近一批
+// 关键帧; 不垫上整图, 最早走过的区域会在保存的 pgm 里变灰 (2026-12-07 14003AO7)。
+void PcdMapManager::overlayRealtimeBase(GridInfo& info) {
+    std::shared_ptr<const GridInfo> base;
+    {
+        std::lock_guard<std::mutex> lk(m_grid_mu);
+        if (!m_rt_full || m_rt_full->data.empty() ||
+            std::abs(m_rt_full->resolution - info.resolution) > 1e-9) {
+            return;   // 没建过实时图 (或分辨率不同): 退回只用本次重建
+        }
+        base = std::make_shared<GridInfo>(*m_rt_full);   // 常驻整图归栅格线程写, 持锁拷一份
+    }
+    GridInfo merged = *base;
+    mergeKnownCells(merged, info);
+    info = std::move(merged);
+}
+
 bool PcdMapManager::generateGridMap(double resolution) {
     // 地图生成不再全程持有 m_mutex_: 先快照观测/点云, 在锁外重建栅格,
     // 最后只短暂加锁写回. 否则 0.05m 栅格重建会阻塞前端 addSubMap,
@@ -779,6 +853,7 @@ bool PcdMapManager::generateGridMap(double resolution) {
     post.point_spacing = save_voxel;
     applyGridPostProcess(info, post);
     overlayPriorGrid(info);   // 扩展建图: 旧区域 free space 用旧图补
+    overlayRealtimeBase(info);   // 观测被上限截断时, 常驻整图补回最近窗口之外
 
     {
         std::lock_guard<std::mutex> lock(m_mutex_);
@@ -845,6 +920,9 @@ bool PcdMapManager::saveGridMap(const std::string& pgm_path, const std::string& 
     // 扩展建图: 存盘图同样要和旧图并集 (画布 + free space), 否则 pgm 只有本会话大小
     // (实机 2026-12-01: 只补了质量门限那张图, 存出来的 pgm 是 60m 见方).
     overlayPriorGrid(info);
+    // 落盘图的底 = 常驻整图 (实时 /map 用的同一份): max_observation_points 截断后,
+    // 最终质量重建只覆盖最近一批观测; 只并入它的已知格, 早先走过的区域不会缺片区。
+    overlayRealtimeBase(info);
     cropToKnown(info);        // 与实时 /map 同一裁剪口径
 
     if (!saveGridMapPGM(info, pgm_path, yaml_path, frame_id)) return false;
@@ -979,8 +1057,14 @@ bool PcdMapManager::buildFinalGridLike(double resolution, GridInfo& out) {
     const Eigen::Affine3d T = gridTransform();
     cfg.resolution = resolution;
     cfg.point_spacing = save_voxel;
-    return buildGridLockedFree(observations, cfg, post, gen_name, save_voxel, T,
-                               prior ? *prior : GridInfo(), has_prior, out);
+    if (!buildGridLockedFree(observations, cfg, post, gen_name, save_voxel, T,
+                             prior ? *prior : GridInfo(), has_prior, out)) {
+        return false;
+    }
+    // 与 saveGridMap 同一口径: 以常驻整图为底, 只并入本次最终重建的已知格。
+    overlayRealtimeBase(out);
+    cropToKnown(out);
+    return out.width > 0 && out.height > 0;
 }
 
 bool PcdMapManager::requestRealtimeGrid(double resolution) {
@@ -1114,58 +1198,7 @@ std::shared_ptr<const GridInfo> PcdMapManager::mergeRealtimeWindow(
         m_rt_full = std::make_shared<GridInfo>(*m_rt_full);
     }
     GridInfo& full = *m_rt_full;
-    if (local.data.empty()) return m_rt_full;
-    // 整图需要覆盖的世界范围 = 旧整图 ∪ 本次局部结果
-    const double lx0 = local.origin_x, ly0 = local.origin_y;
-    const double lx1 = lx0 + local.width * res, ly1 = ly0 + local.height * res;
-    const double fx0 = std::min(full.origin_x, lx0), fy0 = std::min(full.origin_y, ly0);
-    const double fx1 = std::max(full.origin_x + full.width * res, lx1);
-    const double fy1 = std::max(full.origin_y + full.height * res, ly1);
-    if (fx0 < full.origin_x - 1e-9 || fy0 < full.origin_y - 1e-9 ||
-        fx1 > full.origin_x + full.width * res + 1e-9 ||
-        fy1 > full.origin_y + full.height * res + 1e-9) {
-        // 整图 bbox 不够: 重新分配, 旧内容搬到新位置, 其余 unknown(-1)
-        GridInfo nf;
-        nf.resolution = res;
-        nf.origin_x = fx0;
-        nf.origin_y = fy0;
-        nf.width = static_cast<int>(std::ceil((fx1 - fx0) / res - 1e-9));
-        nf.height = static_cast<int>(std::ceil((fy1 - fy0) / res - 1e-9));
-        nf.data.assign(static_cast<size_t>(nf.width) * nf.height, -1);
-        const int oox = static_cast<int>(std::lround((full.origin_x - fx0) / res));
-        const int ooy = static_cast<int>(std::lround((full.origin_y - fy0) / res));
-        for (int y = 0; y < full.height; ++y) {
-            const int ty = y + ooy;
-            if (ty < 0 || ty >= nf.height) continue;
-            for (int x = 0; x < full.width; ++x) {
-                const int tx = x + oox;
-                if (tx < 0 || tx >= nf.width) continue;
-                nf.data[static_cast<size_t>(ty) * nf.width + tx] =
-                    full.data[static_cast<size_t>(y) * full.width + x];
-            }
-        }
-        full = std::move(nf);
-    }
-    // 本次局部结果覆盖到的格子: 只写**已知**格 (free/occupied)。
-    // 局部重建只用了机器人周围 R+2m 内的观测, 它没看到的格子是 unknown —— 那不代表
-    // 地图上这块地方未知。整块覆盖会把已经知道的区域抹成灰色 (2026-12-07 现场:
-    // 建图走过之后身后的区域变灰)。局部刷新只带来新信息, 不擦除旧信息:
-    //   - 新的 free 仍会清掉旧的 occupied (动态障碍被后续观测清掉);
-    //   - 新的 occupied 覆盖旧的 free;
-    //   - unknown 保持旧值不变。
-    const int offx = static_cast<int>(std::lround((lx0 - full.origin_x) / res));
-    const int offy = static_cast<int>(std::lround((ly0 - full.origin_y) / res));
-    for (int y = 0; y < local.height; ++y) {
-        const int ty = y + offy;
-        if (ty < 0 || ty >= full.height) continue;
-        for (int x = 0; x < local.width; ++x) {
-            const int8_t v = local.data[static_cast<size_t>(y) * local.width + x];
-            if (v < 0) continue;   // 局部重建的 unknown 不覆盖
-            const int tx = x + offx;
-            if (tx < 0 || tx >= full.width) continue;
-            full.data[static_cast<size_t>(ty) * full.width + tx] = v;
-        }
-    }
+    mergeKnownCells(full, local);
     return m_rt_full;
 }
 

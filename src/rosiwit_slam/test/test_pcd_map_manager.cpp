@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <thread>
@@ -261,6 +262,78 @@ TEST(PcdMapManagerTest, RealtimeWindowDoesNotEraseOlderKnownCells) {
         << "a known free cell was erased by the local rebuild (world " << known_x << ","
         << known_y << "; b canvas " << b->width << "x" << b->height << " origin "
         << b->origin_x << "," << b->origin_y << ")";
+}
+
+TEST(PcdMapManagerTest, SavedGridKeepsRegionsDroppedByObservationCap) {
+    // 现场 (14003AO7, 2026-12-07): 长时建图后观测点超过 max_observation_points (200 万),
+    // 最旧的帧被丢掉; 保存时的最终重建只看得见最近一批帧 -> 存出来的 pgm 缺最早走过的区域。
+    // 要求: 落盘图以常驻整图 (实时 /map 的底图) 为底, 只并入最终质量重建的已知格,
+    //       与实时栅格同一语义 —— 被上限丢掉的帧观测过的区域仍在。
+    const std::string dir = testing::TempDir();
+    const std::string cfg = dir + "pcd_save_trunc.yaml";
+    {
+        std::ofstream f(cfg.c_str());
+        f << "mapping:\n"
+             "  grid:\n"
+             "    generator: ray_casting\n"
+             "  map_manager:\n"
+             "    max_observation_points: 100\n";
+    }
+    PcdMapManager mgr;
+    ASSERT_TRUE(mgr.init(cfg));
+
+    auto cellAt = [](const GridInfo& g, double wx, double wy) -> int {
+        const int cx = static_cast<int>(std::floor((wx - g.origin_x) / g.resolution));
+        const int cy = static_cast<int>(std::floor((wy - g.origin_y) / g.resolution));
+        if (cx < 0 || cy < 0 || cx >= g.width || cy >= g.height) return -2;   // 不在画布
+        return g.data[static_cast<size_t>(cy) * g.width + cx];
+    };
+
+    // 第一帧: 原点 (0,0), 南墙 x∈[0,8] y=-2.5 (161 点, 单独一帧就超过 100 的上限)
+    KeyFrame kf1;
+    kf1.cloud.reset(new CloudType());
+    for (float x = 0.0f; x <= 8.0f; x += 0.05f) kf1.cloud->push_back(mkPt(x, -2.5f, 0.6f));
+    kf1.pose.trans = V3D::Zero();
+    ASSERT_TRUE(mgr.addSubMap(kf1));
+    ASSERT_TRUE(mgr.requestRealtimeGrid(0.05));
+    std::shared_ptr<const GridInfo> a;
+    ASSERT_TRUE(waitRealtimeGrid(mgr, a));
+
+    // 第一帧射线覆盖区域里的一个已知 free 格
+    double known_x = 0.0, known_y = 0.0;
+    bool found = false;
+    for (double wx = 0.2; wx <= 7.8 && !found; wx += 0.05) {
+        for (double wy = -1.6; wy <= -0.4 && !found; wy += 0.05) {
+            if (cellAt(*a, wx, wy) == 0) { known_x = wx; known_y = wy; found = true; }
+        }
+    }
+    ASSERT_TRUE(found) << "first frame: expected free cells along the rays";
+
+    // 第二帧: 原点 (30,0), 4 个稀疏点 (世界系 (0,±2.5)/(40,±2.5))。
+    // 总数 161+4 > 100 -> trimObservations 丢掉第一帧, 只剩第二帧参与最终重建;
+    // 它的画布罩住第一帧区域, 但射线不经过上面那一格 (那里会重建为 unknown)。
+    KeyFrame kf2;
+    kf2.cloud.reset(new CloudType());
+    for (float y : {-2.5f, 2.5f}) {
+        for (float x : {-30.0f, 10.0f}) kf2.cloud->push_back(mkPt(x, y, 0.6f));
+    }
+    kf2.pose.trans = V3D(30.0, 0.0, 0.0);
+    ASSERT_TRUE(mgr.addSubMap(kf2));
+
+    // 落盘: 最终质量重建 (只剩第二帧) + 常驻整图 (含第一帧已观测区域) 的已知格
+    const std::string pgm = dir + "pcd_save_trunc.pgm";
+    const std::string yaml = dir + "pcd_save_trunc.yaml";
+    ASSERT_TRUE(mgr.saveGridMap(pgm, yaml, 0.05));
+    const GridInfo saved = mgr.getGridInfo();
+    EXPECT_GT(saved.width, 0);
+    EXPECT_EQ(cellAt(saved, known_x, known_y), 0)
+        << "saved grid lost a region whose observation frames were trimmed (world "
+        << known_x << "," << known_y << "; canvas " << saved.width << "x" << saved.height
+        << " origin " << saved.origin_x << "," << saved.origin_y << ")";
+
+    std::remove(pgm.c_str());
+    std::remove(yaml.c_str());
+    std::remove(cfg.c_str());
 }
 
 TEST(PcdMapManagerTest, PriorGridIsTakenAsASnapshot) {
