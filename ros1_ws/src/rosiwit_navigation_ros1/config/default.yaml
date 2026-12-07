@@ -22,7 +22,7 @@ min_velocity_x: 0.0
 max_velocity_theta: 1.2
 
 max_accel_x: 1.0
-max_accel_theta: 2.0
+max_accel_theta: 1.2
 
 # MPPI 采样/代价参数
 mppi_horizon: 20

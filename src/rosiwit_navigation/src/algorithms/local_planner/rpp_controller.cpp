@@ -313,9 +313,9 @@ void RppController::computeSpeedLimits()
       const double ak = std::fabs(kap);
       if (ak > 1e-6) {
         v = std::min(v, std::sqrt(a_lat / ak));
-        // 角速度留少量余量: v=w_max/kappa 时 w 已打满, 没有任何修正能力.
-        // 现场要求转弯再快, 取 0.92 (w 留 8%): 0.4m 半径 + w_max=1.2 -> ~0.44 m/s.
-        v = std::min(v, 0.92 * w_max / ak);
+        // 角速度留余量: v=w_max/kappa 时 w 已打满, 没有修正能力, 实际会切弯/左右摆.
+        // 0.85: 0.4m 半径 + w_max=1.2 -> ~0.40 m/s (比 0.34 快 ~19%, 又比 0.44 稳).
+        v = std::min(v, 0.85 * w_max / ak);
       }
     }
     v_lim_[i] = v;
@@ -441,7 +441,7 @@ core::VelocityCommand RppController::computeVelocityCommand(
   // 在 0.4m 半径掉头处足以切弯. 用底盘当前 (v,w) 把控制参考位姿前推 0.12s.
   core::Pose2D cp = pose;
   {
-    const double lag = 0.12;
+    const double lag = 0.08;
     const double cv = current_velocity.linear_x;
     const double cw = current_velocity.angular_z;
     if (std::fabs(cv) < 1.5 && std::fabs(cw) < 2.0) {
@@ -555,18 +555,9 @@ core::VelocityCommand RppController::computeVelocityCommand(
   }
 
   const double w_ff = (L > 1e-3) ? 2.0 * v * std::sin(e_theta) / L : 0.0;
-  // 曲率前馈: 纯跟踪是"看到航向误差才转", 而角速度还有 1/accel_theta 的爬坡时间.
-  // 这里用**前方 0.25m 的曲率变化**提前给一点角速度, 让 w 在进弯前就开始爬,
-  // 出弯前提前回正 (稳态直道/定曲率时 kappa_pre-kappa_now=0, 不会重复计入).
-  double w_ff_curve = 0.0;
-  if (kappa_.size() == path_.points.size() && idx_ < kappa_.size()) {
-    const double pre = std::max(0.2, std::fabs(v) * 0.25);
-    const size_t iff = lookaheadIndex(s_cur_ + pre);
-    const double k_now = kappa_[idx_];
-    const double k_pre = kappa_[std::min(iff, kappa_.size() - 1)];
-    w_ff_curve = 0.7 * v * (k_pre - k_now);
-  }
-  const double w_des = std::max(-max_vw_, std::min(max_vw_, w_ff + 0.8 * e_y * v + w_ff_curve));
+  // 横向误差阻尼项: 系数从 0.8 降到 0.4. 0.8*v*e_y 在 1.2m/s、e_y=0.2 时会给
+  // 0.19 rad/s, 和纯跟踪叠加后容易左右摆; 0.4 收敛慢一点但稳.
+  const double w_des = std::max(-max_vw_, std::min(max_vw_, w_ff + 0.4 * e_y * v));
   double w = std::max(last_w_ - max_aw_ * dt,
                       std::min(last_w_ + max_aw_ * dt, w_des));
 
