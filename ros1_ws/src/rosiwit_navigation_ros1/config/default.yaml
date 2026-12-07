@@ -17,10 +17,10 @@
 # 弯道由速度剖面自动降速 (曲率/角速度/加减速), 直线段才跑到 1.2.
 max_velocity_x: 1.2
 min_velocity_x: 0.0
-max_velocity_theta: 1.5
+max_velocity_theta: 1.0
 
-max_accel_x: 1.2
-max_accel_theta: 1.0
+max_accel_x: 0.8
+max_accel_theta: 0.8
 
 # MPPI 采样/代价参数
 mppi_horizon: 20
@@ -153,9 +153,9 @@ safety_slowdown_release_frames: 3
 # 开启后 stop 区不再用上面的固定多边形, 而是按 footprint + 制动距离实时生成;
 # 减速不再用二值 slowdown_ratio, 改由 approach TTC + scale 变化率限制。
 safety_dynamic_geometry: true
-safety_brake_decel: 1.2      # m/s^2; 驱动 MaxXAcc=1.2, 与驱动一致; 实车制动测试后再调
-safety_reaction_time: 0.15   # s
-safety_stop_margin: 0.10
+safety_brake_decel: 1.0      # m/s^2; 先按 1.0 (保守); 实车制动测试后再调
+safety_reaction_time: 0.2    # s
+safety_stop_margin: 0.15
 safety_side_margin: 0.12
 safety_turn_margin: 0.05     # m; 转向时附加侧向余量
 safety_scale_slew_rate: 1.0  # 1/s; 减速比例每秒最多变化量
@@ -268,7 +268,7 @@ movebase_cmd_vel_topic: "/movebase_cmd_vel"
 movebase_robot_footprint: [-0.262, -0.338, 0.644, -0.338, 0.644, 0.338, -0.262, 0.338]
 movebase_default_speed: 1.2
 # 速度整形的 jerk 限制: 转弯/直行切换时加速度不再从 +a 瞬跳到 -a (现场感觉生硬)
-velocity_shaper_jerk_v: 6.0
+velocity_shaper_jerk_v: 4.0
 velocity_shaper_jerk_w: 8.0
 movebase_back_speed: 0.1
 movebase_rotate_speed: 0.5
@@ -321,7 +321,7 @@ lqr_r_w: 1.0
 lqr_tangent_window_m: 0.15
 lqr_curvature_window_m: 0.40
 lqr_kappa_filter: 0.5      # kappa 一阶低通, 1=关
-lqr_lat_accel: 1.0         # 曲率限速的横向加速度 (m/s^2)
+lqr_lat_accel: 0.8         # 曲率限速的横向加速度 (m/s^2)
 lqr_feedforward_preview_m: 0.25  # 前馈曲率预瞄距离 (不要随速度放大, 否则切弯)
-path_max_lat_accel: 1.0    # 速度剖面的横向加速度上限 (m/s^2)
+path_max_lat_accel: 0.8    # 速度剖面的横向加速度上限 (m/s^2)
 lqr_path_smooth_window_m: 0.0  # 路径预平滑; 内部弓字有折返, 默认关

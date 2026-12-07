@@ -207,12 +207,8 @@ double LqrController::normAngle(double a) const {
 size_t LqrController::findNearest(const core::Pose2D& pose) const {
   if (path_.points.empty()) return 0;
   const size_t n = path_.points.size();
-  // 前向窗口只允许 ~0.5m (25 点 @2cm): 往返式清洁路径的相邻车道只隔 0.376m,
-  // 窗口开大 (以前 120 点=2.5m) 时, U 形掉头处"下一条车道"的点在欧氏距离上比
-  // 当前车道还没走完的弧线更近 -> 最近点直接跳到下一车道, 机器人切掉整个掉头
-  // (实测 1.2m/s 时横向 0.4-0.7m, 现场感觉"超调"). 不允许向前跳, 只能沿弧长推进.
   const size_t begin = idx_ > 2 ? idx_ - 2 : 0;
-  const size_t end = std::min(n, idx_ + 25);
+  const size_t end = std::min(n, idx_ + 120);
   size_t best = begin;
   double best_d = std::numeric_limits<double>::max();
   for (size_t i = begin; i < end; ++i) {
@@ -221,10 +217,8 @@ size_t LqrController::findNearest(const core::Pose2D& pose) const {
     const double d = dx * dx + dy * dy;
     if (d < best_d) { best_d = d; best = i; }
   }
-  // 被推出前向窗口才回退: 只向后找, 不向前跳 (否则又会跳到相邻车道).
-  if (best_d > 1.5 * 1.5) {
-    const size_t back = idx_ > 150 ? idx_ - 150 : 0;
-    for (size_t i = back; i < end; ++i) {
+  if (best_d > 1.5 * 1.5) {   // 被推出窗口才回退全路径
+    for (size_t i = 0; i < n; ++i) {
       const double dx = path_.points[i].pose.x - pose.x;
       const double dy = path_.points[i].pose.y - pose.y;
       const double d = dx * dx + dy * dy;
@@ -407,6 +401,7 @@ core::VelocityCommand LqrController::computeVelocityCommand(
     double w = -1.2 * e_theta - 2.0 * e_lat + kappa * v_ref;
     w = clamp_w(w);
     const double v = std::max(last_v_ - dv_max, std::min(last_v_ + dv_max, -v_ref));
+    if (std::fabs(v) < 0.10) { w = std::max(-0.55, std::min(0.55, w)); }
     last_v_ = v;
     last_w_ = w;
     return core::VelocityCommand(v, 0.0, w);
@@ -512,6 +507,9 @@ core::VelocityCommand LqrController::computeVelocityCommand(
   u_v = std::max(0.0, std::min(max_vx_, u_v));
   u_w = clamp_w(u_w);
   u_v = std::max(last_v_ - dv_max, std::min(last_v_ + dv_max, u_v));
+  // 低速保护: v≈0 时横向/航向反馈可能把角速度打满 (现场 1.2m/s 版在 U 形掉头
+  // 出现过 v=0、w=-1.5 原地转 530°). 低速只允许慢转 (和原地旋转同一档), 防止打转.
+  if (u_v < 0.10) { u_w = std::max(-0.55, std::min(0.55, u_w)); }
   last_v_ = u_v;
   last_w_ = u_w;
 

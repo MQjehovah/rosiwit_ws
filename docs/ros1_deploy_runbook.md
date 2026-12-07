@@ -586,23 +586,26 @@ rosparam set /xzrobot_driver/MaxXVel 1.2    # respawn 读参数服务器
 只 kill 驱动节点 respawn 时 roslaunch 不会重跑 `<rosparam file>`，所以要么 `rosparam set` + kill，
 要么整机 `sudo systemctl restart xzrobot`（更干净，SLAM 会重启一次）。
 
-**导航**（`max_velocity_x: 1.2`、`max_velocity_theta: 1.5`、`max_accel_x/theta: 1.2/1.0`、
-`movebase_default_speed: 1.2`、`velocity_shaper_jerk_v/w: 6/8`、`lqr_lat_accel: 1.0`、
-`path_max_lat_accel: 1.0`、`safety_brake_decel: 1.2`、`safety_reaction_time: 0.15`、
-`safety_stop_margin: 0.10`、`clearance_brake_decel: 1.0`）：
+**导航**（`max_velocity_x: 1.2`、`max_velocity_theta: 1.0`、`max_accel_x/theta: 0.8/0.8`、
+`movebase_default_speed: 1.2`、`velocity_shaper_jerk_v/w: 4/8`、`lqr_lat_accel: 0.8`、
+`path_max_lat_accel: 0.8`、`safety_brake_decel: 1.0`、`safety_reaction_time: 0.2`、
+`safety_stop_margin: 0.15`、`clearance_brake_decel: 1.0`）：
 - `beginFollowPath`/`applyPlanningResult` 用 `parameterizeTrajectory` 生成速度剖面
   （弧长窗口曲率 + `v<=w_max/kappa` + 前向/后向加减速 + 3 点平滑），写回 `velocity_x`；LQR 跟随 `|velocity_x|`。
 - 末端/段末减速改用**沿路径剩余弧长**（闭环路径的起点就在终点旁边；用直线距离会把起步
   速度压到 0.06，实测起步 3.8 s 才到 0.3 m/s；现在 0.7 s 到 1.0）。
-- 最近点搜索前向窗口 2.5 m → 0.5 m，回退只向后：往返路径相邻车道只隔 0.376 m，
-  大窗口会在 U 形掉头处跳到下一车道（切弯/超调）。
+- 最近点搜索前向窗口保持 2.5 m（曾缩到 0.5 m 试图防 U 形掉头切到下一车道，但现场
+  在内部 U 形掉头出现 **v=0、w=-1.5 原地转 530°**：窗口太小 idx 卡住，横向反馈把角速度
+  打满。已回退 2.5 m，并在 LQR 加低速保护：`v<0.1` 时 |w|≤0.55，防止原地打转）。
+- 低速保护 `v<0.1 -> |w|<=0.55`；`max_velocity_theta` 保持 1.0（1.5 会放大打转）。
 - 前馈曲率只预瞄 `lqr_feedforward_preview_m: 0.25`（不要用 `v*lookahead_time`，1.2 时会切弯 30cm+）。
 - `lqr_lat_accel: 0.8`、`path_max_lat_accel: 0.8`。
 - app 请求速度现在被尊重（`min(action_speed_, max)`）：navi_cmd=1 的 0.8 不会被抬到 1.2；
   沿路径（vel=0）用 `movebase_default_speed` = 1.2。
 
-**离线（5L seg0）**：0.5 → 40.4 s/6.2 cm；0.8 → 29.1 s/6.7 cm；**1.2 → 21.1 s / 0.824 m/s / 9.1 cm**
-（原版 0.3 是 75.7 s/16.7 cm）。弯道/U 形掉头自动降到 0.3–0.6，直线才到 1.2。
+**离线（5L seg0）**：0.5 → 40.4 s/6.2 cm；0.8 → 29.1 s/6.7 cm；**1.2 → 21.3 s / 0.820 m/s / 10.3 cm**
+（保守版：max_w 1.0 / accel 0.8 / jerk 4；起步修正后 1.2 s 到 1.0；原版 0.3 是 75.7 s/16.7 cm）。
+弯道/U 形掉头自动降到 0.4–0.6，直线才到 1.2。
 转弯/直行衔接：旧版弯道台阶速度 + 加速度从 +a 瞬跳 -a（现场 0.5 版反馈“生硬”）；
 新版速度剖面（前后向加减速 + 3 点平滑）+ 速度整形 jerk 限制（6/8）。
 
