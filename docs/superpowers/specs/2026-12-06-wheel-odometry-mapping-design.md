@@ -207,11 +207,13 @@ IESKF：`updateOdomPos`、`updateYawDelta`、`updateForwardSpeed`、`updateSpeed
 （118–145 s 均值 −0.027 cm/帧，t = −0.7），本 bag 里 0 段卡住、回环闭合 0.4 m。这一模式的实测结果
 单独列出（第 6 节），不与 `fuse` 混在一起报。
 
-### D6 GenZ 非平面点不做点到点残差（`LidarProcessor::updateLossFunc`）
+### D6 GenZ 混合量测：非平面点的点到点残差按 GenZ-LIO 定权（`LidarProcessor::updateLossFunc`）
 
-GenZ 加权保留：按邻域协方差的平面度分类，平面点走点到面 + Geman-McClure 鲁棒权。**非平面点默认丢弃**
-（与 FAST-LIO 原始路径一致：平面度不够的点不进法方程），`genz_point_to_point: true` 才恢复 GenZ-ICP
-原文的点到点残差。依据见第 1 节根因一。
+GenZ-ICP（Lee, Lim, Han, RA-L 2025）的核心是按邻域协方差的平面度自适应切换：平面点走点到面 +
+Geman-McClure 鲁棒权，非平面点走点到点——点到点残差的平移 Hessian 是单位阵（条件数 1），在走廊里
+补上退化方向的约束，防止优化病态。这是算法的一半，**不设开关**（2026-12-07 第二轮：此前"默认丢掉
+非平面点"的做法被用户否决；只保留原有的 `enable_genz_weight`，它退回原始 FAST-LIO 的 5 点共面拟合选点）。
+邻居不够 5 个的点按论文 III-B 判为非平面，同样走点到点（不是丢）。
 
 试过但没有采用的替代做法：把点到点残差按目标邻域协方差白化（GICP 的目标协方差思想，"厚"的方向降权）。
 它也能消掉停滞（fuse 0.96 / none 0.88），但多一套权重矩阵，z 范围反而更大（0.65 m），没有显示出比
@@ -270,9 +272,9 @@ fuse 模式残余：120–130 s 位移比 0.94，首尾 0.8 m（`none` 同一段
   只有写了不认识的取值才报。
 - **R5 相邻帧的轮速量测时间窗有重叠**（0.2 s 窗、10 Hz），噪声不完全独立，信息略有重复计入；
   已含在 σ 里。
-- **R6 非平面点不参与匹配**：孤立的立柱、树冠这类"点状"结构不再提供约束（FAST-LIO 原始行为）。
-  开阔场景的有效点会少一些；`min_effective_points: 50` 仍兜底。真要恢复 GenZ-ICP 原行为时把
-  `genz_point_to_point` 设为 true，但走廊停滞会回来。
+- **R6 非平面点的点到点残差**：孤立的立柱、树冠这类"点状"结构现在以标量点到点残差参与，权重由地图邻居
+  间距定（邻居越稀越不可信）。`genz_point_to_point` 开关已删除；要退回 FAST-LIO 原始的丢点语义用
+  `enable_genz_weight: false`。
 - **R7 IMU 噪声参数未标定**：`acc_noise/gyro_noise/*_bias_random_walk` 是 FAST-LIO 的 Livox 默认值。
   2026-12-07 之前 `default.yaml` 里两个零偏随机游走的键名被误替换成 `*_random_persistencyalk`，
   解析不到、一直用代码默认值（数值恰好相同，没有实际影响；键名已改回）。

@@ -302,7 +302,7 @@ if(CATKIN_ENABLE_TESTING)
         target_link_libraries(test_mapping_frontend_config rosiwit_slam_ros1_lib)
     endif()
 
-    # 2026-12-07: GenZ 非平面点默认不做点到点残差 (走廊沿轴停滞的根因)
+    # 2026-12-07: GenZ 混合量测 —— 非平面点的点到点残差按 GenZ-LIO 定权 (自适应切换不设开关)
     catkin_add_gtest(test_lidar_genz_p2p ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_lidar_genz_p2p.cpp)
     if(TARGET test_lidar_genz_p2p)
         target_link_libraries(test_lidar_genz_p2p rosiwit_slam_ros1_lib)

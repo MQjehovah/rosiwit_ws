@@ -2,7 +2,7 @@
 //
 // 建图前端的配置键 (docs/superpowers/specs/2026-12-06-wheel-odometry-mapping-design.md D4/D6):
 //   mapping.odom_mode: none | fuse | factor  (gate 已删除 -> 报错并按 none)
-//   mapping.frontend.wheel_* / scale_lidar_noise_by_residuals / genz_point_to_point
+//   mapping.frontend.wheel_* / scale_lidar_noise_by_residuals / genz_p2p_cov_scale
 #include <gtest/gtest.h>
 
 #include <cstdio>
@@ -31,7 +31,7 @@ mapping:
     wheel_stop_span: 0.4
     wheel_min_speed: 0.08
     scale_lidar_noise_by_residuals: false
-    genz_point_to_point: true
+    genz_p2p_cov_scale: 0.2
 )";
 
 }  // namespace
@@ -48,11 +48,11 @@ TEST(MappingFrontendConfig, ReadsOdomModeAndWheelKeys) {
     EXPECT_DOUBLE_EQ(cfg.wheel_stop_span, 0.4);
     EXPECT_DOUBLE_EQ(cfg.wheel_min_speed, 0.08);
     EXPECT_FALSE(cfg.scale_lidar_noise_by_residuals);
-    EXPECT_TRUE(cfg.genz_point_to_point);
+    EXPECT_DOUBLE_EQ(cfg.genz_p2p_cov_scale, 0.2);
 }
 
 // 配置里没写: 轮速融合关 (手持建图仪这类没有 /odom 的设备), 激光噪声定标开, 窗口取设计值,
-// GenZ 非平面点不做点到点残差.
+// λ_po 取 GenZ-LIO 的默认值 (GenZ 路径下非平面点的点到点残差没有开关, 见 test_lidar_genz_p2p).
 TEST(MappingFrontendConfig, DefaultsWhenAbsent) {
     Config cfg;
     ASSERT_TRUE(parseFastLio2Config(writeTempYaml("fl2_empty.yaml", "global:\n  input:\n    lidar_min_range: 0.5\n"), cfg));
@@ -65,7 +65,7 @@ TEST(MappingFrontendConfig, DefaultsWhenAbsent) {
     EXPECT_DOUBLE_EQ(cfg.wheel_stop_span, 0.25);
     EXPECT_DOUBLE_EQ(cfg.wheel_min_speed, 0.05);
     EXPECT_TRUE(cfg.scale_lidar_noise_by_residuals);
-    EXPECT_FALSE(cfg.genz_point_to_point);
+    EXPECT_DOUBLE_EQ(cfg.genz_p2p_cov_scale, 0.05);
 }
 
 TEST(MappingFrontendConfig, RemovedGateModeFallsBackToNone) {
@@ -118,8 +118,9 @@ TEST(MappingFrontendConfig, LegacyLocationStillRead) {
     EXPECT_TRUE(cfg.odom_fuse);
 }
 
-// 已删除的旧轮速键留在配置文件里不报错 (现场配置里可能还有).
-TEST(MappingFrontendConfig, RemovedWheelKeysAreIgnored) {
+// 已删除的键留在配置文件里不报错 (现场配置里可能还有). genz_point_to_point 被忽略后的行为见
+// test_lidar_genz_p2p 的 StalePointToPointKeyIsIgnored.
+TEST(MappingFrontendConfig, RemovedKeysAreIgnored) {
     Config cfg;
     ASSERT_TRUE(parseFastLio2Config(writeTempYaml("fl2_oldkeys.yaml", R"(
 mapping:
@@ -128,8 +129,10 @@ mapping:
     odom_velocity_sigma: 0.15
     odom_speed_sigma: 0.1
     zupt_sigma: 0.03
+    genz_point_to_point: false
 )"), cfg));
     EXPECT_EQ(cfg.odom_mode, "none");
+    EXPECT_DOUBLE_EQ(cfg.genz_p2p_cov_scale, 0.05);
 }
 
 int main(int argc, char** argv) {

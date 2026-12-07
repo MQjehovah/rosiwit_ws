@@ -14,7 +14,7 @@
 
 - 不加任何门控、协方差下限、硬钳位；不假设雷达 x 轴 = 车头或 IMU 系 = base 系；不用轮速航向。
 - 定位链路（`OdomVelWindow`、`pose_fusion`）不动。
-- `mapping.odom_mode: none`（手持建图仪）或没有 `/odom` 数据时不出轮速量测；`none` 路径保留激光噪声定标与非平面点丢弃。
+- `mapping.odom_mode: none`（手持建图仪）或没有 `/odom` 数据时不出轮速量测；`none` 路径保留激光噪声定标与 GenZ 混合量测。
 - 每个任务：先写失败测试 → 最小实现 → 全绿 → 提交。构建/测试命令：`wsl -e bash .../deploy_14004361_1206/tools/wsl_t.sh <targets>`（同步 + catkin_make + 跑测试）。
 - 测试在 `ros1_ws/src/rosiwit_slam_ros1/CMakeLists.txt` 的 `CATKIN_ENABLE_TESTING` 段逐个注册（替换 `test_wheel_velocity_fuse`）。
 
@@ -26,8 +26,10 @@
 4. `rows ≤ 6` 或残差极小的帧 → D2 不得除零、不得把信息放大（Task 3 的边界测试）。
 5. 轮速量测与激光量测方向正交（横向速度）→ `updateSpeedAlong` 只改行进方向上的分量（Task 2）。
 6. 轮速量测不得改变激光更新的先验，但必须影响后验（Task 8）。
-7. `genz_point_to_point=false` 时非平面点一行都不进法方程；`=true` 时与 GenZ-ICP 原行为一致（Task 7）。
+7. GenZ 路径下非平面点（含邻居不足的点）始终走点到点，残差是沿残差方向的标量，协方差 = λ_po(2σ² + 邻居间距²)（Task 11）；`genz_point_to_point` 开关已删除，残留时忽略。
 8. 里程计数据流中断期间不得出假零速（Task 1 的 `StreamGapWhileMovingGivesNoMeasurement`，独立审查发现）。
+9. 地面估计不能再拟合到车体；地面量测出厂关，开/关的代价有数据（Task 13，spec D7）。
+10. z 范围不是越小越好：bag 里有一条真实坡道（spec 6.1），评审时先看 6.1 再看 z 数字。
 
 ---
 
@@ -109,6 +111,8 @@
 - [x] 文件头写明可复现性：前端不是逐位确定的（ikd-tree 后台重建线程），平稳段指标差 ≤ 0.02，一个配置至少跑两次。
 
 ### Task 7: GenZ 非平面点不做点到点残差（2026-12-07 补，spec D6）
+
+> 第二轮被 Task 11 取代：用户否决"关掉点到点"，`genz_point_to_point` 开关已删除。以下保留作记录。
 
 **Files:**
 - Modify: `lidar_processor.cpp`（`updateLossFunc` 的 GenZ 分支）、`commons.h/.cpp`

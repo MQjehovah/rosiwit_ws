@@ -96,15 +96,17 @@ public:
     /// [诊断] 最近一次有效迭代里 LiDAR 信息矩阵的平移块 (世界系 3x3, 含权重, 未做任何缩放);
     /// 本帧无有效迭代时为零矩阵. 用于逐帧日志看沿车头/横向各有多少有效点.
     const M3D &lastLidarTransInfo() const { return m_last_lidar_trans_info; }
+    /// [诊断] 最近一次 update 的 [D2] 方差因子 s2 (1 = 未缩放).
+    double lastNoiseScale() const { return m_last_s2; }
     void setLossFunction(loss_func func) { m_loss_func = func; }
     void setStopFunction(stop_func func) { m_stop_func = func; }
 
     void predict(const Input &inp, double dt, const M12D &Q);
-
-    void update();
     /// 垂直速度软约束: 车体在坡上 v.z 仍然是小量, 长时间累积会变成 z 漂移.
     /// 每帧把 v.z 轻拉向 0, sigma 取 0.5m/s, 不影响正常爬坡分量.
     void updateVerticalVelocity(double target_vz, double sigma);
+
+    void update();
     /// 轮速速度量测 (2026-12-06): 速度在行进方向 (IMU 系单位向量) 上的投影 = 轮速.
     /// 1 维标量量测, 含姿态误差的雅可比 (误差约定 r_wi <- r_wi*Exp(dtheta), 与 updateGround 相同).
     /// 见 docs/superpowers/specs/2026-12-06-wheel-odometry-mapping-design.md D1.
@@ -144,6 +146,7 @@ private:
     double m_last_rot_ratio = -1.0;   // [诊断] 旋转块 λmin/λmax
     double m_last_weak_yaw = 0.0;     // [诊断] 最弱旋转方向的竖直轴分量
     M3D m_last_lidar_trans_info = M3D::Zero();  // [诊断] LiDAR 信息矩阵平移块
+    double m_last_s2 = 1.0;                     // [诊断] [D2] 方差因子
     State m_x;
     M21D m_P;
     loss_func m_loss_func;

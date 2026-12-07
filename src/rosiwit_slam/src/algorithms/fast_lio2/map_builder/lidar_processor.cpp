@@ -1,5 +1,6 @@
 #include "lidar_processor.h"
 #include <cstdio>
+#include <limits>
 
 LidarProcessor::LidarProcessor(Config &config, std::shared_ptr<IESKF> kf) : m_config(config), m_kf(kf)
 {
@@ -314,6 +315,7 @@ void LidarProcessor::initCloudMap(PointVec &point_vec)
 void LidarProcessor::process(SyncPackage &package)
 {
     m_frame_idx++;
+    m_trace_dumped = false;   // [诊断] 逐点落盘每帧只做第一次求值
 
     // 定期清理过期的体素观测，避免内存无界增长
     if (m_config.persist_window > 0 && m_frame_idx % (m_config.persist_window * 10) == 0)
@@ -376,6 +378,10 @@ void LidarProcessor::process(SyncPackage &package)
             m_effect_norm_vec->resize(n);
         if (m_nearest_points.size() != n)
             m_nearest_points.resize(n);
+        if (m_p2p_spacing.size() != n)
+            m_p2p_spacing.assign(n, 0.0f);
+        if (m_effect_spacing.size() != n)
+            m_effect_spacing.resize(n, 0.0f);
         if (m_point_selected_flag.size() != n)
             m_point_selected_flag.resize(n, false);
         if (m_point_planar.size() != n) m_point_planar.resize(n, 0);
@@ -570,6 +576,30 @@ void LidarProcessor::process(SyncPackage &package)
     incrCloudMap();
 }
 
+namespace {
+// 地图离散化尺度 (GenZ-LIO §V-D 的 σ_disc 用): 一个查询点的地图邻居两两之间最短间距的平均.
+// "最近的地图点"与扫描点不是同一个物理点, 这个间距决定点到点残差里有多少是地图采样而不是测距误差.
+// 只有 1 个邻居时间距未知, 退回地图体素尺寸 (一个体素只留一个点时的间距上界).
+template <typename PointVecT>
+double neighborSpacing(const PointVecT &pts, double fallback)
+{
+    if (pts.size() < 2) return fallback;
+    double sum = 0.0;
+    for (size_t i = 0; i < pts.size(); ++i)
+    {
+        double dmin = std::numeric_limits<double>::max();
+        for (size_t j = 0; j < pts.size(); ++j)
+        {
+            if (i == j) continue;
+            const double d = std::sqrt(sq_dist(pts[i], pts[j]));
+            if (d < dmin) dmin = d;
+        }
+        sum += dmin;
+    }
+    return sum / static_cast<double>(pts.size());
+}
+}  // namespace
+
 double LidarProcessor::robustWeight(double residual) const
 {
     double w = 1.0;
@@ -609,6 +639,7 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
     share_data.rows = 0;
     // [诊断] 车头方向 (世界系水平单位向量): 雷达系 -y, 与逐帧日志里 parse_trace 的约定一致
     const bool tr_on = m_config.trace_frames;
+    const bool dump_now = tr_on && m_frame_idx % 10 == 0 && !m_trace_dumped;   // [诊断] 本帧是否落盘逐点信息
     V3D tr_h = V3D::Zero();
     if (tr_on) {
         // 车头 = 与 IMU x 轴 (雷达 x 轴, 水平) 垂直的水平方向; 与 parse_trace 的 yaw-90deg 同一约定
@@ -618,7 +649,9 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
     }
     m_trace_n_planar = m_trace_n_p2p = 0;
     m_trace_info_planar = m_trace_info_p2p = m_trace_rhs_planar = m_trace_rhs_p2p = 0.0;
+    m_trace_info_planar_z = m_trace_info_p2p_z = m_trace_rhs_planar_z = m_trace_rhs_p2p_z = 0.0;
     int size = m_cloud_down_lidar->size();
+    int diag_pc_n = 0;   // [诊断] 每 10 帧落盘的点到点点数上限 (见下面的 [MAPTR] PC)
 #ifdef MP_EN
     omp_set_num_threads(MP_PROC_NUM);
 #pragma omp parallel for
@@ -640,18 +673,14 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
         m_ikdtree->Nearest_Search(point_world, m_config.near_search_num, points_near, point_sq_dist);
         const double near_thr = m_config.enable_genz_weight
                                     ? m_config.genz_near_dist_sq : 5.0;
-        if (points_near.size() >= static_cast<size_t>(m_config.near_search_num) &&
-            point_sq_dist[m_config.near_search_num - 1] <= near_thr)
-            m_point_selected_flag[i] = true;
-        else
-            m_point_selected_flag[i] = false;
-        if (!m_point_selected_flag[i])
-            continue;
-
+        const bool enough_neighbors =
+            points_near.size() >= static_cast<size_t>(m_config.near_search_num) &&
+            point_sq_dist[m_config.near_search_num - 1] <= near_thr;
         if (!m_config.enable_genz_weight)
         {
             // ---- 原 FAST-LIO 路径: 平面拟合 + s>0.9 门限 (+ 现有鲁棒核) ----
             m_point_selected_flag[i] = false;
+            if (!enough_neighbors) continue;
             Eigen::Vector4d pabcd;
             if (esti_plane(points_near, 0.1, pabcd))
             {
@@ -672,65 +701,96 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
             continue;
         }
 
-        // ---- GenZ-ICP: 邻域协方差 -> planarity -> 平面/非平面 ----
-        Eigen::Vector3d centroid = Eigen::Vector3d::Zero();
-        for (const auto &p : points_near) centroid += Eigen::Vector3d(p.x, p.y, p.z);
-        centroid /= static_cast<double>(points_near.size());
-        Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
-        for (const auto &p : points_near)
+        // ---- GenZ (Lee et al., RA-L 2025, III-B): 邻域协方差 → 平面度 → 平面 (点到面) / 非平面 (点到点) ----
+        // 邻居不足 (5 近邻里靠得够近的不足 5 个) 时法向估不准: 论文判为非平面, 走点到点, 不丢点.
+        if (points_near.empty())
         {
-            Eigen::Vector3d d = Eigen::Vector3d(p.x, p.y, p.z) - centroid;
-            cov += d * d.transpose();
-        }
-        cov /= static_cast<double>(points_near.size());
-        Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es(cov);
-        if (es.info() != Eigen::Success) { m_point_selected_flag[i] = false; continue; }
-        const double l1 = es.eigenvalues()(2);
-        const double l2 = es.eigenvalues()(1);
-        const double l3 = es.eigenvalues()(0);
-        const double planarity = l3 / (l1 + l2 + l3 + 1e-12);
-        const Eigen::Vector3d nearest(points_near[0].x, points_near[0].y, points_near[0].z);
-
-        if (planarity < m_config.genz_planarity_threshold)
-        {
-            Eigen::Vector3d normal = es.eigenvectors().col(0).normalized();
-            double pd2 = normal.dot(point_world_vec - nearest);
-            double s_ratio = 1 - 0.9 * std::fabs(pd2) / std::max(1e-6, point_body_vec.norm());
-            if (s_ratio > 0.9)
-            {
-                m_point_planar[i] = 1;
-                m_norm_vec->points[i].x = normal(0);
-                m_norm_vec->points[i].y = normal(1);
-                m_norm_vec->points[i].z = normal(2);
-                m_norm_vec->points[i].intensity = pd2;
-                m_point_residual[i] = pd2;
-            }
-            else if (!m_config.genz_point_to_point)
-            {
-                // 平面结构但离平面太远: 与原始 FAST-LIO 一致, 丢点
-                m_point_selected_flag[i] = false;
-            }
-            else
-            {
-                // 平面结构但距离超限 -> 降级为 point-to-point
-                m_point_planar[i] = 0;
-                Eigen::Vector3d dir = point_world_vec - nearest;
-                double dist = std::max(1e-6, dir.norm());
-                m_norm_vec->points[i].x = dir.x() / dist;
-                m_norm_vec->points[i].y = dir.y() / dist;
-                m_norm_vec->points[i].z = dir.z() / dist;
-                m_norm_vec->points[i].intensity = dist;
-                m_point_residual[i] = dist;
-            }
-        }
-        else if (!m_config.genz_point_to_point)
-        {
-            // 非平面点: 默认丢弃 (FAST-LIO 语义, 见 Config::genz_point_to_point 的说明)
             m_point_selected_flag[i] = false;
+            continue;
         }
-        else
+        const Eigen::Vector3d nearest(points_near[0].x, points_near[0].y, points_near[0].z);
+        bool is_planar = false;
+        Eigen::Vector3d normal = Eigen::Vector3d::Zero();
+        double pd2 = 0.0;
+        double diag_planarity = -1.0;
+        if (enough_neighbors)
         {
-            m_point_planar[i] = 0;
+            Eigen::Vector3d centroid = Eigen::Vector3d::Zero();
+            for (const auto &p : points_near) centroid += Eigen::Vector3d(p.x, p.y, p.z);
+            centroid /= static_cast<double>(points_near.size());
+            Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
+            for (const auto &p : points_near)
+            {
+                Eigen::Vector3d d = Eigen::Vector3d(p.x, p.y, p.z) - centroid;
+                cov += d * d.transpose();
+            }
+            cov /= static_cast<double>(points_near.size());
+            Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es(cov);
+            if (es.info() != Eigen::Success) { m_point_selected_flag[i] = false; continue; }
+            const double l1 = es.eigenvalues()(2);
+            const double l2 = es.eigenvalues()(1);
+            const double l3 = es.eigenvalues()(0);
+            const double planarity = l3 / (l1 + l2 + l3 + 1e-12);
+            diag_planarity = planarity;
+            normal = es.eigenvectors().col(0).normalized();
+            pd2 = normal.dot(point_world_vec - nearest);
+            // FAST-LIO 原有的离面距离门限 (|残差| < 距离/9): 超过说明这个法向不可信, 按非平面处理
+            const double s_ratio = 1 - 0.9 * std::fabs(pd2) / std::max(1e-6, point_body_vec.norm());
+            is_planar = planarity < m_config.genz_planarity_threshold && s_ratio > 0.9;
+        }
+        if (is_planar)
+        {
+            m_point_selected_flag[i] = true;
+            m_point_planar[i] = 1;
+            m_norm_vec->points[i].x = normal(0);
+            m_norm_vec->points[i].y = normal(1);
+            m_norm_vec->points[i].z = normal(2);
+            m_norm_vec->points[i].intensity = pd2;
+            m_point_residual[i] = pd2;
+            continue;
+        }
+        // 非平面: 点到点兜底 (GenZ 自适应切换的一半, 不设开关). 至少要有一个够近的地图点
+        // (与 GenZ-ICP 的最大对应距离同一个门限), 没有就丢点.
+        if (point_sq_dist[0] > near_thr)
+        {
+            m_point_selected_flag[i] = false;
+            continue;
+        }
+        m_point_selected_flag[i] = true;
+        m_point_planar[i] = 0;
+        {
+            // 离散化尺度只看真正在近邻门限内的地图邻居 (ikd-tree 的 k 近邻不受距离限制, 远处的点不算)
+            PointVec near_pts;
+            for (size_t k = 0; k < points_near.size() && k < point_sq_dist.size(); ++k)
+            {
+                if (point_sq_dist[k] <= near_thr) near_pts.push_back(points_near[k]);
+            }
+            m_p2p_spacing[i] = static_cast<float>(neighborSpacing(near_pts, m_config.map_resolution));
+            // [诊断] 每 10 帧落盘本帧前 24 个点到点点的分类依据: 雷达系位置, 平面度, 到最近地图点的距离,
+            // 门限内的邻居数, 邻居间距
+            int diag_k = 0;
+            if (dump_now)
+            {
+#ifdef MP_EN
+#pragma omp atomic capture
+                diag_k = ++diag_pc_n;
+#else
+                diag_k = ++diag_pc_n;
+#endif
+            }
+            if (diag_k >= 1 && diag_k <= 24)
+            {
+                char buf[320];
+                std::snprintf(buf, sizeof(buf), "[MAPTR] PC i=%ld k=%d b=%.2f,%.2f,%.2f pl=%.3f d=%.3f nn=%d sp=%.3f\n",
+                              m_frame_idx, i, point_body_vec.x(), point_body_vec.y(), point_body_vec.z(),
+                              diag_planarity, std::sqrt(point_sq_dist[0]), static_cast<int>(near_pts.size()),
+                              m_p2p_spacing[i]);
+#pragma omp critical
+                std::cout << buf;
+            }
+        }
+        {
+            // [诊断] 法向槽位存 (残差方向, 距离), 供逐帧日志与入图时的残差统计使用
             Eigen::Vector3d dir = point_world_vec - nearest;
             double dist = std::max(1e-6, dir.norm());
             m_norm_vec->points[i].x = dir.x() / dist;
@@ -757,6 +817,7 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
             m_effect_nearest->points[effect_feat_num].x = pn.x;
             m_effect_nearest->points[effect_feat_num].y = pn.y;
             m_effect_nearest->points[effect_feat_num].z = pn.z;
+            m_effect_spacing[effect_feat_num] = m_p2p_spacing[i];
         }
         if (m_point_planar[i]) planar_count++;
         effect_feat_num++;
@@ -823,9 +884,9 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
     share_data.H.setZero();
     share_data.b.setZero();
 
-    const double alpha = static_cast<double>(planar_count) / static_cast<double>(effect_feat_num);
-    const double sqrt_alpha = std::sqrt(alpha);
-    const double sqrt_one_minus_alpha = std::sqrt(std::max(0.0, 1.0 - alpha));
+    // 两类残差的平衡靠各自的协方差 (GenZ-LIO §V-E, 卡尔曼滤波里的做法): 点到面每行 lidar_cov_inv·ρ(r²),
+    // 点到点每行 1/R_po. 不再用 GenZ-ICP 里按点数比例的 α 权重 —— 那是纯激光里程计里两类残差同噪声时
+    // 在最小二乘代价函数里做平衡的办法 (作者自己的 LIO 版本也已改为协方差加权).
     const double k2 = m_config.genz_kernel * m_config.genz_kernel;
     auto geman = [&](double r2) { return k2 / ((k2 + r2) * (k2 + r2)); };
 
@@ -865,7 +926,7 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
         return;
     }
 
-    // GenZ: 平面点 1 行 + 非平面点 3 行
+    // GenZ: 平面点 1 行点到面 + 非平面点 1 行点到点 (标量范数)
     for (int i = 0; i < effect_feat_num; i++)
     {
         const PointType &laser_p = m_effect_cloud_lidar->points[i];
@@ -875,7 +936,11 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
             const PointType &norm_p = m_effect_norm_vec->points[i];
             Eigen::Vector3d norm_vec(norm_p.x, norm_p.y, norm_p.z);
             const double residual = norm_p.intensity;
-            const double w = sqrt_alpha * std::sqrt(geman(residual * residual));
+            // Geman-McClure 权重, k²/(k²+r²)²: 移植时的形状 (只去掉了此前多开的平方根). 官方 GenZ-ICP
+            // (Registration.cpp:108-111) 是 k²/(k+r²)², 等价于这里的 k=sqrt(0.5); 实测 (2026-12-07, 同一二进制
+            // A/B) 官方形状、sqrt、k=1/2、不用核都不行: 要么把 38 m 长、0.7% 的真实坡道压平 (官方形状还让
+            // none 模式卡 4 段), 要么在平地漂出 0.3~0.9 m 的假平台. k=0.5 是唯一两者都对的选择 (设计文档 D6/6.1).
+            const double w = geman(residual * residual);
             Eigen::Matrix<double, 1, 12> J;
             J.setZero();
             Eigen::Matrix<double, 1, 3> B = -norm_vec.transpose() * state.r_wi * Sophus::SO3d::hat(state.r_il * laser_p_vec + state.t_il);
@@ -893,6 +958,8 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
                 m_trace_info_planar += w * nh * nh;
                 m_trace_rhs_planar += w * nh * residual;
                 ++m_trace_n_planar;
+                m_trace_info_planar_z += w * norm_vec.z() * norm_vec.z();
+                m_trace_rhs_planar_z += w * norm_vec.z() * residual;
             }
             share_data.H += J.transpose() * m_config.lidar_cov_inv * w * J;
             share_data.b += J.transpose() * m_config.lidar_cov_inv * w * residual;
@@ -901,11 +968,19 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
         }
         else
         {
+            // 点到点 (GenZ-LIO §V-D): 标量残差 z = ‖src − tgt‖, 雅可比 = uᵀ J₃ (u = 残差方向的单位向量),
+            //   R_po = λ_po · (σ_norm + σ_disc)
+            //   σ_norm = 扫描点与地图点两个测距噪声沿 u 的投影 (各向同性 σ² = 1/lidar_cov_inv, 共 2σ²)
+            //   σ_disc = 地图离散化方差 = (邻居最短间距)²; 邻居越稀, "最近的地图点"离真实对应点越远
+            //   λ_po = genz_p2p_cov_scale (论文默认 0.05, 补偿单条对应与多点拟合平面之间的协方差尺度差)
             const auto &near_p = m_effect_nearest->points[i];
-            Eigen::Vector3d src = state.r_wi * (state.r_il * laser_p_vec + state.t_il) + state.t_wi;
-            Eigen::Vector3d tgt(near_p.x, near_p.y, near_p.z);
-            Eigen::Vector3d r3 = src - tgt;
-            const double w = sqrt_one_minus_alpha * std::sqrt(geman(r3.squaredNorm()));
+            const Eigen::Vector3d src = state.r_wi * (state.r_il * laser_p_vec + state.t_il) + state.t_wi;
+            const Eigen::Vector3d tgt(near_p.x, near_p.y, near_p.z);
+            const Eigen::Vector3d r3 = src - tgt;
+            const double residual = r3.norm();
+            // 重合点没有残差方向 (0/0): 已对齐, 不提供修正信息 (GenZ-LIO: ‖z_po‖ < ε 时去掉这一行)
+            if (!(residual > 1e-6)) continue;
+            const Eigen::Vector3d u = r3 / residual;
             Eigen::Matrix<double, 3, 12> J3;
             J3.setZero();
             J3.block<3, 3>(0, 0) = -state.r_wi * Sophus::SO3d::hat(state.r_il * laser_p_vec + state.t_il);
@@ -915,19 +990,33 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
                 J3.block<3, 3>(0, 6) = -state.r_wi * state.r_il * Sophus::SO3d::hat(laser_p_vec);
                 J3.block<3, 3>(0, 9) = state.r_wi;
             }
-            // 点到点 (仅 genz_point_to_point=true 时会有非平面点到这里): 平移块雅可比是 I,
-            // 每个点在三个平移方向各加 w 的信息量
+            const Eigen::Matrix<double, 1, 12> J = u.transpose() * J3;
+            const double spacing = m_effect_spacing[i];
+            const double r_po = m_config.genz_p2p_cov_scale *
+                                (2.0 / m_config.lidar_cov_inv + spacing * spacing);
+            const double w = geman(residual * residual) / r_po;
             if (tr_on) {
-                m_trace_info_p2p += w;
-                m_trace_rhs_p2p += w * r3.dot(tr_h);
+                const double uh = u.dot(tr_h);
+                m_trace_info_p2p += w * uh * uh;
+                m_trace_rhs_p2p += w * uh * residual;
                 ++m_trace_n_p2p;
+                m_trace_info_p2p_z += w * u.z() * u.z();
+                m_trace_rhs_p2p_z += w * u.z() * residual;
+                // [诊断] 每 10 帧落盘本帧前 24 个点到点点的残差 (世界系), 看方向 / 大小 / 权重
+                if (dump_now && m_trace_n_p2p <= 24) {
+                    std::cout << "[MAPTR] PD i=" << m_frame_idx << " k=" << i
+                              << " s=" << src.x() << "," << src.y() << "," << src.z()
+                              << " q=" << tgt.x() << "," << tgt.y() << "," << tgt.z()
+                              << " rho=" << residual << " sp=" << spacing << " w=" << w << std::endl;
+                }
             }
-            share_data.H += J3.transpose() * m_config.lidar_cov_inv * w * J3;
-            share_data.b += J3.transpose() * m_config.lidar_cov_inv * w * r3;
-            share_data.chi2 += m_config.lidar_cov_inv * w * r3.squaredNorm();
-            share_data.rows += 3;
+            share_data.H += J.transpose() * w * J;
+            share_data.b += J.transpose() * w * residual;
+            share_data.chi2 += w * residual * residual;
+            ++share_data.rows;
         }
     }
+    if (dump_now) m_trace_dumped = true;
 }
 
 CloudType::Ptr LidarProcessor::transformCloud(CloudType::Ptr inp, const M3D &r, const V3D &t)

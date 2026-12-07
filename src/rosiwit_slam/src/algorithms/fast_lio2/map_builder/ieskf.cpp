@@ -506,6 +506,7 @@ void IESKF::update()
     if (m_scale_lidar_noise && any_valid_iter && shared_data.rows > 6) {
         s2 = std::max(1.0, shared_data.chi2 / static_cast<double>(shared_data.rows - 6));
     }
+    m_last_s2 = s2;
     if (s2 > 1.0) {
         // 在最后一次线性化点上 (H/b 就是那里求的) 重解, 先验项不动, 激光项按 1/s2:
         //   inc = -(P^-1 + H_lidar/s2)^-1 (P^-1 * delta_lin + b_lidar/s2)

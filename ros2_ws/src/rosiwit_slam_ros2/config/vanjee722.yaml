@@ -147,9 +147,10 @@ mapping:
     genz_planarity_threshold: 0.1
     genz_kernel: 0.5
     genz_near_dist_sq: 1.0
-    # 非平面点不做 point-to-point 残差 (FAST-LIO 语义). GenZ-ICP 原文的 true 会让长走廊沿轴停滞
-    # (该残差在三个平移方向各加同样的信息量, 误差却来自地图采样; 见 default.yaml 同键说明).
-    genz_point_to_point: false
+    # 非平面点 (含邻居不足的点) 做点到点残差 —— GenZ 的自适应切换, 不设开关; 残差是沿残差方向的标量,
+    # 协方差按 GenZ-LIO (Lee et al., IEEE T-FR 2026, §V-D): genz_p2p_cov_scale × (测距噪声 + 地图离散化方差).
+    # 详见 ros1_ws/src/rosiwit_slam_ros1/config/default.yaml 同键说明.
+    genz_p2p_cov_scale: 0.05
     official_p_update: true
   loop_closure:
     odom_gate_m: 20

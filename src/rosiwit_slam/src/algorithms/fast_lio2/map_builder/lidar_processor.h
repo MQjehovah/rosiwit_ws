@@ -75,6 +75,9 @@ private:
     std::vector<double> m_robust_weight;
     std::vector<double> m_effect_weight;
     std::vector<double> m_point_residual;
+    // GenZ: 点到点残差用的地图离散化尺度 (该点地图邻居之间的最短间距, m)
+    std::vector<float> m_p2p_spacing;
+    std::vector<float> m_effect_spacing;
     pcl::VoxelGrid<PointType> m_scan_filter;
     std::unordered_map<long, int> m_voxel_count;
     std::unordered_map<long, long> m_voxel_last_frame;
@@ -115,6 +118,12 @@ private:
     int m_trace_n_planar = 0, m_trace_n_p2p = 0;
     double m_trace_info_planar = 0.0, m_trace_info_p2p = 0.0;
     double m_trace_rhs_planar = 0.0, m_trace_rhs_p2p = 0.0;
+    // [诊断] 竖直方向 (世界系 z) 同样的拆分: 点到面 sum w n_z^2 / sum w n_z r, 点到点 sum w u_z^2 / sum w u_z r
+    // (点到点这里是绝对信息量 1/R_po, 点到面不含 lidar_cov_inv)
+    double m_trace_info_planar_z = 0.0, m_trace_info_p2p_z = 0.0;
+    double m_trace_rhs_planar_z = 0.0, m_trace_rhs_p2p_z = 0.0;
+    // [诊断] 本帧的逐点落盘 ([MAPTR] PC/PD, 每 10 帧一次, 只在第一次求值时) 是否已经做过
+    bool m_trace_dumped = false;
 
     // 轮速量测: 取 t 时刻的观测 (停车零速 / 沿行进方向的速度标量) 施加进 EKF.
     // 由 process() 在激光更新之后、入图之前调用 (顺序的原因见 applyWheelOdometry).
