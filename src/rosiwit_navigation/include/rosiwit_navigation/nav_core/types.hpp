@@ -153,6 +153,11 @@ struct ControllerConfig
   /// 航向差超过它就不冻结 (车本来就歪, 必须先转正)
   double lane_freeze_max_heading = 0.25;
   bool allow_reverse = true;
+  // ---- 路径跟踪避障 (RPP): 前方路径被挡时向左右绕行 ----
+  bool path_avoidance = false;
+  double avoid_max_offset = 0.70;     // 最大侧向绕行偏移 (m)
+  double avoid_trigger_dist = 1.20;   // 向前检查多远的路径 (m)
+  double avoid_rate = 0.80;           // 偏移量变化速率 (m/s)
   // ---- LQR (ignored by other controllers) ----
   double lqr_q_x = 5.0;      // lateral error weight (x)
   double lqr_q_y = 5.0;      // lateral error weight (y)

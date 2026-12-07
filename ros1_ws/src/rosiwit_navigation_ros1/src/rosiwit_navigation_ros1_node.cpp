@@ -934,6 +934,11 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     cfg.lane_max_speed = lane_max_speed_;
     cfg.lane_max_omega = lane_max_omega_;
     cfg.lane_freeze_max_heading = lane_freeze_max_heading_;
+    // 路径避障 (RPP): 前方被挡时左右绕行
+    cfg.path_avoidance = pnh_.param<bool>("path_avoidance", cfg.path_avoidance);
+    cfg.avoid_max_offset = pnh_.param<double>("avoid_max_offset", cfg.avoid_max_offset);
+    cfg.avoid_trigger_dist = pnh_.param<double>("avoid_trigger_dist", cfg.avoid_trigger_dist);
+    cfg.avoid_rate = pnh_.param<double>("avoid_rate", cfg.avoid_rate);
     cfg.max_lookahead_distance = max_lookahead_distance_;
     cfg.min_lookahead_distance = min_lookahead_distance_;
     cfg.max_linear_velocity = max_velocity_x_;

@@ -55,6 +55,11 @@ private:
   /// (1 = 整段无碰撞, 0 = 起步就撞)。只用未膨胀障碍层判定。
   double arcClearanceScale(const core::Pose2D & pose, double v, double w) const;
 
+  /// 前方 dist 米、带上横向 offset 的路径, 车体扫掠是否被 lethal 挡住.
+  bool pathBlockedAhead(double dist, double offset) const;
+  /// 侧向 offset 下前方路径的最小净空 (m); 无图/放不下返回 -1.
+  double offsetClearance(double offset, double dist) const;
+
   /// 重建"窄口车道"标记 (0=普通 1=窄口内 2=窄口前方的收敛段)。
   /// 窄口 = 路径点两侧的净宽 < lane_width。窄口内冻结横向修正, 前方 1m 只限速。
   void updateLaneProfile();
@@ -85,6 +90,11 @@ private:
   bool map_logged_ = false;     // 首次收到 raw 障碍层时打一条 (确认链路接上)
   int align_dir_ = 0;   // 旋转方向锁存 (±π 附近防左右摆)
   core::TimedTrajectory traj_;   // 可选: 时间参数化轨迹 (v 前馈/末段减速)
+  double avoid_offset_ = 0.0;    // 当前生效的侧向绕行偏移 (m)
+  double avoid_target_ = 0.0;    // 目标偏移 (m, 带符号)
+  int avoid_side_ = 0;           // 绕行方向: +1 左 / -1 右 / 0 未定
+  bool avoid_active_ = false;    // 是否正在绕障
+  double avoid_hold_ = 0.0;      // 通过障碍后保持偏移的时间 (s)
 };
 
 }  // namespace controllers

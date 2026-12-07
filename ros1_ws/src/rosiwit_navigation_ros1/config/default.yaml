@@ -80,6 +80,13 @@ lookahead_distance: 0.6
 min_lookahead_distance: 0.3
 max_lookahead_distance: 0.9
 
+# 路径避障 (RPP): 前方路径被挡 -> 选左/右做横向偏移绕行, 通过后回原线.
+# 离线 5L 用 0.4m 方块 + 0.9x0.6 footprint 验证: 能绕过并回线.
+path_avoidance: true
+avoid_max_offset: 0.70
+avoid_trigger_dist: 1.50
+avoid_rate: 1.00
+
 # 规划安全距离 (m)
 # 注意: robot_radius 只是**栅格 A* / 无轮廓时的圆模型兜底**, 不是车体几何:
 #   内切圆 0.250 (原点到各边最小) / 外接圆 0.585 (原点到顶点最大) / 半宽 0.330

@@ -155,6 +155,63 @@ int RppController::dirAt(size_t i) const
   return v < 0.0 ? -1 : 1;
 }
 
+// 前方 dist 米、带横向 offset(左正) 的路径, 车体沿路径扫掠是否压到 lethal.
+bool RppController::pathBlockedAhead(double dist, double offset) const
+{
+  std::shared_ptr<const core::CostmapGrid> map;
+  {
+    std::lock_guard<std::mutex> lk(map_mu_);
+    map = costmap_ptr_;
+  }
+  if (!map || map->data.empty() || fp_samples_.empty() || path_.points.size() < 2) {
+    return false;
+  }
+  const double res = map->info.resolution;
+  const int gw = static_cast<int>(map->info.width);
+  const int gh = static_cast<int>(map->info.height);
+  const double ox = map->info.origin.position.x;
+  const double oy = map->info.origin.position.y;
+  if (res <= 1e-6 || gw <= 0 || gh <= 0) return false;
+  const size_t n = path_.points.size();
+  const double s_end = s_cur_ + std::max(0.1, dist);
+  size_t i = idx_;
+  while (i < n && s_[i] <= s_end) {
+    const size_t ia = (i == 0) ? 0 : i - 1;
+    const size_t ib = (i + 1 < n) ? i + 1 : i;
+    const double th = std::atan2(path_.points[ib].pose.y - path_.points[ia].pose.y,
+                                 path_.points[ib].pose.x - path_.points[ia].pose.x);
+    const double c = std::cos(th), sn = std::sin(th);
+    const double wx = path_.points[i].pose.x - sn * offset;
+    const double wy = path_.points[i].pose.y + c * offset;
+    for (const auto & q : fp_samples_) {
+      const double px = wx + c * q.first - sn * q.second;
+      const double py = wy + sn * q.first + c * q.second;
+      const int gx = static_cast<int>(std::floor((px - ox) / res));
+      const int gy = static_cast<int>(std::floor((py - oy) / res));
+      // 3x3 邻域 -> 约 5cm 安全裕量, 避免"理论能过、实际蹭到"
+      for (int dx = -1; dx <= 1; ++dx) {
+        for (int dy = -1; dy <= 1; ++dy) {
+          const int x = gx + dx, y = gy + dy;
+          if (x < 0 || y < 0 || x >= gw || y >= gh) continue;
+          if (map->data[static_cast<size_t>(y) * gw + x] >= core::kCostLethal) {
+            return true;
+          }
+        }
+      }
+    }
+    // 沿路径前进约 0.08m 采样一次
+    size_t j = i + 1;
+    while (j < n && s_[j] - s_[i] < 0.08) { ++j; }
+    i = j;
+  }
+  return false;
+}
+
+double RppController::offsetClearance(double offset, double dist) const
+{
+  return pathBlockedAhead(dist, offset) ? 0.0 : 1.0;
+}
+
 void RppController::setPath(const core::Path & path)
 {
   path_ = path;
@@ -459,18 +516,85 @@ core::VelocityCommand RppController::computeVelocityCommand(
   L = std::min(std::max(L, la_min), la_max);
   const size_t la = lookaheadIndex(s_cur_ + L);
   const auto & ref = path_.points[la].pose;
-  const double dx = ref.x - cp.x;
-  const double dy = ref.y - cp.y;
+
+  // ---- 路径避障 (可配置): 前方路径被挡 -> 选左/右做横向偏移绕行, 通过后回原线 ----
+  double avoid_dx = 0.0, avoid_dy = 0.0;
+  if (cfg_.path_avoidance && cfg_.avoid_max_offset > 0.0) {
+    const double trig = std::max(0.3, cfg_.avoid_trigger_dist);
+    const double cdt = cfg_.control_dt > 1e-3 ? cfg_.control_dt : 0.1;
+    const double rate = std::max(0.05, cfg_.avoid_rate) * cdt;
+    const bool blocked = pathBlockedAhead(trig, avoid_offset_);
+    double target = 0.0;
+    if (blocked) {
+      avoid_hold_ = 2.0;
+      // 选边: 在最大偏移处看哪边能过 (给足绕行空间), 之后一直用这边.
+      if (avoid_side_ == 0) {
+        const double m = cfg_.avoid_max_offset;
+        if (!pathBlockedAhead(trig, m)) { avoid_side_ = +1; }
+        else if (!pathBlockedAhead(trig, -m)) { avoid_side_ = -1; }
+      }
+      if (avoid_side_ != 0) {
+        // 在同一侧找"最小的能过偏移"; 越靠近障碍需要越大 (每拍重算, 会随距离增长)
+        const double cand[] = {0.40, 0.60, 0.80};
+        double need = cfg_.avoid_max_offset;
+        for (size_t k = 0; k < 3; ++k) {
+          const double off = std::min(cand[k], cfg_.avoid_max_offset);
+          if (!pathBlockedAhead(trig, avoid_side_ * off)) { need = off; break; }
+        }
+        avoid_target_ = avoid_side_ * need;
+      }
+      target = avoid_target_;
+    } else {
+      // 刚经过障碍: 保持偏移一小段, 避免"一清就回"造成来回摆
+      avoid_hold_ = std::max(0.0, avoid_hold_ - cdt);
+      if (avoid_hold_ > 0.0) {
+        target = avoid_target_;
+      } else {
+        target = 0.0;
+        if (std::fabs(avoid_offset_) < 1e-3) { avoid_side_ = 0; avoid_target_ = 0.0; }
+      }
+    }
+    if (avoid_offset_ < target) {
+      avoid_offset_ = std::min(avoid_offset_ + rate, target);
+    } else if (avoid_offset_ > target) {
+      avoid_offset_ = std::max(avoid_offset_ - rate, target);
+    }
+    avoid_active_ = std::fabs(avoid_offset_) > 1e-3;
+    if (cfg_.debug_probe && avoid_active_) {
+      static int dn = 0;
+      if (++dn % 20 == 0) {
+        std::cerr << "[Avoid] off=" << avoid_offset_ << " target=" << avoid_target_
+                  << " side=" << avoid_side_ << " blocked=" << (blocked ? 1 : 0) << std::endl;
+      }
+    }
+    if (avoid_active_) {
+      const size_t ia = (la == 0) ? 0 : la - 1;
+      const size_t ib = (la + 1 < path_.points.size()) ? la + 1 : la;
+      const double th_la = std::atan2(path_.points[ib].pose.y - path_.points[ia].pose.y,
+                                      path_.points[ib].pose.x - path_.points[ia].pose.x);
+      avoid_dx = -std::sin(th_la) * avoid_offset_;
+      avoid_dy = std::cos(th_la) * avoid_offset_;
+    }
+  }
+
+  const double dx = (ref.x + avoid_dx) - cp.x;
+  const double dy = (ref.y + avoid_dy) - cp.y;
   const double dist = std::hypot(dx, dy);
   const int dir = dirAt(idx_);
   const double heading_ref = (dist > 1e-3) ? std::atan2(dy, dx) : ref.theta;
   double e_theta = normAngle(heading_ref - cp.theta);
   if (dir < 0) e_theta = normAngle(e_theta - M_PI);
 
-  // 横向误差 (路径切向叉积)
+  // 横向误差 (相对当前参考线; 绕障时相对偏移后的线)
   const auto & cur = path_.points[idx_].pose;
-  const double tang = std::atan2(ref.y - cur.y + 1e-9, ref.x - cur.x + 1e-9);
-  const double e_y = std::sin(tang) * (cp.x - cur.x) - std::cos(tang) * (cp.y - cur.y);
+  const size_t iap = (idx_ == 0) ? 0 : idx_ - 1;
+  const size_t ibp = (idx_ + 1 < path_.points.size()) ? idx_ + 1 : idx_;
+  const double tang = std::atan2(path_.points[ibp].pose.y - path_.points[iap].pose.y,
+                                 path_.points[ibp].pose.x - path_.points[iap].pose.x);
+  const double cur_off_x = -std::sin(tang) * avoid_offset_;
+  const double cur_off_y = std::cos(tang) * avoid_offset_;
+  const double e_y = std::sin(tang) * (cp.x - (cur.x + cur_off_x)) -
+                     std::cos(tang) * (cp.y - (cur.y + cur_off_y));
 
   // rotate_to_heading (等价 nav2 rotation_shim / RPP use_rotate_to_heading):
   // 航向差超过 rotate_to_heading_min_angle 且车还没在走 -> 原地转到路径朝向,
@@ -520,6 +644,10 @@ core::VelocityCommand RppController::computeVelocityCommand(
     v_ref = std::min(v_ref, std::max(app_min, max_vx_ * reach / app_dist));
   }
   v_ref = std::max(v_ref, min_speed);   // 防止任何调速把车压死
+  // 绕障时降速: 侧向让开需要时间收敛, 速度低一点更稳 (老项目避障也在低速档)
+  if (avoid_active_) {
+    v_ref = std::min(v_ref, std::max(0.25, 0.55 * max_vx_));
+  }
 
   const double v_des = dir * v_ref;
   double v = std::max(last_v_ - max_ax_ * 0.1,

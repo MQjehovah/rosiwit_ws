@@ -688,3 +688,15 @@ xzrobot-start 继承后 roslaunch 用 $(optenv NAV_BACKEND new) 读取。
 切到 legacy 后验证：pgrep -af robot_move_base 指向
 /opt/ros/melodic/lib/robot_movebase/robot_move_base，且
 osparam get /robot_move_base/use_teb_planner = true、max_v = 0.8。
+## 16. 新节点路径避障（RPP + 横向绕行，2026-12-07 22:00）
+
+path_avoidance: true（RPP）：前方 1.5m 内路径被 lethal 挡住时，在
+void_max_offset 处选左/右能过的一侧，按 0.4/0.6/0.8 选最小可行偏移，
+绕行时限速到  .55*max_v，通过后保持 2s 再回原线。
+
+- 代码：pp_controller.cpp 的 pathBlockedAhead() + computeVelocityCommand()；
+- 参数：path_avoidance / avoid_max_offset / avoid_trigger_dist / avoid_rate；
+- 离线：0.4m 方块 + 0.9x0.6 车体，min 距中心 0.51–0.59m（碰撞边界 0.5m），能回线；
+- 局限：反应式、只处理前方阻挡，不做移动目标预测。
+
+切回老节点已停用（NAV_BACKEND=new）；老节点仅作参考，不再运行。
