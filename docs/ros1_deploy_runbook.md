@@ -399,7 +399,7 @@ sudo systemctl restart xzrobot
 
 源码树回滚：`tar xzf $B/src_before.tgz -C ~/rosiwit_ws` 后重新编译。
 
-## 11. 2026-12-06 现场配置：机器自带的覆盖文件（随机器走，不随版本刷掉；**尚未部署**）
+## 11. 2026-12-06 现场配置：机器自带的覆盖文件（随机器走，不随版本刷掉；**2026-12-07 起 14003AO3 已启用，见 §12**）
 
 设计见 `docs/superpowers/specs/2026-12-06-slam-debug-state-design.md` 第二节。
 
@@ -446,3 +446,76 @@ grep -a '\[slam_algo\] config:' /tmp/*/<uuid>/xz_3d_slam-23-stdout.log | tail -1
 
 部署包 `deploy_93be89c.tgz`（§10.3）已包含跟踪线程过载修复、调试状态话题和现场配置三部分，共 48 个文件。
 §10.2 里 00:10 的设备树核对只覆盖前 33 个文件，解包前要用新的 `md5_base.txt` 重新核对一遍。
+
+## 12. 2026-12-07：14003AO3 升级到 `0.1.7+426ced8`（deb + 现场配置文件首次启用）
+
+**升级前**：设备没装过 deb，SLAM 是 12-03 用 `~/rosiwit_ws` 原生编译后手工替换的 `build_1203f`；厂商 launch 10-20 已换成我们的节点
+（`xz_3d_slam.launch:35` → `pkg="rosiwit_slam_ros1"`）；安装目录的 `default.yaml` 是 2026-11-03 的现场版（462 行）+ 12-03 的阈值编辑，
+不是任何一版出厂默认。升级前定位正常（`[quality] state=LOCALIZED fitness 0.97 inl≈800`）。
+
+**现场参数迁移**：设备现装 `default.yaml` 与目标提交 `426ced81` 的出厂默认做语义比对，31 个键不同，逐项核对后全部按现场值写进
+`/opt/xzrobot/config/rosiwit_slam/config.json`（现场配置机制第一次在设备上真正启用；出厂 `default.yaml` 由 deb 原样覆盖）。
+
+- 明确的现场调参：`localization.pipeline.matcher gicp`、`matcher.max_correspondence_dist 2.5`、`voxel_resolution 0.4`、
+  `dynamic_filter true`、`transformation_epsilon 1e-6`、`planar.mode none`、`accept.mode 1`、`accept.min_coverage 0.35`、
+  `monitor.lost_patience 100`、`motion_prior.use_odom true`、`local_map.cache_move 0.5`、`global.fpfh_*`、`retry_interval 45`、
+  `maintainer.*`、`absolute.enabled false`；`mapping.frontend.acc_noise/gyro_noise 0.002`、`*_bias_random_walk 0.0001`、
+  `imu_init_samples 400`、`dynamic_removal true`、`grid.max_range 30`、`grid.post_pipeline +dilate`。
+- 11-03 之后没再跟过的旧出厂值同样按现场值保留（不改变行为）：`local_map.max_keyframes 15`（工厂 24）、
+  `loop_closure.icp_fitness_thresh 1.0`（工厂 0.5）。现场对比后要不要跟到新出厂值，另定。
+- 设备现装文件里 21 个上游已删的键没有写进现场配置（`global.pipeline` / `pipeline_mode` / `slam_algorithm`、
+  `global.map.resolution`、`localization.absolute.max_trans`、`fusion.*` 旧门控、`global.reloc_accept_score`、
+  `maintainer.autosave_frames`、`pose_fusion`、`bbs_mount_r`）。启动模式由 launch 的 `slam_init_type` 决定（重启后 = `free`，
+  App 自动切回 `Ttt` 地图定位），`global.pipeline_mode: mapping` 不再起作用。
+- 迁移前的文件：设备 `~/slam_deploy/backup_1207_ao3/installed_default.yaml`；本机 `ao3_deploy/upload/ao3_yaml_before.yaml`
+  （md5 `35d5ec3610808a5474a19e73ff780a16`）。现场配置原样存在仓库 `dist/site_config_14003AO3.json`
+  （md5 `c8cbe053b23341a714fbbeec7156b473`，31 个键；设备上的 `/opt/xzrobot/config/rosiwit_slam/config.json` 与它相同）。
+
+**步骤**（设备与开发机同在 192.168.21.0/24，用本机 HTTP 直接传，替代 §9.1 的终端 base64）：
+
+```bash
+# 本机: 临时文件服务 (GET 下载 / PUT 上传; 脚本见 ao3_deploy/file_xfer_server.py)
+python file_xfer_server.py <dir> 8123
+# 设备:
+curl -sS -o /tmp/ao3_slam.deb http://192.168.21.234:8123/ao3_slam.deb
+md5sum /tmp/ao3_slam.deb                  # de10785b1c650523893e039d66fe101e
+sudo mkdir -p /opt/xzrobot/config/rosiwit_slam
+sudo install -m 644 -o xzrobot -g xzrobot /tmp/ao3_slam_config.json /opt/xzrobot/config/rosiwit_slam/config.json
+sudo DEBIAN_FRONTEND=noninteractive dpkg -i /tmp/ao3_slam.deb
+sudo systemctl restart xzrobot
+```
+
+**备份**：`~/slam_deploy/backup_1207_ao3/`——节点 + `librosiwit_slam.so` + `librosiwit_slam_ros1_lib.so` + `librosiwit_common.so` +
+`libfast_gicp.so`、`installed_default.yaml`、`share_before.tgz`（49 KB）。
+
+**验证（2026-12-07 15:36–15:40）**：
+
+| 看哪里 | 结果 |
+|---|---|
+| `dpkg -l` | `rosiwit-slam-ros1 0.1.7+426ced8`，`dpkg -i` 无依赖问题 |
+| 启动 `[slam_algo] config:` | `site=/opt/xzrobot/config/rosiwit_slam/config.json state=applied applied=31 unknown=0 rejected=0` |
+| `[compat] core yaml` | `/dev/shm/rosiwit_slam/config.effective.25549.yaml`；文件里 `matcher: gicp`、`acc_noise 0.002`、`max_range 30`、`max_keyframes 15`、`odom_mode fuse`、`genz_p2p_cov_scale 0.05`、`ground_follow_z false` |
+| `[LocPipeline]` | `matcher=gicp ... accept_mode=1`（现场值生效，不是出厂 fast_gicp / accept_mode 0） |
+| 节点/服务/话题 | `/xz_3d_slam` 在、9 个服务、`/slam/info` 16 Hz、新增 `/slam/debug/state`（`site_state: applied`、`overrides_applied: 31`） |
+| 定位 | `[quality] state=LOCALIZED fitness 0.975–0.978 inl≈780`；`[locstate]` 10 s 内位姿抖动 < 1 cm；map `Ttt` 由 App 自动切回 |
+| 实时性 | `TRACKING OVERLOADED=0`、`dropped_frames=0`、积压 3/4 |
+| 其他 | `robot_move_base` 正常；`tracking thread scheduling: NOT realtime`（§4.1 的 drop-in 本来就没装，与升级前一致） |
+
+**回滚**（回到 12-03 的二进制 + 旧配置；不删 deb，`dpkg -l` 会暂时仍显示 0.1.7）：
+
+```bash
+B=~/slam_deploy/backup_1207_ao3
+for f in rosiwit_slam_ros1/rosiwit_slam_ros1_node:rosiwit_slam_ros1/rosiwit_slam_ros1_node \
+         librosiwit_slam.so:librosiwit_slam.so librosiwit_slam_ros1_lib.so:librosiwit_slam_ros1_lib.so \
+         librosiwit_common.so:librosiwit_common.so libfast_gicp.so:libfast_gicp.so; do
+  sudo install -m 775 -o xzrobot -g xzrobot $B/bin/${f%%:*} /opt/ros/melodic/lib/${f##*:}.new && \
+    sudo mv -f /opt/ros/melodic/lib/${f##*:}.new /opt/ros/melodic/lib/${f##*:}
+done
+cat $B/installed_default.yaml > /opt/ros/melodic/share/rosiwit_slam_ros1/config/default.yaml
+sudo mv /opt/xzrobot/config/rosiwit_slam/config.json \
+        /opt/xzrobot/config/rosiwit_slam/config.json.disabled_1207   # 12-03 的二进制不读它, 留着也无害
+sudo systemctl restart xzrobot
+```
+
+彻底移回厂商/旧包：`sudo dpkg -r rosiwit-slam-ros1` 会把 `/opt/ros/melodic/lib/rosiwit_slam_ros1/` 和 share 里的包文件一起删掉，
+必须先有别的节点可用（vendor launch 备份是 `xz_3d_slam.launch.rosiwit_bak_20261020`），不要单独 `dpkg -r`。
