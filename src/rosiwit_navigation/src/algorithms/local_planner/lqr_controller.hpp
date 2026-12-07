@@ -73,6 +73,8 @@ private:
   double curv_window_ = 0.40;     // 曲率弧长窗口 (m)
   double kappa_filter_ = 0.5;     // kappa 一阶低通 (1=关)
   double path_smooth_window_ = 0.0;  // 路径预平滑窗口 (m, 0=关)
+  double lat_accel_ = 1.0;           // 曲率限速的横向加速度 (m/s^2)
+  double feedforward_preview_ = 0.25;  // 前馈曲率预瞄 (m)
   double last_v_ = 0.0, last_w_ = 0.0;
   bool initialized_ = false;
   bool goal_reached_ = false;

@@ -566,3 +566,42 @@ pkill -f 'rosiwit_navigation_ros1/rosiwit_navigation_ros1_node'   # roslaunch re
 
 **待验证（现场跑一条 5L 任务）**：三段全部执行、`result=1` 段号=2、用时约 3.5–4 min、
 无 nav ERROR/过载；bag 里 `/cmd_vel` 航向摆动和贴线误差按上面的指标复核。
+
+## 14. 2026-12-07 追加：最高 1.2 m/s（驱动 + 速度剖面）
+
+现场要求最高 1.2 m/s。**只改导航没用**：驱动 `/opt/xzrobot/configs/driver_calib.yaml` 的
+`MaxXVel: 0.5` 会把 cmd_vel 压到 0.5（`MaxXAcc: 1.2`、`MaxWAcc: 1.0`）。
+
+**驱动**（先备份，再改主配置；`xzrobot_chassis.launch` 只读 `/opt/xzrobot/configs/driver_calib.yaml`）：
+```bash
+B=~/slam_deploy/backup_1207_nav
+cp -p /opt/xzrobot/configs/driver_calib.yaml $B/driver_calib.yaml
+sudo sed -i 's/^MaxXVel:.*/MaxXVel: 1.2/' /opt/xzrobot/configs/driver_calib.yaml
+# 同步两份 share 副本 (别的 launch/标定工具可能读)
+sudo sed -i 's/^MaxXVel:.*/MaxXVel: 1.2/' /opt/ros/melodic/share/xzrobot_chassis/driver_calib.yaml \
+    /opt/ros/melodic/share/chassis/driver_calib.yaml
+source /opt/ros/melodic/setup.bash
+rosparam set /xzrobot_driver/MaxXVel 1.2    # respawn 读参数服务器
+```
+只 kill 驱动节点 respawn 时 roslaunch 不会重跑 `<rosparam file>`，所以要么 `rosparam set` + kill，
+要么整机 `sudo systemctl restart xzrobot`（更干净，SLAM 会重启一次）。
+
+**导航**（`max_velocity_x: 1.2`、`max_velocity_theta: 1.0`、`max_accel_x/theta: 0.8`、
+`movebase_default_speed: 1.2`、`velocity_shaper_jerk_v: 4.0`、`velocity_shaper_jerk_w: 8.0`、
+`safety_brake_decel: 1.0`、`clearance_brake_decel: 1.0`）：
+- `beginFollowPath`/`applyPlanningResult` 用 `parameterizeTrajectory` 生成速度剖面
+  （弧长窗口曲率 + `v<=w_max/kappa` + 前向/后向加减速），写回 `velocity_x`；LQR 跟随 `|velocity_x|`。
+- 前馈曲率只预瞄 `lqr_feedforward_preview_m: 0.25`（不要用 `v*lookahead_time`，1.2 时会切弯 30cm+）。
+- `lqr_lat_accel: 0.8`、`path_max_lat_accel: 0.8`。
+- app 请求速度现在被尊重（`min(action_speed_, max)`）：navi_cmd=1 的 0.8 不会被抬到 1.2；
+  沿路径（vel=0）用 `movebase_default_speed` = 1.2。
+
+**离线（5L seg0）**：0.5 → 40.4 s/6.2 cm；0.8 → 29.1 s/6.7 cm；**1.2 → 23.4 s/8.7 cm**
+（原版 0.3 是 75.7 s/16.7 cm）。弯道/U 形掉头自动降到 0.4–0.6，直线才到 1.2。
+转弯/直行衔接：旧版弯道台阶速度 + 加速度从 +a 瞬跳 -a（现场 0.5 版反馈“生硬”）；
+新版速度剖面（前后向加减速）+ 速度整形 jerk 限制（4/8），jerk 峰值 15.2→6.7。
+
+**安全**：`safety_brake_decel` 先按 1.0（动态 stop 区在 1.2 m/s 约 1.1 m 前）；
+第一次 1.2 必须有人守着急停；有条件先做一次实车制动测试（1.2 → 0），按实测改 `safety_brake_decel`。
+回滚：`cp $B/driver_calib.yaml /opt/xzrobot/configs/driver_calib.yaml` + `rosparam set MaxXVel 0.5` +
+恢复上一版导航（§13 的备份）+ 重启。

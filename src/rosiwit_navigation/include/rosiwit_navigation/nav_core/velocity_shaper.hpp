@@ -28,6 +28,8 @@ struct VelocityShaperConfig
   double max_w = 1.5;         // 绝对上限 (rad/s)
   double max_acc_v = 0.5;     // m/s^2
   double max_acc_w = 1.0;     // rad/s^2
+  double max_jerk_v = 0.0;    // m/s^3, 0 = 不限 (旧行为); >0 时加速度按 jerk 爬坡
+  double max_jerk_w = 0.0;    // rad/s^3
   double deadband_v = 0.0;    // m/s
   double deadband_w = 0.0;    // rad/s
 };
@@ -47,13 +49,37 @@ public:
     out.linear_x = limit(cmd.linear_x, last_.linear_x, config_.max_acc_v * step, config_.max_v);
     out.lateral_y = cmd.lateral_y;
     out.angular_z = limit(cmd.angular_z, last_.angular_z, config_.max_acc_w * step, config_.max_w);
+    // 加速度也做一阶爬坡 (jerk 限制): 转弯/直行切换时不会从 +a 瞬间跳到 -a.
+    if (config_.max_jerk_v > 0.0) {
+      const double a_des = (out.linear_x - last_.linear_x) / step;
+      acc_v_ = clampDelta(a_des, acc_v_, config_.max_jerk_v * step, config_.max_acc_v);
+      const double shaped = last_.linear_x + acc_v_ * step;
+      const double target = std::max(-config_.max_v, std::min(config_.max_v, cmd.linear_x));
+      out.linear_x = ((target - last_.linear_x) * (shaped - target) > 0.0) ? target : shaped;
+    } else {
+      acc_v_ = (out.linear_x - last_.linear_x) / step;
+    }
+    if (config_.max_jerk_w > 0.0) {
+      const double a_des = (out.angular_z - last_.angular_z) / step;
+      acc_w_ = clampDelta(a_des, acc_w_, config_.max_jerk_w * step, config_.max_acc_w);
+      const double shaped = last_.angular_z + acc_w_ * step;
+      const double target = std::max(-config_.max_w, std::min(config_.max_w, cmd.angular_z));
+      out.angular_z = ((target - last_.angular_z) * (shaped - target) > 0.0) ? target : shaped;
+    } else {
+      acc_w_ = (out.angular_z - last_.angular_z) / step;
+    }
     if (std::fabs(out.linear_x) < config_.deadband_v) { out.linear_x = 0.0; }
     if (std::fabs(out.angular_z) < config_.deadband_w) { out.angular_z = 0.0; }
     last_ = out;
     return out;
   }
 
-  void reset() { last_ = VelocityCommand(); }
+  void reset()
+  {
+    last_ = VelocityCommand();
+    acc_v_ = 0.0;
+    acc_w_ = 0.0;
+  }
 
   const VelocityCommand & last() const { return last_; }
 
@@ -66,8 +92,18 @@ private:
     return std::max(lo, std::min(hi, target));
   }
 
+  static double clampDelta(double target, double current, double max_delta, double abs_max)
+  {
+    target = std::max(-abs_max, std::min(abs_max, target));
+    const double lo = current - max_delta;
+    const double hi = current + max_delta;
+    return std::max(lo, std::min(hi, target));
+  }
+
   VelocityShaperConfig config_;
   VelocityCommand last_;
+  double acc_v_ = 0.0;
+  double acc_w_ = 0.0;
 };
 
 }  // namespace core

@@ -164,6 +164,8 @@ struct ControllerConfig
   double lqr_curvature_window = 0.40;  // 曲率 (Menger): 前后各 0.40 m
   double lqr_kappa_filter = 0.5;       // kappa 一阶低通系数, 1=关
   double lqr_path_smooth_window = 0.0; // 路径预平滑 (m), 0=关
+  double lqr_lat_accel = 1.0;          // 曲率限速的横向加速度 (m/s^2)
+  double lqr_feedforward_preview = 0.25;  // 前馈曲率预瞄距离 (m)
   /// 控制周期 (s): 模型型控制器 (LQR) 的离散 dt, 由 controller_frequency 决定.
   /// 不要再在控制器里硬编码 0.1 —— 改频率会让增益和实际周期不匹配.
   double control_dt = 0.1;

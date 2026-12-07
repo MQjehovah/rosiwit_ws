@@ -92,11 +92,47 @@
 - 单元测试：`test_lqr_dense_path` 3/3（旧版在锯齿路径用 14.8 cm 失败，说明用例能区分修复）；
   `test_follow_path_sequence` 4/4。
 
+## 追加需求（2026-12-07）：最高 1.2 m/s
+
+现场要求最高 1.2 m/s。排查发现两层限制：
+- **驱动** `/opt/xzrobot/configs/driver_calib.yaml` 的 `MaxXVel: 0.5`（驱动会把 cmd_vel 压到 0.5），
+  `MaxXAcc: 1.2`、`MaxWAcc: 1.0`。导航配再高也没用，必须同步改驱动配置并重启驱动。
+- **导航速度剖面/前馈**：只改 `max_velocity_x` 会在弯道前 1.8 m 就把角速度打满（前馈曲率用
+  `v*lookahead_time`），切弯 30 cm+。改为：
+  - `beginFollowPath`/`applyPlanningResult` 用 `parameterizeTrajectory` 生成速度剖面
+    （弧长窗口曲率 + `v<=w_max/kappa` + 前向/后向加减速），写回 `velocity_x`（幅度=参考速度）；
+  - LQR 直接跟随 `|velocity_x|`；前馈曲率只预瞄固定 `lqr_feedforward_preview_m=0.25`
+    （不再随速度放大）；
+  - 速度上限 1.2、`max_velocity_theta=1.0`、`max_accel_x/theta=1.0`、`movebase_default_speed=1.2`；
+  - app 请求的速度现在被尊重（`computeVelocityCommand` 用 `min(action_speed_, max)`），
+    所以 navi_cmd=1 的 0.8 不会被抬到 1.2；
+  - 安全：`safety_brake_decel=1.0`（动态 stop 区按 v²/(2a)+v*0.2+0.15，1.2 m/s 约 1.1 m 前），
+    `clearance_brake_decel=1.0`。
+
+5L seg0 离线（新 LQR + 速度剖面 + jerk 限制，理想独轮车）：
+
+| vmax | 用时 | 平均速度 | 峰值 | 横向 p95 | jerk max | 航向角加速度 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0.5 | 40.4 s | 0.43 | 0.50 | 6.2 cm | — | — |
+| 0.8 | 29.1 s | 0.59 | 0.80 | 6.7 cm | — | — |
+| **1.2** | **23.4 s** | **0.75** | **1.20** | **8.7 cm** | **6.7** | **0.8 rad/s²** |
+| 1.2（无 jerk 限制） | 24.4 s | 0.71 | 1.20 | 7.7 cm | 15.2 | 1.0 |
+
+原版 0.3 m/s 是 75.7 s / 16.7 cm；新版 1.2 在同一条路径上快 3 倍、贴线反而更好。
+弯道/U 形掉头由剖面降到 0.4–0.6（`w_max/kappa` 和横向加速度 0.8 m/s² 决定），直线才到 1.2。
+**生硬问题**（现场 0.5 版反馈）：旧版弯道 `|kappa|>1 → 0.15` 的台阶速度 + 加速度从 +a 瞬跳 -a；
+新版用速度剖面（前后向加减速积分）+ 速度整形 jerk 限制（`velocity_shaper_jerk_v=4`、
+`jerk_w=8`）+ `max_accel_x/theta=0.8`，jerk 峰值 15.2→6.7，转弯/直行衔接连续。
+
+**待现场验证**：驱动 1.2 的制动距离（`safety_brake_decel` 先按 1.0 保守）、1.2 下 SLAM matching、
+完整 5L 任务（三段）用时与贴线。第一次必须有人守着急停。
+
 ## 实施状态（2026-12-07）
 
 - 代码/单测完成；核心全部单测与 HEAD 基线一致（仅有 6 个 HEAD 就存在的本机环境失败）。
 - 设备 14003AO3：nav 源码同步 → `catkin_make`（BUILD_RC=0）→ 安装 node/.so/config →
   `rosparam load` + kill 节点让 roslaunch respawn。验证：参数 0.5/0.5/0.15/0.40/0.5、
   二进制含 `FAILED_SEGMENT_PLAN`、SLAM 仍 LOCALIZED（matching 0.976）。
-- 待办：现场跑一次 5L 任务，bag 复核三段执行/贴线/用时；再决定 0.8 是否另开任务。
+- 1.2 m/s 追加（同日）：驱动 `MaxXVel 0.5→1.2` + 导航 1.2/1.0/1.0 + 速度剖面/固定预瞄；
+  离线 seg0 24.4 s / 7.7 cm。待装设备 + 现场有人值守跑一次。
 

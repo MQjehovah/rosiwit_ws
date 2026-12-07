@@ -105,6 +105,9 @@ bool LqrController::initialize(const core::ControllerConfig& config) {
   kappa_filter_ = config.lqr_kappa_filter > 0 ? config.lqr_kappa_filter : 1.0;
   kappa_filter_ = std::min(1.0, kappa_filter_);
   path_smooth_window_ = std::max(0.0, config.lqr_path_smooth_window);
+  lat_accel_ = config.lqr_lat_accel > 0 ? config.lqr_lat_accel : 1.0;
+  feedforward_preview_ = config.lqr_feedforward_preview > 0
+      ? config.lqr_feedforward_preview : 0.25;
   // dt 由 controller_frequency 决定 (节点注入), 不再硬编码 0.1
   control_dt_ = config.control_dt > 1e-4 ? config.control_dt : 0.1;
   footprint_ = config.footprint;
@@ -296,11 +299,10 @@ core::VelocityCommand LqrController::computeVelocityCommand(
   // 1) 路径投影 (只在前向窗口内, 防止往返路径跳到回程)
   idx_ = std::max(idx_, findNearest(pose));
 
-  // 2) 前视点只用来取曲率前馈 (preview); 误差用最近点 (标准 LQR 路径误差模型).
-  const double v_now = std::fabs(vel.linear_x);
-  double L = std::min(max_lookahead_,
-                      std::max(min_lookahead_, v_now * lookahead_time_));
-  const size_t la = lookaheadIndex(idx_, L);
+  // 2) 前馈曲率: 只预瞄固定 feedforward_preview_ (默认 0.25m).
+  //    以前用 v*lookahead_time: 1.2m/s 时预瞄 1.8m, 弯道前 1.8m 就打满角速度,
+  //    大幅切弯 (5L 仿真 lat95 30cm+). 误差点本来就是最近点, 不需要长预瞄.
+  const size_t la = lookaheadIndex(idx_, feedforward_preview_);
   double kappa = pathCurvature(la);
   kappa = std::max(-2.0, std::min(2.0, kappa));
   if (kappa_filter_ < 1.0) {
@@ -348,8 +350,18 @@ core::VelocityCommand LqrController::computeVelocityCommand(
 
   // 6) 参考速度 + 障碍预检 (LQR 本身不看代价地图, 这里补一次前视轮廓检查)
   double v_ref = max_vx_;
-  // 曲率大 (半径 <1m) 限速: 弧线扫掠宽度随 1/r 增长
-  if (std::fabs(kappa) > 1.0) v_ref = std::min(v_ref, 0.15);
+  // 参考速度: 节点用 parameterizeTrajectory 把"曲率/角速度/加减速"速度剖面写进
+  // 路径点的 velocity_x; 这里直接跟随 (没有剖面时就是 max_vx_).
+  {
+    const double v_path = std::fabs(path_.points[idx_].velocity_x);
+    if (v_path > 0.02) { v_ref = std::min(v_ref, v_path); }
+  }
+  // 曲率/角速度限速: 没有剖面的调用方 (直接给路径) 也安全; 有剖面时同源冗余.
+  {
+    const double kk = std::max(1e-3, std::fabs(kappa));
+    v_ref = std::min(v_ref, std::sqrt(std::max(0.05, lat_accel_) / kk));
+    if (max_vw_ > 0.05) { v_ref = std::min(v_ref, max_vw_ / kk); }
+  }
   // 航向偏差降速
   v_ref *= std::max(0.35, 1.0 - std::fabs(e_theta) / 1.2);
   // 末端减速

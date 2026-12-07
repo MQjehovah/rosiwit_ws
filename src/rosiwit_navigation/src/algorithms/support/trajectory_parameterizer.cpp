@@ -39,25 +39,47 @@ core::TimedTrajectory parameterizeTrajectory(const core::Path & path,
     traj.points[i].s = s;
   }
 
-  // 2) 速度上限: 曲率限速 + 旋转段 v=0
+  // 2) 速度上限: 曲率限速 + 角速度上限 + 旋转段 v=0
+  //    曲率用弧长窗口 (前后各 0.25m), 不再用相邻 3 点: 2cm 点距时相邻 3 点只有
+  //    4cm 基线, 地图栅格/轮廓提取的 3mm 锯齿会把 kappa 放大成尖峰, 速度跟着抖.
+  const double kappa_half = 0.25;
+  auto curvatureAt = [&](size_t i) -> double {
+    size_t a = i, c = i;
+    double acc = 0.0;
+    while (a > 0 && acc < kappa_half) {
+      acc += std::hypot(path.points[a].pose.x - path.points[a - 1].pose.x,
+                        path.points[a].pose.y - path.points[a - 1].pose.y);
+      --a;
+    }
+    acc = 0.0;
+    while (c + 1 < n && acc < kappa_half) {
+      acc += std::hypot(path.points[c + 1].pose.x - path.points[c].pose.x,
+                        path.points[c + 1].pose.y - path.points[c].pose.y);
+      ++c;
+    }
+    const auto & pa = path.points[a].pose;
+    const auto & pb = path.points[i].pose;
+    const auto & pc = path.points[c].pose;
+    const double ab = std::hypot(pb.x - pa.x, pb.y - pa.y);
+    const double bc = std::hypot(pc.x - pb.x, pc.y - pb.y);
+    const double ca = std::hypot(pc.x - pa.x, pc.y - pa.y);
+    const double area2 = std::fabs((pb.x - pa.x) * (pc.y - pa.y) -
+                                   (pc.x - pa.x) * (pb.y - pa.y));
+    if (ab < 1e-6 || bc < 1e-6 || ca < 1e-6 || area2 < 1e-9) { return 0.0; }
+    return 2.0 * area2 / (ab * bc * ca);
+  };
   std::vector<double> vmax(n, limits.max_v);
   for (size_t i = 0; i < n; ++i) {
     if (std::fabs(path.points[i].velocity_x) < 0.1) { vmax[i] = 0.0; continue; }
-    double kappa = 0.0;
-    if (i > 0 && i + 1 < n) {
-      const auto & a = path.points[i - 1].pose;
-      const auto & b = path.points[i].pose;
-      const auto & c = path.points[i + 1].pose;
-      const double ab = std::hypot(b.x - a.x, b.y - a.y);
-      const double bc = std::hypot(c.x - b.x, c.y - b.y);
-      const double ca = std::hypot(a.x - c.x, a.y - c.y);
-      const double area2 = std::fabs((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y));
-      if (ab > 1e-6 && bc > 1e-6 && ca > 1e-6) kappa = 2.0 * area2 / (ab * bc * ca);
-    }
+    const double kappa = curvatureAt(i);
     const double v_curve = (kappa > 1e-6)
         ? std::sqrt(std::max(0.01, limits.max_lat_accel) / kappa)
         : limits.max_v;
     vmax[i] = std::min(limits.max_v, v_curve);
+    // 角速度上限: v <= w_max / kappa (差分驱动转不过来的弯必须先减速)
+    if (kappa > 1e-6 && limits.max_w > 0.05) {
+      vmax[i] = std::min(vmax[i], limits.max_w / kappa);
+    }
   }
 
   // 3) 双向加速度积分 + cusp 归零

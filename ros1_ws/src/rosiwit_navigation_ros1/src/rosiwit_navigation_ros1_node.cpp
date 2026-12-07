@@ -578,6 +578,8 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
       scfg.max_w = max_velocity_theta_;
       scfg.max_acc_v = max_accel_x_;
       scfg.max_acc_w = max_accel_theta_;
+      scfg.max_jerk_v = pnh_.param<double>("velocity_shaper_jerk_v", 0.0);
+      scfg.max_jerk_w = pnh_.param<double>("velocity_shaper_jerk_w", 0.0);
       scfg.deadband_v = deadband_velocity_v_;
       scfg.deadband_w = deadband_velocity_w_;
       velocity_shaper_.configure(scfg);
@@ -976,6 +978,10 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     cfg.lqr_kappa_filter = pnh_.param<double>("lqr_kappa_filter", cfg.lqr_kappa_filter);
     cfg.lqr_path_smooth_window =
       pnh_.param<double>("lqr_path_smooth_window_m", cfg.lqr_path_smooth_window);
+    cfg.lqr_lat_accel = pnh_.param<double>("lqr_lat_accel", cfg.lqr_lat_accel);
+    cfg.lqr_feedforward_preview =
+      pnh_.param<double>("lqr_feedforward_preview_m", cfg.lqr_feedforward_preview);
+    path_max_lat_accel_ = pnh_.param<double>("path_max_lat_accel", path_max_lat_accel_);
     cfg.footprint_sample_spacing = footprint_sample_spacing_;
     cfg.path_resample_step = path_resample_step_;
     cfg.allow_reverse = allow_reverse;
@@ -2254,6 +2260,29 @@ private:
     return p;
   }
 
+  /// 给路径写一份速度剖面 (曲率/角速度/加减速), 存回每个点的 velocity_x:
+  /// 符号保留 (倒车为负), 幅值 = 该点的参考速度. LQR 直接跟随.
+  void applySpeedProfile(core::Path & path, double vmax) const
+  {
+    if (path.points.size() < 2) { return; }
+    core::TrajectoryLimits limits;
+    limits.max_v = std::max(0.05, vmax);
+    limits.max_accel = std::max(0.10, max_accel_x_);
+    limits.max_w = std::max(0.05, max_velocity_theta_);
+    limits.max_alpha = std::max(0.10, max_accel_theta_);
+    limits.max_lat_accel = std::max(0.05, path_max_lat_accel_);
+    const core::TimedTrajectory traj = planners::parameterizeTrajectory(path, limits);
+    if (!traj.valid || traj.points.size() != path.points.size()) { return; }
+    for (size_t i = 0; i < path.points.size(); ++i) {
+      const double orig = path.points[i].velocity_x;
+      if (std::fabs(orig) < 1e-6) { path.points[i].velocity_x = 0.0; continue; }
+      const double sign = orig > 0.0 ? 1.0 : -1.0;
+      // 0.12 下限: 倒车段末端 v->0 时也要保住"倒车方向", 否则 LQR 会把参考航向翻 180°.
+      const double v = std::max(std::fabs(traj.points[i].v), 0.12);
+      path.points[i].velocity_x = sign * v;
+    }
+  }
+
   /// 把一段路径变成 FOLLOW_PATH 任务. apply_back_and_forth=true 时按
   /// back_and_forth_enabled_/cusp_rotate_enabled_ 处理折返 (与旧行为一致).
   void beginFollowPath(const core::Path & core_path_in, bool is_last_segment,
@@ -2290,6 +2319,8 @@ private:
         return;
       }
     }
+    // 速度剖面: 曲率/角速度/加减速 (参数同速度整形器), 写回 velocity_x.
+    applySpeedProfile(core_path, action_speed_ > 0.01 ? action_speed_ : max_velocity_x_);
 
     nav_msgs::Path ros_path;
     ros_path.header.frame_id = map_frame_;
@@ -4553,14 +4584,25 @@ private:
     // A2: 时间参数化 (cusp/旋转段/末段由轨迹接管; 控制器可选消费)
     {
       core::TrajectoryLimits limits;
-      limits.max_v = max_velocity_x_;
+      limits.max_v = action_speed_ > 0.01
+          ? std::min(action_speed_, max_velocity_x_) : max_velocity_x_;
       limits.max_accel = max_accel_x_;
       limits.max_w = max_velocity_theta_;
       limits.max_alpha = max_accel_theta_;
-      limits.max_lat_accel = 0.5;
+      limits.max_lat_accel = std::max(0.05, path_max_lat_accel_);
       const core::TimedTrajectory traj = planners::parameterizeTrajectory(planned, limits);
-      if (controller_strategy_ && traj.valid) {
+      if (controller_strategy_ && traj.valid &&
+          traj.points.size() == current_core_path_.points.size()) {
+        // 把速度剖面写回路径: LQR 直接按 |velocity_x| 跟随; 其他控制器按方向用.
+        for (size_t i = 0; i < current_core_path_.points.size(); ++i) {
+          const double orig = current_core_path_.points[i].velocity_x;
+          if (std::fabs(orig) < 1e-6) { current_core_path_.points[i].velocity_x = 0.0; continue; }
+          const double sign = orig > 0.0 ? 1.0 : -1.0;
+          current_core_path_.points[i].velocity_x =
+              sign * std::max(std::fabs(traj.points[i].v), 0.12);
+        }
         std::lock_guard<std::mutex> cl(controller_mu_);
+        controller_strategy_->setPath(current_core_path_);
         controller_strategy_->setTrajectory(traj);
       }
     }
@@ -5962,8 +6004,12 @@ private:
       const auto core_vel = toCoreVelocity(current_velocity_);
       std::lock_guard<std::mutex> cl(controller_mu_);
       // 安全层上一拍给的减速比例 -> 控制器速度上限 (它据此重算 omega)
+      // action_speed_ = app 请求的速度 (navi_cmd=1 是 0.8, 沿路径是默认值),
+      // 不能每拍都被全局上限覆盖, 否则 app 的速度档位无效.
+      const double base_limit = action_speed_ > 0.01
+          ? std::min(action_speed_, max_velocity_x_) : max_velocity_x_;
       controller_strategy_->setVelocityLimit(
-        std::max(0.05, max_velocity_x_ * safety_speed_scale_), max_velocity_theta_);
+        std::max(0.05, base_limit * safety_speed_scale_), max_velocity_theta_);
       const auto cmd = controller_strategy_->computeVelocityCommand(core_pose, core_vel);
       return applyClearanceSpeedLimit(toRosTwist(cmd));
     }
@@ -6431,6 +6477,7 @@ private:
   double planner_footprint_margin_ = 0.06;   // 规划器轮廓外扩(最小离墙余量)
   core::Footprint planner_footprint_;        // 规划用轮廓 = 车体 + margin
   double path_resample_step_ = 0.08;
+  double path_max_lat_accel_ = 1.0;   // 速度剖面的横向加速度上限 (m/s^2)
   bool plan_goal_yaw_from_bearing_ = true;
   bool path_centering_enabled_ = true;
   double path_centering_max_shift_ = 0.15;
