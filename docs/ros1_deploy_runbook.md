@@ -613,3 +613,13 @@ rosparam set /xzrobot_driver/MaxXVel 1.2    # respawn 读参数服务器
 第一次 1.2 必须有人守着急停；有条件先做一次实车制动测试（1.2 → 0），按实测改 `safety_brake_decel`。
 回滚：`cp $B/driver_calib.yaml /opt/xzrobot/configs/driver_calib.yaml` + `rosparam set MaxXVel 0.5` +
 恢复上一版导航（§13 的备份）+ 重启。
+
+### 14.2 路径控制器切换 nav2 RPP（2026-12-07 19:00）
+
+`path_controller_name: "rpp"`（单点导航仍 `controller_name: "lqr"`）；`door_lane_enabled: false`
+（内部 U 形会被窄口逻辑误判）；`rotate_to_heading_min_angle: 0.3925`（nav2 默认，0.10 会频繁原地转）。
+`beginFollowPath` 现在把速度剖面同时 `setPath` + `setTrajectory`，RPP 用它做速度前馈。
+RPP 的 `isGoalReached` 加了 `idx_+3 >= size`（闭环路径起点=终点，否则第一步就判到达）。
+
+离线 5L @1.2：延边 19.5 s/0.89 m/s/9.7 cm；内部 69.4 s/0.84 m/s/15.8 cm；无打转。
+完整任务预计约 1:45–2:00。切回 LQR：`path_controller_name: "lqr"` + `rosparam load`。

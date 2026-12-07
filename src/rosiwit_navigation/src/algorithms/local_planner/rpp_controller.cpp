@@ -476,6 +476,9 @@ core::VelocityCommand RppController::computeVelocityCommand(
 bool RppController::isGoalReached(const core::Pose2D & pose) const
 {
   if (path_.points.empty()) return false;
+  // 闭环清洁路径的起点就在终点旁边: 必须同时要求沿路径进度到末端, 不能只看
+  // 到最后一个点的直线距离 (否则起步第一步就判"到达").
+  if (idx_ + 3 < path_.points.size()) return false;
   const auto & g = path_.points.back().pose;
   return std::hypot(g.x - pose.x, g.y - pose.y) < goal_tol_;
 }

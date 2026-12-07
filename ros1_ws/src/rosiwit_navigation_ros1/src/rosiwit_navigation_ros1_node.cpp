@@ -2262,9 +2262,9 @@ private:
 
   /// 给路径写一份速度剖面 (曲率/角速度/加减速), 存回每个点的 velocity_x:
   /// 符号保留 (倒车为负), 幅值 = 该点的参考速度. LQR 直接跟随.
-  void applySpeedProfile(core::Path & path, double vmax) const
+  core::TimedTrajectory applySpeedProfile(core::Path & path, double vmax) const
   {
-    if (path.points.size() < 2) { return; }
+    if (path.points.size() < 2) { return core::TimedTrajectory(); }
     core::TrajectoryLimits limits;
     limits.max_v = std::max(0.05, vmax);
     limits.max_accel = std::max(0.10, max_accel_x_);
@@ -2272,7 +2272,9 @@ private:
     limits.max_alpha = std::max(0.10, max_accel_theta_);
     limits.max_lat_accel = std::max(0.05, path_max_lat_accel_);
     const core::TimedTrajectory traj = planners::parameterizeTrajectory(path, limits);
-    if (!traj.valid || traj.points.size() != path.points.size()) { return; }
+    if (!traj.valid || traj.points.size() != path.points.size()) {
+      return core::TimedTrajectory();
+    }
     for (size_t i = 0; i < path.points.size(); ++i) {
       const double orig = path.points[i].velocity_x;
       if (std::fabs(orig) < 1e-6) { path.points[i].velocity_x = 0.0; continue; }
@@ -2281,6 +2283,7 @@ private:
       const double v = std::max(std::fabs(traj.points[i].v), 0.12);
       path.points[i].velocity_x = sign * v;
     }
+    return traj;
   }
 
   /// 把一段路径变成 FOLLOW_PATH 任务. apply_back_and_forth=true 时按
@@ -2320,7 +2323,8 @@ private:
       }
     }
     // 速度剖面: 曲率/角速度/加减速 (参数同速度整形器), 写回 velocity_x.
-    applySpeedProfile(core_path, action_speed_ > 0.01 ? action_speed_ : max_velocity_x_);
+    const core::TimedTrajectory profile = applySpeedProfile(
+        core_path, action_speed_ > 0.01 ? action_speed_ : max_velocity_x_);
 
     nav_msgs::Path ros_path;
     ros_path.header.frame_id = map_frame_;
@@ -2355,6 +2359,7 @@ private:
     if (controller_strategy_) {
       std::lock_guard<std::mutex> cl(controller_mu_);
       controller_strategy_->setPath(current_core_path_);
+      if (profile.valid) { controller_strategy_->setTrajectory(profile); }
     }
     global_path_pub_.publish(current_path_);
 

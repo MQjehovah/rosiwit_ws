@@ -57,7 +57,7 @@ planner_frequency: 1.0
 planner_name: "hybrid_astar"
 controller_name: "mppi"  # 单点导航 (navi_cmd=1)
 # 沿清洁路径 (navi_cmd=3): LQR, 贴线精度高且支持倒车段
-path_controller_name: "lqr"
+path_controller_name: "rpp"  # 沿清洁路径 (navi_cmd=3): nav2 RPP (解析反馈, 高速顺畅)
 # 运动 profile: clean=只前进 (倒车仅在恢复), free=允许倒车.
 # 注意: 这两个 planner 名必须写, 否则会退回代码默认 (clean_planner=astar),
 # 真机会静默从 hybrid_astar 变成 A*.
@@ -283,14 +283,14 @@ movebase_rotate_tolerance: 0.05
 movebase_prediction_horizon: 1.0
 
 inflation_cost_scaling_factor: 0.0
-door_lane_enabled: true
+door_lane_enabled: false  # 清洁路径不用窄门直穿 (内部 U 形会被误判成窄口)
 lane_width: 0.85
 lane_engage_dist: 1.6
 lane_exit_dist: 0.4
 lane_max_speed: 0.18
 lane_max_omega: 0.03
 lane_freeze_max_heading: 0.25
-rotate_to_heading_min_angle: 0.10
+rotate_to_heading_min_angle: 0.3925
 
 # 近障碍限速: 用 2D 激光在行进走廊里的最近距离压线速度 (v<=sqrt(2*a*d))
 clearance_speed_limit: true
