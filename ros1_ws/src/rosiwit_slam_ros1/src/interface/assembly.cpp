@@ -167,6 +167,16 @@ Ros1SlamInterface::Ros1SlamInterface(ros::NodeHandle& nh, ros::NodeHandle& pnh,
         // 没人订阅 /map 时不做全量栅格重建: ray casting 是 O(点数) 的重活,
         // 0.05/0.3 反复重建都会挤占后端线程. 最终 0.05 图由 save_grid_map 服务生成.
         if (realtime_grid_map_puber_.getNumSubscribers() == 0) return false;
+        // 2026-12-08 14003AO7: 建图前端已经积压时，实时 /map 让路。
+        // 它是可选的导航显示；继续以 1Hz 和跟踪线程抢 CPU 会让队列越积越满，
+        // 丢帧后 LIO 拿到带间隔的数据直接发散（设备台架: 同场景不开栅格 0 次过载，
+        // 开 0.05 栅格 67 次过载/丢 156 帧；前端约 1.3 核，栅格线程约 0.5 核，
+        // 整机已接近 8 核上限）。积压解除后自动恢复，健康时仍是 1Hz。
+        {
+            TrackingWindow tw;
+            bool overloaded = false;
+            if (engine_.trackingWindow(tw, overloaded) && overloaded) return false;
+        }
         return engine_.getRealtimeGrid(realtime_grid_resolution_, out);
     });
     // 重算频率与发布频率一致 (旧实现是"发布前若变了就重算")
