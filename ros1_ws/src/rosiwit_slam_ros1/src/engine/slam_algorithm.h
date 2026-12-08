@@ -346,16 +346,18 @@ private:
     unsigned long gyro_spike_dropped_ = 0;   // 陀螺尖峰丢弃计数
     unsigned long imu_acc_dropped_ = 0;      // 加速度异常 (尖峰/掉零) 丢弃计数
     void processLidarLocked(const sensor_msgs::PointCloud2::ConstPtr& msg);
+    void processOdomLocked(const nav_msgs::Odometry::ConstPtr& msg);
     /// 跟踪线程: 唯一消费帧的线程 (激光-惯性里程计在这里跑)。整机过载时它必须排在后台线程前面。
     void frontendLoop(rosiwit_common::CancelToken token);
 
     // 传感器输入队列: ROS 回调只入队, 重处理在独立线程串行执行。
     // 这样 Lidar 的 PCL 转换和核心 onLidar 不再阻塞 spinner/timer。
-    enum class InputKind { IMU, LIDAR };
+    enum class InputKind { IMU, LIDAR, ODOM };
     struct InputItem {
         InputKind kind;
         sensor_msgs::Imu::ConstPtr imu;
         sensor_msgs::PointCloud2::ConstPtr lidar;
+        nav_msgs::Odometry::ConstPtr odom;
     };
     // 有界输入队列: 满时丢最旧 (过期帧对定位/建图没用), 计数在 Channel 里。
     static constexpr size_t kInputCapacity = 512;

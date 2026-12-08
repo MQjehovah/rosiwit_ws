@@ -37,9 +37,11 @@ using namespace rosiwit_slam;
 void SlamAlgorithm::enqueueInput(InputItem item) {
     // 有界队列 + 丢旧保新。计数只统计**真正入队**的帧:
     // 以前在 push 之前自增, 关停后所有被拒的帧也算进去了 (I11)。
-    const bool is_imu = (item.kind == InputKind::IMU);
+    const InputKind kind = item.kind;
     if (input_.push(std::move(item))) {
-        if (is_imu) { ++input_imu_in_; } else { ++input_lidar_in_; }
+        if (kind == InputKind::IMU) ++input_imu_in_;
+        else if (kind == InputKind::LIDAR) ++input_lidar_in_;
+        // ODOM 不计入 imu/lidar 统计 (否则 input 1s 的频率会翻倍失真)
     }
 }
 
@@ -194,15 +196,24 @@ void SlamAlgorithm::processLidarLocked(const sensor_msgs::PointCloud2::ConstPtr&
 }
 
 void SlamAlgorithm::onImuMsg(const sensor_msgs::Imu::ConstPtr& msg) {
-    enqueueInput(InputItem{InputKind::IMU, msg, nullptr});
+    enqueueInput(InputItem{InputKind::IMU, msg, nullptr, nullptr});
 }
 
 void SlamAlgorithm::onLidarMsg(const sensor_msgs::PointCloud2::ConstPtr& msg) {
-    enqueueInput(InputItem{InputKind::LIDAR, nullptr, msg});
+    enqueueInput(InputItem{InputKind::LIDAR, nullptr, msg, nullptr});
 }
 
 void SlamAlgorithm::onOdomMsg(const nav_msgs::Odometry::ConstPtr& msg) {
-    std::lock_guard<std::mutex> core_lk(core_mu_);
+    // 2026-12-08 14003AO3: 以前这里直接 lock(core_mu_) 调核心。跟踪线程**整帧持锁**
+    // (单帧 150ms~1s), 50Hz 的 odom 回调就排在跟踪线程后面把唯一的 io_spinner 占死:
+    // 传感器回调/位姿/TF/实时栅格全部被拖慢 (实测 imu 200->57/s, lidar 10->5/s,
+    // /map 2s->19s)。改为和 IMU/雷达一样入队, 由跟踪线程按到达顺序在锁内处理,
+    // io 线程不再碰 core_mu_。
+    enqueueInput(InputItem{InputKind::ODOM, nullptr, nullptr, msg});
+}
+
+// 调用方 (frontendLoop) 已持 core_mu_
+void SlamAlgorithm::processOdomLocked(const nav_msgs::Odometry::ConstPtr& msg) {
     if (!algo_) return;
     PoseStamped p;
     p.time = getSec(msg->header.stamp);
@@ -219,6 +230,8 @@ void SlamAlgorithm::voCB(const nav_msgs::Odometry::ConstPtr& msg) {
     // 与 onImu/onLidar/onOdom 一致: 核心输入热路径统一走 core_mu_.
     // 少了这把锁, onVisualOdometry 会与 resetCore()/loadLocalizationMapData()
     // 替换核心模块的写操作并发 (它们是持锁替换指针的).
+    // 2026-12-08: 注意这条路径**仍然**从 io 线程直接抢锁 (onOdomMsg 修复前是同一问题).
+    // 两台车的 visual_odom 都是 false, 不走这里; 启用 VO 前要先按 onOdomMsg 改成入队.
     std::lock_guard<std::mutex> core_lk(core_mu_);
     if (!algo_) return;
     PoseStamped p;
