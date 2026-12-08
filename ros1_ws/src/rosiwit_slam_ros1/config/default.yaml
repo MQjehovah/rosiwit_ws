@@ -221,6 +221,11 @@ mapping:
     # 扫描直接发散). 官方非 GenZ 等价于 near_dist_sq=5.0.
     enable_genz_weight: true
     genz_planarity_threshold: 0.1
+    # 2026-12-08: 同一帧的 IEKF 第 2..N 轮迭代复用第 0 轮的对应关系 (kNN 邻居 / 平面度 / 选点),
+    # 只按当前位姿重算残差 (点-面 n·(p-nearest), 点-点 |p-nearest|)。迭代之间状态只差几毫米,
+    # 每轮重做 5k 点 x k=5 的 kNN + 3x3 特征分解是纯浪费 (14003AO3 回放: 前端单帧 ~107 ms 的最大单项)。
+    # 默认关: 先用现场配置 (mapping.frontend.reuse_correspondences) 在设备上验证轨迹再决定出厂值。
+    reuse_correspondences: false
     # 平面点的 Geman-McClure 权重 k²/(k²+r²)² (移植时的形状, 只去掉了此前多开的平方根). 官方 GenZ-ICP 代码
     # (Registration.cpp) 是 k²/(k+r²)², 等价于这里的 k=0.707. 实测 (2026-12-07, 同一二进制 A/B): 官方形状把
     # 真实坡道压平 (z 范围 0.08 m) 并让 none 模式卡 4 段; 旧的 sqrt、k=1/2、不用核不是压平坡道就是在平地

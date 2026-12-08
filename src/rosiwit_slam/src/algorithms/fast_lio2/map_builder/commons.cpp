@@ -178,6 +178,8 @@ bool parseFastLio2Config(const std::string& config_path, Config& out_cfg) {
             out_cfg.genz_kernel =
                 get_input("genz_kernel", "genz_kernel").as<double>(out_cfg.genz_kernel);
         out_cfg.genz_near_dist_sq = get_input("genz_near_dist_sq","genz_near_dist_sq").as<double>(out_cfg.genz_near_dist_sq);
+        out_cfg.reuse_correspondences =
+            get_input("reuse_correspondences", "reuse_correspondences").as<bool>(out_cfg.reuse_correspondences);
         // genz_point_to_point (点到点开关) 已删除 (2026-12-07): 非平面点在 GenZ 路径下始终走点到点.
         // 现场配置里残留该键时静默忽略 (与已删除的旧轮速键同样处理).
         out_cfg.genz_p2p_cov_scale =

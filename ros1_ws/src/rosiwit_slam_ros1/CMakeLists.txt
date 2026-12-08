@@ -308,6 +308,12 @@ if(CATKIN_ENABLE_TESTING)
         target_link_libraries(test_lidar_genz_p2p rosiwit_slam_ros1_lib)
     endif()
 
+    # 2026-12-08: 同一帧的 IEKF 多轮迭代复用对应关系 (kNN/平面度), 残差按当前位姿重算
+    catkin_add_gtest(test_lidar_reuse_correspondences ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_lidar_reuse_correspondences.cpp)
+    if(TARGET test_lidar_reuse_correspondences)
+        target_link_libraries(test_lidar_reuse_correspondences rosiwit_slam_ros1_lib)
+    endif()
+
     # 2026-12-07: 地面量测 (脚下地面的平面 -> 法向 + 离地高度) 与它在建图前端里的接线
     catkin_add_gtest(test_ground_estimator ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_ground_estimator.cpp)
     if(TARGET test_ground_estimator)

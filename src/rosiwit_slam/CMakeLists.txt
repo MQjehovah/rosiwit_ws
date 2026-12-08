@@ -140,7 +140,7 @@ if(octomap_FOUND)
     target_link_libraries(rosiwit_slam PUBLIC ${OCTOMAP_LIBRARIES})
 endif()
 if(OpenMP_FOUND)
-    target_compile_definitions(rosiwit_slam PRIVATE MP_EN MP_PROC_NUM=4)
+    target_compile_definitions(rosiwit_slam PRIVATE MP_EN MP_PROC_NUM=2)
     target_link_libraries(rosiwit_slam PUBLIC OpenMP::OpenMP_CXX)
 endif()
 

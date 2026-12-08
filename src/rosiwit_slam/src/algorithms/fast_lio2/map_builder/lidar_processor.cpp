@@ -683,6 +683,10 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
     m_trace_info_planar_z = m_trace_info_p2p_z = m_trace_rhs_planar_z = m_trace_rhs_p2p_z = 0.0;
     int size = m_cloud_down_lidar->size();
     int diag_pc_n = 0;   // [诊断] 每 10 帧落盘的点到点点数上限 (见下面的 [MAPTR] PC)
+    // 2026-12-08: 同一帧的第 2..N 轮迭代复用第 0 轮的对应关系 (kNN 邻居 / 平面度 / 选点),
+    // 只按当前位姿重算残差。迭代之间状态只差几毫米, 重做搜索+特征分解是纯浪费
+    // (14003AO3 回放: 前端单帧 ~107ms 的最大单项)。
+    const bool reuse_corr = m_config.reuse_correspondences && share_data.iter_num > 0;
 #ifdef MP_EN
     omp_set_num_threads(MP_PROC_NUM);
 #pragma omp parallel for
@@ -697,6 +701,34 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
         point_world.y = point_world_vec(1);
         point_world.z = point_world_vec(2);
         point_world.intensity = point_body.intensity;
+        if (reuse_corr)
+        {
+            // 选点/法向/最近地图点都沿用第 0 轮; 残差按当前位姿重算。
+            if (!m_point_selected_flag[i] || m_nearest_points[i].empty()) continue;
+            const auto &nn = m_nearest_points[i][0];
+            const Eigen::Vector3d nearest(nn.x, nn.y, nn.z);
+            if (m_point_planar[i])
+            {
+                const Eigen::Vector3d n(m_norm_vec->points[i].x, m_norm_vec->points[i].y,
+                                        m_norm_vec->points[i].z);
+                const double pd2 = n.dot(point_world_vec - nearest);
+                m_norm_vec->points[i].intensity = pd2;
+                m_point_residual[i] = pd2;
+                if (!m_config.enable_genz_weight) m_robust_weight[i] = robustWeight(pd2);
+            }
+            else
+            {
+                const Eigen::Vector3d dir = point_world_vec - nearest;
+                const double dist = std::max(1e-6, dir.norm());
+                m_norm_vec->points[i].x = dir.x() / dist;
+                m_norm_vec->points[i].y = dir.y() / dist;
+                m_norm_vec->points[i].z = dir.z() / dist;
+                m_norm_vec->points[i].intensity = dist;
+                m_point_residual[i] = dist;
+                if (!m_config.enable_genz_weight) m_robust_weight[i] = robustWeight(dist);
+            }
+            continue;
+        }
         m_point_residual[i] = 0.0;
         m_point_planar[i] = 0;
         // 2026-12-08 性能: 这两个临时容器以前每点每次迭代都 malloc/free (5k 点 x 5 次迭代
@@ -837,6 +869,8 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
         }
     }
 
+    if (!reuse_corr)
+        m_knn_points += static_cast<unsigned long>(size);   // 诊断: 本轮为每个点做了 kNN
     int effect_feat_num = 0;
     int planar_count = 0;
     for (int i = 0; i < size; i++)

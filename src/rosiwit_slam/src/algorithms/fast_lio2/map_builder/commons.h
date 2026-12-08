@@ -147,6 +147,12 @@ struct Config
     // 的 5 点共面拟合) 稀疏扫描直接发散 (实测), 所以它必须开着.
     bool enable_genz_weight = false;
     double genz_planarity_threshold = 0.1;
+    // 2026-12-08 性能: 同一帧的 IEKF 多次迭代复用第 0 轮的对应关系 (kNN 邻居 + 平面度 + 选点)。
+    // 迭代间状态只差几毫米, 每轮重做 5k 点 x k=5 的 kNN + 3x3 特征分解是纯浪费
+    // (14003AO3 回放: 前端单帧 ~107ms, 这是最大单项)。残差仍按当前位姿重算
+    // (点-面 n·(p-nearest), 点-点 |p-nearest|), 只省掉搜索/拟合;
+    // 轨迹差 (全 bag 同时间戳 8820 点) 见 test_lidar_reuse_correspondences.cpp 的等价性用例。
+    bool reuse_correspondences = false;
     double genz_kernel = 0.5;
     double genz_near_dist_sq = 1.0;   // GenZ 近邻平方距离门限 (m^2); 官方非GenZ=5.0
     // 非平面点 (邻域不够 5 个点 / 平面度不够 / 离面太远) 走 point-to-point 残差 (GenZ 论文 III-B: 邻居不足

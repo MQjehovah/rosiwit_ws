@@ -40,6 +40,10 @@ public:
 
     double robustWeight(double residual) const;
 
+/// 测试/诊断: 累计做过 kNN 的点数 (每轮迭代 O(size)); 复用命中的迭代不增加。
+unsigned long knnSearchPoints() const { return m_knn_points; }
+void resetKnnSearchPoints() { m_knn_points = 0; }
+
     static long voxelKey(const PointType &p, double voxel_size);
 
     static CloudType::Ptr transformCloud(CloudType::Ptr inp, const M3D &r, const V3D &t);
@@ -71,6 +75,7 @@ private:
     CloudType::Ptr m_effect_cloud_lidar;
     CloudType::Ptr m_effect_norm_vec;
     std::vector<PointVec> m_nearest_points;
+    unsigned long m_knn_points = 0;   // 只在跟踪线程写 (诊断/测试)
     std::vector<double> m_robust_weight;
     std::vector<double> m_effect_weight;
     std::vector<double> m_point_residual;
