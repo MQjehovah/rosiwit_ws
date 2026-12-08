@@ -60,6 +60,7 @@ private:
     std::shared_ptr<IESKF> m_kf;
     std::shared_ptr<KD_TREE<PointType>> m_ikdtree;
     CloudType::Ptr m_cloud_lidar;
+    CloudType::Ptr m_finite_cloud;             // 每帧 NaN/Inf 过滤的输出, 复用避免每帧 new
     CloudType::Ptr m_cloud_down_lidar;
     CloudType::Ptr m_cloud_down_world;
     std::vector<bool> m_point_selected_flag;

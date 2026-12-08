@@ -7,6 +7,7 @@ LidarProcessor::LidarProcessor(Config &config, std::shared_ptr<IESKF> kf) : m_co
     m_ikdtree = std::make_shared<KD_TREE<PointType>>();
     m_ikdtree->set_downsample_param(m_config.map_resolution);
     m_cloud_down_lidar.reset(new CloudType);
+    m_finite_cloud.reset(new CloudType);
     m_cloud_down_world.reset(new CloudType);
     m_norm_vec.reset(new CloudType);
     m_effect_cloud_lidar.reset(new CloudType);
@@ -370,9 +371,11 @@ void LidarProcessor::process(SyncPackage &package)
     //                         return (rot_delta.norm() * 57.3 < 0.01) && (t_delta.norm() * 100 < 0.015); });
     // 先剔除 NaN/Inf/超大坐标, 再进 PCL VoxelGrid。坏点会让 VoxelGrid
     // 的整数索引溢出并破坏堆 (服务器实测 free(): unaligned chunk)。
-    CloudType::Ptr finite(new CloudType);
+    // 2026-12-08: 每帧 new 一个 12k 点的 cloud 是纯开销, 改成员复用 (clear 保留容量)。
+    CloudType::Ptr &finite = m_finite_cloud;
+    finite->clear();
     if (package.cloud) {
-        finite->reserve(package.cloud->size());
+        if (finite->points.capacity() < package.cloud->size()) finite->points.reserve(package.cloud->size());
         for (const auto& p : package.cloud->points) {
             if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
             if (std::fabs(p.x) > 1e4 || std::fabs(p.y) > 1e4 || std::fabs(p.z) > 1e4) continue;
@@ -696,7 +699,11 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
         point_world.intensity = point_body.intensity;
         m_point_residual[i] = 0.0;
         m_point_planar[i] = 0;
-        std::vector<float> point_sq_dist(m_config.near_search_num);
+        // 2026-12-08 性能: 这两个临时容器以前每点每次迭代都 malloc/free (5k 点 x 5 次迭代
+        // = 2.5 万次/帧), 在 M_ARENA_MAX=2 下直接和前端抢 malloc 锁。改成 thread_local
+        // 复用缓冲, 每线程只分配一次; near_pts 每点 clear 保留容量。
+        static thread_local std::vector<float> point_sq_dist;
+        point_sq_dist.resize(m_config.near_search_num);
         auto &points_near = m_nearest_points[i];
         m_ikdtree->Nearest_Search(point_world, m_config.near_search_num, points_near, point_sq_dist);
         const double near_thr = m_config.enable_genz_weight
@@ -788,7 +795,8 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
         m_point_planar[i] = 0;
         {
             // 离散化尺度只看真正在近邻门限内的地图邻居 (ikd-tree 的 k 近邻不受距离限制, 远处的点不算)
-            PointVec near_pts;
+            static thread_local PointVec near_pts;
+            near_pts.clear();
             for (size_t k = 0; k < points_near.size() && k < point_sq_dist.size(); ++k)
             {
                 if (point_sq_dist[k] <= near_thr) near_pts.push_back(points_near[k]);
