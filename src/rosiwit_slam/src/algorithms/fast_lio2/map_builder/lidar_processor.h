@@ -67,7 +67,7 @@ private:
     CloudType::Ptr m_finite_cloud;             // 每帧 NaN/Inf 过滤的输出, 复用避免每帧 new
     CloudType::Ptr m_cloud_down_lidar;
     CloudType::Ptr m_cloud_down_world;
-    std::vector<bool> m_point_selected_flag;
+    std::vector<uint8_t> m_point_selected_flag;   // 1=选中; 不能用 vector<bool>: 位压缩下并行写相邻下标是数据竞争
     std::vector<uint8_t> m_point_planar;      // 1=planar, 0=non-planar
     std::vector<uint8_t> m_effect_planar;
     CloudType::Ptr m_effect_nearest;          // 非平面点的最近邻 (world)

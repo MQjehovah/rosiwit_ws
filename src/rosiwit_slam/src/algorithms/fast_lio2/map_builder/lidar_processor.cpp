@@ -413,7 +413,7 @@ void LidarProcessor::process(SyncPackage &package)
         if (m_effect_spacing.size() != n)
             m_effect_spacing.resize(n, 0.0f);
         if (m_point_selected_flag.size() != n)
-            m_point_selected_flag.resize(n, false);
+            m_point_selected_flag.resize(n, 0);
         if (m_point_planar.size() != n) m_point_planar.resize(n, 0);
         if (m_effect_planar.size() != n) m_effect_planar.resize(n, 0);
         if (m_effect_nearest->size() != n) m_effect_nearest->resize(n);
