@@ -310,6 +310,24 @@ core::VelocityCommand TebLocalController::computeVelocityCommand(
   appendPredictedObstacles(pose, clock_);
   clock_ += cfg_.control_dt > 1e-3 ? cfg_.control_dt : 0.1;
 
+  // 路径速度剖面 -> TEB 局部 max_vel_x.
+  // 官方 TEB 本身不消费 PathPoint::velocity_x, 如果始终用全局 0.8,
+  // 0.4m U 形/弯道会超调、速度不连续. 这里按前方 ~1m 的最小参考速度
+  // 收缩 TEB 的速度上限 (planner 持有 &tcfg_, 修改立即生效).
+  double local_vmax = max_vx_;
+  {
+    const size_t k0 = std::min(idx_, n - 1);
+    const size_t k1 = std::min(n, k0 + 40);
+    for (size_t i = k0; i < k1; ++i) {
+      const double vx = std::fabs(path_.points[i].velocity_x);
+      if (vx > 1e-6) {
+        local_vmax = std::min(local_vmax, vx);
+      }
+    }
+    local_vmax = std::max(0.10, local_vmax);
+    tcfg_.robot.max_vel_x = local_vmax;
+  }
+
   geometry_msgs::Twist start_vel;
   start_vel.linear.x = current_velocity.linear_x;
   start_vel.angular.z = current_velocity.angular_z;

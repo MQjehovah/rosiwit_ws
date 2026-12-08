@@ -114,5 +114,5 @@ path_controller_name: "nmpc"
 - 离线绕障仿真（0.35m 障碍在直线中间）：MPPI 能侧向绕开
   （max|y|≈0.59m，8.9s 通过），不再停在障碍前。
 
-TEB 若要再启用，需要先补“路径速度剖面 -> TEB max_vel”的局部限速，再现场调
-`teb_min_obstacle_dist / homotopy_classes / weight_*`。
+TEB 若要再启用：已补“路径速度剖面 -> TEB 局部 max_vel_x”（按前方 1m 最小参考速度
+收缩），但默认仍用 RPP；现场启用前需再调 `teb_min_obstacle_dist / homotopy_classes / weight_*`。
