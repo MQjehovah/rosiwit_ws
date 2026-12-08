@@ -3,6 +3,7 @@
 #include "algorithms/grid_map/grid_map_io.h"
 #include <iostream>
 #include <atomic>
+#include <chrono>
 #include <fstream>
 #include <algorithm>
 #include <cmath>
@@ -522,12 +523,20 @@ bool PcdMapManager::appendMap(const std::string& name, const PoseStamped& initia
 }
 
 bool PcdMapManager::getGlobalMap(PointVec& out) {
+    const auto t0 = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(m_mutex_);
     if (!global_map_ || global_map_->empty()) return false;
     out.clear();
     out.reserve(global_map_->size());
     for (const auto& pt : *global_map_) {
         out.push_back(pt);
+    }
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0).count();
+    if (ms > 50.0) {
+        // 2026-12-08 性能观测: 这次拷贝全程持 m_mutex_, 超过 50ms 会挡住入图/取锚点。
+        std::cout << "[PcdMapManager] getGlobalMap " << out.size() << " pts in "
+                  << ms << " ms (map lock held)" << std::endl;
     }
     return true;
 }
@@ -1129,7 +1138,15 @@ void PcdMapManager::gridWorker() {
         // ---- 2026-12-03 局部窗口: 只重推机器人(最新观测)周围 R+2m 内的观测 ----
         // 全量重推的代价随关键帧数线性涨 (ARM 上一张整站图每次数秒), 1Hz 跟不上。
         // 窗口内仍是同一套 ray cast + 后处理, 结果并进常驻整图, 窗口外保留上次值。
+        // 2026-12-08 14003AO7: 之前只限制了"选哪些观测", ray cast 仍用全量 max_range
+        // (40m), 0.05m 下局部画布能到 ~5M 格, 单次构建 1s+, 和建图前端抢 CPU。
+        // 实时图只需要机器人附近: 射线范围也收在窗口+余量, 半径外保留旧网格、随移动再补;
+        // 最终存图 (saveGridMap/buildFinalGridLike) 仍用完整 max_range, 不受影响。
         const bool windowed = realtime_window_m_ > 0.0;
+        if (windowed && cfg.max_range > 0.0) {
+            const double local_range = realtime_window_m_ + 10.0;
+            if (cfg.max_range > local_range) cfg.max_range = local_range;
+        }
         std::vector<Observation> sel;
         Eigen::Vector3d center = Eigen::Vector3d::Zero();
         if (windowed) {
@@ -1156,14 +1173,30 @@ void PcdMapManager::gridWorker() {
         }
 
         GridInfo info;
+        const auto t_build0 = std::chrono::steady_clock::now();
         if (!buildGridLockedFree(sel, cfg, post, gen_name, save_voxel, T,
                                  prior ? *prior : GridInfo(), has_prior, info))
             continue;
+        const auto t_build1 = std::chrono::steady_clock::now();
+        const int info_w = info.width;
+        const int info_h = info.height;
         std::shared_ptr<const GridInfo> done;
         if (windowed) {
             done = mergeRealtimeWindow(info, T * center, realtime_window_m_);
         } else {
             done = std::make_shared<const GridInfo>(std::move(info));
+        }
+        const auto t_done = std::chrono::steady_clock::now();
+        // 性能观测 (2026-12-08): 一行一次局部重建, 现场可直接看出画布/构建/合并耗时。
+        {
+            using ms_t = std::chrono::duration<double, std::milli>;
+            std::cout << "[GridWorker] local " << info_w << "x" << info_h
+                      << " cells=" << (static_cast<long long>(info_w) * info_h)
+                      << " build_ms=" << std::chrono::duration_cast<ms_t>(t_build1 - t_build0).count()
+                      << " merge_ms=" << std::chrono::duration_cast<ms_t>(t_done - t_build1).count()
+                      << " obs=" << sel.size() << "/" << observations.size()
+                      << " max_range=" << cfg.max_range
+                      << " res=" << res << std::endl;
         }
         {
             std::lock_guard<std::mutex> lk(m_grid_mu);

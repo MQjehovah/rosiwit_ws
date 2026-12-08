@@ -11,6 +11,7 @@
 // 生命周期: 任务体捕获 this -> AuxJobGuard + waitForAuxJobs() 保证析构时已收尾。
 // ============================================================================
 #include <malloc.h>
+#include <chrono>
 #include "ros1_slam_interface.h"
 
 #include <pcl/filters/voxel_grid.h>
@@ -204,15 +205,33 @@ void Ros1SlamInterface::buildGlobalMapMessage() {
     std::lock_guard<std::mutex> pub_lk(map_pub_mu_);
     if (!global_map_buf_) global_map_buf_.reset(new CloudType());
     if (!map_ds_) map_ds_.reset(new CloudType());
+    const auto t0 = std::chrono::steady_clock::now();
     if (!engine_.getGlobalMap(*global_map_buf_) || global_map_buf_->empty()) return;
+    const auto t1 = std::chrono::steady_clock::now();
     pcl::VoxelGrid<PointType> vg;
     vg.setLeafSize(0.3f, 0.3f, 0.3f);
     vg.setInputCloud(global_map_buf_);
     vg.filter(*map_ds_);
     ensureCloudDims(*map_ds_);
+    const auto t2 = std::chrono::steady_clock::now();
     point_map_puber_.publish(toPointCloud2(*map_ds_, kMapFrame, ros::Time::now()));
+    const auto t3 = std::chrono::steady_clock::now();
     debug_map_published_.store(true);
     global_map_last_pub_wall_.store(ros::WallTime::now().toSec());   // 只有真正发出去才算完成, 失败留给 startPub 重试
+    {
+        using ms_t = std::chrono::duration<double, std::milli>;
+        const double get_ms = std::chrono::duration_cast<ms_t>(t1 - t0).count();
+        const double grid_ms = std::chrono::duration_cast<ms_t>(t2 - t1).count();
+        const double pub_ms = std::chrono::duration_cast<ms_t>(t3 - t2).count();
+        if (get_ms + grid_ms + pub_ms > 200.0) {
+            // 2026-12-08 性能观测: /global_map 在 pool 线程上取整图+VoxelGrid+序列化;
+            // get_ms 那段全程持地图锁, 大会挡住入图/锚点。
+            std::cout << "[global_map] raw=" << global_map_buf_->size()
+                      << " pts=" << map_ds_->size()
+                      << " get_ms=" << get_ms << " voxel_ms=" << grid_ms
+                      << " pub_ms=" << pub_ms << std::endl;
+        }
+    }
     } catch (const std::exception& e) {
         std::cerr << "[global_map] publish FAILED: " << e.what() << std::endl;
     } catch (...) {
