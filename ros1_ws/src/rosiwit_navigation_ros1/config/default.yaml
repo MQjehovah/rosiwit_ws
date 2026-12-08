@@ -151,6 +151,8 @@ rviz_goal_align_yaw: true
 
 # 安全层 (Nav2 Collision Monitor 等价)
 safety_enabled: true
+# false = 安全层只保留 STOP, 平滑减速交给 clearance/CBF (单源限速)
+safety_slowdown_enabled: true
 safety_self_filter_radius: 0.25
 # 与 3D 前端相同的车体自过滤 (base_footprint 系包围盒):
 scan_self_filter_enabled: true
@@ -276,7 +278,7 @@ replan_on_blocked: true
 replan_lookahead: 3.0          # 只检查前方 3m; 身后/已走过路径不触发
 replan_skip_distance: 0.5      # 跳过车体附近 0.5m
 replan_blocked_frames: 2       # 连续 2 次 blocked 才重规划 (单帧噪声不触发)
-costmap_update_rate: 5.0
+costmap_update_rate: 10.0
 
 # ---- 激光孤立点滤波 ----
 laser_filter_enabled: true

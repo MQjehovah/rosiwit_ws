@@ -171,6 +171,8 @@ public:
     loadParams();
     setupCore();
     setupRos();
+    control_spinner_ = std::make_unique<ros::AsyncSpinner>(1, &control_queue_);
+    control_spinner_->start();
     costmap_worker_ = std::thread(&RosiwitNavigationRos1Node::costmapWorkerLoop, this);
     ROS_INFO("[rosiwit_navigation_ros1] node started (planner=%s, controller=%s; "
              "costmap worker off the ROS spinner)", planner_name_.c_str(),
@@ -329,7 +331,7 @@ private:
     pnh_.param<double>("planner_goal_tolerance", planner_goal_tolerance_, 0.5);
 
     // costmap 构建节流 (scan 回调不再每个 scan 都做完整聚类)
-    pnh_.param<double>("costmap_update_rate", costmap_update_rate_, 5.0);
+    pnh_.param<double>("costmap_update_rate", costmap_update_rate_, 10.0);
 
     // RViz "2D Nav Goal" 默认发 /move_base_simple/goal (不是 /goal_pose).
     pnh_.param<std::string>("rviz_goal_topic", rviz_goal_topic_,
@@ -337,6 +339,7 @@ private:
     pnh_.param<bool>("rviz_goal_align_yaw", rviz_goal_align_yaw_, true);
 
     pnh_.param<bool>("safety_enabled", safety_enabled_, true);
+    pnh_.param<bool>("safety_slowdown_enabled", safety_slowdown_enabled_, true);
     // 只做"传感器盲区"过滤 (0.10m). 车身轮廓由 body_polygon 排除 ——
     // 以前 0.25m 的圆 + 大矩形自过滤会把整块安全区一起吃掉, STOP 永不触发.
     pnh_.param<double>("safety_self_filter_radius", safety_self_filter_radius_, 0.10);
@@ -876,21 +879,6 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
       ROS_WARN("[rosiwit_navigation_ros1] DWA 关闭 footprint (dwa_use_footprint=false), "
                "回退为圆形膨胀: 车角不受保护");
     }
-    // 覆盖模式的 approach 用独立 A*: 正常 planner 可能是 Hybrid A* + footprint,
-    // 它会把区域边缘的目标判成 Goal in obstacle.
-    coverage_planner_ = nav_core::NavigationFactory::createPlanner("astar");
-    if (coverage_planner_) {
-      core::PlannerConfig pcfg;
-      pcfg.name = "astar";
-      pcfg.resolution = 0.05;
-      pcfg.max_iterations = planner_max_iterations_;
-      pcfg.timeout = planner_timeout_;
-      pcfg.goal_tolerance = planner_goal_tolerance_;
-      coverage_planner_->initialize(pcfg);
-      coverage_planner_->setInflationRadius(0.0);
-      coverage_planner_->setRobotRadius(0.0);
-    }
-
     // 覆盖模式单独一个控制器: 覆盖路径是长直线/行段, pure_pursuit 比
     // MPPI 更稳; 正常导航仍用 controller_name 指定的 MPPI.
     const std::string cov_ctrl = coverage_controller_name_.empty() ?
@@ -1245,6 +1233,7 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
 
   void profileCallback(const std_msgs::String::ConstPtr & msg)
   {
+    std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
     // 格式: "clean" | "free" | "clean,mppi" | ",dwa" (逗号后为控制器名, 可省略)
     std::string s = msg->data;
     std::string profile = s, ctrl;
@@ -1300,7 +1289,11 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     nav_stop_srv_ = nh_.advertiseService(
       nav_stop_service_, &RosiwitNavigationRos1Node::navStopCallback, this);
 
-    control_timer_ = nh_.createTimer(
+    // 控制/看门狗放独立回调队列: scan/cloud 等重回调阻塞主 spinner 时,
+    // 控制环仍能按周期跑 (之前单队列下 velocity_timeout 形同虚设).
+    ros::NodeHandle control_nh(nh_);
+    control_nh.setCallbackQueue(&control_queue_);
+    control_timer_ = control_nh.createTimer(
       ros::Duration(1.0 / std::max(1.0, controller_frequency_)),
       &RosiwitNavigationRos1Node::controlLoop, this);
     replanning_timer_ = nh_.createTimer(
@@ -1310,7 +1303,7 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
       ros::Duration(1.0), &RosiwitNavigationRos1Node::diagnosticsCallback, this);
     // 死手: 20Hz 检查"还有没有指令在流", 超时就平滑回零
     // (nav2 velocity_smoother 的 velocity_timeout; 以前节点卡死底盘会一直跑最后一条指令)
-    command_watchdog_timer_ = nh_.createTimer(
+    command_watchdog_timer_ = control_nh.createTimer(
       ros::Duration(0.05), &RosiwitNavigationRos1Node::commandWatchdog, this);
     if (!teleop_topic_.empty()) {
       teleop_sub_ = nh_.subscribe(teleop_topic_, 5,
@@ -1405,6 +1398,7 @@ private:
   // ---- 回调 ----
   void odomCallback(const nav_msgs::Odometry::ConstPtr & msg)
   {
+    std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
     last_odom_stamp_ = ros::Time::now();
     current_velocity_ = msg->twist.twist;
     // /odom 是 odom 系: 原样收在 odom_pose_ 里 (里程/打滑/诊断用)。
@@ -1806,6 +1800,7 @@ private:
 
   void goalCallback(const geometry_msgs::PoseStamped::ConstPtr & msg)
   {
+    std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
     geometry_msgs::PoseStamped goal = *msg;
     if (!transformGoalToMap(goal, "goal_pose")) {
       setGoalStatus("REJECTED_FRAME");
@@ -1816,6 +1811,7 @@ private:
 
   void rvizGoalCallback(const geometry_msgs::PoseStamped::ConstPtr & msg)
   {
+    std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
     geometry_msgs::PoseStamped goal = *msg;
     if (!transformGoalToMap(goal, "rviz_goal")) {
       setGoalStatus("REJECTED_FRAME");
@@ -1826,6 +1822,7 @@ private:
 
   bool navStopCallback(std_srvs::Trigger::Request &, std_srvs::Trigger::Response & res)
   {
+    std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
     // 空闲期调 /nav_stop 不应覆盖上一次的 FAILED_* 结论
     const bool was_active = task_active_ || is_navigating_ || planning_active_;
     stopNavigation();
@@ -1935,6 +1932,7 @@ private:
   // 以前节点卡死/线程饿死时, 底盘会一直执行最后一条非零 cmd_vel.
   void commandWatchdog(const ros::TimerEvent &)
   {
+    std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
     if (velocity_timeout_ <= 0.0 || last_cmd_stamp_.isZero()) { return; }
     const double idle = (ros::Time::now() - last_cmd_stamp_).toSec();
     if (idle < velocity_timeout_) { return; }
@@ -2040,12 +2038,14 @@ private:
 
   void teleopCallback(const geometry_msgs::Twist::ConstPtr & msg)
   {
+    std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
     teleop_cmd_ = *msg;
     teleop_stamp_ = ros::Time::now();
   }
 
   void movebaseCancelCallback()
   {
+    std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
     ROS_INFO("[movebase_iface] 取消当前导航");
     // 以前这里不写 /goal_status: 取消后状态永远停在 ACCEPTED, 上位机按它判状态会误判。
     setGoalStatus("CANCELED");
@@ -2061,6 +2061,7 @@ private:
 
   void recordPoseSample(const ros::Time & t)
   {
+    std::lock_guard<std::mutex> hist_lk(pose_hist_mu_);
     PoseSample s;
     s.t = t;
     s.x = current_pose_.pose.position.x;
@@ -2075,6 +2076,7 @@ private:
   /// 取 t 时刻(或之前最近)的位姿; 找不到返回 false。
   bool poseAt(const ros::Time & t, double & x, double & y, double & yaw) const
   {
+    std::lock_guard<std::mutex> hist_lk(pose_hist_mu_);
     for (auto it = pose_hist_.rbegin(); it != pose_hist_.rend(); ++it) {
       if (it->t <= t) { x = it->x; y = it->y; yaw = it->yaw; return true; }
     }
@@ -2137,6 +2139,7 @@ private:
 
   void movebaseGoalCallback(const movebase::Goal & goal)
   {
+    std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
     ROS_INFO("[movebase_iface] 收到 navi_cmd=%d vel=%.2f poses=%zu file='%s'",
              goal.navi_cmd, goal.robot_vel, goal.tracking_path.size(),
              goal.file_path.c_str());
@@ -2359,8 +2362,10 @@ private:
     }
     path[n - 1].theta = path[n - 2].theta;
 
-    // 2) 找第一个折返: 0.8m 弧长内航向变化 > 150°
-    size_t apex = 0;
+    // 2) 找折返: 0.8m 弧长内航向变化 > 150°.
+    // 只在**恰好一个**折返时把"去程+原路倒回"转成倒车段; 多个折返说明这是
+    // 弓字多行路径, 转换会丢掉后面的行段. 多折返直接保持原样(全前进).
+    std::vector<size_t> apexes;
     {
       size_t i = 0;
       while (i + 1 < n) {
@@ -2371,11 +2376,21 @@ private:
           ++j;
         }
         const double turn = normalizeAngle(path[j].theta - path[i].theta);
-        if (j > i + 1 && std::fabs(turn) > 2.6) { apex = j; break; }
-        ++i;
+        if (j > i + 1 && std::fabs(turn) > 2.6) {
+          apexes.push_back(j);
+          i = j;
+        } else {
+          ++i;
+        }
       }
     }
-    if (apex == 0) { return reverse; }   // 没有折返: 原样前进
+    if (apexes.empty()) { return reverse; }   // 没有折返: 原样前进
+    if (apexes.size() > 1) {
+      ROS_WARN("[movebase_iface] 段内有 %zu 个折返, 保持原路径前进 (不做单折返倒车转换)",
+               apexes.size());
+      return reverse;
+    }
+    const size_t apex = apexes.front();
 
     // 3) 0..apex 前进, 然后原路倒回 (车头保持在切线 + 180°)
     double leg_len = 0.0;
@@ -2525,6 +2540,35 @@ private:
         return;
       }
     }
+    // 段路径也做一次 ESDF 居中 + 足迹复核: 之前只有 A*/Hybrid 的规划结果做,
+    // app 直接下发的 FOLLOW_PATH 分段会绕过, 窄门/贴墙段存在风险.
+    if (path_centering_enabled_) {
+      core::CostmapGrid center_grid;
+      {
+        std::lock_guard<std::mutex> map_lk(map_mu_);
+        if (last_planning_costmap_.grid) { center_grid = *last_planning_costmap_.grid; }
+      }
+      if (!center_grid.data.empty()) {
+        core::ObstacleDistance esdf;
+        esdf.update(center_grid);
+        core::CenteringConfig cc;
+        cc.max_shift = path_centering_max_shift_;
+        core::Path centered = core_path;
+        if (core::centerPathAlongClearance(&centered, esdf, planner_footprint_, cc)) {
+          core_path = centered;
+        }
+      }
+    }
+    {
+      std::string why;
+      size_t bad = 0;
+      if (!pathFootprintClear(core_path, &why, &bad)) {
+        ROS_WARN("[movebase_iface] FOLLOW_PATH 足迹复核不通过: %s @%zu/%zu "
+                 "(仍继续, 由安全层兜底)",
+                 why.c_str(), bad, core_path.points.size());
+      }
+    }
+
     // 速度剖面: 曲率/角速度/加减速 (参数同速度整形器), 写回 velocity_x.
     const core::TimedTrajectory profile = applySpeedProfile(
         core_path, action_speed_ > 0.01 ? action_speed_ : max_velocity_x_);
@@ -3146,6 +3190,7 @@ private:
 
   void coverageControlStep()
   {
+    std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
     if (!coverage_active_) { return; }
     const ros::Time now = ros::Time::now();
     const core::Pose2D pose = toCorePose(current_pose_);
@@ -3519,59 +3564,8 @@ private:
              coverage_target_.x, coverage_target_.y);
   }
 
-  void buildCoverageCostmap(core::Costmap & costmap) const
-  {
-    const auto encoded = coverage_grid_.plannerCostmap(current_map_->data);
-    auto grid = std::make_shared<core::CostmapGrid>();
-    grid->info.width = current_map_->info.width;
-    grid->info.height = current_map_->info.height;
-    grid->info.resolution = current_map_->info.resolution;
-    grid->info.origin.position.x = current_map_->info.origin.position.x;
-    grid->info.origin.position.y = current_map_->info.origin.position.y;
-    grid->data.assign(encoded.size(), 0);
-    costmap.data.assign(encoded.size(), 0);
-    for (size_t i = 0; i < encoded.size(); ++i) {
-      if (encoded[i] >= 100) {
-        grid->data[i] = 100;
-        costmap.data[i] = 100;
-      }
-    }
-    // 允许 A* 从当前格起步 (起点可能落在 center_inset 带里).
-    const int sx = static_cast<int>(std::floor(
-      (current_pose_.pose.position.x - current_map_->info.origin.position.x) /
-      current_map_->info.resolution));
-    const int sy = static_cast<int>(std::floor(
-      (current_pose_.pose.position.y - current_map_->info.origin.position.y) /
-      current_map_->info.resolution));
-    if (sx >= 0 && sy >= 0 &&
-        sx < static_cast<int>(current_map_->info.width) &&
-        sy < static_cast<int>(current_map_->info.height)) {
-      const size_t idx = static_cast<size_t>(sy) * current_map_->info.width + sx;
-      const int recover_cells = std::max(1, static_cast<int>(std::ceil(
-        0.25 / current_map_->info.resolution)));
-      for (int dy = -recover_cells; dy <= recover_cells; ++dy) {
-        for (int dx = -recover_cells; dx <= recover_cells; ++dx) {
-          if (dx * dx + dy * dy > recover_cells * recover_cells) { continue; }
-          const int nx = sx + dx;
-          const int ny = sy + dy;
-          if (nx < 0 || ny < 0 ||
-              nx >= static_cast<int>(current_map_->info.width) ||
-              ny >= static_cast<int>(current_map_->info.height)) { continue; }
-          const size_t nidx = static_cast<size_t>(ny) * current_map_->info.width + nx;
-          if (nidx < grid->data.size()) {
-            grid->data[nidx] = 0;
-            costmap.data[nidx] = 0;
-          }
-        }
-      }
-    }
-    costmap.grid = grid;
-    costmap.width = current_map_->info.width;
-    costmap.height = current_map_->info.height;
-    costmap.resolution = current_map_->info.resolution;
-    costmap.origin_x = current_map_->info.origin.position.x;
-    costmap.origin_y = current_map_->info.origin.position.y;
-  }
+  // 覆盖路线统一由 CoverageGrid::buildRoute 生成; 旧 coverage_planner_/buildCoverageCostmap
+  // 从未被调用, 已移除 (见架构文档"覆盖三套实现"收敛).
 
   void publishCoverageOutputs(const ros::Time & stamp, bool force_report)
   {
@@ -3730,7 +3724,8 @@ private:
   }
 
   void diagnosticsCallback(const ros::TimerEvent &)
-  {    // footprint 与任务状态无关: 1Hz 直发 (体积极小), RViz 在 idle 时也能看到车体轮廓
+  {
+    std::lock_guard<std::recursive_mutex> state_lk(state_mu_);    // footprint 与任务状态无关: 1Hz 直发 (体积极小), RViz 在 idle 时也能看到车体轮廓
     // 位姿只认 TF: idle 时控制环不跑, 这里补一次刷新, 保证 footprint 是最新的 map 位姿。
     updateCurrentPose();
     publishFootprintPolygon();
@@ -3799,7 +3794,7 @@ private:
 
   void costmapWorkerLoop()
   {
-    const double rate = costmap_update_rate_ > 0.0 ? costmap_update_rate_ : 5.0;
+    const double rate = costmap_update_rate_ > 0.0 ? costmap_update_rate_ : 10.0;
     const auto period = std::chrono::duration<double>(1.0 / rate);
     while (true) {
       {
@@ -4581,7 +4576,11 @@ private:
           startSegmentConnectionPlan();
         } else {
           segment_connection_active_ = false;
-          failTask(movebase::RESULT_PLAN_FAILED, "FAILED_SEGMENT_PLAN");
+          if (recovery_attempts_ < 1 && startRecovery()) {
+            ROS_WARN("[movebase_iface] 段间连接失败 -> recovery 一次后再试");
+          } else {
+            failTask(movebase::RESULT_PLAN_FAILED, "FAILED_SEGMENT_PLAN");
+          }
         }
         return;
       }
@@ -4926,6 +4925,7 @@ private:
 
   void replanningCheck(const ros::TimerEvent &)
   {
+    std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
     if (coverage_active_) return;
     // 恢复期间禁止周期重规划, 否则会打断 backoff/rotate 并再次报 Start in obstacle.
     if (recovery_stage_ != RecoveryStage::NONE) return;
@@ -5480,6 +5480,7 @@ private:
 
   void recoveryControlStep()
   {
+    std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
     if (recovery_stage_ == RecoveryStage::NONE) return;
     const ros::Time now = ros::Time::now();
     // 恢复期间的倒车/原地转也是"在动": 明确告诉任务状态机, 否则卡死看门狗
@@ -5664,6 +5665,7 @@ private:
 
   void slamInfoCallback(const xzrobot_ros_dependency::SlamInfo::ConstPtr & msg)
   {
+    std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
     // 唯一来源: /slam/info (SlamInfo, 厂商类型)。
     // 位姿跳变检测: map_name 变化 => 坐标系跳了(切图/重定位), 旧计划立即作废。
     if (has_reloc_baseline_ && !msg->map_name.empty() &&
@@ -5819,6 +5821,7 @@ private:
 
   void controlLoop(const ros::TimerEvent &)
   {
+    std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
     // 单线程 spinner: 代价地图/规划/存图与看门狗共用一条回调队列, 某次回调超时
     // 时看门狗也一起被饿死, 底盘会继续执行最后一条指令。这里在**恢复的第一拍**
     // 立刻补一条硬停, 把"被拖住的这段时间"造成的风险限制在一拍内。
@@ -6113,6 +6116,7 @@ private:
 
   bool updateCurrentPose()
   {
+    std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
     try {
       const geometry_msgs::TransformStamped tf = tf_buffer_.lookupTransform(
         global_frame_, robot_frame_, ros::Time(0), ros::Duration(0.1));
@@ -6399,7 +6403,11 @@ private:
     last_safety_state_ = result.state;
     last_safety_scale_ = result.scale;
     core::VelocityCommand out = result.command;
-    if (result.scale > 1e-3 && result.scale < 0.999) {
+    if (!safety_slowdown_enabled_) {
+      // 单源限速模式: 安全层只保留 STOP, 平滑减速交给 clearance/CBF.
+      out = toCoreVelocity(cmd);
+      safety_speed_scale_ = 1.0;
+    } else if (result.scale > 1e-3 && result.scale < 0.999) {
       // 减速档: 不在输出端乘 (v,w) —— 那会破坏控制器内部 (v,w) 的曲率一致性
       // (实测: 横漂 0.9m, min_clearance 0)。改为把这个比例反馈给控制器,
       // 下一拍它用 v_max*scale 重新算 omega。
@@ -6419,6 +6427,7 @@ private:
 
   void stopNavigation()
   {
+    std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
     ROS_WARN("[plan-dbg] stopNavigation active=%d task=%d nav=%d pending='%s'",
              static_cast<int>(planning_active_), static_cast<int>(task_active_),
              static_cast<int>(is_navigating_), pending_goal_.header.frame_id.c_str());
@@ -6627,6 +6636,7 @@ private:
   double dwa_weight_stall_ = 0.5;
 
   bool safety_enabled_ = true;
+  bool safety_slowdown_enabled_ = true;  // false = 安全层只 STOP, 平滑减速交给 clearance/CBF
   double safety_self_filter_radius_ = 0.10;
       // ---- 安全层 (nav2_collision_monitor 机制) ----
   std::vector<double> safety_stop_poly_;
@@ -6790,7 +6800,7 @@ private:
   int replan_fail_count_ = 0;
   double plan_start_time_ = 0.0;
   double last_plan_ms_ = -1.0;
-  double costmap_update_rate_ = 5.0;
+  double costmap_update_rate_ = 10.0;
   std::string rviz_goal_topic_ = "/move_base_simple/goal";
   bool rviz_goal_align_yaw_ = true;
   bool footprint_aware_control_ = false;
@@ -6900,6 +6910,10 @@ private:
   ros::Time last_costmap_build_;
   ros::Time last_global_costmap_update_;
   ros::Timer control_timer_;
+  ros::CallbackQueue control_queue_;
+  std::unique_ptr<ros::AsyncSpinner> control_spinner_;
+  std::recursive_mutex state_mu_;
+  mutable std::mutex pose_hist_mu_;
   ros::Timer replanning_timer_;
   ros::Timer diagnostics_timer_;
 
@@ -6963,7 +6977,8 @@ private:
   std::shared_ptr<core::CostmapGrid> planner_smooth_grid_;
   std::unique_ptr<core::IPlannerStrategy> recovery_planner_;
   std::unique_ptr<core::IControllerStrategy> recovery_controller_;
-  std::unique_ptr<core::IPlannerStrategy> coverage_planner_;
+  // 覆盖路线统一由 CoverageGrid::buildRoute 生成; 旧的独立 coverage_planner_
+  // (A*) 与 buildCoverageCostmap() 从未被调用, 已移除, 避免双实现漂移.
   core::Path recovery_core_path_;
   bool recovery_enabled_ = true;
   int recovery_max_attempts_ = 2;

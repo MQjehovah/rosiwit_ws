@@ -89,21 +89,26 @@ ROS 接口层  ros1_ws/src/rosiwit_navigation_ros1
 - **新增速度规划**：`speed_profile` 输出 `v/a/κ/w`；节点 `applySpeedProfile` 是唯一入口。
 - **新增指标**：`motion_metrics` 只读采样，不参与控制。
 
-## 5. 已知架构问题（待逐步收敛）
+## 5. 已知架构问题（已处理/待处理）
 
-1. **线程/锁**：控制、安全、看门狗仍在单 spinner；扫描/点云重回调会阻塞控制。
-   目前 tracker/controller 的关键访问已加锁，但更彻底的做法是独立控制线程/队列。
-2. **覆盖三套实现**：`CoverageGrid::buildRoute`（ROS1 节点）、
-   `ZoneCoveragePlanner`（mapB 验证/ROS2）、`zone_decomposer/zigzag`（旧）。
-   需要 A/B 后收敛为一套。
-3. **局部 costmap 5Hz vs 控制 20Hz**：控制器看到的障碍有 ~200ms 滞后；
-   安全层用新 scan 兜底。可提到 10Hz 或控制拍内更新。
-4. **多段路径**：段间连接失败只重试一次；`buildBackAndForthPath` 只处理首个折返；
-   FOLLOW_PATH 分段未复用 `pathFootprintClear`/centering。
-5. **重复限速**：`applyClearanceSpeedLimit`、`applySafety` 减速、控制器
-   `setVelocityLimit` 三处叠加，易过刹。
-6. **参数面大**：`default.yaml` 数百项；建议按模块分组/生成校验。
-7. **测试**：核心控制器有单测，但节点级流水线、覆盖 buildRoute、多段衔接缺回归。
+**已处理（2026-12-08）**
+1. 控制/看门狗已移到独立 `ros::CallbackQueue` + `AsyncSpinner`，scan/cloud 重回调
+   不再阻塞控制环；控制/任务/位姿历史加了 `state_mu_`、`pose_hist_mu_`。
+2. ROS1 节点里从未调用的 `coverage_planner_`(A*) 与 `buildCoverageCostmap()` 已删除；
+   在线增量覆盖统一走 `CoverageGrid::buildRoute`，离线全图走 `ZoneCoveragePlanner`。
+3. 局部 costmap 默认 10Hz（原 5Hz），控制器障碍滞后减半。
+4. 多段路径：`buildBackAndForthPath` 多折返时不再丢尾段；FOLLOW_PATH 分段补
+   ESDF 居中 + 足迹复核告警；段间连接失败先 recovery 一次。
+5. 限速单源开关：`safety_slowdown_enabled: false` 时安全层只 STOP，平滑减速交给
+   clearance/CBF；默认仍保持旧的双层行为。
+6. CBF/TEB 动态障碍已接线；控制器 reset/终点/除零/A* 权重等一致性修复。
+
+**仍需后续**
+1. 覆盖包内旧 `zigzag/spiral/zone_decomposer` 仍保留（ROS2/历史测试使用），
+   尚未与 `ZoneCoveragePlanner` 做统一 A/B 后删除。
+2. 多折返段目前是"保持原路径前进"，不是把每个折返都转成倒车段；需要按段类型区分。
+3. 主 spinner 上的 scan/voxel 处理仍可能延迟 `diagnostics`/action 回调（控制已不受影响）。
+4. 参数面大、节点级流水线回归仍不足。
 
 ## 6. 建议的演进顺序
 
