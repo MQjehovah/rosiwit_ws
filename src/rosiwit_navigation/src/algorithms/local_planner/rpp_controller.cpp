@@ -563,9 +563,13 @@ core::VelocityCommand RppController::computeVelocityCommand(
       }
     }
     if (avoid_offset_ < target) {
-      avoid_offset_ = std::min(avoid_offset_ + rate, target);
+      const double d = target - avoid_offset_;
+      const double step = std::min(rate, std::sqrt(2.0 * 0.6 * d));
+      avoid_offset_ = std::min(avoid_offset_ + step, target);
     } else if (avoid_offset_ > target) {
-      avoid_offset_ = std::max(avoid_offset_ - rate, target);
+      const double d = avoid_offset_ - target;
+      const double step = std::min(rate, std::sqrt(2.0 * 0.6 * d));
+      avoid_offset_ = std::max(avoid_offset_ - step, target);
     }
     avoid_active_ = std::fabs(avoid_offset_) > 1e-3;
     if (cfg_.debug_probe && avoid_active_) {
@@ -652,9 +656,12 @@ core::VelocityCommand RppController::computeVelocityCommand(
     v_ref = std::min(v_ref, std::max(app_min, max_vx_ * reach / app_dist));
   }
   v_ref = std::max(v_ref, min_speed);   // 防止任何调速把车压死
-  // 绕障时降速: 侧向让开需要时间收敛, 速度低一点更稳 (老项目避障也在低速档)
-  if (avoid_active_) {
-    v_ref = std::min(v_ref, std::max(0.25, 0.55 * max_vx_));
+  // 绕障时降速: 按当前横向偏移比例连续降速 (不是一激活就跳到 55%),
+  // 偏移越大越慢, 回线后平滑恢复.
+  if (avoid_active_ && cfg_.avoid_max_offset > 1e-6) {
+    const double ratio = std::min(1.0, std::fabs(avoid_offset_) / cfg_.avoid_max_offset);
+    const double scale = 1.0 - 0.45 * ratio;
+    v_ref = std::min(v_ref, std::max(0.20, scale * max_vx_));
   }
 
   const double v_des = dir * v_ref;

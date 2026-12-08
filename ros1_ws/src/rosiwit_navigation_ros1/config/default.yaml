@@ -114,7 +114,7 @@ max_lookahead_distance: 0.9
 path_avoidance: true
 avoid_max_offset: 0.70
 avoid_trigger_dist: 1.50
-avoid_rate: 1.00
+avoid_rate: 0.35
 
 # 规划安全距离 (m)
 # 注意: robot_radius 只是**栅格 A* / 无轮廓时的圆模型兜底**, 不是车体几何:
