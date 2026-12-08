@@ -375,4 +375,11 @@ pose_ekf_var_v: 0.02
 pose_ekf_var_w: 0.05
 pose_ekf_var_pose: 0.01
 pose_ekf_var_yaw: 0.01
+# ---- CBF 安全层 (控制器输出后、applySafety 前的平滑减速/让行) ----
+cbf_enabled: false
+cbf_min_dist: 0.10
+cbf_horizon: 0.8
+cbf_max_accel: 0.8
+cbf_v_samples: 7
+cbf_w_samples: 11
 lqr_path_smooth_window_m: 0.0  # 路径预平滑; 内部弓字有折返, 默认关

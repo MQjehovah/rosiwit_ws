@@ -120,6 +120,19 @@ TEST(RppAlignment, MisalignedStartCrossesDoorAligned)
   EXPECT_LT(r.heading_err_at_door, 0.04)
       << "door heading err = " << r.heading_err_at_door * 180.0 / M_PI << " deg";
 }
+
+// reset() 必须清路径和速度剖面; 否则重规划失败/定位跳变后会继续执行旧路径.
+TEST(RppAlignment, ResetClearsPathAndProfile)
+{
+  auto controller = makeController();
+  controller->setPath(straightPathY(2.0));
+  controller->reset();
+  const VelocityCommand cmd = controller->computeVelocityCommand(
+    Pose2D(0.0, 0.0, M_PI / 2.0), VelocityCommand(0.0, 0.0, 0.0));
+  EXPECT_DOUBLE_EQ(cmd.linear_x, 0.0);
+  EXPECT_DOUBLE_EQ(cmd.angular_z, 0.0);
+  EXPECT_DOUBLE_EQ(controller->getProgress(), 0.0);
+}
 }  // namespace
 
 int main(int argc, char ** argv)

@@ -136,7 +136,22 @@ TEST(TebController, ReachesGoalWithinTolerance)
   TebController c;
   ASSERT_TRUE(c.initialize(makeConfig()));
   c.setPath(straightPath(1.0, 1.0));
+  // 真实调用顺序: 先用终点位姿推进一次进度, 再判到达.
+  c.computeVelocityCommand(Pose2D(0.95, 0.0, 0.0), VelocityCommand(0.0, 0.0, 0.0));
   EXPECT_TRUE(c.isGoalReached(Pose2D(0.95, 0.0, 0.0)));
+  EXPECT_FALSE(c.isGoalReached(Pose2D(0.0, 0.0, 0.0)));
+}
+
+TEST(TebController, ResetClearsPath)
+{
+  TebController c;
+  ASSERT_TRUE(c.initialize(makeConfig()));
+  c.setPath(straightPath(2.0, 1.0));
+  c.reset();
+  const auto cmd = c.computeVelocityCommand(
+    Pose2D(0.0, 0.0, 0.0), VelocityCommand(0.0, 0.0, 0.0));
+  EXPECT_DOUBLE_EQ(cmd.linear_x, 0.0);
+  EXPECT_DOUBLE_EQ(cmd.angular_z, 0.0);
   EXPECT_FALSE(c.isGoalReached(Pose2D(0.0, 0.0, 0.0)));
 }
 

@@ -67,6 +67,7 @@
 #include "rosiwit_navigation/nav_core/motion_metrics.hpp"
 #include "rosiwit_navigation/nav_core/pose_ekf.hpp"
 #include "rosiwit_navigation/nav_core/speed_profile.hpp"
+#include "rosiwit_navigation/nav_core/cbf_safety_filter.hpp"
 #include "rosiwit_navigation/nav_core/footprint.hpp"
 #include "rosiwit_navigation/nav_core/localization_health.hpp"
 #include "rosiwit_navigation/nav_core/path_centering.hpp"
@@ -298,6 +299,13 @@ private:
     pose_ekf_cfg_.var_pose = pnh_.param<double>("pose_ekf_var_pose", pose_ekf_cfg_.var_pose);
     pose_ekf_cfg_.var_yaw = pnh_.param<double>("pose_ekf_var_yaw", pose_ekf_cfg_.var_yaw);
     pose_ekf_.setConfig(pose_ekf_cfg_);
+    // CBF 安全层 (控制器输出后、applySafety 前的平滑安全滤波)
+    pnh_.param<bool>("cbf_enabled", cbf_enabled_, false);
+    pnh_.param<double>("cbf_min_dist", cbf_min_dist_, 0.10);
+    pnh_.param<double>("cbf_horizon", cbf_horizon_, 0.8);
+    pnh_.param<double>("cbf_max_accel", cbf_max_accel_, max_accel_x_);
+    pnh_.param<int>("cbf_v_samples", cbf_v_samples_, 7);
+    pnh_.param<int>("cbf_w_samples", cbf_w_samples_, 11);
     pnh_.param<std::string>("tracked_obstacles_topic", tracked_obstacles_topic_,
                             "/tracked_obstacles");
 
@@ -1154,8 +1162,12 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     motion_profile_ = profile;
     // 能力契约: 双向路径只有当控制器支持 cusp 跟踪时才允许规划.
     // MPPI/DWA/pure_pursuit 不支持 -> 规划器只生成单向路径 + 原地旋转.
-    const bool ctrl_multi = controller_strategy_ &&
-                            controller_strategy_->supportsMultiDirection();
+    bool ctrl_multi = false;
+    {
+      std::lock_guard<std::mutex> cl(controller_mu_);
+      ctrl_multi = controller_strategy_ &&
+                   controller_strategy_->supportsMultiDirection();
+    }
     const bool allow_reverse = (profile != "clean") && ctrl_multi;
     // 规划器: clean 用纯前进 A*; free 用 Hybrid A* (允许倒车)
     const std::string planner = allow_reverse ? free_planner_ : clean_planner_;
@@ -1212,15 +1224,20 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     // 控制器重建: allow_reverse 在 initialize 时固化.
     // 规划器保持单向 (clean 只前进), 但控制器必须能倒车: 车头离墙只剩
     // 15cm 时唯一的安全动作是退, 而不是原地转 (会扫到墙).
-    std::unique_ptr<core::IControllerStrategy> next_ctrl;
-    if (initController(controller_name_, next_ctrl, /*allow_reverse=*/true)) {
-      if (!current_core_path_.points.empty()) {
-        next_ctrl->setPath(current_core_path_);
-      } else if (!current_path_.poses.empty()) {
-        next_ctrl->setPath(toCorePath(current_path_));
+    // 任务执行中不替换控制器: 当前可能是 path_controller 的 lqr/nmpc,
+    // 换成 controller_name_ 会让正在跟踪的路径丢失进度.
+    if (!task_active_) {
+      std::unique_ptr<core::IControllerStrategy> next_ctrl;
+      if (initController(controller_name_, next_ctrl, /*allow_reverse=*/true)) {
+        if (!current_core_path_.points.empty()) {
+          next_ctrl->setPath(current_core_path_);
+        } else if (!current_path_.poses.empty()) {
+          next_ctrl->setPath(toCorePath(current_path_));
+        }
+        std::lock_guard<std::mutex> cl(controller_mu_);
+        controller_strategy_ = std::move(next_ctrl);
+        active_controller_name_ = controller_name_;
       }
-      controller_strategy_ = std::move(next_ctrl);
-      active_controller_name_ = controller_name_;
     }    ROS_WARN("[rosiwit_navigation_ros1] profile -> %s (allow_reverse=%d planner=%s)",
              motion_profile_.c_str(), static_cast<int>(allow_reverse), planner_name_.c_str());
     return true;
@@ -1830,6 +1847,33 @@ private:
   //   语义: 成功与失败都 setSucceeded, 失败只体现在 tracking_path_result
   //         (照抄旧实现 src/RobotMovebaseNode.cpp: ExecuteCb()).
   // ==========================================================================
+  // CBF 安全层: 参数/足迹在 loadParams 之后才能确定, 首次使用时初始化.
+  bool ensureCbfInitialized()
+  {
+    if (!cbf_enabled_) return false;
+    if (cbf_initialized_) return true;
+    core::CbfConfig c;
+    c.max_v = max_velocity_x_;
+    c.max_w = max_velocity_theta_;
+    c.max_accel = cbf_max_accel_;
+    c.min_dist = cbf_min_dist_;
+    c.horizon = cbf_horizon_;
+    c.dt = 1.0 / std::max(1.0, controller_frequency_);
+    c.v_samples = cbf_v_samples_;
+    c.w_samples = cbf_w_samples_;
+    c.footprint = configured_footprint_;
+    c.footprint_spacing = footprint_sample_spacing_;
+    if (!cbf_filter_.initialize(c)) {
+      ROS_ERROR("[cbf] initialize failed, disabled");
+      cbf_enabled_ = false;
+      return false;
+    }
+    cbf_initialized_ = true;
+    ROS_INFO("[cbf] enabled: min_dist=%.2f horizon=%.2f v=%d w=%d",
+             c.min_dist, c.horizon, c.v_samples, c.w_samples);
+    return true;
+  }
+
   void publishCommand(const geometry_msgs::Twist & cmd_in)
   {
     // 指令唯一出口, 顺序对齐 nav2:
@@ -1845,7 +1889,22 @@ private:
     last_cmd_stamp_ = now;
     const core::VelocityCommand shaped =
       velocity_shaper_.shape(toCoreVelocity(cmd), dt);
-    const geometry_msgs::Twist shaped_ros = toRosTwist(shaped);
+    core::VelocityCommand safe_cmd = shaped;
+    if (ensureCbfInitialized()) {
+      core::CostmapGrid cm;
+      core::ObstacleArray obs;
+      {
+        std::lock_guard<std::mutex> cl(cbf_mu_);
+        cm = cbf_costmap_;
+        obs = cbf_obstacles_;
+      }
+      // 首次使用/局部图还没准备好时不要用空图过滤 (会全判不可行 -> 刹停).
+      if (!cm.data.empty()) {
+        std::lock_guard<std::mutex> fl(cbf_filter_mu_);
+        safe_cmd = cbf_filter_.filter(toCorePose(current_pose_), shaped, cm, obs, dt);
+      }
+    }
+    const geometry_msgs::Twist shaped_ros = toRosTwist(safe_cmd);
     const geometry_msgs::Twist out = applySafety(shaped_ros);
     cmd_vel_pub_.publish(out);
     if (mb_) { mb_->publishCmdVel(out); }
@@ -3102,6 +3161,7 @@ private:
       // 81% 就放弃 (2026-10-25 实测: 同一行被规划 3 次).
       std::vector<core::Pose2D> dynamic_points;
       if (tracking_enabled_) {
+        std::lock_guard<std::mutex> dk(data_mu_);
         for (const auto & t : tracker_.tracked(true)) {
           dynamic_points.emplace_back(t.x, t.y, 0.0);
         }
@@ -3618,7 +3678,11 @@ private:
   {
     if (!tracked_obs_pub_) return;
     visualization_msgs::MarkerArray arr;
-    const auto tracks = tracker_.tracked();
+    std::vector<core::TrackedObstacle> tracks;
+    {
+      std::lock_guard<std::mutex> dk(data_mu_);
+      tracks = tracker_.tracked();
+    }
     for (const auto & t : tracks) {
       visualization_msgs::Marker m;
       m.header.frame_id = map_frame_;
@@ -3671,6 +3735,11 @@ private:
     updateCurrentPose();
     publishFootprintPolygon();
     if (!diagnostics_pub_) return;
+    size_t track_count = 0;
+    {
+      std::lock_guard<std::mutex> dk(data_mu_);
+      track_count = tracker_.tracked().size();
+    }
     std::ostringstream os;
     os << "{\"state\":\"" << (is_navigating_ ? "NAVIGATING" : "IDLE")
        << "\",\"goal_status\":\"" << goal_status_
@@ -3691,7 +3760,7 @@ private:
        << ",\"profile\":\"" << motion_profile_ << "\""
        << ",\"controller\":\"" << controller_name_ << "\""
        << ",\"planner_footprint\":" << configured_footprint_.size()
-       << ",\"tracks\":" << tracker_.tracked().size()
+       << ",\"tracks\":" << track_count
        << ",\"task_state\":\"" << navigationStateName() << "\""
        << ",\"voxels\":" << voxel_layer_.size()
        << ",\"keepout\":" << (keepout_layer_ ? keepout_layer_->polygonCount() : 0)
@@ -4115,12 +4184,14 @@ private:
     std::vector<geometry_msgs::Point> scan_points;
     ros::Time scan_stamp;
     std::vector<core::TrackedObstacle> tracks;
+    std::vector<core::TrackedObstacle> tracked_now;
     std::vector<core::Point2D> voxel_points;
     {
       std::lock_guard<std::mutex> dk(data_mu_);
       scan_points = laser_points_;
       scan_stamp = last_scan_stamp_;
       tracks = tracker_.predicted(tracking_horizon_);
+      tracked_now = tracker_.tracked();
     }
     {
       std::lock_guard<std::mutex> lk(layers_mu_);
@@ -4243,6 +4314,25 @@ private:
     local_costmap_pub_.publish(local_costmap);
     if (mb_) { mb_->publishLocalMap(local_costmap); }
 
+    // CBF 安全层快照: 未膨胀 raw 栅格 + 当前跟踪障碍 (map 系).
+    if (cbf_enabled_) {
+      core::CostmapGrid cg;
+      cg.info.width = local_costmap.info.width;
+      cg.info.height = local_costmap.info.height;
+      cg.info.resolution = local_costmap.info.resolution;
+      cg.info.origin.position.x = local_costmap.info.origin.position.x;
+      cg.info.origin.position.y = local_costmap.info.origin.position.y;
+      cg.data = raw;
+      core::ObstacleArray obs;
+      obs.reserve(tracked_now.size());
+      for (const auto & t : tracked_now) {
+        obs.push_back(core::Obstacle{t.x, t.y, t.radius});
+      }
+      std::lock_guard<std::mutex> cl(cbf_mu_);
+      cbf_costmap_ = std::move(cg);
+      cbf_obstacles_ = std::move(obs);
+    }
+
     // ROS2 同类节点会把局部 costmap 注入控制器; ROS1 之前漏了这一步,
     // DWA/MPPI 只能看到 RViz, 看不到真实局部障碍.
     if (controller_strategy_) {
@@ -4252,7 +4342,12 @@ private:
       grid.info.resolution = local_costmap.info.resolution;
       grid.info.origin.position.x = local_costmap.info.origin.position.x;
       grid.info.origin.position.y = local_costmap.info.origin.position.y;
-      if (!controller_footprint_.empty()) {
+      core::Footprint fp_snapshot;
+      {
+        std::lock_guard<std::mutex> cl(controller_mu_);
+        fp_snapshot = controller_footprint_;
+      }
+      if (!fp_snapshot.empty()) {
         // footprint-aware: 控制器用未膨胀的实时障碍, 由 footprint 采样点负责
         // 车体形状; 不能再用 0.62m 圆形膨胀, 否则等于把车体算了两遍.
         grid.data.assign(raw.begin(), raw.end());
@@ -6176,6 +6271,17 @@ private:
           ? std::min(action_speed_, max_velocity_x_) : max_velocity_x_;
       controller_strategy_->setVelocityLimit(
         std::max(0.05, base_limit * safety_speed_scale_), max_velocity_theta_);
+      // TEB: 动态障碍注入放在控制线程 (tracker 数据先加锁拷贝, 避免和
+      // costmap worker 并发写控制器状态).
+      if (auto * teb = dynamic_cast<controllers::TebLocalController *>(
+            controller_strategy_.get())) {
+        std::vector<core::TrackedObstacle> tracked_now;
+        {
+          std::lock_guard<std::mutex> dk(data_mu_);
+          tracked_now = tracker_.tracked();
+        }
+        teb->setTrackedObstacles(core::ObstaclePredictor::fromTracked(tracked_now));
+      }
       const auto cmd = controller_strategy_->computeVelocityCommand(core_pose, core_vel);
       return applyClearanceSpeedLimit(toRosTwist(cmd));
     }
@@ -6331,6 +6437,10 @@ private:
       }
     }
     motion_metrics_.reset();
+    {
+      std::lock_guard<std::mutex> fl(cbf_filter_mu_);
+      cbf_filter_.reset();
+    }
     current_core_path_.points.clear();
     last_motion_stamp_ = ros::Time();
     safety_stop_since_ = ros::Time();
@@ -6555,6 +6665,18 @@ private:
   core::PoseEkfConfig pose_ekf_cfg_;
   bool pose_ekf_enabled_ = false;
   double last_ekf_t_ = 0.0;
+  core::CbfSafetyFilter cbf_filter_;
+  std::mutex cbf_filter_mu_;
+  std::mutex cbf_mu_;
+  core::CostmapGrid cbf_costmap_;
+  core::ObstacleArray cbf_obstacles_;
+  bool cbf_enabled_ = false;
+  bool cbf_initialized_ = false;
+  double cbf_min_dist_ = 0.10;
+  double cbf_horizon_ = 0.8;
+  double cbf_max_accel_ = 0.6;
+  int cbf_v_samples_ = 7;
+  int cbf_w_samples_ = 11;
   ros::Time last_cmd_stamp_;
   ros::Time last_control_tick_;   // 上一拍控制开始时刻 (延迟保护)
   uint64_t map_seq_ = 0;          // /map 版本号 (静态层整图拷贝去重)

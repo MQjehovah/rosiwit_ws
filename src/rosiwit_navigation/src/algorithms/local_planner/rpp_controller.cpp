@@ -405,12 +405,20 @@ void RppController::reset()
   s_cur_ = 0.0;
   last_v_ = 0.0;
   last_w_ = 0.0;
+  path_.points.clear();
+  s_.clear();
+  v_lim_.clear();
+  traj_ = core::TimedTrajectory();
 }
 
 void RppController::setVelocityLimit(double linear_x, double angular_z)
 {
   max_vx_ = linear_x > 0.0 ? linear_x : max_vx_;
   max_vw_ = angular_z > 0.0 ? angular_z : max_vw_;
+  // 限速变化后旧的速度剖面作废, 用新上限重建.
+  if (!path_.points.empty()) {
+    computeSpeedLimits();
+  }
 }
 
 double RppController::getProgress() const
@@ -650,8 +658,9 @@ core::VelocityCommand RppController::computeVelocityCommand(
   }
 
   const double v_des = dir * v_ref;
-  double v = std::max(last_v_ - max_ax_ * 0.1,
-                      std::min(last_v_ + max_ax_ * 0.1, v_des));
+  const double ctrl_dt = cfg_.control_dt > 1e-4 ? cfg_.control_dt : 0.1;
+  double v = std::max(last_v_ - max_ax_ * ctrl_dt,
+                      std::min(last_v_ + max_ax_ * ctrl_dt, v_des));
 
   // ---- 门区直穿 (窄口 lane) ----
   // 窄口前 lane_engage_dist: 只限速 (偏差要在这里收敛完)
@@ -678,8 +687,8 @@ core::VelocityCommand RppController::computeVelocityCommand(
 
   const double w_ff = (L > 1e-3) ? 2.0 * v * std::sin(e_theta) / L : 0.0;
   const double w_des = std::max(-max_vw_, std::min(max_vw_, w_ff + 0.8 * e_y * v));
-  double w = std::max(last_w_ - max_aw_ * 0.1,
-                      std::min(last_w_ + max_aw_ * 0.1, w_des));
+  double w = std::max(last_w_ - max_aw_ * ctrl_dt,
+                      std::min(last_w_ + max_aw_ * ctrl_dt, w_des));
 
   // 窄口内冻结横向修正 (航向已经基本正了才冻结; 本来就歪的必须先转正)
   if (lane_zone == 1 && cfg_.lane_max_omega >= 0.0 &&

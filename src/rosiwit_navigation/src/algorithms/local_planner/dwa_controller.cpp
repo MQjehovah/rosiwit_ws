@@ -29,6 +29,7 @@ bool DwaController::initialize(const core::ControllerConfig& config) {
     lookahead_ = config.lookahead_distance > 0 ?
       std::max(0.6, config.lookahead_distance) : 0.8;
     sim_time_ = config.dwa_sim_time > 0.0 ? config.dwa_sim_time : 1.0;
+    dt_ = config.control_dt > 1e-4 ? config.control_dt : 0.1;
     nv_ = std::max(2, config.dwa_v_samples);
     nw_ = std::max(2, config.dwa_w_samples);
     w_carrot_ = config.dwa_weight_carrot;

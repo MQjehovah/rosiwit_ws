@@ -35,7 +35,7 @@ Costmap makeCostmap(
   costmap.resolution = resolution;
   costmap.origin_x = 0.0;
   costmap.origin_y = 0.0;
-  costmap.data = cells;
+  costmap.data.assign(cells.begin(), cells.end());
   return costmap;
 }
 
@@ -95,18 +95,18 @@ int maxCostOnPath(const Costmap & costmap, const Path & path)
   return max_cost;
 }
 
-AStarPlanner makePlanner(const Costmap & costmap)
+std::unique_ptr<AStarPlanner> makePlanner(const Costmap & costmap)
 {
-  AStarPlanner planner;
+  auto planner = std::make_unique<AStarPlanner>();
   rosiwit_navigation::core::PlannerConfig config;
   config.name = "astar_test";
   config.resolution = costmap.resolution;
   config.max_iterations = 50000;
   config.timeout = 2.0;
-  EXPECT_TRUE(planner.initialize(config));
-  planner.setInflationRadius(0.0);
-  planner.setRobotRadius(0.0);
-  planner.setCostmap(costmap);
+  EXPECT_TRUE(planner->initialize(config));
+  planner->setInflationRadius(0.0);
+  planner->setRobotRadius(0.0);
+  planner->setCostmap(costmap);
   return planner;
 }
 
@@ -121,7 +121,7 @@ TEST(AStarPlanner, AvoidsLethalCellsAndUsesGap)
   const Costmap costmap = makeCostmap(width, height, 0.1, cells);
   auto planner = makePlanner(costmap);
 
-  const auto result = planner.plan(Pose2D(0.5, 0.5, 0.0), Pose2D(3.5, 0.5, 0.0));
+  const auto result = planner->plan(Pose2D(0.5, 0.5, 0.0), Pose2D(3.5, 0.5, 0.0));
   ASSERT_TRUE(result.is_ok()) << result.error_message();
   EXPECT_FALSE(pathTouchesLethal(costmap, result.value()));
 }
@@ -141,7 +141,7 @@ TEST(AStarPlanner, PrefersZeroCostOverBlueDetour)
   const Costmap costmap = makeCostmap(width, height, 0.1, cells);
   auto planner = makePlanner(costmap);
 
-  const auto result = planner.plan(Pose2D(0.5, 0.5, 0.0), Pose2D(5.5, 0.5, 0.0));
+  const auto result = planner->plan(Pose2D(0.5, 0.5, 0.0), Pose2D(5.5, 0.5, 0.0));
   ASSERT_TRUE(result.is_ok()) << result.error_message();
   ASSERT_FALSE(result.value().points.empty());
 
@@ -164,7 +164,7 @@ TEST(AStarPlanner, PlansThroughOneCellGap)
   const Costmap costmap = makeCostmap(width, height, 0.1, cells);
   auto planner = makePlanner(costmap);
 
-  const auto result = planner.plan(Pose2D(0.5, 0.5, 0.0), Pose2D(3.5, 0.5, 0.0));
+  const auto result = planner->plan(Pose2D(0.5, 0.5, 0.0), Pose2D(3.5, 0.5, 0.0));
   ASSERT_TRUE(result.is_ok()) << result.error_message();
   EXPECT_FALSE(pathTouchesLethal(costmap, result.value()));
 }
@@ -182,7 +182,7 @@ TEST(AStarPlanner, BlueIsTraversableWhenNoFreeRouteExists)
   const Costmap costmap = makeCostmap(width, height, 0.1, cells);
   auto planner = makePlanner(costmap);
 
-  const auto result = planner.plan(Pose2D(0.5, 0.5, 0.0), Pose2D(3.5, 0.5, 0.0));
+  const auto result = planner->plan(Pose2D(0.5, 0.5, 0.0), Pose2D(3.5, 0.5, 0.0));
   ASSERT_TRUE(result.is_ok()) << result.error_message();
   ASSERT_FALSE(result.value().points.empty());
   EXPECT_GT(maxCostOnPath(costmap, result.value()), 0);
@@ -199,7 +199,7 @@ TEST(AStarPlanner, StartInLethalFailsInsteadOfCarving)
   const Costmap costmap = makeCostmap(width, height, 0.1, cells);
   auto planner = makePlanner(costmap);
 
-  const auto result = planner.plan(
+  const auto result = planner->plan(
     Pose2D(0.25, 0.25, 0.0), Pose2D(1.5, 1.5, 0.0));
   EXPECT_FALSE(result.is_ok());
   EXPECT_EQ(result.error_code(),

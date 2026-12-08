@@ -552,7 +552,7 @@ VelocityCommand TebController::computeVelocityCommand(const Pose2D & pose,
 
 bool TebController::isGoalReached(const Pose2D & pose) const
 {
-  if (path_.points.empty()) { return true; }
+  if (path_.points.empty()) { return false; }
   // 闭环/首尾相接的路径: 起点就在终点旁边, 必须同时要求进度到末端.
   if (path_idx_ + 3 < path_.points.size()) { return false; }
   const Pose2D & goal = path_.points.back().pose;
@@ -570,6 +570,7 @@ double TebController::getProgress() const
 void TebController::reset()
 {
   candidates_.clear();
+  path_.points.clear();
   path_idx_ = 0;
   best_candidate_ = 0;
   goal_reached_ = false;

@@ -82,7 +82,8 @@ core::VelocityCommand PurePursuitController::computeVelocityCommand(
 
     // 根据距离目标调整速度
     double distance_to_goal = current_pose.distanceTo(path_.points.back().pose);
-    if (distance_to_goal < config_.slow_down_distance) {
+    if (config_.slow_down_distance > 1e-6 &&
+        distance_to_goal < config_.slow_down_distance) {
         double slowdown_factor = distance_to_goal / config_.slow_down_distance;
         slowdown_factor = std::max(slowdown_factor, 0.1);
         cmd.linear_x *= slowdown_factor;
@@ -97,11 +98,13 @@ core::VelocityCommand PurePursuitController::computeVelocityCommand(
 
 bool PurePursuitController::isGoalReached(const core::Pose2D& current_pose) const
 {
-    if (path_.empty()) return true;
+    if (path_.empty()) return false;
 
+    // 闭环/往返路径起点≈终点: 只看欧氏距离会在起步就判到达.
+    if (current_waypoint_idx_ + 3 < path_.points.size()) return false;
     const auto& goal = path_.points.back();
     double distance = current_pose.distanceTo(goal.pose);
-    
+
     return distance < goal_tolerance_;
 }
 

@@ -65,7 +65,9 @@ core::VelocityCommand DiffDriveController::computeVelocityCommand(
 }
 
 bool DiffDriveController::isGoalReached(const core::Pose2D& pose) const {
-    if (path_.points.empty()) return true;
+    if (path_.points.empty()) return false;
+    // 闭环/往返路径起点≈终点: 必须确认进度已到末端.
+    if (idx_ + 3 < path_.points.size()) return false;
     double dx = path_.points.back().pose.x - pose.x;
     double dy = path_.points.back().pose.y - pose.y;
     return std::sqrt(dx * dx + dy * dy) < goal_tol_;

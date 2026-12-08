@@ -47,6 +47,9 @@ bool AStarPlanner::initialize(const core::PlannerConfig& config)
     if (config.timeout > 0.0) {
         planning_timeout_seconds_ = config.timeout;
     }
+    if (config.heuristic_weight > 0.0) {
+        heuristic_weight_ = config.heuristic_weight;
+    }
     simple_config_.max_iterations = max_iterations_;
     simple_config_.timeout_seconds = planning_timeout_seconds_;
     LOG_INFO(logger_, "A* planner initialized");
