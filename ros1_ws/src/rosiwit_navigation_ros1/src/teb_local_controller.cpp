@@ -74,6 +74,10 @@ bool TebLocalController::initialize(const core::ControllerConfig & config)
       config.teb_weight_shortest > 0.0 ? config.teb_weight_shortest : 10.0;
   tcfg_.optim.weight_obstacle =
       config.teb_weight_obstacle > 0.0 ? config.teb_weight_obstacle : 100.0;
+  tcfg_.optim.weight_max_vel_x =
+      config.teb_weight_velocity > 0.0 ? config.teb_weight_velocity : 2.0;
+  tcfg_.optim.weight_max_vel_theta =
+      config.teb_weight_velocity > 0.0 ? config.teb_weight_velocity : 1.0;
   tcfg_.optim.weight_viapoint =
       config.teb_weight_path > 0.0 ? config.teb_weight_path : 500.0;
   tcfg_.optim.weight_kinematics_nh =

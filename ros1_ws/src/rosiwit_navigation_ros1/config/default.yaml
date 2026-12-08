@@ -22,18 +22,18 @@ max_velocity_theta: 1.0
 max_accel_x: 0.8
 max_accel_theta: 0.8
 
-# MPPI 采样/代价参数
+# MPPI 采样/代价参数 (单点导航; 2026-12-08 平滑化调参)
 mppi_horizon: 20
-mppi_samples: 160
+mppi_samples: 300
 mppi_dt: 0.0
-mppi_lambda: 0.8
+mppi_lambda: 0.5
 mppi_sigma_v: 0.18
-mppi_sigma_w: 0.35
-mppi_path_weight: 4.0
-mppi_heading_weight: 0.4
+mppi_sigma_w: 0.25
+mppi_path_weight: 8.0
+mppi_heading_weight: 1.0
 mppi_obstacle_weight: 0.30
-mppi_control_weight: 0.03
-mppi_speed_weight: 1.0
+mppi_control_weight: 0.08
+mppi_speed_weight: 2.0
 mppi_goal_weight: 1.5
 
 # NMPC (path_controller_name=nmpc 时生效)
@@ -86,7 +86,24 @@ planner_frequency: 1.0
 planner_name: "hybrid_astar"
 controller_name: "mppi"  # 单点导航 (navi_cmd=1)
 # 沿清洁路径 (navi_cmd=3): LQR, 贴线精度高且支持倒车段
-path_controller_name: "rpp"  # 沿清洁路径 (navi_cmd=3): nav2 RPP (解析反馈, 高速顺畅)
+path_controller_name: "teb_local"  # 沿清洁路径: 官方 TEB (轨迹优化, 动态障碍已接线)
+
+# TEB (path_controller_name=teb_local / teb 时生效; 官方 0.8.4)
+teb_weight_path: 500.0        # viapoint 权重
+teb_weight_obstacle: 100.0
+teb_weight_kinematics: 1000.0
+teb_weight_velocity: 10.0
+teb_weight_acceleration: 10.0
+teb_weight_time: 2.0
+teb_weight_shortest: 10.0
+teb_min_obstacle_dist: 0.10
+teb_inflation_dist: 0.30
+teb_max_deviation: 0.35
+teb_homotopy_classes: 2
+teb_homotopy_offset: 0.30
+teb_max_iterations: 4
+teb_max_samples: 100
+teb_dt_ref: 0.25
 # 运动 profile: clean=只前进 (倒车仅在恢复), free=允许倒车.
 # 注意: 这两个 planner 名必须写, 否则会退回代码默认 (clean_planner=astar),
 # 真机会静默从 hybrid_astar 变成 A*.
@@ -152,7 +169,7 @@ rviz_goal_align_yaw: true
 # 安全层 (Nav2 Collision Monitor 等价)
 safety_enabled: true
 # false = 安全层只保留 STOP, 平滑减速交给 clearance/CBF (单源限速)
-safety_slowdown_enabled: true
+safety_slowdown_enabled: false
 safety_self_filter_radius: 0.25
 # 与 3D 前端相同的车体自过滤 (base_footprint 系包围盒):
 scan_self_filter_enabled: true
@@ -378,10 +395,10 @@ pose_ekf_var_w: 0.05
 pose_ekf_var_pose: 0.01
 pose_ekf_var_yaw: 0.01
 # ---- CBF 安全层 (控制器输出后、applySafety 前的平滑减速/让行) ----
-cbf_enabled: false
-cbf_min_dist: 0.10
+cbf_enabled: true
+cbf_min_dist: 0.12
 cbf_horizon: 0.8
 cbf_max_accel: 0.8
-cbf_v_samples: 7
-cbf_w_samples: 11
+cbf_v_samples: 9
+cbf_w_samples: 13
 lqr_path_smooth_window_m: 0.0  # 路径预平滑; 内部弓字有折返, 默认关
