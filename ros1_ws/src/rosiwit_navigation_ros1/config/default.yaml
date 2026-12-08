@@ -62,6 +62,8 @@ dwa_weight_twirl: 0.15
 dwa_weight_smooth: 0.15
 dwa_weight_speed: 0.2
 dwa_weight_oscillation: 0.8
+dwa_weight_progress: 0.5
+dwa_weight_stall: 0.5
 
 # 加权 A* 倍率: 膨胀代价大时防搜索退化 (窄通道实测 12.8s->3.4s)
 planner_heuristic_weight: 2.0

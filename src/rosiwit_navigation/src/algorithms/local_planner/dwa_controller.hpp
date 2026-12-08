@@ -62,9 +62,14 @@ private:
     double last_cross_track_{0.0};
     double last_carrot_x_{0.0}, last_carrot_y_{0.0};
     bool has_speed_profile_{false};
+    int stuck_cycles_{0};
+    size_t last_progress_idx_{0};
+    core::Pose2D last_pose_;
+    bool has_last_pose_{false};
     int nv_{10}, nw_{10};
     double w_carrot_{1.0}, w_heading_{0.6}, w_path_{0.8}, w_clearance_{0.5};
     double w_twirl_{0.15}, w_smooth_{0.15}, w_speed_{0.2}, w_osc_{0.8};
+    double w_progress_{0.5}, w_stall_{0.5};
 
     std::vector<Sample> search(const core::Pose2D& pose, const core::VelocityCommand& vel);
     VelocityBounds dynamicWindow(const core::VelocityCommand& vel) const;

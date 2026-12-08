@@ -267,6 +267,8 @@ private:
     pnh_.param<double>("dwa_weight_smooth", dwa_weight_smooth_, 0.15);
     pnh_.param<double>("dwa_weight_speed", dwa_weight_speed_, 0.2);
     pnh_.param<double>("dwa_weight_oscillation", dwa_weight_oscillation_, 0.8);
+    pnh_.param<double>("dwa_weight_progress", dwa_weight_progress_, 0.5);
+    pnh_.param<double>("dwa_weight_stall", dwa_weight_stall_, 0.5);
 
     pnh_.param<std::string>("global_frame", global_frame_, "map");
     pnh_.param<std::string>("robot_frame", robot_frame_, "base_link");
@@ -964,6 +966,8 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     c.dwa_weight_smooth = dwa_weight_smooth_;
     c.dwa_weight_speed = dwa_weight_speed_;
     c.dwa_weight_oscillation = dwa_weight_oscillation_;
+    c.dwa_weight_progress = dwa_weight_progress_;
+    c.dwa_weight_stall = dwa_weight_stall_;
   }
 
   bool initController(const std::string & name,
@@ -6509,6 +6513,8 @@ private:
   double dwa_weight_smooth_ = 0.15;
   double dwa_weight_speed_ = 0.2;
   double dwa_weight_oscillation_ = 0.8;
+  double dwa_weight_progress_ = 0.5;
+  double dwa_weight_stall_ = 0.5;
 
   bool safety_enabled_ = true;
   double safety_self_filter_radius_ = 0.10;

@@ -211,6 +211,8 @@ struct ControllerConfig
   double dwa_weight_smooth = 0.15;
   double dwa_weight_speed = 0.2;
   double dwa_weight_oscillation = 0.8;
+  double dwa_weight_progress = 0.5;
+  double dwa_weight_stall = 0.5;
   // ---- TEB (定时弹性带) ----
   double teb_weight_path = 20.0;
   double teb_weight_obstacle = 30.0;

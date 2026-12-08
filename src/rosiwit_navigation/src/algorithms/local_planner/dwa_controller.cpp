@@ -39,6 +39,8 @@ bool DwaController::initialize(const core::ControllerConfig& config) {
     w_smooth_ = config.dwa_weight_smooth;
     w_speed_ = config.dwa_weight_speed;
     w_osc_ = config.dwa_weight_oscillation;
+    w_progress_ = config.dwa_weight_progress;
+    w_stall_ = config.dwa_weight_stall;
     footprint_ = config.footprint;
     footprint_samples_ = core::sampleFootprint(footprint_, config.footprint_sample_spacing);
     initialized_ = true;
@@ -53,6 +55,8 @@ void DwaController::setPath(const core::Path& path) {
     // 新路径可能包含绕行段, 不能沿用旧路径的进度.
     idx_ = 0;
     goal_reached_ = false;
+    stuck_cycles_ = 0;
+    has_last_pose_ = false;
     // 节点的时间参数化会把每点参考速度写进 velocity_x (含 0=旋转点).
     // 全 0 视为"没有速度剖面"(测试/旧调用), 不能当成停车.
     has_speed_profile_ = false;
@@ -65,10 +69,50 @@ core::VelocityCommand DwaController::computeVelocityCommand(
     const core::Pose2D& pose, const core::VelocityCommand& vel) {
     if (path_.points.empty() || !initialized_) return {0, 0, 0};
 
-    // 路径重规划后 idx_ 可能停在旧路径位置; 用当前位姿校正, 但绝不倒退.
-    idx_ = std::max(idx_, findClosest(pose));
+    // 路径重规划后 idx_ 可能停在旧路径位置; 用当前位姿校正. 允许小幅回退:
+    // 之前只 max() 会让 idx 跑到车前方 (0.02m 点距 + 固定推进), carrot/横向
+    // 窗口从车前方开始, DWA 看不到身边的路径 -> 原地蠕动 (5L 0.6m/s).
+    const size_t idx_before = idx_;
+    idx_ = findClosest(pose);
+    const double moved = has_last_pose_
+      ? std::hypot(pose.x - last_pose_.x, pose.y - last_pose_.y) : 0.0;
+    last_pose_ = pose;
+    has_last_pose_ = true;
 
     filterObstacles(pose);
+    // 先算一次前视点/航向差: 大角度偏差时先原地转, 不进入采样 (采样在
+    // U 形弯前会选"停在线上的旧点"形成局部极小, 5L 0.6m/s 实测蠕动 600s).
+    double carrot_x = pose.x + lookahead_ * std::cos(pose.theta);
+    double carrot_y = pose.y + lookahead_ * std::sin(pose.theta);
+    if (!path_.points.empty()) {
+        size_t k = idx_;
+        double acc = 0.0;
+        while (k + 1 < path_.points.size() && acc < lookahead_) {
+            acc += std::hypot(path_.points[k + 1].pose.x - path_.points[k].pose.x,
+                              path_.points[k + 1].pose.y - path_.points[k].pose.y);
+            ++k;
+        }
+        carrot_x = path_.points[k].pose.x;
+        carrot_y = path_.points[k].pose.y;
+    }
+    const double carrot_err = normAngle(
+        std::atan2(carrot_y - pose.y, carrot_x - pose.x) - pose.theta);
+    const double path_theta_err = path_.points.empty() ? 0.0 : normAngle(
+        path_.points[std::min(idx_, path_.points.size() - 1)].pose.theta - pose.theta);
+    if (std::fabs(carrot_err) > 1.40 && std::fabs(vel.linear_x) < 0.05) {
+        double w = std::max(-max_vw_, std::min(max_vw_, 1.5 * carrot_err));
+        w = std::max(vel.angular_z - max_dvw_ * dt_,
+                     std::min(vel.angular_z + max_dvw_ * dt_, w));
+        return {0.0, 0.0, w};
+    }
+    // 低速且与当前路径切线偏差大: 先对正路径, 再交给采样 (U 形弯前
+    // "停在线上的旧点" 采样代价更低, 会导致长期蠕动).
+    if (std::fabs(path_theta_err) > 0.90 && std::fabs(vel.linear_x) < 0.05) {
+        double w = std::max(-max_vw_, std::min(max_vw_, 1.2 * path_theta_err));
+        w = std::max(vel.angular_z - max_dvw_ * dt_,
+                     std::min(vel.angular_z + max_dvw_ * dt_, w));
+        return {0.0, 0.0, w};
+    }
     auto samples = search(pose, vel);
     last_samples_ = static_cast<int>(samples.size());
     if (samples.empty()) {
@@ -102,14 +146,28 @@ core::VelocityCommand DwaController::computeVelocityCommand(
         if (ci > max_ci) max_ci = ci;
     }
     size_t adv = idx_;
-    double moved = std::fabs(best->v) * dt_ + 0.05;
+    double moved_budget = moved + 0.05;
     double acc = 0.0;
-    while (adv + 1 < path_.points.size() && acc < moved) {
+    while (adv + 1 < path_.points.size() && acc < moved_budget) {
         acc += std::hypot(path_.points[adv + 1].pose.x - path_.points[adv].pose.x,
                           path_.points[adv + 1].pose.y - path_.points[adv].pose.y);
         ++adv;
     }
     idx_ = std::max(idx_, std::min(max_ci, adv));
+    // 卡住保护: 连续多拍进度不前进且几乎不走 -> 先转向前视点, 打破局部极小.
+    if (idx_ == idx_before && std::fabs(best->v) < 0.05 &&
+        idx_ + 3 < path_.points.size()) {
+        ++stuck_cycles_;
+    } else {
+        stuck_cycles_ = 0;
+    }
+    if (stuck_cycles_ > 5) {
+        double w = std::max(-max_vw_, std::min(max_vw_, 1.2 * path_theta_err));
+        w = std::max(vel.angular_z - max_dvw_ * dt_,
+                     std::min(vel.angular_z + max_dvw_ * dt_, w));
+        stuck_cycles_ = 0;
+        return {0.0, 0.0, w};
+    }
 
     // 往返/闭环清洁路径的终点常在起点旁边: 只看"到终点的欧氏距离"会在起步
     // 就判到达并原地 0 速 (5L seg0 实测 v=0、600s 不动)。必须同时确认沿路径
@@ -211,6 +269,13 @@ std::vector<DwaController::Sample> DwaController::search(
             const double smooth = 0.5 * (dv_cmd + dw_cmd);
             const double speed_reward =
                 std::min(1.0, std::fabs(s.v) / std::max(1e-6, max_vx_));
+            // 进度奖励/停顿惩罚: 只在"沿路径前进"时加分, 避免在 U 形弯前
+            // 因为"停在线上的旧点横线误差最小"而长期蠕动 (5L seg0 0.6m/s 实测).
+            const size_t ci = findClosest(end_pose);
+            const double progress = (ci > idx_ && idx_ + 3 < path_.points.size())
+                ? std::min(1.0, static_cast<double>(ci - idx_) / 30.0) : 0.0;
+            const double stall = (std::fabs(s.v) < 0.02 && idx_ + 3 < path_.points.size())
+                ? 1.0 : 0.0;
             const double clearance_violation =
                 (s.clearance < 0.25) ? 1.0 - s.clearance / 0.25 : 0.0;
             // 原地来回摆头 (oscillation critic): 车没走却在反向转 -> 重罚.
@@ -225,7 +290,7 @@ std::vector<DwaController::Sample> DwaController::search(
             s.cost = w_carrot_ * car + w_heading_ * herr + w_path_ * cross +
                      w_clearance_ * clearance_violation + w_twirl_ * twirl +
                      w_smooth_ * smooth - w_speed_ * speed_reward +
-                     w_osc_ * osc;
+                     w_osc_ * osc - w_progress_ * progress + w_stall_ * stall;
             samples.push_back(s);
         }
     }
@@ -369,7 +434,7 @@ size_t DwaController::findClosest(const core::Pose2D& pose) const {
     // 只在前向窗口里投影. 整条路径扫描时, 往返式清洁路径的"终点"常常就在
     // 车旁边 (回到起点收尾), idx_ 会一次跳到终点 -> carrot 跑到车后 ->
     // 车以为要掉头 -> 起步原地打转 (实车 2026-11-04 12:53).
-    const size_t begin = idx_ > 2 ? idx_ - 2 : 0;
+    const size_t begin = idx_ > 40 ? idx_ - 40 : 0;
     const size_t end = std::min(n, idx_ + 120);
     size_t best = begin;
     double best_d = std::numeric_limits<double>::max();
@@ -407,7 +472,7 @@ double DwaController::getProgress() const {
     if (path_.points.empty()) return 1.0;
     return static_cast<double>(idx_) / path_.points.size();
 }
-void DwaController::reset() { idx_ = 0; goal_reached_ = false; path_.points.clear(); }
+void DwaController::reset() { idx_ = 0; goal_reached_ = false; stuck_cycles_ = 0; has_last_pose_ = false; path_.points.clear(); }
 void DwaController::setVelocityLimit(double vx, double vw) { max_vx_ = vx; max_vw_ = vw; }
 std::string DwaController::getName() const { return name_; }
 std::string DwaController::getVersion() const { return "1.0.0"; }
