@@ -98,3 +98,21 @@ path_controller_name: "nmpc"
 
 结论：**DWA 可用**，推荐 0.4-0.5m/s；0.8m/s 在 0.4m 掉头处会外抛（RPP/NMPC 更贴线）。
 默认控制器仍是 `rpp`，DWA 需手动切换。
+
+## 附：2026-12-08 实车反馈后的默认调整
+
+实车/现场反馈：
+- MPPI 单点避障“只停不绕”；
+- TEB 清洁路径避障效果差、转弯超调、速度不顺滑。
+
+调整：
+- `path_controller_name` 回退 `rpp`（5L 已验证），TEB 保留为可选；
+- CBF 默认回退 `false`（避免安全滤波先刹停），`safety_slowdown_enabled` 恢复 true；
+- MPPI：`sigma_w 0.25->0.45`、`obstacle_weight 0.3->3.0`、`path 8->6`、
+  `heading 1.0->0.8`；并在代价里加入**跟踪障碍直接斥力**（0.7m 内），
+  不等 10Hz 局部图刷新，解决“只停不绕”。
+- 离线绕障仿真（0.35m 障碍在直线中间）：MPPI 能侧向绕开
+  （max|y|≈0.59m，8.9s 通过），不再停在障碍前。
+
+TEB 若要再启用，需要先补“路径速度剖面 -> TEB max_vel”的局部限速，再现场调
+`teb_min_obstacle_dist / homotopy_classes / weight_*`。

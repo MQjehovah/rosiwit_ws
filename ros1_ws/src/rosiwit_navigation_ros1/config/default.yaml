@@ -28,11 +28,11 @@ mppi_samples: 300
 mppi_dt: 0.0
 mppi_lambda: 0.5
 mppi_sigma_v: 0.18
-mppi_sigma_w: 0.25
-mppi_path_weight: 8.0
-mppi_heading_weight: 1.0
-mppi_obstacle_weight: 0.30
-mppi_control_weight: 0.08
+mppi_sigma_w: 0.45
+mppi_path_weight: 6.0
+mppi_heading_weight: 0.8
+mppi_obstacle_weight: 3.0
+mppi_control_weight: 0.05
 mppi_speed_weight: 2.0
 mppi_goal_weight: 1.5
 
@@ -86,7 +86,7 @@ planner_frequency: 1.0
 planner_name: "hybrid_astar"
 controller_name: "mppi"  # 单点导航 (navi_cmd=1)
 # 沿清洁路径 (navi_cmd=3): LQR, 贴线精度高且支持倒车段
-path_controller_name: "teb_local"  # 沿清洁路径: 官方 TEB (轨迹优化, 动态障碍已接线)
+path_controller_name: "rpp"  # 清洁路径: RPP + 平滑横向绕障 (TEB 实测超调/不顺, 保留可选)
 
 # TEB (path_controller_name=teb_local / teb 时生效; 官方 0.8.4)
 teb_weight_path: 500.0        # viapoint 权重
@@ -169,7 +169,7 @@ rviz_goal_align_yaw: true
 # 安全层 (Nav2 Collision Monitor 等价)
 safety_enabled: true
 # false = 安全层只保留 STOP, 平滑减速交给 clearance/CBF (单源限速)
-safety_slowdown_enabled: false
+safety_slowdown_enabled: true
 safety_self_filter_radius: 0.25
 # 与 3D 前端相同的车体自过滤 (base_footprint 系包围盒):
 scan_self_filter_enabled: true
@@ -395,7 +395,7 @@ pose_ekf_var_w: 0.05
 pose_ekf_var_pose: 0.01
 pose_ekf_var_yaw: 0.01
 # ---- CBF 安全层 (控制器输出后、applySafety 前的平滑减速/让行) ----
-cbf_enabled: true
+cbf_enabled: false
 cbf_min_dist: 0.12
 cbf_horizon: 0.8
 cbf_max_accel: 0.8

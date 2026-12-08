@@ -473,6 +473,17 @@ core::VelocityCommand MppiController::computeVelocityCommand(
         // cell>=100 和 LiDAR 安全层负责.
         cost += obstacle_weight_ * static_cast<double>(cell - 60);
       }
+      // 跟踪障碍直接进代价 (不等 10Hz 局部图刷新): 前方障碍在
+      // 0.7m 内开始推离, 额外给 50x 权重, 避免"只停不绕".
+      for (const auto & o : obstacles_) {
+        const double od = std::hypot(p.x - o.x, p.y - o.y) - o.radius;
+        if (od < 0.05) {
+          cost += 1000.0;
+        } else if (od < 0.7) {
+          const double e = 0.7 - od;
+          cost += obstacle_weight_ * 50.0 * e * e;
+        }
+      }
       // 控制代价不要惩罚 |v|^2: 它和速度跟踪项 (v-v_ref)^2 相反, 会把巡航
       // 速度压到一个远低于 v_ref 的平衡点 (实测 0.8 目标只跑 ~0.4). 前进
       // 速度由 speed critic 管, 这里只惩罚角速度 (摆头).
