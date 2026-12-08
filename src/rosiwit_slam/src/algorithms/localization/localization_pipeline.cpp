@@ -2126,7 +2126,24 @@ void LocalizationPipeline::setMapData(const MapData& data) {
         const double vox = m_maintainer_cfg.voxel > 0 ? m_maintainer_cfg.voxel : 0.3;
         MapModelPtr gen = m_model->downsampleVoxel(static_cast<float>(vox));
         // 有维护器: 同时写入 w 初值; 关闭自更新时只做 0.3m 降采样 (匹配口径一致)。
-        if (m_maintainer) m_maintainer->annotateBaseWeights(*gen);
+        if (m_maintainer) {
+            m_maintainer->annotateBaseWeights(*gen);
+        } else {
+            // 无维护器 (map_maintainer: none) 也必须播种 w: keyframe_submap 的兜底
+            // 分块按 mapPointMatchable(w >= 64) 过滤，w 全 0 会把整张工作图丢空
+            // -> local_map_points=0、matching=0，定位永远停在 INIT。
+            // (0.1.13 及以前实机复现; 语义与 annotateBaseWeights 对"外来无 w 原图"
+            //  的处理一致: 按 base_voxel_w 播种、标 kStatic。)
+            gen->syncMeta();
+            const float w0 = static_cast<float>(
+                m_maintainer_cfg.base_voxel_w > 0 ? m_maintainer_cfg.base_voxel_w : 128);
+            for (auto& m : gen->meta) {
+                m.w = w0;
+                m.flags = static_cast<uint8_t>(m.flags & ~VoxelMeta::kDrop);
+                if (w0 >= 128.0f)
+                    m.flags = static_cast<uint8_t>(m.flags | VoxelMeta::kStatic);
+            }
+        }
         m_model = gen;
         m_map = m_model->points;
         using_working_map = true;
