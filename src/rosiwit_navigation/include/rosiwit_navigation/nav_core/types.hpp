@@ -199,6 +199,18 @@ struct ControllerConfig
   double nmpc_weight_obstacle = 50.0;
   double nmpc_obstacle_dist = 0.35;
   double nmpc_goal_tolerance = 0.10;
+  // ---- DWA (ignored by other controllers) ----
+  double dwa_sim_time = 1.0;
+  int dwa_v_samples = 10;
+  int dwa_w_samples = 10;
+  double dwa_weight_carrot = 1.0;
+  double dwa_weight_heading = 0.6;
+  double dwa_weight_path = 0.8;
+  double dwa_weight_clearance = 0.5;
+  double dwa_weight_twirl = 0.15;
+  double dwa_weight_smooth = 0.15;
+  double dwa_weight_speed = 0.2;
+  double dwa_weight_oscillation = 0.8;
   // ---- TEB (定时弹性带) ----
   double teb_weight_path = 20.0;
   double teb_weight_obstacle = 30.0;

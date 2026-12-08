@@ -28,6 +28,17 @@ bool DwaController::initialize(const core::ControllerConfig& config) {
     goal_tol_ = config.xy_goal_tolerance > 0 ? config.xy_goal_tolerance : 0.1;
     lookahead_ = config.lookahead_distance > 0 ?
       std::max(0.6, config.lookahead_distance) : 0.8;
+    sim_time_ = config.dwa_sim_time > 0.0 ? config.dwa_sim_time : 1.0;
+    nv_ = std::max(2, config.dwa_v_samples);
+    nw_ = std::max(2, config.dwa_w_samples);
+    w_carrot_ = config.dwa_weight_carrot;
+    w_heading_ = config.dwa_weight_heading;
+    w_path_ = config.dwa_weight_path;
+    w_clearance_ = config.dwa_weight_clearance;
+    w_twirl_ = config.dwa_weight_twirl;
+    w_smooth_ = config.dwa_weight_smooth;
+    w_speed_ = config.dwa_weight_speed;
+    w_osc_ = config.dwa_weight_oscillation;
     footprint_ = config.footprint;
     footprint_samples_ = core::sampleFootprint(footprint_, config.footprint_sample_spacing);
     initialized_ = true;
@@ -42,6 +53,12 @@ void DwaController::setPath(const core::Path& path) {
     // 新路径可能包含绕行段, 不能沿用旧路径的进度.
     idx_ = 0;
     goal_reached_ = false;
+    // 节点的时间参数化会把每点参考速度写进 velocity_x (含 0=旋转点).
+    // 全 0 视为"没有速度剖面"(测试/旧调用), 不能当成停车.
+    has_speed_profile_ = false;
+    for (const auto & p : path_.points) {
+        if (std::fabs(p.velocity_x) > 1e-6) { has_speed_profile_ = true; break; }
+    }
 }
 
 core::VelocityCommand DwaController::computeVelocityCommand(
@@ -73,7 +90,8 @@ core::VelocityCommand DwaController::computeVelocityCommand(
     last_min_clearance_ = best->clearance;
     last_cross_track_ = pathCrossTrack(pose);
 
-    // 平滑推进 idx_，最多 +2 防止前视点跳变
+    // 按本拍实际移动距离推进 idx_ (路径点距 0.02~0.08 都适用), 不再固定 +2:
+    // 5L 路径点距 0.02m 时 +2 只有 4cm/拍 -> 速度被卡在 ~0.4m/s.
     double px = pose.x, py = pose.y, pt = pose.theta;
     size_t max_ci = idx_;
     for (double t = 0; t < sim_time_; t += dt_) {
@@ -83,13 +101,26 @@ core::VelocityCommand DwaController::computeVelocityCommand(
         size_t ci = findClosest({px, py, pt});
         if (ci > max_ci) max_ci = ci;
     }
-    idx_ = std::min(idx_ + 2, max_ci);
+    size_t adv = idx_;
+    double moved = std::fabs(best->v) * dt_ + 0.05;
+    double acc = 0.0;
+    while (adv + 1 < path_.points.size() && acc < moved) {
+        acc += std::hypot(path_.points[adv + 1].pose.x - path_.points[adv].pose.x,
+                          path_.points[adv + 1].pose.y - path_.points[adv].pose.y);
+        ++adv;
+    }
+    idx_ = std::max(idx_, std::min(max_ci, adv));
 
-    double dxg = path_.points.back().pose.x - pose.x;
-    double dyg = path_.points.back().pose.y - pose.y;
-    if (std::sqrt(dxg * dxg + dyg * dyg) < goal_tol_) {
-        goal_reached_ = true;
-        return {0, 0, 0};
+    // 往返/闭环清洁路径的终点常在起点旁边: 只看"到终点的欧氏距离"会在起步
+    // 就判到达并原地 0 速 (5L seg0 实测 v=0、600s 不动)。必须同时确认沿路径
+    // 的进度已经到末端; 与 isGoalReached() 一致。
+    if (idx_ + 3 >= path_.points.size()) {
+        double dxg = path_.points.back().pose.x - pose.x;
+        double dyg = path_.points.back().pose.y - pose.y;
+        if (std::sqrt(dxg * dxg + dyg * dyg) < goal_tol_) {
+            goal_reached_ = true;
+            return {0, 0, 0};
+        }
     }
 
     return {best->v, 0, best->w};
@@ -100,8 +131,26 @@ struct VelocityBounds { double min_vx, max_vx, min_vw, max_vw; };
 std::vector<DwaController::Sample> DwaController::search(
     const core::Pose2D& pose, const core::VelocityCommand& vel) {
     auto bounds = dynamicWindow(vel);
+    // 跟随路径速度剖面 (曲率/弯前限速): 取当前点后 ~0.5-1m 的最小参考速度.
+    if (has_speed_profile_ && !path_.points.empty() && idx_ + 2 < path_.points.size()) {
+        double vlim = max_vx_;
+        size_t k0 = std::min(idx_, path_.points.size() - 1);
+        // 速度剖面首点 v=0 只是起步, 不能让 DWA 在第一拍就锁死.
+        if (k0 == 0 && path_.points.size() > 1) { k0 = 1; }
+        const size_t k1 = std::min(path_.points.size(), k0 + 20);
+        // 终点速度剖面的 v=0 只表示停车, 不能当成"前方 0.4m 有堵墙"提前停死.
+        const size_t k1_eff = (k1 == path_.points.size() && k1 > k0 + 1) ? k1 - 1 : k1;
+        for (size_t i = k0; i < k1_eff; ++i) {
+            const double vx = std::fabs(path_.points[i].velocity_x);
+            if (vx < 1e-6) { vlim = 0.0; break; }
+            vlim = std::min(vlim, vx);
+        }
+        bounds.max_vx = std::min(bounds.max_vx, vlim);
+        bounds.min_vx = std::min(bounds.min_vx, bounds.max_vx);
+    }
     std::vector<Sample> samples;
-    const int nv = 10, nw = 10;
+    const int nv = nv_;
+    const int nw = nw_;
     const double dv = (bounds.max_vx - bounds.min_vx) / nv;
     const double dw_ = (bounds.max_vw - bounds.min_vw) / nw;
 
@@ -173,9 +222,10 @@ std::vector<DwaController::Sample> DwaController::search(
             s.heading = 1.0 - herr;
             // 归一化 critic 组合: goal_front / heading / path / obstacle /
             // twirling / oscillation / 速度奖励.
-            s.cost = 1.00 * car + 0.60 * herr + 0.80 * cross +
-                     0.50 * clearance_violation + 0.15 * twirl +
-                     0.15 * smooth - 0.20 * speed_reward + osc;
+            s.cost = w_carrot_ * car + w_heading_ * herr + w_path_ * cross +
+                     w_clearance_ * clearance_violation + w_twirl_ * twirl +
+                     w_smooth_ * smooth - w_speed_ * speed_reward +
+                     w_osc_ * osc;
             samples.push_back(s);
         }
     }
@@ -282,11 +332,23 @@ double DwaController::pathCrossTrack(const core::Pose2D& pose) const {
     // 路径含折返时, 用整条路径会把"回程"当成横向偏差 0.
     const size_t end = std::min(n, idx_ + 40);
     double best = std::numeric_limits<double>::max();
+    // 用点到线段距离, 不用点到路径点: 路径点距 0.02~0.1m 时, 点距离会把
+    // "走在两点之间"误判成横向偏差, DWA 会认为停在线上的旧点更便宜 -> 不走.
     for (size_t i = idx_; i < end; ++i) {
-        const double dx = path_.points[i].pose.x - pose.x;
-        const double dy = path_.points[i].pose.y - pose.y;
-        const double d = dx * dx + dy * dy;
-        if (d < best) best = d;
+        const core::Pose2D & a = path_.points[i].pose;
+        const core::Pose2D & b = path_.points[std::min(n - 1, i + 1)].pose;
+        const double vx = b.x - a.x;
+        const double vy = b.y - a.y;
+        const double len2 = vx * vx + vy * vy;
+        double t = 0.0;
+        if (len2 > 1e-12) {
+            t = ((pose.x - a.x) * vx + (pose.y - a.y) * vy) / len2;
+            t = std::max(0.0, std::min(1.0, t));
+        }
+        const double px = a.x + t * vx;
+        const double py = a.y + t * vy;
+        const double d2 = (pose.x - px) * (pose.x - px) + (pose.y - py) * (pose.y - py);
+        if (d2 < best) best = d2;
     }
     return std::sqrt(best == std::numeric_limits<double>::max() ? 0.0 : best);
 }

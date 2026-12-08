@@ -255,6 +255,18 @@ private:
     pnh_.param<double>("nmpc_weight_obstacle", nmpc_weight_obstacle_, 50.0);
     pnh_.param<double>("nmpc_obstacle_dist", nmpc_obstacle_dist_, 0.35);
     pnh_.param<double>("nmpc_goal_tolerance", nmpc_goal_tolerance_, 0.10);
+    // DWA (controller_name/path_controller_name=dwa)
+    pnh_.param<double>("dwa_sim_time", dwa_sim_time_, 1.0);
+    pnh_.param<int>("dwa_v_samples", dwa_v_samples_, 10);
+    pnh_.param<int>("dwa_w_samples", dwa_w_samples_, 10);
+    pnh_.param<double>("dwa_weight_carrot", dwa_weight_carrot_, 1.0);
+    pnh_.param<double>("dwa_weight_heading", dwa_weight_heading_, 0.6);
+    pnh_.param<double>("dwa_weight_path", dwa_weight_path_, 0.8);
+    pnh_.param<double>("dwa_weight_clearance", dwa_weight_clearance_, 0.5);
+    pnh_.param<double>("dwa_weight_twirl", dwa_weight_twirl_, 0.15);
+    pnh_.param<double>("dwa_weight_smooth", dwa_weight_smooth_, 0.15);
+    pnh_.param<double>("dwa_weight_speed", dwa_weight_speed_, 0.2);
+    pnh_.param<double>("dwa_weight_oscillation", dwa_weight_oscillation_, 0.8);
 
     pnh_.param<std::string>("global_frame", global_frame_, "map");
     pnh_.param<std::string>("robot_frame", robot_frame_, "base_link");
@@ -939,6 +951,21 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     c.nmpc_goal_tolerance = nmpc_goal_tolerance_;
   }
 
+  void applyDwaParams(core::ControllerConfig & c)
+  {
+    c.dwa_sim_time = dwa_sim_time_;
+    c.dwa_v_samples = dwa_v_samples_;
+    c.dwa_w_samples = dwa_w_samples_;
+    c.dwa_weight_carrot = dwa_weight_carrot_;
+    c.dwa_weight_heading = dwa_weight_heading_;
+    c.dwa_weight_path = dwa_weight_path_;
+    c.dwa_weight_clearance = dwa_weight_clearance_;
+    c.dwa_weight_twirl = dwa_weight_twirl_;
+    c.dwa_weight_smooth = dwa_weight_smooth_;
+    c.dwa_weight_speed = dwa_weight_speed_;
+    c.dwa_weight_oscillation = dwa_weight_oscillation_;
+  }
+
   bool initController(const std::string & name,
                       std::unique_ptr<core::IControllerStrategy> & out,
                       bool allow_reverse)
@@ -1045,6 +1072,7 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     cfg.debug_probe = controller_debug_probe_;
     applyMppiParams(cfg);
     applyNmpcParams(cfg);
+    applyDwaParams(cfg);
     out->initialize(cfg);
     out->setVelocityLimit(max_velocity_x_, max_velocity_theta_);
     return true;
@@ -6470,6 +6498,17 @@ private:
   double nmpc_weight_obstacle_ = 50.0;
   double nmpc_obstacle_dist_ = 0.35;
   double nmpc_goal_tolerance_ = 0.10;
+  double dwa_sim_time_ = 1.0;
+  int dwa_v_samples_ = 10;
+  int dwa_w_samples_ = 10;
+  double dwa_weight_carrot_ = 1.0;
+  double dwa_weight_heading_ = 0.6;
+  double dwa_weight_path_ = 0.8;
+  double dwa_weight_clearance_ = 0.5;
+  double dwa_weight_twirl_ = 0.15;
+  double dwa_weight_smooth_ = 0.15;
+  double dwa_weight_speed_ = 0.2;
+  double dwa_weight_oscillation_ = 0.8;
 
   bool safety_enabled_ = true;
   double safety_self_filter_radius_ = 0.10;

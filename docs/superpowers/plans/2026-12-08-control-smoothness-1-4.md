@@ -63,3 +63,32 @@ path_controller_name: "nmpc"
 - NMPC 不支持倒车/cusp；clean profile 默认不倒车，free 模式慎用。
 - EKF 默认关闭；开启前需按实际定位抖动标定 `pose_ekf_var_*`。
 - 新速度剖面在 seg0 比 legacy 慢约 9s，属于“更平滑/更保守”的取舍，可按 `path_max_jerk`/`path_max_lat_accel` 调。
+
+## 附：DWA 可用性修复（2026-12-08）
+
+原 DWA 有 4 个问题，已修复：
+
+1. **闭环/往返路径起步误判到达**：`computeVelocityCommand` 里只看“到路径终点距离”，
+   5L seg0 起点≈终点，第一拍就返回 0 速、600s 不动。现在与 `isGoalReached` 一致，
+   必须同时满足 `idx_+3 >= path.size()`。
+2. **稠密路径进度被卡住**：原来固定 `idx_ += 2`，0.02m 点距只有 0.04m/拍（≈0.4m/s）。
+   改为按本拍实际移动距离推进（兼容 0.02~0.08m 点距）。
+3. **不跟随路径速度剖面**：节点已把曲率/jerk 限速写进 `velocity_x`，DWA 原来只按
+   `max_vx` 冲。现在取前方 ~0.4-1m 的最小参考速度；首点/终点 0 做了特殊处理。
+4. **点到点横向误差**：`pathCrossTrack` 用最近路径点，走在两点之间会被误判为偏线，
+   导致“停在线上的旧点更便宜”。改为点到线段距离。
+
+测试：`test_dwa_controller` 7/7（新增闭环起步、速度剖面跟随；修正原点到测试）。
+参数：`dwa_sim_time / dwa_v_samples / dwa_w_samples / dwa_weight_*` 已进 yaml。
+
+5L 离线（带新速度剖面）：
+
+| vmax | seg0 用时/p95 | seg1 用时/p95 |
+|---:|---|---|
+| 0.4 | 51.3s / 3.6cm | 148.6s / 5.3cm |
+| 0.5 | 56.9s / 13.6cm | 125.4s / 8.4cm |
+| 0.6 | 133.8s / 20.7cm | 114.1s / 9.3cm |
+| 0.8 | 59.4s / 15.7cm | 109.0s / 12.4cm |
+
+结论：**DWA 可用**，推荐 0.4-0.5m/s；0.8m/s 在 0.4m 掉头处会外抛（RPP/NMPC 更贴线）。
+默认控制器仍是 `rpp`，DWA 需手动切换。

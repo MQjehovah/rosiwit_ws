@@ -49,6 +49,20 @@ nmpc_weight_obstacle: 50.0
 nmpc_obstacle_dist: 0.35
 nmpc_goal_tolerance: 0.10
 
+# DWA (controller_name / path_controller_name = "dwa")
+# 实测: 0.4-0.5 m/s 可用 (5L p95 约 4-8cm); 0.8 m/s 在 0.4m 掉头处会外抛.
+dwa_sim_time: 1.0
+dwa_v_samples: 10
+dwa_w_samples: 10
+dwa_weight_carrot: 1.0
+dwa_weight_heading: 0.6
+dwa_weight_path: 0.8
+dwa_weight_clearance: 0.5
+dwa_weight_twirl: 0.15
+dwa_weight_smooth: 0.15
+dwa_weight_speed: 0.2
+dwa_weight_oscillation: 0.8
+
 # 加权 A* 倍率: 膨胀代价大时防搜索退化 (窄通道实测 12.8s->3.4s)
 planner_heuristic_weight: 2.0
 planner_max_iterations: 200000
@@ -112,11 +126,10 @@ robot_radius: 0.262      # 真内切 = min(0.262 后, 0.644 前, 0.338 侧)
 # 规划器/控制器共用车体轮廓; Hybrid A* 使用它, A* 只使用 robot_radius.
 footprint: [-0.262, -0.338, 0.644, -0.338, 0.644, 0.338, -0.262, 0.338]
 # 长方形车体: 控制器按 footprint 采样点查 raw costmap, 而不是只看中心点.
-# 默认关闭: A/B 实测 DWA+footprint 会绕圈, 建议按下面组合验证后再打开:
-#   controller_name: mppi
-#   footprint_aware_control: true
-#   max_accel_theta: 0.3
-# 报告: docs/superpowers/specs/2026-10-21-controller-footprint-ab-report.md
+# DWA: 已修复闭环路径起步误判到达/稠密路径进度/速度剖面跟随/点到线段横向误差;
+# 离线 5L 在 0.4-0.5m/s 可用 (seg1 p95 5-8cm), 0.8m/s 在 0.4m 掉头处会外抛.
+# 旧的 A/B 报告仅针对修复前的 DWA, 保留作历史参考:
+#   docs/superpowers/specs/2026-10-21-controller-footprint-ab-report.md
 # rpp 现在会声明 supportsFootprint() 并把车体轮廓用于"沿指令弧的扫掠检查"(只观测);
 # 打开后控制器收到的是**未膨胀**障碍层 (否则 0.62m 膨胀环会把门洞吃满)。
 footprint_aware_control: true
