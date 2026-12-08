@@ -8,6 +8,7 @@
 #include "xzrobot_ros_dependency/LocationInfo.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <fstream>
@@ -175,7 +176,17 @@ Ros1SlamInterface::Ros1SlamInterface(ros::NodeHandle& nh, ros::NodeHandle& pnh,
         {
             TrackingWindow tw;
             bool overloaded = false;
-            if (engine_.trackingWindow(tw, overloaded) && overloaded) return false;
+            // 2026-12-08 14003AO7: 让路必须有时限 —— 原来 overloaded 为真就一直不重建,
+            // /map 会长时间停更 (App 看图像卡死)。现在最多让路 2s, 之后强制重建一次;
+            // 0.1.10 的局部射线范围 (窗口+10m) 已经把这个重建的成本压下来。
+            static std::atomic<long long> last_ok_ns{0};
+            const long long now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            if (engine_.trackingWindow(tw, overloaded) && overloaded &&
+                now_ns - last_ok_ns.load() < 2000000000LL) {
+                return false;
+            }
+            last_ok_ns.store(now_ns);
         }
         return engine_.getRealtimeGrid(realtime_grid_resolution_, out);
     });
