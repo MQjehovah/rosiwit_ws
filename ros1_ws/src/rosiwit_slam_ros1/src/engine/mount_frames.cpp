@@ -158,14 +158,32 @@ bool SlamAlgorithm::imuFromChild(const std::string& child_frame, RigidTransform&
             out = it->second;
             return true;
         }
+        // 2026-12-08: 负缓存。lookupTransform(Time(0), Duration(0.1)) 在帧根本不存在时也要
+        // 等满 100ms 才抛异常; 50Hz 的 /odom 就是每秒 5s 的阻塞 (14003AO3 回放实测:
+        // 单次 100.5ms, 前端只处理 82/901 帧, IMU 被挤掉后 LIO 发散)。
+        // 失败后 2s 内不再尝试, 与 computeBaseFramesLocked 的重试节流一致。
+        auto ft = child_fail_try_.find(child_frame);
+        if (ft != child_fail_try_.end() && (ros::Time::now() - ft->second).toSec() < 2.0) return false;
     }
-    // TF 查询要串行; 拿到锁再建 buffer/listener (它们只在 mount_mu_ 保护下使用)
-    std::lock_guard<std::timed_mutex> mount_lk(mount_mu_);
+    // TF 查询要串行; 拿到锁再建 buffer/listener (它们只在 mount_mu_ 保护下使用)。
+    // 拿不到锁说明别人正在解析安装变换: 这帧直接丢, 不在 50Hz 热路径上排队等。
+    std::unique_lock<std::timed_mutex> mount_lk(mount_mu_, std::try_to_lock);
+    if (!mount_lk.owns_lock()) return false;
     if (!tf_buffer_) tf_buffer_ = std::make_shared<tf2_ros::Buffer>();
     if (!tf_listener_) tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
+    // 非阻塞: 有就用, 没有就丢掉这一帧测量 (50Hz 的观测, 不值得等)。
+    if (!tf_buffer_->canTransform(child_frame, mount_imu_frame_, ros::Time(0), ros::Duration(0))) {
+        {
+            std::lock_guard<std::mutex> lk(child_mu_);
+            child_fail_try_[child_frame] = ros::Time::now();
+        }
+        ROS_WARN_STREAM_THROTTLE(2.0, "[slam_algo] TF imu <- " << child_frame
+                                 << " unavailable; drop this measurement (no wait, retry in 2s)");
+        return false;
+    }
     try {
         const geometry_msgs::TransformStamped tf = tf_buffer_->lookupTransform(
-            child_frame, mount_imu_frame_, ros::Time(0), ros::Duration(0.1));
+            child_frame, mount_imu_frame_, ros::Time(0), ros::Duration(0));
         Eigen::Quaterniond q(tf.transform.rotation.w, tf.transform.rotation.x,
                              tf.transform.rotation.y, tf.transform.rotation.z);
         q.normalize();
@@ -179,6 +197,10 @@ bool SlamAlgorithm::imuFromChild(const std::string& child_frame, RigidTransform&
         }
         return true;
     } catch (const tf2::TransformException&) {
+        {
+            std::lock_guard<std::mutex> lk(child_mu_);
+            child_fail_try_[child_frame] = ros::Time::now();
+        }
         ROS_WARN_STREAM_THROTTLE(2.0, "[slam_algo] TF imu <- " << child_frame
                                  << " unavailable; drop this measurement");
         return false;

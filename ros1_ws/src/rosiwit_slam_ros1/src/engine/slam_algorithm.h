@@ -474,6 +474,7 @@ private:
     std::timed_mutex mount_mu_;            // 保护 tf_buffer_/tf_listener_/mount_*_frame/child_to_imu_
     mutable std::mutex child_mu_;          // child_to_imu_ 缓存
     std::map<std::string, RigidTransform> child_to_imu_;   // T_imu_child
+    std::map<std::string, ros::Time> child_fail_try_;      // 查不到的时刻 (2s 负缓存, 避免 50Hz 等 TF)
     ros::Time mount_last_try_;     // 上次尝试查询安装变换的时刻 (2s 节流)
     std::string mount_lidar_frame_ = "lidar";
     std::string mount_imu_frame_ = "lidar";
