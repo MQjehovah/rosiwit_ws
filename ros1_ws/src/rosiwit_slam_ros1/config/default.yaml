@@ -165,7 +165,11 @@ global:
                       # 1.0 = 不校准; 标定方法: 原地转 360° 对比 IMU 积分 yaw。
     max_state_velocity: 3.0 # 状态速度物理上限(m/s, <=0关闭): 坏配准把速度打爆后的刹车
     use_odom: true # 是否订阅并使用轮式odom（legacy 由接口订阅；非 legacy 由引擎订阅）
-    rt_grid_map_publish_hz: 1.0 # 实时栅格地图发布频率(Hz)
+    rt_grid_map_publish_hz: 0.5 # 实时栅格地图发布频率(Hz)
+                                # 2026-12-08 14003AO7: 0.05 栅格 1Hz 在 ARM 上和建图前端
+                                # 抢 CPU（台架: 1Hz 67 次过载/丢156帧, 0.5Hz 2次/0丢帧），
+                                # 建图积压时前端还会直接发散。降为 0.5Hz 作为出厂值；
+                                # 跟踪积压时 assembly.cpp 还会暂停重建，健康时自动恢复。
   frames:
     body_frame: base_link  # 车体frame
     world_frame: odom # 世界frame
