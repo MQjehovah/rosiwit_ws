@@ -1752,6 +1752,7 @@ void LocalizationPipeline::planarizePose(PoseStamped& p) const {
 }
 
 void LocalizationPipeline::setElevatorActive(bool on) {
+    std::cout << "[elevator] set active=" << (on ? 1 : 0) << std::endl;
     m_elevator_active.store(on);
 }
 
@@ -3807,8 +3808,13 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 m_elevator_rot = m_pose.rot;
             }
             m_elevator_lock.store(true, std::memory_order_relaxed);
+            std::cout << "[elevator] lock captured z=" << m_pose.trans.z()
+                      << " roll=" << std::atan2(m_pose.rot(2, 1), m_pose.rot(2, 2)) * 57.2957795
+                      << " pitch=" << std::asin(std::max(-1.0, std::min(1.0, -m_pose.rot(2, 0)))) * 57.2957795
+                      << std::endl;
         } else if (!elev_now && m_elevator_lock.load(std::memory_order_relaxed)) {
             m_elevator_lock.store(false, std::memory_order_relaxed);
+            std::cout << "[elevator] lock released" << std::endl;
         }
     }
     // 快照守卫：任何 return（包括长时间全局重定位）都会把最后状态发布给 ROS 层，
@@ -6040,6 +6046,9 @@ std::string LocalizationPipeline::debugStatsJson() {
     w.boolean("corridor_blocks_map_write", m_corridor_block_write);
     w.boolean("corridor_base_only", m_corridor_base_only);
     w.boolean("dynamic_removal", m_dynamic_removal_cfg.enabled);
+    w.boolean("elevator_active", m_elevator_active.load());
+    w.boolean("elevator_lock", m_elevator_lock.load());
+    w.number("elevator_z", m_elevator_z.load());
     w.str("pose_fusion", m_fusion_name);
     w.str("relocalizer", m_relocalizer_name);
     w.boolean("absolute", m_abs_cfg.enabled);
