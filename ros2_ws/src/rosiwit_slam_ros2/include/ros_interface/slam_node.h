@@ -144,7 +144,7 @@ private:
                      RigidTransform& out, double timeout_sec);
     /// odom/VO child frame -> 核心 IMU body; 缓存静态外参.
     bool imuFromChild(const std::string& child_frame, RigidTransform& out);
-    /// 把 TF 推导出的 r_il/t_il 写进 override YAML, 供核心 init 使用.
+    /// 把 TF 推导出的雷达->IMU 外参写进 override YAML 的 global.extrinsics, 供核心 init 使用.
     std::string writeExtrinsicOverride(const std::string& base_yaml,
                                        const RigidTransform& imu_lidar,
                                        const RigidTransform& base_lidar,

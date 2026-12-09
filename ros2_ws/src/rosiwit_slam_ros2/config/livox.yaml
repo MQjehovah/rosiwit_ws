@@ -3,6 +3,12 @@
 # - Mid-360 内置 IMU 与雷达对齐 (r_il=单位阵), 25° 安装斜角由 gravity_align 处理
 
 global:
+  # 安装外参: 唯一位置 global.extrinsics (2026-12-09, 与 ROS1 一致; mapping.frontend 下不再读)。
+  # ROS2 层从 TF 解析到 imu<-lidar 时会写进这里; 没有 TF 时用这里的值。
+  extrinsics:
+    imu_lidar_rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] # 初始IMU<-lidar旋转矩阵(行优先)
+    imu_lidar_translation: [0.0, 0.0, 0.0] # 初始IMU<-lidar平移(m)
+    estimate_imu_lidar_extrinsic: false # 是否在线估计雷达-IMU外参
   startup_mode: mapping # 启动模式 mapping|localization|idle
   drop_on_imu_gap: false
   modules:
@@ -76,9 +82,6 @@ mapping:
     nearest_search_points: 5     # 近邻搜索点数
     iekf_max_iterations: 5       # IEKF最大迭代次数
     scan_voxel: 0.15              # 前端扫描降采样体素(m)
-    imu_lidar_rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] # 初始IMU<-lidar旋转矩阵(行优先)
-    imu_lidar_translation: [0.0, 0.0, 0.0] # 初始IMU<-lidar平移(m)
-    estimate_imu_lidar_extrinsic: false # 是否在线估计雷达-IMU外参
     self_filter:
       enabled: false # Livox 手持包无固定机身盒
       x_min: -0.45

@@ -226,7 +226,7 @@ rosiwit_slam/
 **优势**:
 - 紧耦合框架，IMU 和 LiDAR 信息在同一滤波器内融合，精度高
 - iKD-Tree 增量更新，无需维护体素地图
-- IMU-LiDAR 外参可在线校准（`esti_il: true`）
+- IMU-LiDAR 外参可在线校准（`global.extrinsics.estimate_imu_lidar_extrinsic: true`）
 - 对运动模糊和快速旋转鲁棒
 
 **劣势**:

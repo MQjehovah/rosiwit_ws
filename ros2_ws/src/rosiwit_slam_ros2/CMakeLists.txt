@@ -105,6 +105,17 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/include)
         target_link_libraries(test_frame_utils rosiwit_slam)
     endif()
+
+    # 2026-12-09: ROS2 层写外参 override 的位置 = global.extrinsics (与 ROS1 一致); 纯文本规则的单测
+    find_package(yaml-cpp REQUIRED)
+    ament_add_gtest(test_extrinsic_override test/test_extrinsic_override.cpp)
+    if(TARGET test_extrinsic_override)
+        target_include_directories(test_extrinsic_override PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_link_libraries(test_extrinsic_override yaml-cpp)
+        target_compile_definitions(test_extrinsic_override PRIVATE
+            ROSIWIT_SLAM_ROS2_CONFIG_DIR="${CMAKE_CURRENT_SOURCE_DIR}/config")
+    endif()
 endif()
 
 # ==================== 导出 ====================

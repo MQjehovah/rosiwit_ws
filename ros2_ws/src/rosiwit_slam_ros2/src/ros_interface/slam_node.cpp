@@ -1,5 +1,6 @@
 // src/ros_interface/slam_node.cpp
 #include "ros_interface/slam_node.h"
+#include "ros_interface/extrinsic_override.hpp"
 #include "slam_core/slam_factory.h"
 #include "slam_core/slam_base.h"
 #include "slam_core/slam_pipeline.h"
@@ -12,6 +13,7 @@
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <sstream>
 #include <filesystem>
 #include <functional>
 #include <cmath>
@@ -28,6 +30,8 @@ using rosiwit_slam_ros2::composeRight;
 using rosiwit_slam_ros2::composeRightInv;
 using rosiwit_slam_ros2::transformCloud;
 using rosiwit_slam_ros2::transformCovariance;
+using rosiwit_slam_ros2::ExtrinsicInjection;
+using rosiwit_slam_ros2::makeExtrinsicOverrideYaml;
 
 SlamNode::~SlamNode() {
     m_process_timer.reset();
@@ -128,44 +132,28 @@ std::string SlamNode::writeExtrinsicOverride(const std::string& base_yaml,
                                              const RigidTransform& base_imu) {
     if (base_yaml.empty()) return base_yaml;
     const std::string out_path = "/tmp/rosiwit_slam_ros2_core_extrinsic.yaml";
+    // 读不进来就是空基底: 照旧只写注入的键 (与改动前一致)
     std::ifstream in(base_yaml);
+    std::ostringstream base;
+    base << in.rdbuf();
     std::ofstream out(out_path, std::ios::trunc);
     if (!out.good()) return base_yaml;
-    std::string line;
-    while (std::getline(in, line)) {
-        const size_t b = line.find_first_not_of(" \t");
-        if (b != std::string::npos) {
-            const std::string t = line.substr(b);
-            if (t.rfind("r_il:", 0) == 0 || t.rfind("t_il:", 0) == 0 ||
-                t.rfind("esti_il:", 0) == 0 || t.rfind("bbs_mount_r:", 0) == 0 ||
-                t.rfind("init_z:", 0) == 0) continue;
+    // 2026-12-09: 外参只写在 global.extrinsics (与 ROS1 一致); 基底里旧位置的外参键
+    // (根节点 r_il/t_il/esti_il/bbs_mount_r、mapping.frontend 下同名键) 由 makeExtrinsicOverrideYaml 删掉。
+    // 文本的删/插规则与单测见 extrinsic_override.hpp。
+    ExtrinsicInjection inj;
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            inj.imu_lidar_rot[r * 3 + c] = imu_lidar.R(r, c);
+            inj.base_lidar_rot[r * 3 + c] = base_lidar.R(r, c);
         }
-        out << line << "\n";
     }
-    out << "esti_il: false   # ROS layer feeds IMU body; never estimate extrinsic online\n";
-    char buf[512];
-    std::snprintf(buf, sizeof(buf),
-                  "\n# --- r_il/t_il from TF (IMU<-lidar), injected by ROS2 layer ---\n"
-                  "r_il: [%.8f, %.8f, %.8f, %.8f, %.8f, %.8f, %.8f, %.8f, %.8f]\n"
-                  "t_il: [%.8f, %.8f, %.8f]\n",
-                  imu_lidar.R(0,0), imu_lidar.R(0,1), imu_lidar.R(0,2),
-                  imu_lidar.R(1,0), imu_lidar.R(1,1), imu_lidar.R(1,2),
-                  imu_lidar.R(2,0), imu_lidar.R(2,1), imu_lidar.R(2,2),
-                  imu_lidar.t.x(), imu_lidar.t.y(), imu_lidar.t.z());
-    out << buf;
-    std::snprintf(buf, sizeof(buf),
-                  "init_z: %.8f   # IMU body 世界 z 初值, 使 base_footprint 在地面 z=0\n",
-                  base_imu.valid ? base_imu.t.z() : 0.0);
-    out << buf;
-    if (base_lidar.valid) {
-        std::snprintf(buf, sizeof(buf),
-                      "\n# base<-lidar rotation for BBS car-frame projection\n"
-                      "bbs_mount_r: [%.8f, %.8f, %.8f, %.8f, %.8f, %.8f, %.8f, %.8f, %.8f]\n",
-                      base_lidar.R(0,0), base_lidar.R(0,1), base_lidar.R(0,2),
-                      base_lidar.R(1,0), base_lidar.R(1,1), base_lidar.R(1,2),
-                      base_lidar.R(2,0), base_lidar.R(2,1), base_lidar.R(2,2));
-        out << buf;
-    }
+    inj.imu_lidar_trans[0] = imu_lidar.t.x();
+    inj.imu_lidar_trans[1] = imu_lidar.t.y();
+    inj.imu_lidar_trans[2] = imu_lidar.t.z();
+    inj.has_base_lidar_rot = base_lidar.valid;
+    inj.init_z = base_imu.valid ? base_imu.t.z() : 0.0;
+    out << makeExtrinsicOverrideYaml(base.str(), inj);
     return out_path;
 }
 
@@ -394,7 +382,7 @@ SlamNode::SlamNode(const rclcpp::NodeOptions& options) : rclcpp::Node("rosiwit_s
             RCLCPP_INFO(get_logger(), "qos_reliable overridden by parameter: %d", p_qos);
         }
     }
-    // 行业标准: 核心估计 IMU body; r_il/t_il 必须由 ROS2 层从 TF 推导后注入.
+    // 行业标准: 核心估计 IMU body; 雷达->IMU 外参 (global.extrinsics.imu_lidar_*) 必须由 ROS2 层从 TF 推导后注入.
     // TF listener 自带线程, 可在主 node spin 前收到 /tf_static.
     m_tf_buffer = std::make_shared<tf2_ros::Buffer>(this->get_clock());
     m_tf_listener = std::make_shared<tf2_ros::TransformListener>(*m_tf_buffer);
@@ -402,11 +390,11 @@ SlamNode::SlamNode(const rclcpp::NodeOptions& options) : rclcpp::Node("rosiwit_s
     RigidTransform imu_lidar;
     const bool have_imu_lidar_tf = lookupMount(m_cfg.imu_frame, m_cfg.lidar_frame, imu_lidar, 3.0);
     if (!have_imu_lidar_tf) {
-        // 离线包/数据集通常没有 /tf, 外参写在 YAML 的 extrin_calib (r_il/t_il) 里,
+        // 离线包/数据集通常没有 /tf, 外参写在 YAML 的 global.extrinsics 里 (配置值兜底),
         // 核心会直接用配置值. 这里只做 identity mount, 不再中止进程.
         RCLCPP_WARN(get_logger(),
                     "T_%s_%s unavailable from TF; using configured extrinsics "
-                    "(extrin_calib/lidar_imu_*) and identity mount",
+                    "(global.extrinsics.imu_lidar_*) and identity mount",
                     m_cfg.imu_frame.c_str(), m_cfg.lidar_frame.c_str());
         imu_lidar.set(Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero());
     }
@@ -431,12 +419,12 @@ SlamNode::SlamNode(const rclcpp::NodeOptions& options) : rclcpp::Node("rosiwit_s
                     "TF %s <- %s unavailable at startup; output will stay in core frame until it appears",
                     m_cfg.body_frame.c_str(), m_cfg.imu_frame.c_str());
     }
-    // 同帧时 TF 只能给出 identity, 若仍覆写会把配置文件里真实的
-    // t_il/r_il (例如 IMU 在 LiDAR 上方 9cm) 清零. 同帧明确表示
+    // 同帧时 TF 只能给出 identity, 若仍覆写会把配置文件里真实的外参
+    // (例如 IMU 在 LiDAR 上方 9cm) 清零. 同帧明确表示
     // "核心已配置外参", 保留 YAML.
     if (m_cfg.imu_frame == m_cfg.lidar_frame) {
         RCLCPP_INFO(get_logger(),
-            "IMU/LiDAR share frame '%s'; keeping configured r_il/t_il",
+            "IMU/LiDAR share frame '%s'; keeping configured extrinsics (global.extrinsics)",
             m_cfg.imu_frame.c_str());
     } else if (have_imu_lidar_tf) {
         config_path = writeExtrinsicOverride(
@@ -444,7 +432,7 @@ SlamNode::SlamNode(const rclcpp::NodeOptions& options) : rclcpp::Node("rosiwit_s
             have_base_imu ? base_imu : RigidTransform{});
     } else {
         RCLCPP_INFO(get_logger(),
-            "no TF override written; core keeps r_il/t_il from config");
+            "no TF override written; core keeps extrinsics from config (global.extrinsics)");
     }
 
     m_config_path = config_path;
