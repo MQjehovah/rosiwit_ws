@@ -135,6 +135,47 @@ mapping:
     EXPECT_DOUBLE_EQ(cfg.genz_p2p_cov_scale, 0.05);
 }
 
+// ---- 雷达->IMU 外参: 只从 global.extrinsics 读 (2026-12-09) ----
+// 安装外参是建图前端 / 定位管线 / livo 共享的标定量, 标准位置是 global.extrinsics;
+// 不做"先读新位置、没有再读旧位置"的回退: 旧位置 (根节点 r_il/t_il/esti_il,
+// mapping.frontend 下同名键) 一律不读, 改了旧位置不会生效。
+TEST(MappingFrontendConfig, ExtrinsicIsReadFromGlobalExtrinsics) {
+    Config cfg;
+    ASSERT_TRUE(parseFastLio2Config(writeTempYaml("fl2_ext.yaml", R"(
+global:
+  extrinsics:
+    imu_lidar_rotation: [0, 0, 1, 0, 1, 0, -1, 0, 0]
+    imu_lidar_translation: [0.1, 0.2, 0.3]
+    estimate_imu_lidar_extrinsic: true
+)"), cfg));
+    EXPECT_DOUBLE_EQ(cfg.r_il(0, 2), 1.0);
+    EXPECT_DOUBLE_EQ(cfg.r_il(2, 0), -1.0);
+    EXPECT_DOUBLE_EQ(cfg.r_il(0, 0), 0.0);
+    EXPECT_DOUBLE_EQ(cfg.t_il.x(), 0.1);
+    EXPECT_DOUBLE_EQ(cfg.t_il.y(), 0.2);
+    EXPECT_DOUBLE_EQ(cfg.t_il.z(), 0.3);
+    EXPECT_TRUE(cfg.esti_il);
+}
+
+TEST(MappingFrontendConfig, ExtrinsicIsNotReadFromLegacyLocations) {
+    Config cfg;
+    ASSERT_TRUE(parseFastLio2Config(writeTempYaml("fl2_ext_legacy.yaml", R"(
+r_il: [0, 0, 1, 0, 1, 0, -1, 0, 0]
+t_il: [9.0, 8.0, 7.0]
+esti_il: true
+mapping:
+  frontend:
+    imu_lidar_rotation: [0, 0, 1, 0, 1, 0, -1, 0, 0]
+    imu_lidar_translation: [5.0, 5.0, 5.0]
+    estimate_imu_lidar_extrinsic: true
+)"), cfg));
+    // 旧位置都不读: 保持默认 (单位阵 / 零 / 不在线估计)
+    EXPECT_DOUBLE_EQ(cfg.r_il(0, 0), 1.0);
+    EXPECT_DOUBLE_EQ(cfg.r_il(0, 2), 0.0);
+    EXPECT_DOUBLE_EQ(cfg.t_il.norm(), 0.0);
+    EXPECT_FALSE(cfg.esti_il);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

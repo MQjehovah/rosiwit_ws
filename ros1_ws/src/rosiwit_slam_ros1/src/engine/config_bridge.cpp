@@ -151,14 +151,12 @@ void printCompatDiagnostics(const std::string& base_yaml, const std::string& inj
                                    ? c["global"]["input"] : YAML::Node();
         if (inp && inp["acc_scale"]) acc_scale = inp["acc_scale"].as<double>(acc_scale);
         else if (c && c["acc_scale"]) acc_scale = c["acc_scale"].as<double>(acc_scale);
-        const YAML::Node fe = (c && c["mapping"] && c["mapping"]["frontend"])
-                                  ? c["mapping"]["frontend"] : YAML::Node();
-        const YAML::Node rnode = (c && c["r_il"]) ? c["r_il"]
-                                 : (fe && fe["imu_lidar_rotation"]) ? fe["imu_lidar_rotation"]
-                                 : (fe ? fe["r_il"] : YAML::Node());
-        const YAML::Node tnode = (c && c["t_il"]) ? c["t_il"]
-                                 : (fe && fe["imu_lidar_translation"]) ? fe["imu_lidar_translation"]
-                                 : (fe ? fe["t_il"] : YAML::Node());
+        // 安装外参只从 global.extrinsics 读 (2026-12-09, 与核心读取位置一致);
+        // 旧位置 (根节点 r_il/t_il、mapping.frontend 下同名键) 不再读。
+        const YAML::Node gext = (c && c["global"] && c["global"]["extrinsics"])
+                                    ? c["global"]["extrinsics"] : YAML::Node();
+        const YAML::Node rnode = gext ? gext["imu_lidar_rotation"] : YAML::Node();
+        const YAML::Node tnode = gext ? gext["imu_lidar_translation"] : YAML::Node();
         if (rnode) r_il = YAML::Dump(rnode);
         if (tnode) t_il = YAML::Dump(tnode);
     } catch (const std::exception& e) {
@@ -419,12 +417,16 @@ void SlamAlgorithm::prepareCoreConfig() {
                     d = std::max(d, std::fabs(n[i].as<double>() - M(i / 3, i % 3)));
                 return d;
             };
-            const double d_il = have_extr ? max_diff(cy["r_il"], r_il) : -1.0;
-            const YAML::Node mount_node = cy["mount_r_base_lidar"] ? cy["mount_r_base_lidar"]
-                                                                : cy["bbs_mount_r"];
+            // 配置里的安装外参只看 global.extrinsics (与核心读取位置一致); 旧位置不再读。
+            const YAML::Node gext = (cy["global"] && cy["global"]["extrinsics"])
+                                        ? cy["global"]["extrinsics"] : YAML::Node();
+            const double d_il = have_extr
+                ? max_diff(gext ? gext["imu_lidar_rotation"] : YAML::Node(), r_il) : -1.0;
+            const YAML::Node mount_node = (gext && gext["mount_r_base_lidar"]) ? gext["mount_r_base_lidar"]
+                                                                 : (gext ? gext["bbs_mount_r"] : YAML::Node());
             const double d_bl = base_lidar.valid ? max_diff(mount_node, r_bl_used) : -1.0;
             if (d_il >= 0.0 && d_il > 0.02)
-                std::cout << "[compat] WARN r_il(yaml) vs TF max diff=" << d_il
+                std::cout << "[compat] WARN global.extrinsics.imu_lidar_rotation(yaml) vs TF max diff=" << d_il
                           << " -> 外参请在 default.yaml 参数里更新" << std::endl;
             if (d_bl >= 0.0 && d_bl > 0.02)
                 std::cout << "[compat] WARN mount_r_base_lidar(yaml) vs TF max diff=" << d_bl

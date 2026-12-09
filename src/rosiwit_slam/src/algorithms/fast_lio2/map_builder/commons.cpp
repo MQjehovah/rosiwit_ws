@@ -23,11 +23,13 @@ bool parseFastLio2Config(const std::string& config_path, Config& out_cfg) {
             if (config[key]) return config[key];
             return config[legacy];
         };
-        auto get_ext = [&](const char* key, const char* legacy) -> YAML::Node {
-            if (config[key]) return config[key];   // ROS1 注入的外参在根节点
-            if (config[legacy]) return config[legacy];
-            if (frontend[key]) return frontend[key];
-            return frontend[legacy];
+        // 安装外参只从 global.extrinsics 读 (2026-12-09): 它是建图前端 / 定位管线 / livo 共用的标定量,
+        // 不做新旧位置回退 —— 根节点 r_il/t_il/esti_il、mapping.frontend 下同名键都不再读。
+        // 没有时保持代码默认 (单位阵 / 零 / 不在线估计)。
+        const YAML::Node gext = (config["global"] && config["global"]["extrinsics"])
+                                    ? config["global"]["extrinsics"] : YAML::Node();
+        auto get_ext = [&](const char* key) -> YAML::Node {
+            return (gext && gext[key]) ? gext[key] : YAML::Node();
         };
         // 输入类参数既可在 mapping.frontend，也可在 global.input。
         const YAML::Node gin = (config["global"] && config["global"]["input"])
@@ -158,10 +160,10 @@ bool parseFastLio2Config(const std::string& config_path, Config& out_cfg) {
         out_cfg.gravity_align    = get("gravity_align").as<bool>(out_cfg.gravity_align);
         out_cfg.init_z           = get("init_z").as<double>(out_cfg.init_z);
         out_cfg.undistort_enable = get("undistort_enable").as<bool>(out_cfg.undistort_enable);
-        out_cfg.esti_il          = get_ext("estimate_imu_lidar_extrinsic","esti_il").as<bool>(out_cfg.esti_il);
+        out_cfg.esti_il          = get_ext("estimate_imu_lidar_extrinsic").as<bool>(out_cfg.esti_il);
 
-        auto t_il = get_ext("imu_lidar_translation","t_il").as<std::vector<double>>(std::vector<double>{0,0,0});
-        auto r_il = get_ext("imu_lidar_rotation","r_il").as<std::vector<double>>(std::vector<double>{1,0,0,0,1,0,0,0,1});
+        auto t_il = get_ext("imu_lidar_translation").as<std::vector<double>>(std::vector<double>{0,0,0});
+        auto r_il = get_ext("imu_lidar_rotation").as<std::vector<double>>(std::vector<double>{1,0,0,0,1,0,0,0,1});
         if (t_il.size() >= 3 && r_il.size() >= 9) {
             out_cfg.t_il << t_il[0], t_il[1], t_il[2];
             out_cfg.r_il << r_il[0], r_il[1], r_il[2],

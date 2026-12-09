@@ -1,33 +1,32 @@
-# rosiwit_slam - Default Configuration (2026-10-18 分层重构)
-# 默认 mapping 模式, 可通过 service (set_slam_mode) 切换到 localization / idle
+# rosiwit_slam - 出厂默认配置 (2026-10-18 分层重构; 2026-12-09 清理无效键)
+# 启动模式见 global.startup_mode (出厂 free: 不自建图也不定位, 等 App 切模式); 运行中由 service 切换
 #
-# ★★ 参数修改纪律 (2026-11-30 用户口径) ★★
-#   仓库里的 default.yaml = **出厂/通用默认值**。
-#   现场调参一律只改**设备端**配置, 不回写仓库:
-#       /opt/ros/melodic/share/rosiwit_slam_ros1/config/default.yaml
-#       (运行实例实际读的就是这个文件, 见 rosparam get /xz_3d_slam/config_file)
+# ★★ 配置分层 (2026-12-07 起, 现场差异一律走现场配置文件) ★★
+#   本文件 = **出厂默认值**, 随 deb 安装/升级会被整体覆盖 —— 不要在设备上改安装目录里的它。
+#   现场调参写机器自带的现场配置 (随机器走、不随版本刷掉):
+#       /opt/xzrobot/config/rosiwit_slam/config.json
+#       键路径与本文件相同 (如 "localization.matcher.inlier_dist"); 仓库样例 dist/site_config_<sn>.json
+#       启动日志 [slam_algo] config: 会打印 site=... applied=N unknown=N rejected=N
 #   只有用户**明确说"在仓库调整"**时才改这里。
-#   已知的设备端特调 (仓库保持默认, 别拿默认值去覆盖设备):
-#       14004361: matcher.inlier_dist = 0.4   (对齐厂商 sqrt(scan_res)≈0.447)
-#       14004361: matcher.match_z_min = -10   (该图带地面点云, 地面参与配准提高覆盖度)
-#       14004361: local_map.max_keyframes = 96 (24 帧目标点仅 4473, fit 0.64 卡 RECOVERING)
-#       14004361: maintainer.max_rmse = 0.25   (该图实测 rmse 地板 0.216, 0.20 每帧被拒)
-#       14004361: global.input.gyro_scale = 1.0 (现场系数一律 1.0, 未标定)
-#       14003AO7: matcher.match_z_min = 0.15  (裁掉地面/贴地点)
-#       14003AO7: matcher.inlier_dist = 0.3   (出厂值, 未改)
-#       14003AO7: local_map.radius = 60.0     (与仓库默认一致: 目标裁剪半径)
-#       14003AO7: local_map.max_keyframes = 24 (仓库默认 96: 参与拼目标的关键帧数)
 #   ★2026-11-30 事故: 把整份 default.yaml 覆盖到 AO7, 带过去 radius 20 /
 #     max_keyframes 96, 目标拼接方式变了 -> fit 1.000 掉到 0.690, 走两步判丢。
-#     结论: 部署只拷 .so / _node, 配置按 key 单点改并留 .bak。
-#   设备端特调整理在 ~/slam_deploy/site_<sn>.sh, 由 install 脚本在覆盖配置后套用。
+#     结论: 升级只换程序; 配置差异走现场配置文件按 key 叠加, 不整份覆盖。
+#   叠加顺序 (高 -> 低):
+#     ROS 参数 (launch: 帧名 / extrinsic_frame_fix / 线程数 / 标定开关等部署项)
+#     -> ROS1 运行时注入的安装外参 (定位管线: setMountExtrinsic, 不经过本文件)
+#     -> 现场配置 config.json -> 本文件 -> 代码默认值。
+#   安装外参只从 global.extrinsics 读 (2026-12-09), 没有新旧位置回退。
+#   注意: 输入类参数在解析器里仍接受 mapping.frontend 下的同名键 (且优先于 global.input),
+#   同一参数只写一处, 别依赖它。
 #
-# 分层导航:
-#   ① 全局(共享)  —— 算法选择 / 话题 / 坐标系 / 雷达输入 / 分辨率
-#   ② 建图        —— LIO 前端 / 回环 / 2D 栅格生成
-#   ③ 定位        —— 输出滤波 / 旧 GicpLocalization / 可编排定位管线(localization:)
-#   ④ 视觉        —— 视觉松耦合
-#   ⑤ 诊断        —— 日志 / 飞行记录仪
+# 分段导航:
+#   ① 全局(共享)  —— 算法选择 / 输入话题与雷达参数 / 帧名 / 分辨率 / ScanContext
+#   ② 建图        —— LIO 前端 / 回环 / 地图管理 / 2D 栅格 (含 realtime_* 实时栅格)
+#   ③ 定位        —— 可编排定位管线 / 实验特性 / 旧 GicpLocalization
+#   ④ scan_f_map  —— 发布给导航的扫描点云 z 带
+#   ⑤ 视觉        —— 视觉松耦合 (默认关)
+#   ⑥ 诊断        —— 飞行记录仪
+#   在线标定不走本文件: 由 ROS 参数 online_calibration / online_calibration_apply / calib_* 配置。
 #
 # ============================================================================
 # ★ 参数联动关系表 (改一个必须想一圈; 不变量由 LocPipeline 启动时校验并告警)
@@ -59,7 +58,7 @@
 #     ★ 想"只接受高置信"改这里, 不要改 min_coverage —— 对应厂家 th_fitness_relocalization。
 #   观察 min_coverage 是否卡得太死: grep 'LocProbe' <log> | grep -i reject
 #  [匹配捕获-滤波螺旋]
-#   matcher.dynamic_dist(0.4) ↔ matcher.max_correspondence_dist(1.2) ↔ local_map.cache_move(0.5):
+#   matcher.dynamic_dist(0.4) ↔ matcher.max_correspondence_dist(1.2) ↔ local_map.cache_move(15.0, 2026-11-26 双缓冲):
 #   预测滞后一旦超过 dynamic_dist, 动态滤波开始删"离目标太远"的点 —— 删掉的恰是
 #   证明真实位置的证据(2026-10-17 推行螺旋: src 393→130)。推行场景靠 motion_prior
 #   融合 odom 让预测跟上(见 odom_mode: fuse)。
@@ -74,8 +73,8 @@
 #   legacy profile 由 Ros1SlamInterface 无条件订阅 /odom 并喂核心,
 #   非 legacy profile 才由 SlamEngine 根据 use_odom 订阅。
 #  [重定位节流]
-#   global.retry_interval(45帧≈4.5s) ≈ 单次冷启动预算(FPFH topk 6s + 精配 3s/候选),
-#   调小会把单线程 spinner 独占, 服务排队数十秒。
+#   global.retry_interval(出厂 300 帧) ≈ 单次冷启动预算(FPFH topk 6s + 精配 3s/候选)再放宽,
+#   调太小会把单线程 spinner 独占, 服务排队数十秒 (45 帧那版的教训, 见该键处注释)。
 #  [z 带口径]
 #   grid_min/max_height 与 global.bbs_z_min/max 同为"相对地面"口径(车体系 z=0 即地面)。
 #  [叠加层 ↔ 重定位]
@@ -84,28 +83,18 @@
 # ============================================================================
 # 关键参数表 (实测依据见右侧; 改动必须写进提交信息, 见 docs/superpowers/specs/
 # 2026-10-17-slam-dev-constraints.md 第 4 条)
-#   planar.mode                none   雷达俯装 41.67°, 约束拉平 -> 覆盖率 0.43; 关掉 0.99
-#   accept.min_coverage        0.35   实测覆盖率 0.43~0.99; 0.5 会拒掉有效匹配
+#   planar.mode                lock_zrp  核心每帧锁 body 的 z/roll/pitch (先扣安装角再锁, 2026-11-23 起); none = 不约束
+#   accept.min_coverage        0.60   = monitor.lost_fitness (2026-11-24 起与写图门解耦); 过低会放行错位姿
 #   matcher.max_iterations     12     32 迭代单帧 0.7s(输出 1.4Hz); 12 -> 10Hz 且精度 0.99
-#   matcher.voxel_resolution   0.4    与迭代数配套
-#   matcher.max_correspondence_dist 2.5  重定位时初始误差可达 1.3m, 收到 1.0 会丢光对应点
-#   pipeline.relocalizer       none(默认关闭) | fpfh_ransac 3D 特征匹配(雷达俯装 41.67°, BBS 的 2D 假设不成立)
+#   matcher.voxel_resolution   0.3    (2026-11-26 回到已知良好值)
+#   matcher.max_correspondence_dist 1.2  (2026-11-26; 重定位初始误差大的现场在 site config 里放大)
+#   pipeline.relocalizer       fpfh_ransac 3D 特征匹配(雷达俯装, BBS 的 2D 假设不成立); none = 关闭
 #   reset_on_mode_switch       true   速建图清上一轮残留(旧实现语义)
 # ============================================================================
 
 # ############################################################################
 # ① 全局 (建图 / 定位共享)
 # ############################################################################
-
-# ============================================================================
-# 安装外参 (参数唯一来源; 运行时会与 TF/URDF 解析值做一致性校验并告警)
-# 实际值由 ROS 层在启动时从 URDF/TF 解析并运行时注入核心; 这里保留同名参数作为
-# 无 ROS 环境(仿真/单测)与参数覆盖的入口. **禁止代码里写死"正装"假设**。
-# ============================================================================
-esti_il: false          # 不在线估计雷达到 IMU 外参
-map_directory: "/"      # legacy 地图读写使用绝对路径
-r_il: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]   # imu <- lidar 旋转
-t_il: [0.0, 0.0, 0.0]                                   # imu <- lidar 平移(m)
 
 global:
   startup_mode: free # 启动模式 mapping|localization|free|idle (free/idle = 不自建图也不定位, 等 App 切模式)
@@ -146,8 +135,7 @@ global:
     ground_max_range: 12.0 # 最远距离 (m): 更远的地面点入射角小、入图位姿误差大
     ground_min_height: 0.3 # 传感器离地至少这么高 (m): 更近的"平面"是车体自身 (本车车体在 0.27 m)
     physical_clamp_enable: false # 物理限幅(v/vz/bg/ba/z 全部限幅); false=官方语义
-    flat_z_sigma: 0.0    # >0 时启用"地面=0"的平坦约束 (0=关)
-    flat_z_max: 0.0      # 平坦约束的 z 允许范围
+    flat_z_max: 0.0      # |z| 硬钳位上限 (m), 0=关
     # 陀螺尖峰过滤 (rad/s): 任一轴 |gyro| 超限的 IMU 样本整包丢弃。万集 722 内置
     # IMU 间歇性输出 ±8~10 rad/s 尖峰 (静止机器物理不可能, 实测 200 样本 std=6.4),
     # 会积分成幻影旋转 (位姿原地转/丢定位)。6.0 ≈ 0.95 圈/秒, 正常运动远低于此。
@@ -172,8 +160,16 @@ global:
                                 # 跟踪积压时 assembly.cpp 还会暂停重建，健康时自动恢复。
   frames:
     body_frame: base_link  # 车体frame
-    world_frame: odom # 世界frame
     use_tf: true # 是否按 TF 自动推导雷达-IMU 外参 (false 则用本文件写死值)
+  # 安装外参 (2026-12-09 起唯一位置: 根节点 r_il/t_il/esti_il、mapping.frontend 下同名键都不再读)。
+  # 外参一般从 TF 读取 (ROS1 层启动时解析), TF 没有时采用这里的值。
+  # 建图前端 / 定位管线 / livo 共用这一处。本机型: 雷达与内置 IMU 同一坐标系、点云已在水平系 -> 单位阵 / 零。
+  extrinsics:
+    imu_lidar_rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]   # imu <- lidar 旋转 (行优先 3x3)
+    imu_lidar_translation: [0.0, 0.0, 0.0]                               # imu <- lidar 平移 (m)
+    estimate_imu_lidar_extrinsic: false   # 不在线估计雷达-IMU 外参
+    # 可选 (本机型不需要): base_link <- lidar 的安装旋转 (行优先 3x3), 键名 mount_r_base_lidar 或 bbs_mount_r,
+    # 只给 BBS 重定位的车体系投影和 up_body 用; ROS1 运行时会按 TF 解析并注入, 不用在这里写。
   map:
     voxel_resolution: 0.3 # 3D 点云地图降采样体素(m), 前端 IKD-Tree/局部地图
     save_voxel: 0.3 # 地图/点云保存降采样体素(m) (对齐 Livox)
@@ -267,9 +263,7 @@ mapping:
     trace_frames: false # [诊断] 建图前端逐帧日志 [MAPTR]: IMU预测 -> LiDAR更新 -> 轮速约束 -> 关键帧判定。
                         # 只打印不改行为; 排查建图漂移/关键帧异常时置 true (日志量大, 平时关)
     scan_voxel: 0.3 # 前端扫描降采样体素(m) (对齐 Livox)
-    imu_lidar_rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] # 初始IMU<-lidar旋转矩阵(行优先)
-    imu_lidar_translation: [0.0, 0.0, 0.0905] # 初始IMU<-lidar平移(m)
-    estimate_imu_lidar_extrinsic: false # 是否在线估计雷达-IMU外参
+    # 雷达-IMU 外参在 global.extrinsics 配置 (建图前端 / 定位管线 / livo 共用), 这里不放。
     # 机身自过滤: base_link 下的机体包围盒, 删除万集低层 ring 打到车体的回波.
     # 只过滤机身内部, 不影响机体外的近处障碍物.
     self_filter:
@@ -293,6 +287,8 @@ mapping:
     min_overlap: 0.35 # ICP 配准后源点云最近邻命中率下限
     odom_gate_m: 10.0 # 里程计门控: 相距超过此距离的候选不做 ICP
   map_manager:
+    directory: "/"   # 地图目录 (2026-12-09 起唯一位置, 原根节点 map_directory 不再读): ROS1 的地图读写
+                    # 传绝对路径的地图名, 置 "/" 让"目录/名字"的拼接退化为绝对路径
     max_correction_trans_m: 0.6 # 后端修正允许的最大平移跳变(m)
     max_correction_rot_deg: 5 # 后端修正允许的最大旋转跳变(deg)
   backend:
@@ -431,7 +427,6 @@ localization:
     odom_vel_max_span: 0.15     # s: 参与差分的最老样本时距上限
     rel_max_gap: 0.6            # 最大时间间隔 (s)
     rel_max_step: 3.0           # 单步相对位移上限 (m); 检出跳变用, 不是速度限制
-    rel_chi2_gate: 16.0         # 相对观测卡方门限 (3DoF, 99.9%≈16.3); 0=关
     match_vel_r: 0.3            # 激光位移速度观测噪声(m/s): 相邻被接受匹配的位移->体系速度.
                                 # odom_mode=none 时这是融合层唯一的速度来源 (没有它位置只能靠
                                 # 每帧 0.15m 限幅修正挪动, 1~2m/s 推行必然落后); 有 odom 时权重低. 0=关
@@ -642,9 +637,8 @@ localization:
     seed_check_trans_m: 0.5
     seed_check_yaw_deg: 5.0
     seed_check_margin: 0.03
-    # 丢失后重定位尝试间隔(帧, 节流)。30 帧(~2s)太密: 每次尝试含多起点 GICP
-    # (预算 3s), 连续尝试会把单线程 spinner 独占, /relocation 等服务排队数十秒。
-    # 45 帧 ≈ 3s, 与单次尝试预算相当。
+    # 丢失后重定位尝试间隔(帧, 节流)。每次尝试含多起点 GICP(预算 3s), 太密会把单线程 spinner 独占,
+    # /relocation 等服务排队数十秒 (2026-11 重定位风暴的教训)。出厂 300 帧; 现场按需在 site config 调小。
     retry_interval: 300
     voxel_resolution: 0.3      # BBS 搜索栅格(不是 pgm 的 0.05; 0.2 实测反而更差)
     ambiguity_margin: 0.02     # 冷启动 top1-top2 精配分差 < 此值 => 保留多假设(重复结构消歧)
@@ -652,11 +646,7 @@ localization:
     icp_max_corr_dist: 2.0
     icp_fitness_thresh: 1.0
     icp_max_iter: 32
-    sc_num_rings: 20
-    sc_num_sectors: 60
-    sc_max_radius: 80.0
-    sc_dist_thresh: 0.4
-    sc_candidate_ratio: 0.3
+    # ScanContext 的环数/扇区/半径/距离门限/候选比例统一在 global.scan_context (回环与全局重定位共用)。
     sc_z_cap: 4.0              # 描述子高度截断(m): 俯装雷达远处点高度差异大, 0=不截断
     # ---- 描述子库 (2026-11-26) ----
     # 库要按"关键帧位姿从全局图切视野"来建并与查询同口径(降采样/水平系/高度截断),
@@ -785,8 +775,6 @@ localization:
     # 日志: "[submap-prior] check X ms (background)" 每次一条, 之后是分类结果 (如有)。
     consistency_period_s: 300
     voxel: 0.3                # 0.2->0.3: 半径 1.96x 面积增长由 2.25x 体素减点抵消
-    open_persistency_cov: 0.20
-    close_persistency_cov: 0.30
 
   monitor:
     enabled: true
@@ -1036,7 +1024,6 @@ localization:
     # 底图点初始 w: 128 = 16 次"射线穿过"证据才判死 (miss 去抖 3 帧 -> 约 5s 连续穿过)。
     # 调大更保守(墙要更久才被吸收), 调小更容易改图。原图 map.pcd 永不修改, 可回滚。
     base_voxel_w: 128
-    enabled: true
     fitness_trigger: 0.5      # fitness 低于此判为环境变化
     min_keyframe_dist: 1.0    # 叠加关键帧最小间距(m)
     min_confirm: 2            # 连续确认帧数
@@ -1177,13 +1164,6 @@ diagnostics:
   flight_max_frames: 3600         # 环形缓冲帧数 (10Hz 下 6 分钟)
   flight_auto_dump_dir: /tmp/slam_flight   # LOST 翻转自动落盘目录; 手动: /slam/dump_recorder 服务
 
-# 在线标定闭环（默认只估计、不自动应用）
-calibration:
-  enabled: true  # 在线标定开关
-  apply: false # 在线标定是否自动应用
-  min_confidence: 0.60 # 标定最低置信度
-  stable_windows: 3 # 标定稳定窗口数
-  rollback_windows: 3 # 标定回滚窗口数
-  max_time_offset: 0.05 # 最大时间偏移(s)
-  max_yaw_offset: 0.15 # 最大yaw偏移(rad)
-  max_step: 0.01 # 标定最大步长
+# 在线标定闭环不走本文件: ROS1 层只读 ROS 参数 online_calibration / online_calibration_apply /
+# calib_min_confidence / calib_stable_windows / calib_rollback_windows / calib_max_time_offset /
+# calib_max_yaw_offset / calib_max_step (launch 里配置, 默认只估计不应用)。

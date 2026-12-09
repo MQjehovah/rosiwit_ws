@@ -29,18 +29,23 @@ bool GicpLocalization::init(const std::string& config_path) {
 #ifndef YAML_CPP_DISABLED
     try {
         const YAML::Node config = YAML::LoadFile(config_path);
-        // 雷达 -> IMU 外参: ROS1 层注入在 override YAML 的顶层
-        if (config["r_il"] && config["r_il"].IsSequence() && config["r_il"].size() == 9) {
+        // 雷达 -> IMU 外参: 只从 global.extrinsics 读 (2026-12-09; 与建图前端、定位管线同一处
+        // 配置, 旧位置根节点 r_il/t_il 不再读)。外参一般从 TF 读取 (ROS1 层解析后运行时注入),
+        // 这里的配置值是没有 TF 时用的。
+        const YAML::Node gext = config["global"] ? config["global"]["extrinsics"] : YAML::Node();
+        const YAML::Node ext_r = gext ? gext["imu_lidar_rotation"] : YAML::Node();
+        const YAML::Node ext_t = gext ? gext["imu_lidar_translation"] : YAML::Node();
+        if (ext_r && ext_r.IsSequence() && ext_r.size() == 9) {
             Eigen::Matrix3d R;
             for (int r = 0; r < 3; ++r) {
                 for (int c = 0; c < 3; ++c) {
-                    R(r, c) = config["r_il"][r * 3 + c].as<double>();
+                    R(r, c) = ext_r[r * 3 + c].as<double>();
                 }
             }
             Eigen::Vector3d t = Eigen::Vector3d::Zero();
-            if (config["t_il"] && config["t_il"].IsSequence() && config["t_il"].size() == 3) {
-                t << config["t_il"][0].as<double>(), config["t_il"][1].as<double>(),
-                     config["t_il"][2].as<double>();
+            if (ext_t && ext_t.IsSequence() && ext_t.size() == 3) {
+                t << ext_t[0].as<double>(), ext_t[1].as<double>(),
+                     ext_t[2].as<double>();
             }
             m_lidar_to_imu.setIdentity();
             m_lidar_to_imu.block<3, 3>(0, 0) = R.cast<float>();

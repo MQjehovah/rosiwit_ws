@@ -49,9 +49,13 @@ mapping:
       imu: 0.0
 )";
 
-const char* kRootOverrideYaml = R"(
-r_il: [0,0,1, 0,1,0, -1,0,0]
-t_il: [9.0, 8.0, 7.0]
+// 雷达->IMU 外参的标准位置是 global.extrinsics (2026-12-09), 它覆盖 livo 自己的
+// mapping.extrin_calib; 旧位置 (根节点 r_il/t_il) 不再读。
+const char* kGlobalExtrinsicsOverrideYaml = R"(
+global:
+  extrinsics:
+    imu_lidar_rotation: [0,0,1, 0,1,0, -1,0,0]
+    imu_lidar_translation: [9.0, 8.0, 7.0]
 mapping:
   camera:
     model: Pinhole
@@ -101,17 +105,47 @@ TEST(FastLivo2Config, ParsesCameraExtrinsicsAndOffsets) {
     std::remove(path.c_str());
 }
 
-TEST(FastLivo2Config, RootTfExtrinsicsOverrideYaml) {
+TEST(FastLivo2Config, GlobalExtrinsicsOverrideYaml) {
     rosiwit_slam::FastLivo2Config cfg;
     std::string err;
-    const std::string path = writeTempYaml("fast_livo2_root.yaml", kRootOverrideYaml);
+    const std::string path = writeTempYaml("fast_livo2_global_ext.yaml", kGlobalExtrinsicsOverrideYaml);
 
     ASSERT_TRUE(rosiwit_slam::parseFastLivo2Config(path, cfg, err)) << err;
 
-    // Root r_il/t_il (TF-derived) win over mapping.extrin_calib.
+    // global.extrinsics 的雷达->IMU 外参胜过 mapping.extrin_calib.
     EXPECT_DOUBLE_EQ(cfg.lidar_imu_trans.x(), 9.0);
     EXPECT_DOUBLE_EQ(cfg.lidar_imu_rot(0, 2), 1.0);
     EXPECT_DOUBLE_EQ(cfg.lidar_imu_rot(0, 0), 0.0);
+
+    std::remove(path.c_str());
+}
+
+// 旧位置 (根节点 r_il/t_il) 不再读: 只剩 mapping.extrin_calib 生效.
+TEST(FastLivo2Config, RootExtrinsicsAreNotRead) {
+    rosiwit_slam::FastLivo2Config cfg;
+    std::string err;
+    const std::string path = writeTempYaml("fast_livo2_root_ignored.yaml", R"(
+r_il: [0,0,1, 0,1,0, -1,0,0]
+t_il: [9.0, 8.0, 7.0]
+mapping:
+  camera:
+    model: Pinhole
+    width: 640
+    height: 480
+    fx: 400.0
+    fy: 400.0
+    cx: 320.0
+    cy: 240.0
+  extrin_calib:
+    lidar_imu_t: [1.0, 2.0, 3.0]
+    lidar_imu_r: [1,0,0, 0,1,0, 0,0,1]
+)");
+
+    ASSERT_TRUE(rosiwit_slam::parseFastLivo2Config(path, cfg, err)) << err;
+
+    EXPECT_DOUBLE_EQ(cfg.lidar_imu_trans.x(), 1.0);
+    EXPECT_DOUBLE_EQ(cfg.lidar_imu_rot(0, 0), 1.0);
+    EXPECT_DOUBLE_EQ(cfg.lidar_imu_rot(0, 2), 0.0);
 
     std::remove(path.c_str());
 }

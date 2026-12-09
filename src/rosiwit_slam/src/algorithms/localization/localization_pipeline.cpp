@@ -118,19 +118,24 @@ bool LocalizationPipeline::init(const std::string& config_path) {
     }
     YAML::Node loc = root["localization"];
 
-    // 雷达 -> IMU 外参: ROS1 层在 override YAML 顶层注入 r_il(9)/t_il(3)。
-    // 定位匹配前把扫描转到 IMU 系 (与建图前端一致); 没有则保持原样。
-    if (root["r_il"] && root["r_il"].IsSequence() && root["r_il"].size() == 9) {
+    // 雷达 -> IMU 外参: 只从 global.extrinsics 读 (2026-12-09; 与建图前端、livo 同一处配置,
+    // 旧位置根节点 r_il/t_il 不再读)。外参一般从 TF 读取 (ROS1 层解析后运行时注入 setMountExtrinsic),
+    // 这里的配置值是没有 TF 时用的: 定位匹配前把扫描转到 IMU 系 (与建图前端一致), 没有则保持原样。
+    const YAML::Node gext = (root["global"] && root["global"]["extrinsics"])
+                                ? root["global"]["extrinsics"] : YAML::Node();
+    const YAML::Node ext_r = gext ? gext["imu_lidar_rotation"] : YAML::Node();
+    const YAML::Node ext_t = gext ? gext["imu_lidar_translation"] : YAML::Node();
+    if (ext_r && ext_r.IsSequence() && ext_r.size() == 9) {
         Eigen::Matrix3d R;
         for (int r = 0; r < 3; ++r) {
             for (int c = 0; c < 3; ++c) {
-                R(r, c) = root["r_il"][r * 3 + c].as<double>();
+                R(r, c) = ext_r[r * 3 + c].as<double>();
             }
         }
         Eigen::Vector3d t = Eigen::Vector3d::Zero();
-        if (root["t_il"] && root["t_il"].IsSequence() && root["t_il"].size() == 3) {
-            t << root["t_il"][0].as<double>(), root["t_il"][1].as<double>(),
-                 root["t_il"][2].as<double>();
+        if (ext_t && ext_t.IsSequence() && ext_t.size() == 3) {
+            t << ext_t[0].as<double>(), ext_t[1].as<double>(),
+                 ext_t[2].as<double>();
         }
         m_lidar_to_imu.setIdentity();
         m_lidar_to_imu.block<3, 3>(0, 0) = R.cast<float>();
@@ -307,12 +312,13 @@ bool LocalizationPipeline::init(const std::string& config_path) {
         m_motion_cfg.gravity_gain = getv<double>(mpc, "gravity_gain", m_motion_cfg.gravity_gain);
     }
     // ---- IMU 安装姿态 → up_body (统一入口, 见 slam_types.h: imuYawRate) ----
-    // 安装外参可能来自 TF/URDF/启动参数; 由上层解析后写成下面任一参数即可.
-    // 都没有时 fusion/motion_prior 用加速度自动估计 up_body, 不依赖写死的安装角.
+    // 安装外参一般从 TF 读取 (ROS1 层解析后运行时注入 setMountExtrinsic); 没有时用配置值:
+    // base_link <- lidar 的安装旋转在 global.extrinsics 下, 下列任一键。
+    // 都没有时 fusion/motion_prior 用加速度自动估计 up_body, 不依赖写死的安装角。
     {
         const char* mount_keys[] = {"mount_r_base_lidar", "bbs_mount_r"};
         for (const char* key : mount_keys) {
-            const YAML::Node n = root[key];
+            const YAML::Node n = gext ? gext[key] : YAML::Node();
             if (n && n.IsSequence() && n.size() == 9) {
                 Eigen::Matrix3d R;
                 for (int r = 0; r < 3; ++r)
@@ -472,15 +478,9 @@ bool LocalizationPipeline::init(const std::string& config_path) {
         m_global_cfg.sc_db_max_places   = getv<int>(gc, "sc_db_max_places", m_global_cfg.sc_db_max_places);
         m_global_cfg.sc_db_from_map     = getv<bool>(gc, "sc_db_from_map", m_global_cfg.sc_db_from_map);
         m_global_cfg.bbs_z_min          = getv<double>(gc, "bbs_z_min", m_global_cfg.bbs_z_min);
-                // 安装矩阵由 ROS 层注入在 override YAML 的**顶层**(与 r_il/map_directory 同级);
-    // 这里同时接受 localization.global 与顶层两种位置(顶层优先取不到时回退)。
-    YAML::Node mr_node = gc["bbs_mount_r"];
-    if (!mr_node) {
-        try {
-            YAML::Node root = YAML::LoadFile(config_path);
-            if (root["bbs_mount_r"]) mr_node = root["bbs_mount_r"];
-        } catch (const std::exception&) {}
-    }
+        // 安装矩阵 (base_link <- lidar 旋转) 只从 global.extrinsics.bbs_mount_r 读 (2026-12-09);
+        // 旧位置 (localization.global.bbs_mount_r、根节点 bbs_mount_r) 不再读。
+        YAML::Node mr_node = gext ? gext["bbs_mount_r"] : YAML::Node();
     if (mr_node && mr_node.size() == 9) {
             for (size_t bi = 0; bi < 9; ++bi)
                 m_global_cfg.bbs_mount_r[bi] = mr_node[bi].as<double>();

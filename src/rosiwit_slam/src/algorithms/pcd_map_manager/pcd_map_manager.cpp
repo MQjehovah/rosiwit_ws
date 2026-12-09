@@ -200,8 +200,13 @@ bool PcdMapManager::init(const std::string& config_path) {
         }
         std::cout << "[PcdMapManager] correction limits: trans=" << m_max_correction_trans_m
                   << "m rot=" << m_max_correction_rot_rad * 180.0 / M_PI << "deg" << std::endl;
-        if (config["map_directory"])
-            map_dir_ = config["map_directory"].as<std::string>();
+        // 地图目录只从 mapping.map_manager.directory 读 (2026-12-09; 原根节点 map_directory 不再读)。
+        // 相对路径的地图名按它拼接; ROS1 的地图读写传绝对路径, 出厂配置把它置成 "/"。
+        const YAML::Node map_dir_node =
+            (config["mapping"] && config["mapping"]["map_manager"])
+                ? config["mapping"]["map_manager"]["directory"] : YAML::Node();
+        if (map_dir_node)
+            map_dir_ = map_dir_node.as<std::string>();
         if (gmap && gmap["save_voxel"])
             save_voxel_ = gmap["save_voxel"].as<double>();
         else if (grid && grid["save_voxel"])

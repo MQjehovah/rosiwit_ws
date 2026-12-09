@@ -10,6 +10,8 @@
 #include <thread>
 #include <vector>
 #include <Eigen/Geometry>
+#include <sys/stat.h>
+#include <pcl/io/pcd_io.h>
 #include "algorithms/pcd_map_manager/pcd_map_manager.h"
 
 using namespace rosiwit_slam;
@@ -398,6 +400,53 @@ TEST(PcdMapManagerTest, SetGridTransformDoesNotWaitForTheMapLock) {
     // 自检: 这一帧必须真的把地图锁占住足够久, 否则本用例说明不了任何问题
     ASSERT_GT(hold_ms, 100.0) << "addSubMap too fast (" << hold_ms << " ms): 用例失效, 加大点数";
     EXPECT_LT(wait_ms, 30.0) << "setGridTransform 等了地图锁 " << wait_ms << " ms";
+}
+
+// ---- 地图目录: 只从 mapping.map_manager.directory 读 (2026-12-09) ----
+// 原根节点 map_directory 不再读 (不做新旧位置回退)。相对路径的地图名按它拼接;
+// ROS1 的地图读写传绝对路径, 出厂配置把它置成 "/"。
+TEST(PcdMapManagerTest, MapDirectoryComesFromMapManagerDirectory) {
+    const std::string dir = "/tmp/rosiwit_test_pcd_mapdir";
+    ASSERT_EQ(system(("rm -rf '" + dir + "' && mkdir -p '" + dir + "'").c_str()), 0);
+    const std::string cfg = dir + "/cfg.yaml";
+    {
+        std::ofstream f(cfg);
+        f << "mapping:\n  map_manager:\n    directory: " << dir << "\n";
+    }
+    PcdMapManager mgr;
+    ASSERT_TRUE(mgr.init(cfg));
+    KeyFrame kf;
+    kf.cloud.reset(new CloudType());
+    kf.cloud->push_back(mkPt(1.0f, 0.0f, 0.0f));
+    kf.pose.trans = V3D::Zero();
+    ASSERT_TRUE(mgr.addSubMap(kf));
+    ASSERT_TRUE(mgr.saveMap("rel_map.pcd"));
+    struct stat st;
+    EXPECT_EQ(stat((dir + "/rel_map.pcd").c_str(), &st), 0);
+    std::remove((dir + "/rel_map.pcd").c_str());
+    std::remove(cfg.c_str());
+}
+
+TEST(PcdMapManagerTest, RootMapDirectoryIsNotRead) {
+    const std::string dir = "/tmp/rosiwit_test_pcd_mapdir_legacy";
+    ASSERT_EQ(system(("rm -rf '" + dir + "' && mkdir -p '" + dir + "'").c_str()), 0);
+    const std::string cfg = dir + "/cfg.yaml";
+    {
+        std::ofstream f(cfg);
+        f << "map_directory: " << dir << "\n";
+    }
+    // 探针: 一张确实存在于 dir 下的图。旧位置若还被读, 相对名就会按 dir 拼接而加载成功。
+    CloudType probe;
+    probe.push_back(mkPt(1.0f, 0.0f, 0.0f));
+    probe.width = 1;
+    probe.height = 1;
+    ASSERT_EQ(pcl::io::savePCDFileBinary(dir + "/legacy_probe.pcd", probe), 0);
+
+    PcdMapManager mgr;
+    ASSERT_TRUE(mgr.init(cfg));
+    EXPECT_FALSE(mgr.loadMap("legacy_probe.pcd"));
+    std::remove((dir + "/legacy_probe.pcd").c_str());
+    std::remove(cfg.c_str());
 }
 
 // catkin_add_gtest 只链 GTEST_LIBRARIES (不含 gtest_main)

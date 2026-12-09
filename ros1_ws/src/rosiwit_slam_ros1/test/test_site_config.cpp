@@ -418,8 +418,8 @@ TEST(SiteConfig, EffectiveFileReadsExactlyLikeFactoryPlusSite) {
     const std::string site = dir + "/config.json";
     writeFile(site,
         "{\n"
-        "  \"t_il\": [0.1, 0.2, 0.3],\n"                                      // 数组 (出厂 [0, 0, 0])
-        "  \"global\": { \"input\": { \"acc_scale\": 9 } },\n"                  // 整数 (出厂 1.0)
+        "  \"global\": { \"extrinsics\": { \"imu_lidar_translation\": [0.1, 0.2, 0.3] }, "
+        "  \"input\": { \"acc_scale\": 9 } },\n"                  // 整数 (出厂 1.0)
         "  \"localization\": {\n"
         "    \"matcher\": { \"inlier_dist\": 0.4 },\n"                          // 双精度 (出厂 0.3)
         "    \"corridor\": { \"enabled\": false },\n"                           // 布尔 (出厂 true)
@@ -430,8 +430,8 @@ TEST(SiteConfig, EffectiveFileReadsExactlyLikeFactoryPlusSite) {
     ASSERT_DOUBLE_EQ(fac["localization"]["matcher"]["inlier_dist"].as<double>(), 0.3);
     ASSERT_TRUE(fac["localization"]["corridor"]["enabled"].as<bool>());
     ASSERT_EQ(fac["localization"]["elevator"]["mode"].as<std::string>(), "amcl");
-    ASSERT_EQ(fac["t_il"].size(), 3u);                         // 出厂 [0.0, 0.0, 0.0], 与覆盖 [0.1, 0.2, 0.3] 不同
-    ASSERT_DOUBLE_EQ(fac["t_il"][2].as<double>(), 0.0);
+    ASSERT_EQ(fac["global"]["extrinsics"]["imu_lidar_translation"].size(), 3u);                         // 出厂 [0.0, 0.0, 0.0], 与覆盖 [0.1, 0.2, 0.3] 不同
+    ASSERT_DOUBLE_EQ(fac["global"]["extrinsics"]["imu_lidar_translation"][2].as<double>(), 0.0);
 
     YAML::Node merged;
     SiteConfigReport report;
@@ -445,7 +445,7 @@ TEST(SiteConfig, EffectiveFileReadsExactlyLikeFactoryPlusSite) {
     ASSERT_TRUE(writeConfigYaml(merged, out, error)) << error;
 
     YAML::Node expected = fac;                                  // 出厂默认 + 同样的 5 个覆盖
-    expected["t_il"] = YAML::Load("[0.1, 0.2, 0.3]");
+    expected["global"]["extrinsics"]["imu_lidar_translation"] = YAML::Load("[0.1, 0.2, 0.3]");
     expected["global"]["input"]["acc_scale"] = 9;
     expected["localization"]["matcher"]["inlier_dist"] = 0.4;
     expected["localization"]["corridor"]["enabled"] = false;

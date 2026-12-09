@@ -107,15 +107,18 @@ bool parseFastLivo2Config(const std::string& yaml_path, FastLivo2Config& out, st
         if (ext["camera_lidar_t"]) readVector3(ext["camera_lidar_t"], cfg.cam_lidar_trans);
         else if (ext["Pcl"]) readVector3(ext["Pcl"], cfg.cam_lidar_trans);
     }
-    if (root["r_il"]) {
-        if (!readMatrix3(root["r_il"], cfg.lidar_imu_rot)) {
-            err = "root r_il must be a 9-element sequence";
+    // 雷达->IMU 外参的标准位置 global.extrinsics (2026-12-09; 与建图前端、定位管线同一处配置),
+    // 覆盖上面的 mapping.extrin_calib; 旧位置 (根节点 r_il/t_il) 不再读。
+    const YAML::Node gext = root["global"]["extrinsics"];
+    if (gext && gext["imu_lidar_rotation"]) {
+        if (!readMatrix3(gext["imu_lidar_rotation"], cfg.lidar_imu_rot)) {
+            err = "global.extrinsics.imu_lidar_rotation must be a 9-element sequence";
             return false;
         }
     }
-    if (root["t_il"]) {
-        if (!readVector3(root["t_il"], cfg.lidar_imu_trans)) {
-            err = "root t_il must be a 3-element sequence";
+    if (gext && gext["imu_lidar_translation"]) {
+        if (!readVector3(gext["imu_lidar_translation"], cfg.lidar_imu_trans)) {
+            err = "global.extrinsics.imu_lidar_translation must be a 3-element sequence";
             return false;
         }
     }

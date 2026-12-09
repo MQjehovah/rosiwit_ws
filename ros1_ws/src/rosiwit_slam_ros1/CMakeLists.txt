@@ -178,6 +178,12 @@ if(CATKIN_ENABLE_TESTING)
         target_link_libraries(test_mapping_sanity rosiwit_slam_ros1_lib)
     endif()
 
+    # 2026-12-09: 安装外参 / 地图目录只从标准位置读 (global.extrinsics / mapping.map_manager.directory)
+    catkin_add_gtest(test_extrinsic_config_location ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_extrinsic_config_location.cpp)
+    if(TARGET test_extrinsic_config_location)
+        target_link_libraries(test_extrinsic_config_location rosiwit_slam_ros1_lib)
+    endif()
+
     # /slam/debug/state 的 JSON 写入器 (纯计算)
     catkin_add_gtest(test_debug_json ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_debug_json.cpp)
     if(TARGET test_debug_json)
