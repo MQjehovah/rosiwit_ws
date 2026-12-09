@@ -132,6 +132,10 @@ path_avoidance: true
 avoid_max_offset: 0.70
 avoid_trigger_dist: 1.50
 avoid_rate: 0.35
+# 横向偏移无解 (0.7m 内左右都过不去) 时的兜底: 全局 A* 沿原路径往后
+# 找重入点 (障碍远端之后第一个可达点), 拼接 "A* 绕行段 + 原路径剩余段"
+# 后继续交给 RPP. 冷却 1.5s, 后台线程执行, 不阻塞控制环.
+avoid_replan_enabled: true
 
 # 规划安全距离 (m)
 # 注意: robot_radius 只是**栅格 A* / 无轮廓时的圆模型兜底**, 不是车体几何:

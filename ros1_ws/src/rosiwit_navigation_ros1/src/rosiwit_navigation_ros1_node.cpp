@@ -54,6 +54,7 @@
 #include <boost/bind.hpp>
 
 #include "rosiwit_navigation/nav_core/navigation_factory.hpp"
+#include "rosiwit_navigation/nav_core/rpp_controller.hpp"
 #include "rosiwit_navigation/nav_core/types.hpp"
 #include "rosiwit_navigation/nav_core/safety_monitor.hpp"
 #include "rosiwit_navigation/nav_core/velocity_shaper.hpp"
@@ -879,6 +880,31 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
       ROS_WARN("[rosiwit_navigation_ros1] DWA 关闭 footprint (dwa_use_footprint=false), "
                "回退为圆形膨胀: 车角不受保护");
     }
+    // 避障兜底 A*: 仅在 RPP 横向偏移无解时使用, 全局地图上沿原路径找重入点.
+    avoid_replan_enabled_ = pnh_.param<bool>("avoid_replan_enabled", true);
+    if (avoid_replan_enabled_) {
+      avoid_replanner_ = nav_core::NavigationFactory::createPlanner("astar");
+    }
+    if (avoid_replanner_) {
+      core::PlannerConfig acfg;
+      acfg.name = "astar";
+      acfg.resolution = 0.05;
+      acfg.max_iterations = planner_max_iterations_;
+      acfg.timeout = std::min(0.15, planner_timeout_);
+      acfg.allow_reverse = false;
+      acfg.heuristic_weight = planner_heuristic_weight_;
+      acfg.goal_tolerance = 0.15;
+      acfg.start_relax_radius = planning_start_relax_radius_;
+      avoid_replanner_->initialize(acfg);
+      avoid_replanner_->setInflationRadius(inflation_radius_);
+      avoid_replanner_->setRobotRadius(robot_radius_);
+      avoid_replanner_->setInscribedRadius(robot_radius_);
+      avoid_replanner_->setCostScalingFactor(inflation_cost_scaling_factor_);
+      if (avoid_replanner_->supportsFootprint() && !planner_footprint_.empty()) {
+        avoid_replanner_->setRobotFootprint(planner_footprint_);
+      }
+    }
+
     // 覆盖模式单独一个控制器: 覆盖路径是长直线/行段, pure_pursuit 比
     // MPPI 更稳; 正常导航仍用 controller_name 指定的 MPPI.
     const std::string cov_ctrl = coverage_controller_name_.empty() ?
@@ -1344,6 +1370,9 @@ public:
     }
     if (recovery_plan_future_.valid()) {
       try { (void)recovery_plan_future_.get(); } catch (...) {}
+    }
+    if (avoid_plan_future_.valid()) {
+      try { (void)avoid_plan_future_.get(); } catch (...) {}
     }
     // graveyard 里的 future 由 deque 析构等待 (std::async 语义), 这里先显式取一遍
     for (auto & f : recovery_plan_graveyard_) {
@@ -2587,6 +2616,7 @@ private:
     // 换路径必须同时刷新 ROS 与 core 两份 (见 2026-11-03 20:34:45 的旧路径坑).
     current_path_ = ros_path;
     current_core_path_ = core_path;
+    ++path_seq_;   // 作废在途的避障重规划结果
     motion_metrics_.setPath(current_core_path_);
 
     // 反馈里的段号: 当前正在跑的段 (多段时逐段 +1).
@@ -4293,6 +4323,19 @@ private:
         if (gx >= 0 && gx < lw && gy >= 0 && gy < lw) raw[gy * lw + gx] = 0;
       }
 
+    // 给"RPP 无解 -> 全局 A* 找重入点"用的实时障碍快照: 只有这个窗口内的
+    // scan/track/voxel 是已知的, 全局地图其余部分仍用 planner_costmap_.
+    {
+      std::lock_guard<std::mutex> map_lk(map_mu_);
+      live_grid_.info.width = local_costmap.info.width;
+      live_grid_.info.height = local_costmap.info.height;
+      live_grid_.info.resolution = local_costmap.info.resolution;
+      live_grid_.info.origin.position.x = local_costmap.info.origin.position.x;
+      live_grid_.info.origin.position.y = local_costmap.info.origin.position.y;
+      live_grid_.data = raw;
+      live_grid_stamp_ = ros::Time::now();
+    }
+
     const int l_inflate = std::max(
       static_cast<int>(std::ceil(inflation_radius_ / res)),
       std::max(1, static_cast<int>(std::ceil(robot_radius_ / res))) + 1);
@@ -5819,6 +5862,306 @@ private:
     if (!out.poses.empty()) { path_pub_.publish(out); }
   }
 
+  // 后台 "RPP 无解 -> 全局 A* 找重入点" 的结果.
+  struct AvoidPlanResult {
+    uint64_t seq = 0;      // 发起时的 path_seq_, 回来时校验路径有没有换过
+    bool ok = false;
+    core::Path stitched;   // A* 绕行段 + 原路径重入点之后的部分
+    size_t rejoin = 0;
+    double rejoin_x = 0.0;
+    double rejoin_y = 0.0;
+    double start_x = 0.0;
+    double start_y = 0.0;
+    size_t detour_pts = 0;
+    size_t tries = 0;
+  };
+
+  // 把局部实时障碍 (scan/track/voxel) 盖到全局规划地图上: 全局 A* 必须看得见
+  // 人/车, 否则会规划一条"穿过动态障碍"的绕行段. 只写 cm.data, 不动
+  // cm.grid->data (grid 是 planner_costmap_ 共享的, 改了会污染全局地图).
+  static void mergeLiveObstacles(core::Costmap & cm, const core::CostmapGrid & live)
+  {
+    if (!cm.grid || live.data.empty()) { return; }
+    const size_t gw_sz = static_cast<size_t>(cm.grid->info.width);
+    const size_t gh_sz = static_cast<size_t>(cm.grid->info.height);
+    if (gw_sz == 0 || gh_sz == 0 || cm.data.size() != gw_sz * gh_sz) { return; }
+    const double gres = cm.grid->info.resolution;
+    const double gox = cm.grid->info.origin.position.x;
+    const double goy = cm.grid->info.origin.position.y;
+    const double lres = live.info.resolution;
+    const double lox = live.info.origin.position.x;
+    const double loy = live.info.origin.position.y;
+    const int gw = static_cast<int>(gw_sz);
+    const int gh = static_cast<int>(gh_sz);
+    const int lw = static_cast<int>(live.info.width);
+    const int lh = static_cast<int>(live.info.height);
+    if (gres <= 1e-6 || lres <= 1e-6 || lw <= 0 || lh <= 0) { return; }
+    for (int y = 0; y < lh; ++y) {
+      const double wy = loy + (y + 0.5) * lres;
+      const int gy = static_cast<int>(std::floor((wy - goy) / gres));
+      if (gy < 0 || gy >= gh) { continue; }
+      for (int x = 0; x < lw; ++x) {
+        const int8_t c = live.data[static_cast<size_t>(y) * lw + x];
+        if (c <= 0) { continue; }
+        const double wx = lox + (x + 0.5) * lres;
+        const int gx = static_cast<int>(std::floor((wx - gox) / gres));
+        if (gx < 0 || gx >= gw) { continue; }
+        int8_t & dst = cm.data[static_cast<size_t>(gy) * gw + gx];
+        if (c > dst) { dst = c; }
+      }
+    }
+  }
+
+  // 重入点 footprint 是否可放: 直接读合并后的 cm.data (含局部实时障碍).
+  // 不能用 footprintCost(*cm.grid, ...) — grid->data 是共享的全局图, 没盖实时层.
+  static bool footprintFree(const core::Costmap & cm, const core::Pose2D & pose,
+                            const std::vector<std::pair<double, double>> & samples)
+  {
+    if (!cm.grid || cm.data.empty()) { return true; }
+    const auto & info = cm.grid->info;
+    const double res = info.resolution;
+    const double ox = info.origin.position.x;
+    const double oy = info.origin.position.y;
+    const int w = static_cast<int>(info.width);
+    const int h = static_cast<int>(info.height);
+    if (res <= 1e-6 || w <= 0 || h <= 0) { return true; }
+    const auto costAt = [&](double x, double y) -> int {
+      const int gx = static_cast<int>(std::floor((x - ox) / res));
+      const int gy = static_cast<int>(std::floor((y - oy) / res));
+      if (gx < 0 || gy < 0 || gx >= w || gy >= h) { return 100; }
+      const int v = cm.data[static_cast<size_t>(gy) * w + gx];
+      return v < 0 ? 100 : v;
+    };
+    if (samples.empty()) { return costAt(pose.x, pose.y) < 100; }
+    const double c = std::cos(pose.theta);
+    const double s = std::sin(pose.theta);
+    for (const auto & sample : samples) {
+      const double wx = pose.x + c * sample.first - s * sample.second;
+      const double wy = pose.y + s * sample.first + c * sample.second;
+      if (costAt(wx, wy) >= 100) { return false; }
+    }
+    return true;
+  }
+
+  // 沿路径从 start_idx 向前 (max_dist 内), 找出最后一个 footprint 压到障碍的
+  // 路径点索引. 重入点必须在这之后: 否则 A* 会轻松到达"障碍前"的点, 拼回原
+  // 路径后下一拍又被同一个障碍挡住, 形成反复重规划.
+  // 返回 -1 表示窗口内没有阻塞.
+  static int lastBlockedIndex(const core::Costmap & cm, const core::Path & path,
+                              size_t start_idx,
+                              const std::vector<std::pair<double, double>> & fp_samples,
+                              double max_dist)
+  {
+    if (!cm.grid || path.points.size() < 2 || fp_samples.empty()) { return -1; }
+    const size_t n = path.points.size();
+    const size_t s0 = std::min(start_idx, n - 1);
+    int last = -1;
+    double acc = 0.0;
+    for (size_t i = s0; i < n; ++i) {
+      if (i > s0) {
+        acc += std::hypot(path.points[i].pose.x - path.points[i - 1].pose.x,
+                          path.points[i].pose.y - path.points[i - 1].pose.y);
+      }
+      if (acc > max_dist) { break; }
+      if (!footprintFree(cm, path.points[i].pose, fp_samples)) {
+        last = static_cast<int>(i);
+      }
+    }
+    return last;
+  }
+
+  // 后台线程: 从 first_idx 沿原路径往后 (s 增大方向) 找第一个
+  // "重入点 footprint 可放 + 全局 A* 可达" 的点, 拼成新路径.
+  AvoidPlanResult planAvoidRejoin(const core::Costmap & costmap,
+                                  const core::Pose2D & start_pose,
+                                  const core::Path & path_snapshot,
+                                  const std::vector<std::pair<double, double>> & fp_samples,
+                                  size_t first_idx, uint64_t seq)
+  {
+    AvoidPlanResult out;
+    out.seq = seq;
+    out.start_x = start_pose.x;
+    out.start_y = start_pose.y;
+    if (!avoid_replanner_) { return out; }
+    avoid_replanner_->setCostmap(costmap);
+
+    const size_t n = path_snapshot.points.size();
+    if (n < 2) { return out; }
+    size_t k = std::min(first_idx, n - 1);
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto budget = std::chrono::milliseconds(600);
+    while (k < n) {
+      if (std::chrono::steady_clock::now() - t0 > budget) { break; }
+      ++out.tries;
+      const core::Pose2D goal = path_snapshot.points[k].pose;
+      bool goal_free = true;
+      if (!fp_samples.empty()) {
+        goal_free = footprintFree(costmap, goal, fp_samples);
+      }
+      if (goal_free) {
+        const auto result = avoid_replanner_->plan(start_pose, goal);
+        if (result.is_ok() && result.value().points.size() >= 2) {
+          out.ok = true;
+          out.rejoin = k;
+          out.rejoin_x = goal.x;
+          out.rejoin_y = goal.y;
+          out.detour_pts = result.value().points.size();
+          out.stitched = result.value();
+          out.stitched.points.reserve(out.stitched.points.size() + (n - k));
+          for (size_t q = k; q < n; ++q) {
+            const core::Pose2D & p = path_snapshot.points[q].pose;
+            if (!out.stitched.points.empty()) {
+              const core::Pose2D & last = out.stitched.points.back().pose;
+              if (std::hypot(p.x - last.x, p.y - last.y) < 1e-3) { continue; }
+            }
+            out.stitched.points.push_back(path_snapshot.points[q]);
+          }
+          return out;
+        }
+      }
+      // 下一个候选: 至少 0.6m
+      double step = 0.0;
+      while (k + 1 < n && step < 0.6) {
+        step += std::hypot(path_snapshot.points[k + 1].pose.x -
+                             path_snapshot.points[k].pose.x,
+                           path_snapshot.points[k + 1].pose.y -
+                             path_snapshot.points[k].pose.y);
+        ++k;
+      }
+      if (step < 1e-6) { ++k; }
+    }
+    return out;
+  }
+
+  // RPP 横向偏移无解时, 发起一次后台 "全局 A* + 原路径重入点" 搜索.
+  // 控制环里绝不能同步跑 A*: 单次 plan() 几十~上百 ms, 会拖死 cmd_vel 和看门狗.
+  void tryAvoidReplan()
+  {
+    if (avoid_planning_) { return; }
+    if (!task_active_ || coverage_active_ || planning_active_ ||
+        recovery_stage_ != RecoveryStage::NONE) {
+      return;
+    }
+    if (action_task_.kind() != core::ActionKind::FOLLOW_PATH) { return; }
+    if (current_core_path_.points.size() < 3 || !avoid_replanner_) { return; }
+    const ros::Time now = ros::Time::now();
+    if (!last_avoid_replan_.isZero() && (now - last_avoid_replan_).toSec() < 1.5) {
+      return;
+    }
+    size_t tracking = 0;
+    {
+      std::lock_guard<std::mutex> cl(controller_mu_);
+      auto * rpp = dynamic_cast<controllers::RppController *>(controller_strategy_.get());
+      if (!rpp || !rpp->avoidNoSolution()) { return; }
+      tracking = rpp->getCurrentWaypointIndex();
+    }
+
+    core::Costmap cm;
+    {
+      std::lock_guard<std::mutex> map_lk(map_mu_);
+      if (planner_costmap_.data.empty()) { return; }
+      cm = planner_costmap_;
+      // 实时层过期 (TF/scan 断) 就不合并, 只用全局图, 避免按旧障碍规划.
+      const bool live_fresh = !live_grid_stamp_.isZero() &&
+        (now - live_grid_stamp_).toSec() <= 0.5;
+      if (live_fresh) { mergeLiveObstacles(cm, live_grid_); }
+    }
+    if (cm.data.empty() || !cm.grid) { return; }
+
+    const core::Path path_snapshot = current_core_path_;
+    const core::Pose2D start_pose = toCorePose(current_pose_);
+    const uint64_t seq = path_seq_;
+    const size_t n = path_snapshot.points.size();
+
+    // 起点候选: 先沿原路径找出"最后一个被挡点", 重入点从它之后开始
+    // (障碍远端); 找不到阻塞时退回"车体最近点 + 1.2m".
+    size_t nearest = 0;
+    double best = std::numeric_limits<double>::max();
+    for (size_t j = 0; j < n; ++j) {
+      const double d = std::hypot(path_snapshot.points[j].pose.x - start_pose.x,
+                                  path_snapshot.points[j].pose.y - start_pose.y);
+      if (d < best) { best = d; nearest = j; }
+    }
+    const std::vector<std::pair<double, double>> fp_samples =
+      configured_footprint_.empty() ? std::vector<std::pair<double, double>>()
+      : core::sampleFootprint(configured_footprint_,
+                              std::max(0.02, footprint_sample_spacing_));
+
+    size_t first = std::max(nearest, tracking);
+    const int blocked_end = lastBlockedIndex(cm, path_snapshot, first,
+                                             fp_samples, 6.0);
+    if (blocked_end >= 0) {
+      first = std::min(static_cast<size_t>(blocked_end + 1), n - 1);
+    } else {
+      double acc = 0.0;
+      while (first + 1 < n && acc < 1.2) {
+        acc += std::hypot(path_snapshot.points[first + 1].pose.x -
+                            path_snapshot.points[first].pose.x,
+                          path_snapshot.points[first + 1].pose.y -
+                            path_snapshot.points[first].pose.y);
+        ++first;
+      }
+    }
+
+    avoid_planning_ = true;
+    last_avoid_replan_ = now;
+    ROS_INFO("[avoid] path blocked before idx %zu, searching A* rejoin from idx %zu",
+             std::max(nearest, tracking), first);
+    try {
+      avoid_plan_future_ = std::async(std::launch::async,
+        [this, cm, start_pose, path_snapshot, fp_samples, first, seq]() {
+          return planAvoidRejoin(cm, start_pose, path_snapshot, fp_samples, first, seq);
+        });
+    } catch (const std::exception & e) {
+      avoid_planning_ = false;
+      ROS_WARN("[avoid] failed to start replan thread: %s", e.what());
+    }
+  }
+
+  // 控制环: 后台 A* 回来就应用; 路径换过/车已经走远就丢弃.
+  void pollAvoidReplan()
+  {
+    if (!avoid_planning_ || !avoid_plan_future_.valid()) { return; }
+    if (avoid_plan_future_.wait_for(std::chrono::seconds(0)) !=
+        std::future_status::ready) {
+      return;
+    }
+    AvoidPlanResult r;
+    try {
+      r = avoid_plan_future_.get();
+    } catch (const std::exception & e) {
+      avoid_planning_ = false;
+      ROS_WARN("[avoid] replan exception: %s", e.what());
+      return;
+    } catch (...) {
+      avoid_planning_ = false;
+      ROS_WARN("[avoid] replan exception");
+      return;
+    }
+    avoid_planning_ = false;
+    if (!r.ok) {
+      ROS_WARN_THROTTLE(2.0, "[avoid] A* 未找到可达重入点 (%zu 个候选)", r.tries);
+      return;
+    }
+    if (r.seq != path_seq_ || !task_active_ ||
+        action_task_.kind() != core::ActionKind::FOLLOW_PATH) {
+      ROS_INFO("[avoid] 丢弃已过期的 A* 重入结果 (路径已更换)");
+      return;
+    }
+    const core::Pose2D cp = toCorePose(current_pose_);
+    if (std::hypot(cp.x - r.start_x, cp.y - r.start_y) > 1.0) {
+      ROS_INFO("[avoid] 丢弃 A* 重入结果 (车已移动 %.2fm)",
+               std::hypot(cp.x - r.start_x, cp.y - r.start_y));
+      return;
+    }
+    if (r.stitched.points.size() < 2) { return; }
+    const bool is_last = follow_segments_.empty() ||
+      follow_segment_index_ + 1 >= follow_segments_.size();
+    ROS_WARN("[avoid] RPP 无解 -> A* 绕行后重入 idx %zu (%.2f,%.2f), 绕行 %zu 点",
+             r.rejoin, r.rejoin_x, r.rejoin_y, r.detour_pts);
+    beginFollowPath(r.stitched, is_last, false);
+  }
+
   void controlLoop(const ros::TimerEvent &)
   {
     std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
@@ -5873,6 +6216,8 @@ private:
     }
 
     updateMotionWatch(ros::Time::now());
+    pollAvoidReplan();         // 后台 A* 回来自动应用
+    tryAvoidReplan();          // RPP 横向偏移无解 -> 全局 A* 找重入点
     publishLocalPathSlice();   // 每个控制周期都刷新局部路径切片
     // 定位丢失: /lio_odom 会继续发最后有效位姿, 冻结位姿继续走等于盲开.
     if (slamHealthLost()) {
@@ -6832,6 +7177,17 @@ private:
   // 规划在 std::async 线程里跑; 这两个必须 shared_ptr + 按值捕获,
   // 否则换 profile 时 unique_ptr 析构会把正在执行的 planner 拆掉 (UAF)。
   std::shared_ptr<core::IPlannerStrategy> async_planner_;
+
+  // RPP 横向偏移无解时的兜底: 在全局地图上沿原路径往后找重入点.
+  // A*/拼接放后台线程, 控制环只发起和 poll, 不阻塞 cmd_vel 发布.
+  std::shared_ptr<core::IPlannerStrategy> avoid_replanner_;
+  bool avoid_replan_enabled_ = true;
+  std::future<AvoidPlanResult> avoid_plan_future_;
+  bool avoid_planning_ = false;
+  ros::Time last_avoid_replan_;
+  uint64_t path_seq_ = 0;              // 每换一次跟踪路径 +1
+  core::CostmapGrid live_grid_;        // 局部实时障碍 (scan/track/voxel), map_mu_ 保护
+  ros::Time live_grid_stamp_;
   // 窄通道回落: hybrid A* 超时/失败时用栅格 A* (见 launchPlan)
   std::shared_ptr<core::IPlannerStrategy> fallback_planner_;
   std::future<core::Result<core::Path>> async_plan_future_;
