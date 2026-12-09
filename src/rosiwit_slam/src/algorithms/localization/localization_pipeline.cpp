@@ -6048,7 +6048,7 @@ std::string LocalizationPipeline::debugStatsJson() {
     w.boolean("dynamic_removal", m_dynamic_removal_cfg.enabled);
     w.boolean("elevator_active", m_elevator_active.load());
     w.boolean("elevator_lock", m_elevator_lock.load());
-    w.number("elevator_z", m_elevator_z.load());
+    w.num("elevator_z", m_elevator_z.load(), 3);
     w.str("pose_fusion", m_fusion_name);
     w.str("relocalizer", m_relocalizer_name);
     w.boolean("absolute", m_abs_cfg.enabled);
