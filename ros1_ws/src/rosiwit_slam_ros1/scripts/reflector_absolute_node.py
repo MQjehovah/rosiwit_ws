@@ -97,6 +97,7 @@ class ReflectorNode(object):
         self.output_yaml = p.get('output_yaml', '~/.ros/reflector_calib.yaml')
         self.clusters = []          # [{sx,sy,sxx,syy,n}]
         self._last_report = 0.0
+        self._last_det = 0.0
 
         self.pose = None            # (x, y, yaw, stamp)
         self.pub = rospy.Publisher(self.absolute_topic, PoseWithCovarianceStamped, queue_size=2)
@@ -113,7 +114,97 @@ class ReflectorNode(object):
         self.pose = (msg.pose.position.x, msg.pose.position.y, yaw_of(q), msg.header.stamp.to_sec())
 
     def detect(self, msg):
-        """强度阈值 + 3D 邻接聚类 -> lidar 系质心列表"""
+        """强度阈值 + 3D 邻接聚类 -> lidar 系质心列表 (numpy + 网格并查集)"""
+        try:
+            import numpy as np
+            np.seterr(invalid='ignore')
+        except Exception:
+            return self._detect_py(msg)
+        fields = getattr(msg, 'fields', None)
+        if fields is None:
+            return self._detect_py(msg)
+        fields = dict((f.name, f) for f in fields)
+        for k in ('x', 'y', 'z', 'intensity'):
+            if k not in fields:
+                return []
+        try:
+            step = int(msg.point_step)
+            n = int(msg.width) * int(msg.height)
+        except AttributeError:
+            return self._detect_py(msg)
+        if step <= 0 or n <= 0:
+            return []
+        try:
+            dt = np.dtype({
+                'names': ['x', 'y', 'z', 'i'],
+                'formats': ['<f4', '<f4', '<f4', '<f4'],
+                'offsets': [fields['x'].offset, fields['y'].offset,
+                            fields['z'].offset, fields['intensity'].offset],
+                'itemsize': step,
+            })
+            arr = np.frombuffer(msg.data, dtype=dt, count=min(n, len(msg.data) // step))
+        except Exception as e:
+            rospy.logwarn_throttle(5.0, '[reflector] numpy parse: %s', e)
+            return self._detect_py(msg)
+        x = arr['x'].astype(np.float64)
+        y = arr['y'].astype(np.float64)
+        z = arr['z'].astype(np.float64)
+        it = arr['i'].astype(np.float64)
+        r2 = x * x + y * y + z * z
+        m = np.isfinite(x) & np.isfinite(y) & np.isfinite(z) & (it >= self.intensity_min)
+        if self.min_range > 0:
+            m &= r2 >= self.min_range * self.min_range
+        pts = np.column_stack((x[m], y[m], z[m]))
+        nn = pts.shape[0]
+        if nn < self.min_pts:
+            return []
+        link = self.link_dist
+        keys = np.floor(pts / link).astype(np.int64)
+        cells = {}
+        for i in range(nn):
+            k = (keys[i, 0], keys[i, 1], keys[i, 2])
+            cells.setdefault(k, []).append(i)
+        parent = list(range(nn))
+
+        def find(a):
+            while parent[a] != a:
+                parent[a] = parent[parent[a]]
+                a = parent[a]
+            return a
+
+        l2 = link * link
+        for (kx, ky, kz), ids in cells.items():
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for dz in (-1, 0, 1):
+                        other = cells.get((kx + dx, ky + dy, kz + dz))
+                        if not other or other is ids:
+                            continue
+                        if (dx, dy, dz) <= (0, 0, 0):
+                            continue
+                        for i in ids:
+                            pi = pts[i]
+                            for j in other:
+                                pj = pts[j]
+                                ddx = pi[0] - pj[0]
+                                ddy = pi[1] - pj[1]
+                                ddz = pi[2] - pj[2]
+                                if ddx * ddx + ddy * ddy + ddz * ddz <= l2:
+                                    ri, rj = find(i), find(j)
+                                    if ri != rj:
+                                        parent[ri] = rj
+        groups = {}
+        for i in range(nn):
+            groups.setdefault(find(i), []).append(i)
+        out = []
+        for ids in groups.values():
+            if len(ids) < self.min_pts or len(ids) > self.max_pts:
+                continue
+            out.append(tuple(pts[ids].mean(axis=0)))
+        return out
+
+    def _detect_py(self, msg):
+        """原 Python 版（numpy 不可用时回退）"""
         pts = []
         r2_min = self.min_range * self.min_range
         try:
@@ -252,6 +343,10 @@ class ReflectorNode(object):
         if msg.header.stamp.to_sec() - self.pose[3] > self.pose_timeout:
             rospy.logwarn_throttle(5.0, '[reflector] pose stale, skip')
             return
+        t = msg.header.stamp.to_sec()
+        if t - self._last_det < 0.18:      # 5 Hz 足够, 省 CPU
+            return
+        self._last_det = t
         det = self.detect(msg)
         if not det:
             return
