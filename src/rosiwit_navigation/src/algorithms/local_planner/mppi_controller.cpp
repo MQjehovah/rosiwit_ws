@@ -95,8 +95,10 @@ bool MppiController::initialize(const core::ControllerConfig& config) {
   samples_ = std::max(8, config.mppi_samples);
   dt_ = config.mppi_dt > 1e-4 ? config.mppi_dt : 0.1;
   lambda_ = std::max(1e-6, config.mppi_lambda);
-  sigma_v_ = std::max(0.0, config.mppi_sigma_v);
-  sigma_w_ = std::max(0.0, config.mppi_sigma_w);
+  // std::normal_distribution 要求 sigma > 0: 配 0 在打开 _GLIBCXX_ASSERTIONS 的
+  // 构建里会直接 abort.
+  sigma_v_ = std::max(1e-6, config.mppi_sigma_v);
+  sigma_w_ = std::max(1e-6, config.mppi_sigma_w);
   path_weight_ = std::max(0.0, config.mppi_path_weight);
   heading_weight_ = std::max(0.0, config.mppi_heading_weight);
   obstacle_weight_ = std::max(0.0, config.mppi_obstacle_weight);
@@ -111,10 +113,12 @@ bool MppiController::initialize(const core::ControllerConfig& config) {
   sample_w_.assign(KH, 0.0);
   sample_cost_.assign(samples_, 0.0);
   sample_turn_.assign(samples_, 0.0);
+  sample_len_.assign(samples_, 0);
   nominal_.assign(static_cast<size_t>(horizon_), Control{});
   resid_w_.assign(static_cast<size_t>(horizon_), 0.0);
   ref_v_.assign(static_cast<size_t>(horizon_), 0.0);
   ref_w_.assign(static_cast<size_t>(horizon_), 0.0);
+  ref_clear_.assign(static_cast<size_t>(horizon_), 10.0);
   warm_ = false;
   has_last_pose_ = false;
   has_progress_pose_ = false;
@@ -151,8 +155,10 @@ double MppiController::curvatureAt(size_t i) const {
   const double ab = std::hypot(pb.x - pa.x, pb.y - pa.y);
   const double bc = std::hypot(pc.x - pb.x, pc.y - pb.y);
   const double ca = std::hypot(pc.x - pa.x, pc.y - pa.y);
-  const double area2 = std::fabs((pb.x - pa.x) * (pc.y - pa.y) - (pc.x - pa.x) * (pb.y - pa.y));
-  if (ab < 1e-6 || bc < 1e-6 || ca < 1e-6 || area2 < 1e-9) return 0.0;
+  // 有向面积 (叉积): 左转为正. 以前取了 fabs, 曲率恒为正 —— 没有速度剖面时
+  // 角速度前馈只往左打 (实测右转 90 度横向误差 0.318m, 左转 0.064m).
+  const double area2 = (pb.x - pa.x) * (pc.y - pa.y) - (pc.x - pa.x) * (pb.y - pa.y);
+  if (ab < 1e-6 || bc < 1e-6 || ca < 1e-6 || std::fabs(area2) < 1e-9) return 0.0;
   return 2.0 * area2 / (ab * bc * ca);
 }
 
@@ -190,9 +196,19 @@ void MppiController::setPath(const core::Path& path) {
   const core::Path path_in = resamplePath(path, cfg_.path_resample_step);
   const core::Pose2D last_pose = last_pose_;
   const bool have_pose = has_last_pose_;
+  const size_t old_idx = idx_;
   bool same_goal = false;
+  bool same_path = false;
   if (!path_.points.empty() && !path_in.points.empty()) {
     same_goal = path_.points.back().pose.distanceTo(path_in.points.back().pose) < 0.30;
+    // 同一条路径被原样重新下发 (节点在原地旋转之后会 setPath(current_core_path_)
+    // 重新播种): 逐点相同、且车就在 idx 附近, 就保留进度, 不要把 idx 拉回路径
+    // 前段. 车不在 idx 附近 = 同一条路径重新跑一遍, 不能沿用上一次的进度.
+    same_path = same_goal && have_pose && path_.points.size() == path_in.points.size() &&
+      old_idx < path_in.points.size() &&
+      path_.points.front().pose.distanceTo(path_in.points.front().pose) < 1e-3 &&
+      path_.points[old_idx].pose.distanceTo(path_in.points[old_idx].pose) < 1e-3 &&
+      last_pose.distanceTo(path_in.points[old_idx].pose) < 1.0;
   }
   path_ = path_in;
   rebuildArcLength();
@@ -215,7 +231,9 @@ void MppiController::setPath(const core::Path& path) {
   // 越走越短, 比例不变 => idx 被一路甩到车前方几米处, 参考/进度/终点判定全部
   // 提前. 比例只在"新路径覆盖范围与旧路径相同"时才成立, 这里不再假设它.
   if (!path_.points.empty()) {
-    if (have_pose && same_goal) {
+    if (same_path) {
+      idx_ = std::min(old_idx, path_.points.size() - 1);
+    } else if (have_pose && same_goal) {
       idx_ = nearestIndexNear(path_, last_pose, std::max(3.0, 0.25 * s_.back()));
     } else {
       idx_ = 0;
@@ -256,11 +274,10 @@ void MppiController::rebuildSpeedProfile() {
   const bool have_traj = traj_.valid && tp.size() >= 2 && tp.back().s > 1e-6 &&
     s_.back() > 1e-6;
   if (!have_traj) {
-    // 没有轨迹: 横向仍用曲率前馈 (v 取上限, 倒车段取反).
+    // 没有轨迹: 横向仍用曲率前馈.
     ref_w_profile_.assign(np, 0.0);
-    const double v = reverse_mode_ ? -max_vx_ : max_vx_;
     for (size_t j = 0; j < np; ++j) {
-      ref_w_profile_[j] = std::clamp(curvatureAt(j) * v, -max_vw_, max_vw_);
+      ref_w_profile_[j] = std::clamp(curvatureAt(j) * max_vx_, -max_vw_, max_vw_);
     }
     return;
   }
@@ -275,11 +292,15 @@ void MppiController::rebuildSpeedProfile() {
       const double ds = tp[k + 1].s - tp[k].s;
       const double a = ds > 1e-9 ? std::min(1.0, std::max(0.0, (ts - tp[k].s) / ds)) : 0.0;
       ref_v_profile_[j] = tp[k].v + a * (tp[k + 1].v - tp[k].v);
-      ref_w_profile_[j] = tp[k].w + a * (tp[k + 1].w - tp[k].w);
     } else {
       ref_v_profile_[j] = tp.back().v;
-      ref_w_profile_[j] = tp.back().w;
     }
+    // 角速度前馈 = 有符号曲率 x **沿路径的速率**.
+    // 不直接用 traj.w: 节点写的是 w = v * kappa (v 带符号), 倒车段车头朝向
+    // 与切线相反、位置仍沿路径前进, 正确的是 omega = kappa * |v|, 符号不变.
+    // 用 traj.w 的话倒车弯道前馈方向反了, 车永远起不了步.
+    ref_w_profile_[j] = std::clamp(
+      curvatureAt(j) * std::fabs(ref_v_profile_[j]), -max_vw_, max_vw_);
   }
 }
 
@@ -327,9 +348,8 @@ size_t MppiController::pathWindowEnd(size_t begin, double max_dist) const {
 }
 
 double MppiController::normAngle(double a) {
-  while (a > M_PI) a -= 2.0 * M_PI;
-  while (a < -M_PI) a += 2.0 * M_PI;
-  return a;
+  // remainder 对 ±inf/NaN 立即返回 (NaN), 不会像 while 循环那样把控制线程挂死.
+  return std::remainder(a, 2.0 * M_PI);
 }
 
 core::Pose2D MppiController::integrate(
@@ -447,13 +467,20 @@ double MppiController::clearanceAt(const core::Pose2D& p, bool* collide) const {
 //              (MPPI 每拍步长 ∝ 采样能偏离标称的距离 min(sigma, a*dt);
 //               标称离最优解 0.7m/s 远时, 小步爬坡要几十拍才追上 = "起步肉".)
 //   ref_w_[t]: 角速度前馈 (路径曲率 * 速度), 取在斜坡预测到的路径点上.
-//              标称角速度 = 前馈 + 残差, 采样只需要学残差.
-double MppiController::buildReference(double base_v) {
+//   ref_clear_[t]: 参考轨迹自己的 footprint 间隙 (m), 以及 ref_blocked_:
+//              参考轨迹在时域内是否撞上障碍.
+//              窄门/窄走廊里参考路径本身就只有几厘米间隙 (能过): 如果一律按
+//              0.35m 收间隙代价, 优化器会发现"停在门前"比"穿过去"便宜
+//              (固定时域只看得到门口, 看不到穿过去之后的收益). 所以参考可
+//              通行时按**它自己的间隙**当目标; 参考被挡时才用全局 0.35m.
+double MppiController::buildReference(const core::Pose2D & pose, double base_v) {
   const size_t np = path_.points.size();
   size_t ni = std::min(idx_, np - 1);
   double s = s_[std::min(idx_, s_.size() - 1)];
   double prev = base_v;
   double travel = 0.0;
+  core::Pose2D rp = pose;
+  ref_blocked_ = false;
   for (int t = 0; t < horizon_; ++t) {
     const double vref = refSpeedAt(ni);
     double vt;
@@ -465,10 +492,36 @@ double MppiController::buildReference(double base_v) {
     vt = std::clamp(vt, reverse_mode_ ? -max_vx_ : 0.0, reverse_mode_ ? 0.0 : max_vx_);
     ref_v_[static_cast<size_t>(t)] = vt;
     ref_w_[static_cast<size_t>(t)] = refYawRateAt(ni);
-    travel += vt * dt_;
+    rp = integrate(rp, vt, ref_w_[static_cast<size_t>(t)], dt_);
+    bool collide = false;
+    const double d = clearanceAt(rp, &collide);
+    ref_clear_[static_cast<size_t>(t)] = d;
+    if (collide) { ref_blocked_ = true; }
+    // 沿路径前进的弧长恒为正: 倒车时 vt<0, 但位置仍沿路径方向走.
+    travel += std::fabs(vt) * dt_;
     prev = vt;
-    s += vt * dt_;
+    s += std::fabs(vt) * dt_;
     while (ni + 1 < np && s_[ni + 1] < s) ++ni;
+  }
+  // 时域内参考轨迹没撞, 但**路径前方 5m 内**已经压在障碍上 (0.35m 障碍在
+  // 2.4m 外时, 2s 的时域看不到它): 也算"参考路径被挡", 让避障提前启动.
+  // 窄门/窄走廊里路径本身不压障碍 (能过), 不会触发.
+  if (!ref_blocked_) {
+    const double look = std::max(5.0, max_vx_ * static_cast<double>(horizon_) * dt_ + 1.5);
+    double acc = 0.0;
+    double next_check = 0.0;
+    for (size_t i = idx_; i < np; ++i) {
+      if (i > idx_) {
+        acc += std::hypot(path_.points[i].pose.x - path_.points[i - 1].pose.x,
+                          path_.points[i].pose.y - path_.points[i - 1].pose.y);
+        if (acc < next_check) { continue; }
+      }
+      next_check = acc + 0.10;   // 每 10cm 查一次, 别把这一拍算满
+      if (acc > look) { break; }
+      bool collide = false;
+      (void)clearanceAt(path_.points[i].pose, &collide);
+      if (collide) { ref_blocked_ = true; break; }
+    }
   }
   return travel;
 }
@@ -492,14 +545,17 @@ core::VelocityCommand MppiController::computeVelocityCommand(
     idx_ = nearestIndexNear(path_, pose, std::max(3.0, 0.25 * s_.back()));
   }
 
-  // 只从当前进度附近向前搜索, 防止最近点跳到 U 型路径的另一段导致参考航向
-  // 突变. 两条约束:
-  //   1) 候选必须比当前 idx 的点更靠近车 (否则 U 型回折处会被相邻车道"吸"走,
-  //      一拍跳过整个掉头, idx 领着车追一条还没走到的车道 -> 原地打转);
-  //   2) 单拍最多前进 "实际位移 + 1.5 个点".
-  // 旧实现把搜索窗口宽度设成 moved*2+0.06 (下限 0.08m): 车速低于约 0.5m/s
-  // 时窗口 < 2 个点间距, 而 window 从 idx-2 开始 —— 永远够不到 idx 之前,
-  // 进度索引原地冻结, 终点靠泊逻辑不触发, 车从目标点上方慢慢爬过去.
+  // 只从当前进度附近向前搜索, 防止最近点跳到 U 型路径的另一段导致参考航向突变.
+  // 旧实现把搜索窗口宽度设成 moved*2+0.06 (下限 0.08m): 车速低于约 0.5m/s 时
+  // 窗口 < 2 个点间距, 而 window 从 idx-2 开始 —— 永远够不到 idx 之前, 进度
+  // 索引原地冻结, 终点靠泊逻辑不触发, 车从目标点上方慢慢爬过去.
+  // 现在固定搜 [idx-2, idx+0.5m], 按下面的顺序决定是否接受候选:
+  //   1) 候选明显 (>=0.10m) 比 idx 的点更靠近车: 车已经在 idx 前方很远
+  //      (切了急弯 / 定位跳变 / 旋转后重新播种), 直接追到候选. 窗口只有
+  //      0.5m, 一拍最多追 0.5m, 跳不过一个掉头. 只靠下面的"限额"会永远拒绝:
+  //      车在 idx 前方 >0.5m 时候选恒为窗口末端, 而限额只有 moved+1.5 个点.
+  //   2) 候选不比 "本拍位移 + 1.5 个点" 更远: 正常跟踪, 不会被相邻车道吸走.
+  //   3) 都不满足但车在动、候选不更远: 按限额往前爬, 保证不冻结.
   const double moved = has_progress_pose_ ? pose.distanceTo(last_progress_pose_) : 0.10;
   last_progress_pose_ = pose;
   has_progress_pose_ = true;
@@ -510,52 +566,27 @@ core::VelocityCommand MppiController::computeVelocityCommand(
       const double spacing = (np > 1) ? s_.back() / static_cast<double>(np - 1) : 0.05;
       const double d_idx = pose.distanceTo(path_.points[idx_].pose);
       const double d_cand = pose.distanceTo(path_.points[cand].pose);
-      // 位移足够时无条件前进 (离散化误差不该卡进度); 位移很小时只在候选
-      // 确实更近 (车在路径上、只是索引落后) 时前进.
       const bool moving = moved > 0.5 * spacing;
       const size_t max_idx = static_cast<size_t>(std::lower_bound(
         s_.begin(), s_.end(), s_[idx_] + moved + 1.5 * spacing) - s_.begin());
-      if ((moving || d_cand < d_idx - 1e-9) && cand <= std::min(max_idx, np - 1)) {
+      const size_t limit = std::min(max_idx, np - 1);
+      if (d_cand < d_idx - 0.10) {
         idx_ = cand;
+      } else if (moving || d_cand < d_idx - 1e-9) {
+        if (cand <= limit) {
+          idx_ = cand;
+        } else if (moving) {
+          idx_ = std::max(idx_, limit);
+        }
       }
     }
-  }
-
-  const double dt = dt_;
-  const double vmin = reverse_mode_ ? -max_vx_ : 0.0;
-  const double vmax = reverse_mode_ ? 0.0 : max_vx_;
-  // ---- 采样起点 = 上一拍**实际下发**的速度 ----
-  // 调用方 (节点) 传入的是上一拍最终下发的指令. 被安全层/clearance 压停后
-  // 它就是 0, 采样从静止出发; 旧实现取 max(里程计, 自己上一拍的输出),
-  // 车被压停时仍按 0.6~0.8m/s 往前推演, 全部样本撞上障碍, 输出与现实脱节.
-  const double base_v = std::clamp(vel.linear_x, vmin, vmax);
-  const double base_w = std::clamp(vel.angular_z, -max_vw_, max_vw_);
-  const double dv_win = std::max(1e-6, max_ax_ * dt);
-  const double dw_win = std::max(1e-6, max_aw_ * dt);
-
-  // ---- 终点靠泊 ----
-  // 覆盖/闭环路径的终点常常就在起点附近, 而 timed trajectory 在末点的 v=0,
-  // 前向采样很容易冲过终点后回不来. 进度到末端后直接朝终点点驶入.
-  if (idx_ + 3 >= np) {
-    const double rem = pose.distanceTo(goal);
-    if (rem < std::max(goal_tol_, 0.10)) return {0.0, 0.0, 0.0};
-    const double sgn = reverse_mode_ ? -1.0 : 1.0;
-    const double vg = sgn * std::clamp(0.8 * rem, 0.06, 0.30);
-    const double alpha = normAngle(std::atan2(goal.y - pose.y, goal.x - pose.x) - pose.theta);
-    const double wg = std::clamp(2.0 * vg * std::sin(alpha) / std::max(0.15, rem),
-                                 -max_vw_, max_vw_);
-    const double vg_lim = std::clamp(vg, base_v - dv_win, base_v + dv_win);
-    const double wg_lim = std::clamp(wg, base_w - dw_win, base_w + dw_win);
-    last_output_v_ = vg_lim;
-    last_output_w_ = wg_lim;
-    warm_ = false;
-    return {vg_lim, 0.0, wg_lim};
   }
 
   // A Hybrid A* path may contain both forward and reverse segments.  Select
   // the direction of the upcoming segment rather than treating the whole path
   // as reverse just because one later segment is reverse.
   // 近端 2 点 + 迟滞: 以前看后 6 点, 跨过前进/倒车 cusp 时每帧来回翻转 -> 原地不动.
+  // 必须先于 vmin/vmax/靠泊: 否则换向后的第一拍还按旧方向夹速度.
   bool dir_known = false;
   bool dir_reverse = false;
   for (size_t k = idx_; k < std::min(np, idx_ + 3); ++k) {
@@ -574,13 +605,45 @@ core::VelocityCommand MppiController::computeVelocityCommand(
     warm_ = false;
     commit_side_ = 0;
     resid_w_.assign(static_cast<size_t>(horizon_), 0.0);
-    if (ref_v_profile_.empty()) rebuildSpeedProfile();   // 曲率前馈的方向变了
+  }
+
+  const double dt = dt_;
+  const double vmin = reverse_mode_ ? -max_vx_ : 0.0;
+  const double vmax = reverse_mode_ ? 0.0 : max_vx_;
+  // ---- 采样起点 = 上一拍**实际下发**的速度 ----
+  // 调用方 (节点) 传入的是上一拍最终下发的指令. 被安全层/clearance 压停后
+  // 它就是 0, 采样从静止出发; 旧实现取 max(里程计, 自己上一拍的输出),
+  // 车被压停时仍按 0.6~0.8m/s 往前推演, 全部样本撞上障碍, 输出与现实脱节.
+  const double base_v = std::clamp(vel.linear_x, vmin, vmax);
+  const double base_w = std::clamp(vel.angular_z, -max_vw_, max_vw_);
+  const double dv_win = std::max(1e-6, max_ax_ * dt);
+  const double dw_win = std::max(1e-6, max_aw_ * dt);
+
+  // ---- 终点靠泊 ----
+  // 覆盖/闭环路径的终点常常就在起点附近, 而 timed trajectory 在末点的 v=0,
+  // 前向采样很容易冲过终点后回不来. 进度到末端后直接朝终点点驶入.
+  // 停车阈值必须和 isGoalReached 用同一个容差: 以前这里写的是
+  // max(goal_tol_, 0.10), 容差配 0.05 时靠泊停在 0.10 处, 永远判不到达.
+  if (idx_ + 3 >= np) {
+    const double rem = pose.distanceTo(goal);
+    if (rem < goal_tol_) return {0.0, 0.0, 0.0};
+    const double sgn = reverse_mode_ ? -1.0 : 1.0;
+    const double vg = sgn * std::clamp(0.8 * rem, 0.06, 0.30);
+    const double alpha = normAngle(std::atan2(goal.y - pose.y, goal.x - pose.x) - pose.theta);
+    const double wg = std::clamp(2.0 * vg * std::sin(alpha) / std::max(0.15, rem),
+                                 -max_vw_, max_vw_);
+    const double vg_lim = std::clamp(vg, base_v - dv_win, base_v + dv_win);
+    const double wg_lim = std::clamp(wg, base_w - dw_win, base_w + dw_win);
+    last_output_v_ = vg_lim;
+    last_output_w_ = wg_lim;
+    warm_ = false;
+    return {vg_lim, 0.0, wg_lim};
   }
 
   // ---- 参考序列 + 标称序列 ----
   const int H = horizon_;
   const int K = samples_;
-  const double ramp_travel = buildReference(base_v);
+  const double ramp_travel = buildReference(pose, base_v);
   if (static_cast<int>(nominal_.size()) != H || static_cast<int>(resid_w_.size()) != H) {
     nominal_.assign(static_cast<size_t>(H), Control{});
     resid_w_.assign(static_cast<size_t>(H), 0.0);
@@ -601,25 +664,12 @@ core::VelocityCommand MppiController::computeVelocityCommand(
   const double s_expect = s_[std::min(idx_, s_.size() - 1)] + ramp_travel;
   const double look = std::max(1.5, max_vx_ * static_cast<double>(H) * dt + 0.5);
 
-  // 参考轨迹 (贴剖面、不转向) 是否自己就**撞上**障碍 —— 选边门槛用.
-  // 只看碰撞, 不看间隙: 窄门里参考轨迹两侧间隙都很小, 但它是能过的,
-  // 这时强制选边反而会把车往一侧门框上带.
-  ref_blocked_ = false;
-  if (has_local_costmap_ || !obstacles_.empty()) {
-    core::Pose2D rp = pose;
-    double rv_prev = base_v;
-    for (int t = 0; t < H && !ref_blocked_; ++t) {
-      const size_t ti = static_cast<size_t>(t);
-      const double v = std::clamp(ref_v_[ti], rv_prev - dv_win, rv_prev + dv_win);
-      rp = integrate(rp, v, ref_w_[ti], dt);
-      if (t > 0) {
-        bool collide = false;
-        (void)clearanceAt(rp, &collide);
-        ref_blocked_ = collide;
-      }
-      rv_prev = v;
-    }
-  }
+  // 参考轨迹可通行时, 间隙代价的目标 = 参考轨迹自己的间隙 (窄门/窄走廊里
+  // 不再按 0.35m 硬收): 否则"停在门前"比"穿过去"便宜 (固定时域的后向性).
+  // 参考轨迹被挡时 (前方有障碍) 才用全局 clearance_ref_ 提前让开.
+  // 下限 0.15m: 窄处仍然留一点推力, 不鼓励贴着门框划线.
+  const double clear_floor = 0.15;
+  // 参考轨迹撞上障碍 (ref_blocked_) 时, 选边/间隙代价用全局 clearance_ref_.
 
   std::normal_distribution<double> noise_brake(0.0, sigma_v_);
   std::normal_distribution<double> noise_v(0.0, kVJitter);
@@ -658,6 +708,7 @@ core::VelocityCommand MppiController::computeVelocityCommand(
     size_t ni = idx_;
     double cost = 0.0;
     double turn = 0.0;
+    int len = 0;            // 本样本实际推演过的步数 (碰撞后不再写)
     bool collided = false;
 
     for (int t = 0; t < H; ++t) {
@@ -676,6 +727,7 @@ core::VelocityCommand MppiController::computeVelocityCommand(
       w = std::clamp(w, -max_vw_, max_vw_);
       kv[t] = v;
       kw[t] = w;
+      len = t + 1;
       turn += (w - ref_w_[ti]) * dt;
 
       p = integrate(p, v, w, dt);
@@ -698,10 +750,18 @@ core::VelocityCommand MppiController::computeVelocityCommand(
         bool collide = false;
         const double dmin = clearanceAt(p, &collide);
         if (collide) {
-          cost += kCollisionCost * static_cast<double>(H - t);
+          // 碰撞步之后的推演不再进行. 同一步撞上的样本之间用碰撞瞬间的速度
+          // 决胜: 否则 (例如保险杠下面有残点, 所有样本同一步碰撞) 权重完全
+          // 均匀, 输出就是参考速度本身, 顶着走.
+          cost += kCollisionCost * static_cast<double>(H - t) + 2.0 * std::fabs(v);
           collided = true;
         } else {
-          const double deficit = std::max(0.0, clearance_ref_ - dmin);
+          // 目标间隙: 参考轨迹被挡 -> 全局 clearance_ref_ (提前让开);
+          // 参考可通行 -> 参考自己的间隙 (窄门/窄走廊不硬收), 下限 clear_floor.
+          const double d_ref_t = ref_blocked_
+            ? clearance_ref_
+            : std::clamp(ref_clear_[ti], clear_floor, clearance_ref_);
+          const double deficit = std::max(0.0, d_ref_t - dmin);
           const double ratio = deficit / clearance_ref_;
           cost += dt * obstacle_weight_ * ratio * ratio;
         }
@@ -746,6 +806,7 @@ core::VelocityCommand MppiController::computeVelocityCommand(
 
     sample_cost_[static_cast<size_t>(k)] = cost;
     sample_turn_[static_cast<size_t>(k)] = turn;
+    sample_len_[static_cast<size_t>(k)] = len;
     min_cost = std::min(min_cost, cost);
     raw_cost_sum += cost;
     ++used;
@@ -805,6 +866,10 @@ core::VelocityCommand MppiController::computeVelocityCommand(
   }
   const int side = commit_side_;
 
+  // 加权平均只算每条样本**真正推演过**的步. 碰撞样本在碰撞步就截断了, 它后面
+  // 那些格子还是上一拍留下的旧控制量; 以前照样被平均进来, 贴障碍时 (大半
+  // 样本早早碰撞) 时域后段的残差就是一堆上一拍的陈旧值, 随着时域左移最终
+  // 会挪到首步.
   for (int t = 0; t < H; ++t) {
     double sv = 0.0;
     double sw = 0.0;
@@ -813,14 +878,20 @@ core::VelocityCommand MppiController::computeVelocityCommand(
       const double a = sample_turn_[static_cast<size_t>(k)];
       if (side > 0 && a < -kTurnMin) continue;    // 已选右边: 剔除左绕族
       if (side < 0 && a > kTurnMin) continue;     // 已选左边: 剔除右绕族
+      if (sample_len_[static_cast<size_t>(k)] <= t) continue;   // 碰撞截断
       const double wk = sample_cost_[static_cast<size_t>(k)];
       const size_t k0 = static_cast<size_t>(k) * H;
       sv += wk * sample_v_[k0 + t];
       sw += wk * sample_w_[k0 + t];
       denom += wk;
     }
+    const size_t ti = static_cast<size_t>(t);
     if (denom > 0.0) {
-      nominal_[static_cast<size_t>(t)] = Control{sv / denom, sw / denom};
+      nominal_[ti] = Control{sv / denom, sw / denom};
+    } else if (t > 0) {
+      nominal_[ti] = nominal_[ti - 1];            // 这一步之前所有样本都已碰撞: 保持
+    } else {
+      nominal_[ti] = Control{ref_v_[0], ref_w_[0]};
     }
   }
   for (int t = 0; t < H; ++t) {

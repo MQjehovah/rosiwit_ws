@@ -84,3 +84,107 @@ TEST(FollowPathSequence, ComposeWithEmptyParts)
   EXPECT_EQ(movebase::composePathConnection(core::Path(), route).points.size(), 2u);
   EXPECT_TRUE(movebase::composePathConnection(core::Path(), core::Path()).points.empty());
 }
+
+// ---- 整条多段路径的进度 (app 的 execution_index / execution_percent) ----
+
+TEST(WholePathProgress, SpansSegmentsInsteadOfRestarting)
+{
+  std::vector<std::vector<core::Pose2D>> segs(2);
+  for (double x = 0.0; x <= 3.0 + 1e-9; x += 0.05) { segs[0].push_back(P(x, 0)); }
+  for (double x = 3.0; x <= 7.0 + 1e-9; x += 0.05) { segs[1].push_back(P(x, 0)); }
+  const size_t n0 = segs[0].size();
+
+  movebase::WholePathProgress pr;
+  pr.setSegments(segs);
+  ASSERT_TRUE(pr.active());
+  EXPECT_NEAR(pr.totalLength(), 7.0, 0.02);
+
+  pr.beginSegment(0, 0);
+  pr.update(P(1.5, 0));
+  EXPECT_NEAR(pr.percent(), 1.5 / 7.0, 0.01);
+  EXPECT_NEAR(static_cast<double>(pr.globalIndex()), 1.5 / 0.05, 2.0);
+
+  // 换段: 索引/百分比从"上一段末尾"接着走, 不是从 0 重来
+  pr.beginSegment(1, 0);
+  EXPECT_NEAR(pr.percent(), 3.0 / 7.0, 0.01);
+  EXPECT_GE(pr.globalIndex(), n0 - 1);
+  pr.update(P(5.0, 0));
+  EXPECT_NEAR(pr.percent(), 5.0 / 7.0, 0.01);
+  EXPECT_NEAR(static_cast<double>(pr.globalIndex()), static_cast<double>(n0) + 2.0 / 0.05, 3.0);
+
+  pr.update(P(7.0, 0));
+  EXPECT_NEAR(pr.percent(), 1.0, 1e-3);
+}
+
+TEST(WholePathProgress, HoldsWhenFarFromPathAndResumesAfter)
+{
+  std::vector<std::vector<core::Pose2D>> segs(1);
+  for (double x = 0.0; x <= 6.0 + 1e-9; x += 0.05) { segs[0].push_back(P(x, 0)); }
+  movebase::WholePathProgress pr;
+  pr.setSegments(segs);
+  pr.beginSegment(0, 0);
+  pr.update(P(1.0, 0));
+  const size_t idx = pr.globalIndex();
+  const double pct = pr.percent();
+  ASSERT_NEAR(pct, 1.0 / 6.0, 0.02);
+
+  // 绕行/段间连接: 离原始路径 1.5m, 进度保持
+  pr.update(P(1.0, 1.5));
+  EXPECT_EQ(pr.globalIndex(), idx);
+  EXPECT_NEAR(pr.percent(), pct, 1e-9);
+
+  // 绕行 3m 后回到路径: 索引跟上车, 并且是向前跳
+  pr.update(P(4.0, 0));
+  EXPECT_GT(pr.globalIndex(), idx + 20);
+  EXPECT_NEAR(pr.percent(), 4.0 / 6.0, 0.02);
+}
+
+TEST(WholePathProgress, ClosedLoopDoesNotJumpToEndAtStart)
+{
+  // 闭合回路: 终点离起点 0.1m. 起步时不能直接显示 100%.
+  std::vector<std::vector<core::Pose2D>> segs(1);
+  auto add = [&](double x0, double y0, double x1, double y1) {
+    const double len = std::hypot(x1 - x0, y1 - y0);
+    const int n = std::max(1, static_cast<int>(len / 0.05));
+    for (int i = 0; i < n; ++i) {
+      const double t = static_cast<double>(i) / n;
+      segs[0].push_back(P(x0 + t * (x1 - x0), y0 + t * (y1 - y0)));
+    }
+  };
+  add(0, 0, 4, 0);
+  add(4, 0, 4, 2);
+  add(4, 2, 0, 2);
+  add(0, 2, 0, 0.1);
+
+  movebase::WholePathProgress pr;
+  pr.setSegments(segs);
+  pr.beginSegment(0, 0);
+  pr.update(P(0.0, 0.0));
+  EXPECT_LT(pr.percent(), 0.05);
+
+  double prev = pr.percent();
+  pr.update(P(2.0, 0));
+  EXPECT_GT(pr.percent(), prev);
+  prev = pr.percent();
+  pr.update(P(4.0, 1.0));
+  EXPECT_GT(pr.percent(), prev);
+  prev = pr.percent();
+  pr.update(P(0.0, 1.0));
+  EXPECT_GT(pr.percent(), prev);
+  pr.update(P(0.0, 0.1));
+  EXPECT_NEAR(pr.percent(), 1.0, 0.02);
+}
+
+TEST(WholePathProgress, PathIndexSliceStartsAtOffset)
+{
+  // goal 带 path_index: 从段内第 20 个点开始执行, 开始时的进度就是那一点.
+  std::vector<std::vector<core::Pose2D>> segs(1);
+  for (double x = 0.0; x <= 4.0 + 1e-9; x += 0.05) { segs[0].push_back(P(x, 0)); }
+  movebase::WholePathProgress pr;
+  pr.setSegments(segs);
+  pr.beginSegment(0, 20);
+  EXPECT_GE(pr.globalIndex(), 20u);
+  EXPECT_NEAR(pr.percent(), 1.0 / 4.0, 0.02);
+  pr.update(P(1.0 + 0.05 * 20, 0));
+  EXPECT_GE(pr.globalIndex(), 20u);
+}

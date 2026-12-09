@@ -2694,6 +2694,9 @@ private:
         static_cast<size_t>(std::max<long>(0, action_cmd_.path_segment_index)),
         segments.size() - 1);
       follow_segment_index_ = start;
+      // 整条路径进度: 用**未切片**的原始段点 (app 的 execution_index 就是
+      // 这些点串起来的下标).
+      follow_progress_.setSegments(segments);
       // path_index 只作用于起始段 (厂商语义), 切片后回写这一段.
       follow_segments_[start] = movebase::slicePath(
         follow_segments_[start], std::max<long>(0, action_cmd_.path_index));
@@ -2701,6 +2704,8 @@ private:
         failTask(movebase::RESULT_POSE_ERROR, "FAILED_POSE");
         return;
       }
+      follow_progress_.beginSegment(
+        start, static_cast<size_t>(std::max<long>(0, action_cmd_.path_index)));
       beginFollowPath(corePathFromPoses(follow_segments_[start],
                                         std::max(0.05, max_velocity_x_)),
                       follow_segment_index_ + 1 >= follow_segments_.size(),
@@ -2710,6 +2715,11 @@ private:
 
     follow_segments_.clear();
     follow_segment_index_ = 0;
+    // 单段路径 (直接给 tracking_path): 原始点就是 action_goal_.tracking_path,
+    // path_index 只影响起点.
+    follow_progress_.setSegments({action_goal_.tracking_path});
+    follow_progress_.beginSegment(
+      0, static_cast<size_t>(std::max<long>(0, action_cmd_.path_index)));
     beginFollowPath(corePathFromPoses(action_cmd_.path, std::max(0.05, max_velocity_x_)),
                     /*is_last_segment=*/true, /*apply_back_and_forth=*/true);
   }
@@ -2808,6 +2818,7 @@ private:
       failTask(movebase::RESULT_POSE_ERROR, "FAILED_POSE");
       return true;
     }
+    follow_progress_.beginSegment(follow_segment_index_, 0);
     const double dx = seg.front().x - current_pose_.pose.position.x;
     const double dy = seg.front().y - current_pose_.pose.position.y;
     const double dist = std::hypot(dx, dy);
@@ -2881,6 +2892,7 @@ private:
     // 多段路径: 任务结束/取消时释放 (中间段切换不走 clearActionState, 不会误清).
     follow_segments_.clear();
     follow_segment_index_ = 0;
+    follow_progress_.clear();
     segment_connection_active_ = false;
     segment_connection_relaunch_ = false;
     segment_connection_retries_ = 0;
@@ -2914,7 +2926,29 @@ private:
     if (coverage_state_ == "DONE" || coverage_state_ == "STOPPED") {
       return last_coverage_rate_;
     }
+    // 多段路径: app 要的是**整条路径**的进度 (所有段串起来), 不是当前段内的
+    // 进度. 以前每换一段 execution_percent 就从 0 重来.
+    if (follow_progress_.active() && task_active_ &&
+        action_task_.kind() == core::ActionKind::FOLLOW_PATH) {
+      return follow_progress_.percent();
+    }
     return task_active_ ? action_task_.progress() : 0.0;
+  }
+
+  /// 多段 FOLLOW_PATH 的"整条路径进度"是否可用 (反馈里的 execution_index 用它).
+  bool followProgressActive() const
+  {
+    return follow_progress_.active() && task_active_ &&
+           action_task_.kind() == core::ActionKind::FOLLOW_PATH &&
+           !action_task_.backing();
+  }
+
+  void updateFollowProgress()
+  {
+    if (!follow_progress_.active()) { return; }
+    if (!task_active_ && !segment_connection_active_) { return; }
+    if (task_active_ && action_task_.kind() != core::ActionKind::FOLLOW_PATH) { return; }
+    follow_progress_.update(toCorePose(current_pose_));
   }
 
   movebase::Feedback actionFeedback() const
@@ -2922,10 +2956,14 @@ private:
     movebase::Feedback feedback;
     feedback.execution_percent = actionProgress();
     feedback.execution_path_segment_index = action_goal_.path_segment_index;
+    long ctrl_index = 0;
     if (activeController()) {
-      feedback.execution_index =
-        static_cast<long>(activeController()->getCurrentWaypointIndex());
+      ctrl_index = static_cast<long>(activeController()->getCurrentWaypointIndex());
     }
+    // execution_index = 整条多段路径上的下标 (app 拿它显示/断点用).
+    // 局部路径切片仍用控制器在**当前路径**上的下标, 两者不能混.
+    feedback.execution_index =
+      followProgressActive() ? static_cast<long>(follow_progress_.globalIndex()) : ctrl_index;
     if (action_task_.backing()) {
       // 倒车没有路径索引, 用剩余距离的百分比作为下标语义没有意义, 保持 0.
       feedback.execution_index = 0;
@@ -2935,7 +2973,7 @@ private:
         pose.pose.position.x, pose.pose.position.y,
         yawFromQuat(pose.pose.orientation));
     }
-    const size_t index = static_cast<size_t>(std::max<long>(0, feedback.execution_index));
+    const size_t index = static_cast<size_t>(std::max<long>(0, ctrl_index));
     const size_t limit = std::min(current_path_.poses.size(), index + 200);
     for (size_t i = index; i < limit; ++i) {
       feedback.local_path.emplace_back(
@@ -2958,8 +2996,9 @@ private:
     outcome.execution_path_segment_index = action_goal_.path_segment_index;
     outcome.clean_area = last_clean_area_;
     if (activeController() && !action_task_.backing()) {
-      outcome.execution_index =
-        static_cast<long>(activeController()->getCurrentWaypointIndex());
+      outcome.execution_index = followProgressActive()
+        ? static_cast<long>(follow_progress_.globalIndex())
+        : static_cast<long>(activeController()->getCurrentWaypointIndex());
     }
     for (const auto & pose : action_traveled_) {
       outcome.execution_path.emplace_back(
@@ -6222,6 +6261,7 @@ private:
     }
 
     updateMotionWatch(ros::Time::now());
+    updateFollowProgress();    // 多段路径: 整条路径的进度索引/百分比
     pollAvoidReplan();         // 后台 A* 回来自动应用
     tryAvoidReplan();          // RPP 横向偏移无解 -> 全局 A* 找重入点
     publishLocalPathSlice();   // 每个控制周期都刷新局部路径切片
@@ -7451,6 +7491,9 @@ private:
   // path_segment_index 开始). 只在 action 任务内有效.
   std::vector<std::vector<core::Pose2D>> follow_segments_;
   size_t follow_segment_index_ = 0;
+  // 整条多段路径的进度 (execution_index / execution_percent): 用原始段点串成
+  // 一条整路径, 不随换段清零.
+  movebase::WholePathProgress follow_progress_;
   bool segment_connection_active_ = false;  // 正在规划"到下一段起点"的连接路径
   bool segment_connection_relaunch_ = false;  // 取消旧 future 后要立刻重发连接规划
   int segment_connection_retries_ = 0;

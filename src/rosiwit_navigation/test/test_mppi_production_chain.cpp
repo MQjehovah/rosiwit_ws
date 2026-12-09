@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <map>
 #include <queue>
 #include <string>
@@ -40,10 +41,13 @@ using rosiwit_navigation::core::TimedTrajectory;
 using rosiwit_navigation::core::VelocityCommand;
 
 constexpr double kRes = 0.05;
-constexpr double kMapOx = -3.0;
-constexpr double kMapOy = -6.0;
-constexpr int kMapW = 320;
-constexpr int kMapH = 320;
+// 16m x 16m 的地图在"路径终点离地图边只有 2~3m"时, 采样时域会撞到地图外的
+// 致命格 (窗口内越界按 100 处理), 控制器表现为提前停车 —— 这是测试地图太小,
+// 不是控制器行为. 用 40m x 40m.
+constexpr double kMapOx = -10.0;
+constexpr double kMapOy = -20.0;
+constexpr int kMapW = 800;
+constexpr int kMapH = 800;
 constexpr double kDt = 0.1;
 
 // 实车 footprint (default.yaml)
@@ -280,9 +284,18 @@ TimedTrajectory applySpeedProfile(Path & path, double vmax)
     tp.t = prof.points[i].t;
     tp.v = prof.points[i].v;
     tp.w = prof.points[i].w;
+    const double orig = path.points[i].velocity_x;
+    if (std::fabs(orig) < 1e-6) {
+      path.points[i].velocity_x = 0.0;
+      tp.v = 0.0;
+      tp.w = 0.0;
+      continue;
+    }
+    // 与节点一致: 保方向 (倒车段 velocity_x 仍为负), 速度下限 0.12.
+    const double sign = orig > 0.0 ? 1.0 : -1.0;
     const double v = std::max(std::fabs(prof.points[i].v), 0.12);
-    path.points[i].velocity_x = v;
-    tp.v = v;
+    path.points[i].velocity_x = sign * v;
+    tp.v = sign * v;
     tp.w = v * prof.points[i].kappa;
   }
   traj.duration = prof.duration;
@@ -375,6 +388,24 @@ std::string makePath(const std::string & scen, Path & path, World & w, double vm
 {
   if (scen == "turn") {
     path = pathFromCurvature({{3.0, 0.0}, {1.5708, 1.0}, {2.5, 0.0}}, vmax);
+  } else if (scen == "turn_right") {
+    path = pathFromCurvature({{3.0, 0.0}, {1.5708, -1.0}, {2.5, 0.0}}, vmax);
+  } else if (scen == "reverse_curve") {
+    // 倒车弯道: 车头朝路径切线反方向, 车沿路径方向后退.
+    path = pathFromCurvature({{2.0, 0.0}, {1.5708, 1.0}, {1.5, 0.0}}, vmax);
+    for (auto & pp : path.points) { pp.velocity_x = -vmax; }
+  } else if (scen == "corner") {
+    // 直角折线 (比车的最小转弯半径还急): 控制器跟不上, 进度索引会落后.
+    for (double x = 0.0; x <= 3.0 + 1e-9; x += 0.05) {
+      core::PathPoint pp(Pose2D(x, 0.0, 0.0));
+      pp.velocity_x = vmax;
+      path.points.push_back(pp);
+    }
+    for (double y = 0.05; y <= 3.0 + 1e-9; y += 0.05) {
+      core::PathPoint pp(Pose2D(3.0, y, M_PI / 2));
+      pp.velocity_x = vmax;
+      path.points.push_back(pp);
+    }
   } else if (scen == "scurve") {
     path = pathFromCurvature({{2.0, 0.0}, {1.5708, -1.0 / 1.5}, {3.1416, 1.0 / 1.5},
       {1.5708, -1.0 / 1.5}, {2.0, 0.0}}, vmax);
@@ -407,7 +438,8 @@ std::string makePath(const std::string & scen, Path & path, World & w, double vm
 }
 
 // 生产链路闭环
-Metrics runChain(const ChainParams & p, const std::string & scen, double t_max = 30.0)
+Metrics runChain(const ChainParams & p, const std::string & scen, double t_max = 30.0,
+                 bool with_traj = true, double start_theta = 0.0)
 {
   Path path;
   World w;
@@ -447,7 +479,7 @@ Metrics runChain(const ChainParams & p, const std::string & scen, double t_max =
   ctl.setVelocityLimit(p.vmax, p.wmax);
   const TimedTrajectory traj = applySpeedProfile(path, p.vmax);
   ctl.setPath(path);
-  if (traj.valid) { ctl.setTrajectory(traj); }
+  if (with_traj && traj.valid) { ctl.setTrajectory(traj); }
 
   core::VelocityShaper shaper;
   core::VelocityShaperConfig sc;
@@ -480,7 +512,7 @@ Metrics runChain(const ChainParams & p, const std::string & scen, double t_max =
   monitor.configure(mc);
 
   const Occ map = buildStaticMap(w);
-  Pose2D pose(0.0, 0.0, 0.0);
+  Pose2D pose(0.0, 0.0, start_theta);
   VelocityCommand published(0.0, 0.0, 0.0);
   double safety_speed_scale = 1.0;
   Metrics m;
@@ -499,8 +531,8 @@ Metrics runChain(const ChainParams & p, const std::string & scen, double t_max =
     ctl.setVelocityLimit(std::max(0.05, p.vmax * safety_speed_scale), p.wmax);
     VelocityCommand cmd = ctl.computeVelocityCommand(pose, published);
 
-    // applyClearanceSpeedLimit
-    if (p.clearance_limit && std::fabs(cmd.linear_x) >= 1e-3 && !pts.empty()) {
+    // applyClearanceSpeedLimit (前进方向; 倒车由安全层的后退区负责)
+    if (p.clearance_limit && cmd.linear_x > 1e-3 && !pts.empty()) {
       const double c = std::cos(pose.theta), s = std::sin(pose.theta);
       double dmin = 1e9;
       for (const auto & q : pts) {
@@ -662,6 +694,33 @@ TEST(MppiProductionChain, NarrowDoorIsPassedNotDeferred)
   EXPECT_GE(m.min_gap, 0.02) << describe(m);
 }
 
+TEST(MppiProductionChain, SharpCornerDoesNotOverrunGoal)
+{
+  // 直角折线 (比车最小转弯半径还急): 车跟不上折角, 最近路径点会跑到车后面.
+  // 只按"本拍位移 + 1.5 个点"限额推进时, 索引会永久冻结 (候选恒为 0.5m 窗口
+  // 末端, 永远超限额), 靠泊不触发, 车从终点旁边一路开过去.
+  const Metrics m = runChain(ChainParams{}, "corner", 30.0, /*with_traj=*/false);
+  EXPECT_TRUE(m.reached) << describe(m);
+  EXPECT_LE(std::hypot(m.final_x - 3.0, m.final_y - 3.0), 0.35) << describe(m);
+}
+
+TEST(MppiProductionChain, RightTurnTracksWithoutTrajectory)
+{
+  // 没有速度剖面时角速度前馈来自 path 曲率: 曲率取绝对值的话右转会一直往左打.
+  const Metrics m = runChain(ChainParams{}, "turn_right", 30.0, /*with_traj=*/false);
+  EXPECT_TRUE(m.reached) << describe(m);
+  EXPECT_LE(m.cross_max, 0.12) << describe(m);
+}
+
+TEST(MppiProductionChain, ReverseCurveReachesGoal)
+{
+  // 倒车弯道: 车头朝路径切线反方向. 弧长/探测点用带符号速度时倒车永远不前进,
+  // 延误代价恒 0, 车起不了步.
+  const Metrics m = runChain(ChainParams{}, "reverse_curve", 40.0, true, M_PI);
+  EXPECT_TRUE(m.reached) << describe(m);
+  EXPECT_LE(m.cross_max, 0.12) << describe(m);
+}
+
 TEST(MppiProductionChain, WeightsStayEffectiveWhileTracking)
 {
   // lambda 相对代价量级过小时, 加权平均退化成"取最小代价样本", 输出随采样
@@ -735,6 +794,117 @@ TEST(MppiController, ReplanFromCurrentPoseResetsProgressToStart)
   }
   c.setPath(rest);
   EXPECT_LT(c.getCurrentWaypointIndex(), 4u);
+}
+
+TEST(MppiController, FullPathReseedKeepsProgress)
+{
+  // 节点在原地旋转之后会 setPath(current_core_path_) 重新播种同一条路径.
+  // 逐点相同、车就在 idx 附近时必须保留进度, 否则 idx 被拉回前段 (旧规则
+  // 还可能直接冻结) -> 冲过终点.
+  ControllerConfig cfg;
+  cfg.max_linear_velocity = 0.8;
+  cfg.max_angular_velocity = 1.0;
+  cfg.max_accel_x = 0.8;
+  cfg.max_accel_theta = 0.8;
+  cfg.xy_goal_tolerance = 0.1;
+  cfg.mppi_dt = 0.1;
+  cfg.mppi_horizon = 30;
+  cfg.mppi_samples = 300;
+  MppiController c;
+  ASSERT_TRUE(c.initialize(cfg));
+  Path p;
+  for (double x = 0.0; x <= 20.0 + 1e-9; x += 0.05) {
+    core::PathPoint pp(Pose2D(x, 0.0, 0.0));
+    pp.velocity_x = 0.8;
+    p.points.push_back(pp);
+  }
+  c.setPath(p);
+  // 车在 12m 处 (旋转点): 进度索引逐步追到车的位置
+  VelocityCommand cmd(0.6, 0.0, 0.0);
+  size_t last_idx = 0;
+  for (int i = 0; i < 80; ++i) {
+    cmd = c.computeVelocityCommand(Pose2D(12.0, 0.0, 0.0), cmd);
+    if (i > 5 && c.getCurrentWaypointIndex() == last_idx) { break; }
+    last_idx = c.getCurrentWaypointIndex();
+  }
+  const size_t idx_before = c.getCurrentWaypointIndex();
+  EXPECT_NEAR(static_cast<double>(idx_before), 12.0 / 0.05, 4.0);
+  // 原样重新下发同一条路径 (旋转后的 re-seed): 保留进度
+  c.setPath(p);
+  EXPECT_GE(c.getCurrentWaypointIndex(), idx_before - 2);
+  // 同一条路径但车已经回到起点 (新任务重跑): 不能沿用上一次的进度
+  (void)c.computeVelocityCommand(Pose2D(0.0, 0.0, 0.0), VelocityCommand(0.0, 0.0, 0.0));
+  c.setPath(p);
+  EXPECT_LT(c.getCurrentWaypointIndex(), 10u);
+}
+
+TEST(MppiController, NonFinitePoseReturnsZeroWithoutHanging)
+{
+  // normAngle 用 while 循环时 ±inf 会死循环 (控制线程挂死). 现在 NaN 会
+  // 传导到权重, sum_w 非正 -> 输出 0.
+  ControllerConfig cfg;
+  cfg.max_linear_velocity = 0.8;
+  cfg.max_angular_velocity = 1.0;
+  cfg.max_accel_x = 0.8;
+  cfg.max_accel_theta = 0.8;
+  cfg.xy_goal_tolerance = 0.1;
+  cfg.mppi_dt = 0.1;
+  cfg.mppi_horizon = 30;
+  cfg.mppi_samples = 300;
+  MppiController c;
+  ASSERT_TRUE(c.initialize(cfg));
+  Path p;
+  for (double x = 0.0; x <= 5.0 + 1e-9; x += 0.05) {
+    core::PathPoint pp(Pose2D(x, 0.0, 0.0));
+    pp.velocity_x = 0.8;
+    p.points.push_back(pp);
+  }
+  c.setPath(p);
+  const double inf = std::numeric_limits<double>::infinity();
+  const VelocityCommand cmd = c.computeVelocityCommand(
+    Pose2D(inf, 0.0, inf), VelocityCommand(0.0, 0.0, 0.0));
+  EXPECT_EQ(cmd.linear_x, 0.0);
+  EXPECT_EQ(cmd.angular_z, 0.0);
+  // 下一拍用正常位姿还能继续算 (状态没被污染死)
+  const VelocityCommand ok = c.computeVelocityCommand(
+    Pose2D(0.0, 0.0, 0.0), VelocityCommand(0.0, 0.0, 0.0));
+  EXPECT_GE(ok.linear_x, 0.0);
+  EXPECT_TRUE(std::isfinite(ok.linear_x));
+}
+
+TEST(MppiController, DockingUsesSameToleranceAsGoalReached)
+{
+  // 靠泊停车阈值必须与 isGoalReached 同一个容差: 以前靠泊用 max(goal_tol, 0.10),
+  // 容差配 0.05 时停在 0.10 处, 永远判不到达.
+  ControllerConfig cfg;
+  cfg.max_linear_velocity = 0.8;
+  cfg.max_angular_velocity = 1.0;
+  cfg.max_accel_x = 0.8;
+  cfg.max_accel_theta = 0.8;
+  cfg.xy_goal_tolerance = 0.05;
+  cfg.mppi_dt = 0.1;
+  cfg.mppi_horizon = 30;
+  cfg.mppi_samples = 300;
+  MppiController c;
+  ASSERT_TRUE(c.initialize(cfg));
+  Path p;
+  for (double x = 0.0; x <= 2.0 + 1e-9; x += 0.05) {
+    core::PathPoint pp(Pose2D(x, 0.0, 0.0));
+    pp.velocity_x = 0.8;
+    p.points.push_back(pp);
+  }
+  c.setPath(p);
+  // 距终点 0.08m (>容差): 还在靠泊行驶, 不能输出 0
+  const VelocityCommand approach = c.computeVelocityCommand(
+    Pose2D(1.92, 0.0, 0.0), VelocityCommand(0.1, 0.0, 0.0));
+  EXPECT_GT(approach.linear_x, 0.0);
+  EXPECT_FALSE(c.isGoalReached(Pose2D(1.92, 0.0, 0.0)));
+  // 距终点 0.03m (<容差): 停车并判到达
+  const VelocityCommand stop = c.computeVelocityCommand(
+    Pose2D(1.97, 0.0, 0.0), VelocityCommand(0.05, 0.0, 0.0));
+  EXPECT_DOUBLE_EQ(stop.linear_x, 0.0);
+  EXPECT_DOUBLE_EQ(stop.angular_z, 0.0);
+  EXPECT_TRUE(c.isGoalReached(Pose2D(1.97, 0.0, 0.0)));
 }
 
 }  // namespace

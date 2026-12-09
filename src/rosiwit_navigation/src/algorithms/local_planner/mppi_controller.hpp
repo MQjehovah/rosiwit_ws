@@ -83,9 +83,9 @@ private:
   double lateralErrorAt(const core::Pose2D& p, size_t i) const;
   /// footprint 离最近障碍的间隙 (m); *collide = 有采样点压在致命格上.
   double clearanceAt(const core::Pose2D& p, bool* collide) const;
-  /// 参考序列: ref_v_[t] = 速度剖面上限包络, ref_w_[t] = 曲率前馈.
-  /// 返回斜坡在预测时域内走过的弧长.
-  double buildReference(double base_v);
+  /// 参考序列: ref_v_[t] = 速度剖面上限包络, ref_w_[t] = 曲率前馈,
+  /// ref_clear_[t] = 参考轨迹自己的间隙; 返回斜坡在时域内走过的弧长.
+  double buildReference(const core::Pose2D & pose, double base_v);
 
   std::string name_;
   core::Logger logger_;
@@ -146,10 +146,12 @@ private:
   std::vector<double> resid_w_;       // 角速度残差 = 标称角速度 - 曲率前馈 (H)
   std::vector<double> ref_v_;         // 本拍参考: 速度剖面上限包络 (H)
   std::vector<double> ref_w_;         // 本拍参考: 角速度前馈 (H)
+  std::vector<double> ref_clear_;     // 本拍参考轨迹自己的间隙 (H)
   std::vector<double> sample_v_;      // K*H
   std::vector<double> sample_w_;      // K*H
   std::vector<double> sample_cost_;   // K: 先放代价, 后放权重
   std::vector<double> sample_turn_;   // K: 相对前馈的净转向量 (rad), 选边用
+  std::vector<int> sample_len_;       // K: 每条样本的有效步数 (碰撞后截断)
   std::mt19937 rng_{5489u};
   double last_min_cost_{0.0};
   double last_mean_cost_{0.0};
