@@ -1,5 +1,5 @@
 # rosiwit_slam - 出厂默认配置 (2026-10-18 分层重构; 2026-12-09 清理无效键)
-# 启动模式见 global.startup_mode (出厂 free: 不自建图也不定位, 等 App 切模式); 运行中由 service 切换
+# 启动模式见 global.startup_mode (出厂 idle: 不自建图也不定位, 等 App 切模式); 运行中由 service 切换
 #
 # ★★ 配置分层 (2026-12-07 起, 现场差异一律走现场配置文件) ★★
 #   本文件 = **出厂默认值**, 随 deb 安装/升级会被整体覆盖 —— 不要在设备上改安装目录里的它。
@@ -97,7 +97,7 @@
 # ############################################################################
 
 global:
-  startup_mode: free # 启动模式 mapping|localization|free|idle (free/idle = 不自建图也不定位, 等 App 切模式)
+  startup_mode: idle # 启动模式 mapping|localization|idle (idle = 不自建图也不定位, 等 App 切模式)
   is_debug: false # 调试日志开关
   debug_publish: true # 发布调试话题 (world_cloud/body_cloud 等)
   modules:
