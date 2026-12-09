@@ -23,7 +23,7 @@
 #   ① 全局(共享)  —— 算法选择 / 输入话题与雷达参数 / 帧名 / 分辨率 / ScanContext
 #   ② 建图        —— LIO 前端 / 回环 / 地图管理 / 2D 栅格 (含 realtime_* 实时栅格)
 #   ③ 定位        —— 可编排定位管线 / 实验特性 / 旧 GicpLocalization
-#   ④ scan_f_map  —— 发布给导航的扫描点云 z 带
+#   ④ scan_f_map  —— 发布给导航的扫描点云 z 带 (在 global 段: global.output.scan_f_map)
 #   ⑤ 视觉        —— 视觉松耦合 (默认关)
 #   ⑥ 诊断        —— 飞行记录仪
 #   在线标定不走本文件: 由 ROS 参数 online_calibration / online_calibration_apply / calib_* 配置。
@@ -179,6 +179,18 @@ global:
     max_radius: 80.0 # ScanContext最大半径(m)
     dist_thresh: 0.4 # ScanContext距离阈值
     candidate_ratio: 0.3 # 候选比例
+  # ============================================================================
+  # /scan_f_map 输出 (ROS1 接口层, 核心不读): 高度带按 base_footprint 系过滤,
+  # 即"机器人当前姿态下的离地高度", 坡道/俯仰时跟着车体走。
+  # 2026-11-28 现场: 0.15 ~ 2.5 m (旧实现用地图系常量地面 z + 上界 1.5, 车体一倾斜就切错)。
+  # 输出点仍然是 map 系, 只是筛选条件换到 footprint 系; z_min/z_max 可现场改。
+  # 2026-12-09: 从顶层移入 global.output (配置随版本走, 旧位置不再读;
+  #             现场覆盖路径 = global.output.scan_f_map.*)。
+  # ============================================================================
+  output:
+    scan_f_map:
+      z_min: 0.15               # 高度下界 (m, base_footprint 系)
+      z_max: 2.5                # 高度上界 (m, base_footprint 系)
 mapping:
   # 建图前端怎么用轮式里程计 (/odom):
   #   fuse   = 轮速速度观测进 IESKF (行驶时沿行进方向的速度标量 + 停车零速), 每帧在激光更新之后、入图之前施加.
@@ -1145,16 +1157,6 @@ localization:
       alpha: 0.6 # 滤波融合系数
       max_xy_m: 0.5 # 位置修正门限(m)
       max_yaw_deg: 20.0 # 航向修正门限(deg)
-# ============================================================================
-# /scan_f_map 输出 (ROS1 接口层, 不是核心参数): 高度带按 base_footprint 系过滤,
-# 即"机器人当前姿态下的离地高度", 坡道/俯仰时跟着车体走。
-# 2026-11-28 现场: 0.15 ~ 2.5 m (旧实现用地图系常量地面 z + 上界 1.5, 车体一倾斜就切错)。
-# 输出点仍然是 map 系, 只是筛选条件换到 footprint 系; z_min/z_max 可现场改。
-# ============================================================================
-scan_f_map:
-  z_min: 0.15               # 高度下界 (m, base_footprint 系)
-  z_max: 2.5                # 高度上界 (m, base_footprint 系)
-
 vision:
   enabled: false            # 视觉松耦合总开关 (false 时不订阅 VO 话题)
   vo_topic: /visual_odometry  # 外部 VO 库发布的里程计话题 (nav_msgs/Odometry)

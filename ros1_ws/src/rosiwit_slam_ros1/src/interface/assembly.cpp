@@ -99,8 +99,10 @@ Ros1SlamInterface::Ros1SlamInterface(ros::NodeHandle& nh, ros::NodeHandle& pnh,
         }
         // /scan_f_map 高度带: 按 base_footprint 系过滤 (不是地图系常量地面), 可配置。
         // 2026-11-28 现场要求: 0.15 ~ 2.5 m, 坡道/俯仰时跟着车体走。
-        if (yc["scan_f_map"]) {
-            const YAML::Node sf = yc["scan_f_map"];
+        // 2026-12-09: 配置位置 global.output.scan_f_map (配置随版本走; 旧顶层位置不再读)。
+        const YAML::Node sf = (yc["global"] && yc["global"]["output"] && yc["global"]["output"]["scan_f_map"])
+                                  ? yc["global"]["output"]["scan_f_map"] : YAML::Node();
+        if (sf) {
             if (sf["z_min"]) scan_f_z_min_ = sf["z_min"].as<double>();
             if (sf["z_max"]) scan_f_z_max_ = sf["z_max"].as<double>();
         }

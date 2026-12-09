@@ -528,6 +528,19 @@ TEST(SiteConfig, RealFactoryAndRealSiteConfigApplyCleanly) {
     ::rmdir(dir.c_str());
 }
 
+// 出厂默认里 /scan_f_map 的高度带在 global.output 下 (2026-12-09 从顶层移入; 旧位置不再读)。
+// 配置随版本走, 不做新旧位置兼容; 现场覆盖的路径也随之是 global.output.scan_f_map.*。
+TEST(SiteConfig, FactoryScanFBandLivesUnderGlobalOutput) {
+    const YAML::Node fac = YAML::LoadFile(std::string(ROSIWIT_ROS1_CONFIG_DIR) + "/default.yaml");
+    ASSERT_TRUE(fac["global"] && fac["global"]["output"] && fac["global"]["output"]["scan_f_map"])
+        << "global.output.scan_f_map missing";
+    EXPECT_DOUBLE_EQ(fac["global"]["output"]["scan_f_map"]["z_min"].as<double>(), 0.15);
+    EXPECT_DOUBLE_EQ(fac["global"]["output"]["scan_f_map"]["z_max"].as<double>(), 2.5);
+    EXPECT_FALSE(fac["scan_f_map"]) << "top-level scan_f_map must be gone";
+    EXPECT_FALSE(fac["global"]["scan_f_map"])
+        << "global.scan_f_map must be gone (the key lives in global.output.scan_f_map)";
+}
+
 // ---------------- 落盘: 决定核心/接口层读哪个文件 ----------------
 
 TEST(SiteConfig, NoSiteConfigMeansFactoryPathAndNothingWritten) {
