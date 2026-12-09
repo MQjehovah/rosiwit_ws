@@ -61,6 +61,8 @@ public:
                            const Eigen::Matrix3d& r_il,
                            const Eigen::Vector3d& t_il,
                            const Eigen::Vector3d& t_base_lidar) override;
+    /// 电梯状态: 进梯时记下当前 z, 期间把车体 z/roll/pitch 锁住 (2D 位姿只解 x/y/yaw).
+    void setElevatorActive(bool on) override;
     /// 地面机器人约束: 位姿 = x/y/yaw + 固定安装姿态 (R=Rz(yaw)*R_mount, z=安装高度).
     /// 竖直墙 + 无地面地图下, z/roll/pitch 是弱观测, 漂了会让远处墙点全部错开.
     void planarizePose(PoseStamped& p) const;
@@ -126,7 +128,10 @@ private:
     /// 扫描预处理: 按给定帧末位姿去畸变 + 雷达->IMU + 高度带裁剪。
     /// 匹配用 guess 版本; 写地图必须用"匹配解 res.pose"再算一遍, 否则点云会被
     /// 转差 corr_deg 那几度, 同一面墙写两次就是两层(实车叠图根因之一)。
-    CloudType::Ptr prepareScan(const LidarFrame& f, const PoseStamped& end_pose);
+    /// uncropped (可空): 输出**裁剪前**的车体系扫描 —— 地面约束要看到地面,
+    /// 裁剪后的点云 z>match_z_min, 地板已被去掉。
+    CloudType::Ptr prepareScan(const LidarFrame& f, const PoseStamped& end_pose,
+                               CloudType::Ptr* uncropped = nullptr);
     /// 只做 雷达系 -> IMU/车体系 的外参变换 (不依赖位姿, 冷启动也能用).
     /// 全局重定位的查询点云必须和地图关键帧同系: 本机雷达俯装 41.67°, 直接用
     /// 雷达系点云算 ScanContext 描述子会和关键帧(车体系)对不上 -> 永远召回失败.
@@ -298,6 +303,12 @@ private:
     Eigen::Vector2d m_rot_center = Eigen::Vector2d::Zero();
     double m_planar_z = 0.0;                                   // planar.z: body(车底) 目标高度
     bool   m_fix_planar = true;                               // 地面约束开关
+    // 电梯锁 (2026-12-09): 应用层 lift_type=1 期间, 2D 位姿只解 x/y/yaw.
+    // 进梯时把当前雷达 z 记进 m_elevator_z, 期间 planarizePose() 把 z/roll/pitch 锁死;
+    // 退出 (lift_type=0/-1) 立即解除. 三个量都可能被 ROS 回调线程写, 用 atomic.
+    std::atomic<bool>   m_elevator_active{false};
+    std::atomic<bool>   m_elevator_lock{false};
+    std::atomic<double> m_elevator_z{0.0};
     // roll/pitch 锁 (2026-11-27): true = 猜测姿态恒为"水平 + 安装角"(原行为); false = 带上地图倾斜量 m_map_tilt。
     // 实测 (真实扫描回放): 匹配器每帧相对"水平"猜测要转 1.6~5.1°, LM 每轮只转 0.1~0.4°, 每帧 12 轮跑满,
     // 求解 100+ms。把匹配器解里稳定的这部分倾斜放进猜测, 迭代 12 -> 5~6。

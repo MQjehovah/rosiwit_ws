@@ -729,6 +729,9 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         m_planar_cfg.ground_band   = getv<double>(plc, "ground_band", m_planar_cfg.ground_band);
         m_planar_cfg.max_tilt_deg  = getv<double>(plc, "max_tilt_deg", m_planar_cfg.max_tilt_deg);
         m_planar_cfg.max_correction_deg = getv<double>(plc, "max_correction_deg", m_planar_cfg.max_correction_deg);
+        m_planar_cfg.floor_min_points = getv<int>(plc, "floor_min_points", m_planar_cfg.floor_min_points);
+        m_planar_cfg.max_z_step    = getv<double>(plc, "max_z_step", m_planar_cfg.max_z_step);
+        m_planar_cfg.ground_spread = getv<double>(plc, "ground_spread", m_planar_cfg.ground_spread);
     }
     auto hpc = loc["hypothesis"];
     if (hpc) {
@@ -863,6 +866,7 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
                  ") > 255 -> 提交点永远升格不了, 自更新只记账不进目标");
     }
     m_planar.configure(m_planar_cfg);
+    if (m_base_r_valid) m_planar.setMountExtrinsic(m_base_r);
     m_smoother.configure(m_smoother_cfg);
     if (m_store_name != "none") {
         m_store = MapStoreFactory::create(m_store_name, m_store_leaf);
@@ -1725,7 +1729,13 @@ void LocalizationPipeline::setMap(const std::string& map_name) {
 void LocalizationPipeline::planarizePose(PoseStamped& p) const {
     // 地面机器人: body(雷达)->map 只允许 yaw 变化, roll/pitch 固定为安装姿态, z 固定为安装高度.
     // 竖直墙 + 无地面点地图 => z/roll/pitch 弱观测; 漂 5deg 就足以让 10m 外墙面点错开 ~0.9m.
-    if (!m_fix_planar || !m_base_r_valid) return;
+    const bool elev_lock = m_elevator_lock.load(std::memory_order_relaxed);
+    if ((!m_fix_planar && !elev_lock) || !m_base_r_valid) return;
+    // 电梯里 2D 位姿只解 x/y/yaw: 用进梯时记下的 z, 姿态锁水平. 退出立即恢复自由.
+    if (elev_lock) {
+        lockPoseToLevel(p, m_base_r, m_elevator_z.load(std::memory_order_relaxed));
+        return;
+    }
     const M3D R_base = p.rot * m_base_r.transpose();      // base_footprint -> map
     const double yaw = std::atan2(R_base(1, 0), R_base(0, 0));
     // roll/pitch: 水平 + 安装角; 只有"不锁 且 倾斜带进输出"时才加上 (慢估计的) 地图倾斜 (见 updateMapTilt)。
@@ -1733,6 +1743,10 @@ void LocalizationPipeline::planarizePose(PoseStamped& p) const {
     const M3D R_level = Eigen::AngleAxisd(yaw, V3D::UnitZ()).toRotationMatrix() * m_base_r;
     p.rot = (m_lock_roll_pitch || !m_tilt_output) ? R_level : m_map_tilt * R_level;
     if (m_fixed_z > 0.0) p.trans.z() = m_fixed_z;
+}
+
+void LocalizationPipeline::setElevatorActive(bool on) {
+    m_elevator_active.store(on);
 }
 
 void LocalizationPipeline::updateMapTilt(const PoseStamped& match, const Eigen::Matrix2d& tilt_cov) {
@@ -1837,6 +1851,8 @@ void LocalizationPipeline::setMountExtrinsic(const Eigen::Matrix3d& r_base_lidar
     if (m_relocalizer) m_relocalizer->configure(m_global_cfg);
     m_base_r = r_base_lidar;
     m_base_r_valid = true;
+    // ground_plane 的输入是 toBodyFrame 之后的点云 (IMU 系), 用 base<-IMU.
+    m_planar.setMountExtrinsic(r_base_lidar * r_il.transpose());
     diag::log('I', "LocPipeline", "mount injected: up_body=(" + std::to_string(up.x()) + ", " +
                                       std::to_string(up.y()) + ", " + std::to_string(up.z()) +
                                       ") lever=(" + std::to_string(lever.x()) + ", " +
@@ -1852,6 +1868,8 @@ void LocalizationPipeline::setMapImpl(const std::string& map_name) {
     ++m_map_gen;
     abortMapSaveAndWait();   // 让在途落盘离开、作废在途分片 (见 mapSaveWorker)
     resetMapTilt();          // 地图倾斜是地图的属性 (planar.lock_roll_pitch)
+    // 换图后旧的 z 基准作废: 电梯锁解除, 等新图位姿就绪后重新捕获 (各层图地面 z=0).
+    m_elevator_lock.store(false);
     m_cancel_set_map.store(false);
     // 分段计时: /switch_map 曾实测 48s, 必须知道钱花在哪 (每阶段一行, 只在切图时打)
     const auto t_total0 = std::chrono::steady_clock::now();
@@ -2540,10 +2558,13 @@ CloudType::Ptr LocalizationPipeline::toBodyFrame(const CloudType::Ptr& cloud) co
 }
 
 CloudType::Ptr LocalizationPipeline::prepareScan(const LidarFrame& f,
-                                                const PoseStamped& end_pose) {
+                                                const PoseStamped& end_pose,
+                                                CloudType::Ptr* uncropped) {
     CloudType::Ptr scan = deskewScan(f, end_pose);
     // 雷达系 -> IMU 系 (定位路径不经过建图前端, 需要自己做)
     scan = toBodyFrame(scan);
+    // 地面约束用裁剪前的云 (裁剪把 z<=match_z_min 的地板点去掉了)
+    if (uncropped) *uncropped = scan;
     // 高度带裁剪: 与 matcher 用同一 z 带和同一套安装外参 (地面/贴地点不参与,
     // 也不写进 overlay/子图 —— 否则地面会被当成"新结构")。
     if (m_matcher_cfg.match_z_filter &&
@@ -3768,6 +3789,18 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     // 高频输出 predictAt 只走 m_prior_mu, 因此不会被这里的长耗时阻塞.
     std::lock_guard<std::mutex> state_lk(m_state_mu);
     m_frame_perf->locked();
+    // 电梯锁 (2026-12-09): 应用层 lift_type=1 的上升沿记下当前雷达 z; 下降沿解除.
+    // 已初始化才记, 避免用默认 0 当保持值.
+    {
+        const bool elev_now = m_elevator_active.load(std::memory_order_relaxed);
+        if (elev_now && m_status == LOCALIZED &&
+            !m_elevator_lock.load(std::memory_order_relaxed)) {
+            m_elevator_z.store(m_pose.trans.z(), std::memory_order_relaxed);
+            m_elevator_lock.store(true, std::memory_order_relaxed);
+        } else if (!elev_now && m_elevator_lock.load(std::memory_order_relaxed)) {
+            m_elevator_lock.store(false, std::memory_order_relaxed);
+        }
+    }
     // 快照守卫：任何 return（包括长时间全局重定位）都会把最后状态发布给 ROS 层，
     // 但 getStatus/getPose 不再等待 m_state_mu。
     struct SnapshotGuard {
@@ -3975,7 +4008,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     // 转圈时一帧 100ms 内的旋转会让扫描在时间上被拉斜, 表现为 fitness 从 0.9
     // 掉到 0.4~0.7、inlier 比例骤降, 但 accepted 仍为 1. 这里按逐点时间戳和
     // 帧首/帧末位姿先补偿到帧末坐标系.
-    CloudType::Ptr scan = prepareScan(f, guess);
+    CloudType::Ptr ground_scan;   // 裁剪前 (含地面), 只给 ground_plane 用
+    CloudType::Ptr scan = prepareScan(f, guess, &ground_scan);
     // 动态点剔除只作用于**匹配用**扫描; 写图/子图仍用原始 scan。
     // (否则新静态结构会被自己的过滤挡住, 永远确认不了 -> 动态区无法清除。)
     CloudType::Ptr match_scan = scan;
@@ -4877,19 +4911,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             std::cout.unsetf(std::ios::fixed);
         }
     }
-    m_planar.apply(out_pose, scan);
-    {
-        static int cmp_n = 0;
-        if (++cmp_n % 20 == 0) {
-            const double r = std::atan2(out_pose.rot(2, 1), out_pose.rot(2, 2)) * 57.2957795;
-            const double pi_ = std::asin(std::max(-1.0, std::min(1.0, -out_pose.rot(2, 0)))) * 57.2957795;
-            std::cout.setf(std::ios::fixed);
-            std::cout.precision(2);
-            std::cout << "[pose_cmp] after_planar rpy=(" << r << "," << pi_
-                      << ") z=" << out_pose.trans.z() << std::endl;
-            std::cout.unsetf(std::ios::fixed);
-        }
-    }
+    // 非 ground_plane 的平面约束仍在这里做 (scan_plane 等需要融合前的观测);
+    // ground_plane 在融合后对最终输出做 (见下方输出限速之前).
+    if (m_planar_cfg.mode != "ground_plane") m_planar.apply(out_pose, scan, ground_scan);
     // ---- 长走廊 landmark: 沿弱轴连续跟踪 (默认关, 不重锚) ----
     // 只在走廊退化态、匹配被接受时计算一次 1D 观测; 真正应用在下面融合层
     // (EKF 做标量增益更新 / direct 直接软修正), 不 reset 任何状态。
@@ -5036,6 +5060,23 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         m_have_last_accepted = true;
     }
     m_frame_perf->mark(1);     // post 子阶段: 子图探测 / 位姿融合 / 先验更新 之后
+    // ground_plane 作用在**最终输出**位姿上 (融合/绝对观测之后), 保证发布出去的就是
+    // 被约束过的姿态/高度. ground_scan 是裁剪前的点云 (含地面).
+    if (m_planar_cfg.mode == "ground_plane") m_planar.apply(out_pose, scan, ground_scan);
+    {
+        static int cmp_n = 0;
+        if (++cmp_n % 20 == 0) {
+            const double r = std::atan2(out_pose.rot(2, 1), out_pose.rot(2, 2)) * 57.2957795;
+            const double pi_ = std::asin(std::max(-1.0, std::min(1.0, -out_pose.rot(2, 0)))) * 57.2957795;
+            std::cout.setf(std::ios::fixed);
+            std::cout.precision(2);
+            std::cout << "[pose_cmp] after_planar rpy=(" << r << "," << pi_
+                      << ") z=" << out_pose.trans.z() << std::endl;
+            std::cout.unsetf(std::ios::fixed);
+        }
+    }
+    // 电梯锁最终兜底: 融合/绝对观测可能改写 out_pose, 输出前再锁一次 z/roll/pitch.
+    if (m_elevator_lock.load(std::memory_order_relaxed)) planarizePose(out_pose);
     // ---- 输出位姿限速 (安全防护, 2026-11-26) ----
     // 匹配在两个对齐之间振荡时, 单帧位姿跳变可达 ±15m —— 直通导航会让导航
     // 看到"瞬移"而急停/窜车 (实机: 机器人被吓跑)。这里把超物理上限的位姿变化

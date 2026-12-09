@@ -12,9 +12,13 @@ int64_t PlanarConstraint::key(int cx, int cy) {
     return (static_cast<int64_t>(cx) << 32) ^ (static_cast<unsigned int>(cy));
 }
 
+void PlanarConstraint::setMountExtrinsic(const M3D& r_base_lidar) {
+    m_R_bl = r_base_lidar;
+    m_have_mount = true;
+}
+
 void PlanarConstraint::setMap(const CloudType::Ptr& base_map) {
     m_cells.clear();
-    m_have_sensor_h = false;
     if (!base_map || base_map->empty()) return;
     m_cell = m_cfg.cell > 0 ? m_cfg.cell : 1.0;
 
@@ -62,6 +66,18 @@ void PlanarConstraint::setMap(const CloudType::Ptr& base_map) {
         c.ok = (n.z() > std::cos(m_cfg.max_tilt_deg * M_PI / 180.0));
         m_cells[kv.first] = c;
     }
+
+    // 全图地面高度中值: 局部最低点带被桩子/结构污染时, 用它作回退基准.
+    // 只统计"正常法向"的格子, 避免墙面/结构底部混进来.
+    std::vector<double> zs;
+    zs.reserve(m_cells.size());
+    for (const auto& kv : m_cells)
+        if (kv.second.ok && std::isfinite(kv.second.z)) zs.push_back(kv.second.z);
+    m_ground_ref_valid = zs.size() >= 20;
+    if (m_ground_ref_valid) {
+        std::sort(zs.begin(), zs.end());
+        m_ground_ref_z = zs[zs.size() / 2];
+    }
 }
 
 const PlanarConstraint::Cell* PlanarConstraint::query(double x, double y) const {
@@ -78,7 +94,8 @@ const PlanarConstraint::Cell* PlanarConstraint::query(double x, double y) const 
     return best;
 }
 
-void PlanarConstraint::apply(PoseStamped& pose, const CloudType::Ptr& scan) {
+void PlanarConstraint::apply(PoseStamped& pose, const CloudType::Ptr& scan,
+                             const CloudType::Ptr& ground_scan) {
     {
         // 启动后打 3 条: 确认到底调没调进来、mode 是什么 (现场排查用)
         static int once = 0;
@@ -105,33 +122,7 @@ void PlanarConstraint::apply(PoseStamped& pose, const CloudType::Ptr& scan) {
 
     if (m_cfg.mode != "ground_plane") return;
 
-    double gz = 0.0;
-    Eigen::Vector3d gn = Eigen::Vector3d::UnitZ();
-    bool have = false;
-    if (m_store) {
-        if (m_store->groundAt(pose.trans.x(), pose.trans.y(), gz, gn)) {
-            if (gn.z() < std::cos(m_cfg.max_tilt_deg * M_PI / 180.0)) return;  // 倾角超限
-            have = true;
-        }
-    }
-    if (!have) {
-        const Cell* c = query(pose.trans.x(), pose.trans.y());
-        if (!c) return;
-        gz = c->z; gn = c->n; have = true;
-    }
-
-    if (!m_have_sensor_h) {
-        m_sensor_h = m_cfg.sensor_height > 0 ? m_cfg.sensor_height
-                                             : (pose.trans.z() - gz);  // 首帧标定
-        m_have_sensor_h = true;
-    }
-    pose.trans.z() = gz + m_sensor_h;
-
-    // roll/pitch: 把机体上轴对齐到地面法向 (平地=竖直 -> 锁平; 坡道=法向倾斜 -> 跟随)
-    const Eigen::Vector3d up = pose.rot * V3D::UnitZ();
-    Eigen::Quaterniond qa;
-    qa.setFromTwoVectors(up, gn);
-    pose.rot = qa.toRotationMatrix() * pose.rot;
+    applyGroundPlane(pose, ground_scan ? ground_scan : scan);
 }
 
 void PlanarConstraint::applyScanPlane(PoseStamped& pose, const CloudType::Ptr& scan) {
@@ -260,6 +251,182 @@ void PlanarConstraint::applyScanPlane(PoseStamped& pose, const CloudType::Ptr& s
     if (dz < -max_dz) dz = -max_dz;
     report("z_apply");
     pose.trans.z() += dz;
+}
+
+bool PlanarConstraint::fitFloorBody(const CloudType& scan, Eigen::Vector3d& n_body,
+                                    Eigen::Vector3d& c_body) const {
+    if (scan.size() < 200) return false;
+    const M3D R_bl = m_have_mount ? m_R_bl : M3D::Identity();
+
+    // 车体系 z 的 5% 分位 = 地板带基准 (俯装雷达在雷达系里地板是斜的, 必须先换到车体系)
+    std::vector<double> zs;
+    zs.reserve(scan.size());
+    // 每 0.2m 柱的最高点: 用来区分"地面"和"墙底边/货架底边" (后者上方有竖直结构)
+    std::unordered_map<int64_t, double> col_maxz;
+    const double col = 0.2;
+    for (const auto& p : scan.points) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+        const Eigen::Vector3d pb = R_bl * Eigen::Vector3d(p.x, p.y, p.z);
+        zs.push_back(pb.z());
+        const int cx = static_cast<int>(std::floor(pb.x() / col));
+        const int cy = static_cast<int>(std::floor(pb.y() / col));
+        const int64_t k = key(cx, cy);
+        auto it = col_maxz.find(k);
+        if (it == col_maxz.end()) col_maxz[k] = pb.z();
+        else if (pb.z() > it->second) it->second = pb.z();
+    }
+    if (zs.size() < 200) return false;
+    const size_t lo_i = zs.size() / 20;
+    std::nth_element(zs.begin(), zs.begin() + lo_i, zs.end());
+    const double zlo = zs[lo_i];
+    const double lo = zlo - 0.2;
+    const double hi = zlo + 0.35;
+
+    Eigen::Vector3d sum = Eigen::Vector3d::Zero();
+    Eigen::Matrix3d sq = Eigen::Matrix3d::Zero();
+    std::vector<Eigen::Vector3d> inliers;
+    inliers.reserve(scan.size());
+    for (const auto& p : scan.points) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+        const Eigen::Vector3d pb = R_bl * Eigen::Vector3d(p.x, p.y, p.z);
+        if (pb.z() < lo || pb.z() > hi) continue;
+        sum += pb;
+        sq += pb * pb.transpose();
+        inliers.push_back(pb);
+    }
+    const int min_pts = m_cfg.floor_min_points > 0 ? m_cfg.floor_min_points : 80;
+    if (static_cast<int>(inliers.size()) < min_pts) return false;
+    const int cnt = static_cast<int>(inliers.size());
+
+    // 墙底边/货架底边: 候选"地面"点上方同一柱还有大量竖直结构 -> 不是地面.
+    int covered = 0;
+    for (const auto& pb : inliers) {
+        const int cx = static_cast<int>(std::floor(pb.x() / col));
+        const int cy = static_cast<int>(std::floor(pb.y() / col));
+        const auto it = col_maxz.find(key(cx, cy));
+        if (it != col_maxz.end() && it->second > pb.z() + 0.3) ++covered;
+    }
+    if (covered * 2 > cnt) return false;
+
+    const Eigen::Vector3d mean = sum / static_cast<double>(cnt);
+    Eigen::Matrix3d cov = sq / static_cast<double>(cnt) - mean * mean.transpose();
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es(cov);
+    if (es.info() != Eigen::Success) return false;
+    Eigen::Vector3d n = es.eigenvectors().col(0);
+    if (n.z() < 0) n = -n;
+    if (n.z() < std::cos(m_cfg.max_tilt_deg * M_PI / 180.0)) return false;
+    // 地面必须是"面片", 不是墙底边/货架底边那种细线或圆环: 平面内两个方向都要有延展.
+    const Eigen::Vector3d ev = es.eigenvalues();   // 升序: ev(0)=法向 ~0
+    if (ev(2) < 0.05 || ev(1) < 0.05 * ev(2)) return false;
+    n_body = n;
+    c_body = mean;
+    return true;
+}
+
+bool PlanarConstraint::robustGroundAt(double x, double y, double& gz,
+                                      Eigen::Vector3d& gn) const {
+    // 中心 + 0.4/0.8m 八方向: 桩子/结构只污染少数采样, 中值仍在地面.
+    static const double ox[9] = {0.0, 0.4, -0.4, 0.0, 0.0, 0.8, -0.8, 0.0, 0.0};
+    static const double oy[9] = {0.0, 0.0, 0.0, 0.4, -0.4, 0.0, 0.0, 0.8, -0.8};
+    const double cos_tilt = std::cos(m_cfg.max_tilt_deg * M_PI / 180.0);
+    std::vector<double> zs;
+    zs.reserve(9);
+    Eigen::Vector3d center_n = Eigen::Vector3d::UnitZ();
+    bool center_ok = false;
+    for (int i = 0; i < 9; ++i) {
+        const double sx = x + ox[i];
+        const double sy = y + oy[i];
+        double z = 0.0;
+        Eigen::Vector3d n = Eigen::Vector3d::UnitZ();
+        bool ok = false;
+        if (m_store) {
+            ok = m_store->groundAt(sx, sy, z, n);
+        } else {
+            // 精确格: 不用 query 的 3x3 就近合并, 否则低结构会污染邻格
+            const int cx = static_cast<int>(std::floor(sx / m_cell));
+            const int cy = static_cast<int>(std::floor(sy / m_cell));
+            const auto it = m_cells.find(key(cx, cy));
+            if (it != m_cells.end() && it->second.ok) {
+                z = it->second.z;
+                n = it->second.n;
+                ok = true;
+            }
+        }
+        if (ok && std::isfinite(z) && n.z() >= cos_tilt) {
+            zs.push_back(z);
+            if (i == 0) { center_n = n; center_ok = true; }
+        }
+    }
+    gn = center_ok ? center_n : Eigen::Vector3d::UnitZ();
+    if (zs.size() < 3) {
+        // 邻域被结构占满: 用全图地面中值作回退基准 (全图基准按水平面处理).
+        if (m_ground_ref_valid) { gz = m_ground_ref_z; gn = Eigen::Vector3d::UnitZ(); return true; }
+        return false;
+    }
+    std::sort(zs.begin(), zs.end());
+    const double med = zs[zs.size() / 2];
+    const double spread = m_cfg.ground_spread > 0.0 ? m_cfg.ground_spread : 0.15;
+    std::vector<double> kept;
+    kept.reserve(zs.size());
+    for (double z : zs)
+        if (std::fabs(z - med) <= spread) kept.push_back(z);
+    if (kept.size() < 3) {
+        if (m_ground_ref_valid) { gz = m_ground_ref_z; gn = Eigen::Vector3d::UnitZ(); return true; }
+        return false;
+    }
+    const double local = kept[kept.size() / 2];
+    const double step = m_cfg.max_z_step > 0.0 ? m_cfg.max_z_step : 0.3;
+    // 局部地面与全图中值差太多 -> 局部是桩子/结构底部, 用全图基准.
+    if (m_ground_ref_valid && std::fabs(local - m_ground_ref_z) > step) {
+        gz = m_ground_ref_z;
+        gn = Eigen::Vector3d::UnitZ();
+        return true;
+    }
+    gz = local;
+    return true;
+}
+
+void PlanarConstraint::applyGroundPlane(PoseStamped& pose, const CloudType::Ptr& ground_scan) {
+    const M3D R_bl = m_have_mount ? m_R_bl : M3D::Identity();
+    M3D R_base = pose.rot * R_bl.transpose();
+
+    Eigen::Vector3d n_body, c_body;
+    if (!ground_scan || !fitFloorBody(*ground_scan, n_body, c_body)) {
+        // 地面被遮挡: 保持车体水平, z 不动. 不让匹配器在弱几何下的错误姿态落进输出.
+        const double yaw = std::atan2(R_base(1, 0), R_base(0, 0));
+        pose.rot = Eigen::AngleAxisd(yaw, V3D::UnitZ()).toRotationMatrix() * R_bl;
+        return;
+    }
+
+    const double cos_tilt = std::cos(m_cfg.max_tilt_deg * M_PI / 180.0);
+    double gz = 0.0;
+    Eigen::Vector3d gn = Eigen::Vector3d::UnitZ();
+    if (!robustGroundAt(pose.trans.x(), pose.trans.y(), gz, gn)) return;
+
+    // roll/pitch: 把**扫描地面在 map 系的法向**对到地图地面法向.
+    // 不能用 pose.rot*UnitZ 当"车体上轴" —— 雷达俯装时它不是竖直的, 会把安装角拧平.
+    const Eigen::Vector3d n_map = R_base * n_body;
+    if (n_map.z() >= cos_tilt && gn.z() >= cos_tilt) {
+        const double dot = std::min(1.0, std::max(-1.0, n_map.dot(gn)));
+        const double ang = std::acos(dot);
+        if (ang <= m_cfg.max_correction_deg * M_PI / 180.0) {
+            Eigen::Quaterniond qa;
+            qa.setFromTwoVectors(n_map, gn);
+            R_base = qa.toRotationMatrix() * R_base;
+            pose.rot = R_base * R_bl;
+        }
+    }
+
+    // z: 扫描地板平面在 map 系的高度 F; 让它落到地图地面 gz 上.
+    const Eigen::Vector3d n_map2 = R_base * n_body;
+    if (n_map2.z() < cos_tilt) return;
+    const Eigen::Vector3d c_map = R_base * c_body + pose.trans;
+    const double F = c_map.z() - (n_map2.x() * (pose.trans.x() - c_map.x()) +
+                                  n_map2.y() * (pose.trans.y() - c_map.y())) / n_map2.z();
+    const double dz = gz - F;
+    if (!std::isfinite(dz) || std::fabs(dz) > 5.0) return;   // 数据异常, 不甩飞
+    const double step = m_cfg.max_z_step > 0.0 ? m_cfg.max_z_step : 0.3;
+    pose.trans.z() += std::max(-step, std::min(step, dz));
 }
 
 bool PlanarConstraint::estimateGroundDz(const PoseStamped& pose, const CloudType& scan,

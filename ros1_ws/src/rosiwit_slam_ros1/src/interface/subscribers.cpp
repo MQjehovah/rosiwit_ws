@@ -177,6 +177,8 @@ void Ros1SlamInterface::liftTypeCB(const std_msgs::String::ConstPtr& msg) {
     }
     // 电梯期间 2D 定位的开关 (2026-12-05, 沿用旧 xz_3d_slam 的协议):
     //   1 = 电梯前准备点 -> 打开 AMCL (并从当前位姿重新播种); 0 / -1 -> 关闭, 等 3D 接管.
+    // 同时把电梯状态给核心: 进梯记 z, 期间 2D 位姿只解 x/y/yaw, z/roll/pitch 锁住 (2026-12-09).
+    engine_.setElevatorActive(area_type == rosiwit_slam::kElevatorAreaTypeOn);
     const double now = ros::WallTime::now().toSec();
     bool changed = false, opened = false;
     {

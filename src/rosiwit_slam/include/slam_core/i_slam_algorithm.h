@@ -76,6 +76,8 @@ public:
     }
     /// 按需触发一次全局重定位 (上层 /global_localization 调用)
     virtual void requestRelocalization() {}
+    /// 电梯状态: 转发给定位流水线 (2D 位姿期间同时锁 z/roll/pitch). 默认忽略.
+    virtual void setElevatorActive(bool /*on*/) {}
     /// 运行时切换 2D 栅格生成策略 (GridMapFactory 注册名); 默认不支持
     virtual bool setGridMapGenerator(const std::string& /*name*/) { return false; }
     /// 设置管线模式: "idle" / "mapping" / "localization"

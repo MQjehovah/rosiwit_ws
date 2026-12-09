@@ -565,11 +565,15 @@ struct AcceptConfig {
 struct PlanarConstraintConfig {
     std::string mode = "none";   // none | lock_zrp | ground_plane
     double z = 0.0;              // lock_zrp: 目标高度(m)
-    double sensor_height = 0.0;  // 传感器离地高(m); <=0 用首帧自动标定
+    double sensor_height = 0.0;  // 传感器离地高(m); <=0 用首帧自动标定 (仅 scan_plane 参考)
     double cell = 1.0;           // 地面模型网格单元(m)
     double ground_band = 0.3;    // 地面点带厚度(m, 取每格最低点附近为地面)
     double max_tilt_deg = 35.0;  // 地面法向与竖直夹角上限, 超过则本帧不约束(异常/跳变)
-    double max_correction_deg = 15.0;  // scan_plane: 单帧允许修正的最大倾角(超过视为跳变, 跳过)
+    double max_correction_deg = 15.0;  // 单帧允许修正的最大倾角(超过视为跳变, 跳过)
+    // ---- ground_plane: 车体系地面估计 ----
+    int    floor_min_points = 80;   // 车体系地面带最少点数, 不足则判"地面不可观测"
+    double max_z_step = 0.30;       // 单帧 z 修正限幅(m); |dz|>5m 视为异常, 整帧不修 z
+    double ground_spread = 0.15;    // 邻域地图地面高度离散上限(m), 超过则地图地面不可信
 };
 
 // ==================== 绝对约束融合 (L19) ====================

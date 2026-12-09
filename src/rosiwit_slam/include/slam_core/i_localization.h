@@ -21,6 +21,10 @@ public:
                                    const Eigen::Vector3d& /*t_il*/,
                                    const Eigen::Vector3d& /*t_base_lidar*/) {}
 
+    /// 电梯状态 (应用层 lift_type=1): 2D 位姿为主的阶段, 同时把 z/roll/pitch 锁在进梯值.
+    /// 默认忽略 —— 非定位实现或不需要该保护的实现不受影响.
+    virtual void setElevatorActive(bool /*on*/) {}
+
     // 定位状态只有三种。原 RECOVERING 语义并入 INIT：未确认/重定位中。
     enum Status { INIT, LOCALIZED, LOST };
     virtual ~ILocalization() = default;

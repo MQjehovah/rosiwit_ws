@@ -149,6 +149,10 @@ public:
                        bool count_as_jump = true);
     /// 按需触发一次全局重定位 (转发到核心的定位流水线)
     void requestRelocalization();
+    /// 电梯状态 (应用层 lift_type=1): 2D 位姿期间同时锁 z/roll/pitch.
+    void setElevatorActive(bool on) {
+        if (algo_) algo_->setElevatorActive(on);
+    }
 
     /// 高频位姿预测 (ESKF 传播到 t), 用于消除"等匹配结果"造成的输出滞后.
     bool getHighRatePose(double t, rosiwit_slam::PoseStamped& out);

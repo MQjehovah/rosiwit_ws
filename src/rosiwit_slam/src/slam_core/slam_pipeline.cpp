@@ -1703,6 +1703,10 @@ void SlamPipeline::setMountExtrinsic(const Eigen::Matrix3d& r_base_lidar,
     if (m_localization) m_localization->setMountExtrinsic(r_base_lidar, r_il, t_il, t_base_lidar);
 }
 
+void SlamPipeline::setElevatorActive(bool on) {
+    if (m_localization) m_localization->setElevatorActive(on);
+}
+
 bool SlamPipeline::getLidarToImu(Eigen::Matrix4f& out) const {
     if (!m_lidar_to_imu_valid) return false;
     out = m_lidar_to_imu;

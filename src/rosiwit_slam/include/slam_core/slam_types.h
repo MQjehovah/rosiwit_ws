@@ -125,6 +125,16 @@ inline V3D upBodyFromMount(const M3D& r_imu_to_world) {
     return r_imu_to_world.row(2).transpose().normalized();
 }
 
+/// 锁车体 roll/pitch 到水平 (保留 yaw), 并把雷达 z 设为 z.
+/// r_base_lidar = base <- lidar 安装旋转. p 是 lidar->map 位姿.
+/// 电梯等弱几何场景用: 2D 位姿只解 x/y/yaw, z/roll/pitch 不能交给匹配器.
+inline void lockPoseToLevel(PoseStamped& p, const M3D& r_base_lidar, double z) {
+    const M3D R_base = p.rot * r_base_lidar.transpose();
+    const double yaw = std::atan2(R_base(1, 0), R_base(0, 0));
+    p.rot = Eigen::AngleAxisd(yaw, V3D::UnitZ()).toRotationMatrix() * r_base_lidar;
+    p.trans.z() = z;
+}
+
 /// 杆臂 ρ = R_base_lidarᵀ·t_base_lidar (传感器系常值): 雷达原点相对 base 原点
 /// 的位置矢量在传感器系的表达. 原地绕 base 自转时雷达位置绕 base 划弧:
 ///   ṗ_lidar = R·(R_blᵀ·v_base + ω_s × ρ)

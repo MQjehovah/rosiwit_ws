@@ -890,16 +890,25 @@ localization:
   # ---- 地面/平面约束 (适配平地+坡道): none | lock_zrp | ground_plane ----
   planar:
     # scan_plane: 每帧把倾斜的地面/天花板拧回水平, 并把点云地板对齐到地图地面
-    # none: 不约束
+    # none: 不约束 (但电梯期间由应用层 lift_type=1 自动锁 z/roll/pitch, 见下)
     # lock_zrp: 先扣安装角 -> 锁 body 的 z/roll/pitch -> 再贴回安装角 (核心每帧执行)
     #           只解 x/y/yaw; 本机雷达 39° 俯装, 不能直接令 roll=pitch=0
+    # ground_plane: 用安装外参把扫描换到车体系拟合地面, 对齐姿态并贴到地图地面;
+    #               地面被遮挡时保持车体水平、z 不动; 不再假设雷达 +Z 朝上
     mode: lock_zrp
     z: 0.0                    # lock_zrp 目标高度
-    sensor_height: 0.0        # 传感器离地高(m); 0=首帧自动标定
+    sensor_height: 0.0        # 传感器离地高(m); 0=首帧自动标定 (仅 scan_plane 参考)
     cell: 1.0
     ground_band: 0.3
     max_tilt_deg: 35.0        # 平面与水平夹角超此值 -> 本帧不约束
     max_correction_deg: 15.0  # 单帧最大转动修正(超过视为跳变)
+    # ---- ground_plane: 车体系地面估计 ----
+    floor_min_points: 80      # 车体系地面带最少点数, 不足判"地面不可观测"
+    max_z_step: 0.30          # 单帧 z 修正限幅(m); |dz|>5m 视为异常, 整帧不修 z
+    ground_spread: 0.15       # 邻域地图地面高度离散上限(m), 超过则地图地面不可信
+    # ---- 电梯 z/roll/pitch 锁 (2026-12-09) ----
+    # 应用层 lift_type=1 (电梯前准备点) 期间: 2D 位姿只解 x/y/yaw, z 保持进梯时值,
+    # roll/pitch 锁水平; lift_type=0/-1 立即解除. 不依赖 planar.mode, none 下同样生效.
     # ---- roll/pitch 锁 (2026-11-27) ----
     # true  (原行为): 给匹配器的猜测位姿恒为"车体在地图系里水平 + 雷达安装角"。
     # false: 交给匹配器的猜测位姿带上"倾斜量" = 匹配器解的姿态相对"水平"的稳定偏转 (估计方法见 tilt_sigma_deg)。
