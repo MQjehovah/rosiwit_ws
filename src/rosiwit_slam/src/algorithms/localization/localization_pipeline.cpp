@@ -5073,6 +5073,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     // ground_plane 作用在**最终输出**位姿上 (融合/绝对观测之后), 保证发布出去的就是
     // 被约束过的姿态/高度. ground_scan 是裁剪前的点云 (含地面).
     if (m_planar_cfg.mode == "ground_plane") m_planar.apply(out_pose, scan, ground_scan);
+    // 电梯锁优先于 ground_plane: 进梯期间保持进梯瞬间的 roll/pitch 和 z.
+    // 放在诊断打印之前, 让 [pose_cmp] after_planar 看到的就是最终发布位姿.
+    if (m_elevator_lock.load(std::memory_order_relaxed)) planarizePose(out_pose);
     {
         static int cmp_n = 0;
         if (++cmp_n % 20 == 0) {
@@ -5085,8 +5088,6 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             std::cout.unsetf(std::ios::fixed);
         }
     }
-    // 电梯锁最终兜底: 融合/绝对观测可能改写 out_pose, 输出前再锁一次 z/roll/pitch.
-    if (m_elevator_lock.load(std::memory_order_relaxed)) planarizePose(out_pose);
     // ---- 输出位姿限速 (安全防护, 2026-11-26) ----
     // 匹配在两个对齐之间振荡时, 单帧位姿跳变可达 ±15m —— 直通导航会让导航
     // 看到"瞬移"而急停/窜车 (实机: 机器人被吓跑)。这里把超物理上限的位姿变化
