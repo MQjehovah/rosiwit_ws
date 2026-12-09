@@ -115,6 +115,20 @@ ROS 接口层  ros1_ws/src/rosiwit_navigation_ros1
    clearance 限速 / 整形 / SafetyMonitor）。
 8. RPP 横向偏移无解时的兜底：全局 A*（叠加局部实时障碍）沿原路径在障碍
    远端之后找重入点，拼接后继续 RPP（`avoid_replan_enabled`）。
+9. MPPI 审核修复 + 多段路径整条进度（2026-12-09 晚）：
+   - 进度索引冻结（车在 idx 前方 >0.5m 时候选恒为窗口末端、永远超限额）→
+     候选明显更近就直接追，否则按限额爬；原地旋转后 `setPath` 重新播种
+     同一条路径保留进度；
+   - 倒车弯道：探测弧长用 |v|、角速度前馈 = 有符号曲率 × |v|；`curvatureAt`
+     改为有符号（无速度剖面时右转不再往左打）；
+   - 靠泊阈值与 `isGoalReached` 统一；碰撞样本的截断尾部不再参与平均；
+     全样本同步碰撞时按速度决胜；`normAngle` 对 ±inf 用 `std::remainder`；
+     sigma 下限 1e-6；`vmin/vmax/base_v` 移到换向判断之后；
+   - 窄门停车陷阱：参考路径可通行时间隙目标 = 参考轨迹自己的间隙（下限
+     0.15m），参考被挡（时域内碰撞或路径前方 5m 压障碍）才用全局 0.35m；
+   - `execution_index` / `execution_percent` 改为**整条多段路径**的进度
+     （`movebase::WholePathProgress`：原始段点串成一条路径，段内只向前搜索，
+     连接/绕行时保持），局部路径切片仍用控制器在当前路径上的下标。
 
 **仍需后续**
 1. 覆盖包内旧 `zigzag/spiral/zone_decomposer` 仍保留（ROS2/历史测试使用），
@@ -129,6 +143,11 @@ ROS 接口层  ros1_ws/src/rosiwit_navigation_ros1
    （行段 y 偏差 0.225）、`test_hybrid_astar`（FootprintRejectsGoalTooCloseToWall）、
    `test_safety_monitor`（StoppedCommandUsesForwardZoneNotRotationCircle，
    与 2026-10-28 的旋转区判定改动不一致，测试已过时）。
+7. MPPI 贴障碍瞬间有效样本数仍会降到个位数（权重被碰撞/间隙项压尖），
+   行为正确但转向有噪声; 后续可以加一次"二次迭代"或加大 lambda 做权衡。
+8. `execution_index` 改成了整条路径下标后, 断点续扫要按新语义使用:
+   `path_segment_index` 仍是段号, `execution_index` 是整条路径的点下标
+   (app 侧若有"段内下标"的用法需要相应调整).
 
 ## 6. 建议的演进顺序
 
