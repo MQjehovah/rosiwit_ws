@@ -44,8 +44,8 @@
 1. `ground_plane` 在任意安装角下，用**车体系**估计地面并约束位姿；地面不可观测时保持水平姿态、不拽 z。
 2. 地图地面参考对“桩子/结构最低点”鲁棒。
 3. `none` 在电梯期间使用 2D 位姿的同时，把 z / roll / pitch 一起约束：
-   - 进入电梯时记下当前 z，电梯期间保持；
-   - 2D 强拉只改 x/y/yaw，z 与姿态沿用锁定值。
+   - 进入电梯时记下当前 z 和**当前姿态**，电梯期间保持；
+   - 2D 强拉只改 x/y/yaw，z 与 roll/pitch 沿用锁定值（不依赖标称安装角）。
 4. 退出电梯立即恢复 `none` 的完全自由，且不发生 z 回跳。
 
 非目标：
@@ -87,13 +87,16 @@
 2. ROS1 `liftTypeCB`：`area_type == 1` → active，`0/-1` → inactive。
 3. `LocalizationPipeline`：
    - `std::atomic<bool> m_elevator_active`（跨线程写）。
-   - `std::atomic<bool> m_elevator_lock`、`std::atomic<double> m_elevator_z`（帧线程读写）。
-   - `onLidar` 帧首：**只有状态 LOCALIZED** 的上升沿才捕获 `m_elevator_z = m_pose.trans.z()`
-     （雷达系 z）；下降沿清锁。
+   - `std::atomic<bool> m_elevator_lock`、`std::atomic<double> m_elevator_z`、`m_elevator_rot`（帧线程读写，mutex 保护）。
+   - `onLidar` 帧首：**只有状态 LOCALIZED** 的上升沿才捕获
+     `m_elevator_z = m_pose.trans.z()`（雷达系 z）和 `m_elevator_rot = m_pose.rot`；
+     下降沿清锁。
    - `setMapImpl()` 换图时清锁，等新图位姿 LOCALIZED 后重新捕获（各层图地面 z=0，
      `switch_map` 的 `force_z_zero` 保证新图 base z=0）。
-   - `planarizePose()` 增加电梯锁：`m_fix_planar || m_elevator_lock` 时锁车体 roll/pitch；
-     电梯锁时 `p.trans.z() = m_elevator_z`。
+   - `planarizePose()` 增加电梯锁：`m_fix_planar || m_elevator_lock` 时锁车体姿态；
+     电梯锁时用 `lockPoseToAttitude(p, hold_rot, hold_z)`：
+     **roll/pitch 直接保持进梯瞬间的值**（含安装角/匹配残差，不依赖标称安装角），
+     yaw 用当前位姿，z 用保持值。
    - 该函数作用于猜测、匹配结果，因此融合/EKF 内部状态也保持在锁定值；退出时不回跳。
    - 融合后、输出限速前再调一次 `planarizePose(out_pose)` 作最终兜底。
 4. 2D AMCL 位姿本来就用当前位姿 z 填写 `position.z`；锁定后即等价于“强拉时也给定 z”。

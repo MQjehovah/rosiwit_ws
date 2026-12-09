@@ -309,6 +309,9 @@ private:
     std::atomic<bool>   m_elevator_active{false};
     std::atomic<bool>   m_elevator_lock{false};
     std::atomic<double> m_elevator_z{0.0};
+    // 进梯瞬间的 lidar->map 姿态: 期间 roll/pitch 保持它 (不依赖标称安装角), yaw 跟 2D.
+    mutable std::mutex m_elevator_mu;
+    M3D m_elevator_rot = M3D::Identity();
     // roll/pitch 锁 (2026-11-27): true = 猜测姿态恒为"水平 + 安装角"(原行为); false = 带上地图倾斜量 m_map_tilt。
     // 实测 (真实扫描回放): 匹配器每帧相对"水平"猜测要转 1.6~5.1°, LM 每轮只转 0.1~0.4°, 每帧 12 轮跑满,
     // 求解 100+ms。把匹配器解里稳定的这部分倾斜放进猜测, 迭代 12 -> 5~6。

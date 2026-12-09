@@ -125,13 +125,16 @@ inline V3D upBodyFromMount(const M3D& r_imu_to_world) {
     return r_imu_to_world.row(2).transpose().normalized();
 }
 
-/// 锁车体 roll/pitch 到水平 (保留 yaw), 并把雷达 z 设为 z.
-/// r_base_lidar = base <- lidar 安装旋转. p 是 lidar->map 位姿.
-/// 电梯等弱几何场景用: 2D 位姿只解 x/y/yaw, z/roll/pitch 不能交给匹配器.
-inline void lockPoseToLevel(PoseStamped& p, const M3D& r_base_lidar, double z) {
-    const M3D R_base = p.rot * r_base_lidar.transpose();
-    const double yaw = std::atan2(R_base(1, 0), R_base(0, 0));
-    p.rot = Eigen::AngleAxisd(yaw, V3D::UnitZ()).toRotationMatrix() * r_base_lidar;
+/// 锁住进入电梯时的姿态: roll/pitch 用 hold_rot 的"去 yaw"部分, yaw 用当前位姿的,
+/// 并把雷达 z 设为 z. **不依赖标称安装角** (现场安装角可能不准).
+/// hold_rot 是进梯瞬间的 lidar->map 姿态; p 是当前 lidar->map 位姿.
+inline void lockPoseToAttitude(PoseStamped& p, const M3D& hold_rot, double z) {
+    const double yaw_now = std::atan2(p.rot(1, 0), p.rot(0, 0));
+    const double yaw_hold = std::atan2(hold_rot(1, 0), hold_rot(0, 0));
+    // 去掉进梯时的 yaw, 剩下的就是要一直保持的 roll/pitch (含安装角/匹配残差)
+    const M3D R_tilt =
+        Eigen::AngleAxisd(-yaw_hold, V3D::UnitZ()).toRotationMatrix() * hold_rot;
+    p.rot = Eigen::AngleAxisd(yaw_now, V3D::UnitZ()).toRotationMatrix() * R_tilt;
     p.trans.z() = z;
 }
 

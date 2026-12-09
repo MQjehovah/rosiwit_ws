@@ -341,17 +341,28 @@ TEST(GroundPlaneConstraint, IgnoresDockLowPatch) {
     EXPECT_NEAR(pose.trans.z(), 1.5, 0.1) << "dock low patch must not become the floor";
 }
 
-// 电梯锁 helper: 任意错误姿态 + 安装角 -> 车体水平, yaw 保持, z 命中保持值
-TEST(PlanarConstraint, ElevatorLockLevelsBodyAndHoldsZ) {
+// 电梯锁 helper: 保持进梯瞬间的 roll/pitch (不依赖标称安装角), yaw 用当前的, z 命中保持值
+TEST(PlanarConstraint, ElevatorLockHoldsEntryAttitudeAndZ) {
     const M3D R_bl = mountPitched(39.0);
-    PoseStamped p = mkTiltedLidarPose(R_bl, 30.0, 6.0, 0.9);
-    lockPoseToLevel(p, R_bl, 1.48);
-    const Eigen::Vector2d rp = baseRP(p, R_bl);
-    EXPECT_NEAR(rp.x(), 0.0, 1e-6);
-    EXPECT_NEAR(rp.y(), 0.0, 1e-6);
+    // 进梯瞬间: yaw 30°, 安装角 + 额外 3° 倾斜 (模拟安装角不准/匹配残差)
+    const PoseStamped hold = mkTiltedLidarPose(R_bl, 30.0, 3.0, 0.9);
+    const M3D R_hold = hold.rot;
+
+    // 当前位姿: yaw 60°, 另一个错误倾斜
+    PoseStamped p = mkTiltedLidarPose(R_bl, 60.0, 7.0, 0.5);
+    lockPoseToAttitude(p, R_hold, 1.48);
+
     EXPECT_NEAR(p.trans.z(), 1.48, 1e-9);
-    const M3D R_base = p.rot * R_bl.transpose();
-    EXPECT_NEAR(yawOf(R_base) * 180.0 / M_PI, 30.0, 0.5) << "yaw must be preserved";
+
+    // 去掉各自 yaw 后, roll/pitch 部分应与进梯瞬间完全一致
+    const double yaw_now = std::atan2(p.rot(1, 0), p.rot(0, 0));
+    const double yaw_hold = std::atan2(R_hold(1, 0), R_hold(0, 0));
+    const M3D T_now = Eigen::AngleAxisd(-yaw_now, V3D::UnitZ()).toRotationMatrix() * p.rot;
+    const M3D T_hold = Eigen::AngleAxisd(-yaw_hold, V3D::UnitZ()).toRotationMatrix() * R_hold;
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c) EXPECT_NEAR(T_now(r, c), T_hold(r, c), 1e-9);
+
+    EXPECT_NEAR(yaw_now * 180.0 / M_PI, 60.0, 0.5) << "yaw should follow the current pose";
 }
 
 // catkin_add_gtest 只链 GTEST_LIBRARIES (不含 gtest_main), 测试须自带 main

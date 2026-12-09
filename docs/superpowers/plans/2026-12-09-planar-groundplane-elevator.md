@@ -111,18 +111,22 @@ void applyGroundPlane(PoseStamped& pose, const CloudType::Ptr& ground_scan);
 文件：`src/rosiwit_slam/include/slam_core/slam_types.h`（`PoseStamped` 定义之后）
 
 ```cpp
-/// 锁车体 roll/pitch 到水平 (保留 yaw), 并把雷达 z 设为 z.
-inline void lockPoseToLevel(PoseStamped& p, const M3D& r_base_lidar, double z) {
-    const M3D R_base = p.rot * r_base_lidar.transpose();
-    const double yaw = std::atan2(R_base(1, 0), R_base(0, 0));
-    p.rot = Eigen::AngleAxisd(yaw, V3D::UnitZ()).toRotationMatrix() * r_base_lidar;
+/// 锁住进入电梯时的姿态: roll/pitch 用 hold_rot 的"去 yaw"部分, yaw 用当前位姿的,
+/// 并把雷达 z 设为 z. 不依赖标称安装角 (现场安装角可能不准).
+inline void lockPoseToAttitude(PoseStamped& p, const M3D& hold_rot, double z) {
+    const double yaw_now = std::atan2(p.rot(1, 0), p.rot(0, 0));
+    const double yaw_hold = std::atan2(hold_rot(1, 0), hold_rot(0, 0));
+    const M3D R_tilt =
+        Eigen::AngleAxisd(-yaw_hold, V3D::UnitZ()).toRotationMatrix() * hold_rot;
+    p.rot = Eigen::AngleAxisd(yaw_now, V3D::UnitZ()).toRotationMatrix() * R_tilt;
     p.trans.z() = z;
 }
 ```
 
-文件：`test_planar_constraint.cpp` 增加 `ElevatorLockLevelsBodyAndHoldsZ`：
-39° 安装 + 6° 倾斜 + yaw 30°，`lockPoseToLevel(p, R_bl, 1.48)` 后
-车体系 roll/pitch < 1e-6、yaw 不变、z=1.48。
+文件：`test_planar_constraint.cpp` 增加 `ElevatorLockHoldsEntryAttitudeAndZ`：
+进梯姿态 yaw 30° + 安装角 + 3° 倾斜；当前位姿 yaw 60° + 7° 倾斜；
+`lockPoseToAttitude(p, R_hold, 1.48)` 后去掉各自 yaw 的 roll/pitch 部分完全一致、z=1.48、
+yaw 是当前 60°。
 
 ## 任务 6：核心电梯状态
 
@@ -162,6 +166,8 @@ void setElevatorActive(bool on) override;
 std::atomic<bool> m_elevator_active{false};
 std::atomic<bool> m_elevator_lock{false};
 std::atomic<double> m_elevator_z{0.0};
+mutable std::mutex m_elevator_mu;
+M3D m_elevator_rot = M3D::Identity();
 ```
 
 文件：`localization_pipeline.cpp`
@@ -176,6 +182,7 @@ void LocalizationPipeline::setElevatorActive(bool on) { m_elevator_active.store(
 const bool elev_now = m_elevator_active.load();
 if (elev_now && m_status == LOCALIZED && !m_elevator_lock.load()) {
     m_elevator_z.store(m_pose.trans.z());
+    { std::lock_guard<std::mutex> lk(m_elevator_mu); m_elevator_rot = m_pose.rot; }
     m_elevator_lock.store(true);
 } else if (!elev_now && m_elevator_lock.load()) {
     m_elevator_lock.store(false);
@@ -189,7 +196,12 @@ if (elev_now && m_status == LOCALIZED && !m_elevator_lock.load()) {
 ```cpp
 const bool elev_lock = m_elevator_lock.load();
 if ((!m_fix_planar && !elev_lock) || !m_base_r_valid) return;
-if (elev_lock) { lockPoseToLevel(p, m_base_r, m_elevator_z.load()); return; }
+if (elev_lock) {
+    M3D hold_rot;
+    { std::lock_guard<std::mutex> lk(m_elevator_mu); hold_rot = m_elevator_rot; }
+    lockPoseToAttitude(p, hold_rot, m_elevator_z.load());
+    return;
+}
 ```
 
 融合块结束后、输出限速前：

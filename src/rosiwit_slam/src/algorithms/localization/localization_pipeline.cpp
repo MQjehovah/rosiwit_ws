@@ -1731,9 +1731,15 @@ void LocalizationPipeline::planarizePose(PoseStamped& p) const {
     // 竖直墙 + 无地面点地图 => z/roll/pitch 弱观测; 漂 5deg 就足以让 10m 外墙面点错开 ~0.9m.
     const bool elev_lock = m_elevator_lock.load(std::memory_order_relaxed);
     if ((!m_fix_planar && !elev_lock) || !m_base_r_valid) return;
-    // 电梯里 2D 位姿只解 x/y/yaw: 用进梯时记下的 z, 姿态锁水平. 退出立即恢复自由.
+    // 电梯里 2D 位姿只解 x/y/yaw: 保持进梯瞬间的 roll/pitch (含安装角/匹配残差) 和 z.
+    // 不把姿态强行锁到标称安装角 —— 现场安装角可能有误差.
     if (elev_lock) {
-        lockPoseToLevel(p, m_base_r, m_elevator_z.load(std::memory_order_relaxed));
+        M3D hold_rot;
+        {
+            std::lock_guard<std::mutex> lk(m_elevator_mu);
+            hold_rot = m_elevator_rot;
+        }
+        lockPoseToAttitude(p, hold_rot, m_elevator_z.load(std::memory_order_relaxed));
         return;
     }
     const M3D R_base = p.rot * m_base_r.transpose();      // base_footprint -> map
@@ -3796,6 +3802,10 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         if (elev_now && m_status == LOCALIZED &&
             !m_elevator_lock.load(std::memory_order_relaxed)) {
             m_elevator_z.store(m_pose.trans.z(), std::memory_order_relaxed);
+            {
+                std::lock_guard<std::mutex> lk(m_elevator_mu);
+                m_elevator_rot = m_pose.rot;
+            }
             m_elevator_lock.store(true, std::memory_order_relaxed);
         } else if (!elev_now && m_elevator_lock.load(std::memory_order_relaxed)) {
             m_elevator_lock.store(false, std::memory_order_relaxed);

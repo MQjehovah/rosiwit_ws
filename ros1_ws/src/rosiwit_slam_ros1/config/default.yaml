@@ -907,8 +907,9 @@ localization:
     max_z_step: 0.30          # 单帧 z 修正限幅(m); |dz|>5m 视为异常, 整帧不修 z
     ground_spread: 0.15       # 邻域地图地面高度离散上限(m), 超过则地图地面不可信
     # ---- 电梯 z/roll/pitch 锁 (2026-12-09) ----
-    # 应用层 lift_type=1 (电梯前准备点) 期间: 2D 位姿只解 x/y/yaw, z 保持进梯时值,
-    # roll/pitch 锁水平; lift_type=0/-1 立即解除. 不依赖 planar.mode, none 下同样生效.
+    # 应用层 lift_type=1 (电梯前准备点) 期间: 2D 位姿只解 x/y/yaw, z/roll/pitch
+    # 保持**进梯瞬间的姿态** (不依赖标称安装角; 安装角不准时也能保持);
+    # lift_type=0/-1 立即解除. 不依赖 planar.mode, none 下同样生效.
     # ---- roll/pitch 锁 (2026-11-27) ----
     # true  (原行为): 给匹配器的猜测位姿恒为"车体在地图系里水平 + 雷达安装角"。
     # false: 交给匹配器的猜测位姿带上"倾斜量" = 匹配器解的姿态相对"水平"的稳定偏转 (估计方法见 tilt_sigma_deg)。
