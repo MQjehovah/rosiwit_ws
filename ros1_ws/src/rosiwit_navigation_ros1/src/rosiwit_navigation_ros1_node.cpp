@@ -235,18 +235,21 @@ private:
     pnh_.param<double>("planner_max_reverse_distance", planner_max_reverse_distance_, 1.0);
     pnh_.param<double>("max_accel_x", max_accel_x_, 0.4);
     pnh_.param<double>("max_accel_theta", max_accel_theta_, 0.8);
-    pnh_.param<int>("mppi_horizon", mppi_horizon_, 20);
-    pnh_.param<int>("mppi_samples", mppi_samples_, 160);
+    pnh_.param<int>("mppi_horizon", mppi_horizon_, 30);
+    pnh_.param<int>("mppi_samples", mppi_samples_, 300);
     pnh_.param<double>("mppi_dt", mppi_dt_, 0.0);
-    pnh_.param<double>("mppi_lambda", mppi_lambda_, 0.8);
-    pnh_.param<double>("mppi_sigma_v", mppi_sigma_v_, 0.18);
-    pnh_.param<double>("mppi_sigma_w", mppi_sigma_w_, 0.35);
-    pnh_.param<double>("mppi_path_weight", mppi_path_weight_, 2.0);
-    pnh_.param<double>("mppi_heading_weight", mppi_heading_weight_, 0.4);
-    pnh_.param<double>("mppi_obstacle_weight", mppi_obstacle_weight_, 0.03);
-    pnh_.param<double>("mppi_control_weight", mppi_control_weight_, 0.03);
+    pnh_.param<double>("mppi_lambda", mppi_lambda_, 0.2);
+    pnh_.param<double>("mppi_sigma_v", mppi_sigma_v_, 0.25);
+    pnh_.param<double>("mppi_sigma_w", mppi_sigma_w_, 0.12);
+    pnh_.param<double>("mppi_path_weight", mppi_path_weight_, 10.0);
+    pnh_.param<double>("mppi_heading_weight", mppi_heading_weight_, 5.0);
+    pnh_.param<double>("mppi_obstacle_weight", mppi_obstacle_weight_, 20.0);
+    pnh_.param<double>("mppi_control_weight", mppi_control_weight_, 0.05);
     pnh_.param<double>("mppi_speed_weight", mppi_speed_weight_, 2.0);
-    pnh_.param<double>("mppi_goal_weight", mppi_goal_weight_, 1.5);
+    pnh_.param<double>("mppi_goal_weight", mppi_goal_weight_, 15.0);
+    pnh_.param<double>("mppi_angular_weight", mppi_angular_weight_, 2.0);
+    pnh_.param<double>("mppi_clearance_ref", mppi_clearance_ref_, 0.35);
+    pnh_.param<double>("mppi_twirl_weight", mppi_twirl_weight_, 0.1);
     // NMPC (path_controller_name=nmpc 时生效)
     pnh_.param<int>("nmpc_horizon", nmpc_horizon_, 25);
     pnh_.param<int>("nmpc_iterations", nmpc_iterations_, 3);
@@ -958,6 +961,9 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     c.mppi_control_weight = mppi_control_weight_;
     c.mppi_speed_weight = mppi_speed_weight_;
     c.mppi_goal_weight = mppi_goal_weight_;
+    c.mppi_angular_weight = mppi_angular_weight_;
+    c.mppi_clearance_ref = mppi_clearance_ref_;
+    c.mppi_twirl_weight = mppi_twirl_weight_;
   }
 
   void applyNmpcParams(core::ControllerConfig & c)
@@ -6611,7 +6617,13 @@ private:
   {
     if (controller_strategy_) {
       const auto core_pose = toCorePose(current_pose_);
-      const auto core_vel = toCoreVelocity(current_velocity_);
+      // MPPI 的采样起点必须是"上一拍实际下发"的速度 (安全层/限速之后): 被压停
+      // 后它是 0, 采样才从静止出发. 里程计滞后/被外层限速时, 拿里程计或"控制器
+      // 自己上一拍的输出"当状态都会让推演和现实脱节 (现场: 车停在障碍前,
+      // MPPI 却按 0.8m/s 推演, 全部样本撞上, 输出每拍在左右之间随机跳).
+      // 其它控制器保持用里程计 (RPP 已按里程计调好, 不动).
+      const bool feed_cmd = controller_strategy_->usesCommandedVelocity();
+      const auto core_vel = toCoreVelocity(feed_cmd ? last_published_cmd_ : current_velocity_);
       std::lock_guard<std::mutex> cl(controller_mu_);
       // 安全层上一拍给的减速比例 -> 控制器速度上限 (它据此重算 omega)
       // action_speed_ = app 请求的速度 (navi_cmd=1 是 0.8, 沿路径是默认值),
@@ -6943,18 +6955,21 @@ private:
   double planner_max_reverse_distance_ = 1.0;
   double max_accel_x_ = 0.4;
   double max_accel_theta_ = 0.8;
-  int mppi_horizon_ = 20;
-  int mppi_samples_ = 160;
+  int mppi_horizon_ = 30;
+  int mppi_samples_ = 300;
   double mppi_dt_ = 0.0;
-  double mppi_lambda_ = 0.8;
-  double mppi_sigma_v_ = 0.18;
-  double mppi_sigma_w_ = 0.35;
-  double mppi_path_weight_ = 2.0;
-  double mppi_heading_weight_ = 0.4;
-  double mppi_obstacle_weight_ = 0.03;
-  double mppi_control_weight_ = 0.03;
+  double mppi_lambda_ = 0.2;
+  double mppi_sigma_v_ = 0.25;
+  double mppi_sigma_w_ = 0.12;
+  double mppi_path_weight_ = 10.0;
+  double mppi_heading_weight_ = 5.0;
+  double mppi_obstacle_weight_ = 20.0;
+  double mppi_control_weight_ = 0.05;
   double mppi_speed_weight_ = 2.0;
-  double mppi_goal_weight_ = 1.5;
+  double mppi_goal_weight_ = 15.0;
+  double mppi_angular_weight_ = 2.0;
+  double mppi_clearance_ref_ = 0.35;
+  double mppi_twirl_weight_ = 0.1;
   int nmpc_horizon_ = 25;
   int nmpc_iterations_ = 3;
   double nmpc_weight_path_ = 10.0;

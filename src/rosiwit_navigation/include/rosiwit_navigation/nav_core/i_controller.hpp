@@ -42,6 +42,10 @@ public:
   virtual bool supportsInPlaceRotation() const { return false; }
   // 时间参数化轨迹 (可选消费): 默认忽略, RPP/MPPI 可实现前馈跟踪.
   virtual void setTrajectory(const core::TimedTrajectory & /*trajectory*/) {}
+  /// 该控制器要求 current_velocity 传"上一拍**实际下发**的指令"而不是里程计.
+  /// 采样型控制器 (MPPI) 的加速度窗口以它为起点: 被安全层/限速压停后它必须是 0,
+  /// 否则控制器按 0.8m/s 继续推演, 输出与现实脱节.
+  virtual bool usesCommandedVelocity() const { return false; }
   virtual std::string getDiagnostics() const { return {}; }
 };
 

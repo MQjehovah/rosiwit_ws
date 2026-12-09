@@ -22,19 +22,25 @@ max_velocity_theta: 1.0
 max_accel_x: 0.8
 max_accel_theta: 0.8
 
-# MPPI 采样/代价参数 (单点导航; 2026-12-08 平滑化调参)
-mppi_horizon: 20
+# MPPI 采样/代价参数 (单点导航; 2026-12-09 重写为真正的 MPPI, 生产链路离线回归
+# test_mppi_production_chain: 直线/90度弯/S弯/居中障碍/窄门/走廊障碍全通过)
+# 结构: 参考 = 速度剖面上限包络 + 曲率前馈; 标称 = 参考 + 上一拍残差 (热启动);
+#       代价 = 路径/航向(封顶) + 碰撞(1000/步) + 间隙梯度 + 速度/角速度跟踪 + 延误.
+mppi_horizon: 30          # 预测步数 (30 x 0.1s = 3s; 2s 时绕行轨迹在时域内完不成)
 mppi_samples: 300
-mppi_dt: 0.0
-mppi_lambda: 0.5
-mppi_sigma_v: 0.18
-mppi_sigma_w: 0.45
-mppi_path_weight: 6.0
-mppi_heading_weight: 0.8
-mppi_obstacle_weight: 3.0
+mppi_dt: 0.0              # 0 = 1/controller_frequency
+mppi_lambda: 0.2          # 温度: 与代价量级匹配. 0.5 时障碍项上千, 权重塌到单样本
+mppi_sigma_v: 0.25        # 减速族尺度 (m/s): 一半样本贴剖面, 一半按半正态减速
+mppi_sigma_w: 0.12        # 角速度噪声 (rad/s): 全程偏置 + AR(1) 平滑噪声
+mppi_path_weight: 10.0    # 横向偏差 (超过 0.8m 饱和, 绕行不被二次惩罚)
+mppi_heading_weight: 5.0  # 航向偏差 (封顶 0.5rad)
+mppi_obstacle_weight: 20.0  # 间隙梯度: footprint 离障碍 < mppi_clearance_ref 开始计
 mppi_control_weight: 0.05
 mppi_speed_weight: 2.0
-mppi_goal_weight: 1.5
+mppi_angular_weight: 2.0  # (w - 曲率前馈)^2
+mppi_goal_weight: 15.0    # 终端延误 (秒): 停车等 3s 必须比绕行更贵
+mppi_clearance_ref: 0.35  # 参考间隙 (m): 居中 0.35m 障碍实离 ~0.28m 通过
+mppi_twirl_weight: 0.1
 
 # NMPC (path_controller_name=nmpc 时生效)
 nmpc_horizon: 25

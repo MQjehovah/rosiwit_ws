@@ -174,19 +174,34 @@ struct ControllerConfig
   /// 控制周期 (s): 模型型控制器 (LQR) 的离散 dt, 由 controller_frequency 决定.
   /// 不要再在控制器里硬编码 0.1 —— 改频率会让增益和实际周期不匹配.
   double control_dt = 0.1;
-  // MPPI tuning (ignored by other controllers).
-  int mppi_horizon = 20;
-  int mppi_samples = 160;
+  // MPPI tuning (ignored by other controllers). 默认值 = 实车 default.yaml 的调参结果
+  // (2026-12-09, 生产链路离线回归 test_mppi_production_chain).
+  int mppi_horizon = 30;
+  int mppi_samples = 300;
   double mppi_dt = 0.1;
-  double mppi_lambda = 0.8;
-  double mppi_sigma_v = 0.18;
-  double mppi_sigma_w = 0.35;
-  double mppi_path_weight = 2.0;
-  double mppi_heading_weight = 0.4;
-  double mppi_obstacle_weight = 0.03;
-  double mppi_control_weight = 0.03;
+  /// 温度 lambda: 必须和代价量级匹配. 过小 -> 有效样本数塌到 1, 输出退化成
+  /// "最小代价样本", 每拍左右跳.
+  double mppi_lambda = 0.2;
+  /// 纵向采样: "减速族"的减速量尺度 (m/s, 半正态). 一半样本贴着速度剖面.
+  double mppi_sigma_v = 0.25;
+  /// 横向采样: 角速度噪声 (rad/s), 一半是全程偏置、一半是 AR(1) 平滑噪声.
+  double mppi_sigma_w = 0.12;
+  double mppi_path_weight = 10.0;
+  double mppi_heading_weight = 5.0;
+  /// 间隙梯度权重: footprint 离障碍 < clearance_ref 开始计代价 (归一化到 [0,1]).
+  double mppi_obstacle_weight = 20.0;
+  double mppi_control_weight = 0.05;
   double mppi_speed_weight = 2.0;
-  double mppi_goal_weight = 1.5;
+  /// 角速度跟踪: (w - w_ref)², w_ref 来自速度剖面的角速度 (v*kappa), 没有轨迹时为 0.
+  /// 有了它, 转向是"跟踪曲率前馈 + 采样修正残差", 不必靠采样从 0 慢慢爬到 0.8rad/s.
+  double mppi_angular_weight = 2.0;
+  /// 终端项: 延误代价. 进度亏额折算成秒 (相对"按剖面本应走到的地方"),
+  /// 只罚落后不奖励超前, 所以不会像"到目标的欧氏距离"那样鼓励切内角.
+  double mppi_goal_weight = 15.0;
+  /// 间隙 critic 的参考间隙 (m): footprint 离最近障碍小于它开始计代价.
+  double mppi_clearance_ref = 0.35;
+  /// 原地打转惩罚: |w| 大而 |v| 小时计代价, 避免"该走却在转".
+  double mppi_twirl_weight = 0.1;
   // ---- NMPC (ignored by other controllers) ----
   int nmpc_horizon = 25;
   int nmpc_iterations = 3;

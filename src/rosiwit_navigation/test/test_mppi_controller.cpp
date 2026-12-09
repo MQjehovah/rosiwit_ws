@@ -43,7 +43,8 @@ Path makeStraightPath()
 Path makeReversePath()
 {
   Path path;
-  for (double x = 0.0; x >= -0.8 - 1e-9; x -= 0.1) {
+  // 3m: 太短的路径上, 采样时域 (3s) 会越过路径终点, 测不出倒车加速本身.
+  for (double x = 0.0; x >= -3.0 - 1e-9; x -= 0.1) {
     path.points.emplace_back(Pose2D(x, 0.0, 0.0));
     path.points.back().velocity_x = -1.0;
   }
@@ -103,32 +104,38 @@ TEST(MppiController, SoftBlueInflationDoesNotForceCrawl)
   controller.setPath(makeStraightPath());
   controller.setLocalCostmap(makeLocalGrid(50));
 
+  VelocityCommand cmd(0.0, 0.0, 0.0);
   std::vector<double> speeds;
   for (int i = 0; i < 10; ++i) {
-    const auto command = controller.computeVelocityCommand(
-      Pose2D(0.0, 0.0, 0.0), VelocityCommand(0.0, 0.0, 0.0));
-    speeds.push_back(command.linear_x);
+    // 控制器的"当前速度"输入是上一拍实际下发的指令 (闭环反馈).
+    cmd = controller.computeVelocityCommand(Pose2D(0.0, 0.0, 0.0), cmd);
+    speeds.push_back(cmd.linear_x);
   }
   EXPECT_GT(speeds.back(), 0.10);
 }
 
-TEST(MppiController, RampsWhenMeasuredVelocityIsZero)
+TEST(MppiController, RampsUpWhenCommandIsFedBack)
 {
-  // 复现仿真里 odom.twist 恒为 0 的情况: 如果只看当前速度,
-  // MPPI 每个周期都被限制在 max_accel*dt, 机器人会一直 0.04m/s 爬行.
+  // 加速度限制靠"当前速度 = 上一拍下发的指令"闭环推进. 控制器不再拿
+  // "自己上一拍的输出"和输入取 max —— 那样车被安全层压停时, 控制器仍按
+  // 0.6~0.8m/s 往前推演 (见 test_mppi_production_chain 的现场复现).
   auto controller = makeController();
   controller.setPath(makeStraightPath());
   controller.setLocalCostmap(makeLocalGrid(0));
 
+  VelocityCommand cmd(0.0, 0.0, 0.0);
   std::vector<double> speeds;
   for (int i = 0; i < 10; ++i) {
-    const auto command = controller.computeVelocityCommand(
-      Pose2D(0.0, 0.0, 0.0), VelocityCommand(0.0, 0.0, 0.0));
-    speeds.push_back(command.linear_x);
+    cmd = controller.computeVelocityCommand(Pose2D(0.0, 0.0, 0.0), cmd);
+    speeds.push_back(cmd.linear_x);
   }
   ASSERT_EQ(speeds.size(), 10u);
   EXPECT_GT(speeds.back(), speeds.front() + 0.02);
   EXPECT_GT(speeds.back(), 0.10);
+  // 每拍不超过一个加速度窗口
+  for (size_t i = 1; i < speeds.size(); ++i) {
+    EXPECT_LE(speeds[i] - speeds[i - 1], 0.5 * 0.1 + 1e-6);
+  }
 }
 
 TEST(MppiController, ReversePathCommandsNegativeVelocity)
@@ -137,20 +144,29 @@ TEST(MppiController, ReversePathCommandsNegativeVelocity)
   controller.setPath(makeReversePath());
   controller.setLocalCostmap(makeLocalGrid(0));
 
+  VelocityCommand cmd(0.0, 0.0, 0.0);
   std::vector<double> speeds;
   for (int i = 0; i < 5; ++i) {
-    const auto command = controller.computeVelocityCommand(
-      Pose2D(0.0, 0.0, 0.0), VelocityCommand(0.0, 0.0, 0.0));
-    speeds.push_back(command.linear_x);
+    cmd = controller.computeVelocityCommand(Pose2D(0.0, 0.0, 0.0), cmd);
+    speeds.push_back(cmd.linear_x);
   }
   ASSERT_EQ(speeds.size(), 5u);
-  EXPECT_LT(speeds.back(), -0.03);
+  EXPECT_LT(speeds.back(), -0.10);
 }
 
 TEST(MppiController, ReportsGoalReachedAtPathEnd)
 {
   auto controller = makeController();
   controller.setPath(makeStraightPath());
+  controller.setLocalCostmap(makeLocalGrid(0));
+  // 刚拿到路径时进度在起点: 即使终点离车很近 (闭环/往返路径的终点就在起点
+  // 旁边) 也不能判到达 —— 必须同时确认沿路径的进度已经走到末端.
+  EXPECT_FALSE(controller.isGoalReached(Pose2D(2.0, 0.0, 0.0)));
+  // 车在路径末端: 第一拍把进度定位到末端, 之后判到达.
+  VelocityCommand cmd(0.0, 0.0, 0.0);
+  for (int i = 0; i < 3; ++i) {
+    cmd = controller.computeVelocityCommand(Pose2D(2.0, 0.0, 0.0), cmd);
+  }
   EXPECT_TRUE(controller.isGoalReached(Pose2D(2.0, 0.0, 0.0)));
   EXPECT_FALSE(controller.isGoalReached(Pose2D(1.0, 0.0, 0.0)));
 }

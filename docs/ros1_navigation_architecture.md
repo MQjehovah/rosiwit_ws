@@ -41,7 +41,9 @@ ROS 接口层  ros1_ws/src/rosiwit_navigation_ros1
    - 每个任务选一个 `IControllerStrategy`：
      - `rpp`：默认路径跟踪，解析反馈 + 曲率限速 + 路径避障；
      - `lqr`：密集路径贴线，支持倒车；
-     - `mppi`：采样 MPC，动态障碍/绕行；
+     - `mppi`：采样 MPC（2026-12-09 重写：参考序列 + 残差热启动、间隙梯度、选边；
+       `current_velocity` 必须传上一拍实际下发的指令，见
+       `IControllerStrategy::usesCommandedVelocity`）；
      - `dwa`：低速备用；
      - `teb` / `teb_local`：弹性带/官方 TEB；
      - `nmpc`：iLQR 非线性 MPC；
@@ -68,7 +70,7 @@ ROS 接口层  ros1_ws/src/rosiwit_navigation_ros1
 |---|---|---|---|---|
 | rpp | ✓ | ✓ | ✓ | 默认 |
 | lqr | ✓ | ✓ | ✓ | 密集路径 |
-| mppi | ✓ | ✗ | ✗ | 采样控制 |
+| mppi | ✓ | ✗ | ✗ | 采样控制；要求 `usesCommandedVelocity()` |
 | dwa | ✓ | ✗ | ✗ | 低速 |
 | teb/teb_local | ✓ | ✓/✗ | ✓/✗ | 官方 TEB 支持动态障碍 |
 | nmpc | ✓ | ✗ | ✗ | iLQR，不支持倒车 |
@@ -102,13 +104,31 @@ ROS 接口层  ros1_ws/src/rosiwit_navigation_ros1
 5. 限速单源开关：`safety_slowdown_enabled: false` 时安全层只 STOP，平滑减速交给
    clearance/CBF；默认仍保持旧的双层行为。
 6. CBF/TEB 动态障碍已接线；控制器 reset/终点/除零/A* 权重等一致性修复。
+7. MPPI 重写为真正的 MPPI（2026-12-09）。旧实现的问题（生产链路离线复现）：
+   每拍把标称序列覆盖成纯跟踪前馈（等效带噪声的 pure pursuit，弯道横向误差
+   0.18/0.22m）、`lambda=0.5` 对上千年量级的障碍项使权重塌到单样本、
+   footprint-aware 模式下控制器只拿到 0/100 raw 图（间隙代价没有梯度）、
+   采样起点取 `max(里程计, 自己上一拍输出)`（被安全层压停后仍按 0.8m/s
+   推演）、重规划按比例保留进度索引、低速时进度索引冻结导致冲过终点。
+   正对路径的障碍左右对称，加权平均回到直行 —— 增加选边（带滞回）。
+   回归：`test_mppi_production_chain`（default.yaml 参数 + 节点真实处理顺序：
+   clearance 限速 / 整形 / SafetyMonitor）。
+8. RPP 横向偏移无解时的兜底：全局 A*（叠加局部实时障碍）沿原路径在障碍
+   远端之后找重入点，拼接后继续 RPP（`avoid_replan_enabled`）。
 
 **仍需后续**
 1. 覆盖包内旧 `zigzag/spiral/zone_decomposer` 仍保留（ROS2/历史测试使用），
    尚未与 `ZoneCoveragePlanner` 做统一 A/B 后删除。
 2. 多折返段目前是"保持原路径前进"，不是把每个折返都转成倒车段；需要按段类型区分。
 3. 主 spinner 上的 scan/voxel 处理仍可能延迟 `diagnostics`/action 回调（控制已不受影响）。
-4. 参数面大、节点级流水线回归仍不足。
+4. 参数面大、节点级流水线回归仍不足（MPPI 已有一条，其它控制器/恢复链路没有）。
+5. 安全层 STOP 把线速度和角速度一起清零：车在障碍前被停住后连转向也被禁止，
+   只能等 recovery。新 MPPI 靠"提前让开"避免进入这个状态，但没有从根上解决；
+   改安全层语义需要实车验证。
+6. 仓库里 3 个与本次无关的既有失败单测：`test_coverage_grid`
+   （行段 y 偏差 0.225）、`test_hybrid_astar`（FootprintRejectsGoalTooCloseToWall）、
+   `test_safety_monitor`（StoppedCommandUsesForwardZoneNotRotationCircle，
+   与 2026-10-28 的旋转区判定改动不一致，测试已过时）。
 
 ## 6. 建议的演进顺序
 
