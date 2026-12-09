@@ -419,4 +419,10 @@ catkin_install_python(PROGRAMS scripts/load_saved_map.py
 # T1 反光板绝对定位节点: rosrun rosiwit_slam_ros1 reflector_absolute_node.py
 catkin_install_python(PROGRAMS scripts/reflector_absolute_node.py
     DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
+# 反光板对观测插件 (独立节点 + 纯逻辑库): 不 import 核心, 关掉对 SLAM 零影响。
+# reflector_pairs.py 必须与节点装在同一目录, 节点用 __file__ 同目录 import。
+catkin_install_python(PROGRAMS scripts/reflector_pairs.py
+    DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
+catkin_install_python(PROGRAMS scripts/reflector_observe_node.py
+    DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 install(DIRECTORY launch config DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})

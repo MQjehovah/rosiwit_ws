@@ -1,0 +1,251 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""反光板对观测插件节点 (独立, 不改核心)。
+
+为什么是插件: 核心只负责 SLAM; 反光板对这件事在核心之外, 通过自己的话题接入。
+  - 不 import 核心节点, 不被核心 import
+  - 只订点云 (+ 可选位姿), 只发自己的话题
+  - 关掉这个节点, 核心行为完全不变
+
+功能
+  1. 强度聚类 -> 按中心间距认板对 (10/20/30/40cm 就是 ID, 不用位姿)
+  2. 观测账本: base_footprint 系的 (x,y,z,yaw,sep), 追加写 JSONL
+     -> 后端重优化改了位姿, 后处理重算一次坐标即可, 不会留在旧误差上
+  3. 可选绝对位姿: 用已知板对做配准, 发到独立话题 (默认关闭)
+
+启动:
+  roslaunch rosiwit_slam_ros1 reflector_observe.launch
+  rosrun  rosiwit_slam_ros1 reflector_observe_node.py _observation_log:=/tmp/a.jsonl
+"""
+import json
+import math
+import os
+import sys
+
+import numpy as np
+import rospy
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
+from sensor_msgs.msg import PointCloud2
+from std_msgs.msg import String
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from reflector_pairs import (ObservationLog, PairDetector, PairMatcher,
+                             cluster_centroids, make_observation, pair_to_body)
+
+
+def rpy_to_R(roll, pitch, yaw):
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    return np.array([
+        [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+        [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+        [-sp, cp * sr, cp * cr],
+    ])
+
+
+def yaw_of(q):
+    return math.atan2(2.0 * (q.w * q.z + q.x * q.y),
+                      1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+
+def deg2rad(d):
+    return d * math.pi / 180.0
+
+
+def as_bool(v):
+    """roslaunch 的 _publish_absolute:=false 是字符串, bool('false') 会是 True。"""
+    if isinstance(v, str):
+        return v.strip().lower() in ('1', 'true', 'yes', 'on')
+    return bool(v)
+
+
+class ReflectorObserveNode(object):
+    def __init__(self):
+        p = rospy.get_param('~')
+        self.cloud_topic = p.get('cloud_topic', '/vanjee_points722')
+        self.pose_topic = p.get('pose_topic', '/curr_localization_pose')
+        self.frame = p.get('frame', 'map')
+        self.rate = float(p.get('rate', 5.0))
+        self.pose_timeout = float(p.get('pose_timeout', 1.0))
+
+        # ---- 检测参数 (与核心同一套物理量, 但独立实现) ----
+        self.intensity_min = float(p.get('intensity_min', 150.0))
+        self.link_dist = float(p.get('cluster_link_dist', 0.20))
+        self.min_pts = int(p.get('cluster_min_pts', 3))
+        self.max_pts = int(p.get('cluster_max_pts', 300))
+        self.min_range = float(p.get('min_range', 0.3))
+
+        lb = p.get('lidar_in_base', {}) or {}
+        self.R_lb = rpy_to_R(deg2rad(float(lb.get('roll', 39.37))),
+                             deg2rad(float(lb.get('pitch', 1.13))),
+                             deg2rad(float(lb.get('yaw', 89.9))))
+        self.t_lb = (float(lb.get('x', 0.4145)), float(lb.get('y', 0.0193)),
+                     float(lb.get('z', 0.9844)))
+
+        # ---- 板对: 间距编码 = 身份 ----
+        codes = []
+        for c in (p.get('reflector_pairs', []) or []):
+            code = float(c['code'])
+            name = str(c.get('name') or ('P%.2f' % code))
+            codes.append((code, name))
+        self.detector = PairDetector(codes,
+                                     tol=float(p.get('pair_tolerance', 0.035)),
+                                     dz_max=float(p.get('pair_dz_max', 0.15)),
+                                     max_range=float(p.get('pair_max_range', 12.0)))
+
+        self.sigma_xy = float(p.get('sigma_xy', 0.05))
+        self.sigma_range = float(p.get('sigma_range', 0.15))
+        self.matcher = PairMatcher(p.get('pair_landmarks', []) or [],
+                                   max_range=float(p.get('max_match_range', 20.0)),
+                                   max_correction=float(p.get('max_correction', 10.0)),
+                                   max_correction_deg=float(p.get('max_correction_deg', 20.0)),
+                                   sigma_xy=self.sigma_xy,
+                                   sigma_yaw_min=float(p.get('sigma_yaw_min', 0.02)))
+
+        # ---- 观测账本 ----
+        self.session = str(p.get('session', ''))
+        self.obs_min_interval = float(p.get('observation_min_interval', 0.2))
+        self.log = ObservationLog(p.get('observation_log', ''))
+        self._last_obs = {}
+
+        # ---- 输出 ----
+        self.publish_absolute = as_bool(p.get('publish_absolute', False))
+        self.absolute_topic = p.get('absolute_topic', '/absolute_pose_reflector_pair')
+        self.pub_obs = rospy.Publisher(p.get('observation_topic',
+                                             '/reflector_observations'),
+                                       String, queue_size=20)
+        self.pub_abs = None
+        if self.publish_absolute:
+            self.pub_abs = rospy.Publisher(self.absolute_topic,
+                                           PoseWithCovarianceStamped, queue_size=2)
+
+        self.pose = None
+        self._last = 0.0
+        self._static_checked = False
+        rospy.Subscriber(self.cloud_topic, PointCloud2, self.cloud_cb, queue_size=2)
+        rospy.Subscriber(self.pose_topic, PoseStamped, self.pose_cb, queue_size=2)
+        rospy.on_shutdown(self.shutdown)
+        rospy.loginfo('[reflector_pair] codes=%s log=%s abs=%s',
+                      ', '.join('%s=%.2fm' % (n, c) for (c, n) in codes),
+                      self.log.path or '(off)',
+                      self.absolute_topic if self.publish_absolute else '(off)')
+
+    # ---------- 输入 ----------
+    def pose_cb(self, msg):
+        q = msg.pose.orientation
+        self.pose = (msg.pose.position.x, msg.pose.position.y, yaw_of(q),
+                     msg.header.stamp.to_sec())
+
+    def parse_cloud(self, msg):
+        """PointCloud2 -> (xyz (N,3), intensity (N,)) ; 缺字段返回 (None, None)。"""
+        fields = getattr(msg, 'fields', None)
+        if fields is None:
+            return None, None
+        fields = dict((f.name, f) for f in fields)
+        for k in ('x', 'y', 'z', 'intensity'):
+            if k not in fields:
+                return None, None
+        try:
+            step = int(msg.point_step)
+            n = int(msg.width) * int(msg.height)
+        except AttributeError:
+            return None, None
+        if step <= 0 or n <= 0:
+            return None, None
+        try:
+            dt = np.dtype({
+                'names': ['x', 'y', 'z', 'i'],
+                'formats': ['<f4', '<f4', '<f4', '<f4'],
+                'offsets': [fields['x'].offset, fields['y'].offset,
+                            fields['z'].offset, fields['intensity'].offset],
+                'itemsize': step,
+            })
+            arr = np.frombuffer(msg.data, dtype=dt,
+                                count=min(n, len(msg.data) // step))
+        except Exception as e:
+            rospy.logwarn_throttle(5.0, '[reflector_pair] parse: %s', e)
+            return None, None
+        xyz = np.column_stack((arr['x'], arr['y'], arr['z'])).astype(np.float64)
+        return xyz, arr['i'].astype(np.float64)
+
+    # ---------- 主回调 ----------
+    def cloud_cb(self, msg):
+        t = msg.header.stamp.to_sec()
+        if t - self._last < 1.0 / self.rate:
+            return
+        self._last = t
+
+        xyz, it = self.parse_cloud(msg)
+        if xyz is None or xyz.shape[0] == 0:
+            return
+        clusters = cluster_centroids(
+            xyz, it, intensity_min=self.intensity_min, min_range=self.min_range,
+            link_dist=self.link_dist, min_pts=self.min_pts, max_pts=self.max_pts)
+        if len(clusters) < 2:
+            return
+        pairs = self.detector.detect(clusters)
+        if not pairs:
+            return
+
+        body = [pair_to_body(pr, self.R_lb, self.t_lb) for pr in pairs]
+
+        for pb in body:
+            last = self._last_obs.get(pb['name'], -1e9)
+            if t - last < self.obs_min_interval:
+                continue
+            self._last_obs[pb['name']] = t
+            obs = make_observation(pb, t, self.session, self.sigma_xy)
+            self.log.write(obs, t)
+            self.pub_obs.publish(String(data=json.dumps(obs, ensure_ascii=False,
+                                                        sort_keys=True)))
+
+        if not self.publish_absolute or self.pub_abs is None or self.pose is None:
+            return
+        if t - self.pose[3] > self.pose_timeout:
+            rospy.logwarn_throttle(5.0, '[reflector_pair] pose stale, skip fix')
+            return
+        fix = self.matcher.match(body, self.pose[:3])
+        if fix is None:
+            return
+        self.publish_fix(fix, msg.header.stamp)
+
+    def publish_fix(self, fix, stamp):
+        m = PoseWithCovarianceStamped()
+        m.header.stamp = stamp
+        m.header.frame_id = self.frame
+        m.pose.pose.position.x = fix['x']
+        m.pose.pose.position.y = fix['y']
+        m.pose.pose.position.z = 0.0
+        m.pose.pose.orientation.z = math.sin(fix['yaw'] / 2.0)
+        m.pose.pose.orientation.w = math.cos(fix['yaw'] / 2.0)
+        cov = 36 * [0.0]
+        # 各向异性: 沿视线靠距离约束 (弱), 横向强。与核心 reflector 节点同一约定,
+        # 融合层按方向采纳, 不会用一对板的弱 yaw 去硬拽。
+        var_strong = fix['sigma_xy'] ** 2
+        var_weak = self.sigma_range ** 2
+        cb, sb = math.cos(fix['bearing']), math.sin(fix['bearing'])
+        cov[0] = var_strong * sb * sb + var_weak * cb * cb
+        cov[7] = var_strong * cb * cb + var_weak * sb * sb
+        cov[1] = cov[6] = (var_weak - var_strong) * cb * sb
+        cov[35] = fix['sigma_yaw'] ** 2
+        m.pose.covariance = cov
+        self.pub_abs.publish(m)
+        rospy.loginfo_throttle(
+            2.0,
+            '[reflector_pair] fix n=%d x=%.3f y=%.3f yaw=%.2fdeg sig_yaw=%.2fdeg rms=%.3fm',
+            fix['n_pairs'], fix['x'], fix['y'], math.degrees(fix['yaw']),
+            math.degrees(fix['sigma_yaw']), fix['rms'])
+
+    def shutdown(self):
+        self.log.close()
+
+
+def main():
+    rospy.init_node('reflector_observe')
+    ReflectorObserveNode()
+    rospy.spin()
+
+
+if __name__ == '__main__':
+    main()

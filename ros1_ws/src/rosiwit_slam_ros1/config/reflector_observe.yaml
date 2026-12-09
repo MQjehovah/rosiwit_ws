@@ -1,0 +1,57 @@
+# 反光板对观测插件 —— reflector_observe_node.py 参数
+#
+# 独立节点: 不改核心、不被核心 import, 关掉它对 SLAM 零影响。
+#   1) 建图/巡检: 只记观测账本 (base_footprint 系), 不解算绝对位姿
+#   2) 需要绝对位姿时把 publish_absolute 设为 true, 并填好 pair_landmarks
+#
+# 为什么记 body 系而不是 map 系: 后端重优化会改位姿, 写死的 map 坐标就废了。
+# 观测留在 body 系, 后处理用优化后的位姿重算一次即可 (tools/landmark_map)。
+
+rate: 5.0                        # 处理频率上限 (Hz), 省 CPU
+cloud_topic: /vanjee_points722   # 必须带 intensity
+pose_topic: /curr_localization_pose
+frame: map
+
+# ---- 检测 (与核心同一套物理量) ----
+intensity_min: 150.0             # 实机贴纸 182~206, 墙面 90~120
+# 必须小于最小对间距 (0.199m 那对), 否则两块板会被连成一个簇, 间距编码直接丢失。
+cluster_link_dist: 0.08
+cluster_min_pts: 3
+cluster_max_pts: 300
+min_range: 0.3                   # 雷达系 ±0.12m 的固定高强簇不是反光板
+
+lidar_in_base: {x: 0.4145, y: 0.0193, z: 0.9844, roll: 39.37, pitch: 1.13, yaw: 89.9}
+
+# ---- 板对: 中心间距就是身份 ----
+# 14004361 走廊中段 4 对, 实测中心间距 0.199/0.286/0.405/0.499 m。
+# 间距在 lidar 系直接量, 不经过位姿, 所以沿廊漂移不会认错对象。
+reflector_pairs:
+  - {code: 0.20, name: A-1}
+  - {code: 0.29, name: A-2}
+  - {code: 0.41, name: B-1}
+  - {code: 0.50, name: B-2}
+pair_tolerance: 0.035            # 码间距最小 8.7cm, 取 ±3.5cm
+pair_dz_max: 0.15                # 同一对两块板高度差上限 (m)
+pair_max_range: 12.0             # 再远簇会并合, 间距不可信
+
+# ---- 观测账本 ----
+observation_log: ~/.ros/reflector_observations.jsonl   # 置空关闭
+observation_topic: /reflector_observations
+observation_min_interval: 0.2    # 同一个板对最小记录间隔 (s)
+session: ''                      # 建图会话名, 后处理按它分组
+
+# ---- 绝对位姿 (可选) ----
+publish_absolute: false          # true 才解算, 发到独立话题, 不占 /absolute_pose
+absolute_topic: /absolute_pose_reflector_pair
+sigma_xy: 0.05                   # 横向标准差 (m)
+sigma_range: 0.15                # 沿视线标准差 (m), 比横向弱
+sigma_yaw_min: 0.02              # yaw 标准差下限 (rad)
+max_match_range: 20.0
+max_correction: 10.0
+max_correction_deg: 20.0
+pose_timeout: 1.0
+
+# 已标定的板对中心 (map 系), 例如:
+#   - {name: A-1, x: -108.90, y: -113.08, yaw: 0.0}
+# yaw 是板轴方向 (无向, ±pi/2 内), 由后处理生成。
+pair_landmarks: []

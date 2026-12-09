@@ -1,0 +1,21 @@
+<launch>
+  <!-- 反光板对观测插件: 独立节点, 不影响核心 SLAM。
+       默认只记观测账本 (body 系), 不解算绝对位姿。
+
+       建图/巡检:   roslaunch rosiwit_slam_ros1 reflector_observe.launch
+       指定会话名:  roslaunch rosiwit_slam_ros1 reflector_observe.launch session:=corridor_a
+       打开绝对位姿: publish_absolute:=true (需先填 pair_landmarks) -->
+  <arg name="config" default="$(find rosiwit_slam_ros1)/config/reflector_observe.yaml"/>
+  <arg name="observation_log"
+       default="$(env HOME)/.ros/reflector_observations.jsonl"/>
+  <arg name="session" default=""/>
+  <arg name="publish_absolute" default="false"/>
+
+  <node pkg="rosiwit_slam_ros1" type="reflector_observe_node.py"
+        name="reflector_observe" output="screen">
+    <rosparam file="$(arg config)" command="load"/>
+    <param name="observation_log" value="$(arg observation_log)"/>
+    <param name="session" value="$(arg session)"/>
+    <param name="publish_absolute" value="$(arg publish_absolute)"/>
+  </node>
+</launch>
