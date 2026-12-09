@@ -170,6 +170,8 @@ public:
     uint64_t getRevision() const override;
     bool getHighRatePose(double t, PoseStamped& out) override;
     bool getPoseCov(PoseStamped& out, Eigen::Matrix<double, 6, 6>& cov) override;
+    /// init 时从配置读到的雷达 -> IMU 外参 (定位模式输出点云转到 IMU 系用); 配置里没有或格式不对返回 false。
+    bool getLidarToImu(Eigen::Matrix4f& out) const;
     double getMatchingDegree() const override;    void onAbsolute(const PoseStamped& pose, const Eigen::Matrix<double, 6, 6>& cov) override;
     /// 运动先验的等效不确定度 (米/弧度)
     bool priorUncertainty(double& xy_sigma, double& yaw_sigma) const override;
@@ -300,7 +302,7 @@ private:
     /// 上次触发后端的 m_frame_count (防止"计数停在 50 的倍数"时每帧都优化)
     size_t m_last_optimize_kf_ = 0;
 
-    // 雷达 -> IMU 外参 (ROS1 override YAML 顶层 r_il/t_il);
+    // 雷达 -> IMU 外参 (init 时从 global.extrinsics 读; 旧位置根节点 r_il/t_il 不再读);
     // 定位模式输出点云前需要先把扫描转到 IMU 系。
     bool m_lidar_to_imu_valid = false;
     Eigen::Matrix4f m_lidar_to_imu = Eigen::Matrix4f::Identity();

@@ -282,20 +282,26 @@ bool SlamPipeline::init(const std::string& config_path) {
         return false;
     }
 
-    // 雷达 -> IMU 外参 (ROS1 层在 override YAML 顶层注入)。定位模式输出
-    // body_cloud/world_cloud 时必须先把扫描转到 IMU 系, 否则倾斜安装的雷达
-    // 会把点云/地图整体转歪 (实机 43 度倾斜安装就是这种情况)。
-    if (cfg["r_il"] && cfg["r_il"].IsSequence() && cfg["r_il"].size() == 9) {
+    const YAML::Node glob = cfg["global"];
+
+    // 雷达 -> IMU 外参: 只从 global.extrinsics 读 (2026-12-09; 与建图前端、定位管线同一处配置,
+    // 旧位置根节点 r_il/t_il 不再读)。外参一般从 TF 读取 (ROS2 层解析后写进 override YAML 的
+    // 这一段), 没有 TF 时读到的是配置值。定位模式输出 body_cloud/world_cloud 时必须先把扫描
+    // 转到 IMU 系, 否则倾斜安装的雷达会把点云/地图整体转歪 (实机 43 度倾斜安装就是这种情况)。
+    const YAML::Node gext = glob ? glob["extrinsics"] : YAML::Node();
+    const YAML::Node ext_r = gext ? gext["imu_lidar_rotation"] : YAML::Node();
+    const YAML::Node ext_t = gext ? gext["imu_lidar_translation"] : YAML::Node();
+    if (ext_r && ext_r.IsSequence() && ext_r.size() == 9) {
         Eigen::Matrix3d R;
         for (int r = 0; r < 3; ++r) {
             for (int c = 0; c < 3; ++c) {
-                R(r, c) = cfg["r_il"][r * 3 + c].as<double>();
+                R(r, c) = ext_r[r * 3 + c].as<double>();
             }
         }
         Eigen::Vector3d t = Eigen::Vector3d::Zero();
-        if (cfg["t_il"] && cfg["t_il"].IsSequence() && cfg["t_il"].size() == 3) {
-            t << cfg["t_il"][0].as<double>(), cfg["t_il"][1].as<double>(),
-                 cfg["t_il"][2].as<double>();
+        if (ext_t && ext_t.IsSequence() && ext_t.size() == 3) {
+            t << ext_t[0].as<double>(), ext_t[1].as<double>(),
+                 ext_t[2].as<double>();
         }
         m_lidar_to_imu.setIdentity();
         m_lidar_to_imu.block<3, 3>(0, 0) = R.cast<float>();
@@ -303,7 +309,6 @@ bool SlamPipeline::init(const std::string& config_path) {
         m_lidar_to_imu_valid = true;
     }
 
-    const YAML::Node glob = cfg["global"];
     auto g = [&](const char* key) -> YAML::Node {
         if (glob && glob[key]) return glob[key];
         return cfg[key];
@@ -1696,6 +1701,12 @@ void SlamPipeline::setMountExtrinsic(const Eigen::Matrix3d& r_base_lidar,
                                      const Eigen::Vector3d& t_il,
                                      const Eigen::Vector3d& t_base_lidar) {
     if (m_localization) m_localization->setMountExtrinsic(r_base_lidar, r_il, t_il, t_base_lidar);
+}
+
+bool SlamPipeline::getLidarToImu(Eigen::Matrix4f& out) const {
+    if (!m_lidar_to_imu_valid) return false;
+    out = m_lidar_to_imu;
+    return true;
 }
 
 void SlamPipeline::requestRelocalization() {

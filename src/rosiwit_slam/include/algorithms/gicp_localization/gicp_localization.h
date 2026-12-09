@@ -29,7 +29,7 @@ public:
     bool getPose(PoseStamped& out) override;
 
 private:
-    // 雷达 -> IMU 外参 (ROS1 override YAML 顶层 r_il/t_il). 定位路径不经过建图前端,
+    // 雷达 -> IMU 外参 (init 时从 global.extrinsics 读; 旧位置根节点 r_il/t_il 不再读). 定位路径不经过建图前端,
     // 需要自己把扫描转到 IMU 系; 实机雷达前倾 43 度时不转就永远配不上。
     bool m_lidar_to_imu_valid = false;
     Eigen::Matrix4f m_lidar_to_imu = Eigen::Matrix4f::Identity();

@@ -285,7 +285,7 @@ private:
     /// 调用 resetCorridorState() 完整重置。tag 用于日志。
     void adoptPoseRelock(const PoseStamped& pose, const char* tag);
 
-    // 雷达 -> IMU 外参 (ROS1 override YAML 顶层的 r_il/t_il)。
+    // 雷达 -> IMU 外参 (init 时从 global.extrinsics 读; 旧位置根节点 r_il/t_il 不再读)。
     // 建图前端在内部做了这个变换, 定位路径没有; 实机雷达前倾 43 度时,
     // 不改会把雷达系点云直接和 IMU/车体系的图做匹配, 永远收敛不了。
     bool m_lidar_to_imu_valid = false;
