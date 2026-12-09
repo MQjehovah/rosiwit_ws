@@ -215,6 +215,12 @@ double RppController::offsetClearance(double offset, double dist) const
 void RppController::setPath(const core::Path & path)
 {
   path_ = path;
+  avoid_offset_ = 0.0;
+  avoid_target_ = 0.0;
+  avoid_side_ = 0;
+  avoid_active_ = false;
+  avoid_clear_cycles_ = 0;
+  avoid_no_solution_ = false;
   rebuild();
   updateLaneProfile();
 }
@@ -409,6 +415,12 @@ void RppController::reset()
   s_.clear();
   v_lim_.clear();
   traj_ = core::TimedTrajectory();
+  avoid_offset_ = 0.0;
+  avoid_target_ = 0.0;
+  avoid_side_ = 0;
+  avoid_active_ = false;
+  avoid_clear_cycles_ = 0;
+  avoid_no_solution_ = false;
 }
 
 void RppController::setVelocityLimit(double linear_x, double angular_z)
@@ -525,43 +537,50 @@ core::VelocityCommand RppController::computeVelocityCommand(
   const size_t la = lookaheadIndex(s_cur_ + L);
   const auto & ref = path_.points[la].pose;
 
-  // ---- 路径避障 (可配置): 前方路径被挡 -> 选左/右做横向偏移绕行, 通过后回原线 ----
+  // ---- 路径避障 (可持续): 前方路径被挡 -> 按当前局部代价连续求左右可行偏移 ----
+  // 旧实现只选 0.4/0.6/0.8 三档并锁死一侧, 遇到连续/交替障碍只能停.
   double avoid_dx = 0.0, avoid_dy = 0.0;
   if (cfg_.path_avoidance && cfg_.avoid_max_offset > 0.0) {
     const double trig = std::max(0.3, cfg_.avoid_trigger_dist);
     const double cdt = cfg_.control_dt > 1e-3 ? cfg_.control_dt : 0.1;
     const double rate = std::max(0.05, cfg_.avoid_rate) * cdt;
-    const bool blocked = pathBlockedAhead(trig, avoid_offset_);
+    const double max_off = cfg_.avoid_max_offset;
+    const bool center_blocked = pathBlockedAhead(trig, 0.0);
     double target = 0.0;
-    if (blocked) {
-      avoid_hold_ = 2.0;
-      // 选边: 在最大偏移处看哪边能过 (给足绕行空间), 之后一直用这边.
-      if (avoid_side_ == 0) {
-        const double m = cfg_.avoid_max_offset;
-        if (!pathBlockedAhead(trig, m)) { avoid_side_ = +1; }
-        else if (!pathBlockedAhead(trig, -m)) { avoid_side_ = -1; }
+    if (center_blocked) {
+      // 每拍都重新扫描左右可行偏移; 目标=可行偏移里最小 |offset|,
+      // 同时加"靠近当前偏移"的连续性权重, 避免左右来回跳.
+      double best_score = 1e18;
+      double best_off = 0.0;
+      const double step = 0.05;
+      for (double o = -max_off; o <= max_off + 1e-9; o += step) {
+        if (pathBlockedAhead(trig, o)) { continue; }
+        double score = std::fabs(o) + 0.8 * std::fabs(o - avoid_offset_);
+        // 换边惩罚: 只有另一侧明显更小才换, 防止连续障碍时左右摆.
+        if (avoid_side_ != 0 && o * avoid_side_ < 0.0) { score += 0.50; }
+        if (score < best_score) { best_score = score; best_off = o; }
       }
-      if (avoid_side_ != 0) {
-        // 在同一侧找"最小的能过偏移"; 越靠近障碍需要越大 (每拍重算, 会随距离增长)
-        const double cand[] = {0.40, 0.60, 0.80};
-        double need = cfg_.avoid_max_offset;
-        for (size_t k = 0; k < 3; ++k) {
-          const double off = std::min(cand[k], cfg_.avoid_max_offset);
-          if (!pathBlockedAhead(trig, avoid_side_ * off)) { need = off; break; }
-        }
-        avoid_target_ = avoid_side_ * need;
-      }
-      target = avoid_target_;
-    } else {
-      // 刚经过障碍: 保持偏移一小段, 避免"一清就回"造成来回摆
-      avoid_hold_ = std::max(0.0, avoid_hold_ - cdt);
-      if (avoid_hold_ > 0.0) {
-        target = avoid_target_;
+      if (best_score < 1e17) {
+        target = best_off;
+        avoid_side_ = best_off > 1e-6 ? 1 : (best_off < -1e-6 ? -1 : 0);
+        avoid_no_solution_ = false;
       } else {
-        target = 0.0;
-        if (std::fabs(avoid_offset_) < 1e-3) { avoid_side_ = 0; avoid_target_ = 0.0; }
+        // 左右都被挡: 保持当前侧最大偏移, 由上层重规划/安全层兜底.
+        const int side = avoid_side_ != 0 ? avoid_side_ : (avoid_offset_ >= 0.0 ? 1 : -1);
+        target = side * max_off;
+        avoid_no_solution_ = true;
+      }
+      avoid_clear_cycles_ = 0;
+    } else {
+      // 中心线恢复: 连续 3 拍都清空才回线, 避免门前一闪一回.
+      if (avoid_clear_cycles_ < 1000) { ++avoid_clear_cycles_; }
+      target = (avoid_clear_cycles_ >= 3) ? 0.0 : avoid_offset_;
+      if (std::fabs(avoid_offset_) < 1e-3 && target == 0.0) {
+        avoid_side_ = 0;
+        avoid_no_solution_ = false;
       }
     }
+    avoid_target_ = target;
     if (avoid_offset_ < target) {
       const double d = target - avoid_offset_;
       const double step = std::min(rate, std::sqrt(2.0 * 0.6 * d));
@@ -576,7 +595,8 @@ core::VelocityCommand RppController::computeVelocityCommand(
       static int dn = 0;
       if (++dn % 20 == 0) {
         std::cerr << "[Avoid] off=" << avoid_offset_ << " target=" << avoid_target_
-                  << " side=" << avoid_side_ << " blocked=" << (blocked ? 1 : 0) << std::endl;
+                  << " side=" << avoid_side_ << " blocked=" << (center_blocked ? 1 : 0)
+                  << " no_sol=" << (avoid_no_solution_ ? 1 : 0) << std::endl;
       }
     }
     if (avoid_active_) {

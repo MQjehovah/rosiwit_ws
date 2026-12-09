@@ -38,6 +38,8 @@ public:
   void setLocalCostmap(const core::CostmapGrid & grid) override;
   bool supportsFootprint() const override { return true; }
   void setTrajectory(const core::TimedTrajectory & traj) override { traj_ = traj; }
+  /// 左右都找不到可行绕行偏移 (需要上层重规划或安全层兜底).
+  bool avoidNoSolution() const { return avoid_no_solution_; }
   bool supportsMultiDirection() const override { return true; }
   bool supportsInPlaceRotation() const override { return true; }
 
@@ -95,6 +97,8 @@ private:
   int avoid_side_ = 0;           // 绕行方向: +1 左 / -1 右 / 0 未定
   bool avoid_active_ = false;    // 是否正在绕障
   double avoid_hold_ = 0.0;      // 通过障碍后保持偏移的时间 (s)
+  int avoid_clear_cycles_ = 0;   // 中心线连续可通行拍数 (回线滞回)
+  bool avoid_no_solution_ = false;  // 左右都无可行偏移 (交给上层重规划/安全层)
 };
 
 }  // namespace controllers
