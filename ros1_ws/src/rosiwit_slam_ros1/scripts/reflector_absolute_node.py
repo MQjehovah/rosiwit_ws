@@ -172,15 +172,36 @@ class ReflectorNode(object):
                 a = parent[a]
             return a
 
+        def union(i, j):
+            ri, rj = find(i), find(j)
+            if ri != rj:
+                parent[ri] = rj
+
         l2 = link * link
+
+        # 同格内的点必须按距离互连: 格边长 = link_dist, 同格最远可达 link*sqrt(3),
+        # 所以不能"同格即同簇"。2026-12-09 修复: 之前只在相邻格之间并查集, 整个簇落
+        # 在一个格子里时会退化成单点、再被 min_pts 全部滤掉 (约一半帧丢检测)。
+        for ids in cells.values():
+            for a in range(len(ids)):
+                pa = pts[ids[a]]
+                for b in range(a + 1, len(ids)):
+                    pb = pts[ids[b]]
+                    ddx = pa[0] - pb[0]
+                    ddy = pa[1] - pb[1]
+                    ddz = pa[2] - pb[2]
+                    if ddx * ddx + ddy * ddy + ddz * ddz <= l2:
+                        union(ids[a], ids[b])
+
+        # 相邻格: 每对格只处理一次 (半邻域)
         for (kx, ky, kz), ids in cells.items():
             for dx in (-1, 0, 1):
                 for dy in (-1, 0, 1):
                     for dz in (-1, 0, 1):
-                        other = cells.get((kx + dx, ky + dy, kz + dz))
-                        if not other or other is ids:
-                            continue
                         if (dx, dy, dz) <= (0, 0, 0):
+                            continue
+                        other = cells.get((kx + dx, ky + dy, kz + dz))
+                        if not other:
                             continue
                         for i in ids:
                             pi = pts[i]
@@ -190,9 +211,7 @@ class ReflectorNode(object):
                                 ddy = pi[1] - pj[1]
                                 ddz = pi[2] - pj[2]
                                 if ddx * ddx + ddy * ddy + ddz * ddz <= l2:
-                                    ri, rj = find(i), find(j)
-                                    if ri != rj:
-                                        parent[ri] = rj
+                                    union(i, j)
         groups = {}
         for i in range(nn):
             groups.setdefault(find(i), []).append(i)

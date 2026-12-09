@@ -10,6 +10,7 @@ before the node module is loaded. Run from this directory:
 import importlib.util
 import math
 import os
+import struct
 import sys
 import types
 import unittest
@@ -74,6 +75,28 @@ class _PointCloud2(object):
     def __init__(self, points, t=0.0):
         self.header = _Header(t)
         self._points = list(points)
+
+
+class _Field(object):
+    def __init__(self, name, offset):
+        self.name, self.offset = name, offset
+
+
+class _PointCloud2Raw(object):
+    """带 fields/data 的点云: 只有它能走到 numpy 快路径。
+
+    2026-12-09: 之前的测试桩都没有 fields, 所以 detect() 一直走 Python 回退,
+    numpy 快路径 (实机在用的那条) 从没被测过, 同格不并查集的 bug 才漏了。
+    """
+
+    def __init__(self, points, t=0.0):
+        self.header = _Header(t)
+        self.fields = [_Field('x', 0), _Field('y', 4), _Field('z', 8),
+                       _Field('intensity', 12)]
+        self.point_step = 16
+        self.width = len(points)
+        self.height = 1
+        self.data = b''.join(struct.pack('<ffff', *p) for p in points)
 
 
 class _Publisher(object):
@@ -203,6 +226,39 @@ class ReflectorNodeTest(unittest.TestCase):
         self.assertEqual(1, len(dets))
         self.assertAlmostEqual(3.0, dets[0][0], places=5)
         self.assertAlmostEqual(0.5, dets[0][1], places=5)
+
+    # ---- detect: numpy 快路径 (2026-12-09) ----
+    def test_numpy_fast_path_keeps_cluster_inside_one_cell(self):
+        # Break: 只在相邻格并查集 -> 整簇落在一个 0.2m 格子里时退化成 5 个单点,
+        # 被 min_pts 全滤掉, 这一帧什么都检测不到。
+        node = self.make_node(min_range=0.3, cluster_link_dist=0.2)
+        dets = node.detect(_PointCloud2Raw([(3.0, 0.5, -0.1, 200.0)] * 5))
+        self.assertEqual(1, len(dets))
+        self.assertAlmostEqual(3.0, dets[0][0], places=5)
+        self.assertAlmostEqual(0.5, dets[0][1], places=5)
+
+    def test_numpy_fast_path_does_not_merge_across_cell_diagonal(self):
+        # 同一个格子里最远可达 link*sqrt(3), 所以"同格"不等于"同簇"。
+        # 两点相距 0.19*sqrt(3)=0.33m > 0.2m, 必须分成两簇。
+        node = self.make_node(min_range=0.3, cluster_link_dist=0.2)
+        pts = ([(3.0, 0.0, 0.0, 200.0)] * 5
+               + [(3.19, 0.19, 0.19, 200.0)] * 5)
+        self.assertEqual(2, len(node.detect(_PointCloud2Raw(pts))))
+
+    def test_numpy_fast_path_agrees_with_python_fallback(self):
+        # 两条路径必须给同一组质心, 否则实机和离线回放会对不上。
+        pts = ([(3.0, 0.0, 0.0, 200.0)] * 5
+               + [(3.0, 0.6, 0.0, 200.0)] * 5
+               + [(5.0, 0.0, 0.0, 200.0)] * 3
+               + [(6.0, 0.0, 0.0, 50.0)] * 5)      # 低强度, 两条路径都要滤掉
+        node = self.make_node(min_range=0.3, cluster_link_dist=0.2)
+        msg = _PointCloud2Raw(pts)
+        msg._points = list(pts)
+        fast = sorted(tuple(round(v, 6) for v in c) for c in node.detect(msg))
+        slow = sorted(tuple(round(v, 6) for v in c) for c in node._detect_py(msg))
+        self.assertEqual(slow, fast)
+        self.assertEqual(3, len(fast))
+
 
     # ---- match: association gates ----
     def test_match_ignores_known_reflectors_beyond_max_match_range(self):

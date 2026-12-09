@@ -80,9 +80,23 @@ python3 -m unittest test_reflector_pairs test_reflector_observe_node -v
 - `test_reflector_pairs.py`：聚类/间距编码/轴归一/body 变换/配准/门限/账本（23 项）
 - `test_reflector_observe_node.py`：桩掉 ROS 的端到端（4 项）
 
-## 已知问题（核心侧，未在本次改动范围内）
+## 核心侧修复（2026-12-09）
 
-核心 `reflector_absolute_node.detect()` 的 numpy 快路径**只在相邻格之间并查集**，
-同一格内的点从不相连。整簇落在一个 0.2 m 格子里时会被拆成单点、再被 `min_pts`
-全部滤掉（约一半帧会丢）。现有单测没抓到，因为测试桩没有 `fields` 字段，走的是
-Python 回退路径。插件库里已经按"同格内也要按距离并查"实现，并有回归测试。
+`reflector_absolute_node.detect()` 的 numpy 快路径（实机在跑的那条）原来只在**相邻格**
+之间并查集，同一格内的点从不相连。整个簇落在一个 0.2 m 格子里时会退化成单点、被
+`min_pts` 全部滤掉——大约四分之一的帧直接丢检测。旧单测没抓到，因为测试桩没有
+`fields` 字段，`detect()` 一直走 Python 回退路径。
+
+已修：同格内也按距离并查（注意"同格"不等于"同簇"，格内最远可达 `link*sqrt(3)`）。
+
+用 `F:\remap_14004361_reflator_20261205.bag` 验证
+（`tools/detector_bench/compare_detect.py`，脚本里原样复刻了修复前的算法）：
+
+| 阈值 | 帧数 | 点/帧 | 簇/帧 修复前 | 簇/帧 修复后 | 修复前 0 个、修复后 ≥1 |
+|---|---|---|---|---|---|
+| 120 | 800 | 13 | 0.45 | 0.82 | **23.4%** |
+| 60 | 500 | 310 | 11.77 | 15.24 | 0（本来就有簇） |
+
+- 修复后与 O(n²) 参考实现（`_detect_py`）**完全一致**，平均质心差 0.0000 m
+- 代价：强度 60 时 15.0 → 18.3 ms/帧（+22%）；强度 120 时 0.55 → 0.59 ms/帧
+- 回归测试：`test_numpy_fast_path_keeps_cluster_inside_one_cell` 等 3 项
