@@ -218,6 +218,29 @@ TEST(SessionMap, PopAllKfsKeepsNewest) {
   EXPECT_EQ(sm.keyframes(), 0u);
 }
 
+// 2026-12-09 (AO7 东侧主通道): 锚回底图后的周期结算不能把子图清到只剩 1 帧 ——
+// 否则重锚后下次进入桥接时子图为空/太薄, 必须重建。popAllKfs 支持保留最近 N 帧。
+TEST(SessionMap, PopAllKfsKeepsWindow) {
+  SessionMap sm;
+  SessionMap::Config cfg{50.0, 0.15, 1000};
+  cfg.kf_min_dist = 1.0;
+  cfg.min_kf_hits = 0;   // 关掉动态点剔除
+  sm.configure(cfg);
+  sm.reset(makePose(0.0), 0.0);
+  for (int i = 0; i < 5; ++i)
+    sm.update(*makeCloud({{0.5, 0.0, 0.0}}), makePose(static_cast<double>(i)));
+  ASSERT_EQ(sm.keyframes(), 5u);
+
+  auto out = sm.popAllKfs(/*keep_newest=*/true, /*keep_n=*/3);
+  EXPECT_EQ(out.size(), 2u) << "5 帧里应交出最老的 2 帧";
+  EXPECT_EQ(sm.keyframes(), 3u) << "保留最近 3 帧作为桥接窗口";
+  EXPECT_GT(sm.size(), 0u) << "保留窗口内的点仍在视图里 (桥接目标不为空)";
+
+  auto out2 = sm.popAllKfs(/*keep_newest=*/true, /*keep_n=*/3);
+  EXPECT_TRUE(out2.empty()) << "只剩 3 帧时不应再交 (不空转 mergeChunk)";
+  EXPECT_EQ(sm.keyframes(), 3u);
+}
+
 // catkin_add_gtest 只链 GTEST_LIBRARIES (不含 gtest_main), 所以这里自带 main
 // 2026-12-02 审计 C3: v2 存的是世界系点云, 修正必须把点云/质心一起搬。
 // 之前只改 pose 不动点 -> 段级修正对跟踪目标是空操作。

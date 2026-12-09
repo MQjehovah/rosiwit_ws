@@ -683,6 +683,10 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         m_sm_write_corr_deg = getv<double>(smc, "write_max_corr_deg", m_sm_write_corr_deg);
         m_session_map_min_kf_hits =
             getv<int>(smc, "min_kf_hits", m_session_map_min_kf_hits);
+        // 锚回底图周期结算保留的最近关键帧数: 旧行为(=1)会把子图清到一帧,
+        // 下次桥接为空/太薄; 留一个滚动窗口供子图桥接使用。
+        m_settle_keep_kfs = std::max(
+            1, getv<int>(smc, "settle_keep_kfs", m_settle_keep_kfs));
         m_consistency_period = std::max(1, getv<int>(smc, "consistency_period_s", m_consistency_period));
     }
     // ---- 写图判据集中装配 (2026-12-01) ----
@@ -3712,8 +3716,15 @@ size_t LocalizationPipeline::settleSubmap(SettleReason why, const PoseStamped& a
             kfs = m_session_map.popLeavingKfs(at.trans);
             break;
         case SettleReason::AnchoredIdle:
+            // 保留最近 settle_keep_kfs 帧作为桥接窗口, 只把更老的并回账本。
+            // 原实现只留 1 帧 -> 重锚后周期结算把子图清到 ~3k 点, 下次进桥接
+            // 子图为空/太薄, 必须重建 (AO7 2026-12-09 东侧主通道现场)。
+            kfs = m_session_map.popAllKfs(
+                /*keep_newest=*/true,
+                static_cast<size_t>(std::max(1, m_settle_keep_kfs)));
+            break;
         case SettleReason::Manual:
-            // 保留最新一帧: 子图目标不能瞬间变空 (桥接态下这一帧可能就是丢跟踪的那帧)
+            // 手动结算保持原语义: 只留最新一帧, 把子图证据全部并回账本
             kfs = m_session_map.popAllKfs(/*keep_newest=*/true);
             break;
         case SettleReason::SessionEnd:

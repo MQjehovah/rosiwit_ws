@@ -116,9 +116,10 @@ public:
   /// 取出**全部**关键帧并清空 (2026-12-01)。
   /// 用于"位姿锚回底图后周期性结算": 原逻辑只有走出覆盖区才 mergeChunk,
   /// 桩上/小范围活动永远不触发, 子图证据全部留在内存、失电即丢。
-  /// keep_newest=true 时保留**最新一帧**关键帧 (它覆盖当前视野, 清空会让子图目标
-  /// 瞬间变空, 下一帧才补回来 —— 桥接态下这一帧可能就是丢跟踪的那一帧)。
-  std::vector<EpKf> popAllKfs(bool keep_newest = true);
+  /// keep_newest=true 时保留**最新 keep_n 帧**关键帧 (默认 1)。只留 1 帧会把
+  /// 子图清到 ~3k 点, 重锚后下次进桥接太薄/为空 (AO7 2026-12-09 现场);
+  /// 锚定结算应留一个滚动窗口 (session_map.settle_keep_kfs)。
+  std::vector<EpKf> popAllKfs(bool keep_newest = true, size_t keep_n = 1);
 
 private:
   void rebuildView() const;

@@ -165,17 +165,18 @@ void SessionMap::update(const CloudType& scan_body, const PoseStamped& pose_worl
     pruneKfs();
 }
 
-std::vector<SessionMap::EpKf> SessionMap::popAllKfs(bool keep_newest) {
+std::vector<SessionMap::EpKf> SessionMap::popAllKfs(bool keep_newest, size_t keep_n) {
   std::vector<EpKf> out;
-  if (keep_newest && !m_kfs.empty()) {
-    // 保留最后一帧, 其余搬走
-    EpKf last = std::move(m_kfs.back());
-    m_kfs.pop_back();
-    out.swap(m_kfs);
-    m_kfs.push_back(std::move(last));
-  } else {
-    out.swap(m_kfs);
-  }
+  // keep_newest=true: 保留最新的 keep_n 帧 (默认 1), 把更老的搬走。
+  // keep_n > 1 用于"锚回底图后的周期结算": 子图要留一个桥接窗口,
+  // 不能只留 1 帧 (否则下次进桥接子图为空/太薄, 必须重建)。
+  const size_t keep = keep_newest ? std::max<size_t>(1, keep_n) : 0;
+  if (m_kfs.size() <= keep) return out;   // 没有更老的帧可交, 保持子图原样
+  const size_t pop_n = m_kfs.size() - keep;
+  out.reserve(pop_n);
+  for (size_t i = 0; i < pop_n; ++i) out.push_back(std::move(m_kfs[i]));
+  m_kfs.erase(m_kfs.begin(),
+              m_kfs.begin() + static_cast<std::vector<EpKf>::difference_type>(pop_n));
   // 2026-12-02 审计 A-4: 送出的帧也要过瞬态过滤 (与 popLeavingKfs 同一段),
   //   否则 AnchoredIdle/SessionEnd 把 min_kf_hits 整个跳过。
   if (cfg_.min_kf_hits > 1) filterTransientInPlace(out, cfg_.voxel, cfg_.min_kf_hits);

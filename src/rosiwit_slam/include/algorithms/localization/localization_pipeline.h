@@ -472,6 +472,7 @@ private:
     size_t m_session_map_max_points = 300000;
     size_t m_session_map_max_kfs = 400;     // 子图关键帧硬上限 (半径内来回开时 FIFO 丢最老)
     int    m_session_map_min_kf_hits = 2;   // 子图动态点剔除: 体素至少被 N 个关键帧看到
+    int    m_settle_keep_kfs = 30;          // 锚回底图周期结算时保留的最近关键帧数 (桥接窗口)
     /// 服务/换图线程调用: 加锁清空子图, 并退出子图桥接模式
     void resetSessionMap() {
         // 先作废重锚提案再拿子图锁: 采纳路径是 (m_reanchor_mu -> m_session_map_mu),
