@@ -173,6 +173,16 @@ void Ros1SlamInterface::amclStep() {
     if (amcl_seed_need_) {
         // 等这次跳变**之后**发布的位姿 (核心已经吃到新初值), 不拿旧位姿播种
         if (amcl_pose_pub_wall_.load() < amcl_seed_wall_) return;
+        // 换层/换图后, 核心的"第一帧位姿"可能还是旧图坐标 (现场: 换层后 AMCL 被播到
+        // 旧图 y=-53, expl≈0.02, 2D 位姿全被拒 -> 电梯厅 3D 弱时直接 LOST)。
+        // 先等 0.5s 让核心处理换图, 再等它在**新图**上真正 LOCALIZED (match 足够高);
+        // 5s 还没恢复才退回当前位姿播种 (以应用层状态为准, 不能永远不播)。
+        const bool settled = (wall - amcl_seed_wall_ >= 0.5);
+        if (!settled) return;
+        const bool loc_ready = (st == rosiwit_slam::ILocalization::LOCALIZED &&
+                                engine_.getMatchingDegree() >= 0.75);
+        const bool seed_timeout = (wall - amcl_seed_wall_ >= 5.0);
+        if (!loc_ready && !seed_timeout) return;
         const Xz3dPose cp = currentPoseSnapshot();
         if (!std::isfinite(cp.x) || !std::isfinite(cp.y) || !std::isfinite(cp.yaw)) return;
         const double syaw = amcl_init_sigma_yaw_deg_ * M_PI / 180.0;
@@ -185,7 +195,9 @@ void Ros1SlamInterface::amclStep() {
         amcl_dev_streak_ = 0;
         std::cout << "[amcl] seeded at (" << cp.x << ", " << cp.y << ", "
                   << cp.yaw * 180.0 / M_PI << "deg) sigma_xy=" << amcl_init_sigma_xy_
-                  << " sigma_yaw=" << amcl_init_sigma_yaw_deg_ << "deg" << std::endl;
+                  << " sigma_yaw=" << amcl_init_sigma_yaw_deg_ << "deg loc_ready="
+                  << (loc_ready ? 1 : 0) << " timeout=" << (seed_timeout ? 1 : 0)
+                  << " match=" << engine_.getMatchingDegree() << std::endl;
     }
 
     // ---- 5. 滤波器更新 ----
