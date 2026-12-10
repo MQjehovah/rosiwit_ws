@@ -15,6 +15,8 @@
 //     不相容的键**不应用** (保留出厂值), 记进 rejected —— 否则节点会在第一次读到它时抛异常。
 //     (yaml-cpp 不区分带引号和不带引号的标量, 所以 "0.4" 和 0.4 等价。)
 //   * 现场文件写坏了: 节点照常启动, 用出厂默认, state=Invalid。
+//   * 建图传感器离地高度 (2026-12-10): mapping.frontend.planar.sensor_height 是安装外参的一部分, 由 ROS1 层
+//     按 TF 推导后写进核心要读的那份配置 (materializeConfigWithSensorHeight), 优先级最高 (见该函数的注释)。
 // ============================================================================
 #pragma once
 
@@ -23,6 +25,7 @@
 
 #include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <fstream>
 #include <sstream>
@@ -264,6 +267,27 @@ constexpr const char* kSiteConfigFallbackDir = "/tmp/rosiwit_slam";
 /// 现场配置的默认位置 (目录): 里面的 config.yaml / config.yml / config.json 任选一个
 constexpr const char* kDefaultSiteConfigDir = "/opt/xzrobot/config/rosiwit_slam";
 
+namespace site_config_detail {
+
+/// 生效配置的落盘位置: <writableDir>/config.effective.<pid>.yaml (目录建不出来退回 kSiteConfigFallbackDir)。
+/// 两级都建不出来返回空串, 原因在 error。
+inline std::string effectiveConfigPath(const std::string& writableDir, std::string& error) {
+    error.clear();
+    std::string dir = writableDir;
+    if (dir.empty() || !makeDir(dir)) {
+        dir = kSiteConfigFallbackDir;
+        if (!makeDir(dir)) {
+            error = "cannot create config output directory (tried '" + writableDir + "' and '" + dir + "')";
+            return "";
+        }
+    }
+    char pid[32];
+    std::snprintf(pid, sizeof(pid), "%d", static_cast<int>(::getpid()));
+    return dir + "/config.effective." + pid + ".yaml";
+}
+
+}  // namespace site_config_detail
+
 /// 读出厂默认 + 现场覆盖; 有覆盖时把合并结果写到 <writableDir>/config.effective.<pid>.yaml
 /// (目录建不出来就退回 /tmp/rosiwit_slam)。返回核心/接口层应该读的文件:
 /// 有覆盖且写盘成功 = 合并文件; 否则 = factoryPath。不抛异常; 写盘失败的原因在 error 里。
@@ -277,19 +301,57 @@ inline std::string materializeEffectiveConfig(const std::string& factoryPath,
     // 没有现场文件 / 现场文件坏了 / 一个键都没覆盖上: 直接读出厂默认
     if (report.state != SiteConfigReport::State::Applied || report.applied == 0) return factoryPath;
 
-    std::string dir = writableDir;
-    if (dir.empty() || !site_config_detail::makeDir(dir)) {
-        dir = kSiteConfigFallbackDir;
-        if (!site_config_detail::makeDir(dir)) {
-            error = "cannot create config output directory (tried '" + writableDir + "' and '" + dir + "')";
-            return factoryPath;
-        }
-    }
-    char pid[32];
-    std::snprintf(pid, sizeof(pid), "%d", static_cast<int>(::getpid()));
-    const std::string out = dir + "/config.effective." + pid + ".yaml";
+    // 合并结果放内存盘 (tmpfs): 核心每次重建都会重读这个路径
+    const std::string out = site_config_detail::effectiveConfigPath(writableDir, error);
+    if (out.empty()) return factoryPath;
     if (!writeConfigYaml(merged, out, error)) return factoryPath;
     return out;
+}
+
+/// 读 baseYaml, 把 mapping.frontend.planar.sensor_height 设成 sensorHeight, 写到生效配置文件
+/// (位置见 site_config_detail::effectiveConfigPath)。
+///
+/// 建图传感器离地高度是安装外参的一部分 (TF base_footprint <- 传感器 的 z, 随机型变, 不能写成常量):
+/// 由 ROS1 层按 TF 推导后写进核心要读的配置, 优先于 yaml 里的值; 只有在没有 TF 时 (离线回放) 核心才用
+/// yaml 里的值。设计: docs/superpowers/specs/2026-12-10-config-naming-align-design.md
+///
+/// baseYaml 本身就是生效配置文件时 (出厂默认 + 现场叠加生成的那份) 原地覆盖: 先写 .tmp 再改名,
+/// 不会留下写了一半的配置。出厂默认 / 现场配置文件本身永远不被改写。
+///
+/// 返回核心/接口层应该读的文件: 成功 = 写出的文件; sensorHeight 不可用 (非正 / 非有限 / 超过 5 m)、
+/// baseYaml 读不了或不是映射、写不了 = baseYaml (原因在 error)。不抛异常。
+inline std::string materializeConfigWithSensorHeight(const std::string& baseYaml, double sensorHeight,
+                                                     const std::string& writableDir, std::string& error) {
+    error.clear();
+    // NaN 的两个比较都是 false, 一并挡掉
+    if (!(sensorHeight > 0.0 && sensorHeight < 5.0)) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "sensor height %.6f is not usable (must be > 0 and < 5 m)", sensorHeight);
+        error = buf;
+        return baseYaml;
+    }
+    try {
+        YAML::Node n = YAML::LoadFile(baseYaml);
+        if (!n.IsMap()) {
+            error = baseYaml + " is not a mapping";
+            return baseYaml;
+        }
+        // 缺哪一级 (mapping / frontend / planar) 补哪一级; 中间某级是标量时 yaml-cpp 抛异常 -> 下面接住
+        n["mapping"]["frontend"]["planar"]["sensor_height"] = sensorHeight;
+        const std::string out = site_config_detail::effectiveConfigPath(writableDir, error);
+        if (out.empty()) return baseYaml;
+        const std::string tmp = out + ".tmp";
+        if (!writeConfigYaml(n, tmp, error)) return baseYaml;
+        if (::rename(tmp.c_str(), out.c_str()) != 0) {
+            error = std::string("cannot replace ") + out + ": " + std::strerror(errno);
+            std::remove(tmp.c_str());
+            return baseYaml;
+        }
+        return out;
+    } catch (const std::exception& e) {
+        error = std::string("cannot put sensor_height into ") + baseYaml + ": " + e.what();
+        return baseYaml;
+    }
 }
 
 }  // namespace rosiwit_slam_ros1

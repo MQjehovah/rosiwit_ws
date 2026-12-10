@@ -398,7 +398,8 @@ void SlamAlgorithm::prepareCoreConfig() {
         }
         // 不再生成 compat_legacy.yaml: 核心直接吃全局 default.yaml (参数唯一来源).
         // 安装外参可能来自 TF/URDF/启动参数, 这里只做"yaml 参数 vs 运行时解析值"的一致性提示,
-        // 绝不把推导值写死/写回配置文件.
+        // 绝不把推导值写死/写回配置文件 (出厂默认 / 现场配置). 唯一的例外是下面按 TF 推导的建图
+        // 传感器离地高度: 它只写进启动时生成的那份生效配置 (/dev/shm 下), 不碰任何随版本发布的文件.
         config_path_ = base;
         // 安装外参只有一个来源 (URDF/TF/启动参数): 保存下来, 建核心/重建核心后注入.
         // 高度带裁剪用 base_footprint<-lidar (地面 z=0), 与位姿 z 无关.
@@ -408,6 +409,33 @@ void SlamAlgorithm::prepareCoreConfig() {
         mount_r_il_ = r_il;
         mount_t_il_ = t_il;
         mount_valid_ = base_lidar.valid;
+        // 建图 planar.sensor_height 按 TF 推导 (2026-12-10): footprint <- IMU (核心状态原点) 的离地高度写进核心
+        // 要读的配置, 优先于 yaml 里的值 (materializeConfigWithSensorHeight, 见 engine/site_config.h)。
+        // bf 是 footprint <- lidar, 再右乘 lidar <- imu (= (imu <- lidar)^-1); 外参是默认的单位阵时就是 bf.t.z()。
+        // 高度非正 (TF 写反 / 帧接错) 或没有 TF 时不写, 核心用 yaml 里的 mapping.frontend.planar.sensor_height。
+        {
+            std::string lidar_frame = "lidar", base_frame = "base_footprint";   // 与 baseFootprintLidar() 读的是同一组参数
+            pnh_.param<std::string>("lidar_frame", lidar_frame, lidar_frame);
+            pnh_.param<std::string>("base_frame", base_frame, base_frame);
+            const Eigen::Vector3d t_li = -mount_r_il_.transpose() * mount_t_il_;   // lidar <- imu 的平移
+            const double h = bf.valid ? (bf.t + bf.R * t_li).z() : 0.0;
+            std::cout << "[planar] sensor_height=";
+            if (h > 0.0) {
+                std::string inject_err;
+                const std::string injected =
+                    materializeConfigWithSensorHeight(base, h, "/dev/shm/rosiwit_slam", inject_err);
+                if (inject_err.empty()) config_path_ = injected;
+                std::cout << h << " (TF " << base_frame << "<-" << lidar_frame << ")";
+                if (!inject_err.empty())
+                    std::cout << " WARN: 注入失败 (" << inject_err << "), 核心用 yaml 里的值";
+            } else if (bf.valid) {
+                std::cout << "config (TF " << base_frame << " <- " << lidar_frame << " 的高度非正: " << h
+                          << ", 不注入)";
+            } else {
+                std::cout << "config (TF " << base_frame << " <- " << lidar_frame << " unavailable)";
+            }
+            std::cout << " -> mapping.frontend.planar.sensor_height" << std::endl;
+        }
         try {
             const YAML::Node cy = YAML::LoadFile(base);
             auto max_diff = [](const YAML::Node& n, const Eigen::Matrix3d& M) -> double {

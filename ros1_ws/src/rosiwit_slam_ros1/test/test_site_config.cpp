@@ -5,12 +5,17 @@
 // 改成: 机器自己的配置放 /opt/xzrobot/config/rosiwit_slam/config.{yaml,yml,json}, 启动时叠在默认上。
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstdio>
+#include <dirent.h>
 #include <fstream>
+#include <algorithm>
 #include <map>
+#include <sstream>
 #include <string>
 #include <vector>
 
+#include <sys/stat.h>
 #include <yaml-cpp/yaml.h>
 
 #include "engine/site_config.h"
@@ -617,6 +622,191 @@ TEST(SiteConfig, UnwritableOutputDirFallsBackToTmp) {
     EXPECT_TRUE(YAML::LoadFile(eff)["localization"]["matcher"]);
     std::remove(eff.c_str());
     std::remove((fx.dir + "/config.json").c_str());
+}
+
+// ---------------- 建图传感器离地高度: mapping.frontend.planar.sensor_height (2026-12-10) ----------------
+// 高度是安装外参的一部分 (TF base_footprint <- 传感器 的 z), 随机型变, 不写在 yaml 里: ROS1 层按 TF 推导后
+// 写进核心要读的那份配置, 优先于 yaml 里的值; 只有在没有 TF 时 (离线包) 才用配置值。
+// 文档: docs/superpowers/specs/2026-12-10-config-naming-align-design.md
+
+// 生效配置的落盘位置: <dir>/config.effective.<pid>.yaml, 目录不存在就建
+TEST(SiteConfig, EffectiveConfigPathNamesTheFileInTheGivenDir) {
+    const std::string dir = makeTempDir() + "/out";
+    std::string error = "stale";
+    const std::string p = site_config_detail::effectiveConfigPath(dir, error);
+    EXPECT_TRUE(error.empty()) << error;
+    EXPECT_EQ(p.find(dir + "/config.effective."), 0u) << p;
+    EXPECT_NE(p.find("." + std::to_string(static_cast<int>(::getpid())) + ".yaml"), std::string::npos) << p;
+    struct stat st;
+    EXPECT_EQ(::stat(dir.c_str(), &st), 0);
+    ::rmdir(dir.c_str());
+    ::rmdir(dir.substr(0, dir.size() - 4).c_str());
+}
+
+// 写进核心要读的配置: 只多/改这一个叶子; 基底文件 (出厂默认 / 现场配置) 原样不动
+TEST(SiteConfig, SensorHeightIsInjectedIntoEffectiveConfig) {
+    Fixture fx;
+    const std::string base = fx.dir + "/base.yaml";
+    writeFile(base,
+        "global:\n"
+        "  startup_mode: mapping\n"
+        "mapping:\n"
+        "  frontend:\n"
+        "    scan_voxel: 0.3\n"
+        "    planar:\n"
+        "      mode: lock_zrp\n"
+        "      z: 0.0\n"
+        "      sensor_height: 0.0\n");
+    std::string error = "stale";
+    const std::string out = materializeConfigWithSensorHeight(base, 1.044, fx.dir + "/out", error);
+    EXPECT_TRUE(error.empty()) << error;
+    EXPECT_NE(out, base);
+    EXPECT_EQ(out.find(fx.dir + "/out/config.effective."), 0u) << out;
+    const YAML::Node n = YAML::LoadFile(out);
+    EXPECT_DOUBLE_EQ(n["mapping"]["frontend"]["planar"]["sensor_height"].as<double>(), 1.044);
+    EXPECT_EQ(n["mapping"]["frontend"]["planar"]["mode"].as<std::string>(), "lock_zrp");
+    EXPECT_DOUBLE_EQ(n["mapping"]["frontend"]["planar"]["z"].as<double>(), 0.0);
+    EXPECT_DOUBLE_EQ(n["mapping"]["frontend"]["scan_voxel"].as<double>(), 0.3);
+    EXPECT_EQ(n["global"]["startup_mode"].as<std::string>(), "mapping");
+    const YAML::Node b = YAML::LoadFile(base);
+    EXPECT_DOUBLE_EQ(b["mapping"]["frontend"]["planar"]["sensor_height"].as<double>(), 0.0);
+    std::remove(out.c_str());
+    ::rmdir((fx.dir + "/out").c_str());
+}
+
+// 基底里没有 mapping.frontend.planar: 补出来; 定位侧的同名块 (两边分别配置) 和其它叶子不动
+TEST(SiteConfig, SensorHeightInjectionCreatesMissingPlanarBlock) {
+    Fixture fx;   // 夹具的出厂默认里没有 mapping 段
+    std::string error;
+    const std::string out = materializeConfigWithSensorHeight(fx.factory, 0.968, fx.dir, error);
+    ASSERT_TRUE(error.empty()) << error;
+    const YAML::Node n = YAML::LoadFile(out);
+    ASSERT_DOUBLE_EQ(n["mapping"]["frontend"]["planar"]["sensor_height"].as<double>(), 0.968);
+    EXPECT_FALSE(n["mapping"]["frontend"]["planar"]["mode"]);
+    EXPECT_FALSE(n["localization"]["planar"]);
+    EXPECT_DOUBLE_EQ(n["localization"]["matcher"]["inlier_dist"].as<double>(), 0.3);
+    EXPECT_EQ(n["global"]["input"]["imu_topic"].as<std::string>(), "/imu");
+    std::remove(out.c_str());
+}
+
+// 真实的出厂默认: 重新生成 YAML 后, 除目标键外逐叶子不变 (与 EffectiveFileReadsExactlyLikeFactoryPlusSite 同一个口径)
+TEST(SiteConfig, SensorHeightInjectionKeepsEveryOtherLeafOfTheFactoryConfig) {
+    const std::string factory = std::string(ROSIWIT_ROS1_CONFIG_DIR) + "/default.yaml";
+    const std::string dir = makeTempDir();
+    std::string error;
+    const std::string out = materializeConfigWithSensorHeight(factory, 1.044, dir, error);
+    ASSERT_TRUE(error.empty()) << error;
+    const std::string key = "mapping.frontend.planar.sensor_height";
+    std::map<std::string, std::string> before, after;
+    flatten(YAML::LoadFile(factory), "", before);
+    flatten(YAML::LoadFile(out), "", after);
+    ASSERT_TRUE(after.count(key)) << "target leaf missing";
+    EXPECT_DOUBLE_EQ(YAML::LoadFile(out)["mapping"]["frontend"]["planar"]["sensor_height"].as<double>(), 1.044);
+    // 目标键的值本来就该变: 从两边的比较里剔除, 其余逐叶子比
+    after.erase(key);
+    before.erase(key);
+    std::vector<std::string> diffs;
+    for (const auto& kv : before) {
+        const auto it = after.find(kv.first);
+        if (it == after.end()) diffs.push_back("missing: " + kv.first);
+        else if (it->second != kv.second) diffs.push_back(kv.first + ": expected " + kv.second + ", got " + it->second);
+    }
+    for (const auto& kv : after) {
+        if (!before.count(kv.first)) diffs.push_back("extra: " + kv.first + " = " + kv.second);
+    }
+    for (size_t i = 0; i < diffs.size() && i < 20; ++i) ADD_FAILURE() << diffs[i];
+    EXPECT_TRUE(diffs.empty()) << diffs.size() << " leaves differ";
+    std::remove(out.c_str());
+    ::rmdir(dir.c_str());
+}
+
+// 基底就是生效配置文件 (出厂 + 现场叠加后生成的那份): 原地覆盖成新内容, 现场覆盖还在
+TEST(SiteConfig, SensorHeightInjectionOverwritesTheEffectiveFileInPlace) {
+    Fixture fx;
+    writeFile(fx.dir + "/config.json", "{\"localization\": {\"matcher\": {\"inlier_dist\": 0.4}}}");
+    SiteConfigReport report;
+    std::string error;
+    const std::string eff = materializeEffectiveConfig(fx.factory, fx.dir, fx.dir, report, error);
+    ASSERT_TRUE(error.empty()) << error;
+    ASSERT_NE(eff, fx.factory);
+    // 注入函数写的正是这同一个文件 (同目录、同文件名)
+    std::string path_error;
+    EXPECT_EQ(site_config_detail::effectiveConfigPath(fx.dir, path_error), eff) << path_error;
+    const std::string out = materializeConfigWithSensorHeight(eff, 1.044, fx.dir, error);
+    ASSERT_TRUE(error.empty()) << error;
+    EXPECT_EQ(out, eff);
+    const YAML::Node n = YAML::LoadFile(eff);
+    EXPECT_DOUBLE_EQ(n["mapping"]["frontend"]["planar"]["sensor_height"].as<double>(), 1.044);
+    EXPECT_DOUBLE_EQ(n["localization"]["matcher"]["inlier_dist"].as<double>(), 0.4);
+    EXPECT_EQ(n["localization"]["matcher"]["max_iterations"].as<int>(), 50);
+    // 目录里没有多出别的文件 (临时文件已改名成生效文件)
+    std::vector<std::string> entries;
+    if (DIR* d = ::opendir(fx.dir.c_str())) {
+        while (struct dirent* e = ::readdir(d)) {
+            const std::string name = e->d_name;
+            if (name != "." && name != "..") entries.push_back(name);
+        }
+        ::closedir(d);
+    }
+    std::sort(entries.begin(), entries.end());
+    std::vector<std::string> expected = {"config.json", "default.yaml", eff.substr(fx.dir.size() + 1)};
+    std::sort(expected.begin(), expected.end());
+    EXPECT_EQ(entries, expected);
+    std::remove(eff.c_str());
+    std::remove((fx.dir + "/config.json").c_str());
+}
+
+// 高度不可用 (TF 写反 / 帧名对错 / URDF 给 0 / 离谱值): 不注入, 原样返回基底路径, 不写任何文件
+TEST(SiteConfig, UnusableSensorHeightIsNotInjected) {
+    Fixture fx;
+    const double bad[] = {0.0, -1.0, 5.0, 50.0, std::nan("")};
+    for (double h : bad) {
+        std::string error;
+        EXPECT_EQ(materializeConfigWithSensorHeight(fx.factory, h, fx.dir, error), fx.factory) << h;
+        EXPECT_FALSE(error.empty()) << h;
+    }
+    // 基底读不了: 同样原样返回, 原因在 error 里
+    std::string error;
+    const std::string missing = fx.dir + "/nope.yaml";
+    EXPECT_EQ(materializeConfigWithSensorHeight(missing, 1.044, fx.dir, error), missing);
+    EXPECT_FALSE(error.empty()) << error;
+    // 整个过程中没有落下任何生效文件
+    struct stat st;
+    EXPECT_NE(::stat((fx.dir + "/out").c_str(), &st), 0);
+}
+
+// 基底写坏了 (mapping / frontend / planar 不是映射): 不注入, 不把坏配置改得更坏, 更不能抛异常到节点构造函数里
+TEST(SiteConfig, SensorHeightInjectionRefusesAMalformedBase) {
+    const char* bad[] = {
+        "mapping: none\n",
+        "mapping:\n  frontend: fast_lio2_frontend\n",
+        "mapping:\n  frontend:\n    planar: lock_zrp\n",
+        "- a\n- b\n",
+        "just a scalar\n",
+    };
+    for (const char* text : bad) {
+        Fixture fx;
+        const std::string base = fx.dir + "/base.yaml";
+        writeFile(base, text);
+        std::string error;
+        EXPECT_EQ(materializeConfigWithSensorHeight(base, 1.044, fx.dir, error), base) << text;
+        EXPECT_FALSE(error.empty()) << text << "\n" << error;
+        // 基底文件一个字节都没动
+        std::ifstream f(base);
+        std::stringstream ss;
+        ss << f.rdbuf();
+        EXPECT_EQ(ss.str(), text);
+    }
+}
+
+TEST(SiteConfig, UnwritableDirFallsBackToTmpForSensorHeight) {
+    Fixture fx;
+    std::string error;
+    const std::string out = materializeConfigWithSensorHeight(fx.factory, 1.044, "/nonexistent/nope", error);
+    ASSERT_TRUE(error.empty()) << error;
+    EXPECT_EQ(out.find(std::string(kSiteConfigFallbackDir) + "/config.effective."), 0u) << out;
+    ASSERT_DOUBLE_EQ(YAML::LoadFile(out)["mapping"]["frontend"]["planar"]["sensor_height"].as<double>(), 1.044);
+    std::remove(out.c_str());
 }
 
 int main(int argc, char** argv) {
