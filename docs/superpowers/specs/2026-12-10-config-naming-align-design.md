@@ -1,6 +1,7 @@
 # 建图 / 定位配置键名对齐（以定位命名为准）— 设计
 
-日期：2026-12-10　状态：设计已定稿（待用户批准后出实施计划）；不部署、不出包
+日期：2026-12-10　状态：**已实现**（提交 `1b7d46eb` `1c546b12` `8dec3d69` `e267e838` `c3279f89` `820e3fd7` `7208dab6`，验证见文末）；
+未部署、未出包、未推送
 
 ## 背景
 
@@ -56,7 +57,7 @@
 
 | 键 | 取值 | 行为 |
 |---|---|---|
-| `mode` | `lock_zrp` | 每帧 `z := planar.z + planar.sensor_height`、`v.z = 0`、roll/pitch 换回首帧平地姿态（保留 yaw）。即现有 `planar_lock_enable` + `planar_lock_roll_pitch: true` 的行为。平地假设，坡道被压平 |
+| `mode` | `lock_zrp` | 每帧 `z := planar.z + planar.sensor_height`、`v.z = 0`、roll/pitch 换回首帧平地姿态（保留 yaw）。即现有 `planar_lock_enable` + `planar_lock_roll_pitch: true` 的行为。平地假设，坡道被压平。没有可用高度时告警并按 `none` 处理（见下） |
 | | `ground_plane` | 现有 `ground_follow_z: true` 的行为：估计脚下地面法向，约束"沿地面平行移动"（`n·v = 0`，软量测）。保留坡度；不锁高度 |
 | | `none` | 不约束 |
 | | 其它（含 `mount_lock` / `scan_plane` / 拼错） | 解析报错，建图前端 init 失败（不静默当作 `none`） |
@@ -83,7 +84,7 @@
 
 **生效范围**：只有 `fast_lio2_frontend` 施加这些约束。`fast_livo2_frontend` 有自己的解析器、不读这些键
 （ROS2 `default.yaml` 用的就是 LIVO —— 那份配置里的建图 planar 键只是命名占位，运行时不生效）。
-`point_lio_frontend` 与 fast_lio2 共用解析器但不施加约束：`mode` 不是 `none` 时解析报错，不静默忽略。
+`point_lio_frontend` 与 fast_lio2 共用解析器但不施加约束：`mode` 不是 `none` 时 `init` 失败，不静默忽略。
 
 **手持建图**：`planar.mode: none`（前端不锁——设备会俯仰、离地高度会变，`lock_zrp` 和 `ground_plane`
 的前提都不成立）**＋ 现有的后端地面位姿图** `map_manager.ground_posegraph_enable: true`：保存地图前
@@ -91,8 +92,16 @@
 不动 xy/yaw）。ROS2 `livox.yaml`（手持采图仪）已经是这个配置；本设计不新增能力，也不改这个开关。
 车载建图用 `lock_zrp`，前端已经保证地面在 z=0，不需要开它。
 
-`mode: lock_zrp` 且 `planar.z + planar.sensor_height <= 0`：解析报错（无 TF 又没在配置里给高度）。
-否则车体被锁在 z=0，地面落在"−安装高度"，与定位的 `lock_zrp`（车体在安装高度）差一个安装高度。
+`mode: lock_zrp` 且 `planar.z + planar.sensor_height <= 0`（无 TF 又没在配置里给高度）：**打一条醒目告警，按 `none`
+处理，不挡启动**。照锁会把车体锁在 z=0、地面落在"−安装高度"，与定位的 `lock_zrp`（车体在安装高度）差一个安装高度，
+所以不能照锁。
+
+> 设计初稿写的是"解析报错"。实施时在 ROS1 容器里实测（2026-12-10）：`SlamPipeline::init` 一启动就把配置的模块
+> 全部创建一遍、与启动模式无关，建图前端解析失败 → `init failed: configured module(s) could not be created:
+> frontend=fast_lio2_frontend` → **整条 pipeline（连定位）起不来**；没有 TF 的环境（单测、离线回放、没有 footprint
+> 帧的车型、TF 比 SLAM 晚到）用出厂配置就起不了节点。用户据此决定改成"告警 + 降级为 none"。
+> 代价：这类环境下建图与改动前一样不锁地面，要靠日志发现——`[FastLio2 Config] WARN: ... 按 none 处理` 和
+> `[planar] sensor_height=config (TF ... unavailable)` 两行。
 
 ### 定位：`localization.planar.*`（不变）
 
@@ -132,12 +141,16 @@
 - ROS1 出厂：建图从"不锁"变成 `lock_zrp` → **新建的图**地面在 z=0 且水平，定位 `lock_zrp` 可以直接用；
   现有地图不变（地面不在 0 的旧图仍需 `none`）。
 - 有坡道的站点：建图、定位分别把 `mode` 改成 `ground_plane`（两边各自改，出厂默认不替他们决定）。
+- 没有 TF 高度的环境（出厂建图 `lock_zrp`）：建图告警并按 `none`（与改动前一样不锁地面），节点照常启动、定位不受
+  影响；日志有 `[FastLio2 Config] WARN: … 按 none 处理` 和 `[planar] sensor_height=config (TF … unavailable)`
+  两行可查。要锁地面：修好 TF，或在建图配置里给 `mapping.frontend.planar.sensor_height`。
+- 现场配置里的旧键不再生效（按出厂值走）：升级前要按对照表改名（见 `docs/ros1_deploy_runbook.md` §17）。
 - 现场配置里若还写着旧键：不读取；建图解析器打一条 WARN 指出旧键已废弃、新键是什么。
 
 ## 验证
 
 - 单测（先红后绿）：
-  - 建图配置解析：新键读到；三处旧键都不读；枚举外的值报错；`lock_zrp` 且高度 ≤ 0 报错；
+  - 建图配置解析：新键读到；三处旧键都不读；枚举外的值报错；`lock_zrp` 且高度 ≤ 0 告警并降级为 `none`；
     初始 z = z + sensor_height；两组改名键生效；`point_lio_frontend` 对非 `none` 报错。
   - 行为不变：`lock_zrp` 的逐帧约束 == 旧 `planar_lock_enable`；`ground_plane` == 旧 `ground_follow_z`；
     `none` 两者都不做。
@@ -158,11 +171,12 @@
 
 ## 待用户确认
 
-无。以下三条已确认（2026-12-10）：
+无。以下四条已确认（2026-12-10）：
 
 - 手持建图：用现有的 `map_manager.ground_posegraph_enable`，本次不新增能力。
 - ROS2 `default.yaml`（`fast_livo2_frontend`）：只对齐名称，这些键在 LIVO 下不生效即可。
 - ROS2 `livox` / `simulator` / `vanjee722` 三份建图保持 `none`。
+- `lock_zrp` 没有可用高度时：告警并按 `none`，不挡启动（容器实测整条 pipeline 会起不来之后改定，见"语义"一节）。
 
 ## 实现者的决定（未与用户逐条讨论）
 
@@ -176,3 +190,44 @@
 7. `sensor_height` 的 TF 注入只走"配置文件"这一条路（ROS 层写进核心要读的那份 yaml），不给核心加
    运行时接口——核心保持"只读配置"。
 8. ROS2 不再往根节点写 `init_z`（原来写的是 `base←imu` 的 z），改写到 `mapping.frontend.planar.sensor_height`。
+
+## 实施记录与验证（2026-12-10，inline 执行）
+
+### 提交（`master`，本地）
+
+| 任务 | 提交 | 内容 |
+|---|---|---|
+| 1 | `1b7d46eb` | 建图侧改名：`imu_calib_samples`、`odom_vel_min_span` / `odom_vel_max_span`；旧键告警 |
+| 2 | `1c546b12` | `mapping.frontend.planar.{mode, z, sensor_height}`；删 5 个旧键；消费点；`point_lio` 拒绝非 `none` |
+| 3 | `8dec3d69` | ROS2：按 TF 注入 `sensor_height`，不再写根节点 `init_z` |
+| 4 | `e267e838` | ROS1：按 TF 注入生效配置 |
+| 追加 | `c3279f89` | **计划外**（用户决定）：`lock_zrp` 没有可用高度 → 告警 + 按 `none`，见"语义"一节 |
+| 5 | `820e3fd7` | ROS1 出厂 yaml（`default.yaml` / `simulation.yaml`）+ 配置契约测试 |
+| 6 | `7208dab6` | ROS2 出厂 yaml（5 份）+ 配置契约测试 |
+| 7 | 文档提交 | runbook §17、两份设计文档的实施说明 |
+
+### 与设计初稿的其它偏差
+
+1. `z` / `sensor_height` 写成非数字（`nan` / `inf` / 文字 / 空）时解析报错并**指明键名**（原解析器吞掉异常、静默返回失败）。
+   yaml-cpp 本身不把 `nan` / `inf` 解成 double，核心没有另加 `isfinite` 守卫；用例 `NonNumericPlanarValuesFailToParse`
+   把"这些值必须被拒绝"固定成契约。
+2. ROS2 高度取的是 `TF base_footprint ← imu_frame`（核心状态原点是 IMU body），不是 `body_frame`（多为 `base_link`，
+   不在地面上；以前写的 `init_z` 取的正是 `body_frame ← imu`）。`writeCoreOverride` 写完会校验（能解析、要注入的键在），
+   高度写不进去（行内写法的配置）时退回只含外参的版本。
+3. ROS1 高度 = (`footprint ← lidar`) · (`imu ← lidar`)⁻¹ 的 z（外参是默认的单位阵时就是 `base_footprint ← lidar` 的 z），
+   与定位取初始位姿 z 用的是同一个 TF（`baseFootprintLidar()`）。基底就是生效配置文件时先写 `.tmp` 再改名。
+4. ROS2 `simulator_localization.yaml` 的建图按配置表从"事实上的 `none`"变成 `ground_plane`。
+5. 已知限制：高度只在节点启动时推导一次（之后切建图重建核心，读的还是启动时写的那份配置）。BP6 整栈重启实测
+   `robot_state_publisher` 比 SLAM 早约 6 s 起，SLAM 构造时 TF 已在；TF 没赶上时建图按 `none`，日志两行可查。
+
+### 验证
+
+| 环境 | 结果 |
+|---|---|
+| 核心 standalone 全量 | 57 个测试程序、475 个用例通过（比基线多 21 个，即本次新增）；唯一失败的 `test_grid_map_generator`（3 个用例）是基线就有的；`test_localization_debug_state` 在该环境缺宏编不过（既有）。本次相关：`test_mapping_frontend_config` 26、`test_lidar_ground` 9、`test_lidar_wheel_fusion` 2、`test_ieskf_planar` |
+| ROS1 melodic 容器全量（x86 构建机） | 全量编译通过；`test_site_config` 38、`test_mapping_frontend_config` 26、`test_localization_debug_state` 5、`test_mapping_sanity` 13 等全过；4 个含 fast_lio2 头文件的测试因容器缺 `fmt/format.h` 编不过（既有）。节点：无 TF → 照常启动，`[planar] sensor_height=config (TF base_footprint <- lidar unavailable)` + 降级告警 + `[FLIO2] planar mode=none z=0 sensor_height=0`，切建图 `mode 1 -> ok`；有 TF（static `base_footprint ← lidar` z=1.044）→ `[planar] sensor_height=1.044 (TF base_footprint<-lidar)`、`[FLIO2] planar mode=lock_zrp z=0 sensor_height=1.044`，生效配置里 `sensor_height: 1.044` |
+| ROS2（Humble，`colcon build` + `colcon test`） | 32 tests，0 errors，0 failures（`test_extrinsic_override` 27）。起节点：`vanjee722.yaml` + TF z=0.968 → override 里 `planar.sensor_height` 原地替换为 `0.968000`、`[FLIO2] planar mode=none z=0 sensor_height=0.968`；`simulator.yaml` + 两条 TF → 外参与高度（IMU 帧 0.900）写进同一份 override；无 TF → 不写 override、日志 `config`；TF 给 −0.3 → 不注入；`lock_zrp` 副本：有 TF → `planar mode=lock_zrp ... sensor_height=0.968`，无 TF → 照常启动、告警、按 `none` |
+| 出厂 yaml 叶子核对 | 7 份相对改动前逐叶子对比：只删旧键、改名（值不变）、新增 `planar.{mode, z, sensor_height}`；**0 个叶子改值** |
+
+现场配置巡查（2026-12-10，只读）：14003AO3 有 `imu_init_samples: 400`、14003AO7 有 `planar_lock_enable: true` +
+`planar_lock_z: 0.0`，升级前要按 `docs/ros1_deploy_runbook.md` §17 处理；14003BP6 无旧键；14004361 / 14004861 没有现场配置文件。

@@ -43,6 +43,9 @@
 - `source` 管的是 ROS 层要注入的全部外参派生值：`imu_lidar_rotation/translation`、
   `bbs_mount_r`（base←lidar 安装旋转）、`init_z`。`config` 模式下这些不查 TF（用配置值/默认值）。
   `bbs_mount_r` / `init_z` 在 `auto`/`tf` 下仍是"TF 有则用、没有则配置/默认"（不因 `tf` 模式而失败）。
+  > 2026-12-10 更新：`init_z` 已被 `mapping.frontend.planar.sensor_height` 取代（ROS2 现在写这个键，不再写根节点
+  > `init_z`；取的是 `base_footprint ← imu_frame` 的 z，且与 imu/lidar 是否同帧无关），已随
+  > `2026-12-10-config-naming-align-design.md` 落地。这份设计落地时，注入契约按新键名走。
 
 ## 实现（按层）
 
@@ -52,7 +55,7 @@
   （保留 `camera_lidar_*`、`Rcl`/`Pcl`）。LIVO 的雷达→IMU 只从 `global.extrinsics` 读。
 - 新增共享头 `include/slam_core/extrinsic_yaml.h`：override YAML 的文本规则
   （契约 = 现 ROS2 `extrinsic_override.hpp`：删任何位置的旧键；值写 `global.extrinsics`；
-  `init_z` 写根节点；其余行/注释原样；CRLF 跟随；每个键只出现一次），供 ROS1/ROS2 共用、
+  `init_z` 写根节点（2026-12-10 起改为 `mapping.frontend.planar.sensor_height`，见上）；其余行/注释原样；CRLF 跟随；每个键只出现一次），供 ROS1/ROS2 共用、
   由核心 standalone 单测覆盖。
 - 核心**不读** `source`（TF 只在 ROS 层）。
 

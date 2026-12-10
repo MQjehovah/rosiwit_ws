@@ -81,7 +81,7 @@
   yaml 键 `mapping.frontend.imu_calib_samples` / `odom_vel_min_span` / `odom_vel_max_span`。
 - Produces（Task 2 复用）：`commons.cpp` 解析函数里的 lambda `warnDeprecated(const char* key, const char* replacement)`。
 
-- [ ] **Step 1: 写失败的测试**（`test_mapping_frontend_config.cpp`）
+- [x] **Step 1: 写失败的测试**（`test_mapping_frontend_config.cpp`）
 
 把 `ReadsOdomModeAndWheelKeys` 里的 `wheel_min_span: 0.12` / `wheel_max_span: 0.3` 改成
 `odom_vel_min_span: 0.12` / `odom_vel_max_span: 0.3`，断言改成 `cfg.odom_vel_min_span` / `cfg.odom_vel_max_span`；
@@ -123,12 +123,12 @@ TEST(MappingFrontendConfig, LegacyNamesWarnWithReplacement) {
 }
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `wsl -d Ubuntu-22.04 -- bash /home/jmq/slam_tools/rs_sync_build.sh test/test_mapping_frontend_config.cpp test/test_lidar_wheel_fusion.cpp -- test_mapping_frontend_config test_lidar_wheel_fusion`
 Expected: `BUILD FAILED -> test binaries NOT run`，日志里有 `‘imu_calib_samples’ was not declared` 之类的编译错误。
 
-- [ ] **Step 3: 改字段、解析与消费点**
+- [x] **Step 3: 改字段、解析与消费点**
 
 - `commons.h`：三个字段改名（保留原注释，补一句"键名与定位的 `motion_prior.imu_calib_samples` /
   `odom_vel_min_span` 对齐 (2026-12-10)"）。
@@ -152,12 +152,12 @@ Expected: `BUILD FAILED -> test binaries NOT run`，日志里有 `‘imu_calib_s
 - `imu_processor.cpp:23`、`point_lio_frontend.cpp:236,245`：`imu_init_num` → `imu_calib_samples`。
 - `lidar_processor.cpp:36-37`：`wo.min_span = m_config.odom_vel_min_span; wo.max_span = m_config.odom_vel_max_span;`
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: 同 Step 2。
 Expected: 两个目标 `rc=0`；`test_mapping_frontend_config` 14 个全过。
 
-- [ ] **Step 5: Commit** —— `refactor(config): 建图侧 IMU 标定样本数 / 轮速差分窗口键名对齐定位 (imu_calib_samples, odom_vel_min/max_span)`
+- [x] **Step 5: Commit** —— `refactor(config): 建图侧 IMU 标定样本数 / 轮速差分窗口键名对齐定位 (imu_calib_samples, odom_vel_min/max_span)`
 
 ---
 
@@ -179,7 +179,7 @@ Expected: 两个目标 `rc=0`；`test_mapping_frontend_config` 14 个全过。
   （`= c.planar_z + c.planar_sensor_height`，定义在 `struct Config` 之后）。
   删除字段：`init_z`、`ground_follow_z`、`planar_lock_enable`、`planar_lock_z`、`planar_lock_roll_pitch`。
 
-- [ ] **Step 1: 写失败的测试**
+- [x] **Step 1: 写失败的测试**
 
 `test_mapping_frontend_config.cpp` 顶部加 `#include "slam_core/slam_factory.h"`，新增：
 
@@ -282,12 +282,12 @@ TEST(LidarGround, NoneLeavesBodyHeightToTheEstimator) {
 }
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `wsl -d Ubuntu-22.04 -- bash /home/jmq/slam_tools/rs_sync_build.sh test/test_mapping_frontend_config.cpp test/test_lidar_ground.cpp -- test_mapping_frontend_config test_lidar_ground`
 Expected: `BUILD FAILED -> test binaries NOT run`（`planar_mode` 等未声明）。
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 - `commons.h`：删 5 个旧字段，加 3 个新字段与 `planarBodyZ`。字段注释写明：键名与定位的
   `localization.planar.*` 一致、两边分别配置；`sensor_height` 由 ROS 层按 TF 注入、无 TF 时用配置值。
@@ -328,12 +328,12 @@ Expected: `BUILD FAILED -> test binaries NOT run`（`planar_mode` 等未声明�
 - `point_lio_frontend.cpp`：解析成功后加
   `if (m_config.planar_mode != "none") { std::cerr << "[PointLioFrontend] 不支持地面/姿态约束 mapping.frontend.planar.mode='" << m_config.planar_mode << "' (只支持 none)" << std::endl; return false; }`
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: `wsl -d Ubuntu-22.04 -- bash /home/jmq/slam_tools/rs_sync_build.sh -- test_mapping_frontend_config test_lidar_ground test_lidar_wheel_fusion test_ieskf_planar`
 Expected: 四个目标全部 `rc=0`；`test_mapping_frontend_config` 21 个、`test_lidar_ground` 全过。
 
-- [ ] **Step 5: Commit** —— `refactor(config): 建图地面/姿态约束改用定位键名 mapping.frontend.planar.mode|z|sensor_height; 删 planar_lock_*/ground_follow_z/init_z`
+- [x] **Step 5: Commit** —— `refactor(config): 建图地面/姿态约束改用定位键名 mapping.frontend.planar.mode|z|sensor_height; 删 planar_lock_*/ground_follow_z/init_z`
 
 > 注意：本任务之后、Task 3 完成之前，ROS2 运行时写在根节点的 `init_z` 不再被核心读取（会有一条废弃告警）。
 > 两个任务连续提交，不要在这里停留。
@@ -357,7 +357,7 @@ Expected: 四个目标全部 `rc=0`；`test_mapping_frontend_config` 21 个、`t
     const RigidTransform& base_lidar, bool has_sensor_height, double sensor_height)` —— 取代 `writeExtrinsicOverride`。
   - `ExtrinsicInjection` 去掉 `init_z` 字段；`makeExtrinsicOverrideYaml` 不再删、不再写 `init_z`。
 
-- [ ] **Step 1: 写失败的测试**（`test_extrinsic_override.cpp`；加 `#include <cmath>`、`#include <limits>`）
+- [x] **Step 1: 写失败的测试**（`test_extrinsic_override.cpp`；加 `#include <cmath>`、`#include <limits>`）
 
 - 改现有：删 `inj.init_z = 0.5;` 与 `EXPECT_DOUBLE_EQ(n["init_z"]...)`；"每个键只出现一次"的键列表去掉
   `"init_z:"`；`ReplacesLegacyRootKeys` 加一行 `EXPECT_DOUBLE_EQ(n["init_z"].as<double>(), 9.0);`
@@ -452,12 +452,12 @@ TEST(ExtrinsicOverride, SensorHeightRealConfigsKeepOtherLeaves) {
 
 （`flatten` / `count` / `fileText` / `kBase` / `sampleInjection` 是该文件匿名命名空间里已有的辅助函数。）
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `wsl -d Ubuntu-22.04 -- bash /home/jmq/slam_tools/wrapper_unit_test.sh ros2`
 Expected: `build_rc=1`，`‘usableSensorHeight’ was not declared`。
 
-- [ ] **Step 3: 实现头文件**
+- [x] **Step 3: 实现头文件**
 
 - `ExtrinsicInjection` 删 `init_z`；`extrinsic_override_detail::isExtrinsicKeyLine` 去掉 `init_z`；
   `makeExtrinsicOverrideYaml` 删末尾写 `init_z` 的 4 行；文件头注释同步。
@@ -495,23 +495,23 @@ Expected: `build_rc=1`，`‘usableSensorHeight’ was not declared`。
                 inject_height ? ("TF base_footprint<-" + m_cfg.imu_frame).c_str() : "config");
 ```
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: 同 Step 2。
 Expected: `run_rc=0 [  PASSED  ] 19 tests.`（原 12 个 + 新增 7 个）
 
-- [ ] **Step 5: colcon 编译 + 测试**
+- [x] **Step 5: colcon 编译 + 测试**
 
 Run: `wsl -d Ubuntu-22.04 -- bash /home/jmq/slam_tools/ros2_colcon.sh`
 Expected: `colcon_build_rc=0`；`colcon_test_rc=0`；`0 errors, 0 failures`。
 
-- [ ] **Step 6: 启动一次节点，确认注入**
+- [x] **Step 6: 启动一次节点，确认注入**
 
 Run: `wsl -d Ubuntu-22.04 -- bash /home/jmq/slam_tools/ros2_node_check.sh`
 Expected: 节点日志 `IMU/LiDAR share frame 'lidar'` + `[planar] sensor_height=0.968 (TF base_footprint<-lidar)`；
 override 里有 `mapping:` / `frontend:` / `planar:` / `sensor_height: 0.968000`，没有根节点 `init_z`。
 
-- [ ] **Step 7: Commit** —— `feat(ros2): 建图传感器离地高度按 TF 注入 mapping.frontend.planar.sensor_height; 不再写根节点 init_z`
+- [x] **Step 7: Commit** —— `feat(ros2): 建图传感器离地高度按 TF 注入 mapping.frontend.planar.sensor_height; 不再写根节点 init_z`
 
 ---
 
@@ -532,7 +532,7 @@ override 里有 `mapping:` / `frontend:` / `planar:` / `sensor_height: 0.968000`
     `mapping.frontend.planar.sensor_height = sensorHeight`，写到 `effectiveConfigPath()` 返回的文件。
     返回核心应该读的文件：成功 = 写出的文件；`sensorHeight <= 0`、读不了、写不了 = `baseYaml`（原因在 `error`）。
 
-- [ ] **Step 1: 写失败的测试**（`test_site_config.cpp`；文件里已有夹具 `Fixture`（成员 `dir`）、`writeFile`、
+- [x] **Step 1: 写失败的测试**（`test_site_config.cpp`；文件里已有夹具 `Fixture`（成员 `dir`）、`writeFile`、
   `flatten(const YAML::Node&, const std::string& pre, std::map<std::string, std::string>& out)`）
 
 ```cpp
@@ -584,12 +584,12 @@ TEST(SiteConfig, UnwritableDirFallsBackToTmpForSensorHeight) {
 }
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `wsl -d Ubuntu-22.04 -- bash /home/jmq/slam_tools/wrapper_unit_test.sh ros1`
 Expected: `build_rc=1`，`‘materializeConfigWithSensorHeight’ was not declared`。
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 - `site_config.h`：抽出 `effectiveConfigPath`；在其后加 `materializeConfigWithSensorHeight`（校验 `sensorHeight > 0`
   → `YAML::LoadFile` → 设嵌套键 → `writeConfigYaml`），注释写明：高度是 `base_footprint ← 传感器` 的平移 z，
@@ -622,12 +622,12 @@ Expected: `build_rc=1`，`‘materializeConfigWithSensorHeight’ was not declar
         }
 ```
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: 同 Step 2。
 Expected: `run_rc=0 [  PASSED  ] 33 tests.`
 
-- [ ] **Step 5: 容器里确认节点行为（无 TF / 有 TF 两条分支）**
+- [x] **Step 5: 容器里确认节点行为（无 TF / 有 TF 两条分支）**
 
 Run: `wsl -d Ubuntu-22.04 -- bash /home/jmq/slam_tools/cfgfull.sh`
 Expected: `build_all_rc=0`，既有测试通过，节点启动日志里有
@@ -637,7 +637,7 @@ Run: `wsl -d Ubuntu-22.04 -- bash /home/jmq/slam_tools/ros1_planar_tf_check.sh`
 Expected: `[planar] sensor_height=1.044 (TF base_footprint<-lidar)`；生效配置里
 `sensor_height: 1.044…`。
 
-- [ ] **Step 6: Commit** —— `feat(ros1): 建图传感器离地高度按 TF 注入生效配置 mapping.frontend.planar.sensor_height`
+- [x] **Step 6: Commit** —— `feat(ros1): 建图传感器离地高度按 TF 注入生效配置 mapping.frontend.planar.sensor_height`
 
 ---
 
@@ -648,7 +648,7 @@ Expected: `[planar] sensor_height=1.044 (TF base_footprint<-lidar)`；生效配�
 - Modify: `ros1_ws/src/rosiwit_slam_ros1/config/simulation.yaml:51-52,69`
 - Test: `ros1_ws/src/rosiwit_slam_ros1/test/test_site_config.cpp`
 
-- [ ] **Step 1: 写失败的测试**
+- [x] **Step 1: 写失败的测试**
 
 ```cpp
 // 出厂配置键名对齐 (2026-12-10): 同一个意思两边用同一个键名。出厂 yaml 里不再有建图侧旧键;
@@ -681,7 +681,7 @@ TEST(SiteConfig, FactoryConfigsUseAlignedMappingPlanarKeys) {
 Run: `wsl -d Ubuntu-22.04 -- bash /home/jmq/slam_tools/wrapper_unit_test.sh ros1`
 Expected: FAIL —— `缺 mapping.frontend.planar`，且报出 `init_z` 等旧键。
 
-- [ ] **Step 2: 改 `default.yaml`**
+- [x] **Step 2: 改 `default.yaml`**
 
 - `global.input`（124-138 行）：删 `ground_follow_z: false`（132）；124-131 的注释是 ground_plane 的实验记录，
   把"出厂仍为 false"改成"建图是否启用见 `mapping.frontend.planar.mode`"，其余保留。
@@ -704,12 +704,12 @@ Expected: FAIL —— `缺 mapping.frontend.planar`，且报出 `init_z` 等旧�
   217-218 两个键改名（值 0.10 / 0.20 不变）。
 - 270 行 `imu_init_samples: 100` → `imu_calib_samples: 100`。
 
-- [ ] **Step 3: 改 `simulation.yaml`**
+- [x] **Step 3: 改 `simulation.yaml`**
 
 - `gravity_align` 之后插入同样的注释块 + `planar:`，`mode: ground_plane`。
 - 69 行 `imu_init_samples: 20` → `imu_calib_samples: 20`。
 
-- [ ] **Step 4: 跑测试确认通过 + 叶子核对**
+- [x] **Step 4: 跑测试确认通过 + 叶子核对**
 
 Run: `wsl -d Ubuntu-22.04 -- bash /home/jmq/slam_tools/wrapper_unit_test.sh ros1`
 Expected: `[  PASSED  ] 34 tests.`
@@ -719,7 +719,7 @@ Expected: 每份的差异只有——删 `global.input.ground_follow_z`（仅 de
 `wheel_min_span` / `wheel_max_span` 改名（仅 default）、新增 `mapping.frontend.planar.{mode, z, sensor_height}`
 三个叶子；末行 `VALUE-CHANGED total: 0`。
 
-- [ ] **Step 5: 容器全量**
+- [x] **Step 5: 容器全量**
 
 Run: `wsl -d Ubuntu-22.04 -- bash /home/jmq/slam_tools/cfgfull.sh`
 Expected: `build_all_rc=0`；既有测试通过。节点回显里新增 `[planar] sensor_height=config (TF base_footprint <- lidar unavailable)`
@@ -727,7 +727,7 @@ Expected: `build_all_rc=0`；既有测试通过。节点回显里新增 `[planar
 （容器没有 TF、出厂 yaml 里高度是 0）：此时建图前端不可用，定位不受影响。回显与旧基线的 diff 会多出这两行。
 把这个结论写进 Task 7 的 runbook 说明。
 
-- [ ] **Step 6: Commit** —— `refactor(config): ROS1 出厂配置改用对齐后的建图键名; 建图默认 lock_zrp (平地, 地面 z=0)`
+- [x] **Step 6: Commit** —— `refactor(config): ROS1 出厂配置改用对齐后的建图键名; 建图默认 lock_zrp (平地, 地面 z=0)`
 
 ---
 
@@ -741,7 +741,7 @@ Expected: `build_all_rc=0`；既有测试通过。节点回显里新增 `[planar
 - Modify: `ros2_ws/src/rosiwit_slam_ros2/config/vanjee722.yaml:55,68-70,96-110,133`
 - Test: `ros2_ws/src/rosiwit_slam_ros2/test/test_extrinsic_override.cpp`
 
-- [ ] **Step 1: 写失败的测试**
+- [x] **Step 1: 写失败的测试**
 
 ```cpp
 // 出厂配置键名对齐 (2026-12-10): 5 份 yaml 里不再有建图侧旧键; mapping.frontend.planar.mode 合法,
@@ -776,7 +776,7 @@ TEST(ExtrinsicOverride, RealConfigsUseAlignedMappingPlanarKeys) {
 Run: `wsl -d Ubuntu-22.04 -- bash /home/jmq/slam_tools/wrapper_unit_test.sh ros2`
 Expected: FAIL（`缺 mapping.frontend.planar`；报出 `init_z` 等旧键）。
 
-- [ ] **Step 2: 改 5 份 yaml**
+- [x] **Step 2: 改 5 份 yaml**
 
 每份：删 `global.input` 里的 `init_z`、`ground_follow_z`、`planar_lock_enable`、`planar_lock_z`、
 `planar_lock_roll_pitch`；`mapping.frontend` 的 `gravity_align` 之后插入 `planar:` 块（注释同 Task 5 Step 2 的那段）；
@@ -792,7 +792,7 @@ Expected: FAIL（`缺 mapping.frontend.planar`；报出 `init_z` 等旧键）。
 
 `planar:` 块统一写 `mode` / `z: 0.0` / `sensor_height: 0.0` 三个键。`ground_vz_sigma` / `flat_z_max` 等不动。
 
-- [ ] **Step 3: 跑测试确认通过 + 叶子核对**
+- [x] **Step 3: 跑测试确认通过 + 叶子核对**
 
 Run: `wsl -d Ubuntu-22.04 -- bash /home/jmq/slam_tools/wrapper_unit_test.sh ros2`
 Expected: `[  PASSED  ] 20 tests.`
@@ -800,13 +800,13 @@ Expected: `[  PASSED  ] 20 tests.`
 Run: `wsl -d Ubuntu-22.04 -- bash /home/jmq/slam_tools/yaml_leaf_diff.sh ros2_ws/src/rosiwit_slam_ros2/config/default.yaml ros2_ws/src/rosiwit_slam_ros2/config/livox.yaml ros2_ws/src/rosiwit_slam_ros2/config/simulator.yaml ros2_ws/src/rosiwit_slam_ros2/config/simulator_localization.yaml ros2_ws/src/rosiwit_slam_ros2/config/vanjee722.yaml`
 Expected: 每份的差异只有删键、`imu_init_samples` 改名、新增 3 个叶子；`VALUE-CHANGED total: 0`。
 
-- [ ] **Step 4: colcon 编译 + 测试 + 启动**
+- [x] **Step 4: colcon 编译 + 测试 + 启动**
 
 Run: `wsl -d Ubuntu-22.04 -- bash /home/jmq/slam_tools/ros2_colcon.sh`，然后
 `wsl -d Ubuntu-22.04 -- bash /home/jmq/slam_tools/ros2_node_check.sh`
 Expected: `0 errors, 0 failures`；节点日志与 override 内容同 Task 3 Step 6。
 
-- [ ] **Step 5: Commit** —— `refactor(config): ROS2 出厂配置改用对齐后的建图键名`
+- [x] **Step 5: Commit** —— `refactor(config): ROS2 出厂配置改用对齐后的建图键名`
 
 ---
 
@@ -817,7 +817,7 @@ Expected: `0 errors, 0 failures`；节点日志与 override 内容同 Task 3 Ste
 - Modify: `docs/superpowers/specs/2026-12-09-extrinsic-source-design.md`（补一句 `init_z` 部分已被取代）
 - Modify: `docs/superpowers/specs/2026-12-10-config-naming-align-design.md`（状态行 + 文末验证记录）
 
-- [ ] **Step 1: 更新 runbook**
+- [x] **Step 1: 更新 runbook**
 
 `git grep -nE 'planar_lock_enable|planar_lock_z|ground_follow_z|init_z|imu_init_samples|wheel_min_span' -- docs/ros1_deploy_runbook.md`
 逐处换成新键名；补一段"升级注意"：
@@ -828,7 +828,7 @@ Expected: `0 errors, 0 failures`；节点日志与 override 内容同 Task 3 Ste
 - 现有地图不用重扫，但只有新建的图地面才在 z=0；有坡道的站点把建图、定位的 `mode` 分别改成 `ground_plane`；
 - 手持建图用 `mode: none` + `map_manager.ground_posegraph_enable: true`。
 
-- [ ] **Step 2: 三套全量**
+- [x] **Step 2: 三套全量**
 
 Run: `wsl -d Ubuntu-22.04 -- bash /home/jmq/slam_tools/rs_full.sh`
 Expected: 除 Global Constraints 列出的既有缺口外全部通过；`test_mapping_frontend_config` 21 个、
@@ -840,11 +840,38 @@ Expected: `build_all_rc=0`，既有测试通过，节点日志含 `[planar] sens
 Run: `wsl -d Ubuntu-22.04 -- bash /home/jmq/slam_tools/ros2_colcon.sh`
 Expected: `0 errors, 0 failures`。
 
-- [ ] **Step 3: 两份设计文档**
+- [x] **Step 3: 两份设计文档**
 
 `2026-12-09-extrinsic-source-design.md` 的"统一日志/实现"里 `init_z` 那句后面加：
 "（2026-12-10 更新：`init_z` 已被 `mapping.frontend.planar.sensor_height` 取代，见
 `2026-12-10-config-naming-align-design.md`）"。
 `2026-12-10-config-naming-align-design.md` 状态行改成"已实现（见文末验证）；尚未部署"，文末追加三套验证的关键数字。
 
-- [ ] **Step 4: Commit** —— `docs: 建图/定位键名对齐后的 runbook 说明与验证记录`
+- [x] **Step 4: Commit** —— `docs: 建图/定位键名对齐后的 runbook 说明与验证记录`
+
+---
+
+## 执行记录（2026-12-10，inline 执行）
+
+7 个任务全部完成并提交（`master`，本地；未推送、未出包、未部署）。台账：
+`.superpowers/sdd/2026-12-10-config-naming-align/progress.md`（不入库）。
+
+| 任务 | 提交 | 与计划的出入 |
+|---|---|---|
+| 1 | `1b7d46eb` | 无 |
+| 2 | `1c546b12` | 多做了"`z` / `sensor_height` 非数字时报错并指明键名"（原解析器静默失败） |
+| 3 | `8dec3d69` | 高度取 `TF base_footprint ← imu_frame`；`writeCoreOverride` 写完校验，写不进去时退回只含外参的版本 |
+| 4 | `e267e838` | 高度按 IMU body 算（右乘 `(imu ← lidar)⁻¹`，外参为单位阵时即 lidar 高度）；原地覆盖走 `.tmp` + rename |
+| 追加 | `c3279f89` | **计划外，用户决定。** Task 5 Step 5 写的"此时建图前端不可用，定位不受影响"是错的：容器实测 `SlamPipeline::init` 一启动就创建全部配置的模块，前端解析失败 → 整条 pipeline `init failed` → 节点 FATAL 退出，定位也没有。改为告警 + 按 `none`；测试 `LockZrpWithoutHeightFailsToParse` 相应改成 `LockZrpWithoutHeightDegradesToNone` |
+| 5 | `820e3fd7` | Step 5 的预期按上面更正：无 TF 时节点照常启动，`[FLIO2] planar mode=none z=0 sensor_height=0`，切建图 `mode 1 -> ok` |
+| 6 | `7208dab6` | `SensorHeightRealConfigsKeepOtherLeaves` 改成与"基底里有没有该键"无关（出厂配置现在有了）；契约测试按设计表钉死每份的 `mode` |
+| 7 | 文档提交 | runbook §17（含现场配置巡查结果）；两份设计文档的实施说明；三套全量的数字见设计文档"实施记录与验证" |
+
+验证汇总：
+
+- 核心 standalone 全量：57 个测试程序、475 个用例通过（比基线多 21 个 = 本次新增）；唯一失败的
+  `test_grid_map_generator`（3 个用例）是基线就有的。
+- ROS1 melodic 容器全量：编译通过，既有测试全过；节点无 TF / 有 TF → 切建图两条路径实测。
+- ROS2（Humble）：colcon 32 tests / 0 failures；起节点 6 个场景实测（同帧有 TF / 两帧有 TF / 无 TF / TF 给负值 /
+  `lock_zrp` 有 TF / `lock_zrp` 无 TF）。
+- 7 份出厂 yaml 相对改动前逐叶子对比：只删旧键、改名、新增三个叶子，0 个叶子改值。

@@ -700,3 +700,73 @@ path_avoidance: true（RPP）：前方 1.5m 内路径被 lethal 挡住时，在
 - 局限：反应式、只处理前方阻挡，不做移动目标预测。
 
 切回老节点已停用（NAV_BACKEND=new）；老节点仅作参考，不再运行。
+
+## 17. 建图配置键名对齐：升级注意（2026-12-10，**已提交、尚未部署**）
+
+建图侧同一个意思的键改成与定位侧同名（两边仍分别配置，定位侧这次一个键都没动）。核心**不再读旧键、不做回退**。
+设计与实施记录：`docs/superpowers/specs/2026-12-10-config-naming-align-design.md`；
+实施计划与逐任务提交：`docs/superpowers/plans/2026-12-10-config-naming-align.md`。
+包含它的提交（`master`，未推送、未出包）：`1b7d46eb` `1c546b12` `8dec3d69` `e267e838` `c3279f89` `820e3fd7` `7208dab6`。
+ROS1 与 ROS2 两侧都改了；本节只讲 ROS1 设备。
+
+### 17.1 键名对照
+
+| 旧键（不再读） | 新键（`mapping.frontend.` 下） | 说明 |
+|---|---|---|
+| `planar_lock_enable: true`（+ `planar_lock_roll_pitch`） | `planar.mode: lock_zrp` | 锁 z + roll/pitch，地面在 z=0 |
+| `ground_follow_z: true` | `planar.mode: ground_plane` | 跟地面走，保留坡度 |
+| 两个开关都是关的 | `planar.mode: none` | 不约束。手持建图配 `map_manager.ground_posegraph_enable: true` |
+| `planar_lock_z` | `planar.z`（footprint 的目标高度，一般 0） | |
+| 根节点 / `global.input` / `mapping.frontend` 的 `init_z` | `planar.sensor_height` | 传感器（IMU body）离地高度 |
+| `imu_init_samples`（别名 `imu_init_num`） | `imu_calib_samples` | 值不变 |
+| `wheel_min_span` / `wheel_max_span` | `odom_vel_min_span` / `odom_vel_max_span` | 值不变 |
+
+旧键留在配置里不报错，但**不再生效（按出厂值走）**，启动日志每个旧键一条
+`[FastLio2 Config] WARN: 旧键 '...' 已废弃, 不读取; 改用 ...`。
+
+### 17.2 升级前：逐台核对现场配置
+
+现场配置 `/opt/xzrobot/config/rosiwit_slam/config.{json,yaml}` 里如果有左列的键，按上表处理后再升级：
+
+```bash
+grep -nE 'planar_lock|ground_follow_z|init_z|imu_init_samples|imu_init_num|wheel_min_span|wheel_max_span' \
+    /opt/xzrobot/config/rosiwit_slam/config.*
+```
+
+2026-12-10 只读巡查（只看正在生效的 `config.*`，不含备份文件）：
+
+| 设备 | 现场配置里的旧键 | 升级时要做什么 |
+|---|---|---|
+| 14003AO3 | `imu_init_samples: 400`（`config.json`） | 改成 `imu_calib_samples: 400`，否则升级后回到出厂的 100 |
+| 14003AO7 | `planar_lock_enable: true`、`planar_lock_z: 0.0`（`config.yaml`） | 删掉这两行：出厂建图已是 `lock_zrp`，高度由 TF 推导 |
+| 14003BP6 | 无 | 不用改（`localization.planar.mode: none` 是定位的键，这次不动） |
+| 14004361 / 14004861 | 没有现场配置文件 | 不用改 |
+
+- `planar_lock_*` / `ground_follow_z` 是**建图**的键，别和定位的 `localization.planar.mode` 弄混。
+- 现场配置里如果写过 `planar_lock_z`（绝对高度），改成 `planar.sensor_height: <同一个值>`。
+- 14003AO7 那两条在旧版本下的效果正是这次要修的问题：`planar_lock_z: 0.0` 等于把 IMU 锁在 z=0、地面建在
+  −安装高度。
+
+### 17.3 建图默认变成 `lock_zrp`：高度由 TF 推导，不用填
+
+- 出厂 `default.yaml`：`mapping.frontend.planar: {mode: lock_zrp, z: 0.0, sensor_height: 0.0}`。
+  传感器离地高度是安装外参的一部分，ROS 层按 TF（`base_footprint` ← 雷达；帧名 = 启动参数
+  `base_frame` / `lidar_frame`，默认 `base_footprint` / `lidar`）推导后写进核心读的那份配置。
+- 升级后核对启动日志：
+  - `[planar] sensor_height=1.044 (TF base_footprint<-lidar) -> mapping.frontend.planar.sensor_height`
+    （BP6 实测 1.044）；
+  - 紧接着的 `[compat] core yaml = /dev/shm/rosiwit_slam/config.effective.<pid>.yaml` 是核心实际读的文件，
+    里面 `mapping.frontend.planar.sensor_height` 就是这个高度。
+- 日志是 `sensor_height=config (TF ... unavailable)`：启动时没拿到 TF 高度。此时**节点照常启动、定位不受影响**，
+  建图打一条 `[FastLio2 Config] WARN: ... 按 none 处理` 后按 `none`（和升级前一样不锁地面）。
+  要锁地面：修好 TF，或在建图配置里给 `mapping.frontend.planar.sensor_height`，然后重启节点。
+- 高度只在节点**启动时**推导一次（之后切建图重建核心，读的还是启动时写的那份配置）：TF 要在 SLAM 节点起来之前
+  就绪。BP6 整栈重启实测：`robot_state_publisher` 比 SLAM 早约 6 s 起，SLAM 构造时 TF 已在。
+- 现有地图不用重扫，但只有升级后**新建**的图地面才在 z=0。旧图（地面不在 0）的站点，定位继续用现场配置里的
+  `localization.planar.mode: none`；重建地图后再切回 `lock_zrp`。
+- 有坡道的站点：建图、定位分别把 `planar.mode` 改成 `ground_plane`（两边各自改）。
+
+### 17.4 回滚
+
+只回滚二进制和出厂 `default.yaml` 即可：新键旧二进制不认识（按代码默认值走），不会报错。但回滚前把 17.2 里
+改过名的现场配置改回去（或删掉这几个键），否则现场调参在旧版本上同样不生效。
