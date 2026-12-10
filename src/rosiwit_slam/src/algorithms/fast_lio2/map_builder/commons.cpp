@@ -42,6 +42,18 @@ bool parseFastLio2Config(const std::string& config_path, Config& out_cfg) {
             if (config[key]) return config[key];
             return config[legacy];
         };
+        // 旧键 (与定位同义不同名, 2026-12-10 已废弃): 只告警, 不读取。三个旧位置
+        // (mapping.frontend / global.input / 根节点) 里出现任何一处都提示一次, 并给出新键名。
+        auto warnDeprecated = [&](const char* key, const char* replacement) {
+            if (frontend[key] || (gin && gin[key]) || config[key]) {
+                std::cerr << "[FastLio2 Config] WARN: 旧键 '" << key << "' 已废弃, 不读取; 改用 "
+                          << replacement << std::endl;
+            }
+        };
+        warnDeprecated("imu_init_samples", "mapping.frontend.imu_calib_samples");
+        warnDeprecated("imu_init_num", "mapping.frontend.imu_calib_samples");
+        warnDeprecated("wheel_min_span", "mapping.frontend.odom_vel_min_span");
+        warnDeprecated("wheel_max_span", "mapping.frontend.odom_vel_max_span");
 
         out_cfg.lidar_filter_num = get_input("lidar_filter_num","lidar_filter_num").as<int>(out_cfg.lidar_filter_num);
         out_cfg.lidar_min_range  = get_input("lidar_min_range","lidar_min_range").as<double>(out_cfg.lidar_min_range);
@@ -83,8 +95,8 @@ bool parseFastLio2Config(const std::string& config_path, Config& out_cfg) {
             out_cfg.odom_fuse = (om == "fuse");
             out_cfg.wheel_speed_sigma = get("wheel_speed_sigma").as<double>(out_cfg.wheel_speed_sigma);
             out_cfg.wheel_zero_sigma = get("wheel_zero_sigma").as<double>(out_cfg.wheel_zero_sigma);
-            out_cfg.wheel_min_span = get("wheel_min_span").as<double>(out_cfg.wheel_min_span);
-            out_cfg.wheel_max_span = get("wheel_max_span").as<double>(out_cfg.wheel_max_span);
+            out_cfg.odom_vel_min_span = get("odom_vel_min_span").as<double>(out_cfg.odom_vel_min_span);
+            out_cfg.odom_vel_max_span = get("odom_vel_max_span").as<double>(out_cfg.odom_vel_max_span);
             out_cfg.wheel_stop_span = get("wheel_stop_span").as<double>(out_cfg.wheel_stop_span);
             out_cfg.wheel_min_speed = get("wheel_min_speed").as<double>(out_cfg.wheel_min_speed);
             out_cfg.scale_lidar_noise_by_residuals =
@@ -140,7 +152,7 @@ bool parseFastLio2Config(const std::string& config_path, Config& out_cfg) {
         out_cfg.gyro_scale       = get_input("gyro_scale","gyro_scale").as<double>(out_cfg.gyro_scale);
         out_cfg.max_state_velocity =
             get_alias("max_state_velocity","max_state_velocity").as<double>(out_cfg.max_state_velocity);
-        out_cfg.imu_init_num     = get_alias("imu_init_samples","imu_init_num").as<int>(out_cfg.imu_init_num);
+        out_cfg.imu_calib_samples = get("imu_calib_samples").as<int>(out_cfg.imu_calib_samples);
         out_cfg.imu_static_init = get_input("imu_static_init","imu_static_init").as<bool>(out_cfg.imu_static_init);
         out_cfg.acc_scale_normalize = get_input("acc_scale_normalize","acc_scale_normalize").as<bool>(out_cfg.acc_scale_normalize);
         out_cfg.imu_gap_reset = get_input("imu_gap_reset","imu_gap_reset").as<bool>(out_cfg.imu_gap_reset);

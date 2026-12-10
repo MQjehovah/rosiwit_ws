@@ -33,8 +33,8 @@ LidarProcessor::LidarProcessor(Config &config, std::shared_ptr<IESKF> kf) : m_co
 
     // 轮速量测 (mapping.odom_mode: fuse): 里程计位姿 -> 沿行进方向的速度标量 / 停车零速 (wheel_odometry.h)
     rosiwit_slam::WheelOdometry::Config wo;
-    wo.min_span = m_config.wheel_min_span;
-    wo.max_span = m_config.wheel_max_span;
+    wo.min_span = m_config.odom_vel_min_span;
+    wo.max_span = m_config.odom_vel_max_span;
     wo.stop_span = m_config.wheel_stop_span;
     wo.min_speed = m_config.wheel_min_speed;
     m_wheel_odometry.configure(wo);

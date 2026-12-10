@@ -233,7 +233,7 @@ void PointLioFrontend::onLidar(const LidarFrame& f) {
     // 首帧: 初始化 IESKF, 将所有点加入地图
     if (m_first_scan) {
         // 初始化重力对齐
-        if (m_imu_buffer.size() >= static_cast<size_t>(m_config.imu_init_num)) {
+        if (m_imu_buffer.size() >= static_cast<size_t>(m_config.imu_calib_samples)) {
             // 计算平均加速度/角速度
             V3D acc_mean = V3D::Zero();
             V3D gyro_mean = V3D::Zero();
@@ -242,7 +242,7 @@ void PointLioFrontend::onLidar(const LidarFrame& f) {
                 acc_mean += imu.acc;
                 gyro_mean += imu.gyro;
                 ++count;
-                if (count >= static_cast<size_t>(m_config.imu_init_num)) break;
+                if (count >= static_cast<size_t>(m_config.imu_calib_samples)) break;
             }
             acc_mean /= count;
             gyro_mean /= count;

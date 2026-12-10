@@ -52,7 +52,9 @@ struct Config
     // 状态速度物理上限(m/s): 坏配准把速度打爆后的最后一道刹车(IEKF 内部限幅)。
     // 清洁机器人实际 ~1m/s, 默认 3.0 留 3 倍余量。<=0 关闭。
     double max_state_velocity = 0.0;  // 0=官方语义: 不做速度/单帧步长限幅
-    int imu_init_num = 20;
+    // IMU 静止初始化 (重力对齐 / 陀螺零偏估计) 的样本数. 键名与定位的 motion_prior.imu_calib_samples
+    // 对齐 (2026-12-10); 旧键 imu_init_samples / imu_init_num 不读 (解析时只告警).
+    int imu_calib_samples = 20;
     // [开关] 以下四项默认关闭 = 官方 FAST-LIO2 语义
     bool imu_static_init = false;      // true: 只用 |gyro|<0.15 的样本初始化
     bool acc_scale_normalize = false;  // true: |a_mean| 归一化到 9.81
@@ -89,8 +91,10 @@ struct Config
     // ---- 轮速速度量测 (odom_mode=fuse, 见 wheel_odometry.h): 沿行进方向的速度标量进 EKF ----
     double wheel_speed_sigma = 0.05;   // m/s, 行驶时轮速量测噪声 (0 = 不出行驶速度量测; 停车零速另由 wheel_zero_sigma 控制, 全部关闭用 mapping.odom_mode: none)
     double wheel_zero_sigma = 0.03;    // m/s, 停车零速观测噪声
-    double wheel_min_span = 0.10;      // s, 差分窗口最短时距 (>= 2 个编码器周期)
-    double wheel_max_span = 0.20;      // s, 差分窗口最长时距
+    // 差分窗口的两个键名与定位的 motion_prior.odom_vel_min_span / odom_vel_max_span 对齐 (2026-12-10);
+    // 旧键 wheel_min_span / wheel_max_span 不读 (解析时只告警).
+    double odom_vel_min_span = 0.10;   // s, 差分窗口最短时距 (>= 2 个编码器周期)
+    double odom_vel_max_span = 0.20;   // s, 差分窗口最长时距
     double wheel_stop_span = 0.25;     // s, 距最近一次位置更新超过它判停车
     double wheel_min_speed = 0.05;     // m/s, 低于它行进方向没有意义, 不出速度
 

@@ -20,7 +20,7 @@ IMUProcessor::IMUProcessor(Config &config, std::shared_ptr<IESKF> kf) : m_config
 bool IMUProcessor::initialize(SyncPackage &package)
 {
     m_imu_cache.insert(m_imu_cache.end(), package.imus.begin(), package.imus.end());
-    if (m_imu_cache.size() < static_cast<size_t>(m_config.imu_init_num))
+    if (m_imu_cache.size() < static_cast<size_t>(m_config.imu_calib_samples))
         return false;
 
     // 鲁棒重力对齐: 录包 IMU 存在空洞/微动, 只用近似静止(角速度小)的样本

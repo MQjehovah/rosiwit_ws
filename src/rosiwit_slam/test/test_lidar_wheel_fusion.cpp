@@ -30,8 +30,8 @@ struct WheelOrderScene {
         cfg.odom_mode = "fuse";
         cfg.odom_fuse = true;
         cfg.wheel_speed_sigma = 0.05;
-        cfg.wheel_min_span = 0.05;
-        cfg.wheel_max_span = 0.5;
+        cfg.odom_vel_min_span = 0.05;
+        cfg.odom_vel_max_span = 0.5;
         cfg.wheel_min_speed = 0.01;
         kf = std::make_shared<IESKF>();
         kf->P().setIdentity();
