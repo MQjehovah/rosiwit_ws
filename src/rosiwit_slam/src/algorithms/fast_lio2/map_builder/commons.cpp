@@ -1,5 +1,7 @@
 #include "commons.h"
 
+#include <cmath>
+
 #ifndef YAML_CPP_DISABLED
 #include <yaml-cpp/yaml.h>
 #endif
@@ -59,11 +61,32 @@ bool parseFastLio2Config(const std::string& config_path, Config& out_cfg) {
         warnDeprecated("planar_lock_roll_pitch", "mapping.frontend.planar.mode: lock_zrp (恒锁 roll/pitch)");
         warnDeprecated("ground_follow_z", "mapping.frontend.planar.mode: ground_plane");
         warnDeprecated("init_z", "mapping.frontend.planar.sensor_height");
+        // 新块只从 mapping.frontend.planar 读。放错位置不读, 但要指出该放哪 —— 旧键以前就住在 global.input,
+        // 放错是很自然的失误; 不提示的话现场以为锁了地面, 实际没锁。
+        auto warnMisplacedPlanar = [&](const char* where, const YAML::Node& parent) {
+            if (parent && parent["planar"]) {
+                std::cerr << "[FastLio2 Config] WARN: " << where << " 下有 planar 块, 但建图只从 "
+                             "mapping.frontend.planar 读 (mode / z / sensor_height); 这一处不生效" << std::endl;
+            }
+        };
+        if (gin) warnMisplacedPlanar("global.input", gin);
+        {
+            const YAML::Node root = config;   // const 视图: 查缺失键不会顺手创建
+            warnMisplacedPlanar("根节点", root);
+            if (root["frontend"]) warnMisplacedPlanar("根节点 frontend", root["frontend"]);
+        }
         // 地面/姿态约束 (2026-12-10): 键名与定位的 localization.planar.* 一致, 语义见 Config::planar_mode。
         // 只从 mapping.frontend.planar 读 (不放 global.input / 根节点); 上面的旧键不读、不回退。
         const YAML::Node planar = (config["mapping"] && config["mapping"]["frontend"] &&
                                    config["mapping"]["frontend"]["planar"])
                                       ? config["mapping"]["frontend"]["planar"] : YAML::Node();
+        // 形状不对 (标量 / 序列) 要指明键: 解析器外层的 catch 会吞掉异常文本, 不处理的话现场只看到
+        // "init failed" 却不知道是哪个键 (整条 pipeline 连定位一起起不来)。空块 = 什么都没配, 按默认走。
+        if (planar && !planar.IsNull() && !planar.IsMap()) {
+            std::cerr << "[FastLio2 Config] mapping.frontend.planar 必须是映射 (mode / z / sensor_height), 现在是"
+                      << (planar.IsSequence() ? "序列" : "标量 '" + planar.Scalar() + "'") << std::endl;
+            return false;
+        }
         if (planar) {
             if (planar["mode"]) {
                 if (!planar["mode"].IsScalar()) {
@@ -82,6 +105,13 @@ bool parseFastLio2Config(const std::string& config_path, Config& out_cfg) {
                     std::cerr << "[FastLio2 Config] mapping.frontend.planar." << key << " 不是数字 ('"
                               << (planar[key].IsScalar() ? planar[key].Scalar() : std::string("<空>"))
                               << "'): " << e.what() << std::endl;
+                    return false;
+                }
+                // YAML 原生写法 (.nan / .inf / -.inf —— yaml-cpp 的 emitter 输出非有限 double 用的就是它) 能被
+                // as<double>() 解开: 非有限值写进状态会把整个状态变成 NaN, 在这里挡住。
+                if (!std::isfinite(out)) {
+                    std::cerr << "[FastLio2 Config] mapping.frontend.planar." << key << " 不是有限数字 ('"
+                              << planar[key].Scalar() << "'): nan / inf 会把整个状态带坏" << std::endl;
                     return false;
                 }
                 return true;

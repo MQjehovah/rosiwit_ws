@@ -227,13 +227,33 @@ TEST(MappingFrontendConfig, LegacyPlanarKeysAreNotRead) {
     EXPECT_DOUBLE_EQ(cfg.planar_sensor_height, 0.0);
 }
 
-// 新块只从 mapping.frontend.planar 读: 放到 global.input.planar 下不算.
+// 新块只从 mapping.frontend.planar 读: 放到 global.input.planar 下不算。
 TEST(MappingFrontendConfig, PlanarBlockIsNotReadFromGlobalInput) {
     Config cfg;
+    testing::internal::CaptureStderr();
     ASSERT_TRUE(parseFastLio2Config(writeTempYaml("fl2_planar_gin.yaml",
         "global:\n  input:\n    planar:\n      mode: lock_zrp\n      sensor_height: 1.0\n"), cfg));
     EXPECT_EQ(cfg.planar_mode, "none");
     EXPECT_DOUBLE_EQ(cfg.planar_sensor_height, 0.0);
+    // 不读, 但要告警指出该放哪 —— 旧键以前就住在 global.input, 放错是很自然的失误, 不能让人以为锁了地面
+    const std::string err = testing::internal::GetCapturedStderr();
+    EXPECT_NE(err.find("global.input"), std::string::npos) << err;
+    EXPECT_NE(err.find("mapping.frontend.planar"), std::string::npos) << err;
+}
+
+// 同理: 根节点下的 planar / frontend.planar 也不读, 同样告警
+TEST(MappingFrontendConfig, MisplacedPlanarBlockAtRootWarns) {
+    for (const std::string where : {std::string("planar:\n  mode: lock_zrp\n  sensor_height: 1.0\n"),
+                                    std::string("frontend:\n  planar:\n    mode: lock_zrp\n    sensor_height: 1.0\n")}) {
+        Config cfg;
+        testing::internal::CaptureStderr();
+        ASSERT_TRUE(parseFastLio2Config(writeTempYaml("fl2_planar_root.yaml", where), cfg)) << where;
+        EXPECT_EQ(cfg.planar_mode, "none") << where;
+        EXPECT_DOUBLE_EQ(cfg.planar_sensor_height, 0.0) << where;
+        const std::string err = testing::internal::GetCapturedStderr();
+        EXPECT_NE(err.find("planar"), std::string::npos) << where << "\n" << err;
+        EXPECT_NE(err.find("mapping.frontend.planar"), std::string::npos) << where << "\n" << err;
+    }
 }
 
 // 枚举外 (含定位侧才有、建图不支持的 mount_lock / scan_plane, 以及拼错 / 空值) 一律解析报错,
@@ -303,19 +323,26 @@ TEST(MappingFrontendConfig, LockZrpWithoutHeightDegradesToNone) {
     }
 }
 
-// z / sensor_height 不是数字 (nan / inf / 文字 / 空): 这个值每帧直接写进状态, 坏值会把整个状态带坏
-// -> 解析报错, 且信息里指明是哪个键 (不静默失败).
+// z / sensor_height 不是数字: 这个值每帧直接写进状态, 坏值会把整个状态带坏 -> 解析报错, 且信息里指明是哪个键。
+// 注意 YAML 原生写法 (.nan / .inf / -.inf, yaml-cpp 的 emitter 输出非有限 double 用的就是它) 在 yaml-cpp 0.7 里
+// 能被 as<double>() 解开, 所以核心自己要挡 (nan / inf 不带点的写法是 yaml-cpp 抛异常)。
 TEST(MappingFrontendConfig, NonNumericPlanarValuesFailToParse) {
     for (const char* mode : {"none", "lock_zrp", "ground_plane"}) {
         for (int bad = 0; bad < 2; ++bad) {          // 0 = z 坏, 1 = sensor_height 坏
-            for (const char* val : {"nan", "inf", "-inf", "abc", "''"}) {
+            for (const char* val : {"nan", "inf", "-inf", "abc", "''", ".nan", ".NaN", ".inf", ".Inf", "-.inf"}) {
                 const std::string z = (bad == 0) ? val : "0.0";
                 const std::string h = (bad == 1) ? val : "1.0";
                 Config cfg;
-                EXPECT_FALSE(parseFastLio2Config(writeTempYaml("fl2_planar_badnum.yaml",
+                testing::internal::CaptureStderr();
+                const bool ok = parseFastLio2Config(writeTempYaml("fl2_planar_badnum.yaml",
                     std::string("mapping:\n  frontend:\n    planar:\n      mode: ") + mode +
-                    "\n      z: " + z + "\n      sensor_height: " + h + "\n"), cfg))
-                    << mode << " z=" << z << " sensor_height=" << h;
+                    "\n      z: " + z + "\n      sensor_height: " + h + "\n"), cfg);
+                const std::string err = testing::internal::GetCapturedStderr();
+                EXPECT_FALSE(ok) << mode << " z=" << z << " sensor_height=" << h << "\n" << err;
+                // 报错里指明是哪个键
+                EXPECT_NE(err.find(std::string("mapping.frontend.planar.") + (bad == 0 ? "z" : "sensor_height")),
+                          std::string::npos)
+                    << mode << " z=" << z << " sensor_height=" << h << "\n" << err;
             }
         }
     }
@@ -328,6 +355,28 @@ TEST(MappingFrontendConfig, NonNumericPlanarValuesFailToParse) {
         EXPECT_NE(err.find(std::string("mapping.frontend.planar.") + key), std::string::npos)
             << key << "\n" << err;
     }
+}
+
+// planar 块的形状不对 (标量 / 序列): 报错并指明键。解析器的外层 catch 会吞掉异常文本 —— 不处理的话
+// 现场看到的是 "init failed" 却不知道是哪个键, 整条 pipeline (连定位) 起不来。
+TEST(MappingFrontendConfig, MalformedPlanarBlockFailsToParse) {
+    for (const char* body : {"    planar: lock_zrp\n", "    planar: none\n",
+                             "    planar: [lock_zrp]\n", "    planar:\n      - lock_zrp\n"}) {
+        Config cfg;
+        testing::internal::CaptureStderr();
+        const bool ok = parseFastLio2Config(writeTempYaml("fl2_planar_shape.yaml",
+            std::string("mapping:\n  frontend:\n") + body), cfg);
+        const std::string err = testing::internal::GetCapturedStderr();
+        EXPECT_FALSE(ok) << body;
+        EXPECT_NE(err.find("mapping.frontend.planar"), std::string::npos) << body << "\n" << err;
+    }
+    // 空块 (planar: 后面什么都没写) = 什么都没配: 按默认 (none), 不报错也不告警
+    Config cfg;
+    testing::internal::CaptureStderr();
+    EXPECT_TRUE(parseFastLio2Config(writeTempYaml("fl2_planar_emptyblk.yaml",
+        "mapping:\n  frontend:\n    planar:\n"), cfg));
+    EXPECT_EQ(testing::internal::GetCapturedStderr().find("planar"), std::string::npos);
+    EXPECT_EQ(cfg.planar_mode, "none");
 }
 
 // 旧键残留 (现场配置里可能还有): 不报错, 但告警里给出新键名.
