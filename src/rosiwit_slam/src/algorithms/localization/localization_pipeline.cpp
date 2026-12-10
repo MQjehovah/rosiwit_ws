@@ -354,6 +354,24 @@ bool LocalizationPipeline::init(const std::string& config_path) {
         if (pl && pl["tilt_sigma_deg"]) m_tilt_sigma_deg = pl["tilt_sigma_deg"].as<double>(0.03);
         if (pl && pl["tilt_output"]) m_tilt_output = pl["tilt_output"].as<bool>(false);
     }
+    // ---- 电梯方案开关: localization.elevator.mode = none | amcl | amcl_primary (2026-12-10) ----
+    // amcl: 之前的行为 —— AMCL 只经 /absolute_pose 绝对约束喂核心, 3D 主导, 进梯锁 z/roll/pitch.
+    // amcl_primary: 电梯期间 2D 主输出 (方案 B) —— 3D 只跑影子, z 取地图地面, 出梯后等 3D 稳定再接管.
+    // 开机读一次, 整轮跑同一种方案; 改完重启 slam 生效.
+    {
+        const YAML::Node el = loc["elevator"];
+        std::string ev = "amcl";
+        if (el && el["mode"]) ev = el["mode"].as<std::string>("amcl");
+        bool recognized = true;
+        m_elevator_mode = parseElevator2dMode(ev, &recognized);
+        if (!recognized) {
+            std::cerr << "[LocPipeline] unknown localization.elevator.mode '" << ev
+                      << "' (none|amcl|amcl_primary); using amcl (previous behavior)" << std::endl;
+        }
+        std::cout << "[LocPipeline] elevator.mode=" << ev
+                  << " (2d_primary=" << (elevator2dIsPrimary(m_elevator_mode) ? 1 : 0) << ")"
+                  << std::endl;
+    }
     // ---- 定位 odom: 单一开关 localization.odom_mode (none | fuse) ----
     // fuse 同时打开两处 odom 输入, 不再需要单独配 motion_prior.use_odom:
     //   1) motion_prior: 平移/朝向预测 (imu / imu_ekf)
@@ -1758,15 +1776,27 @@ void LocalizationPipeline::planarizePose(PoseStamped& p) const {
 }
 
 void LocalizationPipeline::setElevatorActive(bool on) {
-    std::cout << "[elevator] set active=" << (on ? 1 : 0) << std::endl;
     if (on) {
-        // 方案 B: 电梯期间 2D 为主, 3D 只跑影子; 不再锁 z/姿态.
-        m_elevator_2d_primary.store(true);
+        // 方案开关 (localization.elevator.mode, 开机读一次):
+        //   amcl / none  -> 之前的行为: 3D 主导, 进梯锁 z/roll/pitch, AMCL 只作为绝对约束.
+        //   amcl_primary -> 2D 主模式 (方案 B): 电梯期间 2D 主输出, 3D 只跑影子; 不锁 z.
+        // 2D 位姿来源是 AMCL 经 /absolute_pose 进来; absolute.enabled=false 时没有源,
+        // 退回之前的行为 (否则会一直停在 INIT).
+        const bool primary_cfg = elevator2dIsPrimary(m_elevator_mode);
+        if (primary_cfg && !m_abs_cfg.enabled) {
+            std::cerr << "[LocPipeline] elevator.mode=amcl_primary but localization.absolute.enabled=false:"
+                         " no 2D poses; falling back to amcl (previous behavior)" << std::endl;
+        }
+        const bool primary = primary_cfg && m_abs_cfg.enabled;
+        std::cout << "[elevator] set active=1 mode=" << (primary ? "amcl_primary" : "amcl")
+                  << std::endl;
+        m_elevator_2d_primary.store(primary);
         m_elevator_wait3d.store(false);
         m_handover_good = 0;
         m_elevator_active.store(true);
         return;
     }
+    std::cout << "[elevator] set active=0" << std::endl;
     const bool was_active = m_elevator_active.exchange(false);
     if (was_active && m_elevator_2d_primary.load()) {
         // 出梯: 2D 继续供位姿, 但状态置 INIT (等 3D); 3D 连续稳定后才接管, 不报 LOST.

@@ -85,8 +85,14 @@ void Ros1SlamInterface::amclStep() {
     // ---- 0. 开关 (应用层 lift_type): 关着时不做任何计算 ----
     const auto st = engine_.localizationStatus();
     // "3D 健康" = 已锁定且匹配度不低于降级线. 轿厢内 fitness ~0.13, 属于不健康.
-    const bool healthy3d = (st == rosiwit_slam::ILocalization::LOCALIZED &&
-                            engine_.getMatchingDegree() >= loc_degrade_matching_);
+    // 2D 主模式 (mode=amcl_primary): 核心输出的 confidence 是 2D 的, 3D 只跑影子 —— 这里按
+    // "3D 不健康"处理, 每次滤波器更新都喂 2D 位姿 (否则主输出停在旧位姿, 车动人不动).
+    bool healthy3d = (st == rosiwit_slam::ILocalization::LOCALIZED &&
+                      engine_.getMatchingDegree() >= loc_degrade_matching_);
+    if (rosiwit_slam::elevator2dTreats3dAsUnhealthy(
+            rosiwit_slam::parseElevator2dMode(elevator_mode_))) {
+        healthy3d = false;
+    }
     const double wall = ros::WallTime::now().toSec();
     bool feed_ok = false;
     Elevator2dPhase phase = Elevator2dPhase::Off;

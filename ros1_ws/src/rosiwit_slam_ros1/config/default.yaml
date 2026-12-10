@@ -979,10 +979,15 @@ localization:
     strong_yaw_sigma: 0.06        # rad (≈ 3.4°)
 
   # ---- 电梯 (elevator): 电梯期间的 2D 定位 (2026-12-05) ----
-  # mode: none  = 关闭, 不做 2D 定位, 定位全程只靠 3D.
-  #       amcl  = 2D 激光粒子滤波 (默认, 仓库自实现 algorithms/localization/amcl): 用 /scan 对栅格图
-  #               (切图载入的 PGM, 0.05m) 定位, 位姿经上面的绝对约束通路进入核心 (所以 absolute.enabled
-  #               必须为 true, 否则核心不收).
+  # mode: none          = 关闭, 不做 2D 定位, 定位全程只靠 3D.
+  #       amcl          = 之前的行为 (默认): 2D 激光粒子滤波 (仓库自实现 algorithms/localization/amcl)
+  #                       用 /scan 对栅格图 (切图载入的 PGM, 0.05m) 定位, 位姿经上面的绝对约束通路
+  #                       进入核心 (absolute.enabled 必须为 true); 3D 主导, 进梯锁 z/roll/pitch.
+  #       amcl_primary  = 2D 主模式 (方案 B, 2026-12-10): 电梯期间 AMCL 位姿直接当主输出, 3D 只跑
+  #                       影子, z 取当前地图地面 (不锁 z); 出梯后状态 INIT 等 3D, 3D 连续 15 帧
+  #                       稳定 (fitness>=0.8, inliers>=300, 与 2D 差<=0.3m/3deg) 才一次性接管.
+  #                       同样要求 absolute.enabled=true; 否则核心告警并退回 amcl 的行为.
+  # 开机读一次, 整轮跑同一种方案; 改完重启 slam 生效. 写错的值按 amcl 处理并告警.
   # 为什么需要: 轿厢里斜装的 3D 雷达对底图的匹配度只有 ~0.13, 3D 定位给不出证据; 2D 激光在离地
   #   0.115m 看到轿厢完整的三面墙. (实测数据见 docs/superpowers/plans/2026-12-05-scan-grid-elevator-localization.md)
   # 开关由应用层的 lift_type 控制 (沿用旧 xz_3d_slam 的协议, std_msgs/String, 纯数字或

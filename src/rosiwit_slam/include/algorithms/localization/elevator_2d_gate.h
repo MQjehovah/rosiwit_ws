@@ -46,6 +46,50 @@ inline bool parseAreaType(const std::string& payload, int& area_type) {
     return true;
 }
 
+// ---- localization.elevator.mode: 电梯期间 2D 定位用哪套方案 (2026-12-10) ----
+//   none          不做 2D 定位, 全程只靠 3D
+//   amcl          之前的行为 (默认): AMCL 只经 /absolute_pose 绝对约束喂核心, 3D 主导;
+//                 进梯锁 z/roll/pitch
+//   amcl_primary  2D 主模式 (方案 B): 电梯期间 AMCL 位姿直接当主输出, 3D 只跑影子,
+//                 z 取地图地面; 出梯后等 3D 连续稳定再接管
+// 开机读一次, 整轮跑同一种方案; 改完重启 slam 生效.
+enum class Elevator2dMode { None, Amcl, AmclPrimary };
+
+/// 解析 localization.elevator.mode. 缺省 / 空串 = amcl (老配置行为不变).
+/// 未识别的值按 amcl 处理, 并通过 *recognized=false 让调用方告警.
+inline Elevator2dMode parseElevator2dMode(const std::string& s, bool* recognized = nullptr) {
+    std::string t = s;
+    while (!t.empty() && (t.front() == ' ' || t.front() == '\t' || t.front() == '\r' || t.front() == '\n')) t.erase(t.begin());
+    while (!t.empty() && (t.back() == ' ' || t.back() == '\t' || t.back() == '\r' || t.back() == '\n')) t.pop_back();
+    if (t.empty() || t == "amcl") {
+        if (recognized) *recognized = true;
+        return Elevator2dMode::Amcl;
+    }
+    if (t == "none") {
+        if (recognized) *recognized = true;
+        return Elevator2dMode::None;
+    }
+    if (t == "amcl_primary") {
+        if (recognized) *recognized = true;
+        return Elevator2dMode::AmclPrimary;
+    }
+    if (recognized) *recognized = false;
+    return Elevator2dMode::Amcl;
+}
+
+/// 这个模式要不要跑 AMCL (2D 位姿来源). none 不跑.
+inline bool elevator2dUsesAmcl(Elevator2dMode m) { return m != Elevator2dMode::None; }
+
+/// 这个模式要不要把核心切成 2D 主输出 (方案 B).
+inline bool elevator2dIsPrimary(Elevator2dMode m) { return m == Elevator2dMode::AmclPrimary; }
+
+/// 2D 主模式下核心把 confidence 报成 0.95 (2D 主输出), ROS1 侧算出来的"3D 健康"不再代表
+/// 2D 该不该喂: 按"3D 不健康"处理, 每次滤波器更新都喂. 否则主输出会停在最后一次喂进来的
+/// 位姿上 (机器人动了, 输出不动), 3D 接管判据 (与 2D 差 <= 0.3m) 也永远等不到.
+inline bool elevator2dTreats3dAsUnhealthy(Elevator2dMode m) {
+    return m == Elevator2dMode::AmclPrimary;
+}
+
 enum class Elevator2dPhase { Off, Active, Handover };
 
 /// 2D 定位开关的状态机. 时刻都用墙钟秒.

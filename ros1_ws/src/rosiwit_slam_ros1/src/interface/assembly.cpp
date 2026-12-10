@@ -140,25 +140,35 @@ Ros1SlamInterface::Ros1SlamInterface(ros::NodeHandle& nh, ros::NodeHandle& pnh,
                 if (am["recovery"]) amcl_recovery_ = am["recovery"].as<bool>();
             }
         }
-        amcl_enabled_ = (elevator_mode_ == "amcl");
-        if (!amcl_enabled_ && elevator_mode_ != "none") {
+        // mode: none = 关闭 2D 定位; amcl = 之前的行为 (只经绝对约束, 3D 主导);
+        //       amcl_primary = 电梯期间 2D 主输出 (方案 B, 核心 localization.elevator.mode 同名开关).
+        bool mode_recognized = true;
+        const rosiwit_slam::Elevator2dMode elevator_mode =
+            rosiwit_slam::parseElevator2dMode(elevator_mode_, &mode_recognized);
+        amcl_enabled_ = rosiwit_slam::elevator2dUsesAmcl(elevator_mode);
+        if (!mode_recognized) {
             ROS_WARN_STREAM("[ros1_slam] localization.elevator.mode='" << elevator_mode_
-                             << "' unknown (none | amcl) -> treated as none");
+                             << "' unknown (none | amcl | amcl_primary) -> treated as amcl");
         }
+        const bool elevator_primary2d = rosiwit_slam::elevator2dIsPrimary(elevator_mode);
         if (yc["localization"] && yc["localization"]["absolute"]) {
             const YAML::Node ab = yc["localization"]["absolute"];
             if (ab["strong_sigma"]) amcl_strong_sigma_ = ab["strong_sigma"].as<double>();
             if (ab["strong_yaw_sigma"]) amcl_strong_yaw_sigma_ = ab["strong_yaw_sigma"].as<double>();
         }
-        std::cout << "[ros1_slam] elevator: mode=" << elevator_mode_ << (amcl_enabled_ ? "" : " (2D localization off)")
+        std::cout << "[ros1_slam] elevator: mode=" << elevator_mode_
+                  << " (core_2d_primary=" << (elevator_primary2d ? "on" : "off") << ")"
+                  << (amcl_enabled_ ? "" : " (2D localization off)")
                   << " core_absolute=" << (engine_.useAbsolute() ? "on" : "off")
                   << " handover_timeout=" << amcl_handover_timeout_
                   << " init_sigma_xy=" << amcl_init_sigma_xy_
                   << " init_sigma_yaw=" << amcl_init_sigma_yaw_deg_ << "deg"
                   << " particles=" << amcl_min_particles_ << "~" << amcl_max_particles_ << std::endl;
         if (amcl_enabled_ && !engine_.useAbsolute()) {
-            ROS_WARN("[ros1_slam] localization.elevator.mode=amcl but localization.absolute.enabled=false:"
-                     " the 2D pose is ignored by the core");
+            ROS_WARN_STREAM("[ros1_slam] localization.elevator.mode=" << elevator_mode_
+                            << " but localization.absolute.enabled=false: the 2D pose is ignored by"
+                               " the core"
+                            << (elevator_primary2d ? " (2D primary needs it; core falls back to amcl)" : ""));
         }
     } catch (const std::exception& e) {
         ROS_WARN_STREAM("[ros1_slam] config parse failed: " << e.what());

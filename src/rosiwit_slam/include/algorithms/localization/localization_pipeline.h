@@ -25,6 +25,7 @@
 #include "algorithms/localization/smoother/fixed_lag_smoother.h"
 #include "algorithms/localization/corridor_monitor.h"
 #include "algorithms/localization/corridor_relock.h"
+#include "algorithms/localization/elevator_2d_gate.h"   // localization.elevator.mode 解析 (纯函数)
 #include "algorithms/localization/localization_health.h"
 #include "algorithms/localization/dynamic/voxel_visibility_filter.h"
 #include "algorithms/localization/landmark/landmark_axis_tracker.h"
@@ -313,6 +314,10 @@ private:
     // 3D 只跑影子; 3D 连续稳定后才接管. 不用 2D 压 3D, 也不用锁 z.
     std::atomic<bool>   m_elevator_2d_primary{false};
     std::atomic<bool>   m_elevator_wait3d{false};
+    // localization.elevator.mode (开机读一次, 改配置后重启生效):
+    //   none / amcl  = 之前的行为 (AMCL 只经绝对约束, 3D 主导 + 进梯锁 z)
+    //   amcl_primary = 电梯期间 2D 主输出 (方案 B). 只有这个值才切 m_elevator_2d_primary.
+    Elevator2dMode m_elevator_mode = Elevator2dMode::Amcl;
     std::atomic<bool>   m_2d_valid{false};
     std::atomic<double> m_2d_time{-1.0};
     std::atomic<double> m_2d_conf{0.0};

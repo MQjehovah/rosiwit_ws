@@ -47,6 +47,55 @@ TEST(ElevatorGate, RejectsGarbage) {
     EXPECT_EQ(a, 7);
 }
 
+// ---- localization.elevator.mode (2026-12-10): none | amcl | amcl_primary ----
+// amcl          = 之前的行为: AMCL 只经绝对约束喂核心, 3D 主导
+// amcl_primary  = 电梯期间 2D 主输出 (3D 影子, 出梯后 3D 接管)
+
+// 没写 mode = amcl: 老配置行为不变, 不告警.
+TEST(ElevatorGate, ModeDefaultsToAmcl) {
+    bool recognized = false;
+    EXPECT_EQ(parseElevator2dMode("", &recognized), Elevator2dMode::Amcl);
+    EXPECT_TRUE(recognized);
+}
+
+// 三个已知值.
+TEST(ElevatorGate, ParsesKnownModes) {
+    bool recognized = false;
+    EXPECT_EQ(parseElevator2dMode("none", &recognized), Elevator2dMode::None);
+    EXPECT_TRUE(recognized);
+    EXPECT_EQ(parseElevator2dMode("amcl", &recognized), Elevator2dMode::Amcl);
+    EXPECT_TRUE(recognized);
+    EXPECT_EQ(parseElevator2dMode("amcl_primary", &recognized), Elevator2dMode::AmclPrimary);
+    EXPECT_TRUE(recognized);
+}
+
+// 写错的值: 按 amcl (之前的行为) 处理, 但调用方能发现并告警.
+TEST(ElevatorGate, UnknownModeFallsBackToAmcl) {
+    for (const char* bad : {"primary2d", "AMCL", "amcl-primary", "2d"}) {
+        bool recognized = true;
+        EXPECT_EQ(parseElevator2dMode(bad, &recognized), Elevator2dMode::Amcl) << bad;
+        EXPECT_FALSE(recognized) << bad;
+    }
+}
+
+// none 不开 AMCL; amcl / amcl_primary 都开; 只有 amcl_primary 切核心的 2D 主模式.
+TEST(ElevatorGate, ModeCapabilities) {
+    EXPECT_FALSE(elevator2dUsesAmcl(Elevator2dMode::None));
+    EXPECT_TRUE(elevator2dUsesAmcl(Elevator2dMode::Amcl));
+    EXPECT_TRUE(elevator2dUsesAmcl(Elevator2dMode::AmclPrimary));
+    EXPECT_FALSE(elevator2dIsPrimary(Elevator2dMode::None));
+    EXPECT_FALSE(elevator2dIsPrimary(Elevator2dMode::Amcl));
+    EXPECT_TRUE(elevator2dIsPrimary(Elevator2dMode::AmclPrimary));
+}
+
+// 2D 主模式下核心的 confidence 被强制成高值, ROS1 侧"3D 健康"判断不能代表 2D 该不该喂:
+// 只有 amcl_primary 要按"3D 不健康"处理 (每次滤波器更新都喂), 否则主输出会停在旧位姿上.
+TEST(ElevatorGate, PrimaryModeIgnores3dHealth) {
+    EXPECT_FALSE(elevator2dTreats3dAsUnhealthy(Elevator2dMode::None));
+    EXPECT_FALSE(elevator2dTreats3dAsUnhealthy(Elevator2dMode::Amcl));
+    EXPECT_TRUE(elevator2dTreats3dAsUnhealthy(Elevator2dMode::AmclPrimary));
+}
+
 // ---- 开关 ----
 
 // 默认关闭; 到达电梯前准备点 (1) 打开.
