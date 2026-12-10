@@ -417,8 +417,13 @@ void SlamAlgorithm::prepareCoreConfig() {
             std::string lidar_frame = "lidar", base_frame = "base_footprint";   // 与 baseFootprintLidar() 读的是同一组参数
             pnh_.param<std::string>("lidar_frame", lidar_frame, lidar_frame);
             pnh_.param<std::string>("base_frame", base_frame, base_frame);
-            const Eigen::Vector3d t_li = -mount_r_il_.transpose() * mount_t_il_;   // lidar <- imu 的平移
-            const double h = bf.valid ? (bf.t + bf.R * t_li).z() : 0.0;
+            // 没有 footprint 帧时 baseFootprintLidar() 会退回 "base_link <- lidar + 0.07" 的估算 (写死的 7cm,
+            // 不是 TF)。估算值不当离地高度: 它会以最高优先级盖掉现场配置里的 sensor_height, 日志还说是 TF。
+            // 高度公式与可用范围见 engine/sensor_height.h。
+            const bool bf_is_tf = bf.valid && !baseFootprintLidarIsFallback();
+            const double h_raw = bf_is_tf ? sensorHeightAboveFootprint(bf.R, bf.t, mount_r_il_, mount_t_il_) : 0.0;
+            const bool h_usable = usableSensorHeight(h_raw);
+            const double h = h_usable ? h_raw : 0.0;
             std::cout << "[planar] sensor_height=";
             if (h > 0.0) {
                 std::string inject_err;
@@ -428,9 +433,13 @@ void SlamAlgorithm::prepareCoreConfig() {
                 std::cout << h << " (TF " << base_frame << "<-" << lidar_frame << ")";
                 if (!inject_err.empty())
                     std::cout << " WARN: 注入失败 (" << inject_err << "), 核心用 yaml 里的值";
+            } else if (bf_is_tf) {
+                std::cout << "config (TF " << base_frame << " <- " << lidar_frame << " 给出的高度 " << h_raw
+                          << " 不可用 (要在 " << kMinSensorHeight << " ~ " << kMaxSensorHeight << " m 之间), 不注入)";
             } else if (bf.valid) {
-                std::cout << "config (TF " << base_frame << " <- " << lidar_frame << " 的高度非正: " << h
-                          << ", 不注入)";
+                // 走到这里 = 回退估算 (bf_is_tf 为假而 bf.valid 为真)
+                std::cout << "config (TF 里没有 " << base_frame << " 帧; \"base_link + 0.07\" 的回退估算不是 TF,"
+                             " 不当作离地高度)";
             } else {
                 std::cout << "config (TF " << base_frame << " <- " << lidar_frame << " unavailable)";
             }

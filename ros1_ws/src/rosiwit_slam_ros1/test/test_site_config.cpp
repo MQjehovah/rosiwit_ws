@@ -10,14 +10,19 @@
 #include <dirent.h>
 #include <fstream>
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include <sys/stat.h>
+#include <unistd.h>
+#include <Eigen/Core>
+#include <Eigen/Geometry>
 #include <yaml-cpp/yaml.h>
 
+#include "engine/sensor_height.h"
 #include "engine/site_config.h"
 
 using namespace rosiwit_slam_ros1;
@@ -756,21 +761,27 @@ TEST(SiteConfig, SensorHeightInjectionOverwritesTheEffectiveFileInPlace) {
     std::remove((fx.dir + "/config.json").c_str());
 }
 
-// 高度不可用 (TF 写反 / 帧名对错 / URDF 给 0 / 离谱值): 不注入, 原样返回基底路径, 不写任何文件
+// 高度不可用 (TF 写反 / 帧名对错 / URDF 给 0 / 离谱值 / 小得不真实): 不注入, 原样返回基底路径, 不写任何文件
 TEST(SiteConfig, UnusableSensorHeightIsNotInjected) {
     Fixture fx;
-    const double bad[] = {0.0, -1.0, 5.0, 50.0, std::nan("")};
+    const double bad[] = {0.0, -1.0, 0.02, 0.049, 5.0, 50.0, std::nan(""),
+                          std::numeric_limits<double>::infinity()};
     for (double h : bad) {
         std::string error;
         EXPECT_EQ(materializeConfigWithSensorHeight(fx.factory, h, fx.dir, error), fx.factory) << h;
         EXPECT_FALSE(error.empty()) << h;
     }
-    // 基底读不了: 同样原样返回, 原因在 error 里
+    // 下限本身可用
     std::string error;
+    const std::string ok = materializeConfigWithSensorHeight(fx.factory, kMinSensorHeight, fx.dir, error);
+    ASSERT_TRUE(error.empty()) << error;
+    EXPECT_NE(ok, fx.factory);
+    std::remove(ok.c_str());
+    // 基底读不了: 同样原样返回, 原因在 error 里
     const std::string missing = fx.dir + "/nope.yaml";
     EXPECT_EQ(materializeConfigWithSensorHeight(missing, 1.044, fx.dir, error), missing);
     EXPECT_FALSE(error.empty()) << error;
-    // 整个过程中没有落下任何生效文件
+    // 不可用的那几次没有写下任何文件 (上面的 ok 是下限那一次写的, 已删)
     struct stat st;
     EXPECT_NE(::stat((fx.dir + "/out").c_str(), &st), 0);
 }
@@ -807,6 +818,74 @@ TEST(SiteConfig, UnwritableDirFallsBackToTmpForSensorHeight) {
     EXPECT_EQ(out.find(std::string(kSiteConfigFallbackDir) + "/config.effective."), 0u) << out;
     ASSERT_DOUBLE_EQ(YAML::LoadFile(out)["mapping"]["frontend"]["planar"]["sensor_height"].as<double>(), 1.044);
     std::remove(out.c_str());
+}
+
+// 生效目录存在但不可写 (比如被别的用户先建了): 退回 /tmp, 而不是写失败后让核心读没有高度的配置
+TEST(SiteConfig, ReadOnlyOutputDirFallsBackToTmp) {
+    if (::geteuid() == 0) return;   // root 对 0555 的目录也写得进去, 这条用例在 root 下没有意义
+    const std::string dir = makeTempDir() + "/ro";
+    ASSERT_EQ(::mkdir(dir.c_str(), 0755), 0);
+    ASSERT_EQ(::chmod(dir.c_str(), 0555), 0);
+    std::string error;
+    const std::string p = site_config_detail::effectiveConfigPath(dir, error);
+    EXPECT_TRUE(error.empty()) << error;
+    EXPECT_EQ(p.find(std::string(kSiteConfigFallbackDir) + "/config.effective."), 0u) << p;
+    ::chmod(dir.c_str(), 0755);
+    ::rmdir(dir.c_str());
+    ::rmdir(dir.substr(0, dir.size() - 3).c_str());
+}
+
+// 临时路径被占着 (写不了): 原样返回基底并说明原因, 已有的生效文件原样不动 (不会被清空或写坏)
+TEST(SiteConfig, SensorHeightInjectionFailsCleanlyWhenTempPathIsBlocked) {
+    Fixture fx;
+    const std::string out_dir = fx.dir + "/out";
+    std::string error;
+    const std::string p = site_config_detail::effectiveConfigPath(out_dir, error);
+    ASSERT_TRUE(error.empty()) << error;
+    const std::string first = materializeConfigWithSensorHeight(fx.factory, 1.044, out_dir, error);
+    ASSERT_EQ(first, p) << error;                   // 已有的生效文件
+    ASSERT_EQ(::mkdir((p + ".tmp").c_str(), 0755), 0);   // 用一个目录占住临时路径
+    const std::string second = materializeConfigWithSensorHeight(fx.factory, 0.968, out_dir, error);
+    EXPECT_EQ(second, fx.factory) << second;
+    EXPECT_FALSE(error.empty()) << error;
+    const YAML::Node n = YAML::LoadFile(p);
+    EXPECT_DOUBLE_EQ(n["mapping"]["frontend"]["planar"]["sensor_height"].as<double>(), 1.044);
+    struct stat st;
+    if (::stat((p + ".tmp").c_str(), &st) == 0 && S_ISDIR(st.st_mode)) ::rmdir((p + ".tmp").c_str());
+    std::remove(p.c_str());
+    ::rmdir(out_dir.c_str());
+}
+
+// ---------------- 离地高度的推导规则 (engine/sensor_height.h, 无 ROS) ----------------
+TEST(SensorHeight, GuardAcceptsOnlyPlausibleValues) {
+    EXPECT_FALSE(usableSensorHeight(0.0));
+    EXPECT_FALSE(usableSensorHeight(-0.3));
+    EXPECT_FALSE(usableSensorHeight(0.049));      // 小得不真实: URDF 画错 (比如把雷达画在底盘上)
+    EXPECT_TRUE(usableSensorHeight(0.05));
+    EXPECT_TRUE(usableSensorHeight(0.968));
+    EXPECT_TRUE(usableSensorHeight(1.044));
+    EXPECT_FALSE(usableSensorHeight(5.0));
+    EXPECT_FALSE(usableSensorHeight(std::nan("")));
+    EXPECT_FALSE(usableSensorHeight(std::numeric_limits<double>::infinity()));
+}
+
+// 核心的状态原点是 IMU body: 高度 = footprint <- IMU 的 z。外参是单位阵 (IMU 与雷达同轴) 时就是雷达的高度
+TEST(SensorHeight, IdentityExtrinsicGivesTheLidarHeight) {
+    EXPECT_DOUBLE_EQ(sensorHeightAboveFootprint(Eigen::Matrix3d::Identity(), Eigen::Vector3d(0.512, 0.0, 1.044),
+                                                Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero()), 1.044);
+}
+
+// IMU 不在雷达原点: 先在雷达系里换算 (imu <- lidar)^-1, 再转到 footprint 系 —— 雷达的安装旋转要带上
+TEST(SensorHeight, ImuOffsetIsComposedThroughTheLidarFrame) {
+    const Eigen::Vector3d t_foot_lidar(0.5, 0.0, 1.0);           // 雷达原点离地 1.0 m
+    // 两个坐标系姿态一致 (没有旋转), T(imu <- lidar) 平移 (0, 0, -0.3): 雷达原点在 IMU 系下方 0.3 m -> IMU 比雷达高 0.3 m
+    EXPECT_DOUBLE_EQ(sensorHeightAboveFootprint(Eigen::Matrix3d::Identity(), t_foot_lidar,
+                                                Eigen::Matrix3d::Identity(), Eigen::Vector3d(0.0, 0.0, -0.3)), 1.3);
+    // 雷达绕 x 翻 90° (雷达系的 +y 朝上); T(imu <- lidar) 平移 (0, 0.2, 0): 雷达原点在 IMU 系 +y 0.2 m 处
+    // -> IMU 在雷达系 -y 0.2 m 处 -> 雷达系的 -y 是 footprint 系向下 -> IMU 比雷达低 0.2 m
+    const Eigen::Matrix3d R_foot_lidar = Eigen::AngleAxisd(M_PI / 2, Eigen::Vector3d::UnitX()).toRotationMatrix();
+    EXPECT_DOUBLE_EQ(sensorHeightAboveFootprint(R_foot_lidar, t_foot_lidar, Eigen::Matrix3d::Identity(),
+                                                Eigen::Vector3d(0.0, 0.2, 0.0)), 0.8);
 }
 
 // ---------------- 出厂配置的键名契约 (2026-12-10) ----------------

@@ -34,6 +34,8 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include "sensor_height.h"   // 同目录 (src/engine/)
+
 namespace rosiwit_slam_ros1 {
 
 struct SiteConfigReport {
@@ -273,11 +275,15 @@ namespace site_config_detail {
 /// 两级都建不出来返回空串, 原因在 error。
 inline std::string effectiveConfigPath(const std::string& writableDir, std::string& error) {
     error.clear();
+    // 目录要存在且本进程写得进去 (被别的用户先建了 = 写不进去): 否则退回 kSiteConfigFallbackDir
+    const auto usable = [](const std::string& d) {
+        return makeDir(d) && ::access(d.c_str(), W_OK) == 0;
+    };
     std::string dir = writableDir;
-    if (dir.empty() || !makeDir(dir)) {
+    if (dir.empty() || !usable(dir)) {
         dir = kSiteConfigFallbackDir;
-        if (!makeDir(dir)) {
-            error = "cannot create config output directory (tried '" + writableDir + "' and '" + dir + "')";
+        if (!usable(dir)) {
+            error = "cannot write config output directory (tried '" + writableDir + "' and '" + dir + "')";
             return "";
         }
     }
@@ -323,10 +329,11 @@ inline std::string materializeEffectiveConfig(const std::string& factoryPath,
 inline std::string materializeConfigWithSensorHeight(const std::string& baseYaml, double sensorHeight,
                                                      const std::string& writableDir, std::string& error) {
     error.clear();
-    // NaN 的两个比较都是 false, 一并挡掉
-    if (!(sensorHeight > 0.0 && sensorHeight < 5.0)) {
+    // NaN 的两个比较都是 false, 一并挡掉; 范围见 engine/sensor_height.h
+    if (!usableSensorHeight(sensorHeight)) {
         char buf[96];
-        std::snprintf(buf, sizeof(buf), "sensor height %.6f is not usable (must be > 0 and < 5 m)", sensorHeight);
+        std::snprintf(buf, sizeof(buf), "sensor height %.6f is not usable (must be >= %.2f and < %.2f m)",
+                      sensorHeight, kMinSensorHeight, kMaxSensorHeight);
         error = buf;
         return baseYaml;
     }
@@ -341,7 +348,10 @@ inline std::string materializeConfigWithSensorHeight(const std::string& baseYaml
         const std::string out = site_config_detail::effectiveConfigPath(writableDir, error);
         if (out.empty()) return baseYaml;
         const std::string tmp = out + ".tmp";
-        if (!writeConfigYaml(n, tmp, error)) return baseYaml;
+        if (!writeConfigYaml(n, tmp, error)) {
+            std::remove(tmp.c_str());   // 不留半截的临时文件
+            return baseYaml;
+        }
         if (::rename(tmp.c_str(), out.c_str()) != 0) {
             error = std::string("cannot replace ") + out + ": " + std::strerror(errno);
             std::remove(tmp.c_str());

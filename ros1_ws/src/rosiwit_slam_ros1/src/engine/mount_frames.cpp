@@ -294,6 +294,7 @@ RigidTransform SlamAlgorithm::baseFootprintLidar() {
                                           tf.transform.translation.z);
             fp_lidar_.valid = true;
             fp_lidar_valid_ = true;
+            fp_lidar_is_fallback_ = false;
             return fp_lidar_;
         } catch (const tf2::TransformException&) {
             ros::Duration(0.05).sleep();
@@ -306,6 +307,7 @@ RigidTransform SlamAlgorithm::baseFootprintLidar() {
         fp_lidar_.t = bl.t + Eigen::Vector3d(0.0, 0.0, 0.07);
         fp_lidar_.valid = true;
         fp_lidar_valid_ = true;
+        fp_lidar_is_fallback_ = true;
         ROS_WARN_STREAM("[slam_algo] TF base_footprint <- lidar unavailable; "
                         "using base_link + 0.07 fallback");
     }

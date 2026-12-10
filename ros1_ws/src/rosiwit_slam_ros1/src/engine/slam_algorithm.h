@@ -464,6 +464,10 @@ public:
     /// T_base_footprint <- lidar (车底 -> 雷达). 输入初值与输出位姿都用它, 严格互逆.
     /// 由 TF(base_footprint <- lidar) 求得并缓存; 与 baseLidar() 只差那 7cm。
     RigidTransform baseFootprintLidar();
+    /// baseFootprintLidar() 上一次的结果是不是 "base_link <- lidar + 0.07" 的回退估算 (TF 里没有 footprint 帧)。
+    /// 回退值里那 7cm 是写死的, 不是 TF: 可以沿用它换算位姿 (输入/输出互逆, 自洽), 但不能当离地高度 ——
+    /// 建图的 sensor_height 只来自真正的 TF 或配置 (2026-12-10)。
+    bool baseFootprintLidarIsFallback() const { return fp_lidar_valid_ && fp_lidar_is_fallback_; }
     bool hasBaseImu() const { return base_imu_slot_.has_value(); }
     /// 把 odom/VO 的 child frame 换到核心 IMU body; 静态外参查询一次后缓存.
     bool imuFromChild(const std::string& child_frame, RigidTransform& out);
@@ -474,6 +478,7 @@ private:
     // 缓存 T_base_footprint <- lidar (车底 -> 雷达), 输入初值/输出位姿共用.
     RigidTransform fp_lidar_;
     bool fp_lidar_valid_ = false;
+    bool fp_lidar_is_fallback_ = false;   // true = 来自 "base_link <- lidar + 0.07" 的回退估算, 不是 footprint 的 TF
     rosiwit_common::SnapshotSlot<RigidTransform> base_lidar_slot_;  // T_base_link_lidar
     std::timed_mutex mount_mu_;            // 保护 tf_buffer_/tf_listener_/mount_*_frame/child_to_imu_
     mutable std::mutex child_mu_;          // child_to_imu_ 缓存
