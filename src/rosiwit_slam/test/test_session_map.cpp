@@ -357,6 +357,97 @@ TEST(SessionMap, EmptyBackKeyframeIsFilledInPlace) {
   EXPECT_EQ(sm.size(), 3u);
 }
 
+// ---- 段级出口修正 (退出桥接) ------------------------------------------------
+// 2026-12-10 现场 (BP6): 位姿一直是对的, 但子图里混进 roll≈40° (车体安装横滚) 的飞点,
+// 只在 "OPEN->BRIDGING -> probe_reanchor 退出" 之后出现。
+// 根因: 旋转残差用 q0.slerp(a, qd) 把关键帧的**绝对姿态**朝**残差增量**插值 —— 末帧 (a=1)
+//       被赋成增量本身 (≈单位阵), 点云跟着被转掉整个安装横滚/航向。
+// 契约: 末端残差 (平移 + 旋转) 按序号线性分摊 (旋转在世界系左乘); 末帧精确落在可靠位姿上,
+//       首帧不动; 每个关键帧的点云始终是该帧扫描在新位姿下的刚体像。
+namespace {
+
+PoseStamped mountedPose(double x, double yaw, double roll_deg) {
+  PoseStamped p;
+  p.time = 1.0;
+  p.trans = Eigen::Vector3d(x, 0.0, 1.0);
+  p.rot = (Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()) *
+           Eigen::AngleAxisd(roll_deg * M_PI / 180.0, Eigen::Vector3d::UnitX())).toRotationMatrix();
+  return p;
+}
+
+const std::vector<Eigen::Vector3d>& exitScan() {
+  static const std::vector<Eigen::Vector3d> s = {
+      {2.0, 0.0, 0.0}, {0.0, 2.0, 0.0}, {0.0, 0.0, -1.0}, {-3.0, 0.5, 0.2}};
+  return s;
+}
+
+SessionMap::Config cfgExit() {
+  SessionMap::Config c = cfgKfEveryUpdate(50.0, 0.05, 100000);
+  c.min_kf_hits = 1;   // 关掉瞬态过滤 (popAllKfs 结算时会滤掉只被 1 帧看到的点): 这里只验证刚体一致性
+  return c;
+}
+
+}  // namespace
+
+TEST(SessionMap, ExitCorrectionPutsLastKeyframeOnReliablePose) {
+  SessionMap sm;
+  sm.configure(cfgExit());
+  const double roll = 40.0;                       // 车体安装横滚 (本机 39~45°)
+  sm.reset(mountedPose(0.0, 0.30, roll), 10.0);
+  for (int k = 0; k < 3; ++k)
+    sm.update(*makeCloud(exitScan()), mountedPose(2.0 * k, 0.30 + 0.10 * k, roll));
+
+  const PoseStamped last = mountedPose(4.0, 0.50, roll);
+  PoseStamped reliable = last;                    // 重锚: 平移残差 + 绕 z 2°
+  reliable.trans += Eigen::Vector3d(0.30, -0.10, 0.05);
+  reliable.rot = Eigen::AngleAxisd(2.0 * M_PI / 180.0, Eigen::Vector3d::UnitZ()).toRotationMatrix() *
+                 last.rot;
+  ASSERT_EQ(sm.applyExitCorrection(reliable), 3u);
+
+  const std::vector<SessionMap::EpKf> kfs = sm.popAllKfs(false);
+  ASSERT_EQ(kfs.size(), 3u);
+  // 末帧: 精确落在可靠位姿 (旧实现这里被赋成残差增量本身 ≈ 单位阵)
+  EXPECT_LT((kfs[2].pose.trans - reliable.trans).norm(), 1e-9);
+  EXPECT_LT((kfs[2].pose.rot - reliable.rot).norm(), 1e-9);
+  // 首帧: 不动
+  const PoseStamped first = mountedPose(0.0, 0.30, roll);
+  EXPECT_LT((kfs[0].pose.trans - first.trans).norm(), 1e-9);
+  EXPECT_LT((kfs[0].pose.rot - first.rot).norm(), 1e-9);
+  // 中间帧: 平移残差的一半, 旋转残差的一半 (世界系左乘)
+  const Eigen::Vector3d d_t = reliable.trans - last.trans;
+  const Eigen::Matrix3d d_R = reliable.rot * last.rot.transpose();
+  const PoseStamped mid = mountedPose(2.0, 0.40, roll);
+  EXPECT_LT((kfs[1].pose.trans - (mid.trans + 0.5 * d_t)).norm(), 1e-9);
+  const Eigen::Quaterniond q_half =
+      Eigen::Quaterniond::Identity().slerp(0.5, Eigen::Quaterniond(d_R)).normalized();
+  EXPECT_LT((kfs[1].pose.rot - q_half.toRotationMatrix() * mid.rot).norm(), 1e-6);
+}
+
+TEST(SessionMap, ExitCorrectionKeepsPointsRigidWithKeyframePose) {
+  SessionMap sm;
+  sm.configure(cfgExit());
+  const double roll = 40.0;
+  sm.reset(mountedPose(0.0, 0.30, roll), 10.0);
+  for (int k = 0; k < 3; ++k)
+    sm.update(*makeCloud(exitScan()), mountedPose(2.0 * k, 0.30 + 0.10 * k, roll));
+  PoseStamped reliable = mountedPose(4.0, 0.50, roll);
+  reliable.trans += Eigen::Vector3d(0.30, -0.10, 0.05);
+  reliable.rot = Eigen::AngleAxisd(2.0 * M_PI / 180.0, Eigen::Vector3d::UnitZ()).toRotationMatrix() *
+                 reliable.rot;
+  ASSERT_EQ(sm.applyExitCorrection(reliable), 3u);
+
+  const std::vector<SessionMap::EpKf> kfs = sm.popAllKfs(false);
+  ASSERT_EQ(kfs.size(), 3u);
+  ASSERT_TRUE(kfs[2].world);
+  ASSERT_EQ(kfs[2].world->size(), exitScan().size());
+  // 末帧点云 = 该帧扫描在可靠位姿下的刚体像 (车体系下的点不变)
+  for (size_t j = 0; j < exitScan().size(); ++j) {
+    const Eigen::Vector3d want = reliable.rot * exitScan()[j] + reliable.trans;
+    const PointType& got = kfs[2].world->points[j];
+    EXPECT_LT((Eigen::Vector3d(got.x, got.y, got.z) - want).norm(), 1e-5) << "point " << j;
+  }
+}
+
 int main(int argc, char** argv) {
     testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

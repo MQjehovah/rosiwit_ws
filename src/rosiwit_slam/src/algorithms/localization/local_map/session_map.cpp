@@ -268,13 +268,18 @@ size_t SessionMap::applyExitCorrection(const PoseStamped& reliable) {
     const Eigen::Matrix3d dR_last = reliable.rot * m_kfs.back().pose.rot.transpose();
     Eigen::Quaterniond qd(dR_last);
     qd.normalize();
+    const Eigen::Quaterniond q_id = Eigen::Quaterniond::Identity();
     for (size_t i = 0; i < n; ++i) {
         const double a = (n > 1) ? static_cast<double>(i) / static_cast<double>(n - 1) : 1.0;
         const PoseStamped old = m_kfs[i].pose;
+        // 旋转残差同样按 a 分摊: Δ(a) = slerp(I, Δ, a), 在世界系左乘到该帧原姿态上
+        // (末帧 a=1 => Δ·old.rot = reliable.rot, 与平移的 old + d_last = reliable.trans 对称)。
+        // ★旧写法 q0.slerp(a, qd) 是把关键帧的**绝对姿态**朝**残差增量**插值: 末帧被赋成增量本身
+        //   (≈单位阵), 点云跟着被转掉整个车体安装横滚/航向。2026-12-10 现场 (BP6): 位姿一直是对的
+        //   (位姿走 C = Tout·Tin⁻¹ 的矩阵公式), 子图却在退出桥接后混进 roll≈40° 的飞点。
+        const Eigen::Quaterniond qi = q_id.slerp(a, qd).normalized();
         m_kfs[i].pose.trans += a * d_last;
-        Eigen::Quaterniond q0(m_kfs[i].pose.rot);
-        q0 = q0.slerp(a, qd).normalized();   // Eigen 3.3: a.slerp(t, b)
-        m_kfs[i].pose.rot = q0.toRotationMatrix();
+        m_kfs[i].pose.rot = qi.toRotationMatrix() * old.rot;
         const Eigen::Matrix3d R = m_kfs[i].pose.rot * old.rot.transpose();
         const Eigen::Vector3d t = m_kfs[i].pose.trans - R * old.trans;
         transformKfCloud(m_kfs[i], R, t);
