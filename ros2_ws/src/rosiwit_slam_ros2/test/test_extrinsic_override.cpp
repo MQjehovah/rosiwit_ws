@@ -369,16 +369,21 @@ TEST(ExtrinsicOverride, SensorHeightRealConfigsKeepOtherLeaves) {
         ASSERT_TRUE(n["mapping"]["frontend"]["planar"]) << out;
         EXPECT_DOUBLE_EQ(n["mapping"]["frontend"]["planar"]["sensor_height"].as<double>(), 1.044);
         flatten(n, "", &after);
-        after.erase("mapping.frontend.planar.sensor_height.");
+        // 目标键是唯一允许变的叶子 (出厂配置里原本有没有这个键都一样)
+        const std::string key = "mapping.frontend.planar.sensor_height.";
+        const bool base_had_key = before.count(key) != 0;
+        after.erase(key);
+        before.erase(key);
         EXPECT_EQ(after, before) << out;
         // 再注入一次 (换一个值): 结果仍只有这一个叶子不同
         const std::string again = injectSensorHeight(out, 0.968);
         std::map<std::string, std::string> third;
         flatten(YAML::Load(again), "", &third);
-        third.erase("mapping.frontend.planar.sensor_height.");
+        third.erase(key);
         EXPECT_EQ(third, before) << again;
         EXPECT_DOUBLE_EQ(leafDouble(again, "sensor_height"), 0.968);
-        EXPECT_EQ(count(again, "sensor_height:"), count(base, "sensor_height:") + 1) << again;
+        // 基底里已有该键 -> 整行替换, 不多出一行; 没有 -> 恰好多出一行 (别处的同名键不动)
+        EXPECT_EQ(count(again, "sensor_height:"), count(base, "sensor_height:") + (base_had_key ? 0 : 1)) << again;
     }
 }
 
@@ -547,6 +552,52 @@ TEST(ExtrinsicOverride, RealConfigsLoseOnlyTheExtrinsicKeys) {
             if (extrinsic_key) continue;
             ASSERT_EQ(after.count(k), 1u) << "leaf lost: " << k;
             EXPECT_EQ(after[k], kv.second) << "leaf changed: " << k;
+        }
+    }
+}
+
+// ---------------- 出厂配置的键名契约 (2026-12-10) ----------------
+// 同一个意思的键, 建图和定位两边用同一个名字 (设计: 2026-12-10-config-naming-align-design.md 的"配置"一节)。
+//   * 5 份 yaml 里不再有建图侧的旧键 (核心已不读, 留着只会误导);
+//   * 每份都有 mapping.frontend.planar.{mode, z, sensor_height}, mode 是合法枚举值, 取值按设计文档的配置表;
+//   * 配了 localization.planar.mode 的, 出厂默认与建图取同一个值 (两边分别配置, 现场可以各自改)。
+TEST(ExtrinsicOverride, RealConfigsUseAlignedMappingPlanarKeys) {
+    struct Expect { const char* file; const char* mode; };
+    const Expect table[] = {
+        {"default.yaml", "ground_plane"},                // 过坡机型。本文件选的是 fast_livo2_frontend, 这些键对 LIVO 不生效 (只对齐名称)
+        {"livox.yaml", "none"},                          // 手持采图仪: 前端不锁, 保存时由 map_manager.ground_posegraph_enable 落地
+        {"simulator.yaml", "none"},                      // 保持原有建图行为
+        {"simulator_localization.yaml", "ground_plane"}, // 仿真有坡, 与定位一致
+        {"vanjee722.yaml", "none"},                      // 保持原有建图行为
+    };
+    const std::string dir = std::string(ROSIWIT_SLAM_ROS2_CONFIG_DIR) + "/";
+    for (const Expect& e : table) {
+        const YAML::Node n = YAML::LoadFile(dir + e.file);
+        SCOPED_TRACE(e.file);
+        std::map<std::string, std::string> leaves;
+        flatten(n, "", &leaves);
+        ASSERT_FALSE(leaves.empty());
+        for (const auto& kv : leaves) {
+            for (const char* legacy : {"init_z", "ground_follow_z", "planar_lock_enable", "planar_lock_z",
+                                       "planar_lock_roll_pitch", "imu_init_samples", "imu_init_num",
+                                       "wheel_min_span", "wheel_max_span"}) {
+                EXPECT_EQ(kv.first.find(legacy), std::string::npos) << "旧键仍在出厂配置里: " << kv.first;
+            }
+        }
+        EXPECT_TRUE(n["mapping"]["frontend"]["imu_calib_samples"]) << "缺 mapping.frontend.imu_calib_samples";
+        const YAML::Node planar = n["mapping"]["frontend"]["planar"];
+        ASSERT_TRUE(planar) << "缺 mapping.frontend.planar";
+        ASSERT_TRUE(planar.IsMap());
+        EXPECT_EQ(planar.size(), 3u) << "只有 mode / z / sensor_height 三个键 (定位侧的 lock_roll_pitch 等不搬过来)";
+        ASSERT_TRUE(planar["mode"]);
+        EXPECT_EQ(planar["mode"].as<std::string>(), e.mode);
+        ASSERT_TRUE(planar["z"]);
+        ASSERT_TRUE(planar["sensor_height"]);
+        EXPECT_DOUBLE_EQ(planar["z"].as<double>(), 0.0);
+        EXPECT_DOUBLE_EQ(planar["sensor_height"].as<double>(), 0.0);
+        // 配了定位 planar.mode 的: 出厂默认与建图取同一个值
+        if (n["localization"] && n["localization"]["planar"] && n["localization"]["planar"]["mode"]) {
+            EXPECT_EQ(n["localization"]["planar"]["mode"].as<std::string>(), e.mode);
         }
     }
 }
