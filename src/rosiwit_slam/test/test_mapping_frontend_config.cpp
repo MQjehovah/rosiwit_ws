@@ -258,31 +258,49 @@ TEST(MappingFrontendConfig, UnknownPlanarModeFailsToParse) {
     EXPECT_NE(err.find("mapping.frontend.planar.mode"), std::string::npos) << err;
 }
 
-// lock_zrp 要有正的离地高度: 否则 IMU body 被锁在 z<=0, 地面会建在 "-安装高度",
-// 与定位的 lock_zrp (车体在安装高度) 差一个安装高度.
-TEST(MappingFrontendConfig, LockZrpWithoutHeightFailsToParse) {
+// lock_zrp 需要正的离地高度。没有可用的 (z + sensor_height <= 0: 没有 TF、配置里也没给) 时不能照锁 ——
+// 否则 IMU body 被锁在 z<=0, 地面建在 "-安装高度", 与定位的 lock_zrp (车体在安装高度) 差一个安装高度。
+// 也不报错: pipeline 一启动就创建建图前端, 解析失败会让整条 pipeline (连定位) 起不来 (2026-12-10 容器实测;
+// 用户决定) —— 打一条醒目告警, 按 none 处理。
+TEST(MappingFrontendConfig, LockZrpWithoutHeightDegradesToNone) {
     const char* head = "mapping:\n  frontend:\n    planar:\n";
-    auto parses = [&](const char* body) {
-        Config c;   // 每次都用干净的 Config: 解析器以传入值的现有内容为默认, 复用会串
-        return parseFastLio2Config(writeTempYaml("fl2_lock.yaml", std::string(head) + body), c);
+    auto parses = [&](const char* body, Config* c) {
+        *c = Config();   // 每次都用干净的 Config: 解析器以传入值的现有内容为默认, 复用会串
+        return parseFastLio2Config(writeTempYaml("fl2_lock.yaml", std::string(head) + body), *c);
     };
-    EXPECT_FALSE(parses("      mode: lock_zrp\n"));
-    EXPECT_FALSE(parses("      mode: lock_zrp\n      z: 0.0\n      sensor_height: 0.0\n"));
-    EXPECT_FALSE(parses("      mode: lock_zrp\n      z: -2.0\n      sensor_height: 1.044\n"));
-    // 只要 z + sensor_height > 0 就行 (两项都给, 或只给其中一项)
-    EXPECT_TRUE(parses("      mode: lock_zrp\n      z: 0.0\n      sensor_height: 1.044\n"));
-    EXPECT_TRUE(parses("      mode: lock_zrp\n      z: 1.2\n"));
-    // ground_plane / none 不要求高度
-    EXPECT_TRUE(parses("      mode: ground_plane\n"));
-    EXPECT_TRUE(parses("      mode: none\n"));
-    // 报错信息里说明缺的是什么
-    Config fresh;
-    testing::internal::CaptureStderr();
-    EXPECT_FALSE(parseFastLio2Config(writeTempYaml("fl2_lock_noheight2.yaml",
-        std::string(head) + "      mode: lock_zrp\n"), fresh));
-    const std::string err = testing::internal::GetCapturedStderr();
-    EXPECT_NE(err.find("lock_zrp"), std::string::npos) << err;
-    EXPECT_NE(err.find("sensor_height"), std::string::npos) << err;
+    Config c;
+    // 没有可用的高度: 解析成功, 告警说明原因, 按 none
+    for (const char* body : {"      mode: lock_zrp\n",
+                             "      mode: lock_zrp\n      z: 0.0\n      sensor_height: 0.0\n",
+                             "      mode: lock_zrp\n      z: -2.0\n      sensor_height: 1.044\n"}) {
+        testing::internal::CaptureStderr();
+        const bool ok = parses(body, &c);
+        const std::string err = testing::internal::GetCapturedStderr();
+        ASSERT_TRUE(ok) << body << err;
+        EXPECT_EQ(c.planar_mode, "none") << body;
+        EXPECT_NE(err.find("lock_zrp"), std::string::npos) << body << "\n" << err;
+        EXPECT_NE(err.find("sensor_height"), std::string::npos) << body << "\n" << err;
+        EXPECT_NE(err.find("按 none"), std::string::npos) << body << "\n" << err;
+    }
+    // 只要 z + sensor_height > 0 就是 lock_zrp, 且没有降级告警 (两项都给, 或只给其中一项)
+    for (const char* body : {"      mode: lock_zrp\n      z: 0.0\n      sensor_height: 1.044\n",
+                             "      mode: lock_zrp\n      z: 1.2\n"}) {
+        testing::internal::CaptureStderr();
+        const bool ok = parses(body, &c);
+        const std::string err = testing::internal::GetCapturedStderr();
+        ASSERT_TRUE(ok) << body << err;
+        EXPECT_EQ(c.planar_mode, "lock_zrp") << body;
+        EXPECT_EQ(err.find("按 none"), std::string::npos) << body << "\n" << err;
+    }
+    // ground_plane / none 不要求高度, 也不降级
+    for (const char* body : {"      mode: ground_plane\n", "      mode: none\n"}) {
+        testing::internal::CaptureStderr();
+        const bool ok = parses(body, &c);
+        const std::string err = testing::internal::GetCapturedStderr();
+        ASSERT_TRUE(ok) << body << err;
+        EXPECT_NE(c.planar_mode, "lock_zrp") << body;
+        EXPECT_EQ(err.find("按 none"), std::string::npos) << body << "\n" << err;
+    }
 }
 
 // z / sensor_height 不是数字 (nan / inf / 文字 / 空): 这个值每帧直接写进状态, 坏值会把整个状态带坏
@@ -332,7 +350,7 @@ TEST(MappingFrontendConfig, LegacyPlanarKeysWarnWithReplacement) {
     EXPECT_DOUBLE_EQ(cfg.planar_sensor_height, 0.0);
 }
 
-// 建图前端 (fast_lio2) 的 init 跟着解析结果走: lock_zrp 可用, 枚举外 / 没有高度时启动失败.
+// 建图前端 (fast_lio2) 的 init 跟着解析结果走: lock_zrp 可用; 没有高度时降级为 none 照常起来 (只有枚举外的值才失败).
 TEST(MappingFrontendConfig, FastLio2FrontendInitFollowsPlanarConfig) {
     const char* head = "mapping:\n  frontend:\n    planar:\n";
     {
@@ -347,9 +365,12 @@ TEST(MappingFrontendConfig, FastLio2FrontendInitFollowsPlanarConfig) {
         EXPECT_FALSE(fe->init(writeTempYaml("fl2_fe_bad.yaml", std::string(head) + "      mode: mount_lock\n")));
     }
     {
+        // 没有可用的高度: 不挡启动 (pipeline 一启动就建前端, 失败会连定位一起带倒), 降级为 none
         auto fe = rosiwit_slam::SlamFactory::createFrontend("fast_lio2_frontend");
         ASSERT_TRUE(fe);
-        EXPECT_FALSE(fe->init(writeTempYaml("fl2_fe_noheight.yaml", std::string(head) + "      mode: lock_zrp\n")));
+        testing::internal::CaptureStderr();
+        EXPECT_TRUE(fe->init(writeTempYaml("fl2_fe_noheight.yaml", std::string(head) + "      mode: lock_zrp\n")));
+        EXPECT_NE(testing::internal::GetCapturedStderr().find("按 none"), std::string::npos);
     }
 }
 

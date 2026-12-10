@@ -98,13 +98,16 @@ bool parseFastLio2Config(const std::string& config_path, Config& out_cfg) {
                       << "' 不认识 (可选 none | lock_zrp | ground_plane)" << std::endl;
             return false;
         }
-        // lock_zrp 必须有正的离地高度: 否则 IMU body 被锁在 z<=0, 地面建在 "-安装高度", 与定位的 lock_zrp
-        // (车体在安装高度) 差一个安装高度。
+        // lock_zrp 需要正的离地高度: 否则 IMU body 被锁在 z<=0, 地面建在 "-安装高度", 与定位的 lock_zrp
+        // (车体在安装高度) 差一个安装高度。没有可用的高度 (没有 TF、配置里也没给) 时不能照锁, 也不报错 ——
+        // pipeline 一启动就创建建图前端, 解析失败会让整条 pipeline (连定位) 起不来 (2026-12-10 容器实测)。
+        // 打一条醒目告警, 按 none 处理。
         if (out_cfg.planar_mode == "lock_zrp" && !(planarBodyZ(out_cfg) > 0.0)) {
-            std::cerr << "[FastLio2 Config] mapping.frontend.planar.mode=lock_zrp 要求 z + sensor_height > 0"
-                         " (传感器离地高度: 实机由 ROS 层按 TF 注入, 没有 TF 时在配置里给)"
-                      << std::endl;
-            return false;
+            std::cerr << "[FastLio2 Config] WARN: mapping.frontend.planar.mode=lock_zrp 但没有可用的离地高度"
+                         " (z + sensor_height = " << planarBodyZ(out_cfg) << " <= 0; 实机由 ROS 层按 TF 注入"
+                         " sensor_height, 没有 TF 时要在配置里给)。照锁会把地面建在 \"-安装高度\", 按 none 处理"
+                         " (不约束)。" << std::endl;
+            out_cfg.planar_mode = "none";
         }
 
         out_cfg.lidar_filter_num = get_input("lidar_filter_num","lidar_filter_num").as<int>(out_cfg.lidar_filter_num);

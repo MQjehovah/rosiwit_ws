@@ -117,7 +117,8 @@ struct Config
     //   "none":         不约束。手持建图用这个 (设备会俯仰、离地高度会变), 保存地图时由后端的
     //                   map_manager.ground_posegraph_enable 把地面锁到 z=0。
     //   "lock_zrp":     每帧把 IMU body 的世界 z 固定到 z + sensor_height、v.z 清零, roll/pitch 锁到首帧
-    //                   平地姿态 (保留 yaw)。平地假设, 坡道会被压平。要求 z + sensor_height > 0。
+    //                   平地姿态 (保留 yaw)。平地假设, 坡道会被压平。需要 z + sensor_height > 0; 没有可用的
+    //                   离地高度时 (没有 TF、配置里也没给) 告警并按 none 处理, 不挡启动 (见 parseFastLio2Config)。
     //   "ground_plane": 跟地面走 —— 估计脚下地面法向, 约束"沿地面平行移动" n·v = 0 (软量测, 见上面的
     //                   地面量测); 保留坡度, 不锁高度。
     // 枚举外的值 (含定位侧的 mount_lock / scan_plane) 解析报错, 建图前端 init 失败。

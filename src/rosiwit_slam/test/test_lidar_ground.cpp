@@ -11,6 +11,8 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <cstdio>
+#include <fstream>
 #include <memory>
 
 #include "algorithms/fast_lio2/map_builder/ieskf.h"
@@ -28,9 +30,10 @@ struct GroundScene {
 
     // 地图: x=5 处一面墙 (法向 x, 对速度没有任何信息). 扫描: 同一面墙 + 脚下一张地面 z = -1.1 + slope*y.
     // 入图距离限 0.5 m: 扫描点不进地图, 地图始终是初始的墙.
-    // planar_mode 不传时按旧开关的语义从 ground_on 推 (true -> ground_plane, false -> none).
+    // planar_mode 不传时按旧开关的语义从 ground_on 推 (true -> ground_plane, false -> none)。
+    // planar_from 给了就把解析结果的 planar 三项搬进来 (端到端: 配置文件 -> 前端行为)。
     void setup(bool ground_on, double slope, const char* planar_mode = nullptr, double sensor_height = 0.0,
-               double planar_z = 0.0) {
+               double planar_z = 0.0, const Config* planar_from = nullptr) {
         cfg = Config();
         cfg.scan_resolution = 0.0;
         cfg.enable_genz_weight = true;
@@ -41,6 +44,11 @@ struct GroundScene {
         cfg.planar_mode = planar_mode ? planar_mode : (ground_on ? "ground_plane" : "none");
         cfg.planar_sensor_height = sensor_height;
         cfg.planar_z = planar_z;
+        if (planar_from) {
+            cfg.planar_mode = planar_from->planar_mode;
+            cfg.planar_sensor_height = planar_from->planar_sensor_height;
+            cfg.planar_z = planar_from->planar_z;
+        }
         kf = std::make_shared<IESKF>();
         kf->P().setIdentity();
         lp.reset(new LidarProcessor(cfg, kf));
@@ -121,6 +129,38 @@ TEST(LidarGround, LockZrpLocksToZPlusSensorHeight) {
     GroundScene fx;
     fx.setup(false, 0.0, "lock_zrp", 1.0, 0.5);
     EXPECT_DOUBLE_EQ(fx.kf->x().t_wi.z(), 1.5);
+}
+
+// 配置文件端到端: lock_zrp + 可用高度 -> 锁; lock_zrp 没有可用高度 -> 解析降级为 none, 前端不锁
+// (不会把车体锁在 z<=0、地面建到 "-安装高度"), 也不会因为前端起不来让整条 pipeline 起不来。
+TEST(LidarGround, LockZrpFromConfigFileLocksOnlyWithAUsableHeight) {
+    const char* head = "mapping:\n  frontend:\n    planar:\n";
+    struct Case { const char* body; const char* mode; double z_after; };
+    const Case cases[] = {
+        {"      mode: lock_zrp\n      z: 0.0\n      sensor_height: 1.25\n", "lock_zrp", 1.25},
+        {"      mode: lock_zrp\n", "none", 7.0},                                  // 没有高度 (无 TF, 配置也没给)
+        {"      mode: lock_zrp\n      z: 0.0\n      sensor_height: 0.0\n", "none", 7.0},
+    };
+    for (const Case& c : cases) {
+        const std::string path = "/tmp/lg_planar.yaml";
+        {
+            std::ofstream f(path);
+            f << head << c.body;
+        }
+        Config parsed;
+        testing::internal::CaptureStderr();   // 降级的那几条会告警
+        const bool ok = parseFastLio2Config(path, parsed);
+        testing::internal::GetCapturedStderr();
+        std::remove(path.c_str());
+        ASSERT_TRUE(ok) << c.body;
+        ASSERT_EQ(parsed.planar_mode, c.mode) << c.body;
+
+        GroundScene fx;
+        fx.setup(false, 0.0, nullptr, 0.0, 0.0, &parsed);
+        fx.kf->x().t_wi.z() = 7.0;
+        fx.run(0.2, fx.last_cloud);
+        EXPECT_NEAR(fx.kf->x().t_wi.z(), c.z_after, 1e-6) << c.body;
+    }
 }
 
 // lock_zrp 不做地面估计: ground_plane 的量测不施加.
