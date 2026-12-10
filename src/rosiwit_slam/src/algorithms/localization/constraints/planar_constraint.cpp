@@ -386,6 +386,15 @@ bool PlanarConstraint::robustGroundAt(double x, double y, double& gz,
     return true;
 }
 
+bool PlanarConstraint::groundZAt(double x, double y, double& z) const {
+    Eigen::Vector3d n = Eigen::Vector3d::UnitZ();
+    if (m_store && m_store->groundAt(x, y, z, n)) return true;
+    const Cell* c = query(x, y);
+    if (c) { z = c->z; return true; }
+    if (m_ground_ref_valid) { z = m_ground_ref_z; return true; }
+    return false;
+}
+
 void PlanarConstraint::applyGroundPlane(PoseStamped& pose, const CloudType::Ptr& ground_scan) {
     const M3D R_bl = m_have_mount ? m_R_bl : M3D::Identity();
     M3D R_base = pose.rot * R_bl.transpose();

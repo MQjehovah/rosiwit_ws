@@ -1718,7 +1718,10 @@ void LocalizationPipeline::updateSnapshotLocked() {
     //   子图只补目标, 不参与判据: 对外报的匹配度 = 对真实地图的匹配度。
     const double fitness_base_snap = m_fitness_base.load();
     m_snapshot_confidence =
-        (m_on_submap && fitness_base_snap >= 0.0) ? fitness_base_snap : m_last_match.fitness;
+        m_elevator_2d_primary.load()
+            ? 0.95
+            : ((m_on_submap && fitness_base_snap >= 0.0) ? fitness_base_snap
+                                                         : m_last_match.fitness);
     m_snapshot_valid = m_initialized.load();
 }
 
@@ -1727,9 +1730,12 @@ void LocalizationPipeline::setMap(const std::string& map_name) {
 }
 
 void LocalizationPipeline::planarizePose(PoseStamped& p) const {
+    // 2D 主模式: 位姿由 2D 位姿 + 地图地面给, 3D 只做影子; 不在这里锁 3D 姿态/高度.
+    if (m_elevator_2d_primary.load(std::memory_order_relaxed)) return;
     // 地面机器人: body(雷达)->map 只允许 yaw 变化, roll/pitch 固定为安装姿态, z 固定为安装高度.
     // 竖直墙 + 无地面点地图 => z/roll/pitch 弱观测; 漂 5deg 就足以让 10m 外墙面点错开 ~0.9m.
-    const bool elev_lock = m_elevator_lock.load(std::memory_order_relaxed);
+    const bool elev_lock = m_elevator_lock.load(std::memory_order_relaxed) &&
+                            !m_elevator_2d_primary.load(std::memory_order_relaxed);
     if ((!m_fix_planar && !elev_lock) || !m_base_r_valid) return;
     // 电梯里 2D 位姿只解 x/y/yaw: 保持进梯瞬间的 roll/pitch (含安装角/匹配残差) 和 z.
     // 不把姿态强行锁到标称安装角 —— 现场安装角可能有误差.
@@ -1753,7 +1759,46 @@ void LocalizationPipeline::planarizePose(PoseStamped& p) const {
 
 void LocalizationPipeline::setElevatorActive(bool on) {
     std::cout << "[elevator] set active=" << (on ? 1 : 0) << std::endl;
-    m_elevator_active.store(on);
+    if (on) {
+        // 方案 B: 电梯期间 2D 为主, 3D 只跑影子; 不再锁 z/姿态.
+        m_elevator_2d_primary.store(true);
+        m_elevator_wait3d.store(false);
+        m_handover_good = 0;
+        m_elevator_active.store(true);
+        return;
+    }
+    const bool was_active = m_elevator_active.exchange(false);
+    if (was_active && m_elevator_2d_primary.load()) {
+        // 出梯: 2D 继续供位姿, 但状态置 INIT (等 3D); 3D 连续稳定后才接管, 不报 LOST.
+        m_elevator_wait3d.store(true);
+        m_handover_good = 0;
+        std::cout << "[elevator] 2D primary -> wait 3D" << std::endl;
+    }
+}
+
+bool LocalizationPipeline::elevator2dLidarPose(PoseStamped& out) const {
+    if (!m_2d_valid.load() || !m_base_r_valid) return false;
+    PoseStamped b;
+    {
+        std::lock_guard<std::mutex> lk(m_2d_mu);
+        b = m_2d_pose;
+    }
+    if (!std::isfinite(b.trans.x()) || !std::isfinite(b.trans.y()) ||
+        !std::isfinite(b.rot(1, 0))) {
+        return false;
+    }
+    const double yaw = std::atan2(b.rot(1, 0), b.rot(0, 0));
+    const M3D R_base = Eigen::AngleAxisd(yaw, V3D::UnitZ()).toRotationMatrix();
+    double gz = 0.0;
+    if (!m_planar.groundZAt(b.trans.x(), b.trans.y(), gz)) {
+        // 没有地面模型: 用当前位姿反推 base 高度, 至少不产生跳变
+        gz = m_pose.trans.z() - (R_base * m_mount_t).z();
+    }
+    out = b;
+    out.rot = R_base * m_base_r;
+    out.trans = V3D(b.trans.x(), b.trans.y(), gz) + R_base * m_mount_t;
+    out.time = m_pose.time;
+    return true;
 }
 
 void LocalizationPipeline::updateMapTilt(const PoseStamped& match, const Eigen::Matrix2d& tilt_cov) {
@@ -1858,6 +1903,7 @@ void LocalizationPipeline::setMountExtrinsic(const Eigen::Matrix3d& r_base_lidar
     if (m_relocalizer) m_relocalizer->configure(m_global_cfg);
     m_base_r = r_base_lidar;
     m_base_r_valid = true;
+    m_mount_t = t_base_lidar;
     // ground_plane 的输入是 toBodyFrame 之后的点云 (IMU 系), 用 base<-IMU.
     m_planar.setMountExtrinsic(r_base_lidar * r_il.transpose());
     diag::log('I', "LocPipeline", "mount injected: up_body=(" + std::to_string(up.x()) + ", " +
@@ -1877,6 +1923,8 @@ void LocalizationPipeline::setMapImpl(const std::string& map_name) {
     resetMapTilt();          // 地图倾斜是地图的属性 (planar.lock_roll_pitch)
     // 换图后旧的 z 基准作废: 电梯锁解除, 等新图位姿就绪后重新捕获 (各层图地面 z=0).
     m_elevator_lock.store(false);
+    // 2D 主模式跨图保留, 但旧图的 2D 位姿不能带到新图; 等 /switch_map 的目标位姿播种.
+    m_2d_valid.store(false);
     m_cancel_set_map.store(false);
     // 分段计时: /switch_map 曾实测 48s, 必须知道钱花在哪 (每阶段一行, 只在切图时打)
     const auto t_total0 = std::chrono::steady_clock::now();
@@ -3801,6 +3849,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     {
         const bool elev_now = m_elevator_active.load(std::memory_order_relaxed);
         if (elev_now && m_status == LOCALIZED &&
+            !m_elevator_2d_primary.load(std::memory_order_relaxed) &&
             !m_elevator_lock.load(std::memory_order_relaxed)) {
             m_elevator_z.store(m_pose.trans.z(), std::memory_order_relaxed);
             {
@@ -3940,7 +3989,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         CloudType::Ptr map_snap = m_map;   // state_lk 已持有
         if (!map_snap || !f.cloud || f.cloud->empty()) {
             ++m_unhealthy_streak;
-            if (m_unhealthy_streak >= std::max(1, m_monitor_cfg.lost_patience)) {
+            if (m_unhealthy_streak >= std::max(1, m_monitor_cfg.lost_patience) &&
+                !m_elevator_2d_primary.load()) {
                 if (m_status != LOST) {
                     diag::log('W', "LocPipeline",
                               "no valid scan/map for " + std::to_string(m_unhealthy_streak) +
@@ -3957,6 +4007,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     // 三角描述子 (triangle_desc) 的时序确认需要**连续帧**, 而 global_scan 被
     // cooldown 节流; 所以未定位时每帧喂一次轻量 tick (其它 localizer 默认 no-op)。
     const bool reloc_tick_now = m_relocalizer && m_relocalizer_name != "none" &&
+                                !m_elevator_2d_primary.load() &&
                                 (!m_initialized.load() || m_status.load() != LOCALIZED);
     CloudType::Ptr body_scan;
     if (reloc_tick_now) {
@@ -3987,7 +4038,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             kickGlobalReloc();
         }
     }
-    if (!m_initialized.load()) return;
+    if (!m_initialized.load() &&
+        !(m_elevator_2d_primary.load() && m_2d_valid.load())) return;
 
     // 走廊模式: 先看后台沿轴搜索有没有新结果 (修正量作用到当前位姿, 再算 guess)。
     tryApplyCorridorRelock(f.end_time);
@@ -4001,6 +4053,14 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         //   (写图稳定性门 corr_deg<=1°, 子图重锚 corr_deg>1.5°, 子图锚点, 滞后诊断, 扫描预处理/去畸变 ...)。
         //   只有输出也带倾斜 (tilt_output) 时 guess 才带; 默认 (只进猜测) 的倾斜在交给匹配器时才加 (见 match 调用处)。
         if (!m_lock_roll_pitch && m_tilt_output) guess.rot = m_map_tilt * guess.rot;
+    }
+    // 2D 主模式 (电梯/换层): 让 3D 影子从 2D 位姿出发; 输出和健康判定不跟 3D.
+    if (m_elevator_2d_primary.load()) {
+        PoseStamped ep;
+        if (elevator2dLidarPose(ep)) {
+            ep.time = f.end_time;
+            guess = ep;
+        }
     }
     // coast 重锚: matcher 连续失败后先验(尤其 IMU-only)每帧漂 0.1~0.3m,
     // 漂出对应距离(2m)后 correspondences=0, 从此永久失配。连续失败超过
@@ -4121,7 +4181,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     // 同线程故 matcher 使用安全), 不再限定 relocalizer=none —— 之前开了 FPFH
     // 这段就被跳过, 判丢后只剩召回≈0 的全局检索, 永远恢复不了。
     // 失败后按 retry_interval 冷却, 放行给二阶段全局重定位 (globalRelocWorker)。
-    if (m_initialized.load() && m_status.load() == LOST) {
+    if (m_initialized.load() && m_status.load() == LOST &&
+        !m_elevator_2d_primary.load()) {
         bool try_now = false;
         {
             std::lock_guard<std::mutex> lk(m_global_mu);
@@ -4676,6 +4737,56 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             }
         }
     }
+    }
+
+    // ---- 2D 主模式 (方案 B): 电梯/换层期间输出 2D, 3D 只做影子; 3D 稳定后接管 ----
+    if (m_elevator_2d_primary.load()) {
+        PoseStamped ep;
+        const bool have_2d = elevator2dLidarPose(ep);
+        ep.time = f.end_time;
+        const bool wait3d = m_elevator_wait3d.load();
+        bool handover = false;
+        if (wait3d && have_2d) {
+            const bool res_ok = res.converged && res.fitness >= 0.80 && res.inliers >= 300;
+            double dt = 1e9;
+            double dyaw = 1e9;
+            if (res_ok) {
+                dt = (res.pose.trans - ep.trans).norm();
+                const M3D dR = res.pose.rot * ep.rot.transpose();
+                const double c = std::max(-1.0, std::min(1.0, (dR.trace() - 1.0) * 0.5));
+                dyaw = std::acos(c) * 57.2957795;
+            }
+            const bool consistent = res_ok && dt <= 0.30 && dyaw <= 3.0;
+            m_handover_good = consistent ? (m_handover_good + 1) : 0;
+            if (m_handover_good >= 15) handover = true;
+        }
+        if (handover) {
+            // 3D 连续稳定: 一次性接管 (不是用 2D 持续压 3D)
+            adoptPoseRelock(res.pose, "elevator-3d");
+            m_elevator_2d_primary.store(false);
+            m_elevator_wait3d.store(false);
+            m_handover_good = 0;
+            m_status = LOCALIZED;
+            out_pose = res.pose;
+            out_pose.time = f.end_time;
+            std::cout << "[elevator] 3D handover ok fitness=" << res.fitness
+                      << " inl=" << res.inliers << std::endl;
+        } else if (have_2d) {
+            out_pose = ep;
+            m_status = wait3d ? INIT : LOCALIZED;
+        } else {
+            // 2D 还没到 (换图瞬间): 保持上一帧, 等 2D/3D, 不报 LOST
+            out_pose = m_pose;
+            out_pose.time = f.end_time;
+            m_status = INIT;
+        }
+        m_pose = out_pose;
+        m_last_accepted = out_pose;
+        m_have_last_accepted = true;
+        m_initialized = true;
+        m_last_match = res;
+        m_last_match.pose = out_pose;
+        return;
     }
 
     out_pose.time = f.end_time;
@@ -6270,6 +6381,14 @@ void LocalizationPipeline::onAbsolute(const PoseStamped& pose,
     m_abs_cov = cov;
     m_abs_time = pose.time;
     m_has_abs = true;
+    // 2D 主模式 (电梯/换层) 用的主位姿: 保留最近一次绝对观测 (base 系, z 由地图地面给).
+    {
+        std::lock_guard<std::mutex> lk2(m_2d_mu);
+        m_2d_pose = pose;
+    }
+    m_2d_time.store(pose.time);
+    m_2d_conf.store(0.95);
+    m_2d_valid.store(true);
 }
 
 } // namespace rosiwit_slam

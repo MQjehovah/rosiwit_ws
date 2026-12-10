@@ -171,32 +171,54 @@ void Ros1SlamInterface::amclStep() {
     }
     if (!amcl_seeded_) amcl_seed_need_ = true;
     if (amcl_seed_need_) {
-        // 等这次跳变**之后**发布的位姿 (核心已经吃到新初值), 不拿旧位姿播种
-        if (amcl_pose_pub_wall_.load() < amcl_seed_wall_) return;
-        // 换层/换图后, 核心的"第一帧位姿"可能还是旧图坐标 (现场: 换层后 AMCL 被播到
-        // 旧图 y=-53, expl≈0.02, 2D 位姿全被拒 -> 电梯厅 3D 弱时直接 LOST)。
-        // 先等 0.5s 让核心处理换图, 再等它在**新图**上真正 LOCALIZED (match 足够高);
-        // 5s 还没恢复才退回当前位姿播种 (以应用层状态为准, 不能永远不播)。
-        const bool settled = (wall - amcl_seed_wall_ >= 0.5);
-        if (!settled) return;
-        const bool loc_ready = (st == rosiwit_slam::ILocalization::LOCALIZED &&
-                                engine_.getMatchingDegree() >= 0.75);
-        const bool seed_timeout = (wall - amcl_seed_wall_ >= 5.0);
-        if (!loc_ready && !seed_timeout) return;
-        const Xz3dPose cp = currentPoseSnapshot();
+        // /switch_map 自带目标位姿: 换层后优先用它播种 (新图坐标, 不能用换图前的核心位姿).
+        bool use_switch = false;
+        double sx = 0.0, sy = 0.0, syaw = 0.0;
+        {
+            std::lock_guard<std::mutex> lk(switch_seed_mu_);
+            if (switch_seed_valid_ && wall - switch_seed_wall_ < 60.0) {
+                use_switch = true;
+                sx = switch_seed_x_;
+                sy = switch_seed_y_;
+                syaw = switch_seed_yaw_;
+                switch_seed_valid_ = false;
+            }
+        }
+        bool loc_ready = false;
+        bool seed_timeout = false;
+        if (!use_switch) {
+            // 无换图位姿时: 等这次跳变**之后**发布的位姿, 且核心在新图上 LOCALIZED,
+            // 避免拿旧图坐标播种 (现场: 换层后 AMCL 被播到旧图 y=-53, expl≈0.02 -> LOST).
+            if (amcl_pose_pub_wall_.load() < amcl_seed_wall_) return;
+            const bool settled = (wall - amcl_seed_wall_ >= 0.5);
+            if (!settled) return;
+            loc_ready = (st == rosiwit_slam::ILocalization::LOCALIZED &&
+                         engine_.getMatchingDegree() >= 0.75);
+            seed_timeout = (wall - amcl_seed_wall_ >= 5.0);
+            if (!loc_ready && !seed_timeout) return;
+        }
+        Xz3dPose cp;
+        if (use_switch) {
+            cp.x = sx;
+            cp.y = sy;
+            cp.yaw = syaw;
+        } else {
+            cp = currentPoseSnapshot();
+        }
         if (!std::isfinite(cp.x) || !std::isfinite(cp.y) || !std::isfinite(cp.yaw)) return;
-        const double syaw = amcl_init_sigma_yaw_deg_ * M_PI / 180.0;
+        const double syaw_sigma = amcl_init_sigma_yaw_deg_ * M_PI / 180.0;
         amcl_.initPose(cp.x, cp.y, cp.yaw,
                        amcl_init_sigma_xy_ * amcl_init_sigma_xy_, 0.0,
-                       amcl_init_sigma_xy_ * amcl_init_sigma_xy_, syaw * syaw);
+                       amcl_init_sigma_xy_ * amcl_init_sigma_xy_, syaw_sigma * syaw_sigma);
         amcl_seeded_ = true;
         amcl_seed_need_ = false;
         amcl_updates_ = 0;
         amcl_dev_streak_ = 0;
         std::cout << "[amcl] seeded at (" << cp.x << ", " << cp.y << ", "
                   << cp.yaw * 180.0 / M_PI << "deg) sigma_xy=" << amcl_init_sigma_xy_
-                  << " sigma_yaw=" << amcl_init_sigma_yaw_deg_ << "deg loc_ready="
-                  << (loc_ready ? 1 : 0) << " timeout=" << (seed_timeout ? 1 : 0)
+                  << " sigma_yaw=" << amcl_init_sigma_yaw_deg_ << "deg switch="
+                  << (use_switch ? 1 : 0) << " loc_ready=" << (loc_ready ? 1 : 0)
+                  << " timeout=" << (seed_timeout ? 1 : 0)
                   << " match=" << engine_.getMatchingDegree() << std::endl;
     }
 
@@ -265,7 +287,10 @@ void Ros1SlamInterface::amclStep() {
     // 没有观测支撑的位姿不提供: 扫描没被地图解释 (图里没有 2D 雷达看到的墙, 或位姿错了) 时似然平坦,
     // 粒子云不散开、协方差照样很小, 但位姿其实只是里程计推算 —— 不能当成"各方向可信"交给核心.
     // 回放实测 (map3d 的 PGM 里电梯厅没有墙): 电梯厅里 explained ~0.05, 轿厢内 ~0.9, 出舱 1s 内掉到 ~0.1.
-    if (e.explained < amcl_min_explained_) return;
+    // 电梯窗口例外: 轿厢/电梯厅本来就可能没墙, 2D 是主定位, 不能因为 explained 低就整段丢掉.
+    const bool elevator_window =
+        (phase == Elevator2dPhase::Active || phase == Elevator2dPhase::Handover);
+    if (!elevator_window && e.explained < amcl_min_explained_) return;
     if (amcl_updates_ < amcl_min_updates_) return;
     const bool deviated = dxy > amcl_feed_min_trans_ || dyaw > amcl_feed_min_yaw_;
     amcl_dev_streak_ = deviated ? (amcl_dev_streak_ + 1) : 0;

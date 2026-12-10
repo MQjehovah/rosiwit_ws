@@ -31,6 +31,8 @@ public:
     /// 所以能在墙主导的小房间里把 z 一次贴到地面。返回 false=测不到(视野里没有水平面)。
     bool estimateGroundDz(const PoseStamped& pose, const CloudType& scan,
                           double& dz, double& z_floor_body) const;
+    /// 地图在 (x,y) 的地面高度 (2D-only 模式给 z 用): 优先 store, 其次底图 cells, 最后全图中值.
+    bool groundZAt(double x, double y, double& z) const;
 
 private:
     /// scan_plane: 从扫描里提"地板/天花板"主平面, 在 map 系把它的法向转回竖直.

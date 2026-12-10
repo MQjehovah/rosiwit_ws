@@ -309,6 +309,19 @@ private:
     std::atomic<bool>   m_elevator_active{false};
     std::atomic<bool>   m_elevator_lock{false};
     std::atomic<double> m_elevator_z{0.0};
+    // 电梯/换层: 2D 主模式 (方案 B). 在车里/出梯等待 3D 时, 输出由 2D 位姿决定,
+    // 3D 只跑影子; 3D 连续稳定后才接管. 不用 2D 压 3D, 也不用锁 z.
+    std::atomic<bool>   m_elevator_2d_primary{false};
+    std::atomic<bool>   m_elevator_wait3d{false};
+    std::atomic<bool>   m_2d_valid{false};
+    std::atomic<double> m_2d_time{-1.0};
+    std::atomic<double> m_2d_conf{0.0};
+    mutable std::mutex  m_2d_mu;
+    PoseStamped m_2d_pose;           // 最近一次 2D 绝对位姿 (base 系; z 忽略)
+    V3D m_mount_t = V3D::Zero();     // 雷达在 base 系的安装平移 (t_base_lidar)
+    int m_handover_good = 0;         // 3D 接管连续稳定帧数 (worker)
+    /// 把 2D base 位姿换成核心的 lidar 位姿; z 用当前地图地面 + 安装高. false=无 2D.
+    bool elevator2dLidarPose(PoseStamped& out) const;
     // 进梯瞬间的 lidar->map 姿态: 期间 roll/pitch 保持它 (不依赖标称安装角), yaw 跟 2D.
     mutable std::mutex m_elevator_mu;
     M3D m_elevator_rot = M3D::Identity();

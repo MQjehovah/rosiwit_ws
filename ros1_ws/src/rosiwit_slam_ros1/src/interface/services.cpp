@@ -327,7 +327,27 @@ bool Ros1SlamInterface::runMapLoadInline(
         map_switch_busy_.store(false);
         return false;
     }
-    applyInitPose(effectiveInitPose(init_pose), true);
+    const geometry_msgs::PoseWithCovarianceStamped eff = effectiveInitPose(init_pose);
+    {
+        // 换层播种: AMCL 必须用这张新图自己的目标位姿, 不能用换图前的核心位姿
+        // (现场: 换层后 AMCL 被播到旧图 (-0.5,-53), expl≈0.02, 2D 全被拒 -> LOST).
+        const auto& p = eff.pose.pose.position;
+        const auto& q = eff.pose.pose.orientation;
+        const double qn = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+        if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(qn) && qn > 0.5) {
+            std::lock_guard<std::mutex> lk(switch_seed_mu_);
+            switch_seed_x_ = p.x;
+            switch_seed_y_ = p.y;
+            switch_seed_yaw_ = std::atan2(2.0 * (q.w * q.z + q.x * q.y),
+                                          1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+            switch_seed_wall_ = ros::WallTime::now().toSec();
+            switch_seed_valid_ = true;
+            std::cout << "[ros1_slam] /switch_map: amcl seed pose (base) = ("
+                      << switch_seed_x_ << ", " << switch_seed_y_ << ", "
+                      << switch_seed_yaw_ * 180.0 / M_PI << "deg)" << std::endl;
+        }
+    }
+    applyInitPose(eff, true);
     map_switch_busy_.store(false);
     std::cout << "[ros1_slam] /switch_map: localization map ready: " << ctx.base
               << std::endl;

@@ -503,6 +503,12 @@ private:
     rosiwit_slam::Elevator2dGate amcl_gate_;
     std::atomic<bool> amcl_want_seed_{false};          // 打开时请求重新播种 (下一次乘梯从当前位姿重新开始)
     std::atomic<double> amcl_want_seed_wall_{0.0};
+    // /switch_map 的目标位姿 (base 系): 换层后 AMCL 用它播种, 不能用换图前的核心位姿.
+    // 服务线程写, amcl 池线程读; 用完即清, 避免下一次乘梯误用旧图坐标.
+    std::mutex switch_seed_mu_;
+    bool switch_seed_valid_ = false;
+    double switch_seed_x_ = 0.0, switch_seed_y_ = 0.0, switch_seed_yaw_ = 0.0;
+    double switch_seed_wall_ = 0.0;
     // lift/state (JSON) 的三个布尔, 只用于诊断日志: -1 未知, 0 假, 1 真
     std::atomic<int> lift_is_current_floor_{-1}, lift_is_reach_{-1}, lift_valid_{-1};
     int amcl_area_type_ = -1;                 // 诊断日志用 (amclStep 里读)
