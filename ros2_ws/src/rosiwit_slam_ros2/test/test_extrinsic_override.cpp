@@ -1,14 +1,18 @@
 // test/test_extrinsic_override.cpp
 //
-// ROS2 层给核心写外参 override YAML (extrinsic_override.hpp)。契约 (2026-12-09, 与 ROS1 一致):
+// ROS2 层给核心写 override YAML (extrinsic_override.hpp)。契约:
 //   - 安装外参在配置里只有一个位置 global.extrinsics: TF 解析出的 imu<-lidar / base<-lidar 写在这里
 //   - 基底里任何位置的外参键一律删掉 (根节点 r_il/t_il/esti_il/bbs_mount_r, mapping.frontend 下同名键,
 //     global.extrinsics 下的旧值), 没有新旧位置回退
-//   - init_z 不是外参, 仍写根节点 (核心从根节点读)
+//   - 建图传感器离地高度 (2026-12-10): TF base_footprint <- IMU 的 z 写进 mapping.frontend.planar.sensor_height
+//     (injectSensorHeight), 只动这一个叶子。核心的状态原点是 IMU body, lock_zrp 把它锁在 z + sensor_height。
+//   - init_z 已废弃 (2026-12-10, 被 mapping.frontend.planar.sensor_height 取代): 注入函数不写也不删
 //   - 其余内容 (含注释) 原样保留
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <string>
@@ -32,7 +36,6 @@ ExtrinsicInjection sampleInjection() {
     const double b[9] = {0, 1, 0, -1, 0, 0, 0, 0, 1};
     inj.has_base_lidar_rot = true;
     for (int i = 0; i < 9; ++i) inj.base_lidar_rot[i] = b[i];
-    inj.init_z = 0.5;
     return inj;
 }
 
@@ -64,7 +67,6 @@ void expectInjected(const YAML::Node& n, const ExtrinsicInjection& inj) {
     ASSERT_EQ(tr.size(), 3u);
     for (int i = 0; i < 3; ++i) EXPECT_DOUBLE_EQ(tr[i].as<double>(), inj.imu_lidar_trans[i]) << "t[" << i << "]";
     EXPECT_FALSE(ext["estimate_imu_lidar_extrinsic"].as<bool>());
-    EXPECT_DOUBLE_EQ(n["init_z"].as<double>(), inj.init_z);
 }
 
 int count(const std::string& text, const std::string& needle) {
@@ -116,12 +118,21 @@ TEST(ExtrinsicOverride, LegacyLocationsAreRemoved) {
     EXPECT_FALSE(n["mapping"]["frontend"]["estimate_imu_lidar_extrinsic"]);
     // 每个外参键在整份输出里只出现一次
     for (const char* key : {"imu_lidar_rotation:", "imu_lidar_translation:", "estimate_imu_lidar_extrinsic:",
-                            "bbs_mount_r:", "init_z:"}) {
+                            "bbs_mount_r:"}) {
         EXPECT_EQ(count(out, key), 1) << key << "\n" << out;
     }
     for (const char* key : {"r_il:", "t_il:", "esti_il:"}) {
         EXPECT_EQ(count(out, key), 0) << key << "\n" << out;
     }
+}
+
+// init_z 已废弃 (被 mapping.frontend.planar.sensor_height 取代): 外参注入不再往根节点写它
+TEST(ExtrinsicOverride, NoRootInitZIsWritten) {
+    const std::string out = makeExtrinsicOverrideYaml(kBase, sampleInjection());
+    EXPECT_EQ(count(out, "init_z:"), 0) << out;
+    const YAML::Node n = YAML::Load(out);
+    EXPECT_FALSE(n["init_z"]);
+    EXPECT_FALSE(n["mapping"]["frontend"]["planar"]);   // 高度由 injectSensorHeight 负责, 这里不碰
 }
 
 // 根节点带着旧外参 (ROS2 以前就写在这里) 的基底: 全部删掉, 换成新位置的值
@@ -139,6 +150,246 @@ TEST(ExtrinsicOverride, ReplacesLegacyRootKeys) {
     const YAML::Node b = n["global"]["extrinsics"]["bbs_mount_r"];
     ASSERT_EQ(b.size(), 9u);
     for (int i = 0; i < 9; ++i) EXPECT_DOUBLE_EQ(b[i].as<double>(), inj.base_lidar_rot[i]);
+    // init_z 不是外参键: 基底里的原样留着 (核心读到会打废弃告警), 不删也不改写
+    EXPECT_DOUBLE_EQ(n["init_z"].as<double>(), 9.0);
+    EXPECT_EQ(count(out, "init_z:"), 1) << out;
+}
+
+// ---- 建图传感器离地高度: mapping.frontend.planar.sensor_height (2026-12-10) ----
+
+// 只有正的有限高度才注入 (TF 写反 / 帧名对错 / URDF 给 0 时保持 yaml 值, 不把坏值写进配置)
+TEST(ExtrinsicOverride, SensorHeightGuardRejectsUnusableValues) {
+    EXPECT_TRUE(usableSensorHeight(1.044));
+    EXPECT_TRUE(usableSensorHeight(0.02));
+    EXPECT_FALSE(usableSensorHeight(0.0));
+    EXPECT_FALSE(usableSensorHeight(-0.3));
+    EXPECT_FALSE(usableSensorHeight(5.0));
+    EXPECT_FALSE(usableSensorHeight(std::nan("")));
+    EXPECT_FALSE(usableSensorHeight(std::numeric_limits<double>::infinity()));
+}
+
+double leafDouble(const std::string& yaml_text, const char* key) {
+    const YAML::Node n = YAML::Load(yaml_text);
+    return n["mapping"]["frontend"]["planar"][key].as<double>();
+}
+
+// 基底没有 mapping.frontend.planar: 建块并写入, 其余叶子一个不变
+TEST(ExtrinsicOverride, SensorHeightCreatesMissingPlanarBlock) {
+    const std::string out = injectSensorHeight(kBase, 1.044);
+    const YAML::Node n = YAML::Load(out);
+    ASSERT_TRUE(n["mapping"]["frontend"]["planar"]) << out;
+    EXPECT_DOUBLE_EQ(n["mapping"]["frontend"]["planar"]["sensor_height"].as<double>(), 1.044);
+    std::map<std::string, std::string> before, after;
+    flatten(YAML::Load(kBase), "", &before);
+    flatten(n, "", &after);
+    after.erase("mapping.frontend.planar.sensor_height.");
+    EXPECT_EQ(after, before) << out;
+    EXPECT_EQ(count(out, "sensor_height:"), 1) << out;
+    // 注入的行注明来源
+    EXPECT_NE(out.find("from TF"), std::string::npos) << out;
+}
+
+// 已有 planar 块 (含旧值和别的键): 只换 sensor_height, mode / z 不动, 且只出现一次
+TEST(ExtrinsicOverride, SensorHeightReplacesExistingValue) {
+    const std::string base =
+        "mapping:\n"
+        "  frontend:\n"
+        "    scan_voxel: 0.3\n"
+        "    planar:\n"
+        "      mode: lock_zrp\n"
+        "      z: 0.0\n"
+        "      sensor_height: 0.0   # 旧值和它的注释\n"
+        "global:\n"
+        "  startup_mode: mapping\n";
+    const std::string out = injectSensorHeight(base, 1.044);
+    const YAML::Node n = YAML::Load(out);
+    EXPECT_DOUBLE_EQ(n["mapping"]["frontend"]["planar"]["sensor_height"].as<double>(), 1.044);
+    EXPECT_EQ(n["mapping"]["frontend"]["planar"]["mode"].as<std::string>(), "lock_zrp");
+    EXPECT_DOUBLE_EQ(n["mapping"]["frontend"]["planar"]["z"].as<double>(), 0.0);
+    EXPECT_DOUBLE_EQ(n["mapping"]["frontend"]["scan_voxel"].as<double>(), 0.3);
+    EXPECT_EQ(n["global"]["startup_mode"].as<std::string>(), "mapping");
+    EXPECT_EQ(count(out, "sensor_height:"), 1) << out;
+    EXPECT_EQ(out.find("旧值和它的注释"), std::string::npos) << out;
+    std::map<std::string, std::string> before, after;
+    flatten(YAML::Load(base), "", &before);
+    flatten(n, "", &after);
+    before["mapping.frontend.planar.sensor_height."] = after["mapping.frontend.planar.sensor_height."];
+    EXPECT_EQ(after, before) << out;
+}
+
+// planar: 行尾带注释、下面先是注释行: 新行插在 planar 块里 (子项缩进), 不跑到别的键下面
+TEST(ExtrinsicOverride, SensorHeightInsertedAfterCommentedPlanarLine) {
+    const std::string base =
+        "mapping:\n"
+        "  frontend:\n"
+        "    planar:   # 地面/姿态约束\n"
+        "    # 下面这些是 planar 的说明\n"
+        "      mode: none\n"
+        "    scan_voxel: 0.3\n"
+        "localization:\n"
+        "  planar:\n"
+        "    mode: lock_zrp\n"
+        "    sensor_height: 0.7\n";
+    const std::string out = injectSensorHeight(base, 0.968);
+    const YAML::Node n = YAML::Load(out);
+    EXPECT_DOUBLE_EQ(n["mapping"]["frontend"]["planar"]["sensor_height"].as<double>(), 0.968);
+    EXPECT_EQ(n["mapping"]["frontend"]["planar"]["mode"].as<std::string>(), "none");
+    EXPECT_FALSE(n["mapping"]["frontend"]["planar"]["scan_voxel"]);
+    EXPECT_DOUBLE_EQ(n["mapping"]["frontend"]["scan_voxel"].as<double>(), 0.3);
+    // 定位侧的同名键 (两边分别配置) 不碰
+    EXPECT_DOUBLE_EQ(n["localization"]["planar"]["sensor_height"].as<double>(), 0.7);
+    EXPECT_EQ(count(out, "sensor_height:"), 2) << out;
+}
+
+// mapping.frontend 下没有 planar: 在 frontend 块里补出 planar + sensor_height, frontend 其它键不动
+TEST(ExtrinsicOverride, SensorHeightCreatesPlanarUnderPopulatedFrontend) {
+    const std::string base =
+        "mapping:\n"
+        "  odom_mode: none\n"
+        "  frontend:\n"
+        "    scan_voxel: 0.3\n"
+        "    planar_mode_note: x\n"
+        "  backend:\n"
+        "    foo: 1\n";
+    const std::string out = injectSensorHeight(base, 1.044);
+    const YAML::Node n = YAML::Load(out);
+    ASSERT_TRUE(n["mapping"]["frontend"]["planar"]) << out;
+    EXPECT_DOUBLE_EQ(n["mapping"]["frontend"]["planar"]["sensor_height"].as<double>(), 1.044);
+    EXPECT_DOUBLE_EQ(n["mapping"]["frontend"]["scan_voxel"].as<double>(), 0.3);
+    EXPECT_EQ(n["mapping"]["frontend"]["planar_mode_note"].as<std::string>(), "x");   // 只是前缀像, 不是 planar
+    EXPECT_EQ(n["mapping"]["odom_mode"].as<std::string>(), "none");
+    EXPECT_FALSE(n["mapping"]["backend"]["planar"]);
+    EXPECT_DOUBLE_EQ(n["mapping"]["backend"]["foo"].as<double>(), 1.0);
+}
+
+// 有 mapping: 没有 frontend:: 两级一起补出
+TEST(ExtrinsicOverride, SensorHeightCreatesMissingFrontendBlock) {
+    const std::string base =
+        "global:\n"
+        "  startup_mode: idle\n"
+        "mapping:\n"
+        "  odom_mode: none\n"
+        "  backend:\n"
+        "    foo: 1\n";
+    const std::string out = injectSensorHeight(base, 0.968);
+    const YAML::Node n = YAML::Load(out);
+    ASSERT_TRUE(n["mapping"]["frontend"]["planar"]) << out;
+    EXPECT_DOUBLE_EQ(n["mapping"]["frontend"]["planar"]["sensor_height"].as<double>(), 0.968);
+    EXPECT_EQ(n["mapping"]["odom_mode"].as<std::string>(), "none");
+    EXPECT_DOUBLE_EQ(n["mapping"]["backend"]["foo"].as<double>(), 1.0);
+    EXPECT_EQ(n["global"]["startup_mode"].as<std::string>(), "idle");
+}
+
+// 连 mapping: 段都没有: 末尾补出; 基底最后一行没有换行符也行
+TEST(ExtrinsicOverride, SensorHeightCreatesMissingMappingBlock) {
+    const std::string out = injectSensorHeight("global:\n  startup_mode: idle", 0.968);
+    const YAML::Node n = YAML::Load(out);
+    ASSERT_TRUE(n["mapping"]["frontend"]["planar"]) << out;
+    EXPECT_DOUBLE_EQ(n["mapping"]["frontend"]["planar"]["sensor_height"].as<double>(), 0.968);
+    EXPECT_EQ(n["global"]["startup_mode"].as<std::string>(), "idle");
+    EXPECT_EQ(count(out, "mapping:"), 1) << out;
+}
+
+// 同一个意思的键在别处 (global.input.planar / 根节点 / 定位侧) 不算: 目标只在 mapping.frontend.planar
+TEST(ExtrinsicOverride, SensorHeightOnlyTargetsMappingFrontendPlanar) {
+    const std::string base =
+        "sensor_height: 3.0\n"
+        "global:\n"
+        "  input:\n"
+        "    planar:\n"
+        "      sensor_height: 2.0\n"
+        "mapping:\n"
+        "  frontend:\n"
+        "    scan_voxel: 0.3\n"
+        "localization:\n"
+        "  planar:\n"
+        "    sensor_height: 0.7\n";
+    const std::string out = injectSensorHeight(base, 1.044);
+    const YAML::Node n = YAML::Load(out);
+    EXPECT_DOUBLE_EQ(n["mapping"]["frontend"]["planar"]["sensor_height"].as<double>(), 1.044);
+    EXPECT_DOUBLE_EQ(n["sensor_height"].as<double>(), 3.0);
+    EXPECT_DOUBLE_EQ(n["global"]["input"]["planar"]["sensor_height"].as<double>(), 2.0);
+    EXPECT_DOUBLE_EQ(n["localization"]["planar"]["sensor_height"].as<double>(), 0.7);
+}
+
+// 基底用 4 空格缩进: 补出的层级跟随基底的缩进宽度
+TEST(ExtrinsicOverride, SensorHeightFollowsFourSpaceIndentation) {
+    const std::string base =
+        "mapping:\n"
+        "    frontend:\n"
+        "        scan_voxel: 0.3\n"
+        "localization:\n"
+        "    planar:\n"
+        "        mode: lock_zrp\n";
+    const std::string out = injectSensorHeight(base, 1.044);
+    const YAML::Node n = YAML::Load(out);
+    ASSERT_TRUE(n["mapping"]["frontend"]["planar"]) << out;
+    EXPECT_DOUBLE_EQ(n["mapping"]["frontend"]["planar"]["sensor_height"].as<double>(), 1.044);
+    EXPECT_EQ(n["localization"]["planar"]["mode"].as<std::string>(), "lock_zrp");
+    EXPECT_NE(out.find("\n        planar:\n            sensor_height: 1.044"), std::string::npos) << out;
+}
+
+// CRLF 基底: 插入的行跟随基底的换行风格 (不混出半截行)
+TEST(ExtrinsicOverride, SensorHeightCrlfBaseKeepsCrlf) {
+    std::string base;
+    for (char c : std::string(kBase)) {
+        if (c == '\n') base += "\r\n"; else base += c;
+    }
+    const std::string out = injectSensorHeight(base, 1.044);
+    for (size_t p = out.find('\n'); p != std::string::npos; p = out.find('\n', p + 1)) {
+        ASSERT_GT(p, 0u) << out;
+        EXPECT_EQ(out[p - 1], '\r') << "bare LF at " << p << "\n" << out;
+    }
+    EXPECT_DOUBLE_EQ(leafDouble(out, "sensor_height"), 1.044);
+}
+
+// 行内写法 (flow style) 的 mapping/frontend/planar: 文本处理插不进去, 原样返回, 不造出重复键
+TEST(ExtrinsicOverride, SensorHeightLeavesFlowStyleKeysAlone) {
+    for (const char* base :
+         {"mapping: {frontend: {scan_voxel: 0.3}}\n",
+          "mapping:\n  frontend: {scan_voxel: 0.3}\n",
+          "mapping:\n  frontend:\n    planar: {mode: none}\n"}) {
+        const std::string out = injectSensorHeight(base, 1.044);
+        EXPECT_EQ(out, base) << base;
+    }
+}
+
+// 5 份真实配置: 注入后除目标键外逐叶子不变, 且结果可解析
+TEST(ExtrinsicOverride, SensorHeightRealConfigsKeepOtherLeaves) {
+    const std::string dir = std::string(ROSIWIT_SLAM_ROS2_CONFIG_DIR) + "/";
+    const char* files[] = {"default.yaml", "livox.yaml", "simulator.yaml", "simulator_localization.yaml", "vanjee722.yaml"};
+    for (const char* f : files) {
+        const std::string base = fileText(dir + f);
+        ASSERT_FALSE(base.empty()) << f;
+        std::map<std::string, std::string> before, after;
+        flatten(YAML::Load(base), "", &before);
+        const std::string out = injectSensorHeight(base, 1.044);
+        const YAML::Node n = YAML::Load(out);
+        SCOPED_TRACE(f);
+        ASSERT_TRUE(n["mapping"]["frontend"]["planar"]) << out;
+        EXPECT_DOUBLE_EQ(n["mapping"]["frontend"]["planar"]["sensor_height"].as<double>(), 1.044);
+        flatten(n, "", &after);
+        after.erase("mapping.frontend.planar.sensor_height.");
+        EXPECT_EQ(after, before) << out;
+        // 再注入一次 (换一个值): 结果仍只有这一个叶子不同
+        const std::string again = injectSensorHeight(out, 0.968);
+        std::map<std::string, std::string> third;
+        flatten(YAML::Load(again), "", &third);
+        third.erase("mapping.frontend.planar.sensor_height.");
+        EXPECT_EQ(third, before) << again;
+        EXPECT_DOUBLE_EQ(leafDouble(again, "sensor_height"), 0.968);
+        EXPECT_EQ(count(again, "sensor_height:"), count(base, "sensor_height:") + 1) << again;
+    }
+}
+
+// 外参与高度可以先后施加: 互不影响
+TEST(ExtrinsicOverride, ExtrinsicsAndSensorHeightCompose) {
+    std::string out = makeExtrinsicOverrideYaml(kBase, sampleInjection());
+    out = injectSensorHeight(out, 1.044);
+    const YAML::Node n = YAML::Load(out);
+    expectInjected(n, sampleInjection());
+    EXPECT_DOUBLE_EQ(leafDouble(out, "sensor_height"), 1.044);
+    EXPECT_FALSE(n["init_z"]);
 }
 
 // 基底的 global 段里已经有 extrinsics (出厂配置现在的样子): 旧值被替换, 不产生第二个 extrinsics 块
@@ -292,10 +543,7 @@ TEST(ExtrinsicOverride, RealConfigsLoseOnlyTheExtrinsicKeys) {
                                        k.find("imu_lidar_translation.") != std::string::npos ||
                                        k.find("estimate_imu_lidar_extrinsic.") != std::string::npos ||
                                        k == "r_il." || k == "t_il." || k == "esti_il." ||
-                                       k == "bbs_mount_r." ||
-                                       // init_z 的行在基底里任何位置都会被删 (ROS2 注入的既有行为),
-                                       // 再以注入值写在根节点
-                                       k.size() >= 7 && k.compare(k.size() - 7, 7, "init_z.") == 0;
+                                       k == "bbs_mount_r.";
             if (extrinsic_key) continue;
             ASSERT_EQ(after.count(k), 1u) << "leaf lost: " << k;
             EXPECT_EQ(after[k], kv.second) << "leaf changed: " << k;

@@ -144,11 +144,14 @@ private:
                      RigidTransform& out, double timeout_sec);
     /// odom/VO child frame -> 核心 IMU body; 缓存静态外参.
     bool imuFromChild(const std::string& child_frame, RigidTransform& out);
-    /// 把 TF 推导出的雷达->IMU 外参写进 override YAML 的 global.extrinsics, 供核心 init 使用.
-    std::string writeExtrinsicOverride(const std::string& base_yaml,
-                                       const RigidTransform& imu_lidar,
-                                       const RigidTransform& base_lidar,
-                                       const RigidTransform& base_imu);
+    /// 把 TF 推导出的值写进 override YAML, 供核心 init 使用:
+    ///   write_extrinsics    -> 雷达->IMU 外参写进 global.extrinsics (extrinsic_override.hpp)
+    ///   has_sensor_height   -> 建图传感器离地高度 (TF base_footprint <- IMU 的 z) 写进
+    ///                          mapping.frontend.planar.sensor_height (injectSensorHeight)
+    /// 写出的文件会校验 (能解析、要注入的键在); 写不进去就不返回它, 核心读基底配置.
+    std::string writeCoreOverride(const std::string& base_yaml, bool write_extrinsics,
+                                  const RigidTransform& imu_lidar, const RigidTransform& base_lidar,
+                                  bool has_sensor_height, double sensor_height);
     /// 换图/换模式后允许 /map 重新发布.
     void resetPublishState();
 

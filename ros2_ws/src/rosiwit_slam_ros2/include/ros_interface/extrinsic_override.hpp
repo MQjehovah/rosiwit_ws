@@ -1,5 +1,5 @@
 // ============================================================================
-// extrinsic_override.hpp — ROS2 层写给核心的外参 override YAML (纯文本处理, 不依赖 ROS)
+// extrinsic_override.hpp — ROS2 层写给核心的 override YAML (纯文本处理, 不依赖 ROS)
 //
 // 安装外参在配置里只有一个位置: 顶层 global: -> extrinsics: (2026-12-09, 与 ROS1 一致)。
 // 这里做两件事:
@@ -9,12 +9,21 @@
 //      顶层 global: 下新建; 连 global: 都没有就在文件末尾新建一个)。
 // override 文件里每个外参键因此只出现一次, 不会出现"同一个键写两遍, 取哪份未定义"的问题
 // (yaml-cpp 遇到重复键取第一个, 写重了等于静默丢弃)。
-// init_z 不是外参: 仍写根节点 (核心从根节点读它)。
-// 其余内容 (含注释) 逐行原样保留。只处理块风格 (block style) 的 YAML —— 仓库里的配置都是。
+//
+// 建图传感器离地高度 (2026-12-10): injectSensorHeight 把 TF base_footprint <- IMU 的 z 写进
+// mapping.frontend.planar.sensor_height (核心的状态原点是 IMU body, lock_zrp 把它锁在 z + sensor_height)。
+// 只动这一个叶子, 缺哪一级 (mapping / frontend / planar / sensor_height) 就补哪一级。
+// 旧键 init_z 已被它取代: 这里不写也不删 (核心读到会打废弃告警)。
+//
+// 其余内容 (含注释) 逐行原样保留。只处理块风格 (block style) 的 YAML —— 仓库里的配置都是;
+// 碰到行内写法 (key: {...}) 的 mapping / frontend / planar 插不进去, 原样返回, 不造出重复键。
 // ============================================================================
 #pragma once
 
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -26,7 +35,6 @@ struct ExtrinsicInjection {
     double imu_lidar_trans[3] = {0, 0, 0};                     // IMU <- lidar 平移 (m)
     bool has_base_lidar_rot = false;
     double base_lidar_rot[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};   // base_link <- lidar 旋转 (BBS 车体系投影用)
-    double init_z = 0.0;                                       // IMU body 的世界 z 初值
 };
 
 namespace extrinsic_override_detail {
@@ -53,7 +61,7 @@ inline void strip(const std::string& raw, std::string* t, size_t* indent) {
     *t = raw.substr(*indent, e - *indent);
 }
 
-/// 外参键 (新旧位置的键名都算) 与 init_z: 基底里的这些行一律删掉, 由注入值取代
+/// 外参键 (新旧位置的键名都算): 基底里的这些行一律删掉, 由注入值取代
 inline bool isExtrinsicKeyLine(const std::string& t) {
     static const char* kKeys[] = {
         "r_il", "t_il", "esti_il", "bbs_mount_r",
@@ -61,7 +69,54 @@ inline bool isExtrinsicKeyLine(const std::string& t) {
     };
     for (const char* k : kKeys)
         if (startsWithKey(t, k)) return true;
-    return startsWithKey(t, "init_z");
+    return false;
+}
+
+/// 块结构里的一个键 (见 findChild)
+struct BlockKey {
+    long line = -1;                // 键所在行 (-1 = 没找到)
+    size_t indent = 0;             // 键自己的缩进列
+    long end = -1;                 // 块结束行 (不含)
+    bool has_children = false;     // 块里已有子项
+    size_t child_indent = 0;       // 第一个子项的缩进列
+    bool inline_value = false;     // 键存在, 但是 "key: {...}" 行内写法 (文本处理插不进去)
+};
+
+/// 在 [begin, end) 里找缩进恰为 indent 的裸键 "key:" —— 父块的直接子项; 更深一层碰巧同名的键不算。
+/// 空行 / 注释行不参与层级。找到时同时给出它的子项缩进与块结束行。
+inline BlockKey findChild(const std::vector<std::string>& lines, size_t begin, size_t end,
+                          size_t indent, const char* key) {
+    BlockKey k;
+    for (size_t i = begin; i < end; ++i) {
+        std::string t;
+        size_t ind = 0;
+        strip(lines[i], &t, &ind);
+        if (t.empty() || t[0] == '#') continue;
+        if (ind > indent) continue;
+        if (ind < indent) break;
+        if (!startsWithKey(t, key)) continue;
+        if (!bareKey(t, key)) {
+            k.inline_value = true;
+            return k;
+        }
+        k.line = static_cast<long>(i);
+        k.indent = indent;
+        size_t j = i + 1;
+        for (; j < end; ++j) {
+            std::string u;
+            size_t jnd = 0;
+            strip(lines[j], &u, &jnd);
+            if (u.empty() || u[0] == '#') continue;
+            if (jnd <= indent) break;
+            if (!k.has_children) {
+                k.has_children = true;
+                k.child_indent = jnd;
+            }
+        }
+        k.end = static_cast<long>(j);
+        return k;
+    }
+    return k;
 }
 
 }  // namespace extrinsic_override_detail
@@ -158,9 +213,100 @@ inline std::string makeExtrinsicOverrideYaml(const std::string& base_text, const
         out += pad(2) + "extrinsics:" + nl;
         for (const auto& v : values) out += pad(4) + v + nl;
     }
-    std::snprintf(buf, sizeof(buf), "init_z: %.8f   # IMU body 世界 z 初值, 使 base_footprint 在地面 z=0", inj.init_z);
-    out += buf;
-    out += nl;
+    return out;
+}
+
+/// TF 推导出的离地高度能不能用: 正的有限值, 且不超过 5 m (URDF 写反 / 帧名对错 / 帧接错时不把坏值写进配置)。
+inline bool usableSensorHeight(double h) {
+    return std::isfinite(h) && h > 0.0 && h < 5.0;
+}
+
+/// 把 mapping.frontend.planar.sensor_height 设成 sensor_height (m), 其余内容原样 (见文件头)。
+/// 基底里已有这个键就整行替换 (出现几次换几次); 缺 planar / frontend / mapping 的哪一级就在父级行之后
+/// 补出缺的那几级, 缩进跟随基底 (2 / 4 空格都行); 顶层连 mapping: 都没有就在文件末尾追加。
+inline std::string injectSensorHeight(const std::string& base_text, double sensor_height) {
+    using namespace extrinsic_override_detail;
+    const std::string nl = base_text.find("\r\n") != std::string::npos ? "\r\n" : "\n";
+    const bool final_newline = base_text.empty() || base_text.back() == '\n';
+
+    std::vector<std::string> lines;        // 不带换行符
+    {
+        std::istringstream in(base_text);
+        std::string raw;
+        while (std::getline(in, raw)) {
+            if (!raw.empty() && raw.back() == '\r') raw.pop_back();
+            lines.push_back(raw);
+        }
+    }
+    const size_t n = lines.size();
+    char val[160];
+    std::snprintf(val, sizeof(val), "sensor_height: %.6f   # from TF (injected by ROS2 layer)", sensor_height);
+    const auto pad = [](size_t c) { return std::string(c, ' '); };
+    // 在第 after 行之后插入 to_insert (已带缩进, 从最外层到最内层)
+    const auto insertAfter = [&](long after, const std::vector<std::string>& to_insert) {
+        lines.insert(lines.begin() + after + 1, to_insert.begin(), to_insert.end());
+    };
+
+    const BlockKey mapping = findChild(lines, 0, n, 0, "mapping");
+    if (mapping.inline_value) return base_text;
+    if (mapping.line < 0) {
+        // 基底没有顶层 mapping 段: 末尾补出
+        std::string out;
+        for (const auto& l : lines) out += l + nl;
+        if (!out.empty()) {
+            if (out.back() != '\n') out += nl;
+            out += nl;
+        }
+        out += "mapping:" + nl;
+        out += pad(2) + "frontend:" + nl;
+        out += pad(4) + "planar:" + nl;
+        out += pad(6) + val + nl;
+        return out;
+    }
+    // 子项缩进: 块里已有子项就跟随, 还没有就按上一级的缩进宽度往下推一级 (量不出来时用 2 空格)
+    const auto childIndent = [](const BlockKey& k, size_t parent_indent, size_t fallback_unit) {
+        if (k.has_children) return k.child_indent;
+        const size_t unit = k.indent > parent_indent ? k.indent - parent_indent : fallback_unit;
+        return k.indent + unit;
+    };
+    const size_t map_ci = mapping.has_children ? mapping.child_indent : 2;
+    const BlockKey frontend = findChild(lines, static_cast<size_t>(mapping.line) + 1,
+                                        static_cast<size_t>(mapping.end), map_ci, "frontend");
+    if (frontend.inline_value) return base_text;
+    if (frontend.line < 0) {
+        // mapping 下没有 frontend: 补出 frontend + planar + sensor_height
+        const size_t unit = map_ci - mapping.indent;
+        insertAfter(mapping.line, {pad(map_ci) + "frontend:", pad(map_ci + unit) + "planar:",
+                                   pad(map_ci + 2 * unit) + val});
+    } else {
+        const size_t fe_ci = childIndent(frontend, mapping.indent, map_ci - mapping.indent);
+        const BlockKey planar = findChild(lines, static_cast<size_t>(frontend.line) + 1,
+                                          static_cast<size_t>(frontend.end), fe_ci, "planar");
+        if (planar.inline_value) return base_text;
+        if (planar.line < 0) {
+            // frontend 下没有 planar: 补出 planar + sensor_height
+            const size_t unit = fe_ci - frontend.indent;
+            insertAfter(frontend.line, {pad(fe_ci) + "planar:", pad(fe_ci + unit) + val});
+        } else {
+            const size_t pl_ci = childIndent(planar, frontend.indent, fe_ci - frontend.indent);
+            bool replaced = false;
+            for (long i = planar.line + 1; i < planar.end; ++i) {
+                std::string t;
+                size_t ind = 0;
+                strip(lines[static_cast<size_t>(i)], &t, &ind);
+                // 只认 planar 的直接子项 (同缩进); 更深一层的同名键是别的块的
+                if (ind == pl_ci && startsWithKey(t, "sensor_height")) {
+                    lines[static_cast<size_t>(i)] = pad(pl_ci) + val;
+                    replaced = true;
+                }
+            }
+            if (!replaced) insertAfter(planar.line, {pad(pl_ci) + val});
+        }
+    }
+
+    std::string out;
+    for (const auto& l : lines) out += l + nl;
+    if (!final_newline && !out.empty()) out.erase(out.size() - nl.size());
     return out;
 }
 
