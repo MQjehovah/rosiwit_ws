@@ -2,6 +2,12 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+> **已执行完毕（2026-12-10）。照这份计划重跑之前先读文末《执行记录》**：正文保留的是设计初稿的写法，下面几处已被取代 ——
+> 1) "`lock_zrp` 没有可用高度"现为**告警 + 按 `none`**，不再是"解析报错 / 返回 `false` / 建图前端启动报错"
+>    （Global Constraints、Review Focus 3、Task 2 的 `LockZrpWithoutHeightFailsToParse` 用例、Task 5 Step 5 的预期）；
+> 2) Task 5 Step 5 的"定位不受影响"是错的：解析失败会让整条 pipeline 起不来；
+> 3) 整条分支审查后的修复（解析器加固、ROS1 回退估算不注入等）见设计文档的"评审后修复"一节。
+
 **Goal:** 建图侧改用定位侧的键名（`mapping.frontend.planar.mode / z / sensor_height`、`imu_calib_samples`、
 `odom_vel_min_span / odom_vel_max_span`），删掉同义旧键；`sensor_height` 由 ROS 层按 TF 推导注入。
 
@@ -20,7 +26,8 @@
   `planar_lock_roll_pitch`、`ground_follow_z`、`init_z` 不读、不回退，只在解析时 WARN 一条并给出新键名。
 - 枚举值只有 `none | lock_zrp | ground_plane`；其它值（含 `mount_lock` / `scan_plane` / 拼错）→ `parseFastLio2Config`
   返回 `false`。
-- `mode: lock_zrp` 且 `planar.z + planar.sensor_height <= 0` → `parseFastLio2Config` 返回 `false`。
+- `mode: lock_zrp` 且 `planar.z + planar.sensor_height <= 0` → `parseFastLio2Config` 打一条醒目告警并按 `none` 处理
+  （**执行中改定**：初稿是"返回 `false`"，容器实测会让整条 pipeline 连定位一起起不来，用户决定降级；见文末执行记录）。
 - 所有模式下 IMU body 初始世界 z `= planar.z + planar.sensor_height`。
 - `sensor_height` 是 `base_footprint ← 传感器` 的平移 z：ROS 层按 TF 推导后注入；**非正或非有限值不注入**；
   没有 TF 时核心用 yaml 里的值。
@@ -56,8 +63,9 @@
 2. 注入时基底 yaml 缺 `mapping:` 段、`frontend` 下已有/没有 `planar:` → 结果仍可解析且只有目标键变。
    → Task 3 `SensorHeightCreatesMissingPlanarBlock` / `SensorHeightReplacesExistingValue` /
    `SensorHeightCreatesMissingMappingBlock` / `SensorHeightRealConfigsKeepOtherLeaves`。
-3. 配了 `lock_zrp` 但既没有 TF、yaml 里 `sensor_height` 也是 0 → 启动报错，而不是把地面建在"−安装高度"。
-   → Task 2 `LockZrpWithoutHeightFailsToParse`；Task 5 Step 5 在容器里看到这条报错。
+3. 配了 `lock_zrp` 但既没有 TF、yaml 里 `sensor_height` 也是 0 → 醒目告警并按 `none`，不把地面建在"−安装高度"，
+   也不挡启动（**执行中改定**，初稿写的是"启动报错"）。
+   → Task 2 `LockZrpWithoutHeightDegradesToNone`（初稿名 `...FailsToParse`）；Task 5 Step 5 在容器里看到降级告警。
 4. 现场配置里还写着旧键（`planar_lock_enable: true` 等）→ 行为不变、告警里有新键名。
    → Task 1 `LegacyNamesWarnWithReplacement`、Task 2 `LegacyPlanarKeysWarnWithReplacement`。
 5. 共轴机型（`imu_frame == lidar_frame`）在 ROS2 上以前不写 override → 高度照样注入。
@@ -853,7 +861,7 @@ Expected: `0 errors, 0 failures`。
 
 ## 执行记录（2026-12-10，inline 执行）
 
-7 个任务全部完成并提交（`master`，本地；未推送、未出包、未部署）。台账：
+7 个任务全部完成并提交（`master`；未出包、未部署）。台账：
 `.superpowers/sdd/2026-12-10-config-naming-align/progress.md`（不入库）。
 
 | 任务 | 提交 | 与计划的出入 |

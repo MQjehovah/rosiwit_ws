@@ -1,7 +1,7 @@
 # 建图 / 定位配置键名对齐（以定位命名为准）— 设计
 
-日期：2026-12-10　状态：**已实现**（提交 `1b7d46eb` `1c546b12` `8dec3d69` `e267e838` `c3279f89` `820e3fd7` `7208dab6`，验证见文末）；
-未部署、未出包、未推送
+日期：2026-12-10　状态：**已实现并通过整条分支审查**（提交 `1b7d46eb` `1c546b12` `8dec3d69` `e267e838` `c3279f89` `820e3fd7`
+`7208dab6` `565ea3fd` 及评审后修复 `b7d62b83` `b80437d4` `8a21ec32`，验证见文末）；未部署、未出包
 
 ## 背景
 
@@ -204,30 +204,71 @@
 | 追加 | `c3279f89` | **计划外**（用户决定）：`lock_zrp` 没有可用高度 → 告警 + 按 `none`，见"语义"一节 |
 | 5 | `820e3fd7` | ROS1 出厂 yaml（`default.yaml` / `simulation.yaml`）+ 配置契约测试 |
 | 6 | `7208dab6` | ROS2 出厂 yaml（5 份）+ 配置契约测试 |
-| 7 | 文档提交 | runbook §17、两份设计文档的实施说明 |
+| 7 | `565ea3fd` | runbook §17、两份设计文档的实施说明 |
+| 评审 1 | `b7d62b83` | 核心解析加固：非有限值（`.nan` / `.inf`）、`planar` 块形状不对、放错位置 |
+| 评审 2 | `b80437d4` | ROS1：只用真正的 footprint TF（回退估算不注入）；`engine/sensor_height.h`；高度范围 0.05 ~ 5 m |
+| 评审 3 | `8a21ec32` | ROS2：`core_override_check.hpp` + 单测；高度范围 0.05 ~ 5 m |
+| 评审 4 | 文档提交 | yaml 注释更正、runbook §17 补充、本节 |
 
 ### 与设计初稿的其它偏差
 
-1. `z` / `sensor_height` 写成非数字（`nan` / `inf` / 文字 / 空）时解析报错并**指明键名**（原解析器吞掉异常、静默返回失败）。
-   yaml-cpp 本身不把 `nan` / `inf` 解成 double，核心没有另加 `isfinite` 守卫；用例 `NonNumericPlanarValuesFailToParse`
-   把"这些值必须被拒绝"固定成契约。
+1. `z` / `sensor_height` 写成非数字或非有限值（`nan` / `inf` / `.nan` / `.inf` / 文字 / 空）时解析报错并**指明键名**
+   （原解析器吞掉异常、静默返回失败）。注意 yaml-cpp 0.7 能解开 YAML 原生的 `.nan` / `.inf` / `-.inf`（不带点的
+   `nan` / `inf` 才抛异常；它的 emitter 输出非有限 double 用的就是带点的写法），所以核心自己加了 `isfinite` 守卫；
+   用例 `NonNumericPlanarValuesFailToParse` 把两种写法都钉住。
 2. ROS2 高度取的是 `TF base_footprint ← imu_frame`（核心状态原点是 IMU body），不是 `body_frame`（多为 `base_link`，
-   不在地面上；以前写的 `init_z` 取的正是 `body_frame ← imu`）。`writeCoreOverride` 写完会校验（能解析、要注入的键在），
-   高度写不进去（行内写法的配置）时退回只含外参的版本。
-3. ROS1 高度 = (`footprint ← lidar`) · (`imu ← lidar`)⁻¹ 的 z（外参是默认的单位阵时就是 `base_footprint ← lidar` 的 z），
-   与定位取初始位姿 z 用的是同一个 TF（`baseFootprintLidar()`）。基底就是生效配置文件时先写 `.tmp` 再改名。
+   不在地面上；以前写的 `init_z` 取的正是 `body_frame ← imu`）。`writeCoreOverride` 写完会校验（能解析、要注入的键在、
+   值对；`core_override_check.hpp`），高度写不进去（行内写法的配置）时退回只含外参的版本。文本注入只保证"仓库里那种
+   块风格"（键名不带引号、冒号紧跟键名、行首无 BOM / 文档标记）；其它写法可能造出重复键或非法 YAML，靠这道校验兜底。
+3. ROS1 高度 = (`footprint ← lidar`) · (`imu ← lidar`)⁻¹ 的 z（`engine/sensor_height.h`；外参是默认的单位阵时就是
+   `base_footprint ← lidar` 的 z），**只用真正的 footprint TF**：`baseFootprintLidar()` 在没有 `base_footprint` 帧时会
+   退回 "base_link ← lidar + 0.07" 的估算，那个写死的 7 cm 可以沿用去换算位姿（输入/输出互逆），但不当作离地高度。
+   基底就是生效配置文件时先写 `.tmp` 再改名。
 4. ROS2 `simulator_localization.yaml` 的建图按配置表从"事实上的 `none`"变成 `ground_plane`。
 5. 已知限制：高度只在节点启动时推导一次（之后切建图重建核心，读的还是启动时写的那份配置）。BP6 整栈重启实测
    `robot_state_publisher` 比 SLAM 早约 6 s 起，SLAM 构造时 TF 已在；TF 没赶上时建图按 `none`，日志两行可查。
+6. `planar` 块的形状不对（标量 / 序列）→ 报错并指明键（不处理的话外层 catch 吞掉异常文本，现场只看到 `init failed`）；
+   放错位置（`global.input.planar`、根节点或根节点 `frontend` 下的 `planar`）→ 不读，但告警指出该放哪。空块按默认。
+7. 可注入的高度范围是 0.05 ~ 5 m（两侧同一组数）：更小的正值是 URDF 画错，注入后会绕过核心 "<= 0 按 `none`"的保护，
+   把车体锁在 ~0；上界防 TF 接错帧。范围外的值不注入，日志说明。
+8. `localization.use_lio_relative: true` 时 `SlamPipeline` 会用同一份配置再建一个前端，此时
+   `mapping.frontend.planar.mode` 也会约束定位期间的 LIO 来源（出厂为 `false`，不受影响）。
 
 ### 验证
 
 | 环境 | 结果 |
 |---|---|
-| 核心 standalone 全量 | 57 个测试程序、475 个用例通过（比基线多 21 个，即本次新增）；唯一失败的 `test_grid_map_generator`（3 个用例）是基线就有的；`test_localization_debug_state` 在该环境缺宏编不过（既有）。本次相关：`test_mapping_frontend_config` 26、`test_lidar_ground` 9、`test_lidar_wheel_fusion` 2、`test_ieskf_planar` |
-| ROS1 melodic 容器全量（x86 构建机） | 全量编译通过；`test_site_config` 38、`test_mapping_frontend_config` 26、`test_localization_debug_state` 5、`test_mapping_sanity` 13 等全过；4 个含 fast_lio2 头文件的测试因容器缺 `fmt/format.h` 编不过（既有）。节点：无 TF → 照常启动，`[planar] sensor_height=config (TF base_footprint <- lidar unavailable)` + 降级告警 + `[FLIO2] planar mode=none z=0 sensor_height=0`，切建图 `mode 1 -> ok`；有 TF（static `base_footprint ← lidar` z=1.044）→ `[planar] sensor_height=1.044 (TF base_footprint<-lidar)`、`[FLIO2] planar mode=lock_zrp z=0 sensor_height=1.044`，生效配置里 `sensor_height: 1.044` |
-| ROS2（Humble，`colcon build` + `colcon test`） | 32 tests，0 errors，0 failures（`test_extrinsic_override` 27）。起节点：`vanjee722.yaml` + TF z=0.968 → override 里 `planar.sensor_height` 原地替换为 `0.968000`、`[FLIO2] planar mode=none z=0 sensor_height=0.968`；`simulator.yaml` + 两条 TF → 外参与高度（IMU 帧 0.900）写进同一份 override；无 TF → 不写 override、日志 `config`；TF 给 −0.3 → 不注入；`lock_zrp` 副本：有 TF → `planar mode=lock_zrp ... sensor_height=0.968`，无 TF → 照常启动、告警、按 `none` |
+| 核心 standalone 全量 | 57 个测试程序、477 个用例通过（比基线多 23 个，即本次新增）；唯一失败的 `test_grid_map_generator`（3 个用例）是基线就有的；`test_localization_debug_state` 在该环境缺宏编不过（既有）。本次相关：`test_mapping_frontend_config` 28、`test_lidar_ground` 9、`test_lidar_wheel_fusion` 2、`test_ieskf_planar` |
+| ROS1 melodic 容器全量（x86 构建机） | 全量编译通过；`test_site_config` 43、`test_mapping_frontend_config` 28、`test_localization_debug_state` 5、`test_mapping_sanity` 13 等全过；4 个含 fast_lio2 头文件的测试因容器缺 `fmt/format.h` 编不过（既有）。节点（切建图三种场景）：无 TF → 照常启动，`[planar] sensor_height=config (TF base_footprint <- lidar unavailable)` + 降级告警 + `[FLIO2] planar mode=none z=0 sensor_height=0`，`mode 1 -> ok`；有 TF（static `base_footprint ← lidar` z=1.044）→ `[planar] sensor_height=1.044 (TF base_footprint<-lidar)`、`[FLIO2] planar mode=lock_zrp z=0 sensor_height=1.044`，生效配置里 `sensor_height: 1.044`；只有 `base_link ← lidar` 的 TF → 回退估算不注入，日志写明原因，建图按 `none` |
+| ROS2（Humble，`colcon build` + `colcon test`） | 37 tests，0 errors，0 failures（`test_extrinsic_override` 32）。起节点 7 个场景：`vanjee722.yaml` + TF z=0.968 → override 里 `planar.sensor_height` 原地替换为 `0.968000`、`[FLIO2] planar mode=none z=0 sensor_height=0.968`；`simulator.yaml` + 两条 TF → 外参与高度（IMU 帧 0.900）写进同一份 override；无 TF → 不写 override、日志 `config`；TF 给 −0.3 或 0.03 → 不注入、日志给出 0.05 ~ 5 m 的范围；`lock_zrp` 副本：有 TF → `planar mode=lock_zrp ... sensor_height=0.968`，无 TF → 照常启动、告警、按 `none`；`planar` 是行内写法（高度写不进去）→ 保留外参、放弃高度并打 ERROR |
 | 出厂 yaml 叶子核对 | 7 份相对改动前逐叶子对比：只删旧键、改名（值不变）、新增 `planar.{mode, z, sensor_height}`；**0 个叶子改值** |
 
 现场配置巡查（2026-12-10，只读）：14003AO3 有 `imu_init_samples: 400`、14003AO7 有 `planar_lock_enable: true` +
 `planar_lock_z: 0.0`，升级前要按 `docs/ros1_deploy_runbook.md` §17 处理；14003BP6 无旧键；14004361 / 14004861 没有现场配置文件。
+
+### 评审后修复（2026-12-10，整条分支的独立审查之后）
+
+审查结论：无 Critical；4 个 Important、若干 Minor。每条都先对照代码核实再处理：
+
+| 审查意见 | 核实 | 处理 | 提交 |
+|---|---|---|---|
+| ROS1 把 `baseFootprintLidar()` 的 "base_link + 0.07" 回退估算当成 TF 高度注入，日志还写 `(TF …)` | 成立，容器里复现（只给 `base_link ← lidar` 的 TF：注入 0.974 + 0.07 并锁上） | 回退估算不注入，日志如实写明；`baseFootprintLidarIsFallback()` | `b80437d4` |
+| YAML 原生的 `.nan` / `.inf` 能通过解析，非有限值进状态 | 成立（本文件此前"yaml-cpp 不解 nan/inf"的说法只对不带点的写法成立） | `readDouble` 加 `isfinite` 守卫；用例补全两种写法 | `b7d62b83` |
+| `planar` 块是标量 / 序列时静默失败；放错位置（`global.input.planar` 等）静默不读 | 成立 | 形状不对报错并指明键；放错位置告警指出该放哪 | `b7d62b83` |
+| ROS 层纯逻辑没有自动化测试 | 成立 | ROS2：校验函数抽成 `core_override_check.hpp`（5 个用例）；ROS1：高度公式与范围抽成 `engine/sensor_height.h`（3 个用例）；节点级补 4 个场景 | `8a21ec32` `b80437d4` |
+| 7 份 yaml 注释"地面锁在 z = planar.z"语义写反 | 成立（`planar.z` 是 footprint 的高度，地面在 z = 0） | 改正 | 文档提交 |
+| runbook 对 `planar_lock_z` 的说法自相矛盾 | 成立 | 改正（旧键 = 新的 `z + sensor_height`，一般直接删） | 文档提交 |
+| 实施计划正文仍是旧口径 | 成立 | 顶部提示 + Global Constraints / Review Focus 3 改正 | 文档提交 |
+| 高度下限太松（`> 0`） | 成立（极小的正值能绕过核心的降级保护） | 两侧统一 0.05 ~ 5 m | `b80437d4` `8a21ec32` |
+| `.tmp` 写失败不清理；生效目录存在但不可写时不退回 `/tmp` | 成立 | 已修 | `b80437d4` |
+| 文本注入对带引号键 / 冒号前空格 / BOM / 文档标记不保证 | 成立（探针复现：会追加第二个 `mapping` 或产出非法 YAML） | **不扩展解析器**：这些写法仓库里没有，节点写完的校验已证明能把它们全部拒绝；头文件注释写明边界，用例钉住 | `8a21ec32` |
+
+未采纳（保持现状，理由）：
+
+- ROS2 的 `base_footprint` 帧名写死（ROS1 是 `base_frame` 参数可配）：目前没有机型用别的名字；需要时再加
+  `global.frames.footprint_frame`。
+- 生成的生效文件不清理：既有行为（按 pid 命名，`/dev/shm` 重启即清）；这次只是多了"有 TF 的车型也会留一份"。
+- 降级后 `planar_z` / `planar_sensor_height` 原样保留：出厂是 0 + 0，与旧行为一致；只有显式写了负的 `planar.z` 才会从负高度起算。
+- `materializeEffectiveConfig` 的非原子写、解析器外层 catch 吞掉**其它键**的异常文本、同一个 `Config` 重复解析沿用旧值：
+  既有问题，不在本次范围（后两条值得单独立项）。
+- 2026-12-06 轮速融合设计文档里的旧键名：加了一条键名更新说明，正文不改（算法与实测记录仍然有效）。

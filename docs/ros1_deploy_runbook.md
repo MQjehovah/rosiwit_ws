@@ -706,7 +706,8 @@ path_avoidance: true（RPP）：前方 1.5m 内路径被 lethal 挡住时，在
 建图侧同一个意思的键改成与定位侧同名（两边仍分别配置，定位侧这次一个键都没动）。核心**不再读旧键、不做回退**。
 设计与实施记录：`docs/superpowers/specs/2026-12-10-config-naming-align-design.md`；
 实施计划与逐任务提交：`docs/superpowers/plans/2026-12-10-config-naming-align.md`。
-包含它的提交（`master`，未推送、未出包）：`1b7d46eb` `1c546b12` `8dec3d69` `e267e838` `c3279f89` `820e3fd7` `7208dab6`。
+包含它的提交（`master`；未出包、未部署）：`1b7d46eb` `1c546b12` `8dec3d69` `e267e838` `c3279f89` `820e3fd7` `7208dab6` `565ea3fd`，
+以及整条分支审查后的修复 `b7d62b83` `b80437d4` `8a21ec32`。
 ROS1 与 ROS2 两侧都改了；本节只讲 ROS1 设备。
 
 ### 17.1 键名对照
@@ -716,7 +717,7 @@ ROS1 与 ROS2 两侧都改了；本节只讲 ROS1 设备。
 | `planar_lock_enable: true`（+ `planar_lock_roll_pitch`） | `planar.mode: lock_zrp` | 锁 z + roll/pitch，地面在 z=0 |
 | `ground_follow_z: true` | `planar.mode: ground_plane` | 跟地面走，保留坡度 |
 | 两个开关都是关的 | `planar.mode: none` | 不约束。手持建图配 `map_manager.ground_posegraph_enable: true` |
-| `planar_lock_z` | `planar.z`（footprint 的目标高度，一般 0） | |
+| `planar_lock_z`（IMU 的绝对世界 z） | （删；高度改由 TF 推导）要让 footprint 高于/低于地面才写 `planar.z` | 旧值 = 新的 `z + sensor_height`，而实机的 `sensor_height` 会被 TF 覆盖 |
 | 根节点 / `global.input` / `mapping.frontend` 的 `init_z` | `planar.sensor_height` | 传感器（IMU body）离地高度 |
 | `imu_init_samples`（别名 `imu_init_num`） | `imu_calib_samples` | 值不变 |
 | `wheel_min_span` / `wheel_max_span` | `odom_vel_min_span` / `odom_vel_max_span` | 值不变 |
@@ -743,7 +744,9 @@ grep -nE 'planar_lock|ground_follow_z|init_z|imu_init_samples|imu_init_num|wheel
 | 14004361 / 14004861 | 没有现场配置文件 | 不用改 |
 
 - `planar_lock_*` / `ground_follow_z` 是**建图**的键，别和定位的 `localization.planar.mode` 弄混。
-- 现场配置里如果写过 `planar_lock_z`（绝对高度），改成 `planar.sensor_height: <同一个值>`。
+- 现场配置里如果写过 `planar_lock_z`（IMU 的绝对世界 z）：一般直接删，高度由 TF 给。它等于新键的
+  `z + sensor_height`，而实机的 `sensor_height` 会被 TF 覆盖 —— 想要的 footprint 高度 = 旧值 − TF 高度，
+  不为 0 时才写 `planar.z`。
 - 14003AO7 那两条在旧版本下的效果正是这次要修的问题：`planar_lock_z: 0.0` 等于把 IMU 锁在 z=0、地面建在
   −安装高度。
 
@@ -760,6 +763,12 @@ grep -nE 'planar_lock|ground_follow_z|init_z|imu_init_samples|imu_init_num|wheel
 - 日志是 `sensor_height=config (TF ... unavailable)`：启动时没拿到 TF 高度。此时**节点照常启动、定位不受影响**，
   建图打一条 `[FastLio2 Config] WARN: ... 按 none 处理` 后按 `none`（和升级前一样不锁地面）。
   要锁地面：修好 TF，或在建图配置里给 `mapping.frontend.planar.sensor_height`，然后重启节点。
+- 另外两种也是"不注入、建图按 none"：
+  - `sensor_height=config (TF 里没有 base_footprint 帧; "base_link + 0.07" 的回退估算不是 TF, 不当作离地高度)`：
+    URDF 里没有 `base_footprint` 帧。位姿换算仍沿用那个 7 cm 的估算（输入/输出互逆，自洽），但它不当作离地高度。
+    要锁地面就在 URDF 里补上 `base_footprint`，或改启动参数 `base_frame` 指向实际的 footprint 帧。
+  - `config (TF ... 给出的高度 ... 不可用 (要在 0.05 ~ 5 m 之间), 不注入)`：TF 给出的高度小得不真实或离谱
+    （URDF 把雷达画在底盘上 / 帧接错）。
 - 高度只在节点**启动时**推导一次（之后切建图重建核心，读的还是启动时写的那份配置）：TF 要在 SLAM 节点起来之前
   就绪。BP6 整栈重启实测：`robot_state_publisher` 比 SLAM 早约 6 s 起，SLAM 构造时 TF 已在。
 - 现有地图不用重扫，但只有升级后**新建**的图地面才在 z=0。旧图（地面不在 0）的站点，定位继续用现场配置里的

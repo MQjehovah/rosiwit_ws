@@ -4,6 +4,10 @@
 状态：已定稿（用户要求直接修复、不逐项确认；下面的决定都是实现方的判断，可单独回退）。
 用户补充的两条约束：`mapping.odom_mode` 这个配置要保留；产品线里还有手持建图仪，没有轮速输入（见 D4/D5）。
 
+> **2026-12-10 键名更新**：本文里的 `wheel_min_span` / `wheel_max_span` 已改名为 `odom_vel_min_span` / `odom_vel_max_span`
+> （与定位侧同名；算法与默认值不变）；`ground_follow_z` / `planar_lock_*` / `init_z` 已由 `mapping.frontend.planar.{mode, z, sensor_height}`
+> 取代。现行键名以 `2026-12-10-config-naming-align-design.md` 为准，本文其余内容（算法与实测）仍然有效。
+
 ## 1. 问题与证据
 
 用 `remap_14003BP6_3L_20261205.bag`（万集 722 雷达斜装 + 内置 IMU + 轮式里程计，出去再回到起点，233 m）
