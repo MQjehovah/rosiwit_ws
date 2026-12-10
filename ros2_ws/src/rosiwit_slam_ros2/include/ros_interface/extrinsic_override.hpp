@@ -15,8 +15,11 @@
 // 只动这一个叶子, 缺哪一级 (mapping / frontend / planar / sensor_height) 就补哪一级。
 // 旧键 init_z 已被它取代: 这里不写也不删 (核心读到会打废弃告警)。
 //
-// 其余内容 (含注释) 逐行原样保留。只处理块风格 (block style) 的 YAML —— 仓库里的配置都是;
-// 碰到行内写法 (key: {...}) 的 mapping / frontend / planar 插不进去, 原样返回, 不造出重复键。
+// 其余内容 (含注释) 逐行原样保留。只处理块风格 (block style) 的 YAML —— 仓库里的配置都是: 键名不带引号、
+// 冒号紧跟键名 (key: ...)、行首没有 BOM / 文档标记。碰到行内写法 (key: {...}) 的 mapping / frontend / planar
+// 时 injectSensorHeight 插不进去, 原样返回, 不造出重复键。
+// 其它写法 (带引号的 "mapping":、冒号前有空格的 mapping :、带 BOM 或 --- 的行) 这里**不保证** —— 可能认不出
+// 已有的键而追加第二个, 或产出非法 YAML。所以节点写完必须用 core_override_check.hpp 校验写出的文件。
 // ============================================================================
 #pragma once
 
@@ -216,9 +219,16 @@ inline std::string makeExtrinsicOverrideYaml(const std::string& base_text, const
     return out;
 }
 
-/// TF 推导出的离地高度能不能用: 正的有限值, 且不超过 5 m (URDF 写反 / 帧名对错 / 帧接错时不把坏值写进配置)。
+/// TF 推导出的离地高度能不能用 (范围见下面的常量): 只把可信的高度写进配置。
+///   下限 0.05 m: 更小的正值是 URDF 画错 (比如把雷达画在底盘上)。注入它会绕过核心 "z + sensor_height <= 0 按 none 处理"
+///                的保护, 把车体锁在 ~0、地面建在 -安装高度。
+///   上限 5 m:    清洁机器人的传感器不会更高; 超出说明 TF 接错了帧。
+/// (与 ROS1 的 engine/sensor_height.h 同一组数。)
+constexpr double kMinSensorHeight = 0.05;
+constexpr double kMaxSensorHeight = 5.0;
+
 inline bool usableSensorHeight(double h) {
-    return std::isfinite(h) && h > 0.0 && h < 5.0;
+    return std::isfinite(h) && h >= kMinSensorHeight && h < kMaxSensorHeight;
 }
 
 /// 把 mapping.frontend.planar.sensor_height 设成 sensor_height (m), 其余内容原样 (见文件头)。

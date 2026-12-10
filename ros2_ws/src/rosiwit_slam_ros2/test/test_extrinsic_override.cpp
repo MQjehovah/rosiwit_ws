@@ -19,6 +19,7 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include "ros_interface/core_override_check.hpp"
 #include "ros_interface/extrinsic_override.hpp"
 
 namespace rosiwit_slam_ros2 {
@@ -157,15 +158,105 @@ TEST(ExtrinsicOverride, ReplacesLegacyRootKeys) {
 
 // ---- 建图传感器离地高度: mapping.frontend.planar.sensor_height (2026-12-10) ----
 
-// 只有正的有限高度才注入 (TF 写反 / 帧名对错 / URDF 给 0 时保持 yaml 值, 不把坏值写进配置)
+// 只有可信范围里的高度才注入 (TF 写反 / 帧名对错 / URDF 画错时不保持 yaml 值, 不把坏值写进配置)。
+// 下限 0.05 m: 更小的正值是 URDF 画错 (比如把雷达画在底盘上), 注入后会绕过核心 "z + sensor_height <= 0 按处理"
+// 的保护, 把车体锁在 ~0; 上限 5 m: 清洁机器人的传感器不会更高, 超出说明 TF 接错了帧。
 TEST(ExtrinsicOverride, SensorHeightGuardRejectsUnusableValues) {
     EXPECT_TRUE(usableSensorHeight(1.044));
-    EXPECT_TRUE(usableSensorHeight(0.02));
+    EXPECT_TRUE(usableSensorHeight(0.05));
+    EXPECT_FALSE(usableSensorHeight(0.049));
+    EXPECT_FALSE(usableSensorHeight(0.02));
     EXPECT_FALSE(usableSensorHeight(0.0));
     EXPECT_FALSE(usableSensorHeight(-0.3));
     EXPECT_FALSE(usableSensorHeight(5.0));
     EXPECT_FALSE(usableSensorHeight(std::nan("")));
     EXPECT_FALSE(usableSensorHeight(std::numeric_limits<double>::infinity()));
+}
+
+std::string writeTemp(const std::string& name, const std::string& text) {
+    const std::string path = std::string("/tmp/") + name;
+    std::ofstream f(path);
+    f << text;
+    return path;
+}
+
+// ---- 写出的 override 能不能交给核心 (coreOverrideIsUsable): 节点写完必查, 不行就不用这个文件 ----
+
+TEST(CoreOverrideCheck, AcceptsAFileThatHasEverythingRequested) {
+    const std::string p = writeTemp("coc_ok.yaml",
+        injectSensorHeight(makeExtrinsicOverrideYaml(kBase, sampleInjection()), 1.044));
+    std::string why = "stale";
+    EXPECT_TRUE(coreOverrideIsUsable(p, true, 1.044, &why)) << why;
+    EXPECT_TRUE(why.empty());
+    // 什么都没要求 = 只要求能解析 (不要求高度: 指针版本传 nullptr)
+    std::string why_none;
+    EXPECT_TRUE(coreOverrideIsUsable(p, false, static_cast<const double*>(nullptr), &why_none)) << why_none;
+}
+
+TEST(CoreOverrideCheck, RejectsMissingExtrinsicsWithANamedReason) {
+    // 只有高度、没有外参的 override: 要外参时拒绝, 且原因里指明是哪个键
+    const std::string p = writeTemp("coc_noext.yaml", injectSensorHeight(kBase, 1.044));
+    std::string why;
+    EXPECT_FALSE(coreOverrideIsUsable(p, true, 1.044, &why));
+    EXPECT_NE(why.find("global.extrinsics.imu_lidar_rotation"), std::string::npos) << why;
+    // 不要求外参时它可用 (高度在)
+    EXPECT_TRUE(coreOverrideIsUsable(p, false, 1.044, nullptr));
+}
+
+TEST(CoreOverrideCheck, RejectsMissingOrWrongHeightWithANamedReason) {
+    const std::string p = writeTemp("coc_noheight.yaml", makeExtrinsicOverrideYaml(kBase, sampleInjection()));
+    std::string why;
+    EXPECT_FALSE(coreOverrideIsUsable(p, true, 1.044, &why));
+    EXPECT_NE(why.find("mapping.frontend.planar.sensor_height"), std::string::npos) << why;
+    EXPECT_EQ(why.find("parse"), std::string::npos) << why;   // 是"缺键", 不是"解析失败"
+    // 值不对也不行
+    const std::string q = writeTemp("coc_wrongval.yaml",
+        injectSensorHeight(makeExtrinsicOverrideYaml(kBase, sampleInjection()), 0.968));
+    EXPECT_FALSE(coreOverrideIsUsable(q, true, 1.044, &why));
+    EXPECT_NE(why.find("sensor_height"), std::string::npos) << why;
+}
+
+TEST(CoreOverrideCheck, RejectsAFileThatDoesNotParse) {
+    const std::string p = writeTemp("coc_bad.yaml", "global: [not, closed\n");
+    std::string why;
+    EXPECT_FALSE(coreOverrideIsUsable(p, false, static_cast<const double*>(nullptr), &why));
+    EXPECT_NE(why.find("parse"), std::string::npos) << why;
+}
+
+// 文本注入处理不了的基底 (带引号的键 / 冒号前有空格 / BOM / 文档标记): 结果可能是重复键或非法 YAML。
+// 纯函数本身不保证这几种情况; 这里钉住的是安全网 —— 写出的文件**绝不会**在高度不对的情况下被放行。
+TEST(CoreOverrideCheck, AdversarialBasesAreNeverAcceptedWithTheWrongHeight) {
+    const std::string bases[] = {
+        "\"mapping\": {frontend: {planar: {mode: none}}}\n",
+        "mapping :\n  frontend:\n    planar:\n      mode: none\n",
+        std::string("\xEF\xBB\xBF") + "mapping:\n  frontend:\n    planar:\n      mode: none\n",
+        "--- mapping:\n  frontend:\n    planar:\n      mode: none\n",
+    };
+    for (size_t i = 0; i < 4; ++i) {
+        SCOPED_TRACE(bases[i]);
+        const std::string out = injectSensorHeight(bases[i], 1.044);
+        const std::string p = writeTemp("coc_adv.yaml", out);
+        std::string why;
+        const bool usable = coreOverrideIsUsable(p, false, 1.044, &why);
+        if (usable) {
+            // 放行 = 解析得了而且 mapping.frontend.planar.sensor_height 确实是注入值
+            SUCCEED();
+        } else {
+            EXPECT_FALSE(why.empty());
+        }
+        // 反过来: 用"文件里实际读到的值"核对, 不依赖校验函数
+        try {
+            const YAML::Node n = YAML::Load(out);
+            if (n["mapping"] && n["mapping"]["frontend"] && n["mapping"]["frontend"]["planar"] &&
+                n["mapping"]["frontend"]["planar"]["sensor_height"]) {
+                EXPECT_DOUBLE_EQ(n["mapping"]["frontend"]["planar"]["sensor_height"].as<double>(), 1.044) << out;
+            } else {
+                EXPECT_FALSE(usable) << "accepted without the height:\n" << out;
+            }
+        } catch (const std::exception&) {
+            EXPECT_FALSE(usable) << "accepted an unparseable file:\n" << out;
+        }
+    }
 }
 
 double leafDouble(const std::string& yaml_text, const char* key) {

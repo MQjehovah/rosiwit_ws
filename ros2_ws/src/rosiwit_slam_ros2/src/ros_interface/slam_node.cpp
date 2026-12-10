@@ -1,5 +1,6 @@
 // src/ros_interface/slam_node.cpp
 #include "ros_interface/slam_node.h"
+#include "ros_interface/core_override_check.hpp"
 #include "ros_interface/extrinsic_override.hpp"
 #include "slam_core/slam_factory.h"
 #include "slam_core/slam_base.h"
@@ -27,6 +28,7 @@ using namespace std::placeholders;
 namespace rosiwit_slam {
 
 using rosiwit_slam_ros2::composeRight;
+using rosiwit_slam_ros2::coreOverrideIsUsable;
 using rosiwit_slam_ros2::composeRightInv;
 using rosiwit_slam_ros2::transformCloud;
 using rosiwit_slam_ros2::transformCovariance;
@@ -34,42 +36,6 @@ using rosiwit_slam_ros2::ExtrinsicInjection;
 using rosiwit_slam_ros2::injectSensorHeight;
 using rosiwit_slam_ros2::makeExtrinsicOverrideYaml;
 using rosiwit_slam_ros2::usableSensorHeight;
-
-namespace {
-
-// 写出的 override 文件能不能交给核心: 必须能解析; 要注入的键必须在 (文本处理遇到行内写法的配置会插不进去,
-// 宁可不用这个文件, 也不让核心读一份缺了键 / 写坏的配置)。
-bool coreOverrideIsUsable(const std::string& path, bool need_extrinsics, double* height_must_equal,
-                          std::string* why) {
-    try {
-        const YAML::Node n = YAML::LoadFile(path);
-        if (!n.IsMap()) {
-            *why = "not a mapping";
-            return false;
-        }
-        if (need_extrinsics && !n["global"]["extrinsics"]["imu_lidar_rotation"]) {
-            *why = "global.extrinsics.imu_lidar_rotation is missing";
-            return false;
-        }
-        if (height_must_equal) {
-            const YAML::Node h = n["mapping"]["frontend"]["planar"]["sensor_height"];
-            if (!h) {
-                *why = "mapping.frontend.planar.sensor_height is missing";
-                return false;
-            }
-            if (std::fabs(h.as<double>() - *height_must_equal) > 1e-6) {
-                *why = "mapping.frontend.planar.sensor_height has the wrong value";
-                return false;
-            }
-        }
-        return true;
-    } catch (const std::exception& e) {
-        *why = std::string("does not parse: ") + e.what();
-        return false;
-    }
-}
-
-}  // namespace
 
 SlamNode::~SlamNode() {
     m_process_timer.reset();
@@ -201,11 +167,11 @@ std::string SlamNode::writeCoreOverride(const std::string& base_yaml, bool write
         out << text;
     }
     std::string why;
+    std::string why2;
     if (coreOverrideIsUsable(out_path, write_extrinsics, has_sensor_height ? &sensor_height : nullptr, &why))
         return out_path;
     if (has_sensor_height && write_extrinsics) {
         // 高度没写进去: 退回只含外参的版本, 核心用 yaml 里的 sensor_height
-        std::string why2;
         {
             std::ofstream retry(out_path, std::ios::trunc);
             retry << without_height;
@@ -217,7 +183,9 @@ std::string SlamNode::writeCoreOverride(const std::string& base_yaml, bool write
             return out_path;
         }
     }
-    RCLCPP_ERROR(get_logger(), "core override rejected (%s); core reads the base config", why.c_str());
+    // 高度、外参两次校验的原因都打出来 (why2 = 退回只含外参的版本时的原因; 没走那条路就是空的)
+    RCLCPP_ERROR(get_logger(), "core override rejected (%s%s%s); core reads the base config",
+                 why.c_str(), why2.empty() ? "" : "; extrinsics-only retry: ", why2.c_str());
     return base_yaml;
 }
 
@@ -486,7 +454,7 @@ SlamNode::SlamNode(const rclcpp::NodeOptions& options) : rclcpp::Node("rosiwit_s
     // 建图传感器离地高度 (2026-12-10): TF base_footprint <- IMU (核心状态原点) 的 z。它是安装外参的一部分,
     // 随机型变, 不写在 yaml 里; 只有没有 TF (离线包) 时才用 mapping.frontend.planar.sensor_height 的配置值。
     // 与 imu/lidar 是否同帧无关 (共轴机型两帧相同, 照样要注入)。注意不是 body_frame (base_link 不在地面上)。
-    // 非正 / 离谱的值 (URDF 写反、帧接错) 不注入。
+    // 可信范围 (0.05 ~ 5 m) 之外的值 (URDF 画错、帧接错) 不注入。
     RigidTransform foot_imu;
     bool have_foot_imu = false;
     if (have_base_imu && m_cfg.body_frame == "base_footprint") {
@@ -500,12 +468,18 @@ SlamNode::SlamNode(const rclcpp::NodeOptions& options) : rclcpp::Node("rosiwit_s
     if (inject_height) {
         RCLCPP_INFO(get_logger(), "[planar] sensor_height=%.3f (TF base_footprint<-%s)", sensor_height,
                     m_cfg.imu_frame.c_str());
+    } else if (have_foot_imu) {
+        // 范围见 extrinsic_override.hpp 的 kMinSensorHeight / kMaxSensorHeight (与 ROS1 是同一组数)
+        RCLCPP_INFO(get_logger(),
+                    "[planar] sensor_height=config (TF base_footprint<-%s gives z=%.3f, outside %.2f ~ %.2f m "
+                    "(URDF 画错 / 帧接错)); core uses mapping.frontend.planar.sensor_height from the yaml",
+                    m_cfg.imu_frame.c_str(), sensor_height, rosiwit_slam_ros2::kMinSensorHeight,
+                    rosiwit_slam_ros2::kMaxSensorHeight);
     } else {
         RCLCPP_INFO(get_logger(),
-                    "[planar] sensor_height=config (TF base_footprint<-%s %s); core uses "
+                    "[planar] sensor_height=config (TF base_footprint<-%s unavailable); core uses "
                     "mapping.frontend.planar.sensor_height from the yaml",
-                    m_cfg.imu_frame.c_str(),
-                    have_foot_imu ? "gives a height that is not positive and finite" : "unavailable");
+                    m_cfg.imu_frame.c_str());
     }
     // 同帧时 TF 只能给出 identity, 若仍覆写会把配置文件里真实的外参
     // (例如 IMU 在 LiDAR 上方 9cm) 清零. 同帧明确表示
