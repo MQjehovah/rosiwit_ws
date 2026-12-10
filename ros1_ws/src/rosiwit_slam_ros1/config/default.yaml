@@ -118,18 +118,17 @@ global:
     lidar_max_range: 100.0 # 雷达最大有效距离(m)
     scan_period_ms: 100.0 # 单帧扫描周期(ms)
     acc_scale: 1.0 # IMU加速度单位换算 (万集 722 IMU 为 m/s^2; Livox 内置 IMU 是 g, 要 9.81 —— 换传感器必改)
-    # ---- 地面量测 (2026-12-07 重做, 设计文档 D7) ----
+    # ---- 地面量测 (2026-12-07 重做, 设计文档 D7); 由 mapping.frontend.planar.mode: ground_plane 开启 ----
     # 用本帧扫描估计脚下地面 (法向 + 离地高度), 施加运动学约束"传感器沿地面平行移动" (n·v = 0):
     # 平地即 v.z ≈ 0, 坡道自动是 v·tan(坡度), 与位姿、与地图都无关.
     # 旧实现 ("天底夹角 60~84°" 选点 + 锚定平面 + 门控) 在平地上 92% 选到的是车体自身 (离地 0.27 m 而不是
     # ~0.97 m), 坡度恒报 7~10° —— 这就是"地面估计没生效"的原因; 现在的选点是分扇区取最低点 + 最低层做
     # 初值, 平地坡度 0.1~0.6°, 不再拟合到车体. 旧键 ground_anchor_dt / ground_drift_max /
     # ground_tilt_only 已删除, 配置里残留时忽略.
-    # 出厂仍为 false (2026-12-07 同一二进制 A/B): 稠密扫描下激光自己的 z 已经对 —— 那段 0.37 m 的下降是
+    # 这个量测出厂不开 (2026-12-07 同一二进制 A/B; 旧开关 ground_follow_z 已由 planar.mode 取代): 稠密扫描下激光自己的 z 已经对 —— 那段 0.37 m 的下降是
     # 真实坡道 (去回同一位置 z 重合 1~2 cm, 地面法向在车头调转前后同向倾斜); 开着后坡道上的 z 变成
     # "坡度 x 路程"的积分, 坡度里 0.3~0.5° 的姿态误差在 38 m 坡道上就是 0.2~0.3 m (fuse 0.375 -> 0.64 m,
     # none 0.278 -> 0.41 m); 稀疏扫描下 z 漂 2.1 m 的根源是姿态误差 (1~3°), 开关两种结果相同.
-    ground_follow_z: false
     ground_vz_sigma: 0.02 # 沿地面法向的速度量测噪声 (m/s): 法向 0.3~1° 的误差 x 车速; 手持摆动大时放大
     ground_min_range: 1.2  # 参与地面拟合的最近距离 (m): 要超过车体自身在扫描里的范围
     ground_max_range: 12.0 # 最远距离 (m): 更远的地面点入射角小、入图位姿误差大
@@ -201,6 +200,16 @@ mapping:
   odom_mode: fuse
   frontend:
     gravity_align: true # 是否用重力方向初始化姿态
+    # ---- 地面/姿态约束 (2026-12-10; 键名与定位的 localization.planar.* 一致, 两边分别配置) ----
+    #   lock_zrp:     锁 z + roll/pitch, 保留 yaw (平地假设, 坡道会被压平)。地面锁在 z = planar.z, footprint 坐标系。
+    #   ground_plane: 跟地面走 (地面法向速度约束 n·v = 0), 保留坡度, 不锁高度。参数见 global.input.ground_*。
+    #   none:         不约束。手持建图用这个, 保存时由 map_manager.ground_posegraph_enable 把地面锁到 z=0。
+    # sensor_height = 传感器 (IMU body) 离地高度 (m): 实机由 ROS 层按 TF (base_footprint <- 传感器) 推导并注入,
+    # 不用在这里填; 只有没有 TF (离线回放) 时才用这里的值。lock_zrp 需要 z + sensor_height > 0; 没有可用的高度时告警并按 none 处理 (不挡启动)。
+    planar:
+      mode: lock_zrp
+      z: 0.0
+      sensor_height: 0.0
     lidar_cov_inv: 5000.0 # 激光观测信息矩阵权重
     robust_kernel: cauchy # 鲁棒核类型 none|huber|cauchy|tukey
     robust_scale: 0.5 # 鲁棒核尺度
@@ -209,13 +218,13 @@ mapping:
     # 轮速 = 里程计"位置发生更新"的事件之间的差分 (不用轮速航向, 不需要安装外参):
     #   wheel_speed_sigma  行驶时速度标量的量测噪声 (m/s)
     #   wheel_zero_sigma   停车零速观测噪声 (m/s)
-    #   wheel_min_span / wheel_max_span  差分窗口的最短/最长时距 (s, >= 2 个编码器周期)
+    #   odom_vel_min_span / odom_vel_max_span  差分窗口的最短/最长时距 (s, >= 2 个编码器周期; 键名与定位一致)
     #   wheel_stop_span    距最近一次位置更新超过它判停车 (s)
     #   wheel_min_speed    低于它行进方向没有意义, 不出速度 (m/s)
     wheel_speed_sigma: 0.05
     wheel_zero_sigma: 0.03
-    wheel_min_span: 0.10
-    wheel_max_span: 0.20
+    odom_vel_min_span: 0.10
+    odom_vel_max_span: 0.20
     wheel_stop_span: 0.25
     wheel_min_speed: 0.05
     # ---- 激光量测噪声按后验方差因子定标 ----
@@ -267,7 +276,7 @@ mapping:
     gyro_noise: 0.05 # 陀螺白噪声
     acc_bias_random_walk: 0.001 # 加速度计零偏随机游走
     gyro_bias_random_walk: 0.001 # 陀螺零偏随机游走
-    imu_init_samples: 100 # IMU静止初始化样本数 (对齐 Livox)
+    imu_calib_samples: 100 # IMU静止初始化样本数 (对齐 Livox; 键名与定位的 motion_prior.imu_calib_samples 一致)
     nearest_search_points: 5 # 近邻搜索点数
     iekf_max_iterations: 5 # IEKF最大迭代次数
     min_effective_points: 50 # 有效平面点下限: 不足则本帧不做EKF更新(纯预测)。

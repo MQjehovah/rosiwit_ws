@@ -50,6 +50,16 @@ global:
 mapping:
   frontend:
     gravity_align: true # 是否用重力方向初始化姿态
+    # ---- 地面/姿态约束 (2026-12-10; 键名与定位的 localization.planar.* 一致, 两边分别配置) ----
+    #   lock_zrp:     锁 z + roll/pitch, 保留 yaw (平地假设, 坡道会被压平)。地面锁在 z = planar.z, footprint 坐标系。
+    #   ground_plane: 跟地面走 (地面法向速度约束 n·v = 0), 保留坡度, 不锁高度。仿真有坡, 用这个。
+    #   none:         不约束。手持建图用这个, 保存时由 map_manager.ground_posegraph_enable 把地面锁到 z=0。
+    # sensor_height = 传感器 (IMU body) 离地高度 (m): 实机由 ROS 层按 TF (base_footprint <- 传感器) 推导并注入,
+    # 不用在这里填; 只有没有 TF (离线回放) 时才用这里的值。lock_zrp 需要 z + sensor_height > 0; 没有可用的高度时告警并按 none 处理 (不挡启动)。
+    planar:
+      mode: ground_plane
+      z: 0.0
+      sensor_height: 0.0
     undistort_enable: false # 逐点运动去畸变开关; 需要点云带逐点时间戳(如实机 vanjee), 仿真点云没有 -> 保持 false
     lidar_cov_inv: 1000.0 # 激光观测信息矩阵权重
     robust_kernel: cauchy # 鲁棒核类型 none|huber|cauchy|tukey
@@ -66,7 +76,7 @@ mapping:
     gyro_noise: 0.01             # 陀螺白噪声
     acc_bias_random_walk: 0.0001 # 加速度计零偏随机游走
     gyro_bias_random_walk: 0.0001 # 陀螺零偏随机游走
-    imu_init_samples: 20         # IMU静止初始化样本数
+    imu_calib_samples: 20         # IMU静止初始化样本数 (键名与定位的 motion_prior.imu_calib_samples 一致)
     nearest_search_points: 5     # 近邻搜索点数
     iekf_max_iterations: 5       # IEKF最大迭代次数
     scan_voxel: 0.2              # 前端扫描降采样体素(m)

@@ -809,6 +809,46 @@ TEST(SiteConfig, UnwritableDirFallsBackToTmpForSensorHeight) {
     std::remove(out.c_str());
 }
 
+// ---------------- 出厂配置的键名契约 (2026-12-10) ----------------
+// 同一个意思的键, 建图和定位两边用同一个名字 (设计: 2026-12-10-config-naming-align-design.md)。
+//   * 出厂 yaml 里不再有建图侧的旧键 (核心已不读, 留着只会误导);
+//   * mapping.frontend.planar.mode 是合法枚举值;
+//   * 出厂默认下建图模式与定位模式取同一个值 (localization.planar.mode)。
+TEST(SiteConfig, FactoryConfigsUseAlignedMappingPlanarKeys) {
+    for (const char* f : {"default.yaml", "simulation.yaml"}) {
+        const YAML::Node n = YAML::LoadFile(std::string(ROSIWIT_ROS1_CONFIG_DIR) + "/" + f);
+        SCOPED_TRACE(f);
+        std::map<std::string, std::string> leaves;
+        flatten(n, "", leaves);
+        ASSERT_FALSE(leaves.empty());
+        for (const auto& kv : leaves) {
+            for (const char* legacy : {"init_z", "ground_follow_z", "planar_lock_enable", "planar_lock_z",
+                                       "planar_lock_roll_pitch", "imu_init_samples", "imu_init_num",
+                                       "wheel_min_span", "wheel_max_span"}) {
+                EXPECT_EQ(kv.first.find(legacy), std::string::npos) << "旧键仍在出厂配置里: " << kv.first;
+            }
+        }
+        // 改名后的三个键在 (以前是 imu_init_samples / wheel_min_span / wheel_max_span)
+        EXPECT_TRUE(n["mapping"]["frontend"]["imu_calib_samples"]) << "缺 mapping.frontend.imu_calib_samples";
+        const YAML::Node planar = n["mapping"]["frontend"]["planar"];
+        ASSERT_TRUE(planar) << "缺 mapping.frontend.planar";
+        ASSERT_TRUE(planar.IsMap());
+        ASSERT_TRUE(planar["mode"]);
+        const std::string mm = planar["mode"].as<std::string>();
+        EXPECT_TRUE(mm == "none" || mm == "lock_zrp" || mm == "ground_plane") << mm;
+        EXPECT_TRUE(planar["z"]);
+        EXPECT_TRUE(planar["sensor_height"]);
+        EXPECT_DOUBLE_EQ(planar["z"].as<double>(), 0.0);
+        // 出厂默认: 建图模式 == 定位模式 (两边分别配置, 值可以不同; 出厂取同一个)
+        const YAML::Node lmode = n["localization"]["planar"]["mode"];
+        ASSERT_TRUE(lmode) << "缺 localization.planar.mode";
+        EXPECT_EQ(mm, lmode.as<std::string>());
+        // 定位侧的块原样在 (它的键名本来就是对齐的目标, 一个都不该被这次改动碰到)
+        EXPECT_TRUE(n["localization"]["planar"]["z"]);
+        EXPECT_TRUE(n["localization"]["planar"]["sensor_height"]);
+    }
+}
+
 int main(int argc, char** argv) {
     testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
