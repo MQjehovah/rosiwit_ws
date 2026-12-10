@@ -54,6 +54,58 @@ bool parseFastLio2Config(const std::string& config_path, Config& out_cfg) {
         warnDeprecated("imu_init_num", "mapping.frontend.imu_calib_samples");
         warnDeprecated("wheel_min_span", "mapping.frontend.odom_vel_min_span");
         warnDeprecated("wheel_max_span", "mapping.frontend.odom_vel_max_span");
+        warnDeprecated("planar_lock_enable", "mapping.frontend.planar.mode: lock_zrp");
+        warnDeprecated("planar_lock_z", "mapping.frontend.planar.z (+ sensor_height)");
+        warnDeprecated("planar_lock_roll_pitch", "mapping.frontend.planar.mode: lock_zrp (恒锁 roll/pitch)");
+        warnDeprecated("ground_follow_z", "mapping.frontend.planar.mode: ground_plane");
+        warnDeprecated("init_z", "mapping.frontend.planar.sensor_height");
+        // 地面/姿态约束 (2026-12-10): 键名与定位的 localization.planar.* 一致, 语义见 Config::planar_mode。
+        // 只从 mapping.frontend.planar 读 (不放 global.input / 根节点); 上面的旧键不读、不回退。
+        const YAML::Node planar = (config["mapping"] && config["mapping"]["frontend"] &&
+                                   config["mapping"]["frontend"]["planar"])
+                                      ? config["mapping"]["frontend"]["planar"] : YAML::Node();
+        if (planar) {
+            if (planar["mode"]) {
+                if (!planar["mode"].IsScalar()) {
+                    std::cerr << "[FastLio2 Config] mapping.frontend.planar.mode 没有取值"
+                                 " (可选 none | lock_zrp | ground_plane)" << std::endl;
+                    return false;
+                }
+                out_cfg.planar_mode = planar["mode"].as<std::string>();
+            }
+            // 数值键写坏了 (nan / inf / 文字 / 空) 要指明是哪个键: 这个值每帧直接写进状态, 不能静默失败。
+            auto readDouble = [&](const char* key, double& out) -> bool {
+                if (!planar[key]) return true;
+                try {
+                    out = planar[key].as<double>();
+                } catch (const std::exception& e) {
+                    std::cerr << "[FastLio2 Config] mapping.frontend.planar." << key << " 不是数字 ('"
+                              << (planar[key].IsScalar() ? planar[key].Scalar() : std::string("<空>"))
+                              << "'): " << e.what() << std::endl;
+                    return false;
+                }
+                return true;
+            };
+            if (!readDouble("z", out_cfg.planar_z) ||
+                !readDouble("sensor_height", out_cfg.planar_sensor_height))
+                return false;
+        }
+        // 枚举外的值报错, 不静默当成 none: 否则现场以为锁了地面, 实际没锁 (定位侧的 mount_lock / scan_plane
+        // 是另一套机制, 建图不支持)。
+        if (out_cfg.planar_mode != "none" && out_cfg.planar_mode != "lock_zrp" &&
+            out_cfg.planar_mode != "ground_plane") {
+            std::cerr << "[FastLio2 Config] mapping.frontend.planar.mode '" << out_cfg.planar_mode
+                      << "' 不认识 (可选 none | lock_zrp | ground_plane)" << std::endl;
+            return false;
+        }
+        // lock_zrp 必须有正的离地高度: 否则 IMU body 被锁在 z<=0, 地面建在 "-安装高度", 与定位的 lock_zrp
+        // (车体在安装高度) 差一个安装高度。
+        if (out_cfg.planar_mode == "lock_zrp" && !(planarBodyZ(out_cfg) > 0.0)) {
+            std::cerr << "[FastLio2 Config] mapping.frontend.planar.mode=lock_zrp 要求 z + sensor_height > 0"
+                         " (传感器离地高度: 实机由 ROS 层按 TF 注入, 没有 TF 时在配置里给)"
+                      << std::endl;
+            return false;
+        }
 
         out_cfg.lidar_filter_num = get_input("lidar_filter_num","lidar_filter_num").as<int>(out_cfg.lidar_filter_num);
         out_cfg.lidar_min_range  = get_input("lidar_min_range","lidar_min_range").as<double>(out_cfg.lidar_min_range);
@@ -101,8 +153,6 @@ bool parseFastLio2Config(const std::string& config_path, Config& out_cfg) {
             out_cfg.wheel_min_speed = get("wheel_min_speed").as<double>(out_cfg.wheel_min_speed);
             out_cfg.scale_lidar_noise_by_residuals =
                 get("scale_lidar_noise_by_residuals").as<bool>(out_cfg.scale_lidar_noise_by_residuals);
-            out_cfg.ground_follow_z =
-                get_input("ground_follow_z", "ground_follow_z").as<bool>(out_cfg.ground_follow_z);
             // ground_anchor_dt / ground_drift_max / ground_tilt_only 已删除 (2026-12-07, 旧的"锚定平面 +
             // 门控"实现); 配置里残留时静默忽略. ground_vz_sigma 保留键名, 语义改为沿地面法向的速度噪声.
             out_cfg.ground_vz_sigma =
@@ -113,15 +163,6 @@ bool parseFastLio2Config(const std::string& config_path, Config& out_cfg) {
                 get("ground_max_range").as<double>(out_cfg.ground_max_range);
             out_cfg.ground_min_height =
                 get("ground_min_height").as<double>(out_cfg.ground_min_height);
-            out_cfg.planar_lock_enable =
-                get_input("planar_lock_enable", "planar_lock_enable")
-                    .as<bool>(out_cfg.planar_lock_enable);
-            out_cfg.planar_lock_z =
-                get_input("planar_lock_z", "planar_lock_z")
-                    .as<double>(out_cfg.planar_lock_z);
-            out_cfg.planar_lock_roll_pitch =
-                get_input("planar_lock_roll_pitch", "planar_lock_roll_pitch")
-                    .as<bool>(out_cfg.planar_lock_roll_pitch);
             out_cfg.flat_z_max =
                 get_input("flat_z_max", "flat_z_max").as<double>(out_cfg.flat_z_max);
             out_cfg.accel_bias_max =
@@ -170,7 +211,6 @@ bool parseFastLio2Config(const std::string& config_path, Config& out_cfg) {
     out_cfg.degenerate_eigen_ratio =
         get("degenerate_eigen_ratio").as<double>(out_cfg.degenerate_eigen_ratio);
         out_cfg.gravity_align    = get("gravity_align").as<bool>(out_cfg.gravity_align);
-        out_cfg.init_z           = get("init_z").as<double>(out_cfg.init_z);
         out_cfg.undistort_enable = get("undistort_enable").as<bool>(out_cfg.undistort_enable);
         out_cfg.esti_il          = get_ext("estimate_imu_lidar_extrinsic").as<bool>(out_cfg.esti_il);
 

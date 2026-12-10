@@ -22,6 +22,9 @@ bool FastLio2Frontend::init(const std::string& config_path) {
     if (!parseFastLio2Config(config_path, m_config)) {
         return false;
     }
+    // 回显地面/姿态约束的配置 (键名与定位的 localization.planar.* 一致); sensor_height 实机由 ROS 层按 TF 注入。
+    std::cout << "[FLIO2] planar mode=" << m_config.planar_mode << " z=" << m_config.planar_z
+              << " sensor_height=" << m_config.planar_sensor_height << std::endl;
 
     m_kf = std::make_shared<IESKF>();
     m_kf->setMaxIter(static_cast<size_t>(m_config.ieskf_max_iter));

@@ -14,6 +14,7 @@
 #include <string>
 
 #include "algorithms/fast_lio2/map_builder/commons.h"
+#include "slam_core/slam_factory.h"
 
 namespace {
 
@@ -166,9 +167,204 @@ TEST(MappingFrontendConfig, NoWarningWithoutLegacyNames) {
     Config cfg;
     testing::internal::CaptureStderr();
     ASSERT_TRUE(parseFastLio2Config(writeTempYaml("fl2_new_names_clean.yaml",
-        "mapping:\n  frontend:\n    imu_calib_samples: 77\n    odom_vel_min_span: 0.12\n"), cfg));
+        "mapping:\n  frontend:\n    imu_calib_samples: 77\n    odom_vel_min_span: 0.12\n"
+        "    planar:\n      mode: lock_zrp\n      z: 0.0\n      sensor_height: 1.044\n"), cfg));
     const std::string err = testing::internal::GetCapturedStderr();
     EXPECT_EQ(err.find("已废弃"), std::string::npos) << err;
+    EXPECT_EQ(err.find("WARN"), std::string::npos) << err;
+}
+
+// ---- 地面/姿态约束 mapping.frontend.planar.{mode, z, sensor_height} (2026-12-10) ----
+// 键名与定位的 localization.planar.* 一致 (两边分别配置, 定位侧不动); 取代旧的 planar_lock_enable /
+// planar_lock_z / planar_lock_roll_pitch / ground_follow_z / init_z 五个键.
+//   lock_zrp:     每帧 z := planar.z + planar.sensor_height, v.z = 0, roll/pitch 锁到首帧平地姿态 (保留 yaw)
+//   ground_plane: 跟地面走 (n·v = 0 软量测), 保留坡度, 不锁高度
+//   none:         不约束
+TEST(MappingFrontendConfig, PlanarDefaultsWhenAbsent) {
+    Config cfg;
+    ASSERT_TRUE(parseFastLio2Config(writeTempYaml("fl2_planar_absent.yaml",
+        "mapping:\n  frontend:\n    gravity_align: true\n"), cfg));
+    EXPECT_EQ(cfg.planar_mode, "none");
+    EXPECT_DOUBLE_EQ(cfg.planar_z, 0.0);
+    EXPECT_DOUBLE_EQ(cfg.planar_sensor_height, 0.0);
+    EXPECT_DOUBLE_EQ(planarBodyZ(cfg), 0.0);
+}
+
+TEST(MappingFrontendConfig, PlanarBlockIsRead) {
+    Config cfg;
+    ASSERT_TRUE(parseFastLio2Config(writeTempYaml("fl2_planar.yaml",
+        "mapping:\n  frontend:\n    planar:\n      mode: lock_zrp\n      z: 0.0\n      sensor_height: 1.044\n"), cfg));
+    EXPECT_EQ(cfg.planar_mode, "lock_zrp");
+    EXPECT_DOUBLE_EQ(cfg.planar_z, 0.0);
+    EXPECT_DOUBLE_EQ(cfg.planar_sensor_height, 1.044);
+    EXPECT_DOUBLE_EQ(planarBodyZ(cfg), 1.044);
+}
+
+TEST(MappingFrontendConfig, PlanarGroundPlaneModeIsRead) {
+    Config cfg;
+    ASSERT_TRUE(parseFastLio2Config(writeTempYaml("fl2_planar_gp.yaml",
+        "mapping:\n  frontend:\n    planar:\n      mode: ground_plane\n      z: 0.2\n      sensor_height: 1\n"), cfg));
+    EXPECT_EQ(cfg.planar_mode, "ground_plane");
+    EXPECT_DOUBLE_EQ(cfg.planar_z, 0.2);
+    EXPECT_DOUBLE_EQ(cfg.planar_sensor_height, 1.0);
+    EXPECT_DOUBLE_EQ(planarBodyZ(cfg), 1.2);
+}
+
+// 旧键在三个旧位置 (根节点 / global.input / mapping.frontend) 都不读: 不做新旧位置回退.
+TEST(MappingFrontendConfig, LegacyPlanarKeysAreNotRead) {
+    Config cfg;
+    testing::internal::CaptureStderr();   // 旧键会告警 (见 LegacyPlanarKeysWarnWithReplacement), 这里不关心
+    const bool ok = parseFastLio2Config(writeTempYaml("fl2_planar_legacy.yaml",
+        "planar_lock_enable: true\nplanar_lock_z: 3.0\ninit_z: 3.0\n"
+        "global:\n  input:\n    planar_lock_enable: true\n    planar_lock_z: 2.0\n    init_z: 2.0\n"
+        "    ground_follow_z: true\n"
+        "mapping:\n  frontend:\n    planar_lock_enable: true\n    planar_lock_z: 1.5\n"
+        "    planar_lock_roll_pitch: true\n    ground_follow_z: true\n    init_z: 1.0\n"), cfg);
+    testing::internal::GetCapturedStderr();
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(cfg.planar_mode, "none");
+    EXPECT_DOUBLE_EQ(cfg.planar_z, 0.0);
+    EXPECT_DOUBLE_EQ(cfg.planar_sensor_height, 0.0);
+}
+
+// 新块只从 mapping.frontend.planar 读: 放到 global.input.planar 下不算.
+TEST(MappingFrontendConfig, PlanarBlockIsNotReadFromGlobalInput) {
+    Config cfg;
+    ASSERT_TRUE(parseFastLio2Config(writeTempYaml("fl2_planar_gin.yaml",
+        "global:\n  input:\n    planar:\n      mode: lock_zrp\n      sensor_height: 1.0\n"), cfg));
+    EXPECT_EQ(cfg.planar_mode, "none");
+    EXPECT_DOUBLE_EQ(cfg.planar_sensor_height, 0.0);
+}
+
+// 枚举外 (含定位侧才有、建图不支持的 mount_lock / scan_plane, 以及拼错 / 空值) 一律解析报错,
+// 不静默当成 none. 否则现场以为锁了地面, 实际没锁.
+TEST(MappingFrontendConfig, UnknownPlanarModeFailsToParse) {
+    for (const char* bad : {"mount_lock", "scan_plane", "lock", "Lock_Zrp", "''"}) {
+        Config cfg;
+        EXPECT_FALSE(parseFastLio2Config(writeTempYaml("fl2_planar_bad.yaml",
+            std::string("mapping:\n  frontend:\n    planar:\n      mode: ") + bad + "\n"
+                        "      sensor_height: 1.044\n"), cfg)) << bad;
+    }
+    Config fresh;
+    EXPECT_FALSE(parseFastLio2Config(writeTempYaml("fl2_planar_noval.yaml",
+        "mapping:\n  frontend:\n    planar:\n      mode:\n"), fresh));
+    // 报错信息里带上不认识的值
+    Config cfg;
+    testing::internal::CaptureStderr();
+    EXPECT_FALSE(parseFastLio2Config(writeTempYaml("fl2_planar_bad2.yaml",
+        "mapping:\n  frontend:\n    planar:\n      mode: mount_lock\n"), cfg));
+    const std::string err = testing::internal::GetCapturedStderr();
+    EXPECT_NE(err.find("mount_lock"), std::string::npos) << err;
+    EXPECT_NE(err.find("mapping.frontend.planar.mode"), std::string::npos) << err;
+}
+
+// lock_zrp 要有正的离地高度: 否则 IMU body 被锁在 z<=0, 地面会建在 "-安装高度",
+// 与定位的 lock_zrp (车体在安装高度) 差一个安装高度.
+TEST(MappingFrontendConfig, LockZrpWithoutHeightFailsToParse) {
+    const char* head = "mapping:\n  frontend:\n    planar:\n";
+    auto parses = [&](const char* body) {
+        Config c;   // 每次都用干净的 Config: 解析器以传入值的现有内容为默认, 复用会串
+        return parseFastLio2Config(writeTempYaml("fl2_lock.yaml", std::string(head) + body), c);
+    };
+    EXPECT_FALSE(parses("      mode: lock_zrp\n"));
+    EXPECT_FALSE(parses("      mode: lock_zrp\n      z: 0.0\n      sensor_height: 0.0\n"));
+    EXPECT_FALSE(parses("      mode: lock_zrp\n      z: -2.0\n      sensor_height: 1.044\n"));
+    // 只要 z + sensor_height > 0 就行 (两项都给, 或只给其中一项)
+    EXPECT_TRUE(parses("      mode: lock_zrp\n      z: 0.0\n      sensor_height: 1.044\n"));
+    EXPECT_TRUE(parses("      mode: lock_zrp\n      z: 1.2\n"));
+    // ground_plane / none 不要求高度
+    EXPECT_TRUE(parses("      mode: ground_plane\n"));
+    EXPECT_TRUE(parses("      mode: none\n"));
+    // 报错信息里说明缺的是什么
+    Config fresh;
+    testing::internal::CaptureStderr();
+    EXPECT_FALSE(parseFastLio2Config(writeTempYaml("fl2_lock_noheight2.yaml",
+        std::string(head) + "      mode: lock_zrp\n"), fresh));
+    const std::string err = testing::internal::GetCapturedStderr();
+    EXPECT_NE(err.find("lock_zrp"), std::string::npos) << err;
+    EXPECT_NE(err.find("sensor_height"), std::string::npos) << err;
+}
+
+// z / sensor_height 不是数字 (nan / inf / 文字 / 空): 这个值每帧直接写进状态, 坏值会把整个状态带坏
+// -> 解析报错, 且信息里指明是哪个键 (不静默失败).
+TEST(MappingFrontendConfig, NonNumericPlanarValuesFailToParse) {
+    for (const char* mode : {"none", "lock_zrp", "ground_plane"}) {
+        for (int bad = 0; bad < 2; ++bad) {          // 0 = z 坏, 1 = sensor_height 坏
+            for (const char* val : {"nan", "inf", "-inf", "abc", "''"}) {
+                const std::string z = (bad == 0) ? val : "0.0";
+                const std::string h = (bad == 1) ? val : "1.0";
+                Config cfg;
+                EXPECT_FALSE(parseFastLio2Config(writeTempYaml("fl2_planar_badnum.yaml",
+                    std::string("mapping:\n  frontend:\n    planar:\n      mode: ") + mode +
+                    "\n      z: " + z + "\n      sensor_height: " + h + "\n"), cfg))
+                    << mode << " z=" << z << " sensor_height=" << h;
+            }
+        }
+    }
+    for (const char* key : {"z", "sensor_height"}) {
+        Config cfg;
+        testing::internal::CaptureStderr();
+        EXPECT_FALSE(parseFastLio2Config(writeTempYaml("fl2_planar_badnum2.yaml",
+            std::string("mapping:\n  frontend:\n    planar:\n      ") + key + ": abc\n"), cfg)) << key;
+        const std::string err = testing::internal::GetCapturedStderr();
+        EXPECT_NE(err.find(std::string("mapping.frontend.planar.") + key), std::string::npos)
+            << key << "\n" << err;
+    }
+}
+
+// 旧键残留 (现场配置里可能还有): 不报错, 但告警里给出新键名.
+TEST(MappingFrontendConfig, LegacyPlanarKeysWarnWithReplacement) {
+    Config cfg;
+    testing::internal::CaptureStderr();
+    ASSERT_TRUE(parseFastLio2Config(writeTempYaml("fl2_planar_warn.yaml",
+        "init_z: 1.0\nmapping:\n  frontend:\n    planar_lock_enable: true\n    planar_lock_z: 1.5\n"
+        "    planar_lock_roll_pitch: true\n    ground_follow_z: false\n"), cfg));
+    const std::string err = testing::internal::GetCapturedStderr();
+    for (const char* old : {"planar_lock_enable", "planar_lock_z", "planar_lock_roll_pitch",
+                            "ground_follow_z", "init_z"}) {
+        EXPECT_NE(err.find(old), std::string::npos) << old << "\n" << err;
+    }
+    EXPECT_NE(err.find("mapping.frontend.planar.mode"), std::string::npos) << err;
+    EXPECT_NE(err.find("mapping.frontend.planar.z"), std::string::npos) << err;
+    EXPECT_NE(err.find("mapping.frontend.planar.sensor_height"), std::string::npos) << err;
+    // 告警归告警, 旧键的值不进配置
+    EXPECT_EQ(cfg.planar_mode, "none");
+    EXPECT_DOUBLE_EQ(cfg.planar_sensor_height, 0.0);
+}
+
+// 建图前端 (fast_lio2) 的 init 跟着解析结果走: lock_zrp 可用, 枚举外 / 没有高度时启动失败.
+TEST(MappingFrontendConfig, FastLio2FrontendInitFollowsPlanarConfig) {
+    const char* head = "mapping:\n  frontend:\n    planar:\n";
+    {
+        auto fe = rosiwit_slam::SlamFactory::createFrontend("fast_lio2_frontend");
+        ASSERT_TRUE(fe);
+        EXPECT_TRUE(fe->init(writeTempYaml("fl2_fe_lock.yaml",
+            std::string(head) + "      mode: lock_zrp\n      z: 0.0\n      sensor_height: 1.044\n")));
+    }
+    {
+        auto fe = rosiwit_slam::SlamFactory::createFrontend("fast_lio2_frontend");
+        ASSERT_TRUE(fe);
+        EXPECT_FALSE(fe->init(writeTempYaml("fl2_fe_bad.yaml", std::string(head) + "      mode: mount_lock\n")));
+    }
+    {
+        auto fe = rosiwit_slam::SlamFactory::createFrontend("fast_lio2_frontend");
+        ASSERT_TRUE(fe);
+        EXPECT_FALSE(fe->init(writeTempYaml("fl2_fe_noheight.yaml", std::string(head) + "      mode: lock_zrp\n")));
+    }
+}
+
+// point_lio 与 fast_lio2 共用解析器但不施加这些约束: mode 不是 none 时 init 失败, 不静默忽略.
+TEST(MappingFrontendConfig, PointLioRejectsNonNonePlanarMode) {
+    const char* head = "mapping:\n  frontend:\n    planar:\n";
+    for (const char* mode : {"lock_zrp", "ground_plane"}) {
+        auto fe = rosiwit_slam::SlamFactory::createFrontend("point_lio_frontend");
+        ASSERT_TRUE(fe);
+        EXPECT_FALSE(fe->init(writeTempYaml("fl2_pointlio_lock.yaml",
+            std::string(head) + "      mode: " + mode + "\n      sensor_height: 1.0\n"))) << mode;
+    }
+    auto fe = rosiwit_slam::SlamFactory::createFrontend("point_lio_frontend");
+    ASSERT_TRUE(fe);
+    EXPECT_TRUE(fe->init(writeTempYaml("fl2_pointlio_none.yaml", std::string(head) + "      mode: none\n")));
 }
 
 // 旧配置位置 (global.input.odom_mode) 仍兼容.

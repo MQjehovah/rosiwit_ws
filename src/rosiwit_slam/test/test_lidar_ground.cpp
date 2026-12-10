@@ -3,12 +3,18 @@
 // 地面量测在建图前端里的接线 (docs/superpowers/specs/2026-12-06-wheel-odometry-mapping-design.md D7):
 //   传感器沿地面平行移动: n·v = 0 (n = 地面法向, 世界系). 平地即 v.z ≈ 0, 坡道自动是 v*tan(坡度);
 //   与位姿、与地图都无关, 没有会积累的参考量.
+//
+// 地面/姿态约束的三个模式 mapping.frontend.planar.mode (2026-12-10-config-naming-align-design.md):
+//   none         不约束
+//   lock_zrp     每帧 z := planar.z + planar.sensor_height, v.z = 0, roll/pitch 锁到首帧平地姿态
+//   ground_plane 即上面的地面量测
 #include <gtest/gtest.h>
 
 #include <cmath>
 #include <memory>
 
 #include "algorithms/fast_lio2/map_builder/ieskf.h"
+#include "algorithms/fast_lio2/map_builder/imu_processor.h"
 #include "algorithms/fast_lio2/map_builder/lidar_processor.h"
 
 namespace {
@@ -22,7 +28,9 @@ struct GroundScene {
 
     // 地图: x=5 处一面墙 (法向 x, 对速度没有任何信息). 扫描: 同一面墙 + 脚下一张地面 z = -1.1 + slope*y.
     // 入图距离限 0.5 m: 扫描点不进地图, 地图始终是初始的墙.
-    void setup(bool ground_on, double slope) {
+    // planar_mode 不传时按旧开关的语义从 ground_on 推 (true -> ground_plane, false -> none).
+    void setup(bool ground_on, double slope, const char* planar_mode = nullptr, double sensor_height = 0.0,
+               double planar_z = 0.0) {
         cfg = Config();
         cfg.scan_resolution = 0.0;
         cfg.enable_genz_weight = true;
@@ -30,7 +38,9 @@ struct GroundScene {
         cfg.map_resolution = 0.3;
         cfg.min_effective_points = 1;
         cfg.map_insert_max_range = 0.5;
-        cfg.ground_follow_z = ground_on;
+        cfg.planar_mode = planar_mode ? planar_mode : (ground_on ? "ground_plane" : "none");
+        cfg.planar_sensor_height = sensor_height;
+        cfg.planar_z = planar_z;
         kf = std::make_shared<IESKF>();
         kf->P().setIdentity();
         lp.reset(new LidarProcessor(cfg, kf));
@@ -86,8 +96,87 @@ struct GroundScene {
 // 出厂关; 配置里不写也是关 (设计文档 D7 的 A/B: 开着会把坡道深度按含姿态误差的坡度积分).
 TEST(LidarGround, DisabledByDefault) {
     Config cfg;
-    EXPECT_FALSE(cfg.ground_follow_z);
+    EXPECT_EQ(cfg.planar_mode, "none");
+    EXPECT_DOUBLE_EQ(cfg.planar_z, 0.0);
+    EXPECT_DOUBLE_EQ(cfg.planar_sensor_height, 0.0);
     EXPECT_DOUBLE_EQ(cfg.ground_vz_sigma, 0.02);
+}
+
+// ---- mapping.frontend.planar (2026-12-10): 行为与旧开关一一对应 ----
+// lock_zrp (= 旧的 planar_lock_enable + planar_lock_roll_pitch: true): 每帧把 IMU body 的世界 z 固定到
+// planar.z + planar.sensor_height, v.z 清零. 激光更新把它带偏多少都拉回来.
+TEST(LidarGround, LockZrpFixesBodyHeightEveryFrame) {
+    GroundScene fx;
+    fx.setup(false, 0.0, "lock_zrp", 1.25);
+    EXPECT_DOUBLE_EQ(fx.kf->x().t_wi.z(), 1.25);
+    fx.kf->x().t_wi.z() = 7.0;
+    fx.kf->x().v.z() = 0.3;
+    fx.run(0.2, fx.last_cloud);
+    EXPECT_DOUBLE_EQ(fx.kf->x().t_wi.z(), 1.25);
+    EXPECT_DOUBLE_EQ(fx.kf->x().v.z(), 0.0);
+}
+
+// 目标高度是两项之和: footprint 在 planar.z, 地面在 z=0.
+TEST(LidarGround, LockZrpLocksToZPlusSensorHeight) {
+    GroundScene fx;
+    fx.setup(false, 0.0, "lock_zrp", 1.0, 0.5);
+    EXPECT_DOUBLE_EQ(fx.kf->x().t_wi.z(), 1.5);
+}
+
+// lock_zrp 不做地面估计: ground_plane 的量测不施加.
+TEST(LidarGround, LockZrpDoesNotApplyGroundMeasurement) {
+    GroundScene fx;
+    fx.setup(false, 0.0, "lock_zrp", 1.25);
+    EXPECT_FALSE(fx.lp->groundValid());
+}
+
+// none: 高度和竖直速度都留给估计器, 也不做地面估计.
+TEST(LidarGround, NoneLeavesBodyHeightToTheEstimator) {
+    GroundScene fx;
+    fx.setup(false, 0.0, "none", 1.25);
+    EXPECT_FALSE(fx.lp->groundValid());
+    fx.kf->x().t_wi.z() = 7.0;
+    fx.kf->x().v.z() = 0.3;
+    fx.run(0.2, fx.last_cloud);
+    EXPECT_NE(fx.kf->x().t_wi.z(), 1.25);
+    EXPECT_NEAR(fx.kf->x().t_wi.z(), 7.0, 1e-6);
+    EXPECT_DOUBLE_EQ(fx.kf->x().v.z(), 0.3);
+}
+
+// 初始化 (所有模式): IMU body 的初始世界 z = planar.z + planar.sensor_height (取代旧键 init_z).
+TEST(LidarGround, InitSetsBodyHeightToPlanarZPlusSensorHeight) {
+    for (const char* mode : {"none", "lock_zrp", "ground_plane"}) {
+        Config cfg;
+        cfg.planar_mode = mode;
+        cfg.planar_z = 0.5;
+        cfg.planar_sensor_height = 1.0;
+        auto kf = std::make_shared<IESKF>();
+        IMUProcessor imu(cfg, kf);
+        SyncPackage pkg;
+        for (int i = 0; i < cfg.imu_calib_samples + 5; ++i) {
+            IMUData d;
+            d.acc = V3D(0.0, 0.0, -9.81);
+            d.gyro = V3D::Zero();
+            d.time = 0.005 * i;
+            pkg.imus.push_back(d);
+        }
+        ASSERT_TRUE(imu.initialize(pkg)) << mode;
+        EXPECT_DOUBLE_EQ(kf->x().t_wi.z(), 1.5) << mode;
+    }
+    // 配置里什么都没写: 从 z=0 起算 (与旧行为一致)
+    Config cfg;
+    auto kf = std::make_shared<IESKF>();
+    IMUProcessor imu(cfg, kf);
+    SyncPackage pkg;
+    for (int i = 0; i < cfg.imu_calib_samples + 5; ++i) {
+        IMUData d;
+        d.acc = V3D(0.0, 0.0, -9.81);
+        d.gyro = V3D::Zero();
+        d.time = 0.005 * i;
+        pkg.imus.push_back(d);
+    }
+    ASSERT_TRUE(imu.initialize(pkg));
+    EXPECT_DOUBLE_EQ(kf->x().t_wi.z(), 0.0);
 }
 
 // 平地, 车带着 0.2 m/s 的竖直速度误差 (正是 z 漂移的驱动: 竖直速度的持续偏差): 约束把它往 0 拉,

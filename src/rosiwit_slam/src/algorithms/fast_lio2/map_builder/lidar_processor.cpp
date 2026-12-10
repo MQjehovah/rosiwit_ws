@@ -160,7 +160,7 @@ void LidarProcessor::applyGround(const CloudType::Ptr &cloud)
     m_ground_valid = true;
     m_ground_normal = m_ground_result.normal_w;
     // 运动学约束: 传感器沿地面平行移动, n·v = 0. 平地即 v.z ≈ 0, 坡道自动是 v·tan(坡度); 与位姿平移、与地图
-    // 都无关, 没有会积累的参考量. 开/关的实测代价见 Config::ground_follow_z (出厂关).
+    // 都无关, 没有会积累的参考量. 开/关的实测代价见 Config::planar_mode 上方的记录.
     // (试过"地面高度参考 + 沿坡度积分"的 z 量测: 参考一圈下来积累 0.28 m 误差, 持续残差通过 P 的交叉项
     //  给速度注入偏差, none 模式直接卡住 —— 2026-12-07 实测, 已放弃.)
     m_kf->updateFloorVelocity(m_ground_normal, m_config.ground_vz_sigma);
@@ -513,21 +513,23 @@ void LidarProcessor::process(SyncPackage &package)
     // 有了它, 平地 v.z≈0, 坡道 v.z≈speed*sin(pitch), 坡度仍然保留.
     // 地面 3-DoF 量测: roll/pitch 由地面法向约束, z 由地面高度约束.
     // 不再直接写状态, 也不再积分 vz; 地面丢失时只用很松的 z 先验兜底.
-    // [开关] 平面约束: 锁 z + roll/pitch, 保留 yaw. 首帧姿态作为平地参考,
-    // 之后每帧把 z 固定到 planar_lock_z (<=0 用 init_z). 平地假设, 坡道会压平.
-    if (m_config.planar_lock_enable) {
+    // 地面/姿态约束 mapping.frontend.planar.mode (2026-12-10; 键名与定位的 localization.planar.* 一致):
+    //   lock_zrp:     锁 z + roll/pitch, 保留 yaw。首帧姿态作为平地参考, 之后每帧把 IMU body 的世界 z
+    //                 固定到 planar.z + planar.sensor_height (footprint 在 planar.z, 地面在 z=0)。
+    //                 平地假设, 坡道会压平。
+    //   ground_plane: 见下面的地面量测 (n·v = 0)。
+    //   none:         两者都不做。
+    if (m_config.planar_mode == "lock_zrp") {
         if (!m_planar_r_valid) {
             m_planar_r_flat = m_kf->x().r_wi;
             m_planar_r_valid = true;
         }
-        const double zref = (m_config.planar_lock_z > 0.0)
-                                ? m_config.planar_lock_z : m_config.init_z;
-        m_kf->updatePlanar(zref, m_planar_r_flat, m_config.planar_lock_roll_pitch);
+        m_kf->updatePlanar(planarBodyZ(m_config), m_planar_r_flat, /*lock_roll_pitch=*/true);
     }
 
     // 地面量测 (设计文档 D7): 激光更新、轮速之后, 入图之前 —— 与轮速量测同一个位置, 入图的点用的是
     // 施加过全部量测的位姿.
-    if (m_config.ground_follow_z)
+    if (m_config.planar_mode == "ground_plane")
         applyGround(package.cloud);
 
     // [新增] 平地 z 安全边界: 现场基本平地, |z| 超过 flat_z_max 直接拉回并清零 v.z.

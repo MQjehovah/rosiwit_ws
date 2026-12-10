@@ -81,7 +81,6 @@ struct Config
     double degenerate_ratio = 0.0;             // 0=不用占比判据
     double degenerate_gain = 0.0;              // 0=关闭降权 (只保留检测/日志)
     bool gravity_align = true;
-    double init_z = 0.0;  // IMU body 世界 z 初值; 设成 IMU 离地高度使 footprint z=0
     bool undistort_enable = true;
     bool esti_il = false;
     // 建图链路的轮速用法 (mapping.odom_mode): none | fuse | factor. gate 已删除 -> none.
@@ -101,24 +100,34 @@ struct Config
     // ---- 激光量测噪声按后验方差因子定标 (IESKF::setScaleLidarNoiseByResiduals) ----
     bool scale_lidar_noise_by_residuals = true;
 
-    // ---- 地面量测 (GroundEstimator + LidarProcessor::applyGround, 设计文档 D7) ----
+    // ---- 地面量测 (GroundEstimator + LidarProcessor::applyGround, 设计文档 D7): planar.mode = ground_plane 时施加 ----
     // 用本帧扫描估计脚下地面 (法向 + 离地高度), 施加运动学约束"传感器沿地面平行移动" n·v = 0:
     // 平地即 v.z ≈ 0, 坡道自动是 v·tan(坡度). 与位姿、与地图都无关, 没有会积累的参考量.
-    // 出厂 false (2026-12-07 同一二进制 A/B): 稠密扫描下激光自己的 z 已经对 (那个 0.37 m 是真坡道),
-    // 开着后坡道上的 z 变成"坡度 x 路程"的积分, 坡度里 0.3~0.5° 的姿态误差在 38 m 坡道上就是 0.2~0.3 m
-    // (fuse 坡道深度 0.375 -> 0.64 m); 稀疏扫描下 z 的漂移来自姿态误差 (1~3°), 开关两种都是 +2.1 m.
-    bool ground_follow_z = false;
+    // 旧开关 ground_follow_z 出厂 false 的实测记录 (2026-12-07 同一二进制 A/B): 稠密扫描下激光自己的 z
+    // 已经对 (那个 0.37 m 是真坡道), 开着后坡道上的 z 变成"坡度 x 路程"的积分, 坡度里 0.3~0.5° 的姿态误差
+    // 在 38 m 坡道上就是 0.2~0.3 m (fuse 坡道深度 0.375 -> 0.64 m); 稀疏扫描下 z 的漂移来自姿态误差 (1~3°),
+    // 开关两种都是 +2.1 m.
     double ground_vz_sigma = 0.02;   // 沿地面法向的速度量测噪声 (m/s): 法向 0.3~1° 的误差 x 车速
     double ground_min_range = 1.2;   // 参与地面拟合的最近距离 (m): 要超过车体自身在扫描里的范围
     double ground_max_range = 12.0;  // 最远距离 (m): 更远的地面点入射角小、入图位姿误差大
     double ground_min_height = 0.3;  // 传感器离地至少这么高 (m): 更近的"平面"是车体自身, 不是地面
-    // [开关] 平面约束 (锁 z + roll/pitch): 调用 IESKF::updatePlanar,
-    // z 固定到 planar_lock_z (<=0 时用 init_z), roll/pitch 对齐到首帧平地姿态,
-    // 保留 yaw. 默认 false; 平地/无坡度场景用.
-    bool planar_lock_enable = false;
-    double planar_lock_z = 0.0;
-    // true = 同时锁 roll/pitch (移动底盘); false = 只锁 z (保留坡道姿态)
-    bool planar_lock_roll_pitch = true;
+    // ---- 地面/姿态约束 (2026-12-10): mapping.frontend.planar.{mode, z, sensor_height} ----
+    // 键名与定位的 localization.planar.* 一致, 便于对照; 两边分别配置 (同一个意思, 值可以不同)。
+    // 取代旧的 planar_lock_enable / planar_lock_z / planar_lock_roll_pitch / ground_follow_z / init_z。
+    //   "none":         不约束。手持建图用这个 (设备会俯仰、离地高度会变), 保存地图时由后端的
+    //                   map_manager.ground_posegraph_enable 把地面锁到 z=0。
+    //   "lock_zrp":     每帧把 IMU body 的世界 z 固定到 z + sensor_height、v.z 清零, roll/pitch 锁到首帧
+    //                   平地姿态 (保留 yaw)。平地假设, 坡道会被压平。要求 z + sensor_height > 0。
+    //   "ground_plane": 跟地面走 —— 估计脚下地面法向, 约束"沿地面平行移动" n·v = 0 (软量测, 见上面的
+    //                   地面量测); 保留坡度, 不锁高度。
+    // 枚举外的值 (含定位侧的 mount_lock / scan_plane) 解析报错, 建图前端 init 失败。
+    std::string planar_mode = "none";
+    // footprint 相对脚下地面的目标高度 (m)。约定地面在 z = 0、footprint 坐标系, 一般保持 0。
+    double planar_z = 0.0;
+    // IMU body (状态原点) 的离地高度 (m) = TF base_footprint <- 传感器的平移 z, 随机型变, 不能写成常量:
+    // 实机由 ROS 层按 TF 推导后写进配置 (优先于 yaml 里的值), 只有在没有 TF 时 (离线回放) 才用配置值。
+    // IMU body 的初始世界 z = z + sensor_height (planarBodyZ), 所有模式都一样。
+    double planar_sensor_height = 0.0;
     double flat_z_max = 0.0;   // [安全开关] |z| 硬钳位上限 (m), 0=关
     // 加计零偏限幅 (m/s^2). MEMS 实测零偏在 0.02~0.1 量级; 放到 1.0 会让它变成
     // 误差吸收器 (实测 450-550s |ba| 顶到 1.0, 同时速度虚报 1.5~1.9 m/s).
@@ -182,6 +191,10 @@ struct Config
     int carve_free_thresh = 3;    // 同一体素被"看到空"的次数阈值
     int carve_stride = 10;        // 射线行进时的扫描点抽样步长
 };
+
+/// IMU body 的世界 z 应有的高度 (m): footprint 在 planar.z, 地面在 z = 0 (见 Config::planar_mode)。
+/// 初始化和 lock_zrp 的逐帧约束都用它。
+inline double planarBodyZ(const Config& c) { return c.planar_z + c.planar_sensor_height; }
 
 /// 从 YAML 配置文件中解析 FastLIO2 公共配置字段。
 /// 返回 true 表示成功; false 表示解析失败。

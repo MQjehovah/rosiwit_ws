@@ -23,6 +23,13 @@ bool PointLioFrontend::init(const std::string& config_path) {
     if (!::parseFastLio2Config(config_path, m_config)) {
         return false;
     }
+    // 与 fast_lio2 共用解析器, 但不施加地面/姿态约束: mode 不是 none 时报错, 不静默忽略
+    // (否则现场以为锁了地面, 实际没锁)。
+    if (m_config.planar_mode != "none") {
+        std::cerr << "[PointLioFrontend] 不支持地面/姿态约束: mapping.frontend.planar.mode='"
+                  << m_config.planar_mode << "' (point_lio 只支持 none)" << std::endl;
+        return false;
+    }
 
     m_map_resolution = m_config.map_resolution;
     m_scan_resolution = m_config.scan_resolution;

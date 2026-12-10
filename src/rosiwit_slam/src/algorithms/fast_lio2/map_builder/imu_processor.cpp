@@ -104,8 +104,9 @@ bool IMUProcessor::initialize(SyncPackage &package)
     m_kf->x().r_il = m_config.r_il;
     m_kf->x().t_il = m_config.t_il;
     m_kf->x().bg = gyro_mean;
-    // 世界 z 原点对齐地面: IMU body 初始 z = IMU 离地高度.
-    m_kf->x().t_wi.z() = m_config.init_z;
+    // 世界 z 原点对齐地面 (约定地面在 z=0、footprint 坐标系): IMU body 初始 z = planar.z + planar.sensor_height,
+    // 所有模式都一样 (取代旧键 init_z)。没有高度信息时两项都是 0, 从 z=0 起算。
+    m_kf->x().t_wi.z() = planarBodyZ(m_config);
     if (m_config.gravity_align)
     {
         m_kf->x().r_wi = (Eigen::Quaterniond::FromTwoVectors((-acc_mean).normalized(), V3D(0.0, 0.0, -1.0)).matrix());
