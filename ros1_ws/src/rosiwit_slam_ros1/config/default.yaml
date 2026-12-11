@@ -295,6 +295,22 @@ mapping:
       y_max: 0.55 # 车体右缘(m)
       z_min: 0.05 # 车体底部(m)
       z_max: 1.40 # 车体顶部(m)
+  # ---- FASTER-LIO 前端 (Phase 2 备选; Phase 1 不切 modules.frontend) ----
+  # 只有 modules.frontend: "faster_lio_frontend" 时才读本块。这里只放上游特有调参:
+  # 外参/IMU 尺度/噪声仍取 global.extrinsics.* / global.input.acc_scale,gyro_scale /
+  # 上面 mapping.frontend.*, 本块不重复 extrinsic_T/R (重复时 global.extrinsics 优先并告警)。
+  # 需要启用时取消下面注释, 并把 global.modules.frontend 改为 "faster_lio_frontend":
+  # faster_lio:
+  #   ivox_grid_resolution: 0.5   # iVox 体素(m)
+  #   ivox_nearby_type: 18        # 0=center | 6 | 18 | 26
+  #   filter_size_surf: 0.5       # 当前帧降采样(m)
+  #   filter_size_map: 0.5        # 地图降采样(m)
+  #   max_iteration: 4            # IEKF 最大迭代
+  #   esti_plane_threshold: 0.1   # 平面拟合阈值(m)
+  #   det_range: 300.0            # 检测半径(m)
+  #   cube_side_length: 200       # 地图立方体边长(m)
+  #   keyframe_trans_thresh: 1.0  # 关键帧平移阈值(m)
+  #   keyframe_rot_thresh: 0.17   # 关键帧旋转阈值(rad)
   loop_closure:
     icp_fitness_thresh: 0.5 # 回环ICP适应度阈值 (PCL 均方误差; 实测起点回环 fitness≈0.39, 0.2 会误拒)
     icp_max_corr_dist: 2.0 # 回环ICP最大对应距离(m)
