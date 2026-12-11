@@ -272,9 +272,10 @@ cmake --build src/rosiwit_slam/build-gcc75 -j4
 ```
 
 configure 成功。`cmake --build` 在 `test_pcd_map_manager.cpp`（gtest 1.8 无
-`testing::TempDir`）处失败、退出码 2；改用 `cmake --build ... -j4 -- -k` 继续构建其余目标：
-`librosiwit_slam.a` 与 49/60 个测试可执行文件构建成功，11 个测试因下述**改动前已存在**的
-编译错误无法生成。HEAD 与基线（`8e96ccd8`）的构建错误完全一致，共 14 行：
+`testing::TempDir`）处失败、退出码 2；改用 `cmake --build ... -j4 -- -k` 继续构建其余目标。
+说明：`librosiwit_slam.a` 在 Task 3 结束时（18:42）已构建，本次 configure/build 判定其为最新
+状态、**未重新编译库**；本次实际新建 34 个测试可执行文件（15 → 49/60），其余 11 个测试因下述
+**改动前已存在**的编译错误无法生成。HEAD 与基线（`8e96ccd8`）的构建错误完全一致，共 14 行：
 
 - `test/test_pcd_map_manager.cpp:274`、`test/test_grid_map_generator.cpp:131/132`：gtest 1.8 无 `testing::TempDir`；
 - `src/algorithms/fast_lio2/map_builder/ieskf.h:3`（由多个测试目标包含）、`test/test_ieskf_planar.cpp:12`：缺 `sophus/so3.hpp`（Sophus include 是库的 PRIVATE，测试目标拿不到）；
@@ -284,11 +285,22 @@ configure 成功。`cmake --build` 在 `test_pcd_map_manager.cpp`（gtest 1.8 �
 
 ### 14.3 全量 ctest 与基线对照
 
-基线做法：从 `8e96ccd8`（vendor 之前）导出源代码，用同一 GCC 7.5 / CMake 3.16.9、同一
-外部依赖（gtest shim / fast_gicp / Sophus）配置构建，并执行同一套测试。
+基线做法：从 `8e96ccd8`（vendor 之前）导出源代码（`git archive` 解压到 `/home/jmq/fl-baseline`），
+用同一 GCC 7.5 / CMake 3.16.9、同一外部依赖配置构建，并执行同一套测试：
 
 ```bash
+# 基线 8e96ccd8
+cmake -S src/rosiwit_slam -B build -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_MODULE_PATH=/mnt/c/Users/mqjeh/AppData/Local/Temp/opencode/gtest-mod \
+  -Dfast_gicp_DIR=/mnt/c/Users/mqjeh/AppData/Local/Temp/opencode/fast_gicp-prefix/lib/cmake/fast_gicp \
+  -DSOPHUS_INCLUDE_DIR=/mnt/c/Users/mqjeh/AppData/Local/Temp/opencode/sophus-include
+cmake --build build -j4 -- -k
+cd build && ctest --output-on-failure
+# 基线 ctest 尾部：81% tests passed, 11 tests failed out of 58
+
+# HEAD 74e5b727
 cd src/rosiwit_slam/build-gcc75 && ctest --output-on-failure
+# HEAD ctest 尾部：82% tests passed, 11 tests failed out of 60
 ```
 
 | 运行 | 测试数 | 通过 | 失败 | 失败项 |
@@ -305,13 +317,15 @@ cd src/rosiwit_slam/build-gcc75 && ctest --output-on-failure
 - `test_faster_lio_core`：**2/2 通过**（0.07 s）；
 - `test_faster_lio_frontend`：**5/5 通过**（0.50 s）。
 
-其余 47 个基线测试在 HEAD 全部通过（49 = 47 + 2），无回归；本轮未见计时抖动导致的失败。
+其余 47 个基线测试在 HEAD 全部通过（49 = 47 + 2），无回归。以上为**单次运行**结果，
+未做重复运行以排除计时抖动。
 
 ### 14.4 核心无 ROS 检查
 
-设计 brief 中的原样命令（会扫到文本/配置/文档文件）有 8 处命中：`pointcloud_preprocess.h/.cc`
-共 4 处（Phase 1 不构建的 Livox/ROS 参考实现，按约定排除）、`config/livox.yaml` 注释 1 处、
-`NOTICE` 1 处、`PATCHES.md` 2 处——均不参与编译。只检查参与编译的源码/头文件并排除
+设计 brief 中的原样命令（会扫到文本/配置/文档文件）有 8 处命中：`pointcloud_preprocess.h`
+3 处（:4/:143/:157）+ `pointcloud_preprocess.cc` 2 处（:14/:45），共 5 处（Phase 1 不构建的
+Livox/ROS 参考实现，按约定排除）；`config/livox.yaml` 注释 1 处（:6）、`NOTICE` 1 处（:70）、
+`PATCHES.md` 1 处（:30）——均不参与编译，合计 8 处。只检查参与编译的源码/头文件并排除
 `pointcloud_preprocess.*`：
 
 ```bash
@@ -329,7 +343,8 @@ grep -R -n -E '#include <ros/|#include <sensor_msgs/|#include <nav_msgs/|livox_r
 
 ### 14.5 结论
 
-Phase 1 验收通过：standalone 构建产出核心库与全部可构建测试；`test_faster_lio_core` 与
-`test_faster_lio_frontend` 全绿；`SlamFactory` 创建路径由 `test_slam_factory` 覆盖并通过；
-核心无 ROS；全量测试相对基线无回归。既有 11 个失败是 GCC 7.5 / PCL 1.8 / gtest 1.8 /
-缺 Sophus 头等环境问题，均已在基线复现，不计为本次回归。
+Phase 1 验收通过：standalone 配置/构建完成，核心库就绪（Task 3 产物，最新状态），49/60 个
+测试可执行文件构建成功；`test_faster_lio_core` 与 `test_faster_lio_frontend` 全绿；
+`SlamFactory::createFrontend("faster_lio_frontend")` 由 `test_faster_lio_frontend` 的
+`Create` 用例覆盖并通过；核心无 ROS；全量测试相对基线无回归。既有 11 个失败是 GCC 7.5 /
+PCL 1.8 / gtest 1.8 / 缺 Sophus 头等环境问题，均已在基线复现，不计为本次回归。
