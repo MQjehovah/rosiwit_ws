@@ -369,6 +369,7 @@ PCL 1.8 / gtest 1.8 / 缺 Sophus 头等环境问题，均已在基线复现，�
 | ROS | ROS1 Melodic（`/opt/ros/melodic`），catkin_make |
 | 构建 | 工作区 `/home/jmq/faster-lio-phase2/ros1_ws`（worktree 的临时副本），目标 `rosiwit_slam_ros1_node` |
 | bag | `/home/jmq/remap_20261202.bag`：126 s，930 MB，1249 帧 `/vanjee_points722`（`lidar` 系，含 `timestamp` 字段，`curvature` 0.015–99.95 ms），24976 帧 `/vanjee_lidar_imu_packets`（≈198 Hz），含 `/tf`、`/tf_static` |
+| bag sha256 | `9e3a1007f774ff01b6774fdb20936a2cc04a3591357e06f03f632d30665e4fd5` |
 | 线程 | `OMP_NUM_THREADS=4`（A/B 相同） |
 
 注：构建期本机曾出现中断构建留下的 0 字节 `.o` / 生成消息头，清掉 0 字节文件、重生成
@@ -425,7 +426,7 @@ rosbag play /home/jmq/remap_20261202.bag \
 
 | 指标（同 126 s） | FASTER-LIO | fast_lio2 |
 |---|---|---|
-| `/lio_odom` 条数（高频发布） | 6726 | 6709 |
+| `/lio_odom` 原始行数 / 去重后帧数（≈5.4 行/帧） | 6726 / 1246 | 6709 / 1243 |
 | `/mapping_path` 位姿数（≈10 Hz 帧） | 1246 | 1243 |
 | `mapping.keyframes`（`/slam/debug/state`） | **56** | **56** |
 | `/global_map` 条数 / 最后一条点数 | 3 / 9877 | 3 / 10746 |
@@ -439,15 +440,39 @@ rosbag play /home/jmq/remap_20261202.bag \
 
 ### 15.5 与 fast_lio2 的轨迹/地图对照
 
-以 `mapping_path` 同一帧时间戳配对 6711 点，做 SE(3) 刚体对齐（无尺度）后：
+数据源是 `/lio_odom`（`nav_msgs/Odometry`）。该话题是**高频发布**：同一 header stamp 会重复
+输出约 5.4 行，位姿完全相同；按 header stamp 去重后 FASTER-LIO 1246 帧、fast_lio2 1243 帧，
+与 `/mapping_path` 的位姿数一一对应。最近时间戳配对（≤20 ms）得 **1243/1246 帧**
+（max Δt = 0；FL 起点早于 FL2 的 3 帧不参与），做 SE(3) 刚体对齐（无尺度）后：
 
 | 指标 | 值 |
 |---|---|
-| 平移残差 mean / median / p95 / max | **0.042 m / 0.038 m / 0.087 m / 0.157 m** |
-| 对齐后姿态残差 mean / p95 / max | 1.33° / 2.01° / 5.17° |
-| 对齐所需的**固定世界旋转** | **42.45°**（绕 x，即安装俯仰） |
+| 平移残差 mean / median / p95 / max | **0.042 m / 0.039 m / 0.087 m / 0.159 m** |
+| 对齐后姿态残差 mean / p95 / max | 1.28° / 2.19° / 5.19° |
+| 对齐所需的**固定世界旋转** | **42.44°**（绕 x，即安装俯仰） |
 | 全局图主平面法向与 +z 夹角（RANSAC 8 cm） | **42.62°**（FASTER-LIO） vs **0.89°**（fast_lio2） |
 | 输出 z 跨度 | 3.80 m vs 0.12 m |
+
+可复现命令与工具已提交在 `tools/offline_eval/`（不提交 bag）；源包
+`remap_20261202.bag` 的 sha256 为
+`9e3a1007f774ff01b6774fdb20936a2cc04a3591357e06f03f632d30665e4fd5`：
+
+```bash
+$ python2 tools/offline_eval/extract_bag.py out_fl/topics.bag out_fl/run
+odom_msgs=6726 map_msgs=3 map_points=9877 map_frame=map path_poses=1246
+$ python2 tools/offline_eval/extract_bag.py out_flio2/topics.bag out_flio2/run
+odom_msgs=6709 map_msgs=3 map_points=10746 map_frame=map path_poses=1243
+$ python2 tools/offline_eval/compare_traj.py out_fl/run_tum.txt out_flio2/run_tum.txt
+out_fl/run_tum.txt: rows=6726 unique_stamps=1246
+out_flio2/run_tum.txt: rows=6709 unique_stamps=1243
+paired unique stamps=1243/1246 (99.8%), max_dt=0.000000s
+trans residual after SE(3) alignment: mean=0.042m median=0.039m p95=0.087m max=0.159m
+constant frame rotation R: 42.44deg
+rotation residual after alignment: mean=1.28deg p95=2.19deg max=5.19deg
+```
+
+（早期记录的 “6711” 是**未去重的 `/lio_odom` 原始行**中匹配上的行数；按帧去重后应为
+1243/1246，残差数值基本不变。）
 
 轨迹形状高度一致（22 m 上 4 cm 级），但 FASTER-LIO 的整个世界系相对 fast_lio2 固定转了
 ≈42°，地图主平面（地面）同样倾斜 42.6°。这不是轨迹误差，而是**世界系定义差异**。
