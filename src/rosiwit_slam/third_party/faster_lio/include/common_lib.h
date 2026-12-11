@@ -2,12 +2,9 @@
 #define COMMON_LIB_H
 
 #include <deque>
+#include <memory>
 #include <vector>
 #include <string>
-
-#include <eigen_conversions/eigen_msg.h>
-#include <nav_msgs/Odometry.h>
-#include <sensor_msgs/Imu.h>
 
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
@@ -15,16 +12,21 @@
 #include <Eigen/Core>
 #include <Eigen/Dense>
 #include <boost/array.hpp>
-#include <unsupported/Eigen/ArpackSupport>
 
 #include "faster_lio/Pose6D.h"
 #include "options.h"
+#include "slam_core/slam_types.h"
 #include "so3_math.h"
 
 using PointType = pcl::PointXYZINormal;
 using PointCloudType = pcl::PointCloud<PointType>;
 using CloudPtr = PointCloudType::Ptr;
 using PointVector = std::vector<PointType, Eigen::aligned_allocator<PointType>>;
+
+// Core (ROS-free) input/output types shared with rosiwit_slam.
+using IMUSample = rosiwit_slam::IMUSample;
+using PoseStamped = rosiwit_slam::PoseStamped;
+using IMUPtr = std::shared_ptr<const IMUSample>;
 
 namespace faster_lio::common {
 
@@ -53,8 +55,6 @@ inline Eigen::Matrix<S, 3, 3> MatFromArray(const boost::array<S, 9> &v) {
     m << v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8];
     return m;
 }
-
-inline std::string DEBUG_FILE_DIR(const std::string &name) { return std::string(ROOT_DIR) + "Log/" + name; }
 
 using Pose6D = faster_lio::Pose6D;
 using V3D = Eigen::Vector3d;
@@ -87,7 +87,7 @@ struct MeasureGroup {
     double lidar_bag_time_ = 0;
     double lidar_end_time_ = 0;
     PointCloudType::Ptr lidar_ = nullptr;
-    std::deque<sensor_msgs::Imu::ConstPtr> imu_;
+    std::deque<IMUPtr> imu_;
 };
 
 template <typename T>

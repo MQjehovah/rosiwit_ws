@@ -59,6 +59,19 @@ if(NOT octomap_FOUND)
     list(FILTER CORE_SOURCES EXCLUDE REGEX "octomap_grid_map\\.cpp$")
 endif()
 
+# ---- vendored FASTER-LIO core (ROS 已解耦) ----
+# 只加入激光建图核心; pointcloud_preprocess.cc 是 Livox/ROS 参考实现, Phase 1 不构建。
+# 上游 -march=native 从未移植到本仓库, 这里保持关闭 (不添加该选项)。
+set(FASTER_LIO_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/faster_lio)
+list(APPEND CORE_SOURCES
+    ${FASTER_LIO_DIR}/src/laser_mapping.cc
+    ${FASTER_LIO_DIR}/src/options.cc
+    ${FASTER_LIO_DIR}/src/utils.cc)
+
+# 上游 glog 用法很少 (LOG/CHECK/DLOG/VLOG)。本地 shim 位于 vendor/include/glog/,
+# 保证没有系统 glog 的 GCC 7.5 环境也能自包含构建。关键: vendor/include 用
+# -idirafter 追加 (而不是 -I), 系统 glog 优先 —— Ceres 头文件也依赖 glog 的
+# DCHECK/CHECK_EQ 等宏, 不能被 shim 遮蔽; 没有系统 glog 时 shim 才生效。
 # ---- 核心库 ----
 add_library(rosiwit_slam ${CORE_SOURCES})
 target_include_directories(rosiwit_slam PUBLIC
@@ -70,6 +83,9 @@ target_include_directories(rosiwit_slam PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/algorithms/fast_lio2
     ${CMAKE_CURRENT_SOURCE_DIR}/src/algorithms/fast_lio2/map_builder
     ${EIGEN3_INCLUDE_DIRS} ${PCL_INCLUDE_DIRS})
+# vendor headers after the system dirs (-idirafter): system glog wins over the
+# local glog shim, but the shim is found when the host has no glog at all.
+target_compile_options(rosiwit_slam PUBLIC -idirafter ${FASTER_LIO_DIR}/include)
 target_compile_definitions(rosiwit_slam PUBLIC EIGEN_MPL2_ONLY)
 target_compile_options(rosiwit_slam PRIVATE -pipe -pthread)
 target_link_libraries(rosiwit_slam PUBLIC ${PCL_LIBRARIES} ${OpenCV_LIBS} rosiwit_common)

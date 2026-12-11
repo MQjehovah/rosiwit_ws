@@ -6,7 +6,6 @@
 #define FASTER_LIO_IVOX3D_H
 
 #include <glog/logging.h>
-#include <execution>
 #include <list>
 #include <thread>
 
@@ -89,6 +88,9 @@ class IVox {
 
     /// get statistics of the points
     std::vector<float> StatGridPoints() const;
+
+    /// append all points held by the current LRU cache (current nodes only)
+    void GetAllPoints(PointVector& points) const;
 
    private:
     /// generate the nearby grids according to the given options
@@ -236,26 +238,26 @@ void IVox<dim, node_type, PointType>::GenerateNearbyGrids() {
 
 template <int dim, IVoxNodeType node_type, typename PointType>
 bool IVox<dim, node_type, PointType>::GetClosestPoint(const PointVector& cloud, PointVector& closest_cloud) {
-    std::vector<size_t> index(cloud.size());
-    for (int i = 0; i < cloud.size(); ++i) {
-        index[i] = i;
-    }
     closest_cloud.resize(cloud.size());
 
-    std::for_each(std::execution::par_unseq, index.begin(), index.end(), [&cloud, &closest_cloud, this](size_t idx) {
+    // GCC 7.5 has no PSTL; OpenMP over independent output slots.
+#pragma omp parallel for schedule(static)
+    for (int i = 0; i < static_cast<int>(cloud.size()); ++i) {
         PointType pt;
-        if (GetClosestPoint(cloud[idx], pt)) {
-            closest_cloud[idx] = pt;
+        if (GetClosestPoint(cloud[i], pt)) {
+            closest_cloud[i] = pt;
         } else {
-            closest_cloud[idx] = PointType();
+            closest_cloud[i] = PointType();
         }
-    });
+    }
     return true;
 }
 
 template <int dim, IVoxNodeType node_type, typename PointType>
 void IVox<dim, node_type, PointType>::AddPoints(const PointVector& points_to_add) {
-    std::for_each(std::execution::unseq, points_to_add.begin(), points_to_add.end(), [this](const auto& pt) {
+    // GCC 7.5 has no PSTL: serial insert. grids_map_/grids_cache_ are shared
+    // mutable state and must not be updated concurrently.
+    for (const auto& pt : points_to_add) {
         auto key = Pos2Grid(ToEigen<float, dim>(pt));
 
         auto iter = grids_map_.find(key);
@@ -277,12 +279,24 @@ void IVox<dim, node_type, PointType>::AddPoints(const PointVector& points_to_add
             grids_cache_.splice(grids_cache_.begin(), grids_cache_, iter->second);
             grids_map_[key] = grids_cache_.begin();
         }
-    });
+    }
 }
 
 template <int dim, IVoxNodeType node_type, typename PointType>
 Eigen::Matrix<int, dim, 1> IVox<dim, node_type, PointType>::Pos2Grid(const IVox::PtType& pt) const {
     return (pt * options_.inv_resolution_).array().round().template cast<int>();
+}
+
+template <int dim, IVoxNodeType node_type, typename PointType>
+void IVox<dim, node_type, PointType>::GetAllPoints(PointVector& points) const {
+    points.clear();
+    for (const auto& voxel : grids_cache_) {
+        const NodeType& node = voxel.second;
+        const std::size_t n = node.Size();
+        for (std::size_t i = 0; i < n; ++i) {
+            points.emplace_back(node.GetPoint(i));
+        }
+    }
 }
 
 template <int dim, IVoxNodeType node_type, typename PointType>
