@@ -5,13 +5,28 @@ amd64 / arm64 都能装。
 
 ## 打包
 
-在 Ubuntu（或 WSL Ubuntu 18.04）里：
+两种方式，产物相同。
+
+**A. Linux / WSL（用 dpkg-deb）**
 
 ```bash
-VERSION=0.1.1 bash packaging/reflector_pair/build_deb.sh
+VERSION=0.1.0 bash packaging/reflector_pair/build_deb.sh
+```
+
+**B. Windows / 无 dpkg 环境（纯 Python 构造 ar + tar.gz）**
+
+```bash
+py -3.12 packaging/reflector_pair/build_deb.py --version 0.1.0
 ```
 
 输出：`artifacts/debs/xzrobot-reflector-pair_<ver>_all.deb`
+
+校验（任一台有 dpkg 的机器，或设备上）：
+
+```bash
+dpkg-deb -I xzrobot-reflector-pair_0.1.0_all.deb   # control
+dpkg-deb -c xzrobot-reflector-pair_0.1.0_all.deb   # 文件列表/权限
+```
 
 ## 装到设备
 
