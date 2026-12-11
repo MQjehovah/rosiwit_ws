@@ -108,3 +108,30 @@ TEST(FasterLioCore, InitWithoutRosAndOdometry) {
 
     std::remove(yaml_path.c_str());
 }
+
+TEST(FasterLioCore, InitRejectsMissingExtrinsic) {
+    const std::string yaml_path = "test_faster_lio_core_bad_extrinsic.yaml";
+    {
+        std::ofstream ofs(yaml_path);
+        ASSERT_TRUE(ofs.good());
+        ofs << R"(
+filter_size_surf: 0.5
+filter_size_map: 0.5
+ivox_grid_resolution: 0.2
+mapping:
+  det_range: 300.0
+  gyr_cov: 0.1
+  acc_cov: 0.1
+  b_gyr_cov: 0.0001
+  b_acc_cov: 0.0001
+  extrinsic_T: [0.5, 0.2, 0.1]
+)";
+    }
+
+    faster_lio::LaserMapping m;
+    // mapping/extrinsic_R is required; a missing/typo key must fail instead of
+    // silently using identity.
+    EXPECT_FALSE(m.InitWithoutROS(yaml_path));
+
+    std::remove(yaml_path.c_str());
+}

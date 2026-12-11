@@ -1,6 +1,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include <algorithm>
+#include <exception>
 #include <type_traits>
 
 #include "laser_mapping.h"
@@ -14,6 +15,8 @@ YAML::Node Child(const YAML::Node &node, const char *key) {
     return (node && node.IsMap()) ? node[key] : YAML::Node();
 }
 
+/// Read an optional key, falling back to a default. Used only for genuinely
+/// optional tuning knobs; required core keys go through Require().
 template <typename T>
 T Read(const YAML::Node &node, const T &fallback) {
     if (!node) {
@@ -24,6 +27,23 @@ T Read(const YAML::Node &node, const T &fallback) {
     } catch (...) {
         return fallback;
     }
+}
+
+/// Read a required key; missing/invalid values fail InitWithoutROS() instead of
+/// silently falling back to zero/identity (upstream behaviour).
+template <typename T>
+bool Require(const YAML::Node &node, const char *key, T &out) {
+    if (!node) {
+        LOG(ERROR) << "missing required config: " << key;
+        return false;
+    }
+    try {
+        out = node.as<T>();
+    } catch (const std::exception &e) {
+        LOG(ERROR) << "invalid config " << key << ": " << e.what();
+        return false;
+    }
+    return true;
 }
 
 }  // namespace
@@ -55,35 +75,52 @@ bool LaserMapping::InitWithoutROS(const std::string &config_yaml) {
 
 bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
     // get params from yaml
-    const YAML::Node yaml = YAML::LoadFile(yaml_file);
+    YAML::Node yaml;
+    try {
+        yaml = YAML::LoadFile(yaml_file);
+    } catch (const std::exception &e) {
+        LOG(ERROR) << "failed to load config " << yaml_file << ": " << e.what();
+        return false;
+    }
+
     const YAML::Node mapping = Child(yaml, "mapping");
+    if (!mapping || !mapping.IsMap()) {
+        LOG(ERROR) << "missing required config section: mapping";
+        return false;
+    }
     const YAML::Node preprocess = Child(yaml, "preprocess");
 
-    const int lidar_type = Read<int>(Child(preprocess, "lidar_type"), 0);
-    const int ivox_nearby_type = Read<int>(Child(yaml, "ivox_nearby_type"), 18);
-    const double gyr_cov = Read<double>(Child(mapping, "gyr_cov"), 0.1);
-    const double acc_cov = Read<double>(Child(mapping, "acc_cov"), 0.1);
-    const double b_gyr_cov = Read<double>(Child(mapping, "b_gyr_cov"), 0.0001);
-    const double b_acc_cov = Read<double>(Child(mapping, "b_acc_cov"), 0.0001);
-    const double filter_size_surf_min = Read<double>(Child(yaml, "filter_size_surf"), 0.5);
-
-    options::NUM_MAX_ITERATIONS = Read<int>(Child(yaml, "max_iteration"), 4);
-    options::ESTI_PLANE_THRESHOLD = Read<float>(Child(yaml, "esti_plane_threshold"), 0.1f);
-
-    filter_size_map_min_ = Read<double>(Child(yaml, "filter_size_map"), 0.5);
-    cube_len_ = Read<int>(Child(yaml, "cube_side_length"), 200);
-    det_range_ = Read<float>(Child(mapping, "det_range"), 300.f);
-    extrinsic_est_en_ = Read<bool>(Child(mapping, "extrinsic_est_en"), true);
-
-    extrinT_ = Read<std::vector<double>>(Child(mapping, "extrinsic_T"), std::vector<double>{0.0, 0.0, 0.0});
-    extrinR_ = Read<std::vector<double>>(Child(mapping, "extrinsic_R"),
-                                         std::vector<double>{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0});
+    // Required core keys. A typo/missing value must fail, not degrade to a
+    // zero translation / identity rotation silently.
+    double gyr_cov, acc_cov, b_gyr_cov, b_acc_cov, filter_size_surf_min;
+    float det_range, ivox_resolution;
+    if (!Require(Child(mapping, "gyr_cov"), "mapping/gyr_cov", gyr_cov) ||
+        !Require(Child(mapping, "acc_cov"), "mapping/acc_cov", acc_cov) ||
+        !Require(Child(mapping, "b_gyr_cov"), "mapping/b_gyr_cov", b_gyr_cov) ||
+        !Require(Child(mapping, "b_acc_cov"), "mapping/b_acc_cov", b_acc_cov) ||
+        !Require(Child(mapping, "det_range"), "mapping/det_range", det_range) ||
+        !Require(Child(yaml, "filter_size_surf"), "filter_size_surf", filter_size_surf_min) ||
+        !Require(Child(yaml, "filter_size_map"), "filter_size_map", filter_size_map_min_) ||
+        !Require(Child(yaml, "ivox_grid_resolution"), "ivox_grid_resolution", ivox_resolution) ||
+        !Require(Child(mapping, "extrinsic_T"), "mapping/extrinsic_T", extrinT_) ||
+        !Require(Child(mapping, "extrinsic_R"), "mapping/extrinsic_R", extrinR_)) {
+        return false;
+    }
     if (extrinT_.size() < 3 || extrinR_.size() < 9) {
         LOG(ERROR) << "invalid mapping/extrinsic_T or mapping/extrinsic_R";
         return false;
     }
 
-    ivox_options_.resolution_ = Read<float>(Child(yaml, "ivox_grid_resolution"), 0.2f);
+    // Optional tuning knobs (documented lenient contract in PATCHES.md).
+    const int lidar_type = Read<int>(Child(preprocess, "lidar_type"), 0);
+    const int ivox_nearby_type = Read<int>(Child(yaml, "ivox_nearby_type"), 18);
+    options::NUM_MAX_ITERATIONS = Read<int>(Child(yaml, "max_iteration"), 4);
+    options::ESTI_PLANE_THRESHOLD = Read<float>(Child(yaml, "esti_plane_threshold"), 0.1f);
+    cube_len_ = Read<int>(Child(yaml, "cube_side_length"), 200);
+    extrinsic_est_en_ = Read<bool>(Child(mapping, "extrinsic_est_en"), true);
+
+    det_range_ = det_range;
+    ivox_options_.resolution_ = ivox_resolution;
     ivox_options_.nearby_type_ = IVoxType::NearbyType::NEARBY18;
     if (ivox_nearby_type == 0) {
         ivox_options_.nearby_type_ = IVoxType::NearbyType::CENTER;

@@ -57,6 +57,10 @@ inline void ShutdownGoogleLogging() {}
 
 }  // namespace faster_lio_glog_shim
 
+// Match glog's global-namespace API used by some call sites.
+inline void InitGoogleLogging(const char* argv) { faster_lio_glog_shim::InitGoogleLogging(argv); }
+inline void ShutdownGoogleLogging() { faster_lio_glog_shim::ShutdownGoogleLogging(); }
+
 #define LOG(severity) ::faster_lio_glog_shim::LogMessage(#severity, __FILE__, __LINE__).stream()
 
 #define CHECK(condition) \
