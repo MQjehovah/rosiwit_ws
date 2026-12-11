@@ -242,3 +242,94 @@ Phase 2：
   Phase 1/2 的 ctest 以 GCC 7.5 为基线，B（GCC 9+）暂不使用；
 - Phase 2 的 AO3 时间点与验收数据（哪张图、哪段 bag、CPU/精度目标）；
 - 是否允许在 `third_party/faster_lio` 保留上游全部 `config/*.yaml` 与 `IKFoM/ivox` 源码。
+
+## 14. Phase 1 验收记录（2026-12-11）
+
+被测 commit：`74e5b727`（Task 1–3 完成后）。结论：**Phase 1 通过**——新增 core/frontend
+测试全绿，全量 ctest 的 11 个失败均为改动前基线已存在的工具链/环境问题，与本次改动无关。
+
+### 14.1 环境与工具链
+
+| 项 | 值 |
+|---|---|
+| 环境 | WSL2 Ubuntu 18.04.6 LTS（kernel 6.18.58.1-microsoft-standard-WSL2），20 核 / 16 GB |
+| 编译器 | GCC/G++ 7.5.0（`g++ (Ubuntu 7.5.0-3ubuntu1~18.04) 7.5.0`） |
+| 构建工具 | CMake 3.16.9、CTest 3.16.9、GNU Make 4.1 |
+| 系统依赖 | PCL 1.8.1、OpenCV 3.2.0、Eigen 3.3.4、Ceres 1.13.0、yaml-cpp 0.5.2、系统 glog |
+| gtest | libgtest-dev 1.8.0，手工构建于 `/home/jmq/gtest_build`，经临时 `FindGTest.cmake` shim 暴露 `GTest::gtest`/`GTest::gtest_main` |
+| 可选依赖 | fast_gicp 预构建、Sophus 头文件（均在临时目录），本次**未安装任何系统包** |
+
+`build-gcc75` 为已存在的构建目录（不提交），其 CMake 缓存已配置上述 gtest shim /
+fast_gicp / Sophus 路径，本次 configure 直接复用。注意本机 `ctest` 3.16.9 不支持
+`ctest --test-dir`（CMake 3.20 起才提供），故实际以 `cd <build-dir> && ctest` 执行。
+
+### 14.2 全量 standalone 构建
+
+```bash
+# WSL, GCC 7.5
+cmake -S src/rosiwit_slam -B src/rosiwit_slam/build-gcc75 -DCMAKE_BUILD_TYPE=Release
+cmake --build src/rosiwit_slam/build-gcc75 -j4
+```
+
+configure 成功。`cmake --build` 在 `test_pcd_map_manager.cpp`（gtest 1.8 无
+`testing::TempDir`）处失败、退出码 2；改用 `cmake --build ... -j4 -- -k` 继续构建其余目标：
+`librosiwit_slam.a` 与 49/60 个测试可执行文件构建成功，11 个测试因下述**改动前已存在**的
+编译错误无法生成。HEAD 与基线（`8e96ccd8`）的构建错误完全一致，共 14 行：
+
+- `test/test_pcd_map_manager.cpp:274`、`test/test_grid_map_generator.cpp:131/132`：gtest 1.8 无 `testing::TempDir`；
+- `src/algorithms/fast_lio2/map_builder/ieskf.h:3`（由多个测试目标包含）、`test/test_ieskf_planar.cpp:12`：缺 `sophus/so3.hpp`（Sophus include 是库的 PRIVATE，测试目标拿不到）；
+- `test/test_fast_livo2_frontend.cpp:94`：PCL 1.8 的 `PointCloud::Ptr` 是 `boost::shared_ptr`，与 `std::shared_ptr` 不匹配；
+- `test/test_localization_debug_state.cpp:183`：缺 `ROSIWIT_ROS1_CONFIG_DIR` 定义；
+- `tools/reloc_bench.cpp:115`：PCL 1.8 无 `pcl::PointXYZINormal(x,y,z)` 构造。
+
+### 14.3 全量 ctest 与基线对照
+
+基线做法：从 `8e96ccd8`（vendor 之前）导出源代码，用同一 GCC 7.5 / CMake 3.16.9、同一
+外部依赖（gtest shim / fast_gicp / Sophus）配置构建，并执行同一套测试。
+
+```bash
+cd src/rosiwit_slam/build-gcc75 && ctest --output-on-failure
+```
+
+| 运行 | 测试数 | 通过 | 失败 | 失败项 |
+|---|---|---|---|---|
+| 基线 `8e96ccd8` | 58 | 47 | 11 | 全部 Not Run（编译失败） |
+| HEAD `74e5b727` | 60 | 49 | 11 | 与基线同名同因（见下） |
+
+11 个失败项（两次运行完全一致）：`test_fast_livo2_frontend`、`test_grid_map_generator`、
+`test_ieskf_noise_scaling`、`test_ieskf_planar`、`test_ieskf_wheel_speed`、
+`test_lidar_genz_p2p`、`test_lidar_ground`、`test_lidar_reuse_correspondences`、
+`test_lidar_wheel_fusion`、`test_localization_debug_state`、`test_pcd_map_manager`。
+
+新增测试（HEAD）：
+- `test_faster_lio_core`：**2/2 通过**（0.07 s）；
+- `test_faster_lio_frontend`：**5/5 通过**（0.50 s）。
+
+其余 47 个基线测试在 HEAD 全部通过（49 = 47 + 2），无回归；本轮未见计时抖动导致的失败。
+
+### 14.4 核心无 ROS 检查
+
+设计 brief 中的原样命令（会扫到文本/配置/文档文件）有 8 处命中：`pointcloud_preprocess.h/.cc`
+共 4 处（Phase 1 不构建的 Livox/ROS 参考实现，按约定排除）、`config/livox.yaml` 注释 1 处、
+`NOTICE` 1 处、`PATCHES.md` 2 处——均不参与编译。只检查参与编译的源码/头文件并排除
+`pointcloud_preprocess.*`：
+
+```bash
+grep -R -n -E '#include <ros/|#include <sensor_msgs/|#include <nav_msgs/|livox_ros_driver' \
+  --include='*.h' --include='*.hpp' --include='*.cc' --include='*.cpp' \
+  --exclude=pointcloud_preprocess.h --exclude=pointcloud_preprocess.cc \
+  src/rosiwit_slam/third_party/faster_lio \
+  src/rosiwit_slam/src/algorithms/faster_lio \
+  src/rosiwit_slam/include/algorithms/faster_lio
+# 输出：空（0 命中，grep exit 1）
+```
+
+`laser_mapping` / `imu_processing` / `ivox3d` / `options` / `utils` / `faster_lio_frontend`
+均无 ROS 依赖，硬约束满足。
+
+### 14.5 结论
+
+Phase 1 验收通过：standalone 构建产出核心库与全部可构建测试；`test_faster_lio_core` 与
+`test_faster_lio_frontend` 全绿；`SlamFactory` 创建路径由 `test_slam_factory` 覆盖并通过；
+核心无 ROS；全量测试相对基线无回归。既有 11 个失败是 GCC 7.5 / PCL 1.8 / gtest 1.8 /
+缺 Sophus 头等环境问题，均已在基线复现，不计为本次回归。
