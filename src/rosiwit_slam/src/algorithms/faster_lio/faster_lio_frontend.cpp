@@ -148,6 +148,25 @@ CloudType::Ptr transformToImuBody(const CloudType::Ptr& lidar_cloud, const M3D& 
     return out;
 }
 
+// 世界系输出左乘常量 R_align (body -> 重力对齐系)。只动 xyz, 其余字段保留。
+void rotateCloudInPlace(const M3D& r, CloudType& cloud) {
+    for (auto& p : cloud.points) {
+        const V3D v = r * V3D(static_cast<double>(p.x), static_cast<double>(p.y), static_cast<double>(p.z));
+        p.x = static_cast<float>(v.x());
+        p.y = static_cast<float>(v.y());
+        p.z = static_cast<float>(v.z());
+    }
+}
+
+void rotatePointsInPlace(const M3D& r, PointVec& points) {
+    for (auto& p : points) {
+        const V3D v = r * V3D(static_cast<double>(p.x), static_cast<double>(p.y), static_cast<double>(p.z));
+        p.x = static_cast<float>(v.x());
+        p.y = static_cast<float>(v.y());
+        p.z = static_cast<float>(v.z());
+    }
+}
+
 }  // namespace
 
 bool parseFasterLioConfig(const std::string& config_path, FasterLioConfig& out) {
@@ -233,6 +252,11 @@ bool parseFasterLioConfig(const std::string& config_path, FasterLioConfig& out) 
         return false;
     }
 
+    // ---- 重力对齐: mapping.frontend.gravity_align (与 fast_lio2/point_lio 共用) ----
+    if (!readOptional(child(frontend, "gravity_align"), "mapping.frontend.gravity_align", out.gravity_align)) {
+        return false;
+    }
+
     // ---- 上游特有调参: mapping.faster_lio ----
     if (fl) {
         // 设计约束: 外参/尺度/噪声不在这里重复; 出现了也以权威来源为准, 但必须告警,
@@ -245,6 +269,13 @@ bool parseFasterLioConfig(const std::string& config_path, FasterLioConfig& out) 
         if (fl["acc_scale"] || fl["gyro_scale"]) {
             std::cerr << "[FasterLio Config] WARN: mapping.faster_lio.acc_scale/gyro_scale 不读取; "
                          "唯一来源是 global.input" << std::endl;
+        }
+        // 重力对齐键与 fast_lio2/point_lio 共用 mapping.frontend.gravity_align,
+        // 本块不放它; 放了也不读, 必须告警 (否则现场以为改这里生效)。
+        if (fl["gravity_align"]) {
+            std::cerr << "[FasterLio Config] WARN: mapping.faster_lio.gravity_align 不读取; "
+                         "请写在 mapping.frontend.gravity_align (与 fast_lio2/point_lio 共用的键)"
+                      << std::endl;
         }
         if (!readDouble(child(fl, "ivox_grid_resolution"), "mapping.faster_lio.ivox_grid_resolution",
                         out.ivox_grid_resolution) ||
@@ -319,10 +350,63 @@ bool FasterLioFrontend::init(const std::string& config_path) {
               << m_config.t_il.transpose() << "] acc_scale=" << m_config.acc_scale
               << " gyro_scale=" << m_config.gyro_scale
               << " esti_il=" << (m_config.extrinsic_est_en ? 1 : 0)
+              << " gravity_align=" << (m_config.gravity_align ? 1 : 0)
               << " keyframe=" << m_config.keyframe_trans_thresh << "m/"
               << m_config.keyframe_rot_thresh << "rad" << std::endl;
     return true;
 }
+
+// 首个真正送进核心的帧: 冻结常量 R_align (调用方持 m_process_mu)。
+// 样本集 = 核心 `ImuProcess::IMUInit` 首次看到的 meas.imu_, 即
+//   [之前未被覆盖帧留在核心缓冲里的样本] + window[0, n_cover)
+// (SyncPackages 只取 time <= lidar_end_time_, 前瞻样本不算)。
+void FasterLioFrontend::freezeAlign(const std::vector<IMUSample, Eigen::aligned_allocator<IMUSample>>& window,
+                                    size_t n_cover) {
+    V3D acc_sum = m_init_acc_sum;
+    size_t cnt = m_init_acc_n;
+    for (size_t i = 0; i < n_cover && i < window.size(); ++i) {
+        acc_sum += window[i].acc;
+        ++cnt;
+    }
+    m_init_acc_sum.setZero();
+    m_init_acc_n = 0;
+    m_r_align = M3D::Identity();
+    m_align_frozen = true;
+
+    if (!m_config.gravity_align) {
+        std::cout << "[FasterLio] gravity_align=0 (world = 首帧 IMU 机体系)" << std::endl;
+        return;
+    }
+    if (cnt == 0) {
+        std::cerr << "[FasterLio] WARN: gravity_align=1 但首帧无 IMU 样本, R_align 保持单位阵" << std::endl;
+        return;
+    }
+    const V3D mean_acc = acc_sum / static_cast<double>(cnt);
+    const double norm = mean_acc.norm();
+    if (!std::isfinite(norm) || norm < 1e-6) {
+        std::cerr << "[FasterLio] WARN: gravity_align=1 但首帧 IMU 均值 acc 退化 (|a|=" << norm
+                  << "), R_align 保持单位阵" << std::endl;
+        return;
+    }
+    // 与 fast_lio2 gravity_align 同式 (fast_lio2/map_builder/imu_processor.cpp:110-116)。
+    m_r_align = Eigen::Quaterniond::FromTwoVectors((-mean_acc).normalized(), V3D(0.0, 0.0, -1.0))
+                    .toRotationMatrix();
+    const V3D up = mean_acc / norm;   // acc 指向重力反方向 (静止时)
+    const double cos_tilt = std::max(-1.0, std::min(1.0, up.z()));
+    const double tilt_deg = std::acos(cos_tilt) * 180.0 / M_PI;
+    std::cout << "[FasterLio] gravity_align=1 tilt=" << tilt_deg << "deg samples=" << cnt
+              << " |a|=" << norm << std::endl;
+}
+
+void FasterLioFrontend::applyAlign(PoseStamped& p) const {
+    p.rot = m_r_align * p.rot;
+    p.trans = m_r_align * p.trans;
+    p.vel = m_r_align * p.vel;
+}
+
+void FasterLioFrontend::applyAlign(CloudType& cloud) const { rotateCloudInPlace(m_r_align, cloud); }
+
+void FasterLioFrontend::applyAlign(PointVec& points) const { rotatePointsInPlace(m_r_align, points); }
 
 void FasterLioFrontend::onImu(const IMUSample& s) {
     if (!m_inited) return;
@@ -385,11 +469,13 @@ void FasterLioFrontend::onLidar(const LidarFrame& f) {
     // 再在 "No point/Too few points" 处 return false, 状态也不更新)。
     std::vector<IMUSample, Eigen::aligned_allocator<IMUSample>> window;
     bool covered = false;
+    size_t n_cover = 0;   // time <= end_time 的样本数 (= 核心 IMUInit 看到的 meas.imu_)
     {
         std::lock_guard<std::mutex> lk(m_imu_mu);
         covered = !m_imu_buffer.empty() && m_imu_buffer.back().time >= f.end_time - 1e-9;
         size_t n = 0;
         while (n < m_imu_buffer.size() && m_imu_buffer[n].time <= f.end_time + 1e-9) ++n;
+        n_cover = n;
         window.assign(m_imu_buffer.begin(), m_imu_buffer.begin() + static_cast<std::ptrdiff_t>(n));
         if (covered && n < m_imu_buffer.size()) {
             window.push_back(m_imu_buffer[n]);   // 前瞻样本: 让 SyncPackages 能通过
@@ -399,7 +485,18 @@ void FasterLioFrontend::onLidar(const LidarFrame& f) {
     }
 
     std::lock_guard<std::mutex> lk(m_process_mu);
-    for (const auto& s : window) m_core->inputImu(s);
+    // 首个被覆盖的帧: 在入队前用本帧窗 (不含前瞻) 冻结 R_align。再晚就来不及 ——
+    // 核心可能已经拿这批样本做过 IMUInit, 而对齐必须与世界系"首帧"一致。
+    if (covered && !m_align_frozen) freezeAlign(window, n_cover);
+    for (const auto& s : window) {
+        m_core->inputImu(s);
+        // 未被覆盖的帧会把样本留在核心缓冲里, 由首个覆盖帧的 IMUInit 一并看到;
+        // 这里同步累加, 保证冻结时用的样本集与核心完全一致。
+        if (!m_align_frozen) {
+            m_init_acc_sum += s.acc;
+            ++m_init_acc_n;
+        }
+    }
     if (!covered) {
         // 没有覆盖到帧结束的 IMU: 不把本帧送进核心 (否则只会用旧状态换一个新时间戳)。
         // 已消费的 IMU 留在核心缓冲里, 下一帧的窗口/传播会带上。
@@ -422,7 +519,9 @@ bool FasterLioFrontend::getOdometry(PoseStamped& out) {
     std::lock_guard<std::mutex> lk(m_process_mu);
     if (!m_inited || !m_core || !m_frame_ok) return false;
     // 时间由上游取 lidar_end_time_, 不用 now()。
-    return m_core->getOdometry(out);
+    if (!m_core->getOdometry(out)) return false;
+    applyAlign(out);   // 核心是首帧 IMU 系 -> 重力对齐系 (仅这里做一次)
+    return true;
 }
 
 bool FasterLioFrontend::getClouds(CloudType::Ptr& body, CloudType::Ptr& world) {
@@ -434,6 +533,7 @@ bool FasterLioFrontend::getClouds(CloudType::Ptr& body, CloudType::Ptr& world) {
     body = transformToImuBody(lidar_body, m_config.r_il, m_config.t_il);
     world.reset(new CloudType(*core_world));   // 拷贝: 上游每帧会原地覆盖
     ensureCloudDims(*world);
+    applyAlign(*world);                        // body 系不动, 只对齐 world
     return true;
 }
 
@@ -443,6 +543,8 @@ bool FasterLioFrontend::getKeyFrame(KeyFrame& out) {
 
     PoseStamped odom;
     if (!m_core->getOdometry(odom)) return false;
+    // 阈值比较前先对齐一次; m_last_kf_pose 也是对齐后的, 常量左乘不改变相对位姿。
+    applyAlign(odom);
     if (m_has_last_kf && odom.time <= m_last_kf_time + 1e-9) return false;   // 同一帧不重复出关键帧
 
     double dt = -1.0, drot = -1.0;
@@ -498,7 +600,9 @@ bool FasterLioFrontend::getGlobalMap(PointVec& out) {
     std::lock_guard<std::mutex> lk(m_process_mu);
     if (!m_inited || !m_core) return false;
     // iVox 是 LRU: 只有当前节点 (不是历史全量), 与设计 §6 一致。
-    return m_core->getGlobalMap(out);
+    if (!m_core->getGlobalMap(out)) return false;
+    applyAlign(out);
+    return true;
 }
 
 }  // namespace rosiwit_slam

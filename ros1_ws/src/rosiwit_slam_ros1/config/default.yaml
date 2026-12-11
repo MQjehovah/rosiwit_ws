@@ -199,7 +199,7 @@ mapping:
   # 现场调参写 /opt/xzrobot/config/rosiwit_slam/config.json 的 mapping.odom_mode, 不要改本文件.
   odom_mode: fuse
   frontend:
-    gravity_align: true # 是否用重力方向初始化姿态 (仅 fast_lio2; faster_lio 前端无此语义, 见设计文档 §15)
+    gravity_align: true # 是否用重力方向初始化姿态 (fast_lio2/point_lio 直接读; faster_lio 前端在适配层用它做世界系重力对齐, 见设计文档 §15.9)
     # ---- 地面/姿态约束 (2026-12-10; 键名与定位的 localization.planar.* 一致, 两边分别配置) ----
     #   lock_zrp:     锁 z + roll/pitch, 保留 yaw (平地假设, 坡道会被压平)。footprint 锁在 z = planar.z、地面在 z = 0 (footprint 坐标系)。
     #   ground_plane: 跟地面走 (地面法向速度约束 n·v = 0), 保留坡度, 不锁高度。参数见 global.input.ground_*。
@@ -296,9 +296,10 @@ mapping:
       z_min: 0.05 # 车体底部(m)
       z_max: 1.40 # 车体顶部(m)
   # ---- FASTER-LIO 前端 (Phase 2 离线链路已验证; 出厂默认仍是 fast_lio2) ----
-  # 2026-12-11 离线 bag 结论: modules.frontend 可切换, odom/关键帧/全局图正常, IMU 无双积分;
-  #   但上游 FASTER-LIO 没有重力对齐, 在俯装 41.6° 的 722 上整张地图会倾斜约 42° ——
-  #   在补对齐之前**不要**把出厂默认切到 faster_lio_frontend (详见设计文档 §15)。
+  # 2026-12-11 离线 bag 结论: modules.frontend 可切换, odom/关键帧/全局图正常, IMU 无双积分。
+  #   上游核心本身没有重力对齐 (world = 首帧 IMU 机体系), 适配层按 mapping.frontend.gravity_align
+  #   冻结常量 R_align 后世界系 z 朝上 (Task 6 复验: 地面法向与 z 夹角 1.07°); 出厂默认仍
+  #   不切 faster_lio_frontend, 等 AO3 站点验证 (详见设计文档 §15/§15.9)。
   # 只有 modules.frontend: "faster_lio_frontend" 时才读本块。这里只放上游特有调参:
   # 外参/IMU 尺度/噪声仍取 global.extrinsics.* / global.input.acc_scale,gyro_scale /
   # 上面 mapping.frontend.*, 本块不重复 extrinsic_T/R (重复时 global.extrinsics 优先并告警)。
@@ -309,10 +310,11 @@ mapping:
   #   mapping.odom_mode: none            # FASTER-LIO 不用轮速
   #   mapping.frontend.planar.mode: none # 纯 LIO 对照, 避免锁 z/roll/pitch
   #   modules.backend: "" / loop_closure: ""  # 前端 A/B 隔离, 不掺后端/回环修正
-  # 并取消下面 faster_lio 块的注释; 站点配置等 AO3 (Task 6) 再定, 本文件不改出厂默认。
+  # 并取消下面 faster_lio 块的注释; 站点配置等 AO3 (Task 7) 再定, 本文件不改出厂默认。
   # IMU 走 SlamBase 既有同步 (与 fast_lio2 相同), 不需要 fast_livo2 的 m_direct_imu 特判:
   # SlamBase 每包给"帧窗内样本 + 1 个前瞻样本", 与上游 FAST-LIO sync_packages 语义一致。
-  # 注意: mapping.frontend.gravity_align 只被 fast_lio2 读取; faster_lio 前端没有等价开关。
+  # 注意: mapping.frontend.gravity_align 与 fast_lio2/point_lio 共用 (faster_lio 前端在适配层读它);
+  #   mapping.faster_lio 不放该键, 重复时只告警且不读。
   # 需要启用时取消下面注释, 并把 global.modules.frontend 改为 "faster_lio_frontend":
   # faster_lio:
   #   ivox_grid_resolution: 0.5   # iVox 体素(m)

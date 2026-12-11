@@ -17,6 +17,8 @@
 #include <string>
 #include <vector>
 
+#include <Eigen/Eigenvalues>
+
 #include "algorithms/faster_lio/faster_lio_frontend.h"
 #include "slam_core/slam_factory.h"
 #include "slam_core/slam_types.h"
@@ -27,6 +29,7 @@ using rosiwit_slam::CloudType;
 using rosiwit_slam::FasterLioConfig;
 using rosiwit_slam::FasterLioFrontend;
 using rosiwit_slam::KeyFrame;
+using rosiwit_slam::M3D;
 using rosiwit_slam::PointVec;
 using rosiwit_slam::PoseStamped;
 using rosiwit_slam::V3D;
@@ -99,8 +102,70 @@ mapping:
     filter_size_map: 0.6
     ivox_grid_resolution: 0.3
     max_iteration: 6
+    gravity_align: false
     extrinsic_T: [9.0, 9.0, 9.0]
     extrinsic_R: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+)";
+
+// 重力对齐用例: 单位阵安装外参 (几何关系不受 yaw/平移干扰), 只覆盖
+// mapping.frontend.gravity_align。
+const char* kGravityAlignYaml = R"(
+global:
+  extrinsics:
+    imu_lidar_rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    imu_lidar_translation: [0.0, 0.0, 0.0]
+    estimate_imu_lidar_extrinsic: false
+  input:
+    acc_scale: 1.0
+    gyro_scale: 1.0
+mapping:
+  frontend:
+    acc_noise: 0.05
+    gyro_noise: 0.05
+    acc_bias_random_walk: 0.001
+    gyro_bias_random_walk: 0.001
+    gravity_align: true
+  faster_lio:
+    ivox_grid_resolution: 0.5
+    ivox_nearby_type: 18
+    filter_size_surf: 0.5
+    filter_size_map: 0.5
+    max_iteration: 4
+    esti_plane_threshold: 0.1
+    det_range: 300.0
+    cube_side_length: 200
+    keyframe_trans_thresh: 1.0
+    keyframe_rot_thresh: 0.17
+)";
+
+// 同上, 但关闭重力对齐 (world 应保持首帧 IMU 机体系)。
+const char* kGravityAlignDisabledYaml = R"(
+global:
+  extrinsics:
+    imu_lidar_rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    imu_lidar_translation: [0.0, 0.0, 0.0]
+    estimate_imu_lidar_extrinsic: false
+  input:
+    acc_scale: 1.0
+    gyro_scale: 1.0
+mapping:
+  frontend:
+    acc_noise: 0.05
+    gyro_noise: 0.05
+    acc_bias_random_walk: 0.001
+    gyro_bias_random_walk: 0.001
+    gravity_align: false
+  faster_lio:
+    ivox_grid_resolution: 0.5
+    ivox_nearby_type: 18
+    filter_size_surf: 0.5
+    filter_size_map: 0.5
+    max_iteration: 4
+    esti_plane_threshold: 0.1
+    det_range: 300.0
+    cube_side_length: 200
+    keyframe_trans_thresh: 1.0
+    keyframe_rot_thresh: 0.17
 )";
 
 // Asks for online IMU-lidar extrinsic estimation (Phase 1 must force it off).
@@ -154,17 +219,100 @@ CloudStats cloudStats(const CloudType::Ptr& cloud) {
     return s;
 }
 
-// 200 Hz IMU, gravity along +z (the core normalises by |mean_acc|).
-void feedImuUntil(FasterLioFrontend& f, double& t, double until) {
+// 200 Hz IMU with the given specific force (the core normalises by |mean_acc|).
+void feedImuWithAcc(FasterLioFrontend& f, double& t, double until, const V3D& acc) {
     const double dt = 0.005;
     while (t <= until + 1e-9) {
         rosiwit_slam::IMUSample s;
         s.time = t;
-        s.acc = V3D(0.0, 0.0, 9.81);
+        s.acc = acc;
         s.gyro = V3D::Zero();
         f.onImu(s);
         t += dt;
     }
+}
+
+// gravity along +z (the plain, non-tilted case).
+void feedImuUntil(FasterLioFrontend& f, double& t, double until) {
+    feedImuWithAcc(f, t, until, V3D(0.0, 0.0, 9.81));
+}
+
+// 喂 n 帧静态扫描 (同一份 cloud), IMU 用 acc; t / next_start 跨调用延续。
+void runStaticFrames(FasterLioFrontend& f, const V3D& acc, const CloudType::Ptr& cloud, int n, double& t,
+                     double& next_start) {
+    for (int i = 0; i < n; ++i) {
+        const double start = next_start;
+        const double end = start + 0.1;
+        // 多喂 20 ms, 保证核心 SyncPackages 有一个 >= end_time 的 IMU 样本。
+        feedImuWithAcc(f, t, end + 0.02, acc);
+        rosiwit_slam::LidarFrame frame;
+        frame.cloud = cloud;
+        frame.start_time = start;
+        frame.end_time = end;
+        frame.imu_gap = false;
+        f.onLidar(frame);
+        next_start = end;
+    }
+}
+
+// 4 m x 2 m 世界水平地面 (z = 0, 0.2 m 网格), 用给定 acc 对应的 R_align 转到
+// IMU body 系: p_body = R_align^T * p_world。传感器俯仰时真实地面在 body 里就是
+// 这样倾斜的 (静止时 -acc 指向地面法向)。
+CloudType::Ptr makeWorldGroundPlaneInBody(const V3D& acc) {
+    const M3D r_align = Eigen::Quaterniond::FromTwoVectors((-acc).normalized(), V3D(0.0, 0.0, -1.0))
+                            .toRotationMatrix();
+    CloudType::Ptr cloud(new CloudType());
+    for (int ix = 0; ix <= 20; ++ix) {
+        for (int iy = 0; iy <= 10; ++iy) {
+            const V3D p_world(static_cast<double>(ix) * 0.2, static_cast<double>(iy) * 0.2, 0.0);
+            const V3D p_body = r_align.transpose() * p_world;
+            pcl::PointXYZINormal p;
+            p.x = static_cast<float>(p_body.x());
+            p.y = static_cast<float>(p_body.y());
+            p.z = static_cast<float>(p_body.z());
+            p.intensity = 1.0f;
+            p.curvature = 0.0f;
+            cloud->push_back(p);
+        }
+    }
+    return cloud;
+}
+
+// 平面法向 = 协方差最小特征值方向 (符号不定, 用 |dot| 判断)。点云/点集通用。
+template <typename Container>
+bool planeNormal(const Container& pts, V3D& normal) {
+    if (pts.size() < 3) return false;
+    V3D mean = V3D::Zero();
+    for (const auto& p : pts) mean += V3D(p.x, p.y, p.z);
+    mean /= static_cast<double>(pts.size());
+    M3D cov = M3D::Zero();
+    for (const auto& p : pts) {
+        const V3D d = V3D(p.x, p.y, p.z) - mean;
+        cov += d * d.transpose();
+    }
+    cov /= static_cast<double>(pts.size());
+    Eigen::SelfAdjointEigenSolver<M3D> es(cov);
+    if (es.info() != Eigen::Success) return false;
+    normal = es.eigenvectors().col(0);   // 最小特征值
+    const double n = normal.norm();
+    if (!(n > 1e-9)) return false;
+    normal /= n;
+    return true;
+}
+
+double angleDeg(const V3D& a, const V3D& b) {
+    const double c = std::max(-1.0, std::min(1.0, a.normalized().dot(b.normalized())));
+    return std::acos(c) * 180.0 / M_PI;
+}
+
+double cloudSpanZ(const CloudType& cloud) {
+    if (cloud.empty()) return 0.0;
+    float zmin = cloud.points.front().z, zmax = zmin;
+    for (const auto& p : cloud.points) {
+        zmin = std::min(zmin, p.z);
+        zmax = std::max(zmax, p.z);
+    }
+    return static_cast<double>(zmax - zmin);
 }
 
 }  // namespace
@@ -274,6 +422,9 @@ TEST(FasterLioFrontend, ConfigSourcesAndDuplicateExtrinsicWarning) {
     // 未配置的关键帧阈值保持 fast_lio2 默认。
     EXPECT_DOUBLE_EQ(cfg.keyframe_trans_thresh, 1.0);
     EXPECT_DOUBLE_EQ(cfg.keyframe_rot_thresh, 0.17);
+    // mapping.faster_lio.gravity_align 不读取 (只告警), 世界对齐键与 fast_lio2 共用。
+    EXPECT_NE(err.find("mapping.faster_lio.gravity_align"), std::string::npos) << err;
+    EXPECT_TRUE(cfg.gravity_align);
 }
 
 // Review finding 1: a frame the core skips must NOT publish the previous
@@ -379,4 +530,112 @@ TEST(FasterLioFrontend, EstimateExtrinsicIsForcedOffWithWarning) {
     ASSERT_TRUE(ok) << err;
     EXPECT_FALSE(cfg.extrinsic_est_en);
     EXPECT_NE(err.find("estimate_imu_lidar_extrinsic"), std::string::npos) << err;
+}
+
+// Task 6: the world frame must be gravity aligned. The IMU measures a tilted
+// specific force (30 deg pitch: acc = 9.81 * (0, sin30, cos30)) and the ground
+// is the true world-horizontal 4 m x 2 m plane expressed in the body frame.
+// Accepted outputs (odom pose, world cloud, keyframe pose, global map) must be
+// in the gravity-aligned frame; the body cloud must stay IMU body.
+TEST(FasterLioFrontend, GravityAlignRotatesWorldToZUp) {
+    const std::string path = writeYaml("test_faster_lio_frontend_grav.yaml", kGravityAlignYaml);
+    FasterLioConfig cfg;
+    ASSERT_TRUE(parseFasterLioConfig(path, cfg));
+    ASSERT_TRUE(cfg.gravity_align);
+
+    const V3D acc = 9.81 * V3D(0.0, std::sin(30.0 * M_PI / 180.0), std::cos(30.0 * M_PI / 180.0));
+    const V3D up_body = (-acc).normalized();   // 地面法向在 body 系 (静止时)
+
+    FasterLioFrontend f;
+    ASSERT_TRUE(f.init(path));
+    double t = 0.0;
+    double next_start = 0.0;
+    const CloudType::Ptr ground = makeWorldGroundPlaneInBody(acc);
+    runStaticFrames(f, acc, ground, 3, t, next_start);
+
+    PoseStamped odom;
+    ASSERT_TRUE(f.getOdometry(odom));
+
+    // 1) R_align 把 body 里的重力反方向旋到 -z。
+    const V3D gravity_world = odom.rot * up_body;
+    EXPECT_LT(angleDeg(gravity_world, V3D(0.0, 0.0, -1.0)), 0.5)
+        << "odom.rot * up_body = " << gravity_world.transpose();
+
+    // 2) world 地面法向 == +z (取符号使 z > 0)。
+    CloudType::Ptr body, world;
+    ASSERT_TRUE(f.getClouds(body, world));
+    ASSERT_FALSE(world->empty());
+    V3D n_world;
+    ASSERT_TRUE(planeNormal(*world, n_world));
+    if (n_world.z() < 0.0) n_world = -n_world;
+    EXPECT_LT(angleDeg(n_world, V3D(0.0, 0.0, 1.0)), 2.0) << "world normal = " << n_world.transpose();
+    EXPECT_LT(cloudSpanZ(*world), 0.05) << "world z span = " << cloudSpanZ(*world);
+
+    // 3) body 点云仍是 IMU body: 法向还是 body 里的重力反方向 (与 z 差 30 deg)。
+    ASSERT_FALSE(body->empty());
+    V3D n_body;
+    ASSERT_TRUE(planeNormal(*body, n_body));
+    if (n_body.dot(up_body) < 0.0) n_body = -n_body;
+    EXPECT_LT(angleDeg(n_body, up_body), 2.0) << "body normal = " << n_body.transpose();
+    EXPECT_GT(angleDeg(n_body, V3D(0.0, 0.0, 1.0)), 20.0);
+
+    // 4) keyframe pose 与对齐后的 odom 一致 (同一核心状态, 阈值比较前已对齐)。
+    KeyFrame kf;
+    ASSERT_TRUE(f.getKeyFrame(kf));
+    EXPECT_LT((kf.pose.rot - odom.rot).norm(), 1e-9);
+    EXPECT_LT((kf.pose.trans - odom.trans).norm(), 1e-9);
+
+    // 5) global map 同样落在水平面。
+    PointVec map;
+    ASSERT_TRUE(f.getGlobalMap(map));
+    ASSERT_FALSE(map.empty());
+    V3D n_map;
+    ASSERT_TRUE(planeNormal(map, n_map));
+    if (n_map.z() < 0.0) n_map = -n_map;
+    EXPECT_LT(angleDeg(n_map, V3D(0.0, 0.0, 1.0)), 2.0) << "map normal = " << n_map.transpose();
+
+    std::remove(path.c_str());
+}
+
+// gravity_align: false => R_align = I: the first frame stays the world frame,
+// so the tilt shows up unchanged in odom/world/map.
+TEST(FasterLioFrontend, GravityAlignDisabledKeepsInitialFrame) {
+    const std::string path = writeYaml("test_faster_lio_frontend_nograv.yaml", kGravityAlignDisabledYaml);
+    FasterLioConfig cfg;
+    ASSERT_TRUE(parseFasterLioConfig(path, cfg));
+    ASSERT_FALSE(cfg.gravity_align);
+
+    const V3D acc = 9.81 * V3D(0.0, std::sin(30.0 * M_PI / 180.0), std::cos(30.0 * M_PI / 180.0));
+    const V3D up_body = (-acc).normalized();
+
+    FasterLioFrontend f;
+    ASSERT_TRUE(f.init(path));
+    double t = 0.0;
+    double next_start = 0.0;
+    const CloudType::Ptr ground = makeWorldGroundPlaneInBody(acc);
+    runStaticFrames(f, acc, ground, 3, t, next_start);
+
+    PoseStamped odom;
+    ASSERT_TRUE(f.getOdometry(odom));
+    EXPECT_LT((odom.rot - M3D::Identity()).norm(), 1e-6) << "odom.rot = " << odom.rot;
+
+    CloudType::Ptr body, world;
+    ASSERT_TRUE(f.getClouds(body, world));
+    ASSERT_FALSE(world->empty());
+    V3D n_world;
+    ASSERT_TRUE(planeNormal(*world, n_world));
+    if (n_world.dot(up_body) < 0.0) n_world = -n_world;
+    // 未对齐: 地面法向仍是倾斜的 body up, 与 +z 差 ~30 deg (> 20 deg)。
+    EXPECT_LT(angleDeg(n_world, up_body), 2.0) << "world normal = " << n_world.transpose();
+    EXPECT_GT(angleDeg(n_world, V3D(0.0, 0.0, 1.0)), 20.0);
+
+    PointVec map;
+    ASSERT_TRUE(f.getGlobalMap(map));
+    ASSERT_FALSE(map.empty());
+    V3D n_map;
+    ASSERT_TRUE(planeNormal(map, n_map));
+    if (n_map.dot(up_body) < 0.0) n_map = -n_map;
+    EXPECT_LT(angleDeg(n_map, up_body), 2.0) << "map normal = " << n_map.transpose();
+
+    std::remove(path.c_str());
 }

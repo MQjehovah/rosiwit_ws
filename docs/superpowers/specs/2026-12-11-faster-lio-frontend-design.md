@@ -354,11 +354,16 @@ Phase 1 验收通过：standalone 配置/构建完成，核心库就绪（Task 3
 `Create` 用例覆盖并通过；核心无 ROS；全量测试相对基线无回归。既有 11 个失败是 GCC 7.5 /
 PCL 1.8 / gtest 1.8 / 缺 Sophus 头等环境问题，均已在基线复现，不计为本次回归。
 
-## 15. Phase 2 离线验证记录（2026-12-11，Task 5）
+## 15. Phase 2 离线验证记录（2026-12-11，Task 5；Task 6 复验见 §15.9）
 
-**结论：链路已跑通，但地图帧未通过验收——FASTER-LIO 的世界系没有重力对齐，在万集 722
-俯装 41.6° 的 bag 上整张地图倾斜 42.6°。在补重力对齐之前不得切换出厂默认 / 上 AO3。**
+**Task 5 结论：链路已跑通，但地图帧未通过验收——FASTER-LIO 的世界系没有重力对齐，在万集 722
+俯装 41.6° 的 bag 上整张地图倾斜 42.6°。**
 其余指标（轨迹形状、关键帧、全局图、IMU 同步）均正常，详见 15.4–15.6。
+
+**Task 6 结论（2026-12-11）：适配层补重力对齐后地图帧验收通过**——同一 bag 复跑，
+地面法向与 +z 夹角 **1.07°**（< 2°），与 fast_lio2 SE(3) 对齐后平移 **mean 0.040 m**（< 5 cm）、
+姿态 **p95 1.74°**（< 3°），固定世界旋转从 42.44° 降到 1.10°；帧数/丢帧/关键帧无异常。
+`modules.frontend` 出厂默认仍不切换。详见 §15.9。
 
 ### 15.1 环境、bag 与工具链
 
@@ -405,6 +410,7 @@ mapping:
 
 `global.extrinsics` 保持默认单位阵、`global.input.acc_scale/gyro_scale=1.0`；`mapping.faster_lio`
 不重复外参/尺度/噪声。`default.yaml` 只加注释，`modules.frontend` 出厂默认仍是 `fast_lio2_frontend`。
+`mapping.frontend.gravity_align: true` 沿用 `default.yaml`（Task 6 起 faster_lio 适配层也读它，见 §15.9）。
 
 ### 15.3 运行命令
 
@@ -483,11 +489,13 @@ rotation residual after alignment: mean=1.28deg p95=2.19deg max=5.19deg
 `mapping.frontend.gravity_align: true` 会把 `r_wi` 旋到重力
 （`src/algorithms/fast_lio2/map_builder/imu_processor.cpp:110-116`）。本 bag 的 IMU 实测
 `g_tilt=41.56°`（`[FLIO2] init diag`），所以 FASTER-LIO 输出地图倾斜 ≈41.6°。
-`parseFasterLioConfig` 不读 `mapping.frontend.gravity_align`，上游也没有对应开关。
+Task 5 时 `parseFasterLioConfig` 不读 `mapping.frontend.gravity_align`，上游也没有对应开关；
+**Task 6 已在适配层补上（不读核心数学），见 §15.9**。
 
 **影响**：`getClouds(world)`、`getKeyFrame().pose`、`getGlobalMap` 都在倾斜世界系；ROS 层
 `composeRightInv(out.pose, baseFootprintLidar())` 再叠安装外参后，`/lio_odom` 的 base 位姿俯仰
 ≈42°，2D 栅格/导航/定位（z-up 假设）不可用。这正是 Step 2 要检查的“地图二次旋转”。
+（Task 6 修复后 `/lio_odom` 世界系 z 朝上，§15.9。）
 
 ### 15.6 `m_direct_imu` / IMU 空洞策略结论
 
@@ -524,11 +532,92 @@ rotation residual after alignment: mean=1.28deg p95=2.19deg max=5.19deg
 
 1. **链路层面 Phase 2 通过**：`modules.frontend: faster_lio_frontend` 可切换，
    odom/keyframe/global map 持续输出，IMU 同步无双积分，轨迹形状与 fast_lio2 一致。
-2. **地图帧验收不通过**：缺重力对齐，地图倾斜 42.6°，不得切默认/上 AO3。
-3. 建议后续任务（不属 Task 5 的“配置/链路”范围）二选一：
-   - **适配层**：在 `FasterLioFrontend` 用首帧 IMU 均值 acc 求常量 `R_align`
-     （与 fast_lio2 `gravity_align` 同式），对 `getOdometry` 的 pose/vel、`getClouds` 的 world、
-     `getKeyFrame` 的 pose、`getGlobalMap` 统一左乘；不动核心数学。
-   - **核心**：给 `LaserMapping`/`IMUProcess` 增加 `gravity_align` 开关（改数学，需单独评审）。
-   验收断言：地面法向与 z 夹角 < 2°，与 fast_lio2 对齐后平移残差 < 5 cm、姿态残差 < 3°。
-4. **CPU 目标**需在 AO3 ARM 上复测；本机数据仅作链路/一致性证据。
+2. **地图帧（Task 5）不通过 → Task 6 修复后通过**：缺重力对齐时地图倾斜 42.6°；
+   适配层 `R_align` 上线后地面法向与 +z 夹角 1.07°、与 fast_lio2 姿态 p95 1.74°（§15.9）。
+   出厂默认仍未切换，AO3 站点验证（Task 7）后再定。
+3. 已采用的方案（Task 6 完成）：**适配层**在 `FasterLioFrontend` 用首个被覆盖帧的 IMU 均值 acc
+   求常量 `R_align`（与 fast_lio2 `gravity_align` 同式），对 `getOdometry` 的 pose/vel、
+   `getClouds` 的 world、`getKeyFrame` 的 pose、`getGlobalMap` 统一左乘；不动核心数学。
+   未采用的备选：给 `LaserMapping`/`IMUProcess` 增加 `gravity_align` 开关（改数学，需单独评审）。
+   验收断言：地面法向与 z 夹角 < 2°，与 fast_lio2 对齐后平移残差 < 5 cm、姿态残差 < 3°——均已满足。
+4. **CPU 目标**需在 AO3 ARM 上复测；本机数据仅作链路/一致性证据（Task 6 复跑 CPU 76.4 s/126 s，
+   与 Task 5 的 79.2 s 同级，对齐开销可忽略）。
+
+### 15.9 Task 6 复验：适配层重力对齐（2026-12-11）
+
+**实现**（只改适配层，`third_party/faster_lio/**` 与核心数学零改动）：
+
+- `FasterLioConfig` 新增 `gravity_align`（默认 `true`），读 `mapping.frontend.gravity_align`
+  （与 fast_lio2/point_lio 共用同一个键）；`mapping.faster_lio.gravity_align` 不读取，出现时告警。
+- 首个**被 IMU 覆盖、真正送进核心**的帧（`onLidar` 中 `covered` 且未冻结，入队前，持
+  `m_process_mu`）：用该帧 IMU 窗（`time <= end_time`，不含前瞻样本）的均值 acc 计算
+  `R_align = Quaterniond::FromTwoVectors((-mean_acc).normalized(), (0,0,-1))` 并冻结。
+  为使样本集与核心 `ImuProcess::IMUInit` 首次看到的 `meas.imu_` 完全一致，未被覆盖、但已推进
+  核心的样本先累加，到首个覆盖帧一并参与均值（正常起始时该累加为空，即本帧窗）。
+  `gravity_align: false` 时同样冻结为单位阵（不再重算）。
+- 统一左乘 `R_align`：`getOdometry` 的 `rot/trans/vel`、`getClouds` 的 `world`、
+  `getKeyFrame().pose`（核心 `getOdometry` 返回后、阈值比较前做一次）、`getGlobalMap`。
+  `body` / `KeyFrame.cloud` 不变（仍是 IMU body）。日志每实例一次：
+  `[FasterLio] gravity_align=1 tilt=41.5628deg samples=3 |a|=9.87097` / `gravity_align=0`。
+- 单测（`test_faster_lio_frontend`，7/7 通过）：新增 `GravityAlignRotatesWorldToZUp`
+  （30° 倾斜 acc + 世界水平地面，断言 `odom.rot*(-acc)` ≈ -z、world 地面法向 < 2°、
+  body 仍是倾斜 body up、`KeyFrame.pose` 与对齐后 odom 一致、全局图水平）与
+  `GravityAlignDisabledKeepsInitialFrame`（`odom.rot ≈ I`、world/map 仍倾斜 > 20°）；
+  既有 5 个用例不变（`acc=(0,0,9.81)` → `R_align=I`）。
+
+**复跑**（与 §15.1/§15.3 同一环境、同一 bag、同一 `run_eval.sh`；只把 3 个改动文件同步到
+`/home/jmq/faster-lio-phase2/src/rosiwit_slam` 后重建 `rosiwit_slam_ros1_node`）：
+
+```bash
+# WSL2 Ubuntu 18.04 / GCC 7.5 / ROS Melodic
+cd /home/jmq/faster-lio-phase2/ros1_ws && source /opt/ros/melodic/setup.bash
+cmake --build build --target rosiwit_slam_ros1_node -- -j4
+bash /home/jmq/fl_phase2_eval/run_eval.sh fl 1.0 /home/jmq/remap_20261202.bag \
+     /home/jmq/fl_phase2_eval/out_fl_grav
+python2 tools/offline_eval/extract_bag.py /home/jmq/fl_phase2_eval/out_fl_grav/topics.bag \
+     /home/jmq/fl_phase2_eval/out_fl_grav/run
+python2 tools/offline_eval/compare_traj.py /home/jmq/fl_phase2_eval/out_fl_grav/run_tum.txt \
+     /home/jmq/fl_phase2_eval/out_flio2/run_tum.txt
+python2 tools/offline_eval/map_plane.py /home/jmq/fl_phase2_eval/out_fl_grav/topics.bag
+python2 tools/offline_eval/map_plane.py /home/jmq/fl_phase2_eval/out_flio2/topics.bag
+```
+
+bag sha256 复核仍为 `9e3a1007f774ff01b6774fdb20936a2cc04a3591357e06f03f632d30665e4fd5`。
+输出（原样）：
+
+```
+[FasterLio] gravity_align=1 tilt=41.5628deg samples=3 |a|=9.87097
+odom_msgs=6730 map_msgs=3 map_points=9326 map_frame=map path_poses=1247
+t=[1796220281.260, 1796220407.457] path_len=21.89m x=[-0.03, 8.43] y=[-1.22, 4.30] z=[-1.06, -0.91]
+first=(-0.006,0.454,-0.981) last=(6.139,0.239,-0.945)
+paired unique stamps=1243/1247 (99.7%), max_dt=0.000000s
+trans residual after SE(3) alignment: mean=0.040m median=0.036m p95=0.086m max=0.104m
+constant frame rotation R: 1.10deg
+rotation residual after alignment: mean=1.19deg p95=1.74deg max=2.98deg
+path_len A=21.88m B=21.74m
+A span=[ 8.46  5.52  0.15] B span=[ 8.62  5.55  0.12]
+points=9326 frame=map
+dominant plane: inliers=1732 (18.6%) normal=[0.0003 0.0186 0.9998] angle_to_z=1.07deg
+points=10746 frame=map     # fast_lio2 基线, 同一工具
+dominant plane: inliers=1956 (18.2%) normal=[0.0066 0.0141 0.9999] angle_to_z=0.89deg
+# node.log: [sync]=0, skip(no IMU coverage)=0, IMU gap=0, dropped_frames=0, keyframes=56
+# timing: cpu_play_s=76.400 wall_play_s=127.460
+```
+
+| 验收项 | 目标 | Task 5（无对齐） | Task 6（对齐后） |
+|---|---|---|---|
+| 地图主平面法向与 +z 夹角 | **< 2°** | 42.62° | **1.07°** ✅ |
+| 与 fast_lio2 SE(3) 对齐后平移 mean / p95 | **mean < 5 cm** | 0.042 / 0.087 m | **0.040 / 0.086 m** ✅ |
+| 姿态残差（对齐后）mean / p95 | **p95 < 3°** | 1.28 / 2.19° | **1.19 / 1.74°** ✅ |
+| 对齐所需固定世界旋转 | — | 42.44° | **1.10°** |
+| 位姿帧数 / 丢帧 / 关键帧 | 无异常 | 1246 / 0 / 56 | 1247 / 0 / 56 ✅ |
+
+说明：
+
+- 首帧位姿 1 帧之差（1247 vs 1246、`/lio_odom` 首帧早 0.1 s）是回放/录制启动时序，不是丢帧
+  （`dropped_frames=0`、`[sync]` 0 条）。
+- `/global_map` 点数 9326 vs 9877（-5.6%）是 iVox 轴对齐体素在旋转后的成员变化，不是地图缺失；
+  轨迹路径长度/包围盒不变（21.88 vs 21.74 m，span 8.46/5.52/0.15 vs 8.62/5.55/0.12 m）。
+- `samples=3`：本 bag 首个被覆盖的 lidar 帧对应的 IMU 窗只有 3 个样本（起始瞬态）。倾斜角
+  41.5628° 与 fast_lio2 `[FLIO2] init diag` 的 `g_tilt=41.56°` 一致；日志保留 `samples=`/`|a|`
+  供现场诊断（若 IMU 起始异常，可据此判断）。
