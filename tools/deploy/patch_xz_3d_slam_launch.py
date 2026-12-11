@@ -1,10 +1,13 @@
 # -*- coding: utf-8 -*-
-"""把反光贴板对节点加进设备的 xz_3d_slam.launch（幂等，带备份，XML 校验）。
+"""把反光贴板对节点加进设备的 xz_3d_slam.launch，并把核心节点名改为 rosiwit_slam。
 
-可重复执行: 已经加过就只做校验。
+幂等：已经改过就只做校验；备份只在第一次创建（不会被二次运行覆盖）。
+
+可重复执行（xz_3d_slam 包升级后重跑一次即可恢复到本项目的配置）。
 """
 from __future__ import print_function
 
+import os
 import shutil
 import sys
 import xml.dom.minidom as minidom
@@ -24,28 +27,38 @@ BLOCK = """
   </include>
 """
 
+OLD_NODE = 'name="xz_3d_slam" pkg="rosiwit_slam_ros1"'
+NEW_NODE = 'name="rosiwit_slam" pkg="rosiwit_slam_ros1"'
+
 
 def main():
     with open(P) as f:
         s = f.read()
-    if 'reflector_pair.launch' in s:
-        print('already patched, skip')
-    else:
+    original = s
+
+    if 'reflector_pair.launch' not in s:
         if '</launch>' not in s:
             print('ERROR: no </launch> in %s' % P)
             return 1
-        shutil.copy2(P, BAK)
         s = s.replace('</launch>', BLOCK + '\n</launch>')
+        print('+ added reflector_pair include')
+
+    if OLD_NODE in s:
+        s = s.replace(OLD_NODE, NEW_NODE)
+        print('+ renamed node xz_3d_slam -> rosiwit_slam')
+
+    if s == original:
+        print('already patched, skip')
+    else:
+        if not os.path.exists(BAK):
+            shutil.copy2(P, BAK)
+            print('  backup -> %s' % BAK)
         with open(P, 'w') as f:
             f.write(s)
-        print('patched, backup=%s' % BAK)
+        print('  written')
+
     minidom.parse(P)
     print('xml ok')
-    with open(P) as f:
-        lines = f.read().splitlines()
-    print('--- tail ---')
-    for line in lines[-12:]:
-        print(line)
     return 0
 
 
