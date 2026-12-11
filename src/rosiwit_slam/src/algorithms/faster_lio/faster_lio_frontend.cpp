@@ -107,7 +107,10 @@ std::string writeCoreYaml(const FasterLioConfig& c) {
     ofs << "  b_gyr_cov: " << c.gyro_bias_random_walk << "\n";
     ofs << "  b_acc_cov: " << c.acc_bias_random_walk << "\n";
     ofs << "  det_range: " << c.det_range << "\n";
-    ofs << "  extrinsic_est_en: " << (c.extrinsic_est_en ? "true" : "false") << "\n";
+    // Phase 1: 点云导出 (getClouds/KeyFrame.cloud) 始终用配置的 r_il/t_il, 不跟随
+    // 核心的在线外参估计, 否则 body 与 world 不在同一外参下。强制关闭在线估计;
+    // 配置里若写了 estimate_imu_lidar_extrinsic=true, parseFasterLioConfig 告警。
+    ofs << "  extrinsic_est_en: false\n";
     ofs << "  extrinsic_T: [" << c.t_il.x() << ", " << c.t_il.y() << ", " << c.t_il.z() << "]\n";
     ofs << "  extrinsic_R: [";
     for (int r = 0; r < 3; ++r) {
@@ -273,6 +276,17 @@ bool parseFasterLioConfig(const std::string& config_path, FasterLioConfig& out) 
                   << std::endl;
         return false;
     }
+
+    // Phase 1 不支持在线外参估计: 核心会用估计出的 offset_R_L_I 建 world cloud,
+    // 而 getClouds/KeyFrame.cloud 仍用配置的 r_il/t_il, body 与 world 会不一致。
+    // 显式关闭并告警 (不要静默接受一个不生效的开关)。
+    if (out.extrinsic_est_en) {
+        std::cerr << "[FasterLio Config] WARN: global.extrinsics.estimate_imu_lidar_extrinsic=true "
+                     "在 Phase 1 不支持: 点云导出固定使用配置的 r_il/t_il, 在线估计会让 body 与 "
+                     "world 不再同一外参; 已强制 extrinsic_est_en=false"
+                  << std::endl;
+        out.extrinsic_est_en = false;
+    }
     return true;
 }
 
@@ -304,6 +318,7 @@ bool FasterLioFrontend::init(const std::string& config_path) {
               << rpy.y() * 180.0 / M_PI << " " << rpy.x() * 180.0 / M_PI << "] t_il=["
               << m_config.t_il.transpose() << "] acc_scale=" << m_config.acc_scale
               << " gyro_scale=" << m_config.gyro_scale
+              << " esti_il=" << (m_config.extrinsic_est_en ? 1 : 0)
               << " keyframe=" << m_config.keyframe_trans_thresh << "m/"
               << m_config.keyframe_rot_thresh << "rad" << std::endl;
     return true;
@@ -343,6 +358,13 @@ void FasterLioFrontend::onLidar(const LidarFrame& f) {
         m_frame_ok = false;
     }
     if (!f.cloud || f.cloud->empty()) return;
+    if (!(f.end_time > f.start_time)) {
+        // 上游对 end <= start 的帧会改用点云 curvature 推算 end_time
+        // (laser_mapping.cc:269-273), 覆盖判定就不可靠了; 这种帧直接拒绝。
+        std::cerr << "[FasterLio] invalid lidar frame time range: start=" << f.start_time
+                  << " end=" << f.end_time << std::endl;
+        return;
+    }
 
     if (f.imu_gap) {
         static int gap_log = 0;
@@ -355,14 +377,22 @@ void FasterLioFrontend::onLidar(const LidarFrame& f) {
 
     // 只消费本帧时间窗内的 IMU, 外加 1 个 >= end_time 的前瞻样本
     // (上游 SyncPackages 要求 last_timestamp_imu >= lidar_end_time)。
+    //
+    // 覆盖判定必须在入队前做: SyncPackages 先写 lidar_end_time_ 再查 IMU 覆盖
+    // (laser_mapping.cc:264-280), 覆盖不足时它已经把 lidar_end_time_ 推进到本帧
+    // end_time, 而 state_point_/scan_down_* 还是上一帧的 —— 这种帧一旦入队,
+    // getOdometry/getClouds 就会用新时间戳返回旧状态 (退化帧同理: 核心先 pop
+    // 再在 "No point/Too few points" 处 return false, 状态也不更新)。
     std::vector<IMUSample, Eigen::aligned_allocator<IMUSample>> window;
+    bool covered = false;
     {
         std::lock_guard<std::mutex> lk(m_imu_mu);
+        covered = !m_imu_buffer.empty() && m_imu_buffer.back().time >= f.end_time - 1e-9;
         size_t n = 0;
         while (n < m_imu_buffer.size() && m_imu_buffer[n].time <= f.end_time + 1e-9) ++n;
         window.assign(m_imu_buffer.begin(), m_imu_buffer.begin() + static_cast<std::ptrdiff_t>(n));
-        if (n < m_imu_buffer.size()) {
-            window.push_back(m_imu_buffer[n]);
+        if (covered && n < m_imu_buffer.size()) {
+            window.push_back(m_imu_buffer[n]);   // 前瞻样本: 让 SyncPackages 能通过
             ++n;
         }
         m_imu_buffer.erase(m_imu_buffer.begin(), m_imu_buffer.begin() + static_cast<std::ptrdiff_t>(n));
@@ -370,12 +400,22 @@ void FasterLioFrontend::onLidar(const LidarFrame& f) {
 
     std::lock_guard<std::mutex> lk(m_process_mu);
     for (const auto& s : window) m_core->inputImu(s);
-    m_core->inputCloud(f.cloud, f.start_time, f.end_time);
-    // 同步入口: 一帧一条 LiDAR。若上一帧因 IMU 覆盖不足留在缓冲里, 这里一并消化。
-    while (m_core->processOnce()) {
+    if (!covered) {
+        // 没有覆盖到帧结束的 IMU: 不把本帧送进核心 (否则只会用旧状态换一个新时间戳)。
+        // 已消费的 IMU 留在核心缓冲里, 下一帧的窗口/传播会带上。
+        static int uncovered_log = 0;
+        if (++uncovered_log <= 10 || uncovered_log % 50 == 0) {
+            std::cerr << "[FasterLio] skip lidar frame without IMU coverage at " << f.end_time
+                      << " (total=" << uncovered_log << ")" << std::endl;
+        }
+        return;
     }
-    PoseStamped latest;
-    m_frame_ok = m_core->getOdometry(latest) && latest.time >= f.end_time - 1e-9;
+    m_core->inputCloud(f.cloud, f.start_time, f.end_time);
+    // 覆盖已保证, 所以本帧的 SyncPackages 一定成功; processOnce 的返回值即
+    // "这一帧真的走完了更新" 的信号 (IMU 初始化帧 / 点太少 / 退化帧都是 false)。
+    bool processed = false;
+    while (m_core->processOnce()) processed = true;
+    m_frame_ok = processed;
 }
 
 bool FasterLioFrontend::getOdometry(PoseStamped& out) {

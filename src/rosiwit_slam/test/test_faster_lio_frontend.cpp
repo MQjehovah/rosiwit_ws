@@ -103,6 +103,20 @@ mapping:
     extrinsic_R: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
 )";
 
+// Asks for online IMU-lidar extrinsic estimation (Phase 1 must force it off).
+const char* kEstimateExtrinsicYaml = R"(
+global:
+  extrinsics:
+    estimate_imu_lidar_extrinsic: true
+  input:
+    acc_scale: 1.0
+    gyro_scale: 1.0
+mapping:
+  frontend:
+    acc_noise: 0.05
+    gyro_noise: 0.05
+)";
+
 std::string writeYaml(const std::string& name, const std::string& body) {
     std::ofstream ofs(name);
     EXPECT_TRUE(ofs.good());
@@ -260,4 +274,109 @@ TEST(FasterLioFrontend, ConfigSourcesAndDuplicateExtrinsicWarning) {
     // 未配置的关键帧阈值保持 fast_lio2 默认。
     EXPECT_DOUBLE_EQ(cfg.keyframe_trans_thresh, 1.0);
     EXPECT_DOUBLE_EQ(cfg.keyframe_rot_thresh, 0.17);
+}
+
+// Review finding 1: a frame the core skips must NOT publish the previous
+// frame's pose/cloud under the new timestamp. Covers both skip paths:
+//   (a) no IMU coverage to the frame end (SyncPackages would advance
+//       lidar_end_time_ without updating state),
+//   (b) full coverage but a degenerate scan (sync succeeds, then the core
+//       returns false at "Too few points" and leaves the old state/cloud).
+TEST(FasterLioFrontend, SkippedFrameDoesNotPublishStaleOutput) {
+    const std::string path = writeYaml("test_faster_lio_frontend_skip.yaml", kFrontendYaml);
+    FasterLioFrontend f;
+    ASSERT_TRUE(f.init(path));
+
+    double t = 0.0;
+    double last_end = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        const double start = 0.1 * i;
+        last_end = start + 0.1;
+        feedImuUntil(f, t, last_end + 0.02);
+        rosiwit_slam::LidarFrame frame;
+        frame.cloud = makeRectPlane();
+        frame.start_time = start;
+        frame.end_time = last_end;
+        f.onLidar(frame);
+    }
+    PoseStamped good;
+    ASSERT_TRUE(f.getOdometry(good));
+    EXPECT_NEAR(good.time, last_end, 1e-9);
+    CloudType::Ptr good_body, good_world;
+    ASSERT_TRUE(f.getClouds(good_body, good_world));
+
+    // (a) Frame starts at last_end but no IMU sample reaches its end_time.
+    {
+        rosiwit_slam::LidarFrame frame;
+        frame.cloud = makeRectPlane();
+        frame.start_time = last_end;
+        frame.end_time = last_end + 0.1;
+        frame.imu_gap = true;
+        f.onLidar(frame);
+        PoseStamped out;
+        EXPECT_FALSE(f.getOdometry(out));
+        CloudType::Ptr b, w;
+        EXPECT_FALSE(f.getClouds(b, w));
+    }
+
+    // (b) IMU coverage exists, but the scan is degenerate (< 5 downsampled points).
+    {
+        const double start = last_end + 0.1;
+        const double end = start + 0.1;
+        feedImuUntil(f, t, end + 0.02);
+        CloudType::Ptr tiny(new CloudType());
+        pcl::PointXYZINormal p;
+        p.x = 0.0f;
+        p.y = 0.0f;
+        p.z = 0.0f;
+        p.intensity = 1.0f;
+        p.curvature = 0.0f;
+        tiny->push_back(p);
+        tiny->push_back(p);
+        rosiwit_slam::LidarFrame frame;
+        frame.cloud = tiny;
+        frame.start_time = start;
+        frame.end_time = end;
+        f.onLidar(frame);
+        PoseStamped out;
+        EXPECT_FALSE(f.getOdometry(out));
+        CloudType::Ptr b, w;
+        EXPECT_FALSE(f.getClouds(b, w));
+    }
+
+    // Recovery: the next good frame reports its own end time (no stale advance).
+    {
+        const double start = last_end + 0.2;
+        const double end = start + 0.1;
+        feedImuUntil(f, t, end + 0.02);
+        rosiwit_slam::LidarFrame frame;
+        frame.cloud = makeRectPlane();
+        frame.start_time = start;
+        frame.end_time = end;
+        f.onLidar(frame);
+        PoseStamped out;
+        ASSERT_TRUE(f.getOdometry(out));
+        EXPECT_NEAR(out.time, end, 1e-9);
+        EXPECT_GT(out.time, last_end);
+        CloudType::Ptr b, w;
+        EXPECT_TRUE(f.getClouds(b, w));
+    }
+
+    std::remove(path.c_str());
+}
+
+// Review finding 2: online extrinsic estimation is not supported in Phase 1
+// (body export stays on the configured r_il/t_il); it must be forced off with
+// a visible warning instead of silently producing an inconsistent body frame.
+TEST(FasterLioFrontend, EstimateExtrinsicIsForcedOffWithWarning) {
+    const std::string path = writeYaml("test_faster_lio_frontend_esti.yaml", kEstimateExtrinsicYaml);
+    FasterLioConfig cfg;
+    testing::internal::CaptureStderr();
+    const bool ok = parseFasterLioConfig(path, cfg);
+    const std::string err = testing::internal::GetCapturedStderr();
+    std::remove(path.c_str());
+
+    ASSERT_TRUE(ok) << err;
+    EXPECT_FALSE(cfg.extrinsic_est_en);
+    EXPECT_NE(err.find("estimate_imu_lidar_extrinsic"), std::string::npos) << err;
 }
