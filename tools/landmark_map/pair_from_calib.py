@@ -59,7 +59,11 @@ def main():
     ap.add_argument('calib_yaml')
     ap.add_argument('--codes', default='0.20,0.29,0.41,0.50')
     ap.add_argument('--expect-spacing', type=float, default=0.0,
-                    help='相邻两对之间的期望距离 (m), 例如扶梯段长 30')
+                    help='共线布局: 相邻两对之间的期望距离 (m)')
+    ap.add_argument('--expect-len', type=float, default=0.0,
+                    help='四边形布局: 两站沿轴间距 (m)')
+    ap.add_argument('--expect-width', type=float, default=0.0,
+                    help='四边形布局: 左右两侧宽度 (m)')
     ap.add_argument('--tol', type=float, default=0.03)
     args = ap.parse_args()
 
@@ -115,18 +119,45 @@ def main():
     s = [((p[0] - cx) * ux + (p[1] - cy) * uy) for p in centers]
     d = [(-(p[0] - cx) * uy + (p[1] - cy) * ux) for p in centers]
     order = sorted(range(n), key=lambda k: s[k])
-    print('\n轴向 (%.3f, %.3f)  对心横向偏差 max=%.3f m  (共线则 ~0)' %
-          (ux, uy, max(abs(v) for v in d)))
-    print('沿轴坐标: ' + ', '.join('%.2f' % s[k] for k in order))
-    gaps = [s[order[i + 1]] - s[order[i]] for i in range(n - 1)]
-    print('相邻间距: ' + ', '.join('%.2f' % g for g in gaps))
-    if args.expect_spacing > 0:
-        bad = [g for g in gaps if abs(g - args.expect_spacing) > 2.0]
-        if bad:
-            print('!! 与期望 %.1f m 不符的间距: %s' %
-                  (args.expect_spacing, ', '.join('%.1f' % b for b in bad)))
-        else:
-            print('OK: 相邻间距都在 %.1f ± 2 m 内' % args.expect_spacing)
+    print('\n轴向 (%.3f, %.3f)' % (ux, uy))
+    print('  %-4s %10s %10s' % ('pair', 'along(m)', 'across(m)'))
+    for k in order:
+        nm = ('A-1', 'A-2', 'B-1', 'B-2')[k] if k < 4 else ('P%d' % k)
+        print('  %-4s %10.3f %10.3f' % (nm, s[k], d[k]))
+
+    # ---- 布局判定: 四边形 (两站 x 两侧) 还是共线 ----
+    ss = [s[k] for k in order]
+    gaps = [ss[i + 1] - ss[i] for i in range(len(ss) - 1)]
+    quad = (n == 4 and min(gaps) < 3.0 and max(gaps) > 5.0)
+    if quad:
+        a, b = order[:2], order[2:]
+        sa = sum(s[k] for k in a) / 2.0
+        sb = sum(s[k] for k in b) / 2.0
+        wa = abs(d[a[0]] - d[a[1]])
+        wb = abs(d[b[0]] - d[b[1]])
+        print('\n四边形: 两站沿轴间距 L = %.2f m' % abs(sb - sa))
+        print('        横向宽度: 站1 W=%.2f m, 站2 W=%.2f m' % (wa, wb))
+        print('        对角线: %.2f m (矩形应为 sqrt(L^2+W^2))'
+              % math.hypot(abs(sb - sa), 0.5 * (wa + wb)))
+        if args.expect_len > 0:
+            e = abs(abs(sb - sa) - args.expect_len)
+            print(('  OK: L 在 %.1f ± 2 m 内' % args.expect_len) if e <= 2.0
+                  else '  !! L 与期望 %.1f m 差 %.2f m' % (args.expect_len, e))
+        if args.expect_width > 0:
+            for nm, w in (('站1', wa), ('站2', wb)):
+                e = abs(w - args.expect_width)
+                print(('  OK: %s W 在 %.1f ± 2 m 内' % (nm, args.expect_width)) if e <= 2.0
+                      else '  !! %s W=%.2f 与期望 %.1f m 差 %.2f m'
+                      % (nm, w, args.expect_width, e))
+    else:
+        print('\n相邻间距(沿轴): ' + ', '.join('%.2f' % g for g in gaps))
+        if args.expect_spacing > 0:
+            bad = [g for g in gaps if abs(g - args.expect_spacing) > 2.0]
+            if bad:
+                print('!! 与期望 %.1f m 不符: %s' %
+                      (args.expect_spacing, ', '.join('%.1f' % b for b in bad)))
+            else:
+                print('OK: 相邻间距都在 %.1f ± 2 m 内' % args.expect_spacing)
 
     # ---- 输出配置 ----
     print('\n# ===== 粘贴到 config/reflector.yaml (每对两块板) =====')
