@@ -71,8 +71,9 @@ def cluster_centroids(xyz, intensity, intensity_min=100.0, min_range=0.3,
     r2 = pts[:, 0] ** 2 + pts[:, 1] ** 2 + pts[:, 2] ** 2
     m = np.isfinite(pts).all(axis=1) & (it >= intensity_min)
     if min_range > 0.0:
-        # NaN 会触发 invalid-value 警告; 先只对有限点比较
-        m &= np.nan_to_num(r2, nan=-1.0, posinf=-1.0) >= min_range * min_range
+        # 非有限点先换成 -1 再比较: 既排除它们, 又不让 NaN 触发 invalid-value 警告。
+        # (不能用 nan_to_num(nan=...): 老 numpy / python2 不支持该关键字)
+        m &= np.where(np.isfinite(r2), r2, -1.0) >= min_range * min_range
     sel = pts[m]
     n = int(sel.shape[0])
     if n < min_pts:
