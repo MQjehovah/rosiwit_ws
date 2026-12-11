@@ -73,7 +73,7 @@ export interface DisplayItem {
   id: string
   topic: string
   type: string
-  /** topic = 订阅 ROS 话题；pcd = 本地 PCD 文件 */
+  /** topic = 订阅 ROS 话题；pcd = 本地 PCD / xzmap 文件 */
   source: 'topic' | 'pcd'
   pcdName: string
   renderer: RendererKind
@@ -169,7 +169,7 @@ export const state = reactive({
   topics: [] as Array<{ name: string; type: string }>,
   topicQuery: '',
   displayError: '',
-  /** 本地 PCD 显示项的点数 / 版本（用于触发重绘） */
+  /** 本地地图显示项的点数 / 版本（用于触发重绘） */
   pcdCounts: {} as Record<string, number>,
   pcdVersion: 0,
   /** 图像话题最新帧（Blob URL） */
@@ -361,7 +361,7 @@ export function getPcdCloud(id: string): CloudData | undefined {
   return PCD_CLOUDS.get(id)
 }
 
-/** 本地 PCD → CloudData：有 intensity 就先算好固定色标顶点色，切到「强度/持久度」立即生效。 */
+/** 本地地图（PCD / xzmap）→ CloudData：有 intensity 就先算好固定色标顶点色，切到「强度/持久度」立即生效。 */
 function cloudFromLoadedMap(loaded: LoadedMap): CloudData {
   return {
     positions: loaded.positions,
@@ -456,8 +456,8 @@ export function removeDisplay(id: string): void {
   saveDisplays()
 }
 
-/** 新建一个“本地 PCD”显示项；随后在显示项里选择文件。 */
-/** 把一个本地 PCD 文件绑定到显示项。 */
+/** 新建一个“本地地图”显示项；随后在显示项里选择文件。 */
+/** 把一个本地 PCD / xzmap 文件绑定到显示项。 */
 export async function loadPcdIntoDisplay(id: string, file: File): Promise<void> {
   const d = state.displays.find((x) => x.id === id)
   if (!d) return
@@ -480,17 +480,17 @@ export async function loadPcdIntoDisplay(id: string, file: File): Promise<void> 
     })
     pushLog(
       'info',
-      `本地 PCD 已载入：${loaded.name}（${loaded.count.toLocaleString()} 点${
+      `本地地图已载入：${loaded.name}（${loaded.count.toLocaleString()} 点${
         loaded.intensity ? '，带 intensity' : ''
       }）`,
     )
   } catch (e) {
     state.displayError = (e as Error).message
-    pushLog('error', `加载 PCD 失败：${state.displayError}`)
+    pushLog('error', `加载本地地图失败：${state.displayError}`)
   }
 }
 
-/** 刷新后从 IndexedDB 恢复所有本地 PCD 显示项。 */
+/** 刷新后从 IndexedDB 恢复所有本地地图显示项。 */
 export async function restorePcdDisplays(): Promise<void> {
   const targets = state.displays.filter((d) => d.source === 'pcd')
   for (const d of targets) {
@@ -517,14 +517,14 @@ export async function restorePcdDisplays(): Promise<void> {
       state.pcdCounts[d.id] = cached.count
       if (!d.pcdName) d.pcdName = cached.name
       state.pcdVersion++
-      pushLog('info', `已恢复本地 PCD：${d.pcdName}（${cached.count.toLocaleString()} 点）`)
+      pushLog('info', `已恢复本地地图：${d.pcdName}（${cached.count.toLocaleString()} 点）`)
     } catch {
       /* 单个缓存失败不影响其它显示项 */
     }
   }
 }
 
-/** 切换数据源：话题 / 本地 PCD。 */
+/** 切换数据源：话题 / 本地地图。 */
 export function changeDisplaySource(id: string, source: 'topic' | 'pcd'): void {
   const d = state.displays.find((x) => x.id === id)
   if (!d) return
@@ -696,7 +696,7 @@ export async function grabTopic(id: string): Promise<void> {
   const d = state.displays.find((x) => x.id === id)
   if (!d) return
   if (d.source === 'pcd') {
-    state.displayError = '本地 PCD 显示项请重新选择文件刷新'
+    state.displayError = '本地地图显示项请重新选择文件刷新'
     return
   }
   if (ros.status !== 'open') {

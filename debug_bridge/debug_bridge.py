@@ -664,7 +664,8 @@ class OneShot(object):
         self.sub = None
         import rospy
 
-        self.sub = rospy.Subscriber(topic, msg_cls, self._cb, queue_size=1)
+        self.sub = rospy.Subscriber(topic, msg_cls, self._cb, queue_size=1,
+                                    buff_size=2 ** 27)  # 128MB: overlay_map 可达 ~30MB
 
     def _cb(self, msg):
         if self.event.is_set():
@@ -1132,7 +1133,7 @@ class RosSource(object):
         t.daemon = True
         t.start()
 
-    def _sub(self, topic, cls, cb, buff_size=2 ** 22):
+    def _sub(self, topic, cls, cb, buff_size=2 ** 27):
         with self.lock:
             if topic in self.subs:
                 return
@@ -1244,7 +1245,7 @@ class RosSource(object):
                 cls,
                 lambda m: self._on_topic(topic, typ, m),
                 queue_size=1,
-                buff_size=2 ** 24,
+                buff_size=2 ** 27,
             )
             self.sub_specs[topic] = (cls, lambda m: self._on_topic(topic, typ, m), 2 ** 24)
 
@@ -1408,7 +1409,7 @@ class RosSource(object):
         def _cb(msg):
             cb(topic, typ, msg)
 
-        return rospy.Subscriber(topic, cls, _cb, queue_size=1, buff_size=2 ** 22)
+        return rospy.Subscriber(topic, cls, _cb, queue_size=1, buff_size=2 ** 27)
 
 
 # --------------------------------------------------------------------------- demo

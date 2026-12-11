@@ -44,7 +44,7 @@
               @change="changeDisplaySource(d.id, ($event.target as HTMLSelectElement).value as any)"
             >
               <option value="topic">话题</option>
-              <option value="pcd">本地 PCD</option>
+              <option value="pcd">本地 PCD / xzmap</option>
             </select>
           </label>
           <label>
@@ -137,13 +137,13 @@
             抓取
           </button>
           <label v-if="d.source === 'pcd'" class="btn tiny file-btn pcd-file">
-            {{ d.pcdName || '选择 PCD 文件' }}
-            <input type="file" accept=".pcd" @change="onDisplayPcd(d.id, $event)" />
+            {{ d.pcdName || '选择 PCD / xzmap 文件' }}
+            <input type="file" accept=".pcd,.xzmap" @change="onDisplayPcd(d.id, $event)" />
           </label>
         </div>
 
         <div v-if="d.source === 'pcd'" class="display-stats">
-          <span>本地 PCD</span>
+          <span>本地地图</span>
           <span v-if="state.pcdCounts[d.id]">{{ state.pcdCounts[d.id].toLocaleString() }} 点</span>
           <span v-else>未选择文件</span>
         </div>

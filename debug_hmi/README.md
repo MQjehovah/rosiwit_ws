@@ -27,7 +27,7 @@ mv ~/.local/node-v18.20.4-linux-x64 ~/.local/node
 
 ./dev.sh install       # npm install
 ./dev.sh dev           # vite，监听 0.0.0.0:5173
-./dev.sh test          # 解码 / TF / PCD / 导航点 / SLAM 调试状态解析单测（不连设备）
+./dev.sh test          # 解码 / TF / PCD / xzmap / 导航点 / SLAM 调试状态解析单测（不连设备）
 ./dev.sh bridge-test   # debug_bridge 端到端测试（demo + WebSocket + protobuf）
 ./dev.sh build         # vue-tsc + 生产构建
 ```
@@ -124,19 +124,26 @@ sudo systemctl restart xzrobot
 
 同样受 SLAM 节点 `global.debug_publish` 控制（仓库默认开）；节点版本不带这个话题时卡片一直显示“等待”。
 
-## 本地 PCD
+## 本地地图（PCD / xzmap）
 
-点云显示项（`PointCloud2` / `PointCloud`）的数据源可以切换成「本地 PCD」，
-直接在卡片里选择本机文件，不需要设备端配合。支持 `ascii` / `binary` / `binary_compressed`（LZF），
-解析后限制在 120 万点，并按显示项写入 IndexedDB；刷新页面自动恢复，不需要重新选择文件。
-PCD 里的 `intensity` 会一起保留（`x y z intensity` 或 `x y z i`）：
-显示项「着色」选「强度/持久度」即可按该标量上色。值全部落在 0~255 时用固定色标
-（与 overlay 的持久度 `w` 一致），超出范围时按文件 min/max 自动拉伸。
+点云显示项（`PointCloud2` / `PointCloud`）的数据源可以切换成「本地 PCD / xzmap」，
+直接在卡片里选择本机文件，不需要设备端配合。
 
-机器上的 `map.xzmap` 可以用 `../debug_bridge/tools/xzmap_to_pcd.py` 转成标准 PCD：
+- **PCD**：支持 `ascii` / `binary` / `binary_compressed`（LZF），`intensity` 会保留（`x y z intensity` 或 `x y z i`）。
+  显示项「着色」选「强度/持久度」即可按该标量上色；值全部落在 0~255 时用固定色标
+  （与 overlay 的持久度 `w` 一致），超出范围时按文件 min/max 自动拉伸。
+- **xzmap**：直接解析机器人定位用的关键帧地图（`kf_frame_poses` + `key_frame_points`，
+  mm/mrad、关键帧局部点），按位姿变换到世界系后复用点云渲染。xzmap 只有 `x/y/z`，
+  没有 intensity/normal；需要强度/法向时用同目录的 `map.pcd`。坐标是 mm 量化、
+  位姿扁平（z/roll/pitch=0），不是原始 float 6-DoF 点云。
+
+解析后限制在 120 万点（实机 xzmap 约 150 万点，会被抽稀），并按显示项写入 IndexedDB；
+刷新页面自动恢复，不需要重新选择文件。
+
+`../debug_bridge/tools/xzmap_to_pcd.py` 仍可用于离线转换、超大图或需要 `--raw` 全量点的场景：
 
 ```bash
-python3 xzmap_to_pcd.py ~/Downloads/map.xzmap -o ~/Downloads/map_0.3m.pcd --voxel 0.3 --max 800000
+python3 xzmap_to_pcd.py ~/Downloads/map.xzmap -o ~/Downloads/map_raw.pcd --raw
 ```
 
 ## 界面
@@ -185,7 +192,7 @@ release/debug_hmi-win32-x64/debug_hmi.exe
 ```
 
 生产模式不直接用 `file://`，而是由主进程在本机随机端口起一个只监听 `127.0.0.1` 的静态服务，
-这样 IndexedDB（PCD / 栅格缓存）、WebSocket 和 `public/models/robot.glb` 都按正常 HTTP 页面工作。
+这样 IndexedDB（地图 / 栅格缓存）、WebSocket 和 `public/models/robot.glb` 都按正常 HTTP 页面工作。
 窗口大小会记录到 Electron 的 `userData`。
 
 如果从 WSL 打包 Windows 时 Electron 下载很慢，可以先用 npm 镜像：
@@ -214,7 +221,7 @@ debug_hmi/
 │   │   ├── slamState.ts # /slam/debug/state 的解析（snake_case → 前端类型）
 │   │   ├── proto/debug_bridge.json # 由 debug_bridge/proto 生成
 │   │   ├── decode.ts    # PointCloud2 / PointCloud / OccupancyGrid / LaserScan / Path / Polygon
-│   │   ├── mapFile.ts   # 标准 PCD 解析（ascii / binary / binary_compressed）
+│   │   ├── mapFile.ts   # 标准 PCD / xzmap 解析（ascii / binary / binary_compressed / xzmap JSON）
 │   │   ├── mapCache.ts  # PCD IndexedDB 缓存
 │   │   ├── gridCache.ts # 栅格快照 IndexedDB 缓存
 │   │   ├── tf.ts        # TF 树、lookup、四元数 → rpy
@@ -238,6 +245,6 @@ debug_bridge/
 
 - 只支持 ROS1。
 - 桥接没有鉴权，默认 `0.0.0.0:9100`；建议只走隧道/内网，必要时 `--host 127.0.0.1`。
-- `/global_map` 和普通话题一样，设备不发布时就没有数据；可用本地 PCD 导入作为替代。
+- `/global_map` 和普通话题一样，设备不发布时就没有数据；可用本地地图（PCD / xzmap）导入作为替代。
 - 超大点云（数百万点）解码和渲染会占用较多内存，建议用体素/点数上限控制。
 - 位姿的 z/rpy 是 TF 真值；如果 `map→odom` 的 z 有偏移，debug_hmi 会如实显示。

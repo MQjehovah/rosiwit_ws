@@ -17,8 +17,137 @@ export interface LoadedMap {
 }
 
 export async function parseMapFile(file: File): Promise<LoadedMap> {
+  if (/\.xzmap$/i.test(file.name)) {
+    return parseXzmapText(await file.text(), file.name)
+  }
   const buffer = await file.arrayBuffer()
-  return parsePcdBuffer(new Uint8Array(buffer), file.name)
+  const bytes = new Uint8Array(buffer)
+  // 没扩展名/扩展名不对时按文件头判断：xzmap 是 JSON，PCD 是 "# .PCD"/"VERSION"
+  const head = new TextDecoder()
+    .decode(bytes.subarray(0, Math.min(bytes.length, 64)))
+    .trimStart()
+  if (head.startsWith('{')) return parseXzmapText(new TextDecoder().decode(bytes), file.name)
+  return parsePcdBuffer(bytes, file.name)
+}
+
+// ------------------------------------------------------------------ xzmap
+//
+// xzmap 是机器人定位用的关键帧地图（JSON）：kf_frame_poses + key_frame_points，
+// 位姿和点都是 mm / mrad，点存的是关键帧局部坐标。这里按位姿变换到世界系，
+// 复用 PCD 的 LoadedMap / PointCloudLayer。
+// 格式依据：ros1_ws/src/rosiwit_slam_ros1/src/io/xzmap_writer.cpp
+
+interface XzmapPose {
+  key_frame_id?: number
+  x?: number
+  y?: number
+  z?: number
+  roll?: number
+  pitch?: number
+  yaw?: number
+}
+
+interface XzmapPoint {
+  x?: number
+  y?: number
+  z?: number
+}
+
+interface XzmapKeyFrame {
+  key_frame_id?: number
+  key_frame_point?: XzmapPoint[]
+}
+
+interface XzmapData {
+  map_name?: string
+  points_size?: number
+  key_frame_size?: number
+  kf_frame_poses?: XzmapPose[]
+  key_frame_points?: XzmapKeyFrame[]
+}
+
+/** R = Rz(yaw) * Ry(pitch) * Rx(roll)，与 debug_bridge/tools/xzmap_to_pcd.py 一致。 */
+function rotZyx(roll: number, pitch: number, yaw: number): number[] {
+  const cr = Math.cos(roll)
+  const sr = Math.sin(roll)
+  const cp = Math.cos(pitch)
+  const sp = Math.sin(pitch)
+  const cy = Math.cos(yaw)
+  const sy = Math.sin(yaw)
+  return [
+    cy * cp,
+    cy * sp * sr - sy * cr,
+    cy * sp * cr + sy * sr,
+    sy * cp,
+    sy * sp * sr + cy * cr,
+    sy * sp * cr - cy * sr,
+    -sp,
+    cp * sr,
+    cp * cr,
+  ]
+}
+
+/** 解析 xzmap JSON 文本（mm/mrad → 世界系米）。缺关键帧字段时抛错，不静默返回空图。 */
+export function parseXzmapText(text: string, name: string): LoadedMap {
+  let data: XzmapData
+  try {
+    data = JSON.parse(text) as XzmapData
+  } catch {
+    throw new Error('xzmap 不是合法 JSON')
+  }
+  const poses = data?.kf_frame_poses
+  const kfs = data?.key_frame_points
+  if (!Array.isArray(poses) || !Array.isArray(kfs)) {
+    throw new Error('不是 xzmap（缺少 kf_frame_poses / key_frame_points）')
+  }
+
+  const poseById = new Map<number, XzmapPose>()
+  for (const p of poses) poseById.set(Number(p?.key_frame_id ?? 0), p)
+
+  let total = 0
+  for (const kf of kfs) {
+    const pts = kf?.key_frame_point
+    if (Array.isArray(pts)) total += pts.length
+  }
+  if (!total) throw new Error('xzmap 点数为 0')
+
+  const out = new Float32Array(total * 3)
+  let n = 0
+  for (const kf of kfs) {
+    const pose = poseById.get(Number(kf?.key_frame_id ?? 0))
+    const pts = kf?.key_frame_point
+    if (!pose || !Array.isArray(pts) || !pts.length) continue
+    const tx = Number(pose.x ?? 0) / 1000
+    const ty = Number(pose.y ?? 0) / 1000
+    const tz = Number(pose.z ?? 0) / 1000
+    const r = rotZyx(
+      Number(pose.roll ?? 0) / 1000,
+      Number(pose.pitch ?? 0) / 1000,
+      Number(pose.yaw ?? 0) / 1000,
+    )
+    for (const pt of pts) {
+      const x = Number(pt?.x ?? 0) / 1000
+      const y = Number(pt?.y ?? 0) / 1000
+      const z = Number(pt?.z ?? 0) / 1000
+      out[n * 3] = r[0] * x + r[1] * y + r[2] * z + tx
+      out[n * 3 + 1] = r[3] * x + r[4] * y + r[5] * z + ty
+      out[n * 3 + 2] = r[6] * x + r[7] * y + r[8] * z + tz
+      n++
+    }
+  }
+  if (!n) throw new Error('xzmap 没有可用点')
+  return {
+    positions: out.slice(0, n * 3),
+    intensity: null,
+    count: n,
+    frame: 'map',
+    name,
+  }
+}
+
+/** 供测试/非 File 场景使用。 */
+export function parseXzmapBuffer(bytes: Uint8Array, name: string): LoadedMap {
+  return parseXzmapText(new TextDecoder().decode(bytes), name)
 }
 
 /** 供测试/非 File 场景使用 */
