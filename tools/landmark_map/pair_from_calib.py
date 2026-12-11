@@ -54,6 +54,12 @@ def canonical_axis(dx, dy):
     return yaw
 
 
+def line_angle_diff(a_deg, b_deg):
+    """两条无向直线的夹角 (0~90 deg)。"""
+    d = (a_deg - b_deg) % 180.0
+    return min(d, 180.0 - d)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('calib_yaml')
@@ -125,39 +131,54 @@ def main():
         nm = ('A-1', 'A-2', 'B-1', 'B-2')[k] if k < 4 else ('P%d' % k)
         print('  %-4s %10.3f %10.3f' % (nm, s[k], d[k]))
 
-    # ---- 布局判定: 四边形 (两站 x 两侧) 还是共线 ----
+    # ---- 凸四边形: 按极角排序成环, 检查对边是否平行 (平行四边形) ----
+    ang = [math.atan2(p[1] - cy, p[0] - cx) for p in centers]
+    cyc = sorted(range(n), key=lambda k: ang[k])
+    print('\n四边形 (按环序):')
+    edges = []
+    for i in range(n):
+        a = centers[cyc[i]]
+        b = centers[cyc[(i + 1) % n]]
+        e = (b[0] - a[0], b[1] - a[1])
+        edges.append(e)
+        print('  边%d: 长度 %7.2f m  方向 %7.1f°'
+              % (i, math.hypot(e[0], e[1]), math.degrees(math.atan2(e[1], e[0]))))
+    if n == 4:
+        # 平行四边形 <=> 对边等长反向
+        r02 = math.hypot(edges[0][0] + edges[2][0], edges[0][1] + edges[2][1])
+        r13 = math.hypot(edges[1][0] + edges[3][0], edges[1][1] + edges[3][1])
+        a0 = math.degrees(math.atan2(edges[0][1], edges[0][0]))
+        a2 = math.degrees(math.atan2(edges[2][1], edges[2][0]))
+        a1 = math.degrees(math.atan2(edges[1][1], edges[1][0]))
+        a3 = math.degrees(math.atan2(edges[3][1], edges[3][0]))
+        d02 = line_angle_diff(a0, a2)
+        d13 = line_angle_diff(a1, a3)
+        print('\n平行四边形校验 (对边应等长且反向):')
+        print('  边0 vs 边2: 长度残差 %.2f m, 方向差 %.2f°' % (r02, d02))
+        print('  边1 vs 边3: 长度残差 %.2f m, 方向差 %.2f°' % (r13, d13))
+        if max(r02, r13) < 0.5 and max(d02, d13) < 1.0:
+            print('  OK: 是平行四边形')
+        else:
+            print('  !! 不是平行四边形 —— 物理上是平行四边形的话,\n'
+                  '     说明测量/地图在这一段有相对 yaw 误差 (边方向差就是偏差角)')
+        print('  两组边长: %.2f m / %.2f m'
+              % (math.hypot(edges[0][0], edges[0][1]),
+                 math.hypot(edges[1][0], edges[1][1])))
+
+    # ---- 两站 x 两侧 (若沿轴分成两簇) ----
     ss = [s[k] for k in order]
     gaps = [ss[i + 1] - ss[i] for i in range(len(ss) - 1)]
-    quad = (n == 4 and min(gaps) < 3.0 and max(gaps) > 5.0)
-    if quad:
+    if n == 4 and min(gaps) < 3.0 and max(gaps) > 5.0:
         a, b = order[:2], order[2:]
-        sa = sum(s[k] for k in a) / 2.0
-        sb = sum(s[k] for k in b) / 2.0
-        wa = abs(d[a[0]] - d[a[1]])
-        wb = abs(d[b[0]] - d[b[1]])
-        print('\n四边形: 两站沿轴间距 L = %.2f m' % abs(sb - sa))
-        print('        横向宽度: 站1 W=%.2f m, 站2 W=%.2f m' % (wa, wb))
-        print('        对角线: %.2f m (矩形应为 sqrt(L^2+W^2))'
-              % math.hypot(abs(sb - sa), 0.5 * (wa + wb)))
-        if args.expect_len > 0:
-            e = abs(abs(sb - sa) - args.expect_len)
-            print(('  OK: L 在 %.1f ± 2 m 内' % args.expect_len) if e <= 2.0
-                  else '  !! L 与期望 %.1f m 差 %.2f m' % (args.expect_len, e))
-        if args.expect_width > 0:
-            for nm, w in (('站1', wa), ('站2', wb)):
-                e = abs(w - args.expect_width)
-                print(('  OK: %s W 在 %.1f ± 2 m 内' % (nm, args.expect_width)) if e <= 2.0
-                      else '  !! %s W=%.2f 与期望 %.1f m 差 %.2f m'
-                      % (nm, w, args.expect_width, e))
-    else:
-        print('\n相邻间距(沿轴): ' + ', '.join('%.2f' % g for g in gaps))
-        if args.expect_spacing > 0:
-            bad = [g for g in gaps if abs(g - args.expect_spacing) > 2.0]
-            if bad:
-                print('!! 与期望 %.1f m 不符: %s' %
-                      (args.expect_spacing, ', '.join('%.1f' % b for b in bad)))
-            else:
-                print('OK: 相邻间距都在 %.1f ± 2 m 内' % args.expect_spacing)
+        print('\n两站: 沿轴间距 %.2f m, 站内横向宽度 %.2f / %.2f m'
+              % (abs(sum(s[k] for k in b) / 2.0 - sum(s[k] for k in a) / 2.0),
+                 abs(d[a[0]] - d[a[1]]), abs(d[b[0]] - d[b[1]])))
+    if args.expect_len > 0:
+        L = max(math.hypot(e[0], e[1]) for e in edges) if n == 4 else 0.0
+        print(('  长边 %.2f m 与期望 %.1f m 相符' % (L, args.expect_len))
+              if abs(L - args.expect_len) <= 2.0
+              else '  !! 长边 %.2f m 与期望 %.1f m 差 %.2f m'
+                   % (L, args.expect_len, abs(L - args.expect_len)))
 
     # ---- 输出配置 ----
     print('\n# ===== 粘贴到 config/reflector.yaml (每对两块板) =====')
