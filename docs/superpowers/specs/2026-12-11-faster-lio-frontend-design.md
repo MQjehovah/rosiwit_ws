@@ -136,7 +136,9 @@ vendor 的文件：`include/common_lib.h`、`imu_processing.hpp`、`pointcloud_p
   `GetAllPoints`/体素遍历，Phase 2 可按 `fast_lio2` 的 `collectGlobalMap` 口径。
 - `SlamPipeline` 特判：FASTER-LIO 自带 IMU 缓冲，Phase 2 需要确认是否像 `fast_livo2`
   一样 `m_direct_imu=true`、或沿用 `fast_lio2` 的同步喂法；以不改变 `SlamBase` 现有
-  同步语义为准。
+  同步语义为准。**Phase 2 结论（§15.6）：不特判，沿用 `fast_lio2` 的 `SlamBase` 同步喂法**。
+- **Phase 2 发现的帧问题（§15.5）**：上游无重力对齐，俯装 IMU 下 world=首帧机体系，
+  地图倾斜约 42°；切换默认前必须补对齐（适配层常量 `R_align` 或核内开关）。
 
 ## 7. 构建
 
@@ -204,7 +206,10 @@ Phase 2：
    导出的是当前地图快照，与上游一致。口径与 `fast_lio2` 的 `collectGlobalMap` 不同，
    需保证后端/回环/地图保存一致。
 8. **SlamPipeline IMU 同步**：`m_direct_imu` / IMU 空洞策略必须与 FASTER-LIO 自带缓冲匹配，
-   否则会重复积分或丢样本。
+   否则会重复积分或丢样本。**Phase 2 已确认（§15.6）：沿用 SlamBase/fast_lio2 同步，无需特判。**
+9. **世界系重力对齐（Phase 2 新发现）**：FASTER-LIO 的 world 系是首帧机体系，不随重力对齐；
+   俯装传感器（万集 722，g_tilt 41.6°）下地图/位姿整体倾斜约 42°，与 fast_lio2 的
+   `gravity_align` 不等价。上 AO3 前必须补对齐（§15.5）。
 
 ## 11. 验收
 
@@ -348,3 +353,157 @@ Phase 1 验收通过：standalone 配置/构建完成，核心库就绪（Task 3
 `SlamFactory::createFrontend("faster_lio_frontend")` 由 `test_faster_lio_frontend` 的
 `Create` 用例覆盖并通过；核心无 ROS；全量测试相对基线无回归。既有 11 个失败是 GCC 7.5 /
 PCL 1.8 / gtest 1.8 / 缺 Sophus 头等环境问题，均已在基线复现，不计为本次回归。
+
+## 15. Phase 2 离线验证记录（2026-12-11，Task 5）
+
+**结论：链路已跑通，但地图帧未通过验收——FASTER-LIO 的世界系没有重力对齐，在万集 722
+俯装 41.6° 的 bag 上整张地图倾斜 42.6°。在补重力对齐之前不得切换出厂默认 / 上 AO3。**
+其余指标（轨迹形状、关键帧、全局图、IMU 同步）均正常，详见 15.4–15.6。
+
+### 15.1 环境、bag 与工具链
+
+| 项 | 值 |
+|---|---|
+| 环境 | WSL2 Ubuntu 18.04.6 LTS，16 GB，20 核 |
+| 编译器 | GCC/G++ 7.5.0（设备基线） |
+| ROS | ROS1 Melodic（`/opt/ros/melodic`），catkin_make |
+| 构建 | 工作区 `/home/jmq/faster-lio-phase2/ros1_ws`（worktree 的临时副本），目标 `rosiwit_slam_ros1_node` |
+| bag | `/home/jmq/remap_20261202.bag`：126 s，930 MB，1249 帧 `/vanjee_points722`（`lidar` 系，含 `timestamp` 字段，`curvature` 0.015–99.95 ms），24976 帧 `/vanjee_lidar_imu_packets`（≈198 Hz），含 `/tf`、`/tf_static` |
+| 线程 | `OMP_NUM_THREADS=4`（A/B 相同） |
+
+注：构建期本机曾出现中断构建留下的 0 字节 `.o` / 生成消息头，清掉 0 字节文件、重生成
+`xzrobot_ros_dependency` 消息并显式设置 `PYTHONPATH` 后构建成功；均为临时工作区问题，未改仓库代码。
+
+### 15.2 临时配置
+
+从 `ros1_ws/src/rosiwit_slam_ros1/config/default.yaml` 生成临时 YAML（不提交），只覆盖：
+
+```yaml
+global:
+  startup_mode: mapping
+  modules:
+    frontend: "faster_lio_frontend"   # A 组；B 组为 fast_lio2_frontend
+    backend: ""                        # 前端 A/B 隔离，不掺后端修正
+    loop_closure: ""
+mapping:
+  odom_mode: none                      # FASTER-LIO 不用轮速
+  frontend:
+    planar: { mode: none }             # 纯 LIO 对照
+  faster_lio:                          # 默认.yaml 中注释块原样启用（avia 默认）
+    ivox_grid_resolution: 0.5
+    ivox_nearby_type: 18
+    filter_size_surf: 0.5
+    filter_size_map: 0.5
+    max_iteration: 4
+    esti_plane_threshold: 0.1
+    det_range: 300.0
+    cube_side_length: 200
+    keyframe_trans_thresh: 1.0
+    keyframe_rot_thresh: 0.17
+```
+
+`global.extrinsics` 保持默认单位阵、`global.input.acc_scale/gyro_scale=1.0`；`mapping.faster_lio`
+不重复外参/尺度/噪声。`default.yaml` 只加注释，`modules.frontend` 出厂默认仍是 `fast_lio2_frontend`。
+
+### 15.3 运行命令
+
+```bash
+# WSL, 构建
+cd /home/jmq/faster-lio-phase2/ros1_ws && source /opt/ros/melodic/setup.bash
+catkin_make -DCMAKE_BUILD_TYPE=Release -j2   # 或 cmake --build build --target rosiwit_slam_ros1_node -- -j2
+
+# 每次运行：roscore(11399) + 节点 + 录 /lio_odom,/global_map,/mapping_path,/slam/debug/state + 播包
+export ROS_MASTER_URI=http://localhost:11399 OMP_NUM_THREADS=4
+rosrun rosiwit_slam_ros1 rosiwit_slam_ros1_node _config_file:=<temp.yaml> __name:=fl_eval_fl
+rosbag play /home/jmq/remap_20261202.bag \
+  --topics /vanjee_points722 /vanjee_lidar_imu_packets /tf /tf_static /odom -r 1.0
+# A 组 faster_lio_frontend，B 组 fast_lio2_frontend，各跑一次；同一套脚本：
+# /home/jmq/fl_phase2_eval/run_eval.sh {fl|flio2} 1.0 <bag> <outdir>
+```
+
+### 15.4 odom / 关键帧 / 全局图证据
+
+| 指标（同 126 s） | FASTER-LIO | fast_lio2 |
+|---|---|---|
+| `/lio_odom` 条数（高频发布） | 6726 | 6709 |
+| `/mapping_path` 位姿数（≈10 Hz 帧） | 1246 | 1243 |
+| `mapping.keyframes`（`/slam/debug/state`） | **56** | **56** |
+| `/global_map` 条数 / 最后一条点数 | 3 / 9877 | 3 / 10746 |
+| 未出包：`[sync]` 丢帧 / 缓冲溢出 | 0 / 0 | 0 / 0 |
+| 输入 1 s 统计 | imu+198、lidar+10，dropped+0 | 同 |
+| 轨迹路径长度 | 22.01 m | 21.74 m |
+| 首→末位置 | (0.00,-0.31,-1.03) → (6.15,-0.45,-0.82) | (-0.01,0.45,-0.98) → (6.25,0.26,-1.06) |
+
+`getOdometry`/`getKeyFrame`/`getGlobalMap` 均有持续输出；1249 帧中 1246 帧产出位姿
+（其余 3 帧为 IMU 初始化/未出结果），无 IMU 覆盖不足丢帧。关键帧 56 与 fast_lio2 完全一致。
+
+### 15.5 与 fast_lio2 的轨迹/地图对照
+
+以 `mapping_path` 同一帧时间戳配对 6711 点，做 SE(3) 刚体对齐（无尺度）后：
+
+| 指标 | 值 |
+|---|---|
+| 平移残差 mean / median / p95 / max | **0.042 m / 0.038 m / 0.087 m / 0.157 m** |
+| 对齐后姿态残差 mean / p95 / max | 1.33° / 2.01° / 5.17° |
+| 对齐所需的**固定世界旋转** | **42.45°**（绕 x，即安装俯仰） |
+| 全局图主平面法向与 +z 夹角（RANSAC 8 cm） | **42.62°**（FASTER-LIO） vs **0.89°**（fast_lio2） |
+| 输出 z 跨度 | 3.80 m vs 0.12 m |
+
+轨迹形状高度一致（22 m 上 4 cm 级），但 FASTER-LIO 的整个世界系相对 fast_lio2 固定转了
+≈42°，地图主平面（地面）同样倾斜 42.6°。这不是轨迹误差，而是**世界系定义差异**。
+
+**根因**：FASTER-LIO 的 `IMUProcess::IMUInit` 只把重力写进 body 系
+（`init_state.grav = S2(-mean_acc/|mean_acc|*g)`，`third_party/faster_lio/include/imu_processing.hpp:140`），
+初始 `rot` 仍为单位阵，因此 world = 首帧 IMU 机体系。fast_lio2 的
+`mapping.frontend.gravity_align: true` 会把 `r_wi` 旋到重力
+（`src/algorithms/fast_lio2/map_builder/imu_processor.cpp:110-116`）。本 bag 的 IMU 实测
+`g_tilt=41.56°`（`[FLIO2] init diag`），所以 FASTER-LIO 输出地图倾斜 ≈41.6°。
+`parseFasterLioConfig` 不读 `mapping.frontend.gravity_align`，上游也没有对应开关。
+
+**影响**：`getClouds(world)`、`getKeyFrame().pose`、`getGlobalMap` 都在倾斜世界系；ROS 层
+`composeRightInv(out.pose, baseFootprintLidar())` 再叠安装外参后，`/lio_odom` 的 base 位姿俯仰
+≈42°，2D 栅格/导航/定位（z-up 假设）不可用。这正是 Step 2 要检查的“地图二次旋转”。
+
+### 15.6 `m_direct_imu` / IMU 空洞策略结论
+
+**不增加 `m_direct_imu` 特判**，沿用 `fast_lio2` 的 `SlamBase` 同步喂法：
+
+- `SlamBase::popSyncedPackage` 给每个包 `imus = [帧窗内样本] + 1 个前瞻样本`
+  （`src/slam_core/slam_base.cpp:177-187`），与上游 FAST-LIO `sync_packages` 的
+  “前沿多带一个 IMU 样本”语义一致；`laser_mapping.cc:278` 要求
+  `last_timestamp_imu_ >= lidar_end_time_`，前瞻样本正好满足。
+- `SlamPipeline::handleMapping` 在 `m_direct_imu=false` 时把 `pkg.imus` 交给
+  `frontend->onImu`（`slam_pipeline.cpp:922-928`），`FasterLioFrontend::onLidar`
+  只消费 `<= end_time` 的窗口 + 一个前瞻样本（`faster_lio_frontend.cpp:386-412`），
+  每个 IMU 样本只进核心一次；前瞻样本在下一包重复出现，与 fast_lio2 相同，核心
+  `IMUProcess` 对 `tail->time < last_lidar_end_time_` 的样本会跳过，重复时间戳 dt=0，不构成双积分。
+- `fast_livo2_frontend` 的 `m_direct_imu=true`（`slam_pipeline.cpp:414-418`）是为其
+  自预处理/预积分实时喂 IMU；FASTER-LIO 不需要，若强开反而绕过 `SlamBase` 的 5 ms 空洞插值，
+  与 fast_lio2 行为分叉。
+- 实测：126 s/1249 帧 0 丢帧、0 `[sync]` 告警、56 关键帧，轨迹与 fast_lio2 4 cm 级一致，
+  无双积分迹象。
+
+### 15.7 CPU / 吞吐
+
+| 指标 | FASTER-LIO | fast_lio2 |
+|---|---|---|
+| 节点进程 CPU（播包窗口） | 79.18 s | 73.03 s |
+| 每帧进程 CPU（/mapping_path 1246/1243 帧） | 63.5 ms | 58.7 ms |
+| tracking 线程 busy（最后 10 帧合计/每帧） | 90.2 / 9.0 ms | 55.9 / 5.6 ms |
+| 播包 126 s 是否跟得上 10 Hz | 是（无积压，peak≤4） | 是（peak≤3） |
+
+本机（x86 WSL，`OMP_NUM_THREADS=4`）FASTER-LIO 进程 CPU 反而高约 8%，tracking 线程高约 60%；
+未复现“前端 CPU 下降”的目标。x86 上的 OpenMP/iVox 开销不能直接外推到 AO3 ARM，需 Task 6 实测。
+
+### 15.8 结论与后续
+
+1. **链路层面 Phase 2 通过**：`modules.frontend: faster_lio_frontend` 可切换，
+   odom/keyframe/global map 持续输出，IMU 同步无双积分，轨迹形状与 fast_lio2 一致。
+2. **地图帧验收不通过**：缺重力对齐，地图倾斜 42.6°，不得切默认/上 AO3。
+3. 建议后续任务（不属 Task 5 的“配置/链路”范围）二选一：
+   - **适配层**：在 `FasterLioFrontend` 用首帧 IMU 均值 acc 求常量 `R_align`
+     （与 fast_lio2 `gravity_align` 同式），对 `getOdometry` 的 pose/vel、`getClouds` 的 world、
+     `getKeyFrame` 的 pose、`getGlobalMap` 统一左乘；不动核心数学。
+   - **核心**：给 `LaserMapping`/`IMUProcess` 增加 `gravity_align` 开关（改数学，需单独评审）。
+   验收断言：地面法向与 z 夹角 < 2°，与 fast_lio2 对齐后平移残差 < 5 cm、姿态残差 < 3°。
+4. **CPU 目标**需在 AO3 ARM 上复测；本机数据仅作链路/一致性证据。
