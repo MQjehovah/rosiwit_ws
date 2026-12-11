@@ -1,0 +1,10 @@
+<launch>
+  <!-- 反光贴板对定位 (pair-aware): 间距编码定身份, 不枚举组合。
+       发到 /absolute_pose, 直接替换 reflector_absolute_node.py, 融合层无需改动。
+       回滚: 停本节点, 起 reflector.launch。 -->
+  <arg name="config" default="$(find rosiwit_slam_ros1)/config/reflector_pair.yaml"/>
+  <node pkg="rosiwit_slam_ros1" type="reflector_observe_node.py"
+        name="reflector_observe" output="screen">
+    <rosparam file="$(arg config)" command="load"/>
+  </node>
+</launch>

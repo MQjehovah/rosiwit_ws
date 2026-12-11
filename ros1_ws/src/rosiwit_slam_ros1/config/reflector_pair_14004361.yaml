@@ -1,0 +1,61 @@
+# 14004361 反光贴板对定位（pair-aware）—— 现场配置
+#
+# 身份来自间距编码（实测 0.199 / 0.286 / 0.406 / 0.499 m），不做组合枚举，
+# 因此不存在旧节点"任意 2 点恒零残差 -> 撞错对象"的失效模式。
+#
+# 4 对贴纸的实际布局是梯形（A 侧有一个点现场挪开约 3 m），所以不要用
+# 平行四边形去校验；校验请用 tools/landmark_map/pair_from_calib.py 的输出。
+#
+# 部署（替换旧节点，融合层无需改动）:
+#   pkill -f reflector_absolute_node.py
+#   rosparam load .../config/reflector_pair.yaml /reflector_observe
+#   nohup python -u .../scripts/reflector_observe_node.py > /tmp/reflector_pair.log 2>&1 &
+# 回滚:
+#   pkill -f reflector_observe_node.py
+#   nohup python .../scripts/reflector_absolute_node.py > /tmp/reflector_viz_node.log 2>&1 &
+
+rate: 5.0
+cloud_topic: /vanjee_points722
+pose_topic: /curr_localization_pose
+frame: map
+
+# 反光贴饱和 246~255, 墙面 110~200
+intensity_min: 150.0
+# 必须 < 最小对间距 (0.199), 否则一对的两块会被连成一个簇
+cluster_link_dist: 0.08
+cluster_min_pts: 3
+cluster_max_pts: 300
+min_range: 0.3
+
+lidar_in_base: {x: 0.512, y: 0.0, z: 0.952, roll: 42.112, pitch: 1.444, yaw: 89.927}
+
+reflector_pairs:
+  - {code: 0.20, name: A-1}
+  - {code: 0.29, name: A-2}
+  - {code: 0.41, name: B-1}
+  - {code: 0.50, name: B-2}
+pair_tolerance: 0.030
+pair_dz_max: 0.15
+pair_max_range: 12.0
+
+# 板对中心 (map 系) + 板轴 yaw (取两块贴纸连线, 四对互相平行)
+pair_landmarks:
+  - {name: A-1, x: -108.900, y: -113.080, yaw: 0.5629}
+  - {name: A-2, x: -102.580, y: -126.050, yaw: 0.5482}
+  - {name: B-1, x: -149.020, y: -138.260, yaw: 0.5430}
+  - {name: B-2, x: -141.520, y: -150.471, yaw: 0.5507}
+
+observation_log: ''
+observation_topic: /reflector_observations
+observation_min_interval: 0.2
+session: ''
+
+publish_absolute: true
+absolute_topic: /absolute_pose
+sigma_xy: 0.05
+sigma_range: 0.15
+sigma_yaw_min: 0.02
+max_match_range: 25.0
+max_correction: 15.0
+max_correction_deg: 10.0
+pose_timeout: 1.0
