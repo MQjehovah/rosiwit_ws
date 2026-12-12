@@ -122,7 +122,7 @@ git commit -m "feat(camera): ROS-free MEI fisheye camera model + tests"
 
 **Interfaces:**
 - Consumes: `rosiwit_camera::MeiCameraModel`（Task 1）。
-- Produces: 节点 `usb_fisheye_camera`，话题 `~image_raw`、`~image_compressed`、`~camera_info`、`~status`。
+- Produces: 节点 `usb_fisheye_camera`，话题 `image_raw`、`image_compressed`、`camera_info`、`status`（相对 `camera_fisheye` 命名空间）。
 - `CameraConfig::load(ros::NodeHandle&, CameraConfig&, std::string* error)` 读 design §6 参数。
 
 - [ ] **Step 1: 先手动确认合成模式能启动**

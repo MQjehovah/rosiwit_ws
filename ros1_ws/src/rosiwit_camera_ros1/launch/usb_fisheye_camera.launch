@@ -1,0 +1,33 @@
+<launch>
+  <!-- USB 200-degree fisheye (DECXIN-3081V1-USB3.0). -->
+  <arg name="device" default="/dev/video0" />
+  <arg name="backend" default="v4l2" />
+  <arg name="width" default="1280" />
+  <arg name="height" default="720" />
+  <arg name="fps" default="30" />
+  <arg name="fourcc" default="MJPG" />
+  <arg name="frame_id" default="camera_fisheye_link" />
+  <arg name="calib_file" default="$(find rosiwit_camera_ros1)/config/camera_calib_mei.yaml" />
+  <arg name="synthetic" default="false" />
+  <arg name="synthetic_fps" default="10.0" />
+  <arg name="publish_compressed" default="true" />
+  <arg name="jpeg_quality" default="80" />
+
+  <group ns="camera_fisheye">
+    <node pkg="rosiwit_camera_ros1" type="usb_fisheye_camera_node"
+          name="usb_fisheye_camera" output="screen">
+      <param name="device" value="$(arg device)" />
+      <param name="backend" value="$(arg backend)" />
+      <param name="width" value="$(arg width)" />
+      <param name="height" value="$(arg height)" />
+      <param name="fps" value="$(arg fps)" />
+      <param name="fourcc" value="$(arg fourcc)" />
+      <param name="frame_id" value="$(arg frame_id)" />
+      <param name="calib_file" value="$(arg calib_file)" />
+      <param name="synthetic" value="$(arg synthetic)" />
+      <param name="synthetic_fps" value="$(arg synthetic_fps)" />
+      <param name="publish_compressed" value="$(arg publish_compressed)" />
+      <param name="jpeg_quality" value="$(arg jpeg_quality)" />
+    </node>
+  </group>
+</launch>

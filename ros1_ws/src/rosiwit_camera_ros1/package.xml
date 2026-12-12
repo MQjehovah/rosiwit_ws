@@ -1,0 +1,25 @@
+<?xml version="1.0"?>
+<package format="2">
+  <name>rosiwit_camera_ros1</name>
+  <version>0.1.0</version>
+  <description>
+    USB 200-degree fisheye capture node (V4L2/OpenCV) publishing raw and JPEG
+    images plus camera_info. The ROS-agnostic MEI camera model lives in
+    src/rosiwit_camera and is shared via add_subdirectory.
+  </description>
+
+  <maintainer email="dev@rosiwit.com">rosiwit</maintainer>
+  <license>Proprietary</license>
+
+  <buildtool_depend>catkin</buildtool_depend>
+
+  <depend>roscpp</depend>
+  <depend>roslib</depend>
+  <depend>sensor_msgs</depend>
+  <depend>std_msgs</depend>
+  <depend>cv_bridge</depend>
+  <depend>eigen</depend>
+
+  <export>
+  </export>
+</package>

@@ -110,10 +110,10 @@ ROS1 包通过 `add_subdirectory` 复用 `src/rosiwit_camera`，与 `rosiwit_per
 
 | 话题 | 类型 | 说明 |
 |---|---|---|
-| `~image_raw` | `sensor_msgs/Image` | `bgr8`，原始鱼眼图 |
-| `~image_compressed` | `sensor_msgs/CompressedImage` | JPEG，默认质量 80 |
-| `~camera_info` | `sensor_msgs/CameraInfo` | `distortion_model="omnidir_mei"`，`D=[xi,k1,k2,p1,p2]` |
-| `~status` | `std_msgs/String` | JSON：fps、帧数、丢帧、分辨率（可选） |
+| `image_raw` | `sensor_msgs/Image` | `bgr8`，原始鱼眼图（相对 `camera_fisheye` 命名空间） |
+| `image_compressed` | `sensor_msgs/CompressedImage` | JPEG，默认质量 80 |
+| `camera_info` | `sensor_msgs/CameraInfo` | `distortion_model="omnidir_mei"`，`D=[xi,k1,k2,p1,p2]` |
+| `status` | `std_msgs/String` | JSON：fps、帧数、丢帧、分辨率（可选） |
 
 参数：
 
