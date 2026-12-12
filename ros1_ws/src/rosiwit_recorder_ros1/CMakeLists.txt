@@ -9,7 +9,7 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 find_package(catkin REQUIRED COMPONENTS
-  roscpp roslib topic_tools std_srvs sensor_msgs)
+  roscpp roslib topic_tools std_srvs sensor_msgs cv_bridge)
 
 # Ubuntu 18.04 / Melodic ships an lz4 too old for mcap's writer macros and a
 # zstd 1.3.3 without ZSTD_compress2. Default to lz4; override the zstd flag on
@@ -23,7 +23,7 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_recorder
                  ${CMAKE_CURRENT_BINARY_DIR}/rosiwit_recorder_core)
 
 catkin_package(
-  CATKIN_DEPENDS roscpp roslib topic_tools std_srvs sensor_msgs)
+  CATKIN_DEPENDS roscpp roslib topic_tools std_srvs sensor_msgs cv_bridge)
 
 add_executable(rosiwit_recorder_node src/recorder_node_ros1.cpp)
 target_include_directories(rosiwit_recorder_node PRIVATE

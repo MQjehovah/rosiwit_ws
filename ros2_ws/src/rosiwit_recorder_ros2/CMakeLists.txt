@@ -13,6 +13,7 @@ find_package(rclcpp REQUIRED)
 find_package(std_srvs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(ament_index_cpp REQUIRED)
+find_package(cv_bridge REQUIRED)
 
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_recorder
                  ${CMAKE_CURRENT_BINARY_DIR}/rosiwit_recorder_core)
@@ -20,7 +21,7 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_recorder
 add_executable(rosiwit_recorder_node src/recorder_node_ros2.cpp)
 target_link_libraries(rosiwit_recorder_node rosiwit_recorder_core)
 ament_target_dependencies(rosiwit_recorder_node
-  rclcpp std_srvs sensor_msgs ament_index_cpp)
+  rclcpp std_srvs sensor_msgs ament_index_cpp cv_bridge)
 
 install(TARGETS rosiwit_recorder_node
         DESTINATION lib/${PROJECT_NAME})

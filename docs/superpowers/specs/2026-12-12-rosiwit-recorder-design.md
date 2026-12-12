@@ -93,9 +93,10 @@ class Reader {
 
 1. **预编码包**（优先、无外部依赖）：订阅 `sensor_msgs/CompressedImage`（`format="h264"`）或自定义 H.264 packet，直接写 `foxglove.CompressedVideo`。
 2. **raw image 编码**（可选后端）：`sensor_msgs/Image` → H.264 encoder：
-   - 软件：FFmpeg/libavcodec（libx264，GPL）或 openh264；
-   - 硬件：RK MPP / V4L2 / VAAPI / NVENC（按目标机）；
-   - 编码器抽象 `VideoEncoder`，不可用时只支持预编码包。
+   - 实现：GStreamer `VideoEncoder`，编码 element 可配：
+     `mpph264enc`（RK MPP）、`v4l2h264enc`、`nvv4l2h264enc`、`x264enc`（开发机）；
+   - 统一用 `h264parse config-interval=-1` 输出 Annex-B access unit；
+   - 构建期无 GStreamer dev 时编译为 stub，只支持预编码包。
 
 不做视频 chunk 特殊压缩；zstd/lz4 与 ROS 消息一致。
 
@@ -130,7 +131,9 @@ class Reader {
 1. **P1 核心**：从 `mcap_recorder` 拆出 `src/rosiwit_recorder`；MCAP writer/reader；schema；zstd/lz4；standalone 测试。
 2. **P2 视频**：`foxglove.CompressedVideo`；预编码 H.264；可选 FFmpeg 编码；解码接口。
 3. **P3 ROS1/ROS2 薄层**：拆包、构建、服务、raw image 编码、smoke。
-4. **P4 保留/运维**：环形保留、磁盘水位、README。
+   - 已完成：ROS1/ROS2 服务与 `video_topics`；GStreamer 硬件编码
+     `image_topics`；ROS2 `x264enc` 端到端 smoke（40 帧 MCAP → 解码 40 帧）。
+4. **P4 保留/运维**：环形保留、磁盘水位、README（待做）。
 
 ## 10. 许可
 

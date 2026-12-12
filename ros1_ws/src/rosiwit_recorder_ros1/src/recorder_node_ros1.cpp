@@ -11,12 +11,15 @@
 #include <ros/master.h>
 #include <ros/ros.h>
 #include <ros/serialization.h>
+#include <cv_bridge/cv_bridge.h>
 #include <sensor_msgs/CompressedImage.h>
+#include <sensor_msgs/Image.h>
 #include <std_srvs/Trigger.h>
 #include <topic_tools/shape_shifter.h>
 #include <xmlrpcpp/XmlRpcValue.h>
 
 #include "rosiwit_recorder/session.hpp"
+#include "rosiwit_recorder/video_encoder.h"
 
 namespace rosiwit_recorder {
 namespace {
@@ -36,10 +39,19 @@ public:
     private_nh.param<std::string>("bag_prefix", options_.bag_prefix, "scan");
     private_nh.param("topics", wanted_topics_, std::vector<std::string>{});
     private_nh.param("video_topics", video_topics_, std::vector<std::string>{});
+    private_nh.param("image_topics", image_topics_, std::vector<std::string>{});
+    private_nh.param<std::string>("image_encoder", image_encoder_, "mpph264enc");
+    private_nh.param("image_bitrate_kbps", image_bitrate_kbps_, 4000);
+    private_nh.param("image_gop", image_gop_, 30);
+    private_nh.param("image_fps", image_fps_, 30);
     private_nh.param("exclude_topics", exclude_patterns_,
                      std::vector<std::string>{"/rosout", "/rosout_agg"});
     private_nh.param<std::string>("compression", options_.compression, "lz4");
     private_nh.param("compression_level", options_.compression_level, -1);
+    if (!image_topics_.empty() && !VideoEncoder::available()) {
+      ROS_WARN("image_topics is set but this build has no GStreamer; "
+               "raw image encoding is disabled");
+    }
     int chunk_size = 1024 * 1024;
     private_nh.param("chunk_size", chunk_size, 1024 * 1024);
     chunk_size_ = static_cast<std::int64_t>(chunk_size);
@@ -92,16 +104,23 @@ private:
     options_.topics = wanted_topics_;
     options_.exclude_topics = exclude_patterns_;
 
+    // Drain any encoder from a previous session before replacing the writer.
+    subscribers_.clear();
+    specs_.clear();
+    video_subs_.clear();
+    image_subs_.clear();
+    close_encoders();
+
     session_.reset(new Session(options_));
     if (!session_->start(error)) {
       session_.reset();
       return false;
     }
-    subscribers_.clear();
-    specs_.clear();
-    video_subs_.clear();
     for (const auto & topic : video_topics_) {
       subscribe_video(topic);
+    }
+    for (const auto & topic : image_topics_) {
+      subscribe_image(topic);
     }
     for (const auto & warning : session_->warnings()) {
       ROS_WARN("%s", warning.c_str());
@@ -113,15 +132,31 @@ private:
   }
 
   void stop() {
-    if (session_) session_->stop();
     subscribers_.clear();
     specs_.clear();
     video_subs_.clear();
+    image_subs_.clear();
+    // GStreamer callbacks run on streaming threads; drain them before closing
+    // the writer, and serialize with video/image writes.
+    close_encoders();
+    if (session_) {
+      std::lock_guard<std::mutex> lock(write_mutex_);
+      session_->stop();
+    }
+  }
+
+  void close_encoders() {
+    for (auto & entry : image_encoders_) {
+      if (entry.second) entry.second->close();
+    }
+    image_encoders_.clear();
   }
 
   bool wants(const std::string & topic) const {
     if (std::find(video_topics_.begin(), video_topics_.end(), topic) !=
-        video_topics_.end()) {
+            video_topics_.end() ||
+        std::find(image_topics_.begin(), image_topics_.end(), topic) !=
+            image_topics_.end()) {
       return false;
     }
     if (!wanted_topics_.empty()) {
@@ -185,6 +220,72 @@ private:
     ROS_INFO("recording video %s", topic.c_str());
   }
 
+  void subscribe_image(const std::string & topic) {
+    image_subs_[topic] = nh_.subscribe<sensor_msgs::Image>(
+        topic, 2,
+        [this, topic](const sensor_msgs::Image::ConstPtr & message) {
+          if (!session_ || !session_->running()) return;
+          if (message->width == 0 || message->height == 0) return;
+
+          std::unique_ptr<VideoEncoder> & encoder = image_encoders_[topic];
+          if (!encoder) {
+            encoder.reset(new VideoEncoder());
+            VideoEncoderConfig config;
+            config.width = static_cast<int>(message->width);
+            config.height = static_cast<int>(message->height);
+            config.fps = image_fps_;
+            config.bitrate_kbps = image_bitrate_kbps_;
+            config.gop = image_gop_;
+            config.element = image_encoder_;
+            std::string error;
+            if (!encoder->open(
+                    config,
+                    [this, topic](const std::uint8_t * data, std::size_t size,
+                                  std::uint64_t pts) {
+                      std::lock_guard<std::mutex> lock(write_mutex_);
+                      if (!session_ || !session_->running()) return;
+                      const std::string frame_id = image_frame_ids_[topic];
+                      if (!session_->writeVideo(topic, frame_id, "h264", data,
+                                                size, pts)) {
+                        ROS_ERROR_THROTTLE(2.0, "writeVideo failed for %s",
+                                           topic.c_str());
+                      }
+                    },
+                    &error)) {
+              ROS_ERROR("cannot open image encoder for %s (%s): %s",
+                        topic.c_str(), image_encoder_.c_str(), error.c_str());
+              encoder.reset();
+              return;
+            }
+            ROS_INFO("encoding %s with %s", topic.c_str(),
+                     image_encoder_.c_str());
+          }
+
+          const std::uint64_t stamp =
+              message->header.stamp.isZero()
+                  ? now_ns()
+                  : static_cast<std::uint64_t>(message->header.stamp.toNSec());
+          {
+            std::lock_guard<std::mutex> lock(write_mutex_);
+            image_frame_ids_[topic] = message->header.frame_id;
+          }
+          cv_bridge::CvImageConstPtr cv;
+          try {
+            cv = cv_bridge::toCvShare(message, "bgr8");
+          } catch (const cv_bridge::Exception & exception) {
+            ROS_WARN_THROTTLE(5.0, "cv_bridge failed for %s: %s", topic.c_str(),
+                              exception.what());
+            return;
+          }
+          std::string error;
+          if (!encoder->encode(cv->image.data, cv->image.step, stamp, &error)) {
+            ROS_ERROR_THROTTLE(2.0, "encode failed for %s: %s", topic.c_str(),
+                               error.c_str());
+          }
+        });
+    ROS_INFO("recording raw image topic %s", topic.c_str());
+  }
+
   void on_message(const topic_tools::ShapeShifter::ConstPtr & message,
                   const std::string & topic) {
     if (!session_ || !session_->running()) return;
@@ -243,10 +344,18 @@ private:
   std::int64_t max_bag_size_{0};
   std::vector<std::string> wanted_topics_;
   std::vector<std::string> video_topics_;
+  std::vector<std::string> image_topics_;
+  std::string image_encoder_ = "mpph264enc";
+  int image_bitrate_kbps_ = 4000;
+  int image_gop_ = 30;
+  int image_fps_ = 30;
   std::vector<std::string> exclude_patterns_;
   std::vector<std::regex> exclude_regexes_;
   std::unordered_map<std::string, ros::Subscriber> subscribers_;
   std::unordered_map<std::string, ros::Subscriber> video_subs_;
+  std::unordered_map<std::string, ros::Subscriber> image_subs_;
+  std::unordered_map<std::string, std::unique_ptr<VideoEncoder>> image_encoders_;
+  std::unordered_map<std::string, std::string> image_frame_ids_;
   std::unordered_map<std::string, ChannelSpec> specs_;
   std::vector<std::uint8_t> buffer_;
   std::mutex write_mutex_;

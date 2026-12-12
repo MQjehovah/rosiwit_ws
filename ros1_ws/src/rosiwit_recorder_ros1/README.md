@@ -5,6 +5,9 @@ ROS1 thin recorder built on `src/rosiwit_recorder`.
 - Records arbitrary `topic_tools::ShapeShifter` topics as `ros1msg` MCAP channels.
 - Maps pre-encoded H.264/H.265 `sensor_msgs/CompressedImage` topics
   (`video_topics`) to the standard `foxglove.CompressedVideo` MCAP channel.
+- Encodes raw `sensor_msgs/Image` topics (`image_topics`) with a hardware
+  GStreamer encoder (`mpph264enc` on Rockchip, `v4l2h264enc`, `nvv4l2h264enc`;
+  `x264enc` on a dev machine).
 - Services: `/rosiwit_recorder/start`, `/stop`, `/status` (`std_srvs/Trigger`).
 
 ## Build
@@ -32,12 +35,19 @@ video), with no per-channel special handling.
 ```bash
 roslaunch rosiwit_recorder_ros1 rosiwit_recorder_ros1.launch \
   output_dir:=/data/mcap compression:=lz4 \
-  video_topics:="[/camera_fisheye/video_h264]"
+  image_topics:="[/camera_fisheye/image_raw]" \
+  image_encoder:=mpph264enc image_bitrate_kbps:=4000 image_gop:=30
 ```
 
-`video_topics` entries must publish `sensor_msgs/CompressedImage` with
-`format: h264` or `h265`, Annex-B (keyframes include SPS/PPS). The recorder
-does not encode raw `sensor_msgs/Image` yet.
+- `video_topics`: pre-encoded `sensor_msgs/CompressedImage` with
+  `format: h264/h265`, Annex-B (keyframes include SPS/PPS).
+- `image_topics`: raw `sensor_msgs/Image`; encoded by GStreamer hardware
+  encoder. Needs `libgstreamer1.0-dev`, `libgstreamer-plugins-base1.0-dev`,
+  `gstreamer1.0-plugins-bad` (`h264parse`), and the target's hardware plugin
+  (`mpph264enc` on Rockchip). Without GStreamer dev the node builds but logs
+  `built without GStreamer support` if used.
+- `image_encoder`: `mpph264enc` | `v4l2h264enc` | `nvv4l2h264enc` | `x264enc`
+  (`x264enc` needs `gstreamer1.0-plugins-ugly`, useful on a dev machine).
 
 ## Output
 

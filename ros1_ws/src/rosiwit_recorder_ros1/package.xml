@@ -18,4 +18,5 @@
   <depend>topic_tools</depend>
   <depend>std_srvs</depend>
   <depend>sensor_msgs</depend>
+  <depend>cv_bridge</depend>
 </package>

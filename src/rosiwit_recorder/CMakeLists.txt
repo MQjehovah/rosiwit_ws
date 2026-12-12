@@ -30,10 +30,29 @@ add_library(rosiwit_recorder_core STATIC
   src/session.cpp
   src/reader.cpp
   src/msg_definition.cpp
-  src/mcap_impl.cpp)
+  src/mcap_impl.cpp
+  src/video_encoder.cpp)
 target_include_directories(rosiwit_recorder_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${MCAP_INCLUDE_DIR})
+
+# Optional GStreamer H.264 encoder backend (mpph264enc / v4l2h264enc /
+# nvv4l2h264enc / x264enc). Without the dev packages the core builds a stub.
+find_package(PkgConfig QUIET)
+if(PkgConfig_FOUND)
+  pkg_check_modules(GSTREAMER QUIET
+    gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0)
+endif()
+if(GSTREAMER_FOUND)
+  message(STATUS "GStreamer encoder backend: enabled")
+  target_include_directories(rosiwit_recorder_core PUBLIC ${GSTREAMER_INCLUDE_DIRS})
+  target_compile_options(rosiwit_recorder_core PUBLIC ${GSTREAMER_CFLAGS_OTHER})
+  target_compile_definitions(rosiwit_recorder_core PUBLIC
+    ROSIWIT_RECORDER_HAVE_GSTREAMER=1)
+  target_link_libraries(rosiwit_recorder_core PUBLIC ${GSTREAMER_LIBRARIES})
+else()
+  message(STATUS "GStreamer encoder backend: disabled (raw image encoding unavailable)")
+endif()
 
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9.0)
   target_link_libraries(rosiwit_recorder_core PUBLIC stdc++fs)
@@ -107,6 +126,13 @@ if(ROSIWIT_RECORDER_STANDALONE)
   add_executable(test_video test/test_video.cpp)
   target_link_libraries(test_video PRIVATE rosiwit_recorder_core)
   add_test(NAME video COMMAND test_video)
+
+  if(GSTREAMER_FOUND)
+    add_executable(test_video_encoder test/test_video_encoder.cpp)
+    target_link_libraries(test_video_encoder PRIVATE rosiwit_recorder_core)
+    add_test(NAME video_encoder COMMAND test_video_encoder)
+    set_tests_properties(video_encoder PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
 endif()
 
 install(TARGETS rosiwit_recorder_core ARCHIVE DESTINATION lib)

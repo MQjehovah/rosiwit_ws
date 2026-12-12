@@ -4,6 +4,11 @@
   <arg name="max_bag_size" default="2147483647" />
   <arg name="autostart" default="false" />
   <arg name="video_topics" default="[]" />
+  <arg name="image_topics" default="[]" />
+  <arg name="image_encoder" default="mpph264enc" />
+  <arg name="image_bitrate_kbps" default="4000" />
+  <arg name="image_gop" default="30" />
+  <arg name="image_fps" default="30" />
 
   <node pkg="rosiwit_recorder_ros1" type="rosiwit_recorder_node"
         name="rosiwit_recorder" output="screen">
@@ -15,5 +20,12 @@
     <!-- H.264/H.265 sensor_msgs/CompressedImage topics mapped to
          foxglove.CompressedVideo. Example: video_topics:="[/camera_fisheye/video_h264]" -->
     <rosparam param="video_topics" subst_value="true">$(arg video_topics)</rosparam>
+    <!-- Raw sensor_msgs/Image topics encoded by GStreamer (hardware element
+         mpph264enc / v4l2h264enc / nvv4l2h264enc; x264enc on a dev machine). -->
+    <rosparam param="image_topics" subst_value="true">$(arg image_topics)</rosparam>
+    <param name="image_encoder" value="$(arg image_encoder)" />
+    <param name="image_bitrate_kbps" value="$(arg image_bitrate_kbps)" />
+    <param name="image_gop" value="$(arg image_gop)" />
+    <param name="image_fps" value="$(arg image_fps)" />
   </node>
 </launch>
