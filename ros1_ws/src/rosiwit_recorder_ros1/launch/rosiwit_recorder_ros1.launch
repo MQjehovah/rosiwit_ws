@@ -1,0 +1,19 @@
+<launch>
+  <arg name="output_dir" default="$(env HOME)/bags" />
+  <arg name="compression" default="lz4" />
+  <arg name="max_bag_size" default="2147483647" />
+  <arg name="autostart" default="false" />
+  <arg name="video_topics" default="[]" />
+
+  <node pkg="rosiwit_recorder_ros1" type="rosiwit_recorder_node"
+        name="rosiwit_recorder" output="screen">
+    <param name="output_dir" value="$(arg output_dir)" />
+    <param name="compression" value="$(arg compression)" />
+    <param name="max_bag_size" value="$(arg max_bag_size)" />
+    <param name="autostart" value="$(arg autostart)" />
+    <rosparam param="exclude_topics">["/rosout", "/rosout_agg"]</rosparam>
+    <!-- H.264/H.265 sensor_msgs/CompressedImage topics mapped to
+         foxglove.CompressedVideo. Example: video_topics:="[/camera_fisheye/video_h264]" -->
+    <rosparam param="video_topics" subst_value="true">$(arg video_topics)</rosparam>
+  </node>
+</launch>

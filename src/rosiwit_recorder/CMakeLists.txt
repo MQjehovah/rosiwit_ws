@@ -1,6 +1,12 @@
 cmake_minimum_required(VERSION 3.10)
 project(rosiwit_recorder CXX C)
 
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  set(ROSIWIT_RECORDER_STANDALONE ON)
+else()
+  set(ROSIWIT_RECORDER_STANDALONE OFF)
+endif()
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -37,28 +43,35 @@ set(ROSIWIT_RECORDER_VENDOR_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../vendor)
 option(ROSIWIT_RECORDER_USE_VENDORED_LZ4
        "Ignore the system lz4 and build the vendored copy (for old Ubuntu 18.04 lz4)" OFF)
 
-find_library(ZSTD_LIBRARY NAMES zstd)
-if(NOT ROSIWIT_RECORDER_USE_VENDORED_LZ4)
-  find_library(LZ4_LIBRARY NAMES lz4)
+option(ROSIWIT_RECORDER_ENABLE_ZSTD
+       "Enable zstd compression (requires zstd >= 1.4; disable on Ubuntu 18.04)" ON)
+if(ROSIWIT_RECORDER_ENABLE_ZSTD)
+  find_library(ZSTD_LIBRARY NAMES zstd)
+  if(ZSTD_LIBRARY)
+    message(STATUS "zstd: system (${ZSTD_LIBRARY})")
+    target_link_libraries(rosiwit_recorder_core PUBLIC ${ZSTD_LIBRARY})
+  elseif(EXISTS ${ROSIWIT_RECORDER_VENDOR_DIR}/zstd/lib/decompress/zstd_decompress.c)
+    message(STATUS "zstd: vendored (full source)")
+    file(GLOB _zstd_sources
+      ${ROSIWIT_RECORDER_VENDOR_DIR}/zstd/lib/common/*.c
+      ${ROSIWIT_RECORDER_VENDOR_DIR}/zstd/lib/compress/*.c
+      ${ROSIWIT_RECORDER_VENDOR_DIR}/zstd/lib/decompress/*.c)
+    add_library(zstd_vendored STATIC ${_zstd_sources})
+    target_include_directories(zstd_vendored PUBLIC ${ROSIWIT_RECORDER_VENDOR_DIR}/zstd/lib)
+    target_compile_definitions(zstd_vendored PRIVATE
+      XXH_NAMESPACE=ZSTD_ DEBUGLEVEL=0 ZSTD_MULTITHREAD=0)
+    target_link_libraries(rosiwit_recorder_core PUBLIC zstd_vendored)
+  else()
+    message(FATAL_ERROR
+      "zstd enabled but not found: install a zstd >= 1.4 dev package, or build with -DROSIWIT_RECORDER_ENABLE_ZSTD=OFF")
+  endif()
+else()
+  message(STATUS "zstd: disabled (MCAP_COMPRESSION_NO_ZSTD)")
+  target_compile_definitions(rosiwit_recorder_core PUBLIC MCAP_COMPRESSION_NO_ZSTD)
 endif()
 
-if(ZSTD_LIBRARY)
-  message(STATUS "zstd: system (${ZSTD_LIBRARY})")
-  target_link_libraries(rosiwit_recorder_core PUBLIC ${ZSTD_LIBRARY})
-elseif(EXISTS ${ROSIWIT_RECORDER_VENDOR_DIR}/zstd/lib/decompress/zstd_decompress.c)
-  message(STATUS "zstd: vendored (full source)")
-  file(GLOB _zstd_sources
-    ${ROSIWIT_RECORDER_VENDOR_DIR}/zstd/lib/common/*.c
-    ${ROSIWIT_RECORDER_VENDOR_DIR}/zstd/lib/compress/*.c
-    ${ROSIWIT_RECORDER_VENDOR_DIR}/zstd/lib/decompress/*.c)
-  add_library(zstd_vendored STATIC ${_zstd_sources})
-  target_include_directories(zstd_vendored PUBLIC ${ROSIWIT_RECORDER_VENDOR_DIR}/zstd/lib)
-  target_compile_definitions(zstd_vendored PRIVATE
-    XXH_NAMESPACE=ZSTD_ DEBUGLEVEL=0 ZSTD_MULTITHREAD=0)
-  target_link_libraries(rosiwit_recorder_core PUBLIC zstd_vendored)
-else()
-  message(FATAL_ERROR
-    "zstd not found: install libzstd-dev or provide a full vendor/zstd with decompress sources")
+if(NOT ROSIWIT_RECORDER_USE_VENDORED_LZ4)
+  find_library(LZ4_LIBRARY NAMES lz4)
 endif()
 
 if(LZ4_LIBRARY)
@@ -77,22 +90,24 @@ else()
   message(FATAL_ERROR "lz4 not found: install liblz4-dev or use -DROSIWIT_RECORDER_USE_VENDORED_LZ4=ON")
 endif()
 
-enable_testing()
-add_executable(test_session test/test_session.cpp)
-target_link_libraries(test_session PRIVATE rosiwit_recorder_core)
-add_executable(test_msg_definition test/test_msg_definition.cpp)
-target_link_libraries(test_msg_definition PRIVATE rosiwit_recorder_core)
-add_test(NAME msg_definition COMMAND test_msg_definition
-         ${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures)
-add_test(NAME session COMMAND test_session ${CMAKE_BINARY_DIR}/bags)
+if(ROSIWIT_RECORDER_STANDALONE)
+  enable_testing()
+  add_executable(test_session test/test_session.cpp)
+  target_link_libraries(test_session PRIVATE rosiwit_recorder_core)
+  add_executable(test_msg_definition test/test_msg_definition.cpp)
+  target_link_libraries(test_msg_definition PRIVATE rosiwit_recorder_core)
+  add_test(NAME msg_definition COMMAND test_msg_definition
+           ${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures)
+  add_test(NAME session COMMAND test_session ${CMAKE_BINARY_DIR}/bags)
 
-add_executable(test_reader test/test_reader.cpp)
-target_link_libraries(test_reader PRIVATE rosiwit_recorder_core)
-add_test(NAME reader COMMAND test_reader)
+  add_executable(test_reader test/test_reader.cpp)
+  target_link_libraries(test_reader PRIVATE rosiwit_recorder_core)
+  add_test(NAME reader COMMAND test_reader)
 
-add_executable(test_video test/test_video.cpp)
-target_link_libraries(test_video PRIVATE rosiwit_recorder_core)
-add_test(NAME video COMMAND test_video)
+  add_executable(test_video test/test_video.cpp)
+  target_link_libraries(test_video PRIVATE rosiwit_recorder_core)
+  add_test(NAME video COMMAND test_video)
+endif()
 
 install(TARGETS rosiwit_recorder_core ARCHIVE DESTINATION lib)
 install(DIRECTORY include/ DESTINATION include)

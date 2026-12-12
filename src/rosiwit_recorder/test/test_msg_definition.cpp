@@ -1,14 +1,19 @@
 // Unit test for the schema builder, using a fake package tree.
 #include <cstdio>
 #include <cstdlib>
-#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
 
-#include "rosiwit_recorder/msg_definition.hpp"
-
+#if defined(__GNUC__) && __GNUC__ < 8
+#include <experimental/filesystem>
+namespace fs = std::experimental::filesystem;
+#else
+#include <filesystem>
 namespace fs = std::filesystem;
+#endif
+
+#include "rosiwit_recorder/msg_definition.hpp"
 
 static void write_file(const fs::path & path, const std::string & text) {
   fs::create_directories(path.parent_path());
