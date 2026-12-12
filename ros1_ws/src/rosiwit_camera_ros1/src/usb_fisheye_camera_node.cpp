@@ -17,6 +17,7 @@
 #include <sensor_msgs/Image.h>
 #include <std_msgs/String.h>
 
+#include "rosiwit_camera/capture_health.h"
 #include "rosiwit_camera/mei_camera_model.h"
 #include "rosiwit_camera_ros1/camera_config.h"
 
@@ -73,9 +74,18 @@ bool openCapture(const CameraConfig& cfg, cv::VideoCapture& cap) {
     const int actual_w = static_cast<int>(cap.get(cv::CAP_PROP_FRAME_WIDTH));
     const int actual_h = static_cast<int>(cap.get(cv::CAP_PROP_FRAME_HEIGHT));
     const double actual_fps = cap.get(cv::CAP_PROP_FPS);
+    const int actual_fourcc = static_cast<int>(cap.get(cv::CAP_PROP_FOURCC));
+    const std::string actual_fourcc_str =
+        rosiwit_camera::fourccToString(actual_fourcc);
     ROS_INFO_STREAM("camera opened: " << cfg.device << " actual " << actual_w
                                       << "x" << actual_h << " @ "
-                                      << actual_fps << " fps");
+                                      << actual_fps << " fps fourcc="
+                                      << actual_fourcc_str);
+    if (cfg.fourcc == "MJPG" && !rosiwit_camera::isMjpgFourcc(actual_fourcc)) {
+        ROS_WARN_STREAM("camera did not select MJPG (actual "
+                        << actual_fourcc_str
+                        << "); expect a much lower frame rate");
+    }
     return true;
 }
 
@@ -159,6 +169,7 @@ int main(int argc, char** argv) {
     ros::Rate rate(loop_fps > 0.0 ? loop_fps : 10.0);
     std::size_t frame_count = 0;
     std::size_t read_failures = 0;
+    rosiwit_camera::ReadFailurePolicy read_policy;
     ros::Time last_status = ros::Time::now();
     ros::Time last_status_count_time = last_status;
     std::size_t last_status_count = 0;
@@ -176,13 +187,23 @@ int main(int argc, char** argv) {
             }
             if (!cap.read(frame) || frame.empty()) {
                 ++read_failures;
-                if (read_failures % 20 == 1) {
+                if (read_policy.onFailure()) {
+                    ROS_WARN_STREAM("camera read failed "
+                                    << read_policy.consecutive_failures
+                                    << " times; releasing and reopening");
+                    cap.release();
+                    if (!openCapture(cfg, cap)) {
+                        // Next loop iteration retries the open path.
+                    }
+                    read_policy.onSuccess();
+                } else if (read_failures % 20 == 1) {
                     ROS_WARN_STREAM("camera read failed (" << read_failures
                                                            << " total)");
                 }
                 rate.sleep();
                 continue;
             }
+            read_policy.onSuccess();
         }
 
         const ros::Time stamp = ros::Time::now();

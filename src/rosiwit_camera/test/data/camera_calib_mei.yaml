@@ -1,0 +1,23 @@
+%YAML 1.2
+---
+image_width: 1280
+image_height: 720
+distortion_model: omnidir_mei
+camera_matrix: !!opencv-matrix
+   rows: 3
+   cols: 3
+   dt: d
+   data: [ 395.25739185174621, 0., 637.82735935830669, 0.,
+       394.69340494369482, 381.52058773770023, 0., 0., 1. ]
+xi: 0.95003092478841078
+distortion_coefficients: !!opencv-matrix
+   rows: 1
+   cols: 4
+   dt: d
+   data: [ -0.33827532837570151, 0.073280030045564187,
+       0.0023528733586185434, -0.0043414834283467679 ]
+rms: 0.88459121953495801
+used_views: 28
+pattern_cols: 9
+pattern_rows: 6
+square_size_m: 0.029999999999999999

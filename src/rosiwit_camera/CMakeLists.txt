@@ -18,7 +18,7 @@ find_package(Eigen3 REQUIRED)
 find_package(OpenCV REQUIRED)
 find_package(Threads REQUIRED)
 
-add_library(rosiwit_camera src/mei_camera_model.cpp)
+add_library(rosiwit_camera src/mei_camera_model.cpp src/capture_health.cpp)
 set_target_properties(rosiwit_camera PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(rosiwit_camera PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 if(TARGET Eigen3::Eigen)
@@ -41,6 +41,11 @@ if(ROSIWIT_CAMERA_STANDALONE)
         target_link_libraries(test_mei_camera_model PRIVATE
             rosiwit_camera GTest::gtest GTest::gtest_main Threads::Threads)
         add_test(NAME test_mei_camera_model COMMAND test_mei_camera_model)
+
+        add_executable(test_capture_health test/test_capture_health.cpp)
+        target_link_libraries(test_capture_health PRIVATE
+            rosiwit_camera GTest::gtest GTest::gtest_main Threads::Threads)
+        add_test(NAME test_capture_health COMMAND test_capture_health)
         message(STATUS "rosiwit_camera standalone: tests enabled")
     else()
         message(STATUS "GTest not found - camera core tests disabled")
