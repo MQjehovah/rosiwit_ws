@@ -2,12 +2,14 @@ rosiwit_recorder
 ================
 
 This package contains code derived from the Apache-2.0 licensed
-`mcap_recorder` package (MCAP session/msg-definition/writer core).
+`mcap_recorder` package (MCAP session/msg-definition/writer/reader core).
 
 Vendored dependencies:
 - vendor/mcap  — Apache-2.0 (see vendor/mcap/LICENSE)
-- vendor/zstd  — BSD (see vendor/zstd/LICENSE)
 - vendor/lz4   — BSD (see vendor/lz4/LICENSE)
 
-H.264 codec support (later phase) will use system FFmpeg/GStreamer or a
-hardware encoder; those licenses are separate from this package.
+zstd is linked from the system (libzstd); it is not vendored here because
+the reader needs decompression support.
+
+H.264 codec support uses pre-encoded Annex-B packets by default; raw-image
+encoding (FFmpeg/GStreamer/hardware) is a separate optional backend.

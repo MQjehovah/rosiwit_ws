@@ -134,6 +134,7 @@ class Reader {
 
 ## 10. 许可
 
-- `mcap` Apache-2.0；zstd/lz4 BSD；FFmpeg LGPL/GPL 视构建；libx264 GPL；硬件编码器看厂商。
+- `mcap` Apache-2.0；系统 zstd（BSD）与 vendor lz4（BSD）；FFmpeg LGPL/GPL 视构建；libx264 GPL；硬件编码器看厂商。
+- zstd 使用系统库（reader 需要 decompress），不再使用只能压缩的裁剪版 vendor zstd。
 - 现有 `mcap_recorder` 为 Apache-2.0，迁移保留 NOTICE/许可。
 - Ultralytics 的 AGPL 不进入本包。

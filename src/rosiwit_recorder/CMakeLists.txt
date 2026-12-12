@@ -22,6 +22,7 @@ endif()
 
 add_library(rosiwit_recorder_core STATIC
   src/session.cpp
+  src/reader.cpp
   src/msg_definition.cpp
   src/mcap_impl.cpp)
 target_include_directories(rosiwit_recorder_core PUBLIC
@@ -33,30 +34,31 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_L
 endif()
 
 set(ROSIWIT_RECORDER_VENDOR_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../vendor)
-option(ROSIWIT_RECORDER_USE_VENDORED_LIBS
-       "Ignore system zstd/lz4 and build the vendored copies" OFF)
+option(ROSIWIT_RECORDER_USE_VENDORED_LZ4
+       "Ignore the system lz4 and build the vendored copy (for old Ubuntu 18.04 lz4)" OFF)
 
-if(NOT ROSIWIT_RECORDER_USE_VENDORED_LIBS)
-  find_library(ZSTD_LIBRARY NAMES zstd)
+find_library(ZSTD_LIBRARY NAMES zstd)
+if(NOT ROSIWIT_RECORDER_USE_VENDORED_LZ4)
   find_library(LZ4_LIBRARY NAMES lz4)
 endif()
 
 if(ZSTD_LIBRARY)
   message(STATUS "zstd: system (${ZSTD_LIBRARY})")
   target_link_libraries(rosiwit_recorder_core PUBLIC ${ZSTD_LIBRARY})
-elseif(EXISTS ${ROSIWIT_RECORDER_VENDOR_DIR}/zstd/lib/zstd.h)
-  message(STATUS "zstd: vendored")
+elseif(EXISTS ${ROSIWIT_RECORDER_VENDOR_DIR}/zstd/lib/decompress/zstd_decompress.c)
+  message(STATUS "zstd: vendored (full source)")
   file(GLOB _zstd_sources
     ${ROSIWIT_RECORDER_VENDOR_DIR}/zstd/lib/common/*.c
-    ${ROSIWIT_RECORDER_VENDOR_DIR}/zstd/lib/compress/*.c)
+    ${ROSIWIT_RECORDER_VENDOR_DIR}/zstd/lib/compress/*.c
+    ${ROSIWIT_RECORDER_VENDOR_DIR}/zstd/lib/decompress/*.c)
   add_library(zstd_vendored STATIC ${_zstd_sources})
   target_include_directories(zstd_vendored PUBLIC ${ROSIWIT_RECORDER_VENDOR_DIR}/zstd/lib)
   target_compile_definitions(zstd_vendored PRIVATE
     XXH_NAMESPACE=ZSTD_ DEBUGLEVEL=0 ZSTD_MULTITHREAD=0)
   target_link_libraries(rosiwit_recorder_core PUBLIC zstd_vendored)
 else()
-  message(STATUS "zstd unavailable: compression:=zstd will fall back to none")
-  target_compile_definitions(rosiwit_recorder_core PUBLIC MCAP_COMPRESSION_NO_ZSTD)
+  message(FATAL_ERROR
+    "zstd not found: install libzstd-dev or provide a full vendor/zstd with decompress sources")
 endif()
 
 if(LZ4_LIBRARY)
@@ -72,8 +74,7 @@ elseif(EXISTS ${ROSIWIT_RECORDER_VENDOR_DIR}/lz4/lib/lz4frame.h)
   target_include_directories(lz4_vendored PUBLIC ${ROSIWIT_RECORDER_VENDOR_DIR}/lz4/lib)
   target_link_libraries(rosiwit_recorder_core PUBLIC lz4_vendored)
 else()
-  message(STATUS "lz4 unavailable: compression:=lz4 will fall back to none")
-  target_compile_definitions(rosiwit_recorder_core PUBLIC MCAP_COMPRESSION_NO_LZ4)
+  message(FATAL_ERROR "lz4 not found: install liblz4-dev or use -DROSIWIT_RECORDER_USE_VENDORED_LZ4=ON")
 endif()
 
 enable_testing()
@@ -84,6 +85,14 @@ target_link_libraries(test_msg_definition PRIVATE rosiwit_recorder_core)
 add_test(NAME msg_definition COMMAND test_msg_definition
          ${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures)
 add_test(NAME session COMMAND test_session ${CMAKE_BINARY_DIR}/bags)
+
+add_executable(test_reader test/test_reader.cpp)
+target_link_libraries(test_reader PRIVATE rosiwit_recorder_core)
+add_test(NAME reader COMMAND test_reader)
+
+add_executable(test_video test/test_video.cpp)
+target_link_libraries(test_video PRIVATE rosiwit_recorder_core)
+add_test(NAME video COMMAND test_video)
 
 install(TARGETS rosiwit_recorder_core ARCHIVE DESTINATION lib)
 install(DIRECTORY include/ DESTINATION include)

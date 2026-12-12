@@ -57,6 +57,13 @@ public:
   bool write(const ChannelSpec & spec, const void * data, std::size_t size,
              std::uint64_t log_time_ns);
 
+  /// Writes one H.264/H.265 frame as a standard foxglove.CompressedVideo
+  /// protobuf message. `data` must be Annex-B and contain one frame (keyframes
+  /// include SPS/PPS).
+  bool writeVideo(const std::string & topic, const std::string & frame_id,
+                  const std::string & format, const void * data, std::size_t size,
+                  std::uint64_t stamp_ns);
+
   /// Closes the current file (writes the MCAP summary/index).
   void stop();
 

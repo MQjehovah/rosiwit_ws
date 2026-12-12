@@ -37,6 +37,43 @@ mcap::CompressionLevel to_level(int index) {
   }
 }
 
+void pb_varint(std::vector<std::uint8_t> & out, std::uint64_t value) {
+  while (value >= 0x80) {
+    out.push_back(static_cast<std::uint8_t>(value) | 0x80);
+    value >>= 7;
+  }
+  out.push_back(static_cast<std::uint8_t>(value));
+}
+
+void pb_tag(std::vector<std::uint8_t> & out, int field, int wire) {
+  pb_varint(out, (static_cast<std::uint64_t>(field) << 3) | wire);
+}
+
+void pb_string(std::vector<std::uint8_t> & out, int field,
+               const std::string & value) {
+  pb_tag(out, field, 2);
+  pb_varint(out, value.size());
+  out.insert(out.end(), value.begin(), value.end());
+}
+
+void pb_bytes(std::vector<std::uint8_t> & out, int field, const void * data,
+              std::size_t size) {
+  pb_tag(out, field, 2);
+  pb_varint(out, size);
+  const auto * bytes = static_cast<const std::uint8_t *>(data);
+  out.insert(out.end(), bytes, bytes + size);
+}
+
+void pb_timestamp(std::vector<std::uint8_t> & out, int field,
+                  std::uint64_t stamp_ns) {
+  std::vector<std::uint8_t> ts;
+  pb_tag(ts, 1, 0);
+  pb_varint(ts, stamp_ns / 1000000000ULL);
+  pb_tag(ts, 2, 0);
+  pb_varint(ts, stamp_ns % 1000000000ULL);
+  pb_bytes(out, field, ts.data(), ts.size());
+}
+
 std::string timestamp_now() {
   const auto now = std::chrono::system_clock::now();
   const std::time_t tt = std::chrono::system_clock::to_time_t(now);
@@ -208,6 +245,35 @@ bool Session::write(const ChannelSpec & spec, const void * data, std::size_t siz
     ++file.message_count;
   }
   return maybe_rotate(log_time_ns);
+}
+
+bool Session::writeVideo(const std::string & topic, const std::string & frame_id,
+                         const std::string & format, const void * data,
+                         std::size_t size, std::uint64_t stamp_ns) {
+  static const char * kSchema = R"PROTO(syntax = "proto3";
+package foxglove;
+import "google/protobuf/timestamp.proto";
+message CompressedVideo {
+  google.protobuf.Timestamp timestamp = 1;
+  string frame_id = 2;
+  bytes data = 3;
+  string format = 4;
+}
+)PROTO";
+
+  ChannelSpec spec;
+  spec.topic = topic;
+  spec.message_encoding = "protobuf";
+  spec.schema_encoding = "protobuf";
+  spec.schema_name = "foxglove.CompressedVideo";
+  spec.schema_data = kSchema;
+
+  std::vector<std::uint8_t> payload;
+  pb_timestamp(payload, 1, stamp_ns);
+  pb_string(payload, 2, frame_id);
+  pb_bytes(payload, 3, data, size);
+  pb_string(payload, 4, format.empty() ? "h264" : format);
+  return write(spec, payload.data(), payload.size(), stamp_ns);
 }
 
 bool Session::maybe_rotate(std::uint64_t log_time_ns) {

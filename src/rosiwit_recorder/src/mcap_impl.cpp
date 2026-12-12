@@ -5,3 +5,4 @@
 // -DMCAP_COMPRESSION_NO_ZSTD to the compile definitions.
 #define MCAP_IMPLEMENTATION
 #include <mcap/writer.hpp>
+#include <mcap/reader.hpp>
