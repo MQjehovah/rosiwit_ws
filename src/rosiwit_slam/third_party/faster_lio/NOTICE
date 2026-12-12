@@ -1,0 +1,76 @@
+# NOTICE for vendored Faster-LIO
+
+## Upstream
+
+- Project: Faster-LIO
+- Repository: https://github.com/gaoxiang12/faster-lio
+- Pinned commit: 8038fbac95283708fe2aa30658b7e116a7ace6d8
+  ("Merge pull request #112 from LIOBench/deterministic", 2026-09-04)
+- Authors: Gao Xiang (gaoxiang12), Chunge Bai, and the Faster-LIO contributors.
+  Faster-LIO itself is derived from FastLIO2 (https://github.com/hku-mars/FAST_LIO).
+- License: GNU General Public License, version 2 (GPL-2.0).
+  The full license text is in `LICENSE` next to this file.
+- Vendored on: 2026-12-11
+- Vendored for: `rosiwit_ws` / `rosiwit_slam`, per plan
+  `docs/superpowers/plans/2026-12-11-faster-lio-frontend.md`, Task 1.
+
+## Licensing note
+
+The upstream `package.xml` declares `<license>BSD</license>`, which conflicts
+with the repository `LICENSE` file (GPL-2.0). The `LICENSE` file is treated as
+authoritative. This is a GPL-2.0 component; consult legal/commercial licensing
+before distributing binaries outside the organization.
+
+## Modification scope
+
+At vendoring time these files are verbatim copies of the pinned upstream commit
+(byte-identical, apart from Git line-ending normalization described below).
+
+A later porting task (plan Task 2, "ROS 解耦 + GCC 7.5 PSTL 替换") will make
+these changes, and only these changes:
+
+- Remove ROS transport dependencies (`ros/ros.h`, `sensor_msgs`, `nav_msgs`,
+  `tf`, Livox driver messages) and the ROS publish/subscribe paths.
+- Replace C++17 PSTL `par_unseq`/`unseq` calls with OpenMP or serial loops so
+  the code builds with GCC 7.5 (no `<execution>`).
+- Add a minimal `glog` shim and a plain `Pose6D` struct in place of the ROS
+  message type.
+- Add non-ROS input/output entry points (`InitWithoutROS`, `inputCloud`,
+  `inputImu`, `processOnce`, const getters).
+
+The LIO mathematics, state estimation, iVox indexing and IKFoM code are not
+redesigned. Every change is tracked file by file in `PATCHES.md`.
+
+## Line endings
+
+Three upstream blobs use CRLF: `include/IKFoM_toolkit/mtk/types/S2.hpp`,
+`include/ivox3d/eigen_types.h` and `include/ivox3d/hilbert.hpp`. This
+repository enforces repo-wide LF (`.gitattributes`: `* text=auto eol=lf`), so
+those three files are normalized to LF on commit. No content change; all other
+upstream-sourced files are byte-identical to the pinned upstream blobs.
+
+## Included files
+
+- `LICENSE`
+- `include/{common_lib.h,imu_processing.hpp,pointcloud_preprocess.h,laser_mapping.h,options.h,so3_math.h,use-ikfom.hpp,utils.h}`
+- `include/ivox3d/**`
+- `include/IKFoM_toolkit/**`
+- `src/{laser_mapping.cc,options.cc,pointcloud_preprocess.cc,utils.cc}`
+- `config/*.yaml`
+
+`pointcloud_preprocess.h` / `pointcloud_preprocess.cc` are reference-only in
+Phase 1: they are vendored for completeness but are NOT part of the build.
+
+## Excluded upstream files
+
+Deliberately not vendored, because they are ROS packaging/app assets, optional
+third-party drivers, or prebuilt TBB archives:
+
+- `app/`, `launch/`, `msg/`, `rviz_cfg/`, `config/rviz/`
+- `thirdparty/livox_ros_driver/`
+- `thirdparty/tbb2018_20170726oss_lin.tgz`, `thirdparty/tbb-2018-source.tar.gz`
+- `cmake/`, `docker/`, `doc/`, `result/`, `Log/`, `PCD/`
+- top-level `CMakeLists.txt`, `package.xml`, `README.MD`, `.clang-format`,
+  `.gitignore`, `src/CMakeLists.txt`
+
+See `PATCHES.md` for the per-file change log.

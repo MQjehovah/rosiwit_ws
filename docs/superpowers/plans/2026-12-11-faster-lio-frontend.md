@@ -320,7 +320,43 @@ git commit -m "feat(slam): FASTER-LIO Phase 2 pipeline switch + offline validati
 
 ---
 
-### Task 6: AO3 现场接入（后续，单独排期）
+### Task 6: 重力对齐（Phase 2 验收修复）
+
+**Files:**
+- Modify: `src/rosiwit_slam/include/algorithms/faster_lio/faster_lio_frontend.h`
+- Modify: `src/rosiwit_slam/src/algorithms/faster_lio/faster_lio_frontend.cpp`
+- Modify: `src/rosiwit_slam/test/test_faster_lio_frontend.cpp`
+- Modify: `ros1_ws/src/rosiwit_slam_ros1/config/default.yaml`（仅注释；不切默认）
+- Modify: `docs/superpowers/specs/2026-12-11-faster-lio-frontend-design.md`（§15 复验记录）
+- Test: 离线 bag 复跑（不提交 bag/构建产物）
+
+**Interfaces:**
+- Consumes: `FasterLioFrontend`、`mapping.frontend.gravity_align`（与 fast_lio2/point_lio 共用键）、`tools/offline_eval/`
+- Produces: `gravity_align: true` 时 world = 重力对齐系（z 朝上）；`false` 时保持首帧 IMU 系
+
+- [ ] **Step 1: 适配层重力对齐**
+  在首帧（首个有 IMU 覆盖、真正送进核心的帧）用该帧 IMU 窗（`time <= end_time`）的均值
+  acc 计算常量 `R_align = Quaterniond::FromTwoVectors((-mean_acc).normalized(), (0,0,-1))`，
+  并冻结；`gravity_align: false` 时 `R_align = I`。不修改 `third_party/faster_lio` 数学。
+  对 `getOdometry` 的 pose/vel、`getClouds` 的 world、`getKeyFrame().pose`、`getGlobalMap`
+  统一左乘 `R_align`；body/`KeyFrame.cloud` 不变。首帧创建与 `m_process_mu` 串行。
+
+- [ ] **Step 2: 单测**
+  倾斜 IMU acc（如 30°）下断言 `odom.rot * (-mean_acc.normalized()) ≈ (0,0,-1)`、
+  world/global-map 地面法向 ≈ +z、`KeyFrame.pose` 与对齐后 odom 一致；
+  `gravity_align: false` 时首帧姿态 ≈ I 且地面仍倾斜。既有前端测试保持通过。
+
+- [ ] **Step 3: 离线 bag 复验**
+  用 Task 5 同一 bag/同一临时配置（加 `mapping.frontend.gravity_align: true`）在 WSL 复跑
+  `faster_lio_frontend`，按 §15.5 的工具重算：地面法向与 z 夹角 < 2°，与 fast_lio2
+  SE(3) 对齐后平移 mean < 5 cm、姿态 p95 < 3°，无新增丢帧。
+
+- [ ] **Step 4: 记录并 commit**
+  更新设计文档 §15（复验命令/输出/结论），`default.yaml` 仅注释；commit 代码+测试+文档。
+
+---
+
+### Task 7: AO3 现场接入（后续，单独排期）
 
 **Files:**
 - Modify: `ros1_ws/src/rosiwit_slam_ros1/config/default.yaml`（AO3 站点覆盖）

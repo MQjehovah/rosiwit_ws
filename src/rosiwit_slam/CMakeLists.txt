@@ -59,6 +59,28 @@ if(NOT octomap_FOUND)
     list(FILTER CORE_SOURCES EXCLUDE REGEX "octomap_grid_map\\.cpp$")
 endif()
 
+# ---- vendored FASTER-LIO core (ROS 已解耦) ----
+# 只加入激光建图核心; pointcloud_preprocess.cc 是 Livox/ROS 参考实现, Phase 1 不构建。
+# 上游 -march=native 从未移植到本仓库, 这里保持关闭 (不添加该选项)。
+set(FASTER_LIO_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/faster_lio)
+list(APPEND CORE_SOURCES
+    ${FASTER_LIO_DIR}/src/laser_mapping.cc
+    ${FASTER_LIO_DIR}/src/options.cc
+    ${FASTER_LIO_DIR}/src/utils.cc)
+
+# 上游 glog 用法很少 (LOG/CHECK/DLOG/VLOG)。优先使用系统 glog 并显式链接;
+# 找不到时退回本地 shim (vendor/include/glog/), 保证 GCC 7.5 自包含构建。
+# 头文件与链接必须一致: 有系统 glog 时让系统头优先 (Ceres 也需要它的
+# DCHECK*/CHECK_* 宏) 并链接 libglog; 没有时让 shim 头优先, 不链接 glog。
+find_package(glog QUIET)
+if(NOT glog_FOUND)
+    find_path(GLOG_INCLUDE_DIR glog/logging.h)
+    find_library(GLOG_LIBRARY NAMES glog)
+    if(GLOG_INCLUDE_DIR AND GLOG_LIBRARY)
+        set(glog_FOUND TRUE)
+    endif()
+endif()
+
 # ---- 核心库 ----
 add_library(rosiwit_slam ${CORE_SOURCES})
 target_include_directories(rosiwit_slam PUBLIC
@@ -70,9 +92,25 @@ target_include_directories(rosiwit_slam PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/algorithms/fast_lio2
     ${CMAKE_CURRENT_SOURCE_DIR}/src/algorithms/fast_lio2/map_builder
     ${EIGEN3_INCLUDE_DIRS} ${PCL_INCLUDE_DIRS})
+if(glog_FOUND)
+    message(STATUS "faster_lio: using system glog (${GLOG_LIBRARY})")
+    target_compile_options(rosiwit_slam PUBLIC -idirafter ${FASTER_LIO_DIR}/include)
+else()
+    message(STATUS "faster_lio: system glog not found -> local glog shim")
+    target_compile_options(rosiwit_slam PUBLIC -I ${FASTER_LIO_DIR}/include)
+endif()
 target_compile_definitions(rosiwit_slam PUBLIC EIGEN_MPL2_ONLY)
 target_compile_options(rosiwit_slam PRIVATE -pipe -pthread)
 target_link_libraries(rosiwit_slam PUBLIC ${PCL_LIBRARIES} ${OpenCV_LIBS} rosiwit_common)
+if(glog_FOUND)
+    if(TARGET glog::glog)
+        target_link_libraries(rosiwit_slam PUBLIC glog::glog)
+    elseif(GLOG_LIBRARIES)
+        target_link_libraries(rosiwit_slam PUBLIC ${GLOG_LIBRARIES})
+    elseif(GLOG_LIBRARY)
+        target_link_libraries(rosiwit_slam PUBLIC ${GLOG_LIBRARY})
+    endif()
+endif()
 if(fast_gicp_FOUND)
     target_compile_definitions(rosiwit_slam PRIVATE ROSIWIT_USE_FAST_GICP)
     target_include_directories(rosiwit_slam PRIVATE ${fast_gicp_INCLUDE_DIRS})
