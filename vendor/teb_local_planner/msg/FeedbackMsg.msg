@@ -1,4 +1,4 @@
-﻿# Message that contains intermediate results 
+# Message that contains intermediate results 
 # and diagnostics of the (predictive) planner.
 
 std_msgs/Header header

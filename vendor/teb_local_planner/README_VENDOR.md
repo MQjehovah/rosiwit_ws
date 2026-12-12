@@ -1,4 +1,4 @@
-﻿# vendor: teb_local_planner 0.8.4
+# vendor: teb_local_planner 0.8.4
 
 来源: `ros1_ws/src/teb_local_planner`（原本是工作区里的独立 catkin 包）。
 位置: 仓库根目录 `vendor/teb_local_planner`。这是**原样 vendor** 的代码：
@@ -36,6 +36,7 @@ dynamic_reconfigure 和 g2o 上；要放进 `src/rosiwit_navigation/src/algorith
 | `src/teb_config.cpp` | `TebConfig::reconfigure()` 形参类型同上 |
 | `include/teb_local_planner/optimal_planner.h` | `TrajectoryMsg.h` include 改到宿主包 |
 | `src/visualization.cpp` | `FeedbackMsg.h` include、`using rosiwit_navigation_ros1::FeedbackMsg;`、`advertise<>` 类型 |
+| `cmake_modules/FindG2O.cmake` | 头文件搜索加上 `${CMAKE_PREFIX_PATH}` / `${G2O_ROOT}`：`ros-melodic-libg2o` 把 g2o 装在 `/opt/ros/melodic`，原模块只找 `/usr`、`/usr/local`，会直接 FATAL |
 
 ## 已移除的文件
 
@@ -62,5 +63,5 @@ libsuitesparse-dev libboost-{system,thread,graph}-dev
 
 ## 更新上游时
 
-重新拷贝后，按上表把 7 个位置改回来；`msg` 和 `cfg` 里的包名也别忘了，
+重新拷贝后，按上表把相应位置改回来；`msg` 和 `cfg` 里的包名也别忘了，
 否则 `generate_messages` 会去找一个不存在的 `teb_local_planner` 包。

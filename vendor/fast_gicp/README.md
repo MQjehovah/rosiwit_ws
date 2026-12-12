@@ -1,4 +1,4 @@
-﻿# vendor: fast_gicp (SMRT-AIST)
+# vendor: fast_gicp (SMRT-AIST)
 
 来源: https://github.com/SMRT-AIST/fast_gicp @ 0e7ec14 (2026-11-26)
 位置: 仓库根目录 `vendor/fast_gicp` —— 原样 vendor 的第三方代码都放这里；

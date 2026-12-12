@@ -65,6 +65,9 @@
 #include <tf/transform_datatypes.h>
 #include <rosiwit_navigation_ros1/TrajectoryMsg.h>
 
+// 消息改由宿主包生成, 类型在 rosiwit_navigation_ros1 命名空间下
+using rosiwit_navigation_ros1::TrajectoryPointMsg;
+
 #include <nav_msgs/Odometry.h>
 #include <limits.h>
 
