@@ -44,7 +44,8 @@ find_package(GTSAM QUIET)
 find_package(octomap QUIET)
 find_package(yaml-cpp QUIET)
 find_package(OpenMP QUIET)
-find_package(fast_gicp QUIET)   # 可选: matcher=fast_gicp (OpenMP 并行 GICP)
+# fast_gicp 已 vendor (vendor/fast_gicp), 不再依赖 ros1_ws 里的 ROS 包
+set(ROSIWIT_FAST_GICP_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../vendor/fast_gicp)
 
 # ---- 通用并发基础层 (Channel / Thread / ThreadPool / Snapshot), ROS 无关 ----
 #   与 ROS 包内联复用时由外层先 add_subdirectory, 这里用 TARGET 守卫避免重复定义。
@@ -59,14 +60,22 @@ if(NOT octomap_FOUND)
     list(FILTER CORE_SOURCES EXCLUDE REGEX "octomap_grid_map\\.cpp$")
 endif()
 
-# ---- vendored FASTER-LIO core (ROS 已解耦) ----
+# ---- 内置 fast_gicp (vendor 原样代码, 见 vendor/fast_gicp/README.md) ----
+#   只保留 CPU 版 FastGICP + LsqRegistration; CUDA / ROS 节点 / python 绑定已剔除。
+#   不在 src/ 下, GLOB 收不到, 必须显式列出。
+list(APPEND CORE_SOURCES
+    ${ROSIWIT_FAST_GICP_DIR}/src/fast_gicp.cpp
+    ${ROSIWIT_FAST_GICP_DIR}/src/lsq_registration.cpp)
+
+# ---- FASTER-LIO core (已私有化: ROS 解耦, 放进算法目录) ----
 # 只加入激光建图核心; pointcloud_preprocess.cc 是 Livox/ROS 参考实现, Phase 1 不构建。
 # 上游 -march=native 从未移植到本仓库, 这里保持关闭 (不添加该选项)。
-set(FASTER_LIO_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/faster_lio)
+set(FASTER_LIO_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/algorithms/faster_lio)
+set(FASTER_LIO_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/include/algorithms/faster_lio)
 list(APPEND CORE_SOURCES
-    ${FASTER_LIO_DIR}/src/laser_mapping.cc
-    ${FASTER_LIO_DIR}/src/options.cc
-    ${FASTER_LIO_DIR}/src/utils.cc)
+    ${FASTER_LIO_DIR}/laser_mapping.cc
+    ${FASTER_LIO_DIR}/options.cc
+    ${FASTER_LIO_DIR}/utils.cc)
 
 # 上游 glog 用法很少 (LOG/CHECK/DLOG/VLOG)。优先使用系统 glog 并显式链接;
 # 找不到时退回本地 shim (vendor/include/glog/), 保证 GCC 7.5 自包含构建。
@@ -89,15 +98,16 @@ target_include_directories(rosiwit_slam PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/algorithms
     ${CMAKE_CURRENT_SOURCE_DIR}/src/algorithms/fast_livo2
     ${CMAKE_CURRENT_SOURCE_DIR}/src/algorithms/fast_livo2/vikit/include
+    ${ROSIWIT_FAST_GICP_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src/algorithms/fast_lio2
     ${CMAKE_CURRENT_SOURCE_DIR}/src/algorithms/fast_lio2/map_builder
     ${EIGEN3_INCLUDE_DIRS} ${PCL_INCLUDE_DIRS})
 if(glog_FOUND)
     message(STATUS "faster_lio: using system glog (${GLOG_LIBRARY})")
-    target_compile_options(rosiwit_slam PUBLIC -idirafter ${FASTER_LIO_DIR}/include)
+    target_compile_options(rosiwit_slam PUBLIC -idirafter ${FASTER_LIO_INCLUDE})
 else()
     message(STATUS "faster_lio: system glog not found -> local glog shim")
-    target_compile_options(rosiwit_slam PUBLIC -I ${FASTER_LIO_DIR}/include)
+    target_compile_options(rosiwit_slam PUBLIC -I ${FASTER_LIO_INCLUDE})
 endif()
 target_compile_definitions(rosiwit_slam PUBLIC EIGEN_MPL2_ONLY)
 target_compile_options(rosiwit_slam PRIVATE -pipe -pthread)
@@ -111,28 +121,8 @@ if(glog_FOUND)
         target_link_libraries(rosiwit_slam PUBLIC ${GLOG_LIBRARY})
     endif()
 endif()
-if(fast_gicp_FOUND)
-    target_compile_definitions(rosiwit_slam PRIVATE ROSIWIT_USE_FAST_GICP)
-    target_include_directories(rosiwit_slam PRIVATE ${fast_gicp_INCLUDE_DIRS})
-    # catkin 导出的 fast_gicp_LIBRARIES 只是裸名 "fast_gicp"; 用绝对路径链接,
-    # 否则可执行文件链接期找不到符号 (共享库允许未定义符号, 错误推迟到 exe 才暴露)。
-    find_library(FAST_GICP_LIB NAMES fast_gicp HINTS ${fast_gicp_LIBRARY_DIRS}
-                 ${CATKIN_DEVEL_PREFIX}/lib NO_DEFAULT_PATH)
-    if(NOT FAST_GICP_LIB)
-        # 全新工作区: fast_gicp 与本次 catkin_make 一起构建, 配置阶段 devel/lib 里还没有
-        # .so, find_library 必然 NOTFOUND, 而把这个 NOTFOUND 塞进 target_link_libraries
-        # 会让 cmake 直接报错。这里退化成"链接期路径", 并显式依赖 fast_gicp 目标保证先构建。
-        set(FAST_GICP_LIB ${CATKIN_DEVEL_PREFIX}/lib/libfast_gicp.so)
-        if(TARGET fast_gicp)
-            add_dependencies(rosiwit_slam fast_gicp)
-        endif()
-        message(STATUS "fast_gicp: 工作区同批构建 -> 链接期使用 ${FAST_GICP_LIB}")
-    endif()
-    target_link_libraries(rosiwit_slam PUBLIC ${FAST_GICP_LIB})
-    message(STATUS "fast_gicp: found -> matcher 'fast_gicp' available")
-else()
-    message(STATUS "fast_gicp: not found -> matcher 'fast_gicp' unavailable")
-endif()
+# fast_gicp 恒定可用 (已内置为源码, 不再是可选外部包)
+target_compile_definitions(rosiwit_slam PRIVATE ROSIWIT_USE_FAST_GICP)
 
 if(Sophus_FOUND)
     target_compile_definitions(rosiwit_slam PRIVATE SOPHUS_USE_BASIC_LOGGING)

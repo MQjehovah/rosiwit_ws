@@ -2,7 +2,7 @@
 //
 // FASTER-LIO 前端适配层 (Phase 1, ROS-free)。
 //
-// 上游 `third_party/faster_lio` 的 `LaserMapping` 只收 IMU/点云并同步
+// 上游 `algorithms/faster_lio` 的 `LaserMapping` 只收 IMU/点云并同步
 // `processOnce()`; 本适配层把它接到仓库的 `IFrontend` 契约:
 //   - getClouds(body)/KeyFrame.cloud 统一为 **IMU body** (上游 body 是雷达系,
 //     这里按 global.extrinsics 的 r_il/t_il 转一次);
@@ -16,7 +16,7 @@
 //   R_align = Quaterniond::FromTwoVectors((-mean_acc).normalized(), (0,0,-1)),
 //   对 world 相关输出统一左乘: getOdometry 的 rot/trans/vel、getClouds 的 world、
 //   getKeyFrame().pose、getGlobalMap。body / KeyFrame.cloud 仍是 IMU body。
-//   不改 `third_party/faster_lio` 数学; `gravity_align: false` 时 R_align = I。
+//   不改 `algorithms/faster_lio` 数学; `gravity_align: false` 时 R_align = I。
 //
 // 配置单一来源:
 //   global.extrinsics.*                    -> r_il / t_il / extrinsic_est_en (权威)

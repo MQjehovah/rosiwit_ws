@@ -13,17 +13,43 @@ endif()
 
 find_package(catkin REQUIRED COMPONENTS
     roscpp nav_msgs geometry_msgs sensor_msgs std_msgs
-    tf2 tf2_ros tf2_geometry_msgs std_srvs visualization_msgs
-    actionlib actionlib_msgs xzrobot_ros_dependency teb_local_planner)
+    tf tf2 tf2_ros tf2_geometry_msgs std_srvs visualization_msgs
+    actionlib actionlib_msgs xzrobot_ros_dependency
+    base_local_planner costmap_converter dynamic_reconfigure message_generation)
+
+# ---- TEB (vendored): 源码在 vendor/teb_local_planner ----
+#   本包不再依赖外部 ros 包 teb_local_planner, 而是把它的代码内联进来构建。
+#   msg / dynamic_reconfigure 在本包生成, 因此命名空间是 rosiwit_navigation_ros1。
+set(TEB_VENDOR_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../../vendor/teb_local_planner)
+
+add_message_files(
+    DIRECTORY ${TEB_VENDOR_DIR}/msg
+    FILES
+    TrajectoryPointMsg.msg
+    TrajectoryMsg.msg
+    FeedbackMsg.msg)
+
+generate_messages(
+    DEPENDENCIES
+    geometry_msgs std_msgs costmap_converter)
+
+generate_dynamic_reconfigure_options(
+    ${TEB_VENDOR_DIR}/cfg/TebLocalPlannerReconfigure.cfg)
 
 catkin_package(
     CATKIN_DEPENDS roscpp nav_msgs geometry_msgs sensor_msgs std_msgs
-                   tf2 tf2_ros tf2_geometry_msgs std_srvs visualization_msgs
-                   actionlib actionlib_msgs xzrobot_ros_dependency teb_local_planner)
+                   tf tf2 tf2_ros tf2_geometry_msgs std_srvs visualization_msgs
+                   actionlib actionlib_msgs xzrobot_ros_dependency
+                   base_local_planner costmap_converter dynamic_reconfigure message_runtime)
 
 # ==================== 算法核心 (源码共享, 独立开发, 此处内联构建) ====================
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_navigation
                  ${CMAKE_CURRENT_BINARY_DIR}/rosiwit_navigation_core)
+
+# ==================== TEB (vendored 源码, 构建片段) ====================
+#   代码在 vendor/teb_local_planner, 这里只做 add_subdirectory。
+#   目标名仍是 teb_local_planner, 下游的 link/include 不用改。
+add_subdirectory(${TEB_VENDOR_DIR} ${CMAKE_CURRENT_BINARY_DIR}/teb_vendor)
 
 # ==================== ROS1 节点 (薄) ====================
 # 接口层源文件:
@@ -70,6 +96,8 @@ target_link_libraries(rosiwit_navigation_ros1_node
 # "先由 xzrobot_ros_dependency 生成头文件、再编译本节点", 干净构建会偶发
 # fatal error: xzrobot_ros_dependency/NaviCmdActionAction.h: No such file or directory
 add_dependencies(rosiwit_navigation_ros1_node ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+# TEB vendored 的头文件直接 include 宿主包生成的消息/配置头, 必须先就绪
+add_dependencies(rosiwit_navigation_ros1_node ${PROJECT_NAME}_generate_messages_cpp ${PROJECT_NAME}_gencfg)
 
 install(TARGETS rosiwit_navigation_ros1_node
     RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})

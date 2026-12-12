@@ -25,7 +25,13 @@
   <depend>actionlib</depend>
   <depend>actionlib_msgs</depend>
   <depend>xzrobot_ros_dependency</depend>
-  <depend>teb_local_planner</depend>
+  <depend>base_local_planner</depend>
+  <depend>costmap_converter</depend>
+  <depend>dynamic_reconfigure</depend>
+  <depend>tf</depend>
+  <build_depend>message_generation</build_depend>
+  <exec_depend>message_runtime</exec_depend>
+  <!-- teb_local_planner 已 vendored 进 src/rosiwit_navigation/thirdparty/teb_local_planner -->
 
   <test_depend>gtest</test_depend>
 </package>

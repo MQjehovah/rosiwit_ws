@@ -27,8 +27,7 @@
   <exec_depend>libpcl-all</exec_depend>
   <depend>eigen</depend>
   <depend>yaml-cpp</depend>
-  <build_depend>fast_gicp</build_depend>
-  <exec_depend>fast_gicp</exec_depend>
+  <!-- fast_gicp 已私有化进 src/rosiwit_slam/thirdparty/fast_gicp, 不再是外部 ROS 包 -->
 
   <test_depend>gtest</test_depend>
 

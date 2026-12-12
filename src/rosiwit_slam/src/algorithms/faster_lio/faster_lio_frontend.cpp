@@ -1,7 +1,7 @@
 // src/algorithms/faster_lio/faster_lio_frontend.cpp
 //
 // FASTER-LIO 前端适配层实现 (ROS-free, Phase 1)。
-// 上游数学全部在 third_party/faster_lio, 这里只做 I/O / 外参 / 关键帧口径。
+// 上游数学全部在 algorithms/faster_lio, 这里只做 I/O / 外参 / 关键帧口径。
 #include "algorithms/faster_lio/faster_lio_frontend.h"
 
 #include <algorithm>
