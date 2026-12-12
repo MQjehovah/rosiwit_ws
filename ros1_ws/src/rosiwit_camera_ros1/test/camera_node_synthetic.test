@@ -1,0 +1,13 @@
+<launch>
+  <group ns="camera_fisheye">
+    <node pkg="rosiwit_camera_ros1" type="usb_fisheye_camera_node"
+          name="usb_fisheye_camera" output="screen">
+      <param name="synthetic" value="true" />
+      <param name="synthetic_fps" value="10.0" />
+      <param name="calib_file" value="$(find rosiwit_camera_ros1)/config/camera_calib_mei.yaml" />
+    </node>
+  </group>
+
+  <test test-name="camera_node_synthetic" pkg="rosiwit_camera_ros1"
+        type="test_camera_node_synthetic.py" time-limit="30.0" />
+</launch>
