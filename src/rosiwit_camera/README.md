@@ -15,7 +15,7 @@ ROS 无关的 200° 鱼眼相机模型核心。
 cd src/rosiwit_camera
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j4
-ctest --test-dir build --output-on-failure
+(cd build && ctest --output-on-failure)
 ```
 
 ## 示例

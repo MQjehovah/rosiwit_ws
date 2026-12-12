@@ -81,12 +81,29 @@ rosrun rosiwit_camera_ros1 record_fisheye.sh /data/fisheye_bags 60 --raw
 # ROS 无关模型单测
 cd ../src/rosiwit_camera
 cmake -S . -B build && cmake --build build -j4
-ctest --test-dir build --output-on-failure
+(cd build && ctest --output-on-failure)
 
 # 合成模式 rostest（不需要相机）
 cd ../../ros1_ws
 rostest rosiwit_camera_ros1 camera_node_synthetic.test
 ```
+
+## 实测状态（2026-12-12）
+
+- **合成模式**：`rostest rosiwit_camera_ros1 camera_node_synthetic.test` 通过
+  （1 test, 0 failures）；`roslaunch ... synthetic:=true` 时 raw/compressed
+  约 10 Hz，`camera_info` 为 `omnidir_mei`、`D` 5 元。
+- **真实设备**：开发机 **BLOCKED** —— 相机接在 Windows，WSL 没有
+  `/dev/video*`；待接 AO3/Linux 后执行：
+
+  ```bash
+  v4l2-ctl --list-formats-ext -d /dev/video0
+  roslaunch rosiwit_camera_ros1 usb_fisheye_camera.launch \
+    device:=/dev/video0 width:=1280 height:=720 fps:=30
+  rostopic hz /camera_fisheye/image_raw /camera_fisheye/image_compressed
+  ```
+
+  连续 30 s，帧率 >20、无崩溃、raw/compressed/info 时间戳一致即可。
 
 ## 标定来源
 
