@@ -183,9 +183,11 @@ int main(int argc, char** argv) {
             auto ins = vox.emplace(k, VoxelPt{float(p_map.x()), float(p_map.y()), float(p_map.z()), 1});
             if (!ins.second && ins.first->second.cnt < 65535) ++ins.first->second.cnt;
             if (make_kf) {
-                const int64_t kk = voxelKey(x, y, z, 0.2);
-                if (kf_vox.emplace(kk, 1).second)
-                    kf.points.push_back(Eigen::Vector3f(x, y, z));
+                // xzmap key_frame_point must be body-frame (base_footprint), not
+                // raw lidar: the device reconstructs p_world = R(yaw) * p_local.
+                const Eigen::Vector3f p_kf = p_base.cast<float>();
+                const int64_t kk = voxelKey(p_kf.x(), p_kf.y(), p_kf.z(), 0.2);
+                if (kf_vox.emplace(kk, 1).second) kf.points.push_back(p_kf);
             }
         }
         if (make_kf && !kf.points.empty() && have_pb) {
