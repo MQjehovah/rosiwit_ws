@@ -16,6 +16,11 @@ Coordinate conventions:
 import math
 import random
 
+try:
+    import numpy as _np
+except Exception:
+    _np = None
+
 
 def wrap_pi(a):
     return math.atan2(math.sin(a), math.cos(a))
@@ -96,9 +101,102 @@ def _fit_from_pairs(P, Q, idx):
     return theta, tx, ty
 
 
+def _fit_rigid_2d_ransac_np(P, Q, threshold, iterations, min_inliers, seed):
+    n = min(len(P), len(Q))
+    fail = dict(ok=False, theta=0.0, tx=0.0, ty=0.0, inliers=0, rms=0.0)
+    if n < 2:
+        return fail
+    Pa = _np.asarray(P[:n], dtype=_np.float64)
+    Qa = _np.asarray(Q[:n], dtype=_np.float64)
+    th2 = float(threshold) * float(threshold)
+    rng = random.Random(seed)
+    best_mask = None
+    best_cnt = -1
+    best_err = float('inf')
+    best_th = (0.0, 0.0, 0.0)
+    for _ in range(max(1, int(iterations))):
+        i = rng.randrange(n)
+        j = rng.randrange(n - 1)
+        if j >= i:
+            j += 1
+        qdx = Qa[j, 0] - Qa[i, 0]
+        qdy = Qa[j, 1] - Qa[i, 1]
+        pdx = Pa[j, 0] - Pa[i, 0]
+        pdy = Pa[j, 1] - Pa[i, 1]
+        if math.hypot(qdx, qdy) < 1e-4 or math.hypot(pdx, pdy) < 1e-4:
+            continue
+        theta = wrap_pi(math.atan2(pdy, pdx) - math.atan2(qdy, qdx))
+        c, s = math.cos(theta), math.sin(theta)
+        tx = Pa[i, 0] - (c * Qa[i, 0] - s * Qa[i, 1])
+        ty = Pa[i, 1] - (s * Qa[i, 0] + c * Qa[i, 1])
+        ex = c * Qa[:, 0] - s * Qa[:, 1] + tx - Pa[:, 0]
+        ey = s * Qa[:, 0] + c * Qa[:, 1] + ty - Pa[:, 1]
+        e2 = ex * ex + ey * ey
+        m = e2 <= th2
+        cnt = int(_np.count_nonzero(m))
+        if cnt > best_cnt:
+            best_cnt = cnt
+            best_mask = m
+            best_err = float(e2[m].sum()) if cnt else 0.0
+            best_th = (theta, tx, ty)
+        elif cnt == best_cnt and cnt:
+            err = float(e2[m].sum())
+            if err < best_err:
+                best_mask = m
+                best_err = err
+                best_th = (theta, tx, ty)
+    if best_cnt < min(2, n):
+        return fail
+    # Refine on current inliers
+    selP = Pa[best_mask]
+    selQ = Qa[best_mask]
+    mp = selP.mean(axis=0)
+    mq = selQ.mean(axis=0)
+    pc = selP - mp
+    qc = selQ - mq
+    a = float((pc[:, 0] * qc[:, 0] + pc[:, 1] * qc[:, 1]).sum())
+    b = float((pc[:, 1] * qc[:, 0] - pc[:, 0] * qc[:, 1]).sum())
+    theta = math.atan2(b, a)
+    c, s = math.cos(theta), math.sin(theta)
+    tx = float(mp[0] - (c * mq[0] - s * mq[1]))
+    ty = float(mp[1] - (s * mq[0] + c * mq[1]))
+    ex = c * Qa[:, 0] - s * Qa[:, 1] + tx - Pa[:, 0]
+    ey = s * Qa[:, 0] + c * Qa[:, 1] + ty - Pa[:, 1]
+    e2 = ex * ex + ey * ey
+    m = e2 <= th2
+    cnt = int(_np.count_nonzero(m))
+    if cnt < min_inliers:
+        return fail
+    # one more refine on re-evaluated inliers
+    selP = Pa[m]
+    selQ = Qa[m]
+    mp = selP.mean(axis=0)
+    mq = selQ.mean(axis=0)
+    pc = selP - mp
+    qc = selQ - mq
+    a = float((pc[:, 0] * qc[:, 0] + pc[:, 1] * qc[:, 1]).sum())
+    b = float((pc[:, 1] * qc[:, 0] - pc[:, 0] * qc[:, 1]).sum())
+    theta = math.atan2(b, a)
+    c, s = math.cos(theta), math.sin(theta)
+    tx = float(mp[0] - (c * mq[0] - s * mq[1]))
+    ty = float(mp[1] - (s * mq[0] + c * mq[1]))
+    ex = c * Qa[:, 0] - s * Qa[:, 1] + tx - Pa[:, 0]
+    ey = s * Qa[:, 0] + c * Qa[:, 1] + ty - Pa[:, 1]
+    e2 = ex * ex + ey * ey
+    m = e2 <= th2
+    cnt = int(_np.count_nonzero(m))
+    if cnt < min_inliers:
+        return fail
+    rms = math.sqrt(float(e2[m].mean()))
+    return dict(ok=True, theta=theta, tx=tx, ty=ty, inliers=cnt, rms=rms)
+
+
 def fit_rigid_2d_ransac(P, Q, threshold=0.05, iterations=100,
                         min_inliers=20, seed=0):
     """Robustly solve P ~= R(theta) Q + t with 2-point RANSAC + Kabsch refine."""
+    if _np is not None:
+        return _fit_rigid_2d_ransac_np(P, Q, threshold, iterations,
+                                       min_inliers, seed)
     n = min(len(P), len(Q))
     fail = dict(ok=False, theta=0.0, tx=0.0, ty=0.0, inliers=0, rms=0.0)
     if n < 2:

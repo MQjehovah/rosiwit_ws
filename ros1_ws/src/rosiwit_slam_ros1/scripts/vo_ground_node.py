@@ -64,14 +64,17 @@ class VoGroundNode(object):
         self.ground_z = float(rospy.get_param('~ground_z', 0.0))
         self.min_range = float(rospy.get_param('~min_range', 0.30))
         self.max_range = float(rospy.get_param('~max_range', 3.50))
-        self.max_features = int(rospy.get_param('~max_features', 180))
+        self.max_features = int(rospy.get_param('~max_features', 150))
         self.min_inliers = int(rospy.get_param('~min_inliers', 20))
+        # 2026-12-15 CPU 优化: 全分辨率特征每 redetect_interval 帧重提一次,
+        # 中间帧沿用上一帧特征做 LK 连续跟踪; 10Hz 下仍输出 10Hz 位姿。
+        self.redetect_interval = int(rospy.get_param('~redetect_interval', 5))
         # 2026-12-15 实车录包复验: 0.05m 阈值会把抛光地砖反光/边缘点当内点,
         # 拟合出约 ±4deg/m 的系统偏航; 收紧到 0.015m 后 95/95 帧保留,
         # 位移 3.17m / 航向 -0.54deg, 与定位航向 -0.8deg、轮速 3.25m 一致。
         self.inlier_thresh_m = float(
             rospy.get_param('~inlier_thresh_m', 0.015))
-        self.ransac_iters = int(rospy.get_param('~ransac_iters', 50))
+        self.ransac_iters = int(rospy.get_param('~ransac_iters', 25))
         self.use_glare_mask = bool(
             rospy.get_param('~use_glare_mask', True))
         self.glare_threshold = float(
@@ -104,6 +107,7 @@ class VoGroundNode(object):
         self.prev_pts = None          # np.float32 (N,1,2)
         self.prev_floor = []          # list of (x,y) or None per feature
         self.prev_stamp = None
+        self.frames_since_detect = 0
         self.pose = (0.0, 0.0, 0.0)   # cumulative x,y,yaw in base start frame
         self.last_pub_stamp = None
         self.gap_pending = False
@@ -155,6 +159,7 @@ class VoGroundNode(object):
         return mask
 
     def _detect_and_store(self, gray, stamp):
+        self.frames_since_detect = 0
         mask = self._feature_mask(gray)
         pts = cv2.goodFeaturesToTrack(gray, maxCorners=self.max_features,
                                       qualityLevel=0.01, minDistance=8,
@@ -174,28 +179,35 @@ class VoGroundNode(object):
         pixels = [(float(p[0]), float(p[1])) for p in pts]
         self.prev_floor = self._floor_for_pixels(pixels)
         self.prev_pts = pts.reshape(-1, 1, 2)
-        self.prev_gray = gray.copy()
+        self.prev_gray = gray
         self.prev_stamp = stamp
         return len(pts)
+
+    def _msg_to_gray(self, msg):
+        if msg.encoding == 'mono8':
+            buf = np.frombuffer(msg.data, dtype=np.uint8)
+            if msg.step == msg.width:
+                return buf.reshape(msg.height, msg.width).copy()
+            return buf.reshape(msg.height, msg.step)[:, :msg.width].copy()
+        if msg.encoding in ('rgb8', 'bgr8'):
+            buf = np.frombuffer(msg.data, dtype=np.uint8)
+            arr = buf.reshape(msg.height, msg.step)[:, :msg.width * 3]
+            arr = arr.reshape(msg.height, msg.width, 3)
+            if msg.step != msg.width * 3:
+                arr = np.ascontiguousarray(arr)
+            code = (cv2.COLOR_RGB2GRAY if msg.encoding == 'rgb8'
+                    else cv2.COLOR_BGR2GRAY)
+            return cv2.cvtColor(arr, code)
+        if self.bridge is not None:
+            img = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
+            return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        raise ValueError('unsupported image encoding: %s' % msg.encoding)
 
     def color_cb(self, msg):
         if not self.have_info or self.K is None:
             return
         try:
-            if self.bridge is not None:
-                img = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
-            else:
-                if msg.encoding == 'rgb8':
-                    img = np.ndarray((msg.height, msg.width, 3),
-                                     dtype=np.uint8, buffer=msg.data,
-                                     strides=(msg.step, 3, 1))[:, :, ::-1].copy()
-                elif msg.encoding == 'bgr8':
-                    img = np.ndarray((msg.height, msg.width, 3),
-                                     dtype=np.uint8, buffer=msg.data,
-                                     strides=(msg.step, 3, 1))
-                else:
-                    return
-            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            gray = self._msg_to_gray(msg)
         except Exception as e:
             self.warn_throttle('[vo_ground] image decode failed: %s' % e)
             return
@@ -306,8 +318,17 @@ class VoGroundNode(object):
                    math.degrees(self.pose[2]),
                    self.ok_count, self.fail_count, self.reanchor_count))
 
-        # Fresh features every frame (one-frame tracking, same as vo_rgbd_node).
-        self._detect_and_store(gray, stamp)
+        # CPU 优化: 中间帧继续跟踪当前特征；按间隔或数量下降时再重提。
+        if (len(matched_cur_pixels) >= max(2, self.max_features // 2) and
+                self.frames_since_detect + 1 < self.redetect_interval):
+            self.prev_pts = np.asarray(
+                matched_cur_pixels, dtype=np.float32).reshape(-1, 1, 2)
+            self.prev_floor = cur_floor
+            self.prev_gray = gray
+            self.prev_stamp = stamp
+            self.frames_since_detect += 1
+        else:
+            self._detect_and_store(gray, stamp)
 
     def publish(self, stamp, res, reanchor):
         msg = PoseWithCovarianceStamped()
