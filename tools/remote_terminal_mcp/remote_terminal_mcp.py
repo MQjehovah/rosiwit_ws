@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """MCP (stdio) server for the remote-terminal device platform.
 
-Wraps the HTTP API of https://test.rosiwit.com/remote-terminal so an agent can
+Wraps the HTTP API of https://dev.xzrobot.com/terminal so an agent can
 list devices, run commands, move files and query collected logs.
 
 Standard library only (Python 3.8+). Configure in OpenCode:
@@ -20,7 +20,7 @@ Standard library only (Python 3.8+). Configure in OpenCode:
     }
 
 Environment:
-    RT_BASE      API base (default https://test.rosiwit.com/remote-terminal)
+    RT_BASE      API base (default https://dev.xzrobot.com/terminal)
     RT_PRODUCT   default product (default XZ-SC50)
     RT_DEVICE    default device  (default 14003AO7)
 
@@ -35,7 +35,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-BASE = os.environ.get('RT_BASE', 'https://test.rosiwit.com/remote-terminal').rstrip('/')
+BASE = os.environ.get('RT_BASE', 'https://dev.xzrobot.com/terminal').rstrip('/')
 DEFAULT_PRODUCT = os.environ.get('RT_PRODUCT', 'XZ-SC50')
 DEFAULT_DEVICE = os.environ.get('RT_DEVICE', '14003AO7')
 SERVER_NAME = 'remote-terminal'

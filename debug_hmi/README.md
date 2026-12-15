@@ -40,7 +40,7 @@ mv ~/.local/node-v18.20.4-linux-x64 ~/.local/node
 
 ```bash
 cp .env.example .env.local
-# VITE_BRIDGE_URL=wss://test.rosiwit.com/remote-terminal/tunnel/<SN>/<TOKEN>/127.0.0.1/9100/
+# VITE_BRIDGE_URL=wss://dev.xzrobot.com/terminal/tunnel/<SN>/<TOKEN>/127.0.0.1/9100/
 # VITE_TUNNEL_URL=wss://…（同上，会出现在顶栏的「远程隧道」预设里）
 ```
 

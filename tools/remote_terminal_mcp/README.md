@@ -1,7 +1,7 @@
 # remote-terminal MCP server
 
 Stdio MCP server for the XZ robot **remote-terminal** platform
-(`https://test.rosiwit.com/remote-terminal`). It wraps the platform's HTTP API so
+(`https://dev.xzrobot.com/terminal`). It wraps the platform's HTTP API so
 an agent can reach devices that are only connected through MQTT (no LAN SSH).
 
 - Server: `remote_terminal_mcp.py` (Python 3.8+, standard library only)
@@ -26,7 +26,7 @@ Under OpenCode Code Mode the tools are `tools["remote-terminal"].<name>(...)`.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `RT_BASE` | `https://test.rosiwit.com/remote-terminal` | API base |
+| `RT_BASE` | `https://dev.xzrobot.com/terminal` | API base |
 | `RT_PRODUCT` | `XZ-SC50` | Default product id |
 | `RT_DEVICE` | `14003AO7` | Default device id (set in the OpenCode entry) |
 
