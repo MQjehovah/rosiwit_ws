@@ -54,7 +54,9 @@ observation_topic: /reflector_observations
 observation_min_interval: 0.2
 session: ''
 
-publish_absolute: true
+# 2026-12-15: 现场评估结论 —— 宽长走廊可观测姿态太少, 稀疏 hard relock 导致位姿跳动,
+# 方案在当前 4 对布局下不成立。停用绝对位姿注入, 节点只保留观测/诊断。
+publish_absolute: false
 absolute_topic: /absolute_pose
 sigma_xy: 0.05
 sigma_range: 0.15
