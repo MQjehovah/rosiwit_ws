@@ -29,6 +29,13 @@ Under OpenCode Code Mode the tools are `tools["remote-terminal"].<name>(...)`.
 | `RT_BASE` | `https://dev.xzrobot.com/terminal` | API base |
 | `RT_PRODUCT` | `XZ-SC50` | Default product id |
 | `RT_DEVICE` | `14003AO7` | Default device id (set in the OpenCode entry) |
+| `RT_USER` | (空) | 统一登录 `auth.xzrobot.com` 用户名；新平台需要 |
+| `RT_PASSWORD` | (空) | 统一登录密码 |
+
+平台已经加了公司统一登录（`auth.xzrobot.com`）：未登录时 API 返回 302→登录页 / 401。
+设置了 `RT_USER` / `RT_PASSWORD` 后，服务器会先 `GET /api/devices` 拿到 `tx` + `csrf`，
+`POST /login/password` 拿 `sso_sid` / `rt_session` cookie 并保持会话；遇到 401 或
+HTML 登录页会重登一次再重试。
 
 ## OpenCode configuration
 

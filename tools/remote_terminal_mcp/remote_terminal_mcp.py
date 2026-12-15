@@ -23,14 +23,24 @@ Environment:
     RT_BASE      API base (default https://dev.xzrobot.com/terminal)
     RT_PRODUCT   default product (default XZ-SC50)
     RT_DEVICE    default device  (default 14003AO7)
+    RT_USER      unified-login username (auth.xzrobot.com); optional
+    RT_PASSWORD  unified-login password; optional
 
-The platform has no authentication yet. /api/exec runs commands as root on the
-device (the agent service runs as root); treat every call as privileged.
+The platform needs unified login (auth.xzrobot.com). When RT_USER/RT_PASSWORD
+are set, the server logs in on first use, keeps the session cookie, and
+re-logs in on 401/HTML-login redirects.
+
+/api/exec runs commands as root on the device (the agent service runs as
+root); treat every call as privileged.
 """
+import http.cookiejar
+import io
 import json
 import os
+import re
 import shutil
 import sys
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -38,15 +48,22 @@ import urllib.request
 BASE = os.environ.get('RT_BASE', 'https://dev.xzrobot.com/terminal').rstrip('/')
 DEFAULT_PRODUCT = os.environ.get('RT_PRODUCT', 'XZ-SC50')
 DEFAULT_DEVICE = os.environ.get('RT_DEVICE', '14003AO7')
+RT_USER = os.environ.get('RT_USER', '')
+RT_PASSWORD = os.environ.get('RT_PASSWORD', '')
 SERVER_NAME = 'remote-terminal'
 SERVER_VERSION = '1.0.0'
 
+_COOKIES = http.cookiejar.CookieJar()
+_OPENER = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(_COOKIES))
+_LOGIN_LOCK = threading.Lock()
+_LOGGED_IN = [False]
+
 INSTRUCTIONS = (
-    'Tools for the XZ robot remote-terminal platform. The platform connects to '
-    'devices over MQTT; no authentication. `exec` runs as root on the device. '
-    'Use `devices` first to confirm the device is online, then `exec` for '
-    'read-only checks before changing anything. File paths on the device must '
-    'be absolute. Large transfers are capped at 256 MiB by the platform.'
+    'Tools for the XZ robot remote-terminal platform (dev.xzrobot.com/terminal). '
+    'The platform connects to devices over MQTT; `exec` runs as root on the '
+    'device. Use `devices` first to confirm the device is online, then `exec` '
+    'for read-only checks before changing anything. File paths on the device '
+    'must be absolute. Large transfers are capped at 256 MiB by the platform.'
 )
 
 
@@ -54,19 +71,75 @@ class ApiError(Exception):
     pass
 
 
+def _sso_login(force=False):
+    """用 RT_USER/RT_PASSWORD 走统一登录 (auth.xzrobot.com)。
+
+    先 GET 一个 API 路径拿到 302 到登录页, 解析 tx/csrf, POST /login/password。
+    成功后 cookie jar 里会有 sso_sid / rt_session。
+    """
+    with _LOGIN_LOCK:
+        if _LOGGED_IN[0] and not force:
+            return
+        if not RT_USER or not RT_PASSWORD:
+            raise ApiError('platform requires login; set RT_USER / RT_PASSWORD')
+        req = urllib.request.Request(
+            BASE + '/api/devices',
+            headers={'User-Agent': 'Mozilla/5.0', 'Accept': 'text/html'})
+        with _OPENER.open(req, timeout=30) as resp:
+            html = resp.read().decode('utf-8', 'replace')
+            login_url = resp.geturl()
+        m_tx = re.search(r'name="tx"\s+value="([^"]+)"', html)
+        m_csrf = re.search(r'name="csrf"\s+value="([^"]+)"', html)
+        if not (m_tx and m_csrf):
+            _LOGGED_IN[0] = True          # 没跳登录页 = 已有有效会话
+            return
+        post_url = login_url.split('?')[0].replace('/login', '/login/password')
+        data = urllib.parse.urlencode({
+            'tx': m_tx.group(1), 'csrf': m_csrf.group(1),
+            'username': RT_USER, 'password': RT_PASSWORD,
+        }).encode('utf-8')
+        req = urllib.request.Request(
+            post_url, data=data, method='POST',
+            headers={'Content-Type': 'application/x-www-form-urlencoded',
+                     'User-Agent': 'Mozilla/5.0'})
+        with _OPENER.open(req, timeout=30) as resp:
+            final = resp.geturl()
+            resp.read()
+        if '/login' in final:
+            raise ApiError('unified login failed (check RT_USER / RT_PASSWORD)')
+        _LOGGED_IN[0] = True
+
+
 def _request(method, path, data=None, headers=None, timeout=60, raw=False):
     url = BASE + path
-    req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if raw:
-                return resp
-            return resp.read()
-    except urllib.error.HTTPError as e:
-        body = e.read().decode('utf-8', 'replace')
-        raise ApiError('%s %s -> HTTP %s: %s' % (method, path, e.code, body[:500]))
-    except urllib.error.URLError as e:
-        raise ApiError('%s %s -> %s' % (method, path, e.reason))
+    if RT_USER and RT_PASSWORD and not _LOGGED_IN[0]:
+        try:
+            _sso_login()
+        except ApiError:
+            pass                          # 让下面的请求报出真正的错误
+    for attempt in (0, 1):
+        req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+        try:
+            resp = _OPENER.open(req, timeout=timeout)
+            ctype = (resp.headers.get('Content-Type') or '').lower()
+            if 'text/html' in ctype and attempt == 0 and RT_USER:
+                resp.read()
+                resp.close()
+                _sso_login(force=True)
+                continue
+            with resp:
+                if raw:
+                    return io.BytesIO(resp.read())
+                return resp.read()
+        except urllib.error.HTTPError as e:
+            body = e.read().decode('utf-8', 'replace')
+            if e.code in (401, 403) and attempt == 0 and RT_USER:
+                _sso_login(force=True)
+                continue
+            raise ApiError('%s %s -> HTTP %s: %s' % (method, path, e.code, body[:500]))
+        except urllib.error.URLError as e:
+            raise ApiError('%s %s -> %s' % (method, path, e.reason))
+    raise ApiError('%s %s -> login retry failed' % (method, path))
 
 
 def _json(method, path, payload=None, timeout=60):
@@ -145,10 +218,12 @@ def upload(local_path, remote_path, mode='0644', device=None, product=None, time
     q = urllib.parse.urlencode({'product': product, 'device': device,
                                 'path': remote_path, 'mode': mode})
     # upload body is the raw file, not JSON
+    if RT_USER and RT_PASSWORD and not _LOGGED_IN[0]:
+        _sso_login()
     req = urllib.request.Request(BASE + '/api/files/upload?' + q, data=data, method='POST',
                                  headers={'Content-Type': 'application/octet-stream'})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _OPENER.open(req, timeout=timeout) as resp:
             out = json.loads(resp.read())
     except urllib.error.HTTPError as e:
         raise ApiError('upload -> HTTP %s: %s' % (e.code, e.read().decode('utf-8', 'replace')[:500]))
