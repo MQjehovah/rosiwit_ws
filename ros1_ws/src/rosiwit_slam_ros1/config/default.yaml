@@ -152,6 +152,8 @@ global:
                       # 1.0 = 不校准; 标定方法: 原地转 360° 对比 IMU 积分 yaw。
     max_state_velocity: 3.0 # 状态速度物理上限(m/s, <=0关闭): 坏配准把速度打爆后的刹车
     use_odom: true # 是否订阅并使用轮式odom（legacy 由接口订阅；非 legacy 由引擎订阅）
+    use_vo_odom: false # 是否订阅并使用下视地面3DoF VO相对里程（同 use_odom；发到 /slam/vo_odom）
+    vo_odom_topic: /slam/vo_odom # 下视VO相对里程话题 (geometry_msgs/PoseWithCovarianceStamped)
     rt_grid_map_publish_hz: 0.5 # 实时栅格地图发布频率(Hz)
                                 # 2026-12-08 14003AO7: 0.05 栅格 1Hz 在 ARM 上和建图前端
                                 # 抢 CPU（台架: 1Hz 67 次过载/丢156帧, 0.5Hz 2次/0丢帧），

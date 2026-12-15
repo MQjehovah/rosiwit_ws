@@ -74,9 +74,10 @@ public:
     std::string poseFusionDiagnostics() const {
         return algo_ ? algo_->poseFusionDiagnostics() : std::string();
     }
-    /// 相对位姿观测透传 (LIO): 只在 LOCALIZATION 模式由核心自行判定, 这里不做模式判断。
+    /// 相对位姿观测透传 (下视VO): 只在 LOCALIZATION 模式由核心自行判定, 这里不做模式判断。
     void onRelative(const rosiwit_slam::PoseStamped& pose,
                     const Eigen::Matrix<double, 6, 6>& cov) {
+        std::lock_guard<std::mutex> lk(core_mu_);
         if (algo_) algo_->onRelative(pose, cov);
     }
     rosiwit_slam::SlamBase* base() const { return base_; }
@@ -108,6 +109,10 @@ public:
     bool debugPublish() const { return cfg_.debug_publish; }
     bool isDebug() const { return cfg_.is_debug; }
     bool useTf() const { return cfg_.use_tf; }
+
+    /// 下视地面 3DoF VO 相对里程开关 (global.input.use_vo_odom / vo_odom_topic)。
+    bool useVoOdom() const { return vo_odom_enabled_; }
+    const std::string& voOdomTopic() const { return vo_odom_topic_; }
 
     /// 可选输入是否启用 (由核心 YAML 决定); 订阅由 SlamRosNode 负责
     bool useVo() const { return vo_enabled_; }
@@ -393,6 +398,8 @@ private:
     bool online_calib_enabled_ = true;
     std::atomic<uint32_t> pose_jump_seq_{0};
     bool vo_enabled_ = false;
+    bool vo_odom_enabled_ = false;
+    std::string vo_odom_topic_ = "/slam/vo_odom";
     bool absolute_enabled_ = false;
     mutable std::mutex calib_mutex_;
     rosiwit_slam::OnlineTimeCalibrator online_time_calib_;

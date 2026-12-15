@@ -8,8 +8,8 @@
     <param name="color_topic" value="/camera_02/color/image_raw"/>
     <param name="info_topic" value="/camera_02/color/camera_info"/>
     <param name="out_topic" value="$(arg out_topic)"/>
-    <param name="camera_xyz" value="[0.526, -0.012, 0.724]"/>
-    <param name="camera_quat_xyzw" value="[-0.639, 0.643, -0.298, 0.298]"/>
+    <!-- 外参默认使用节点内 14004361 camera_02 标定值 (xyz/quat),
+         避免 <param value="[...]"> 被 roslaunch 当字符串传导致 float 转换失败。 -->
     <param name="inlier_thresh_m" value="0.015"/>
     <param name="use_glare_mask" value="true"/>
     <param name="glare_threshold" value="200.0"/>

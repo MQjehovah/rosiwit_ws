@@ -27,6 +27,13 @@ BLOCK = """
   </include>
 """
 
+VO_BLOCK = """
+  <!-- 下视地面 3DoF VO 相对里程 (2026-12-15): 发布 /slam/vo_odom;
+       是否融合到定位由 config 的 global.input.use_vo_odom 控制。 -->
+  <arg name="start_vo_ground" default="true" />
+  <include if="$(arg start_vo_ground)" file="$(find rosiwit_slam_ros1)/launch/vo_ground.launch" />
+"""
+
 OLD_NODE = 'name="xz_3d_slam" pkg="rosiwit_slam_ros1"'
 NEW_NODE = 'name="rosiwit_slam" pkg="rosiwit_slam_ros1"'
 
@@ -42,6 +49,13 @@ def main():
             return 1
         s = s.replace('</launch>', BLOCK + '\n</launch>')
         print('+ added reflector_pair include')
+
+    if 'vo_ground.launch' not in s:
+        if '</launch>' not in s:
+            print('ERROR: no </launch> in %s' % P)
+            return 1
+        s = s.replace('</launch>', VO_BLOCK + '\n</launch>')
+        print('+ added vo_ground include')
 
     if OLD_NODE in s:
         s = s.replace(OLD_NODE, NEW_NODE)

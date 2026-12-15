@@ -297,13 +297,17 @@ void Ros1SlamInterface::initSub() {
     lift_type_sub_ = nh_.subscribe<std_msgs::String>(
         "lift_type", 10, &Ros1SlamInterface::liftTypeCB, this);
 
-    // 视觉里程计 (2026-12-02, 可选): 只提供相对运动; 配了 vo_odom_topic 才订阅。
-    // 关着的时候与原来完全一致 (零开销)。
-    nh_.param<std::string>("vo_odom_topic", vo_odom_topic_, "");
-    if (!vo_odom_topic_.empty()) {
+    // 下视地面 3DoF VO 相对里程 (2026-12-15): 开关与轮速一致, 读
+    // global.input.use_vo_odom / vo_odom_topic。关着时零开销。
+    vo_odom_topic_.clear();
+    if (engine_.useVoOdom() && !engine_.voOdomTopic().empty()) {
+        vo_odom_topic_ = engine_.voOdomTopic();
         vo_odom_sub_ = nh_.subscribe<geometry_msgs::PoseWithCovarianceStamped>(
             vo_odom_topic_, 50, &Ros1SlamInterface::voOdomCB, this);
-        std::cout << "[ros1_slam] vo odometry subscribed: " << vo_odom_topic_ << std::endl;
+        std::cout << "[ros1_slam] vo odom subscribed: " << vo_odom_topic_ << std::endl;
+    } else {
+        std::cout << "[ros1_slam] vo odom disabled (global.input.use_vo_odom=false)"
+                  << std::endl;
     }
 
     // 2026-12-02: 关键帧局部地图 —— 载图时必须保留关键帧点云 (否则只有位姿,

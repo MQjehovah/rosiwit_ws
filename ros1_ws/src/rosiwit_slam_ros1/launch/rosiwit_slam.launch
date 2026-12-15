@@ -6,6 +6,9 @@
   <arg name="start_reflector" default="false"/>
   <arg name="reflector_config" default="$(find rosiwit_slam_ros1)/config/reflector_pair.yaml"/>
 
+  <!-- 下视地面 3DoF VO 节点; 是否融合由 config 的 global.input.use_vo_odom 控制 -->
+  <arg name="start_vo_ground" default="false"/>
+
   <node pkg="rosiwit_slam_ros1" type="rosiwit_slam_ros1_node" name="rosiwit_slam" output="screen">
     <param name="config_file"    value="$(arg config_file)"/>
   </node>
@@ -13,4 +16,6 @@
   <include if="$(arg start_reflector)" file="$(find rosiwit_slam_ros1)/launch/reflector_pair.launch">
     <arg name="config" value="$(arg reflector_config)"/>
   </include>
+
+  <include if="$(arg start_vo_ground)" file="$(find rosiwit_slam_ros1)/launch/vo_ground.launch"/>
 </launch>

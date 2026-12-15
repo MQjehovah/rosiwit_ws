@@ -258,6 +258,7 @@ void SlamAlgorithm::loadInputConfig(bool& vo_enabled, bool& odom_enabled,
     cfg_.lidar_max_range = 100.0;
     // 三个开关由参数带回调用方 (构造函数), 这里不再重复声明
     vo_enabled = odom_enabled = absolute_enabled = false;
+    vo_odom_enabled_ = false;
     if (!config_path_.empty()) {
         try {
             YAML::Node c = YAML::LoadFile(config_path_);
@@ -321,6 +322,8 @@ void SlamAlgorithm::loadInputConfig(bool& vo_enabled, bool& odom_enabled,
                     cfg_.self_z_max = sf["z_max"].as<double>(cfg_.self_z_max);
                 }
                 cfg_.odom_topic = gi("odom_topic").as<std::string>(cfg_.odom_topic);
+                vo_odom_topic_ = gi("vo_odom_topic").as<std::string>(vo_odom_topic_);
+                vo_odom_enabled_ = gi("use_vo_odom").as<bool>(vo_odom_enabled_);
                 if (c["localization"] && c["localization"]["absolute"]) {
                     const YAML::Node a = c["localization"]["absolute"];
                     cfg_.absolute_topic = a["topic"].as<std::string>(cfg_.absolute_topic);

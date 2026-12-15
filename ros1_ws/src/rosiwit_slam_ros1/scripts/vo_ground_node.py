@@ -43,6 +43,13 @@ from planar_vo import (backproject_to_ground, compose_planar_pose,
                        fit_rigid_2d_ransac, quat_to_matrix)
 
 
+def _to_floats(value):
+    """Accept YAML/ROS list or launch-string '[1, 2, 3]' / '1,2,3'."""
+    if isinstance(value, str):
+        value = value.strip().strip('[]').replace(',', ' ').split()
+    return [float(v) for v in value]
+
+
 class VoGroundNode(object):
     def __init__(self):
         self.color_topic = rospy.get_param(
@@ -50,10 +57,10 @@ class VoGroundNode(object):
         self.info_topic = rospy.get_param(
             '~info_topic', '/camera_02/color/camera_info')
         self.out_topic = rospy.get_param('~out_topic', '/slam/vo_odom')
-        self.camera_xyz = rospy.get_param(
-            '~camera_xyz', [0.526, -0.012, 0.724])
-        self.camera_quat = rospy.get_param(
-            '~camera_quat_xyzw', [-0.639, 0.643, -0.298, 0.298])
+        self.camera_xyz = _to_floats(rospy.get_param(
+            '~camera_xyz', [0.526, -0.012, 0.724]))
+        self.camera_quat = _to_floats(rospy.get_param(
+            '~camera_quat_xyzw', [-0.639, 0.643, -0.298, 0.298]))
         self.ground_z = float(rospy.get_param('~ground_z', 0.0))
         self.min_range = float(rospy.get_param('~min_range', 0.30))
         self.max_range = float(rospy.get_param('~max_range', 3.50))
