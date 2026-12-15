@@ -1,0 +1,17 @@
+<launch>
+  <!-- 下视地面平面 3DoF VO (camera_02 前下视). 只发布相对里程, 不直接改核心。
+       默认 out_topic=/slam/vo_odom; 影子验证时可覆盖 out_topic。 -->
+  <arg name="out_topic" default="/slam/vo_odom"/>
+  <node pkg="rosiwit_slam_ros1" type="vo_ground_node.py"
+        name="vo_ground" output="screen"
+        respawn="true" respawn_delay="5">
+    <param name="color_topic" value="/camera_02/color/image_raw"/>
+    <param name="info_topic" value="/camera_02/color/camera_info"/>
+    <param name="out_topic" value="$(arg out_topic)"/>
+    <param name="camera_xyz" value="[0.526, -0.012, 0.724]"/>
+    <param name="camera_quat_xyzw" value="[-0.639, 0.643, -0.298, 0.298]"/>
+    <param name="inlier_thresh_m" value="0.015"/>
+    <param name="use_glare_mask" value="true"/>
+    <param name="glare_threshold" value="200.0"/>
+  </node>
+</launch>

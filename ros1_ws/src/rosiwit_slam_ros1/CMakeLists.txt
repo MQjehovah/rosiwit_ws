@@ -425,4 +425,9 @@ catkin_install_python(PROGRAMS scripts/reflector_pairs.py
     DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 catkin_install_python(PROGRAMS scripts/reflector_observe_node.py
     DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
+# 下视地面平面 3DoF VO (独立节点 + 纯逻辑库): 只观测发布, 不耦合核心。
+catkin_install_python(PROGRAMS scripts/planar_vo.py
+    DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
+catkin_install_python(PROGRAMS scripts/vo_ground_node.py
+    DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 install(DIRECTORY launch config DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})
