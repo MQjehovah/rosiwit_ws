@@ -48,6 +48,10 @@ public:
 
     /// (x, y) 所在格到最近障碍格中心的距离 (m); 越界 / 未就绪返回 maxOccDist().
     double distanceAt(double x, double y) const;
+    /// 射线 (x0,y0)->(x1,y1) 是否"先穿过障碍格、随后又离开障碍格继续走到终点附近".
+    /// 终点前 margin 米内遇到障碍不算穿障 (那正是激光应命中的墙/轨道端面). 对所有地图障碍通用,
+    /// 不区分障碍类型; 用来惩罚"地图说这里有障碍, 但激光却穿过去了"的位姿假设.
+    bool rayPassesThroughObstacle(double x0, double y0, double x1, double y1, double margin) const;
     double maxOccDist() const { return max_occ_dist_; }
 
     /// 已知自由格 (0 <= data < 100) 的线性下标 —— 全局初始化与随机粒子恢复只在这些格里撒粒子.
@@ -188,8 +192,16 @@ public:
     void setOdometry(double x, double y, double yaw);
 
     /// 一次测量更新. pts_base: 车体系下的 2D 点 (x 前 y 左), 只含有回波的束.
+    /// sensor_x/sensor_y: 2D 雷达原点在 base_link 下的位置 (射线一致性从此点出发).
     /// 返回 false = 本次没有更新 (未初始化 / 地图未就绪 / 运动量未到 update_min_*).
     bool update(const std::vector<PlanarPoint> & pts_base);
+    bool update(const std::vector<PlanarPoint> & pts_base, double sensor_x, double sensor_y);
+
+    /// 只评估某一位姿对当前扫描的解释度 (0~1, 与 estimate().explained 同口径, 含射线一致性),
+    /// 不改粒子云/状态. 供上层校验 /initialpose 候选是否明显输给当前 AMCL 位姿.
+    double explainedAt(double x, double y, double yaw,
+                       const std::vector<PlanarPoint> & pts_base,
+                       double sensor_x, double sensor_y) const;
 
     AmclEstimate estimate() const { return est_; }
     int particleCount() const { return static_cast<int>(particles_.size()); }
@@ -203,7 +215,7 @@ public:
 
 private:
     void sampleMotion(double dx, double dy, double dyaw);
-    void measurementUpdate(const std::vector<PlanarPoint> & pts_base);
+    void measurementUpdate(const std::vector<PlanarPoint> & pts_base, double sensor_x, double sensor_y);
     /// 估计 (位姿 / 协方差) + 恢复统计量. w_old: 本帧更新前的权重; total: 更新后归一化前的权重和
     /// (0 = 本帧似然全为 0, 不更新统计量).
     void computeEstimate(const std::vector<double> & w_old, double total);

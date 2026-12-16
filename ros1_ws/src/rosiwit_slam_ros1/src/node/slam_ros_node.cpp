@@ -56,7 +56,7 @@ SlamRosNode::SlamRosNode(ros::NodeHandle & nh, ros::NodeHandle & pnh)
   lidar_sub_ = nh_.subscribe(algo_.lidarTopic(), 100,
     &SlamAlgorithm::onLidarMsg, &algo_);
   init_pose_sub_ = nh_.subscribe("/initialpose", 10,
-    &SlamAlgorithm::onInitialPoseMsg, &algo_);
+    &SlamRos1Interface::onInitialPoseMsg, iface_.get());
 
   if (algo_.useVo()) {
     vo_sub_ = nh_.subscribe(algo_.voTopic(), 100,

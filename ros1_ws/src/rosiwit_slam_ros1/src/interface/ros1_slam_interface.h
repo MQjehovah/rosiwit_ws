@@ -98,6 +98,8 @@ public:
     SlamMode slamMode() const { return slam_mode_; }
     /// 服务专用回调队列 (main.cpp 里单独起一个 AsyncSpinner 消费)
     ros::CallbackQueue* serviceQueue() { return &srv_queue_; }
+    /// /initialpose 入口 (由 SlamRosNode 订阅): 先用 AMCL 似然校验, 明显错误的初始位姿不覆盖核心.
+    void onInitialPoseMsg(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg);
 
     // ---- 发布侧 latch 的跨线程复位 (单一写者) ----
     // 切图/切模式/重定位发生在服务线程, 但 last_* / odom_mon_ / 状态位是

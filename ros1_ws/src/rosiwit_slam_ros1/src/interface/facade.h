@@ -23,6 +23,10 @@ public:
     /// 服务专用回调队列 (main.cpp 给独立 spinner 用; 服务回调里的有界等待
     /// 只阻塞这一条线程, 不会让话题/定时器停摆)
     ros::CallbackQueue* serviceQueue() { return interface_->serviceQueue(); }
+    /// /initialpose 入口: 经 Ros1SlamInterface 的 AMCL 似然校验后再决定是否覆盖核心位姿
+    void onInitialPoseMsg(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg) {
+        interface_->onInitialPoseMsg(msg);
+    }
 
     SlamRos1Interface(ros::NodeHandle& nh, ros::NodeHandle& pnh, SlamAlgorithm& engine)
         : engine_(engine),

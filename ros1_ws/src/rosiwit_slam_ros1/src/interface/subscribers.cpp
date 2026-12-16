@@ -30,6 +30,13 @@ using namespace rosiwit_slam_ros1::interface_internal;
 
 namespace rosiwit_slam_ros1 {
 
+// 最近一帧 2D 扫描对应的雷达原点 (base_link 系, TF base_link<-laser). 不改 Ros1SlamInterface
+// 布局 (只重编改动的 ROS1 接口源文件也能与其余旧对象 ABI 兼容); 由 amclStep 读取.
+static std::atomic<double> g_planar_sensor_x_base{0.0};
+static std::atomic<double> g_planar_sensor_y_base{0.0};
+double planarSensorXBase() { return g_planar_sensor_x_base.load(); }
+double planarSensorYBase() { return g_planar_sensor_y_base.load(); }
+
 void Ros1SlamInterface::laserScanCB(const sensor_msgs::LaserScan::ConstPtr& msg) {
     // 旧实现只用它做雷达频率统计 (legacy.cpp:209 -> laserScanCallBack)
     const ros::Time now = ros::Time::now();
@@ -72,6 +79,8 @@ void Ros1SlamInterface::laserScanCB(const sensor_msgs::LaserScan::ConstPtr& msg)
                 // slam_pub 线程正在 planarConstraintStep / amclStep 里读这两个成员
                 std::lock_guard<std::mutex> lk(planar_mu_);
                 planar_pts_base_.swap(pts);
+                g_planar_sensor_x_base.store(trans.x());
+                g_planar_sensor_y_base.store(trans.y());
                 planar_pts_stamp_ = msg->header.stamp;
                 ++planar_scan_seq_;   // 有新扫描: AMCL 据此决定是否更新
             }

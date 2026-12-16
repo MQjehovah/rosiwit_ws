@@ -138,6 +138,60 @@ double AmclMap::distanceAt(double x, double y) const
     return dist_[static_cast<size_t>(iy) * grid_.width + ix];
 }
 
+bool AmclMap::rayPassesThroughObstacle(double x0, double y0, double x1, double y1, double margin) const
+{
+    if (!ready() || !(grid_.resolution > 0.0)) return false;
+    const double dx = x1 - x0, dy = y1 - y0;
+    const double dist = std::hypot(dx, dy);
+    if (!(dist > margin + grid_.resolution)) return false;
+    const double stop_frac = std::max(0.0, (dist - margin) / dist);
+    const double inv_res = 1.0 / grid_.resolution;
+    const double sx = x0 + dx * stop_frac;
+    const double sy = y0 + dy * stop_frac;
+    int cx = static_cast<int>(std::floor((x0 - grid_.origin_x) * inv_res));
+    int cy = static_cast<int>(std::floor((y0 - grid_.origin_y) * inv_res));
+    const int ex = static_cast<int>(std::floor((sx - grid_.origin_x) * inv_res));
+    const int ey = static_cast<int>(std::floor((sy - grid_.origin_y) * inv_res));
+    const int adx = std::abs(ex - cx), ady = std::abs(ey - cy);
+    const int steps = std::max(adx, ady);
+    if (steps == 0) return false;
+    const int stepx = ex > cx ? 1 : -1;
+    const int stepy = ey > cy ? 1 : -1;
+    const int8_t * data = grid_.data.data();
+    const int w = grid_.width, h = grid_.height;
+    const bool ends_inside = cx >= 0 && cy >= 0 && cx < w && cy < h && ex >= 0 && ey >= 0 && ex < w && ey < h;
+    int err = adx - ady;
+    bool seen_occ = false;
+    if (ends_inside) {
+        // 起点/终点都在矩形地图内 -> 线段经过的格也全在矩形内, 无需逐格边界判断
+        long long idx = static_cast<long long>(cy) * w + cx;
+        const long long x_step = stepx;
+        const long long y_step = static_cast<long long>(stepy) * w;
+        for (int i = 0; i < steps; ++i) {
+            const int e2 = 2 * err;
+            if (e2 > -ady) { err -= ady; idx += x_step; }
+            if (e2 < adx) { err += adx; idx += y_step; }
+            if (data[idx] >= 100) {
+                seen_occ = true;
+            } else if (seen_occ) {
+                return true;
+            }
+        }
+        return false;
+    }
+    for (int i = 0; i < steps; ++i) {
+        const int e2 = 2 * err;
+        if (e2 > -ady) { err -= ady; cx += stepx; }
+        if (e2 < adx) { err += adx; cy += stepy; }
+        if (cx >= 0 && cy >= 0 && cx < w && cy < h && data[static_cast<size_t>(cy) * w + cx] >= 100) {
+            seen_occ = true;
+        } else if (seen_occ) {
+            return true;   // 先进入过障碍格, 随后又回到非障碍格: 射线穿障
+        }
+    }
+    return false;
+}
+
 // ==================== AmclLocalizer ====================
 
 void AmclLocalizer::configure(const AmclConfig & cfg)
@@ -314,7 +368,8 @@ void AmclLocalizer::sampleMotion(double dx, double dy, double dyaw)
     }
 }
 
-void AmclLocalizer::measurementUpdate(const std::vector<PlanarPoint> & pts_base)
+void AmclLocalizer::measurementUpdate(const std::vector<PlanarPoint> & pts_base,
+                                      double sensor_x, double sensor_y)
 {
     const int n = static_cast<int>(pts_base.size());
     const int np = static_cast<int>(particles_.size());
@@ -336,11 +391,19 @@ void AmclLocalizer::measurementUpdate(const std::vector<PlanarPoint> & pts_base)
     for (int i = 0; i < np; ++i) {
         const AmclParticle & p = particles_[i];
         const double c = std::cos(p.yaw), s = std::sin(p.yaw);
+        const double ox = p.x + c * sensor_x - s * sensor_y;
+        const double oy = p.y + s * sensor_x + c * sensor_y;
         double pz_sum = 1.0;
         for (int j = 0; j < n; j += step) {
-            const double d = map_.distanceAt(p.x + c * pts_base[j].x - s * pts_base[j].y,
-                                             p.y + s * pts_base[j].x + c * pts_base[j].y);
-            const double pz = cfg_.laser_z_hit * std::exp(-(d * d) / denom) + z_rand_mult;
+            const double ex = p.x + c * pts_base[j].x - s * pts_base[j].y;
+            const double ey = p.y + s * pts_base[j].x + c * pts_base[j].y;
+            const double d = map_.distanceAt(ex, ey);
+            double pz = cfg_.laser_z_hit * std::exp(-(d * d) / denom) + z_rand_mult;
+            // 射线占用一致性: 端点贴合但射线先穿过地图障碍再继续走 -> 该束不能作为命中证据.
+            // 终点前 0.10m 内碰到障碍不算穿障 (允许贴墙/轨道端面误差).
+            if (map_.rayPassesThroughObstacle(ox, oy, ex, ey, 0.10)) {
+                pz = z_rand_mult;
+            }
             pz_sum += pz * pz * pz;
         }
         particles_[i].weight = w_old[i] * pz_sum;
@@ -372,6 +435,37 @@ void AmclLocalizer::measurementUpdate(const std::vector<PlanarPoint> & pts_base)
     const double max_likelihood = 1.0 + static_cast<double>(beams_used) * pz_max * pz_max * pz_max;
     est_.explained = (max_likelihood > 1.0 && std::isfinite(avg) && avg > 0.0)
                          ? std::max(0.0, std::min(1.0, avg / max_likelihood)) : 0.0;
+}
+
+double AmclLocalizer::explainedAt(double x, double y, double yaw,
+                                  const std::vector<PlanarPoint> & pts_base,
+                                  double sensor_x, double sensor_y) const
+{
+    const int n = static_cast<int>(pts_base.size());
+    if (n == 0 || !map_.ready()) return 0.0;
+    const int step = (cfg_.laser_max_beams > 1 && n > 1)
+                         ? std::max(1, (n - 1) / (cfg_.laser_max_beams - 1))
+                         : 1;
+    const double denom = 2.0 * cfg_.laser_sigma_hit * cfg_.laser_sigma_hit;
+    const double z_rand_mult = cfg_.laser_z_rand / cfg_.laser_range_max;
+    const double c = std::cos(yaw), s = std::sin(yaw);
+    const double ox = x + c * sensor_x - s * sensor_y;
+    const double oy = y + s * sensor_x + c * sensor_y;
+    double pz_sum = 1.0;
+    int beams = 0;
+    for (int j = 0; j < n; j += step) {
+        ++beams;
+        const double ex = x + c * pts_base[j].x - s * pts_base[j].y;
+        const double ey = y + s * pts_base[j].x + c * pts_base[j].y;
+        const double d = map_.distanceAt(ex, ey);
+        double pz = cfg_.laser_z_hit * std::exp(-(d * d) / denom) + z_rand_mult;
+        if (map_.rayPassesThroughObstacle(ox, oy, ex, ey, 0.10)) pz = z_rand_mult;
+        pz_sum += pz * pz * pz;
+    }
+    const double pz_max = cfg_.laser_z_hit + z_rand_mult;
+    const double max_likelihood = 1.0 + static_cast<double>(beams) * pz_max * pz_max * pz_max;
+    if (!(max_likelihood > 1.0) || !std::isfinite(pz_sum)) return 0.0;
+    return std::max(0.0, std::min(1.0, pz_sum / max_likelihood));
 }
 
 void AmclLocalizer::computeEstimate(const std::vector<double> & w_old, double total)
@@ -646,6 +740,11 @@ void AmclLocalizer::resample()
 
 bool AmclLocalizer::update(const std::vector<PlanarPoint> & pts_base)
 {
+    return update(pts_base, 0.0, 0.0);
+}
+
+bool AmclLocalizer::update(const std::vector<PlanarPoint> & pts_base, double sensor_x, double sensor_y)
+{
     if (particles_.empty() || !map_.ready()) return false;
     // 里程计增量 (相对上一次更新)
     double dx = 0.0, dy = 0.0, dyaw = 0.0;
@@ -666,7 +765,7 @@ bool AmclLocalizer::update(const std::vector<PlanarPoint> & pts_base)
     }
     if (!moved) return false;
     if (!odom_jump) sampleMotion(dx, dy, dyaw);
-    measurementUpdate(pts_base);
+    measurementUpdate(pts_base, sensor_x, sensor_y);
     ever_updated_ = true;
     if (++updates_since_resample_ >= cfg_.resample_interval) {
         updates_since_resample_ = 0;

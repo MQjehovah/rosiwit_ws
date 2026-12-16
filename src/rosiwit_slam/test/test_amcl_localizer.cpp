@@ -93,8 +93,13 @@ AmclLocalizer makeLocalizer(const PlanarGrid& g, double x, double y, double yaw_
     return loc;
 }
 
+// 测试里的 castScan 雷达装在车体前 0.47m (与实车 TF base_link<-laser 一致)
+bool updateSensor(AmclLocalizer& loc, const std::vector<PlanarPoint>& scan) {
+    return loc.update(scan, 0.47, 0.0);
+}
+
 void feed(AmclLocalizer& loc, const std::vector<PlanarPoint>& scan, int n) {
-    for (int i = 0; i < n; ++i) loc.update(scan);
+    for (int i = 0; i < n; ++i) updateSensor(loc, scan);
 }
 
 double yawErrDeg(double a_rad, double b_deg) {
@@ -237,7 +242,7 @@ TEST(AmclLocalizer, TracksReverseMotion) {
         px = 2.0 - d * c;
         py = 2.0 - d * s;
         loc.setOdometry(-d, 0.0, 0.0);                  // 里程计系: 车头 0°, 沿 -x 倒车
-        loc.update(castScan(room(), px, py, 30.0));
+        updateSensor(loc, castScan(room(), px, py, 30.0));
         injected = injected || loc.recoveryFraction() > 0.0;
         if (std::getenv("AMCL_TRACE")) {
             const AmclEstimate t = loc.estimate();
@@ -275,7 +280,7 @@ TEST(AmclLocalizer, TracksSlowReverseMotion) {
         px = 2.0 - d * c;
         py = 2.0 - d * s;
         loc.setOdometry(-d, 0.0, 0.0);                  // 同上: 沿里程计 -x 倒车
-        loc.update(castScan(room(), px, py, 30.0));
+        updateSensor(loc, castScan(room(), px, py, 30.0));
         injected = injected || loc.recoveryFraction() > 0.0;
     }
     const AmclEstimate m = loc.estimate();
@@ -363,10 +368,93 @@ TEST(AmclLocalizer, ExplainedFractionIsAbsolute) {
         p.y = 1.2 * std::sin(a * kPi / 180.0);
         arc.push_back(p);
     }
-    loc.update(arc);
+    updateSensor(loc, arc);
     EXPECT_LT(loc.estimate().explained, 0.1);
     // 同一帧里粒子云的协方差并不会因为"解释不了"而变大 —— 所以才需要这个指标
     EXPECT_LT(loc.estimate().cov_xx, 0.02);
+}
+
+// 射线一致性: 端点似然场只看"束端离障碍近不近", 会奖励那些激光实际穿过地图障碍的位姿
+// (例如地图里左有右无的扶梯/隔墙, 或扫描看到远处墙但射线穿过了地图上的障碍). 加入光束穿障检查后:
+//   - 射线穿过地图隔墙才到右墙的扫描 -> 解释度必须显著下降;
+//   - 同样几何但位于隔墙右侧、射线一路无遮挡的扫描 -> 解释度保持接近贴合 (不能误伤正常光束).
+TEST(AmclLocalizer, RayConsistencyPenalizesBeamsPassingThroughObstacle) {
+    PlanarGrid g = makeRoom(6.0, 4.0);
+    // 在 x=2.5 加一道贯穿房间的隔墙 (与房间墙同样的占据格)
+    const int ix_wall = static_cast<int>((2.5 - g.origin_x) / g.resolution);
+    for (double y = 0.0; y <= 4.0 + 1e-9; y += g.resolution * 0.5) {
+        const int iy = static_cast<int>((y - g.origin_y) / g.resolution);
+        if (iy >= 0 && iy < g.height && ix_wall >= 0 && ix_wall < g.width)
+            g.data[static_cast<size_t>(iy) * g.width + ix_wall] = 100;
+    }
+    // 位姿 (1.0, 2.0, 0deg) 在隔墙左侧; 扫描所有束都假设打到右侧墙 x=6.0 -> 端点似然场完美贴合,
+    // 但每条射线都要穿过 x=2.5 的隔墙.
+    std::vector<PlanarPoint> through_wall;
+    for (double a = -20.0; a <= 20.0; a += 0.5) {
+        const double ar = a * kPi / 180.0;
+        const double r = (6.0 - (1.0 + 0.47)) / std::cos(ar);
+        PlanarPoint p;
+        p.x = r * std::cos(ar) + 0.47;
+        p.y = r * std::sin(ar);
+        through_wall.push_back(p);
+    }
+    AmclLocalizer blocked = makeLocalizer(g, 1.0, 2.0, 0.0, 0.05, 1.0, 2000, 12345);
+    feed(blocked, through_wall, 3);
+    EXPECT_LT(blocked.estimate().explained, 0.25);
+
+    // 隔墙右侧 (4.0, 0.8): 同样的"看右墙"扫描, 射线一路无遮挡 -> 不能误判.
+    std::vector<PlanarPoint> clear_scan;
+    for (double a = -20.0; a <= 20.0; a += 0.5) {
+        const double ar = a * kPi / 180.0;
+        const double r = (6.0 - (4.0 + 0.47)) / std::cos(ar);
+        PlanarPoint p;
+        p.x = r * std::cos(ar) + 0.47;
+        p.y = r * std::sin(ar);
+        clear_scan.push_back(p);
+    }
+    AmclLocalizer clear = makeLocalizer(g, 4.0, 0.8, 0.0, 0.05, 1.0, 2000, 12345);
+    feed(clear, clear_scan, 3);
+    EXPECT_GT(clear.estimate().explained, 0.65);
+}
+
+// 单帧位姿似然评估 (供 /initialpose 校验用): 与 measurementUpdate 同一套距离场 + 射线一致性,
+// 不改变粒子云. 明显对不上扫描的候选位姿得分低, 贴合位姿得分高, 才能用来拒绝错误的初始位姿.
+TEST(AmclLocalizer, ExplainedAtEvaluatesPoseWithRayConsistency) {
+    PlanarGrid g = makeRoom(6.0, 4.0);
+    const int ix_wall = static_cast<int>((2.5 - g.origin_x) / g.resolution);
+    for (double y = 0.0; y <= 4.0 + 1e-9; y += g.resolution * 0.5) {
+        const int iy = static_cast<int>((y - g.origin_y) / g.resolution);
+        if (iy >= 0 && iy < g.height && ix_wall >= 0 && ix_wall < g.width)
+            g.data[static_cast<size_t>(iy) * g.width + ix_wall] = 100;
+    }
+    std::vector<PlanarPoint> through_wall;
+    for (double a = -20.0; a <= 20.0; a += 0.5) {
+        const double ar = a * kPi / 180.0;
+        const double r = (6.0 - (1.0 + 0.47)) / std::cos(ar);
+        PlanarPoint p;
+        p.x = r * std::cos(ar) + 0.47;
+        p.y = r * std::sin(ar);
+        through_wall.push_back(p);
+    }
+    std::vector<PlanarPoint> clear_scan;
+    for (double a = -20.0; a <= 20.0; a += 0.5) {
+        const double ar = a * kPi / 180.0;
+        const double r = (6.0 - (4.0 + 0.47)) / std::cos(ar);
+        PlanarPoint p;
+        p.x = r * std::cos(ar) + 0.47;
+        p.y = r * std::sin(ar);
+        clear_scan.push_back(p);
+    }
+    AmclLocalizer loc;
+    AmclConfig cfg;
+    cfg.seed = 12345;
+    loc.configure(cfg);
+    loc.setMap(g);
+    EXPECT_LT(loc.explainedAt(1.0, 2.0, 0.0, through_wall, 0.47, 0.0), 0.25);
+    EXPECT_GT(loc.explainedAt(4.0, 0.8, 0.0, clear_scan, 0.47, 0.0), 0.65);
+    // 同一帧扫描: 正确位姿的得分必须显著高于被隔墙挡住的错误位姿
+    EXPECT_GT(loc.explainedAt(4.0, 0.8, 0.0, clear_scan, 0.47, 0.0),
+              loc.explainedAt(1.0, 2.0, 0.0, clear_scan, 0.47, 0.0) + 0.2);
 }
 
 // 重新播种时里程计参考点跟着回到最新里程计 (回归保护): AMCL 空闲一段时间 (期间里程计已走了很远)
@@ -378,7 +466,7 @@ TEST(AmclLocalizer, ReseedResetsOdometryReference) {
     loc.setOdometry(3.0, 0.0, 0.0);                               // 空闲期间里程计走了 3m
     loc.initPose(2.0, 2.0, 30.0 * kPi / 180.0, 0.01, 0.0, 0.01, 0.01);
     loc.setOdometry(3.0, 0.0, 0.0);
-    ASSERT_TRUE(loc.update(scan));
+    ASSERT_TRUE(updateSensor(loc, scan));
     const AmclEstimate e = loc.estimate();
     EXPECT_LT(std::hypot(e.x - 2.0, e.y - 2.0), 0.08);
 }
@@ -424,7 +512,7 @@ TEST(AmclLocalizer, ParticleCountWithinBoundsAndKldShrinks) {
     const std::vector<PlanarPoint> scan = castScan(small, 1.0, 1.0, 30.0);
     int max_seen = 0;
     for (int i = 0; i < 30; ++i) {
-        loc.update(scan);
+        updateSensor(loc, scan);
         EXPECT_GE(loc.particleCount(), loc.config().min_particles);
         EXPECT_LE(loc.particleCount(), loc.config().max_particles);
         max_seen = std::max(max_seen, loc.particleCount());
@@ -447,7 +535,7 @@ TEST(AmclLocalizer, LikelihoodDropsWhenScanIsNotExplained) {
     feed(loc, castScan(room(), 2.0, 2.0, 30.0), 3);
     const double good = loc.estimate().avg_likelihood;
     EXPECT_GT(good, 30.0);
-    loc.update(castScan(room(), 0.8, 3.2, -150.0));
+    updateSensor(loc, castScan(room(), 0.8, 3.2, -150.0));
     const double bad = loc.estimate().avg_likelihood;
     EXPECT_LT(bad, good / 3.0);
 }
@@ -519,7 +607,7 @@ TEST(AmclLocalizer, RecoversAfterLost) {
         EXPECT_GT(loc.recoveryFraction(), 0.3);
         int at = -1;
         for (int k = 0; k < 600 && at < 0; ++k) {
-            loc.update(home);
+            updateSensor(loc, home);
             const AmclEstimate e = loc.estimate();
             if (std::hypot(e.x - 2.0, e.y - 2.0) < 0.15 && yawErrDeg(e.yaw, 30.0) < 5.0 && e.cov_xx < 0.05 &&
                 e.cov_yy < 0.05 && e.cluster_weight > 0.8)
