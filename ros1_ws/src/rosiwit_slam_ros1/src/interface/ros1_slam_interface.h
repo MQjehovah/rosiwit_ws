@@ -458,8 +458,10 @@ private:
     //         amcl = 本仓库自实现的粒子滤波 (默认): 位姿走核心的绝对约束通路.
     //   打开/关闭的时机由应用层控制 (elevator_2d_gate.h): lift_type=1 (电梯前准备点) 打开, 0/-1 关闭;
     //   关闭后若 3D 还没恢复健康, 2D 位姿最多再提供 handover_timeout 秒等 3D 接管.
+    bool use_2d_assist_ = true;                 // 总开关 localization.use_2d_assist (缺省 true 兼容旧配置; false = 关闭所有 2D 定位辅助)
     std::string elevator_mode_;                 // 配置里的原文 (没配 = amcl)
-    bool amcl_enabled_ = false;                 // mode == amcl (派生)
+    bool amcl_enabled_ = false;                 // 总开关打开且 mode != none (派生)
+    double amcl_roi_radius_ = 50.0;             // AMCL 定位栅格 ROI 半径 (m): 大图只构建附近局部距离场; <=0 = 整图
     double amcl_handover_timeout_ = 3.0;        // 应用层关闭后, 等 3D 接管的最多时间 (s)
     double amcl_init_sigma_xy_ = 0.3;        // 播种位置 sigma (m): 切图初值的位置精度
     double amcl_init_sigma_yaw_deg_ = 10.0;  // 播种航向 sigma (deg): 航向由上层给, 先验可信
@@ -482,6 +484,10 @@ private:
     rosiwit_slam::AmclLocalizer amcl_;
     rosiwit_slam::AmclConfig amcl_cfg_;       // 建似然场时按配置生成, 交给 amcl_
     GridMsgPtr amcl_grid_msg_;               // 建似然场时的静态图快照: 指针变了 = 切图
+    bool amcl_cfg_loaded_ = false;           // amcl_cfg_ / amcl_.configure 已初始化
+    bool amcl_roi_valid_ = false;            // 当前 AMCL 距离场是否已按 ROI 构建
+    bool amcl_roi_cropped_ = false;          // 当前距离场是否来自裁剪 ROI (false = 整图)
+    double amcl_roi_cx_ = 0.0, amcl_roi_cy_ = 0.0;  // 当前 ROI 中心 (地图系)
     uint64_t amcl_scan_seq_ = 0;             // 已处理的扫描序号
     ros::Time amcl_scan_stamp_;
     bool amcl_seeded_ = false;               // 当前地图上已播种

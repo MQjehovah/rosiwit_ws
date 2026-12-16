@@ -362,13 +362,20 @@ bool LocalizationPipeline::init(const std::string& config_path) {
         const YAML::Node el = loc["elevator"];
         std::string ev = "amcl";
         if (el && el["mode"]) ev = el["mode"].as<std::string>("amcl");
+        // 总开关 localization.use_2d_assist (缺省 true = 兼容老配置); false 时强制关闭所有 2D 定位辅助.
+        bool use_2d_assist = true;
+        const YAML::Node u2 = loc["use_2d_assist"];
+        if (u2 && u2.IsScalar()) use_2d_assist = u2.as<bool>(true);
         bool recognized = true;
-        m_elevator_mode = parseElevator2dMode(ev, &recognized);
+        m_elevator_mode = effectiveElevator2dMode(use_2d_assist, ev, &recognized);
         if (!recognized) {
             std::cerr << "[LocPipeline] unknown localization.elevator.mode '" << ev
                       << "' (none|amcl|amcl_primary); using amcl (previous behavior)" << std::endl;
         }
-        std::cout << "[LocPipeline] elevator.mode=" << ev
+        std::cout << "[LocPipeline] 2d_assist=" << (use_2d_assist ? "on" : "off")
+                  << " elevator.mode=" << ev
+                  << " effective_mode=" << (m_elevator_mode == Elevator2dMode::AmclPrimary ? "amcl_primary"
+                                            : m_elevator_mode == Elevator2dMode::Amcl ? "amcl" : "none")
                   << " (2d_primary=" << (elevator2dIsPrimary(m_elevator_mode) ? 1 : 0) << ")"
                   << std::endl;
     }

@@ -174,6 +174,8 @@ class AmclLocalizer
 public:
     void configure(const AmclConfig & cfg);
     void setMap(const PlanarGrid & grid);
+    /// 换一张同坐标系的地图（例如 ROI 窗口随车移动后重新裁剪），保留粒子云 / 估计状态。
+    void refreshMap(const PlanarGrid & grid);
     bool ready() const { return map_.ready(); }
 
     /// 以 (x, y, yaw[rad]) 为中心的高斯初始化 (协方差同地图系). 会清掉已有的恢复统计.

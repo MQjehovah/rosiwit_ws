@@ -115,12 +115,20 @@ Ros1SlamInterface::Ros1SlamInterface(ros::NodeHandle& nh, ros::NodeHandle& pnh,
             const YAML::Node pc = yc["localization"]["planar_constraint"];
             if (pc["enabled"]) planar_constraint_enabled_ = pc["enabled"].as<bool>();
         }
+        // 2026-12-16: 总开关 localization.use_2d_assist.
+        // 缺省 true 保持旧配置行为不变; false 时所有 2D 定位辅助均不生效 (总开关优先于场景子开关).
+        use_2d_assist_ = true;
+        if (yc["localization"]) {
+            const YAML::Node u2 = yc["localization"]["use_2d_assist"];
+            if (u2 && u2.IsScalar()) use_2d_assist_ = u2.as<bool>(true);
+        }
         // 2026-12-05: 电梯期间的 2D 定位 (配置段 localization.elevator). mode: none = 关闭; amcl = 默认.
         // "可信"口径与核心的绝对强锚共用 localization.absolute.strong_* (同一份 YAML, 核心直接读).
         elevator_mode_ = "amcl";
         if (yc["localization"] && yc["localization"]["elevator"]) {
             const YAML::Node el = yc["localization"]["elevator"];
             if (el["mode"]) elevator_mode_ = el["mode"].as<std::string>();
+            if (el["roi_radius"]) amcl_roi_radius_ = el["roi_radius"].as<double>();
             if (el["handover_timeout"]) amcl_handover_timeout_ = el["handover_timeout"].as<double>();
             if (el["init_sigma_xy"]) amcl_init_sigma_xy_ = el["init_sigma_xy"].as<double>();
             if (el["init_sigma_yaw_deg"]) amcl_init_sigma_yaw_deg_ = el["init_sigma_yaw_deg"].as<double>();
@@ -143,12 +151,18 @@ Ros1SlamInterface::Ros1SlamInterface(ros::NodeHandle& nh, ros::NodeHandle& pnh,
         // mode: none = 关闭 2D 定位; amcl = 之前的行为 (只经绝对约束, 3D 主导);
         //       amcl_primary = 电梯期间 2D 主输出 (方案 B, 核心 localization.elevator.mode 同名开关).
         bool mode_recognized = true;
+        const std::string elevator_mode_raw = elevator_mode_;
         const rosiwit_slam::Elevator2dMode elevator_mode =
-            rosiwit_slam::parseElevator2dMode(elevator_mode_, &mode_recognized);
+            rosiwit_slam::effectiveElevator2dMode(use_2d_assist_, elevator_mode_, &mode_recognized);
         amcl_enabled_ = rosiwit_slam::elevator2dUsesAmcl(elevator_mode);
         if (!mode_recognized) {
             ROS_WARN_STREAM("[ros1_slam] localization.elevator.mode='" << elevator_mode_
                              << "' unknown (none | amcl | amcl_primary) -> treated as amcl");
+        }
+        if (!use_2d_assist_ && elevator_mode_raw != "none") {
+            ROS_WARN_STREAM("[ros1_slam] localization.use_2d_assist=false -> ignoring"
+                            " localization.elevator.mode='" << elevator_mode_raw
+                            << "'; 2D localization disabled");
         }
         const bool elevator_primary2d = rosiwit_slam::elevator2dIsPrimary(elevator_mode);
         if (yc["localization"] && yc["localization"]["absolute"]) {
@@ -156,9 +170,11 @@ Ros1SlamInterface::Ros1SlamInterface(ros::NodeHandle& nh, ros::NodeHandle& pnh,
             if (ab["strong_sigma"]) amcl_strong_sigma_ = ab["strong_sigma"].as<double>();
             if (ab["strong_yaw_sigma"]) amcl_strong_yaw_sigma_ = ab["strong_yaw_sigma"].as<double>();
         }
-        std::cout << "[ros1_slam] elevator: mode=" << elevator_mode_
+        std::cout << "[ros1_slam] 2d_assist=" << (use_2d_assist_ ? "on" : "off")
+                  << " elevator: mode=" << elevator_mode_raw
                   << " (core_2d_primary=" << (elevator_primary2d ? "on" : "off") << ")"
                   << (amcl_enabled_ ? "" : " (2D localization off)")
+                  << " amcl_roi_radius=" << amcl_roi_radius_ << "m"
                   << " core_absolute=" << (engine_.useAbsolute() ? "on" : "off")
                   << " handover_timeout=" << amcl_handover_timeout_
                   << " init_sigma_xy=" << amcl_init_sigma_xy_

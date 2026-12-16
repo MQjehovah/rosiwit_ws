@@ -77,6 +77,15 @@ inline Elevator2dMode parseElevator2dMode(const std::string& s, bool* recognized
     return Elevator2dMode::Amcl;
 }
 
+/// 总开关 localization.use_2d_assist: false 时所有 2D 定位辅助一律关闭,
+/// 无视 elevator.mode 的配置 (总开关优先). 缺省 true = 旧配置行为不变.
+inline Elevator2dMode effectiveElevator2dMode(bool use_2d_assist,
+                                             const std::string& raw,
+                                             bool* recognized = nullptr) {
+    const Elevator2dMode m = parseElevator2dMode(raw, recognized);
+    return use_2d_assist ? m : Elevator2dMode::None;
+}
+
 /// 这个模式要不要跑 AMCL (2D 位姿来源). none 不跑.
 inline bool elevator2dUsesAmcl(Elevator2dMode m) { return m != Elevator2dMode::None; }
 

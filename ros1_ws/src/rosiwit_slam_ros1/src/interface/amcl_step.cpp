@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <sstream>
 
@@ -57,6 +58,59 @@ constexpr double kUntrustedVarTrans = 1.0;   // z: 2D 雷达观测不到 (sigma 
 constexpr double kUntrustedVarRot = 0.25;    // roll/pitch: 同上 (sigma 0.5rad)
 const char* phaseName(Elevator2dPhase p) {
     return p == Elevator2dPhase::Active ? "active" : (p == Elevator2dPhase::Handover ? "handover" : "off");
+}
+
+// 大图 (例如现场 12504x5359 的 PGM) 不能每次整图做 AMCL 距离场: 只裁车附近 2*roi_radius 的窗口.
+// 小图 (<= 600 万格) 直接整图, 避免无谓的重复裁剪.
+constexpr long long kAmclFullMapMaxCells = 6LL * 1000 * 1000;
+
+bool buildAmclGrid(const nav_msgs::OccupancyGrid& src,
+                   double cx, double cy, double roi_radius_m,
+                   rosiwit_slam::PlanarGrid& out, bool& cropped) {
+    const int sw = static_cast<int>(src.info.width);
+    const int sh = static_cast<int>(src.info.height);
+    const double res = src.info.resolution;
+    if (sw <= 0 || sh <= 0 || !(res > 0.0) ||
+        src.data.size() != static_cast<size_t>(sw) * sh) {
+        return false;
+    }
+    const double ox = src.info.origin.position.x;
+    const double oy = src.info.origin.position.y;
+    const long long total = static_cast<long long>(sw) * sh;
+    if (roi_radius_m <= 0.0 || total <= kAmclFullMapMaxCells) {
+        out.width = sw;
+        out.height = sh;
+        out.resolution = res;
+        out.origin_x = ox;
+        out.origin_y = oy;
+        out.data = src.data;
+        cropped = false;
+        return true;
+    }
+    if (!std::isfinite(cx) || !std::isfinite(cy)) return false;
+    const int half = static_cast<int>(std::ceil(roi_radius_m / res));
+    const int cc = static_cast<int>(std::floor((cx - ox) / res));
+    const int cr = static_cast<int>(std::floor((cy - oy) / res));
+    const int c0 = std::max(0, cc - half);
+    const int c1 = std::min(sw - 1, cc + half);
+    const int r0 = std::max(0, cr - half);
+    const int r1 = std::min(sh - 1, cr + half);
+    if (c1 < c0 || r1 < r0) return false;
+    const int cw = c1 - c0 + 1;
+    const int ch = r1 - r0 + 1;
+    out.width = cw;
+    out.height = ch;
+    out.resolution = res;
+    out.origin_x = ox + c0 * res;
+    out.origin_y = oy + r0 * res;
+    out.data.resize(static_cast<size_t>(cw) * ch);
+    for (int r = 0; r < ch; ++r) {
+        std::memcpy(out.data.data() + static_cast<size_t>(r) * cw,
+                    src.data.data() + static_cast<size_t>(r0 + r) * sw + c0,
+                    static_cast<size_t>(cw));
+    }
+    cropped = true;
+    return true;
 }
 }  // namespace
 
@@ -82,7 +136,9 @@ void Ros1SlamInterface::amclStep() {
         return;
     }
 
-    // ---- 0. 开关 (应用层 lift_type): 关着时不做任何计算 ----
+    // ---- 0. 开关 ----
+    // 总开关打开且 elevator.mode != none 时: AMCL 常驻维护 (即使不在电梯场景, 也低频更新);
+    // 是否把 2D 位姿提供给核心由下面的场景门控 phase / feed_ok 决定.
     const auto st = engine_.localizationStatus();
     // "3D 健康" = 已锁定且匹配度不低于降级线. 轿厢内 fitness ~0.13, 属于不健康.
     // 2D 主模式 (mode=amcl_primary): 核心输出的 confidence 是 2D 的, 3D 只跑影子 —— 这里按
@@ -102,15 +158,17 @@ void Ros1SlamInterface::amclStep() {
         phase = amcl_gate_.phase;
         amcl_area_type_ = amcl_gate_.area_type;
     }
-    if (phase == Elevator2dPhase::Off) return;
     // 应用层刚打开 -> 从当前位姿重新播种 (每次乘梯重新开始, 不沿用上一次的粒子云)
     if (amcl_want_seed_.exchange(false)) {
         amcl_seed_need_ = true;
         amcl_seed_wall_ = std::max(amcl_seed_wall_, amcl_want_seed_wall_.load());
     }
 
-    // 3D 健康时滤波器降频: 没到间隔就不取新扫描 (缓存只留最新一份, 下次取到的就是最新的)
-    if (healthy3d && amcl_seeded_ && !amcl_seed_need_ &&
+    // 降频: 3D 健康时, 或不在任何需要 2D 注入的场景 (phase=off, 仅后台维护) 时,
+    // 滤波器的更新频率上限为 healthy_update_hz (默认 5Hz), 不阻塞/不抢核心 CPU.
+    // 场景内且 3D 不健康时按扫描频率更新.
+    const bool maintain_only = (phase == Elevator2dPhase::Off);
+    if ((healthy3d || maintain_only) && amcl_seeded_ && !amcl_seed_need_ &&
         wall - amcl_last_update_wall_ < 1.0 / std::max(0.5, amcl_healthy_update_hz_)) {
         return;
     }
@@ -126,40 +184,90 @@ void Ros1SlamInterface::amclStep() {
     }
     if (pts.size() < 30) return;
 
-    // ---- 2. 静态栅格: 快照换了 (切图) 就重建似然场, 并回到"未播种" ----
+    // ---- 2. 静态栅格: 快照换了 (切图) 就重建似然场并回到"未播种";
+    //         同一张图里: 大图只构建/维护车附近的 ROI 窗口 (避免 6700 万格全图 EDT 占内存/CPU).
     const GridMsgPtr snap = staticMapSnapshot();   // 共享快照, 不拷贝
     if (!snap || snap->data.empty() || snap->info.width <= 0 || snap->info.height <= 0) return;
-    if (snap != amcl_grid_msg_) {
-        rosiwit_slam::PlanarGrid g;
-        g.width = static_cast<int>(snap->info.width);
-        g.height = static_cast<int>(snap->info.height);
-        g.resolution = snap->info.resolution;
-        g.origin_x = snap->info.origin.position.x;
-        g.origin_y = snap->info.origin.position.y;
-        g.data = snap->data;   // -1 未知 / 0 自由 / 100 占据, 行 0 = 最小 y (与 PlanarGrid 约定一致)
-        const auto t0 = std::chrono::steady_clock::now();
-        amcl_cfg_ = rosiwit_slam::AmclConfig();
-        amcl_cfg_.min_particles = std::max(10, amcl_min_particles_);
-        amcl_cfg_.max_particles = std::max(amcl_cfg_.min_particles, amcl_max_particles_);
-        // elevator.amcl.* 里配了的算法参数 (没配的保持 AmclConfig 的默认值)
-        if (amcl_sigma_hit_ > 0.0) amcl_cfg_.laser_sigma_hit = amcl_sigma_hit_;
-        if (amcl_max_beams_ > 0) amcl_cfg_.laser_max_beams = amcl_max_beams_;
-        if (amcl_odom_alpha_ >= 0.0) {
-            amcl_cfg_.odom_alpha1 = amcl_cfg_.odom_alpha2 = amcl_odom_alpha_;
-            amcl_cfg_.odom_alpha3 = amcl_cfg_.odom_alpha4 = amcl_odom_alpha_;
+
+    auto roiCenter = [&](double& cx, double& cy) -> bool {
+        {
+            std::lock_guard<std::mutex> lk(switch_seed_mu_);
+            if (switch_seed_valid_ && wall - switch_seed_wall_ < 60.0) {
+                cx = switch_seed_x_;
+                cy = switch_seed_y_;
+                return true;
+            }
         }
-        if (!amcl_recovery_) amcl_cfg_.recovery_alpha_slow = amcl_cfg_.recovery_alpha_fast = 0.0;
-        amcl_.configure(amcl_cfg_);
-        amcl_.setMap(g);
+        const rosiwit_slam::AmclEstimate est = amcl_.estimate();
+        if (amcl_seeded_ && est.valid) {
+            cx = est.x;
+            cy = est.y;
+            return true;
+        }
+        const Xz3dPose cp = currentPoseSnapshot();
+        if (std::isfinite(cp.x) && std::isfinite(cp.y)) {
+            cx = cp.x;
+            cy = cp.y;
+            return true;
+        }
+        return false;
+    };
+
+    const bool source_changed = (snap != amcl_grid_msg_);
+    double roi_cx = 0.0, roi_cy = 0.0;
+    const bool have_roi_center = roiCenter(roi_cx, roi_cy);
+    bool need_build = source_changed || !amcl_roi_valid_ || !amcl_.ready();
+    bool recenter = false;
+    if (!need_build && amcl_roi_cropped_ && amcl_roi_radius_ > 0.0 && have_roi_center &&
+        std::hypot(roi_cx - amcl_roi_cx_, roi_cy - amcl_roi_cy_) > 0.5 * amcl_roi_radius_) {
+        need_build = true;
+        recenter = true;
+    }
+    if (need_build) {
+        rosiwit_slam::PlanarGrid g;
+        bool cropped = false;
+        const double use_cx = have_roi_center ? roi_cx : 0.0;
+        const double use_cy = have_roi_center ? roi_cy : 0.0;
+        if (!buildAmclGrid(*snap, use_cx, use_cy, amcl_roi_radius_, g, cropped)) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!amcl_cfg_loaded_) {
+            amcl_cfg_ = rosiwit_slam::AmclConfig();
+            amcl_cfg_.min_particles = std::max(10, amcl_min_particles_);
+            amcl_cfg_.max_particles = std::max(amcl_cfg_.min_particles, amcl_max_particles_);
+            // elevator.amcl.* 里配了的算法参数 (没配的保持 AmclConfig 的默认值)
+            if (amcl_sigma_hit_ > 0.0) amcl_cfg_.laser_sigma_hit = amcl_sigma_hit_;
+            if (amcl_max_beams_ > 0) amcl_cfg_.laser_max_beams = amcl_max_beams_;
+            if (amcl_odom_alpha_ >= 0.0) {
+                amcl_cfg_.odom_alpha1 = amcl_cfg_.odom_alpha2 = amcl_odom_alpha_;
+                amcl_cfg_.odom_alpha3 = amcl_cfg_.odom_alpha4 = amcl_odom_alpha_;
+            }
+            if (!amcl_recovery_) amcl_cfg_.recovery_alpha_slow = amcl_cfg_.recovery_alpha_fast = 0.0;
+            amcl_.configure(amcl_cfg_);
+            amcl_cfg_loaded_ = true;
+        }
+        if (recenter && snap == amcl_grid_msg_) {
+            amcl_.refreshMap(g);     // ROI 平移: 保留粒子云/恢复统计, 只换距离场
+        } else {
+            amcl_.setMap(g);
+            amcl_seeded_ = false;
+            amcl_seed_need_ = true;
+            amcl_seed_wall_ = wall;
+        }
         amcl_grid_msg_ = snap;
-        amcl_seeded_ = false;
-        amcl_seed_need_ = true;
-        amcl_seed_wall_ = wall;
+        amcl_roi_valid_ = true;
+        amcl_roi_cropped_ = cropped;
+        if (have_roi_center) {
+            amcl_roi_cx_ = roi_cx;
+            amcl_roi_cy_ = roi_cy;
+        }
         const double ms = std::chrono::duration<double, std::milli>(
                               std::chrono::steady_clock::now() - t0).count();
         std::cout << "[amcl] map " << g.width << "x" << g.height << " res=" << g.resolution
-                  << " origin=(" << g.origin_x << "," << g.origin_y
-                  << "): likelihood field built in " << ms << " ms" << std::endl;
+                  << " origin=(" << g.origin_x << "," << g.origin_y << ")"
+                  << (cropped ? " ROI_center=(" : " full center=(")
+                  << use_cx << "," << use_cy << ")"
+                  << (recenter ? " recentered" : "")
+                  << ": likelihood field built in " << ms << " ms" << std::endl;
     }
 
     // ---- 3. 里程计 (只取增量; 先于播种设置, 播种时参考点会复位到最新里程计) ----

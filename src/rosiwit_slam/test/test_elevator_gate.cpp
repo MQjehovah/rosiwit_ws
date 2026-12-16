@@ -78,6 +78,22 @@ TEST(ElevatorGate, UnknownModeFallsBackToAmcl) {
     }
 }
 
+// 总开关 localization.use_2d_assist=false: 无论 elevator.mode 配成什么都强制 none.
+TEST(ElevatorGate, MasterSwitchOffForcesNone) {
+    for (const char* raw : {"none", "amcl", "amcl_primary", "unknown"}) {
+        bool recognized = true;
+        EXPECT_EQ(effectiveElevator2dMode(false, raw, &recognized), Elevator2dMode::None) << raw;
+    }
+    // 总开关打开时沿用原有解析与告警语义.
+    bool recognized = false;
+    EXPECT_EQ(effectiveElevator2dMode(true, "", &recognized), Elevator2dMode::Amcl);
+    EXPECT_TRUE(recognized);
+    EXPECT_EQ(effectiveElevator2dMode(true, "amcl_primary", &recognized), Elevator2dMode::AmclPrimary);
+    EXPECT_TRUE(recognized);
+    EXPECT_EQ(effectiveElevator2dMode(true, "bad", &recognized), Elevator2dMode::Amcl);
+    EXPECT_FALSE(recognized);
+}
+
 // none 不开 AMCL; amcl / amcl_primary 都开; 只有 amcl_primary 切核心的 2D 主模式.
 TEST(ElevatorGate, ModeCapabilities) {
     EXPECT_FALSE(elevator2dUsesAmcl(Elevator2dMode::None));

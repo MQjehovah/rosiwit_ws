@@ -172,6 +172,12 @@ void AmclLocalizer::setMap(const PlanarGrid & grid)
     ever_updated_ = false;
 }
 
+void AmclLocalizer::refreshMap(const PlanarGrid & grid)
+{
+    // 仅替换似然场; 粒子、恢复统计、里程计参考点都保留 (地图坐标系未变, 只是窗口移动).
+    map_.setGrid(grid);
+}
+
 bool AmclLocalizer::inFree(double x, double y) const
 {
     if (!map_.ready()) return true;
