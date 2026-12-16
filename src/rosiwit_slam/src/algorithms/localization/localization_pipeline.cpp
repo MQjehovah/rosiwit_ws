@@ -778,6 +778,8 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         m_abs_cfg.reset_trans = getv<double>(abc, "reset_trans", m_abs_cfg.reset_trans);
         m_abs_cfg.strong_sigma = getv<double>(abc, "strong_sigma", m_abs_cfg.strong_sigma);
         m_abs_cfg.strong_yaw_sigma = getv<double>(abc, "strong_yaw_sigma", m_abs_cfg.strong_yaw_sigma);
+        m_abs_cfg.trusted_max_step = getv<double>(abc, "trusted_max_step", m_abs_cfg.trusted_max_step);
+        m_abs_cfg.trusted_max_yaw_deg = getv<double>(abc, "trusted_max_yaw_deg", m_abs_cfg.trusted_max_yaw_deg);
     }
     m_store_name = getv<std::string>(loc, "map_store", m_store_name);
     m_store_leaf = getv<double>(loc, "map_store_leaf", m_store_leaf);
@@ -4926,11 +4928,28 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                     apply_abs = false;       // 没有有效弱轴 -> 不采纳 2D
                 }
             }
+            // 可信反光贴 (非电梯) 的大修正不能硬重锚: 首次看到贴纸时 1~2m 误差按每帧
+            // trusted_max_step / trusted_max_yaw_deg 渐进拉回; 电梯 2D 主模式保持原重锚行为.
+            const bool smooth_trusted = m_abs_trusted && !elevator_mode && !weak_only &&
+                                        m_abs_cfg.trusted_max_step > 0.0;
+            if (smooth_trusted) {
+                const double n = d2_use.norm();
+                if (n > m_abs_cfg.trusted_max_step) {
+                    d2_use *= (m_abs_cfg.trusted_max_step / n);
+                }
+            }
+            auto limitedYawStep = [&](double raw_step) {
+                double yaw_step = raw_step;
+                if (smooth_trusted && m_abs_cfg.trusted_max_yaw_deg > 0.0) {
+                    const double lim = m_abs_cfg.trusted_max_yaw_deg * M_PI / 180.0;
+                    yaw_step = std::max(-lim, std::min(lim, yaw_step));
+                }
+                return yaw_step;
+            };
             if (apply_abs) {
                 m_abs_strong = abs_strong;
-                if (!weak_only && d2_use.norm() > m_abs_cfg.reset_trans) {
-                    // 大修正: 重锚. 仅 kFull (电梯 2D 主模式) 允许; 长走廊 weak-only 不做硬重锚,
-                    // 走下面的 ESKF/直接更新: 观测协方差沿弱轴大, 增益自然小, 不会 0.8~1.8m 瞬跳.
+                if (!weak_only && !smooth_trusted && d2_use.norm() > m_abs_cfg.reset_trans) {
+                    // 大修正: 重锚. 电梯 2D 主模式保持原行为; 可信反光贴走下方限幅渐进路径.
                     PoseStamped np = out_pose;
                     np.time = f.end_time;
                     np.trans.head<2>() = m_abs_pose.trans.head<2>();
@@ -4939,12 +4958,28 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                     out_pose = m_pose;
                 } else if (accepted && m_fusion && m_fusion->name() != "direct") {
                     std::lock_guard<std::mutex> fk(m_fusion_mu);
-                    m_fusion->onAbsolute(m_abs_pose, abs_cov_use);
+                    PoseStamped abs_use = m_abs_pose;
+                    if (smooth_trusted) {
+                        // 给融合器一个"朝观测走一步"的目标, 避免 ESKF 按原始观测一次拉满.
+                        abs_use.trans = out_pose.trans;
+                        abs_use.trans.head<2>() += d2_use;
+                        if (yaw_sigma <= m_abs_cfg.yaw_sigma_max) {
+                            const double yaw_step = limitedYawStep(m_abs_cfg.alpha * dyaw);
+                            abs_use.rot = (Eigen::Quaterniond(out_pose.rot) *
+                                           Eigen::Quaterniond(Eigen::AngleAxisd(yaw_step, up_abs)))
+                                              .normalized()
+                                              .toRotationMatrix();
+                        } else {
+                            abs_use.rot = out_pose.rot;
+                        }
+                    }
+                    m_fusion->onAbsolute(abs_use, abs_cov_use);
                 } else {
                     out_pose.trans.head<2>() += d2_use;
                     if (!weak_only && yaw_sigma <= m_abs_cfg.yaw_sigma_max) {
+                        const double yaw_step = limitedYawStep(m_abs_cfg.alpha * dyaw);
                         out_pose.rot = (Eigen::Quaterniond(out_pose.rot) *
-                                        Eigen::Quaterniond(Eigen::AngleAxisd(m_abs_cfg.alpha * dyaw, up_abs)))
+                                        Eigen::Quaterniond(Eigen::AngleAxisd(yaw_step, up_abs)))
                                            .normalized()
                                            .toRotationMatrix();
                     }

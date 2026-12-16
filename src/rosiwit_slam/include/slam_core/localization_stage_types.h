@@ -598,6 +598,11 @@ struct AbsoluteConfig {
     // 取值: AMCL 收敛后平面 sigma 3~11cm、航向 1~3deg (0.02~0.05rad).
     double strong_sigma = 0.15;      // m
     double strong_yaw_sigma = 0.06;  // rad (≈ 3.4°)
+    // 可信绝对观测 (反光贴) 非电梯期间的单帧修正限幅: 首次锚定误差可达 1~2m,
+    // 不能单帧硬重锚跳变 (回放无 AMCL 首次看到贴纸 1.2m 一帧跳); 按每帧最大步长渐进拉回.
+    // <=0 关闭限幅 (恢复旧行为).
+    double trusted_max_step = 0.35;       // m / 帧
+    double trusted_max_yaw_deg = 2.0;     // deg / 帧
 };
 
 // ==================== 地图维护 (map_maintainer) ====================

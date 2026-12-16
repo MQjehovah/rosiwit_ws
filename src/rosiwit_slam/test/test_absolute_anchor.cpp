@@ -339,13 +339,48 @@ TEST(AbsoluteAnchorTest, CorridorReflectorsCorrectAlongCorridorLegacy) {
     EXPECT_NEAR(e.trans.y(), 1.5, 0.03);
 }
 
+// 反光贴首次锚定修正量可能 >0.5m: 不能单帧硬跳 (回放无 AMCL 时首贴纸 1.2m 一帧跳).
+// 可信观测按 trusted_max_step/帧 限幅渐进拉回, 最终收敛到观测位姿且不破坏 z/横滚.
+TEST(AbsoluteAnchorTest, TrustedAbsoluteLargeCorrectionIsRateLimited) {
+    const CloudType::Ptr map = makeScene();
+    const std::string cfg = writeFiles(
+        "rated", map,
+        "    trusted_max_step: 0.25\n    trusted_max_yaw_deg: 2.0\n");
+    ASSERT_FALSE(cfg.empty());
+    LocalizationPipeline lp;
+    ASSERT_TRUE(lp.init(cfg));
+    lp.setMap("/tmp/rosiwit_test_absolute_anchor_rated.pcd");
+    lp.setInitPose(makePose(3.0, 3.0, 0.0, 0.0));
+    double prev_x = 3.0;
+    double max_step = 0.0;
+    for (int i = 0; i < 20; ++i) {
+        LidarFrame f;
+        f.cloud = makeGarbageScan(1500, 7u + static_cast<unsigned>(i));
+        f.start_time = i * 0.1;
+        f.end_time = i * 0.1 + 0.1;
+        PoseStamped a = makePose(5.0, 3.0, 0.0, 0.0);
+        a.time = f.start_time;
+        lp.onAbsolute(a, trustedAbsCov());
+        lp.onLidar(f);
+        PoseStamped e;
+        ASSERT_TRUE(lp.getPose(e));
+        max_step = std::max(max_step, std::fabs(e.trans.x() - prev_x));
+        prev_x = e.trans.x();
+    }
+    EXPECT_LE(max_step, 0.30) << "可信绝对观测单帧修正必须限幅";
+    PoseStamped e;
+    ASSERT_TRUE(lp.getPose(e));
+    EXPECT_NEAR(e.trans.x(), 5.0, 0.05) << "限幅后仍应收敛到观测位姿";
+}
+
 // ---- 2D 观测没观测的自由度 (z / roll / pitch) 不被采纳 ----
 // 反光板 / AMCL 这类 2D 观测只观测平面位置和航向; 反光板节点发的位姿是 z=0、姿态水平.
 
 // 大修正走整体重锚: 旧实现直接拿整份观测当位姿 -> z 被拉到 0、横滚被拉平.
 TEST(AbsoluteAnchorTest, RelockKeepsUnobservedDofFromCurrentPose) {
     const CloudType::Ptr map = makeScene();
-    const std::string cfg = writeFiles("relock_dof", map, "");
+    // 关闭可信限幅, 走大修正重锚路径 (限幅路径见 TrustedAbsoluteLargeCorrectionIsRateLimited)
+    const std::string cfg = writeFiles("relock_dof", map, "    trusted_max_step: 0.0\n");
     ASSERT_FALSE(cfg.empty());
     LocalizationPipeline lp;
     ASSERT_TRUE(lp.init(cfg));

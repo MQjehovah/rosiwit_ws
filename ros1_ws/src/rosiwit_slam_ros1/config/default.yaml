@@ -1076,6 +1076,10 @@ localization:
     #   转动瞬间 5~6deg. 任一 <= 0 = 关闭.
     strong_sigma: 0.15            # m
     strong_yaw_sigma: 0.06        # rad (≈ 3.4°)
+    # 可信绝对观测 (反光贴) 非电梯期间单帧最大修正量: 首次锚定 1~2m 误差按帧渐进拉回,
+    # 不再单帧硬重锚跳变; <=0 关闭限幅.
+    trusted_max_step: 0.35        # m / 帧
+    trusted_max_yaw_deg: 2.0      # deg / 帧
 
   # ---- 电梯 (elevator): 电梯期间的 2D 定位 (2026-12-05) ----
   # mode: none          = 关闭, 不做 2D 定位, 定位全程只靠 3D.
