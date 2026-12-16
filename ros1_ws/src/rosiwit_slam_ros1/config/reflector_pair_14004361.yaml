@@ -76,10 +76,9 @@ observation_topic: /reflector_observations
 observation_min_interval: 0.2
 session: ''
 
-# 2026-12-16: 2D 反光贴过滤/门控+地标校准后, 让 2D 反光贴参加核心绝对约束定位.
-# 单对反光贴基线短, yaw 不可信: single_pair_yaw_sigma=0.25 > core yaw_sigma_max(0.10),
-# 让融合只采纳位置, 不拿单对板轴硬纠航向.
-publish_absolute: true
+# 2026-12-16: 新地图端点更新后反光贴地标需重新标定, 暂时关闭反光贴绝对位姿注入,
+# 节点继续运行并发布 /reflector_observations 供重新标定/诊断; 2D AMCL 保持开启.
+publish_absolute: false
 absolute_sources: "2d"
 single_pair_yaw_sigma: 0.25
 absolute_topic: /absolute_pose
