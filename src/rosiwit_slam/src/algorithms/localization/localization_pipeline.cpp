@@ -4878,10 +4878,11 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             if (axis.allFinite()) dyaw = aa.angle() * axis.dot(up_abs);
         }
         const double dyaw_deg = std::fabs(dyaw) * 57.2957795;
-        // 2D 绝对观测参与 3D 的门控 (2026-12-17 实车: 普通区域被 2D 沿廊偏移解拉进禁行区/虚拟墙):
-        //   - 强锚 / 电梯 2D 主模式: 保持完整观测;
+        // 2D 绝对观测参与 3D 的门控 (2026-12-17 实车 + 录包回放: 普通区域被 2D 沿廊偏移解拉进
+        // 禁行区/虚拟墙; 回放 458s 处 AMCL 粒子塌缩成 1.8m 偏的"强锚"仍触发 1.84m 跳变):
+        //   - 电梯 2D 主模式: 保持完整观测;
         //   - 3D 长走廊退化模式: 只允许沿 3D 弱轴的平移修正, 不修横向/航向;
-        //   - 普通区域: 忽略非强锚 2D 绝对观测, 3D 不再被 2D 拉偏.
+        //   - 普通区域: 忽略所有 2D 绝对观测(含协方差很小的强锚), 3D 不再被 2D 拉偏.
         const double a_c2 = C2(0, 0), b_c2 = C2(0, 1), c_c2 = C2(1, 1);
         const double lam_max_c2 = 0.5 * (a_c2 + c_c2) +
                                   std::sqrt(std::max(0.0, 0.25 * (a_c2 - c_c2) * (a_c2 - c_c2) + b_c2 * b_c2));
@@ -4926,16 +4927,13 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             }
             if (apply_abs) {
                 m_abs_strong = abs_strong;
-                if (d2_use.norm() > m_abs_cfg.reset_trans) {
-                    // 大修正: 重锚; weak_only 时只沿弱轴平移, 不覆盖横向/航向.
+                if (!weak_only && d2_use.norm() > m_abs_cfg.reset_trans) {
+                    // 大修正: 重锚. 仅 kFull (电梯 2D 主模式) 允许; 长走廊 weak-only 不做硬重锚,
+                    // 走下面的 ESKF/直接更新: 观测协方差沿弱轴大, 增益自然小, 不会 0.8~1.8m 瞬跳.
                     PoseStamped np = out_pose;
                     np.time = f.end_time;
-                    if (weak_only) {
-                        np.trans.head<2>() = out_pose.trans.head<2>() + d2_use;
-                    } else {
-                        np.trans.head<2>() = m_abs_pose.trans.head<2>();
-                        np.rot = out_pose.rot * Eigen::AngleAxisd(dyaw, up_abs).toRotationMatrix();
-                    }
+                    np.trans.head<2>() = m_abs_pose.trans.head<2>();
+                    np.rot = out_pose.rot * Eigen::AngleAxisd(dyaw, up_abs).toRotationMatrix();
                     adoptPoseRelock(np, "absolute");
                     out_pose = m_pose;
                 } else if (accepted && m_fusion && m_fusion->name() != "direct") {

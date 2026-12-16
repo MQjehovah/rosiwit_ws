@@ -473,6 +473,7 @@ private:
     double amcl_feed_min_trans_ = 0.15;      // 3D 健康时: 与核心位姿偏差超过它才提供 (m)
     double amcl_feed_min_yaw_ = 0.12;        //   同上 (rad)
     double amcl_min_explained_ = 0.4;        // 扫描被地图解释的程度低于它就不向核心提供 (位姿没有观测支撑)
+    double amcl_min_cluster_weight_ = 0.20;  // 主簇权重过低 (粒子弥散/错锁到少簇) 不提供: 2026-12-17 回放 458s/288s 处 cw=0.007 仍强锚拉偏核心
     int amcl_max_particles_ = 3000;
     int amcl_min_particles_ = 500;
     // AMCL 算法参数 (elevator.amcl.*; 没配的用 AmclConfig 的默认值)

@@ -31,15 +31,19 @@ inline double consensusTranslationInnovation(double dx, double dy,
 // 实车 14004361 (2026-12-17): 普通区域里 AMCL 仍以 1Hz 注入；其协方差一个方向紧、另一个方向松，
 // 原 normal_feed 只看"至少一个方向紧"就放行，加上核心 absolute.sigma_max=1.0，松方向也被采纳，
 // 持续把 3D 位姿沿走廊拉到 AMCL 的偏移解 (进入禁行区/虚拟墙, 导航无法规划).
+//
+// 录包回放 (loc_14003AO7_20261207.bag, 2026-12-17): 里程计约 458s 处 AMCL 粒子塌缩到沿廊偏 1.8m 的
+// 错误解 (sd≈0.05m, yaw sd≈2°), "强锚" 分支把它当作绝对真值直接重锚核心 -> 1.84m 跳变.
+// 因此普通区域连"强锚"也不能重锚, 2D 只在长走廊退化方向参与.
 // 规则:
-//   - 绝对强锚 (各方向 sigma 都很小) / 电梯 2D 主模式: 保持完整观测;
+//   - 电梯 2D 主模式: 保持完整观测;
 //   - 3D 处于长走廊退化模式: 只允许沿 3D 弱轴的平移修正 (2D 不修横向/航向);
-//   - 其他普通区域: 忽略非强锚的 2D 绝对观测.
+//   - 其他普通区域: 忽略所有 2D 绝对观测 (即使协方差很小/强锚).
 enum class AbsoluteGateMode { kIgnore, kWeakAxisOnly, kFull };
 
-inline AbsoluteGateMode absoluteObservationGate(bool abs_strong, bool elevator_mode,
+inline AbsoluteGateMode absoluteObservationGate(bool /*abs_strong*/, bool elevator_mode,
                                                 bool corridor_weak_mode) {
-    if (abs_strong || elevator_mode) return AbsoluteGateMode::kFull;
+    if (elevator_mode) return AbsoluteGateMode::kFull;
     if (corridor_weak_mode) return AbsoluteGateMode::kWeakAxisOnly;
     return AbsoluteGateMode::kIgnore;
 }

@@ -480,6 +480,10 @@ void Ros1SlamInterface::amclStep() {
     const bool elevator_window =
         (phase == Elevator2dPhase::Active || phase == Elevator2dPhase::Handover);
     if (!elevator_window && e.explained < amcl_min_explained_) return;
+    // 主簇权重过低说明粒子云弥散/错锁在少数簇上, 位姿不可信. 2026-12-17 录包回放:
+    // 走廊内两次异常 (cw=0.007 / cw≈0.45 但沿廊偏 2.8m) 的 2D 观测仍因"至少一个方向紧"
+    // 被喂给核心并触发 0.8~1.8m 重锚; 这里先在源头把低置信度观测挡掉.
+    if (!elevator_window && e.cluster_weight < amcl_min_cluster_weight_) return;
     if (amcl_updates_ < amcl_min_updates_) return;
     const bool deviated = dxy > amcl_feed_min_trans_ || dyaw > amcl_feed_min_yaw_;
     amcl_dev_streak_ = deviated ? (amcl_dev_streak_ + 1) : 0;

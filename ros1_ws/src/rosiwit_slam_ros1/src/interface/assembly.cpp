@@ -138,6 +138,7 @@ Ros1SlamInterface::Ros1SlamInterface(ros::NodeHandle& nh, ros::NodeHandle& pnh,
             if (el["feed_min_trans"]) amcl_feed_min_trans_ = el["feed_min_trans"].as<double>();
             if (el["feed_min_yaw"]) amcl_feed_min_yaw_ = el["feed_min_yaw"].as<double>();
             if (el["min_explained"]) amcl_min_explained_ = el["min_explained"].as<double>();
+            if (el["min_cluster_weight"]) amcl_min_cluster_weight_ = el["min_cluster_weight"].as<double>();
             if (el["amcl"]) {
                 const YAML::Node am = el["amcl"];
                 if (am["min_particles"]) amcl_min_particles_ = am["min_particles"].as<int>();
