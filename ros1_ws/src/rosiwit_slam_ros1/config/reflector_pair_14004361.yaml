@@ -76,9 +76,12 @@ observation_topic: /reflector_observations
 observation_min_interval: 0.2
 session: ''
 
-# 2026-12-15: 现场评估结论 —— 宽长走廊可观测姿态太少, 稀疏 hard relock 导致位姿跳动,
-# 方案在当前 4 对布局下不成立。停用绝对位姿注入, 节点只保留观测/诊断。
-publish_absolute: false
+# 2026-12-16: 2D 反光贴过滤/门控+地标校准后, 让 2D 反光贴参加核心绝对约束定位.
+# 单对反光贴基线短, yaw 不可信: single_pair_yaw_sigma=0.25 > core yaw_sigma_max(0.10),
+# 让融合只采纳位置, 不拿单对板轴硬纠航向.
+publish_absolute: true
+absolute_sources: "2d"
+single_pair_yaw_sigma: 0.25
 absolute_topic: /absolute_pose
 sigma_xy: 0.05
 sigma_range: 0.15

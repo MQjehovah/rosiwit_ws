@@ -106,6 +106,11 @@ class ReflectorObserveNode(object):
         self.scan_cluster_max_extent = float(
             p.get('scan_cluster_max_extent', 0.25))
         self.scan_landmark_gate = float(p.get('scan_landmark_gate', 0.0))
+        srcs = str(p.get('absolute_sources', '2d,3d'))
+        self.absolute_sources = set(
+            [s.strip().lower() for s in srcs.split(',') if s.strip()])
+        self.single_pair_yaw_sigma = float(
+            p.get('single_pair_yaw_sigma', 0.0))
 
         # ---- 板对: 间距编码 = 身份 (2D/3D 共用同套编码) ----
         codes = []
@@ -266,6 +271,8 @@ class ReflectorObserveNode(object):
 
         if not self.publish_absolute or self.pub_abs is None or self.pose is None:
             return
+        if source not in self.absolute_sources:
+            return
         if t - self.pose[3] > self.pose_timeout:
             rospy.logwarn_throttle(5.0, '[reflector_pair] pose stale, skip fix')
             return
@@ -331,14 +338,18 @@ class ReflectorObserveNode(object):
         cov[0] = var_strong * sb * sb + var_weak * cb * cb
         cov[7] = var_strong * cb * cb + var_weak * sb * sb
         cov[1] = cov[6] = (var_weak - var_strong) * cb * sb
-        cov[35] = fix['sigma_yaw'] ** 2
+        sig_yaw = fix['sigma_yaw']
+        if fix['n_pairs'] < 2 and self.single_pair_yaw_sigma > 0.0:
+            # 单对板轴基线只有 0.2~0.5m, yaw 精度远弱于位置; 可选放宽协方差让融合忽略 yaw
+            sig_yaw = max(sig_yaw, self.single_pair_yaw_sigma)
+        cov[35] = sig_yaw ** 2
         m.pose.covariance = cov
         self.pub_abs.publish(m)
         rospy.loginfo_throttle(
             2.0,
             '[reflector_pair] fix src=%s n=%d x=%.3f y=%.3f yaw=%.2fdeg sig_yaw=%.2fdeg rms=%.3fm',
             source, fix['n_pairs'], fix['x'], fix['y'], math.degrees(fix['yaw']),
-            math.degrees(fix['sigma_yaw']), fix['rms'])
+            math.degrees(sig_yaw), fix['rms'])
 
     def shutdown(self):
         self.log.close()

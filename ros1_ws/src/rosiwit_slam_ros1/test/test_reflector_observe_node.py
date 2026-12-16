@@ -310,6 +310,25 @@ class ObserveNodeTest(unittest.TestCase):
         self.assertEqual(1, len(rows))
         self.assertEqual('A-1', rows[0]['key'])
 
+    def test_scan_2d_absolute_fix_can_publish_with_untrusted_yaw(self):
+        node = self.make_node(
+            use_2d=True, scan_intensity_min=500.0,
+            laser_in_base=IDENTITY_MOUNT,
+            observation_log='',
+            reflector_pairs=[{'code': 0.20, 'name': 'A-1'}],
+            pair_landmarks=[{'name': 'A-1', 'x': 3.0, 'y': 0.0,
+                             'yaw': math.pi / 2.0}],
+            scan_landmark_gate=2.0,
+            publish_absolute=True,
+            absolute_sources='2d',
+            single_pair_yaw_sigma=0.25)
+        node.pose_cb(self.module.PoseStamped(0.0, 0.0, 0.0, t=10.0))
+        node.scan_cb(self._make_scan_pair())
+        fixes = [m for (topic, m) in self.rospy.published
+                 if topic == '/absolute_pose_reflector_pair']
+        self.assertEqual(1, len(fixes))
+        self.assertGreaterEqual(fixes[0].pose.covariance[35], 0.25 * 0.25)
+
     def test_does_not_record_pairs_that_match_no_code(self):
         log = os.path.join(self.tmp, 'obs.jsonl')
         node = self.make_node(observation_log=log,
