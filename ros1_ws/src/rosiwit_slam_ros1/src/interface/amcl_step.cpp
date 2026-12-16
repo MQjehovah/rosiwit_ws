@@ -245,14 +245,11 @@ void Ros1SlamInterface::amclStep() {
             amcl_.configure(amcl_cfg_);
             amcl_cfg_loaded_ = true;
         }
-        if (recenter && snap == amcl_grid_msg_) {
-            amcl_.refreshMap(g);     // ROI 平移: 保留粒子云/恢复统计, 只换距离场
-        } else {
-            amcl_.setMap(g);
-            amcl_seeded_ = false;
-            amcl_seed_need_ = true;
-            amcl_seed_wall_ = wall;
-        }
+        // ROI 平移/首次加载统一走 setMap + 重新播种 (不依赖核心新增接口, 兼容现有 core 库).
+        amcl_.setMap(g);
+        amcl_seeded_ = false;
+        amcl_seed_need_ = true;
+        amcl_seed_wall_ = wall;
         amcl_grid_msg_ = snap;
         amcl_roi_valid_ = true;
         amcl_roi_cropped_ = cropped;
@@ -397,7 +394,12 @@ void Ros1SlamInterface::amclStep() {
         d.pose.covariance[35] = e.cov_yaw;
         amcl_pose_puber_.publish(d);
     }
-    if (!feed_ok) return;
+    // 正常走廊 (非电梯相位) 的 2D 辅助注入: 常驻 AMCL 只在 3D 健康时纠偏, 不做 3D 不健康时的兜底.
+    // 是否真的能纠正沿廊方向交给核心按协方差方向采纳:
+    //   这里只要求"至少一个平面方向可观测"(sigma_min <= strong_sigma) + 航向可信,
+    //   沿廊弱方向即使 sigma>sigma_max 也会被核心自动忽略, 不会把沿廊位姿硬拽走.
+    const bool normal_feed = (phase == Elevator2dPhase::Off) && healthy3d;
+    if (!feed_ok && !normal_feed) return;
     // 没有观测支撑的位姿不提供: 扫描没被地图解释 (图里没有 2D 雷达看到的墙, 或位姿错了) 时似然平坦,
     // 粒子云不散开、协方差照样很小, 但位姿其实只是里程计推算 —— 不能当成"各方向可信"交给核心.
     // 回放实测 (map3d 的 PGM 里电梯厅没有墙): 电梯厅里 explained ~0.05, 轿厢内 ~0.9, 出舱 1s 内掉到 ~0.1.
@@ -409,13 +411,27 @@ void Ros1SlamInterface::amclStep() {
     const bool deviated = dxy > amcl_feed_min_trans_ || dyaw > amcl_feed_min_yaw_;
     amcl_dev_streak_ = deviated ? (amcl_dev_streak_ + 1) : 0;
     if (healthy3d) {
-        // 3D 定位健康: 只有 2D 位姿自身可信 (与核心的绝对强锚同一口径: absolute.strong_*),
-        // 且连续两次与核心位姿偏差超标时才低频提供 (防单帧误匹配)
-        const bool trusted =
-            std::sqrt(std::max(e.cov_xx, e.cov_yy)) <= amcl_strong_sigma_ &&
-            std::sqrt(std::max(0.0, e.cov_yaw)) <= amcl_strong_yaw_sigma_;
-        if (!trusted || amcl_dev_streak_ < 2) return;
-        if (wall - amcl_last_feed_wall_ < 1.0 / std::max(0.1, amcl_healthy_feed_hz_)) return;
+        if (normal_feed) {
+            // 正常走廊: 航向必须可信; 平面至少一个方向可观测 (2x2 协方差最小特征值).
+            // 连续两次偏差超标才喂 (防单帧跳变), 并以 healthy_feed_hz 限频.
+            const double yaw_sd = std::sqrt(std::max(0.0, e.cov_yaw));
+            const double a = e.cov_xx, b = e.cov_xy, c = e.cov_yy;
+            const double tr = a + c;
+            const double disc = std::sqrt(std::max(0.0, (a - c) * (a - c) + 4.0 * b * b));
+            const double lam_min = std::max(0.0, 0.5 * (tr - disc));
+            const bool observable_dir = std::sqrt(lam_min) <= amcl_strong_sigma_;
+            if (yaw_sd > amcl_strong_yaw_sigma_ || !observable_dir) return;
+            if (amcl_dev_streak_ < 2) return;
+            if (wall - amcl_last_feed_wall_ < 1.0 / std::max(0.1, amcl_healthy_feed_hz_)) return;
+        } else {
+            // 3D 定位健康且处于电梯窗口: 只有 2D 位姿各方向都可信 (absolute.strong_*),
+            // 且连续两次与核心位姿偏差超标时才低频提供 (防单帧误匹配)
+            const bool trusted =
+                std::sqrt(std::max(e.cov_xx, e.cov_yy)) <= amcl_strong_sigma_ &&
+                std::sqrt(std::max(0.0, e.cov_yaw)) <= amcl_strong_yaw_sigma_;
+            if (!trusted || amcl_dev_streak_ < 2) return;
+            if (wall - amcl_last_feed_wall_ < 1.0 / std::max(0.1, amcl_healthy_feed_hz_)) return;
+        }
     }
 
     // 位姿是 base 系 (扫描点已换到 base_link); 协方差 (ROS 顺序 x,y,z,rx,ry,rz):
