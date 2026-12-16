@@ -6,6 +6,7 @@
 #include "algorithms/localization/localization_utils.h"
 #include "algorithms/localization/localization_health.h"
 #include "algorithms/localization/localization_accept.h"
+#include "algorithms/localization/localization_consensus.h"
 #include "algorithms/localization/recovery_sanity.h"
 #include "algorithms/localization/maintainer/insert_gate.h"
 #include "algorithms/localization/maintainer/annotate_slice.h"
@@ -5652,7 +5653,20 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         V3D dt;
         double da = 0.0;
         poseDelta(res.pose, m_pose, dt, da);
-        innov_trans = dt.norm();
+        // 走廊退化且融合按方向更新时, 沿弱轴的新息本来就是不可观测的 (融合故意不修它);
+        // consensus 分歧判丢只看可观测的垂直分量, 否则走廊转弯处 3D 匹配沿廊滑 1.5m 会必丢.
+        bool ignore_weak_axis = false;
+        if (m_fusion_name == "eskf" && m_fusion_cfg.trans_update_mode == 1) {
+            ignore_weak_axis =
+                (m_corridor_out.state != CorridorState::Normal ||
+                 (m_accept_cfg.degenerate_trans_ratio > 0.0 &&
+                  res.trans_ratio >= 0.0 &&
+                  res.trans_ratio < m_accept_cfg.degenerate_trans_ratio));
+        }
+        innov_trans = consensusTranslationInnovation(dt.x(), dt.y(),
+                                                     res.trans_weak_dir.x(),
+                                                     res.trans_weak_dir.y(),
+                                                     ignore_weak_axis);
         innov_yaw_deg = std::fabs(da) * 57.2957795;
     }
     const bool inconsistent =
