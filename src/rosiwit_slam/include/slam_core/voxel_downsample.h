@@ -92,6 +92,56 @@ inline void voxelDownsampleRGB(const pcl::PointCloud<pcl::PointXYZRGB> & in,
 }
 
 
+/// 流式体素累加器 (与 voxelDownsampleXYZI 同一结果): 多片点云可以逐片加入, 不必先拼成
+/// 一整张点云. 全量地图重建时省掉那份 35M 点 (~1.7GB) 的临时拼接点云, 降低峰值内存.
+class VoxelAccumulatorXYZI {
+ public:
+  struct Acc { double x = 0, y = 0, z = 0, i = 0; uint32_t n = 0; };
+
+  explicit VoxelAccumulatorXYZI(double leaf) : leaf_(leaf) {}
+  void reserve(size_t expected_points) { voxels_.reserve(expected_points / 4 + 1); }
+
+  inline void add(float px, float py, float pz, float pi) {
+    if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz)) {return;}
+    const double inv_leaf = 1.0 / leaf_;
+    const int64_t ix = static_cast<int64_t>(std::floor(px * inv_leaf));
+    const int64_t iy = static_cast<int64_t>(std::floor(py * inv_leaf));
+    const int64_t iz = static_cast<int64_t>(std::floor(pz * inv_leaf));
+    if (ix < -kLimit || ix > kLimit || iy < -kLimit || iy > kLimit || iz < -kLimit || iz > kLimit) {
+      return;
+    }
+    Acc & a = voxels_[voxel_detail::voxelKey(ix, iy, iz)];
+    a.x += px; a.y += py; a.z += pz; a.i += pi; ++a.n;
+  }
+
+  void add(const pcl::PointCloud<pcl::PointXYZINormal> & cloud) {
+    for (const auto & p : cloud.points) {add(p.x, p.y, p.z, p.intensity);}
+  }
+
+  void emit(pcl::PointCloud<pcl::PointXYZINormal> & out) const {
+    out.clear();
+    out.reserve(voxels_.size());
+    for (const auto & kv : voxels_) {
+      const Acc & a = kv.second;
+      if (a.n == 0) {continue;}
+      pcl::PointXYZINormal p;
+      p.x = static_cast<float>(a.x / a.n);
+      p.y = static_cast<float>(a.y / a.n);
+      p.z = static_cast<float>(a.z / a.n);
+      p.intensity = static_cast<float>(a.i / a.n);
+      out.push_back(p);
+    }
+    out.width = static_cast<uint32_t>(out.size());
+    out.height = 1;
+    out.is_dense = false;
+  }
+
+ private:
+  static constexpr int64_t kLimit = (1LL << 20) - 1;
+  double leaf_;
+  std::unordered_map<int64_t, Acc> voxels_;
+};
+
 /// 同 voxelDownsampleRGB, 但作用于 PointXYZINormal (地图点云): 质心平均 + 强度平均.
 /// 关键帧回头重投影重建全图时 (611 帧 x 1.6 万点) 必须用 int64 key 的版本:
 /// pcl::VoxelGrid 在"含少量远点 + 0.3 m 叶节点"时 int32 索引会溢出并静默返回原始点云,
@@ -105,43 +155,10 @@ inline void voxelDownsampleXYZI(const pcl::PointCloud<pcl::PointXYZINormal> & in
     out = in;
     return;
   }
-
-  const double inv_leaf = 1.0 / leaf;
-  const int64_t limit = (1LL << 20) - 1;
-  struct Acc { double x = 0, y = 0, z = 0, i = 0; uint32_t n = 0; };
-  std::unordered_map<int64_t, Acc> voxels;
-  voxels.reserve(in.size() / 4 + 1);
-
-  for (const auto & p : in.points) {
-    if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {continue;}
-    const int64_t ix = static_cast<int64_t>(std::floor(p.x * inv_leaf));
-    const int64_t iy = static_cast<int64_t>(std::floor(p.y * inv_leaf));
-    const int64_t iz = static_cast<int64_t>(std::floor(p.z * inv_leaf));
-    if (ix < -limit || ix > limit || iy < -limit || iy > limit || iz < -limit || iz > limit) {
-      continue;
-    }
-    Acc & a = voxels[voxel_detail::voxelKey(ix, iy, iz)];
-    a.x += p.x;
-    a.y += p.y;
-    a.z += p.z;
-    a.i += p.intensity;
-    ++a.n;
-  }
-
-  out.reserve(voxels.size());
-  for (const auto & kv : voxels) {
-    const Acc & a = kv.second;
-    if (a.n == 0) {continue;}
-    pcl::PointXYZINormal p;
-    p.x = static_cast<float>(a.x / a.n);
-    p.y = static_cast<float>(a.y / a.n);
-    p.z = static_cast<float>(a.z / a.n);
-    p.intensity = static_cast<float>(a.i / a.n);
-    out.push_back(p);
-  }
-  out.width = static_cast<uint32_t>(out.size());
-  out.height = 1;
-  out.is_dense = false;
+  VoxelAccumulatorXYZI acc(leaf);
+  acc.reserve(in.size());
+  acc.add(in);
+  acc.emit(out);
 }
 
 }  // namespace rosiwit_slam

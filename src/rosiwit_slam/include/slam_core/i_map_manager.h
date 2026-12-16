@@ -23,7 +23,8 @@ public:
     // 后端位姿图优化完成回调: corrected 为与 addSubMap 交付顺序一致的关键帧修正位姿
     // (只覆盖已交付后端的关键帧). 地图管理器据此用修正位姿重建全局地图, 使回环优化
     // 真正作用到地图上("叠图被拉回"). 默认空实现.
-    virtual void onBackendOptimized(const std::vector<PoseStamped>& /*corrected*/) {}
+    virtual bool onBackendOptimized(const std::vector<PoseStamped>& /*corrected*/,
+                                    bool /*final_pass*/ = false) { return true; }
 
     // 最近一次优化得到的"前沿锚点" A = G_last * P_last^{-1}: 新的原始位姿 R 应用
     // A∘R 即为其在修正坐标系下的位姿(与最新修正关键帧连续). 默认返回 false.

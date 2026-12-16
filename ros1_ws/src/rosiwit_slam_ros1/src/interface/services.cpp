@@ -475,6 +475,11 @@ bool Ros1SlamInterface::handleStopMap(
     // 位姿/TF 由 io 线程的心跳定时器照常发布, 所以等待期间对外输出不受影响。
     const auto cmd = req;   // 值拷贝: 超时后闭包仍在队列里
     auto out = std::make_shared<StopResult>();
+    // 建图结束时的批量回环精化 (batch_loop_refine.h) 要把全部关键帧两两匹配, 大图需要几分钟到
+    // 十几分钟; 默认 180s 等不到就会给客户端回 MAP_SAVE_TIMEOUT (存图仍在后台继续).
+    // 可用 ~map_save_timeout_ms 放宽 (超时与否不影响存图结果).
+    double save_timeout_ms = 180000.0;
+    ros::param::get("~map_save_timeout_ms", save_timeout_ms);
     const bool done = control_.postAndWait(
         [this, cmd, out] {
             // lambda 里 cmd 是 const; doStopMap 要非 const 引用 (旧实现会改 req)
@@ -484,12 +489,12 @@ bool Ros1SlamInterface::handleStopMap(
             out->success = r_res.success;
             out->error = r_res.error;
         },
-        /*timeout_ms=*/180000);
+        /*timeout_ms=*/static_cast<int>(save_timeout_ms));
     if (!done) {
         res.success = false;
         if (res.error.empty()) res.error = "MAP_SAVE_TIMEOUT";
-        ROS_ERROR_STREAM("[ros1_slam] /stop_map_operation: save still running after 180s: "
-                         << req.map_dir);
+        ROS_ERROR_STREAM("[ros1_slam] /stop_map_operation: save still running after "
+                         << static_cast<int>(save_timeout_ms / 1000.0) << "s: " << req.map_dir);
         return true;
     }
     res.success = out->success;
@@ -544,6 +549,15 @@ bool Ros1SlamInterface::doStopMap(
                   << (st.dropped_kf ? " (丢弃无点云 " + std::to_string(st.dropped_kf) + ")"
                                     : std::string())
                   << std::endl;
+    }
+
+    if (!engine_.isExtending()) {
+        // 建图结束: 存图前做一次批量回环精化 (全部关键帧两两匹配 + 鲁棒位姿图, 见
+        // batch_loop_refine.h). 在线回环凑不够证据的大修正 (同一面墙被几趟画成几条线) 在这里补上.
+        // 之后的质量统计 / xzmap / pgm 看到的都是精化后的图. 扩展建图不参与.
+        const bool refined = engine_.refineLoopsBeforeSave();
+        std::cout << "[ros1_slam] /stop_map_operation: batch loop refine "
+                  << (refined ? "applied" : "not applied (unsupported / no consistent loops / failed)") << std::endl;
     }
 
     // ---- 保存前质量门限 ----

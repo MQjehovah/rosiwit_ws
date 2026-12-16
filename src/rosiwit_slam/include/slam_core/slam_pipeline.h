@@ -65,6 +65,10 @@ public:
         m_autosave_path = std::move(path);
         m_last_autosave = std::chrono::steady_clock::now();
     }
+    /// 建图结束、存图之前的批量回环精化 (在调用线程里同步执行, 一般是存图服务线程):
+    /// 等回环队列排空 -> 全部关键帧两两匹配 + 鲁棒位姿图 -> 自洽回环交后端做最后一次优化 ->
+    /// 修正位姿回写地图/回环库/锚点. 回环模块不支持批量精化时直接返回 false.
+    bool refineAllLoops();
 
 private:
     void run(rosiwit_common::CancelToken token);
@@ -97,6 +101,8 @@ private:
     double m_autosave_interval_s = 0.0;
     std::string m_autosave_path;
     std::chrono::steady_clock::time_point m_last_autosave;
+    // 序列化 optimize/anchor 更新 与 回环线程加帧/检测: 避免优化期间新关键帧用旧锚点/旧位姿入回环库.
+    std::mutex m_anchor_update_mu;
 };
 
 class SlamPipeline : public SlamBase {
@@ -147,6 +153,8 @@ public:
     bool isExtending() const override { return m_extending.load(); }
     /// 建图会话是否已发散 (2026-12-05)。发散的会话不会被并入旧图。
     bool isMappingDiverged(std::string* why = nullptr) const override;
+    /// 建图结束、存图之前的批量回环精化 (见 BackendWorker::refineAllLoops); 每轮建图只做一次
+    bool refineLoopsBeforeSave() override;
     bool saveGridMap(const std::string& pgm_path, const std::string& yaml_path, double resolution) override;
     bool dumpMapData(const std::string& dir) override;
     /// 与 saveGridMap 同一条生成路径 (逐帧观测 + 地面处理), 结果给实时 /map 用 (按值, 持锁版)。
@@ -315,6 +323,8 @@ private:
     std::shared_ptr<BackendWorker> m_backend_worker;
     /// 后端两条线程的存活计数 (abandon 之后仍可能 >0)
     std::atomic<int> m_backend_inflight{0};
+    // 本轮建图是否已做过结束时的批量回环精化 (每轮只做一次; resetForNewMapping 清零)
+    bool m_batch_refined = false;
     bool waitForBackgroundIdle(int timeout_ms) override;
 };
 

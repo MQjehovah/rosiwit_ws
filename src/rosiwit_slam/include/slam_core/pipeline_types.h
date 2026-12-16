@@ -22,6 +22,12 @@ struct Constraint {
     std::string to_kf;
     PoseStamped relative_pose;
     double cov = 1.0;
+    // 可选的 2D 加权 (水平 from 系): w_xx > 0 时后端只约束平移 (x,y) + yaw, 并按
+    // 信息矩阵 W = [[w_xx, w_xy], [w_xy, w_yy]] (单位 1/m) 和 w_yaw (1/rad) 加权;
+    // m2d_* 是水平 from 系里的 2D 测量 (m, m, rad).
+    // 用于"只有部分方向可观测"的回环 (长走廊里沿走廊方向不可观测), 不给它虚假的约束.
+    double w_xx = -1.0, w_xy = 0.0, w_yy = 0.0, w_yaw = 0.0;
+    double m2d_x = 0.0, m2d_y = 0.0, m2d_yaw = 0.0;
 };
 
 } // namespace rosiwit_slam

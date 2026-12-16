@@ -609,16 +609,16 @@ bool PcdMapManager::addSubMap(const KeyFrame& kf) {
     return true;
 }
 
-void PcdMapManager::onBackendOptimized(const std::vector<PoseStamped>& corrected) {
-    if (corrected.empty()) return;
-    if (final_map_locked_) return;   // 合并图已锁定 (扩展建图存图后)
+bool PcdMapManager::onBackendOptimized(const std::vector<PoseStamped>& corrected, bool final_pass) {
+    if (corrected.empty()) return false;
+    if (final_map_locked_) return false;   // 合并图已锁定 (扩展建图存图后)
 
     std::lock_guard<std::mutex> lock(m_mutex_);
-    if (submaps_.empty()) return;
+    if (submaps_.empty()) return false;
     if (submaps_truncated_) {
         std::cout << "[PcdMapManager] WARN submaps 已截断, 跳过后端重建 "
                      "(保留增量 global_map_, 避免用不完整关键帧重建丢图)" << std::endl;
-        return;
+        return false;
     }
 
     // ⚠ **必须按帧对齐, 不能按下标**: 后端是异步的、可能只消化了前 k 个关键帧,
@@ -643,7 +643,7 @@ void PcdMapManager::onBackendOptimized(const std::vector<PoseStamped>& corrected
         std::cout << "[PcdMapManager] skip rebuild: only " << matched
                   << "/" << corrected.size() << " backend poses matched local keyframes by time"
                   << std::endl;
-        return;
+        return false;
     }
 
     // 前沿锚点 A = G_last * P_last^{-1} (同一帧!), 供 pipeline 把之后的新位姿换到修正系
@@ -652,7 +652,7 @@ void PcdMapManager::onBackendOptimized(const std::vector<PoseStamped>& corrected
             if (kf_of_corr[i] >= 0) return kf_of_corr[i];
         return -1;
     }();
-    if (last_matched_kf < 0) return;
+    if (last_matched_kf < 0) return false;
     // 取该帧在后端结果里的修正位姿 (used[] 还没填, 直接用 corrected)
     PoseStamped last_corrected;
     for (size_t i = 0; i < corrected.size(); ++i) {
@@ -681,22 +681,37 @@ void PcdMapManager::onBackendOptimized(const std::vector<PoseStamped>& corrected
 
     // 兜底: 相邻两帧之间的真实修正量不应有多大。超过阈值说明对齐/后端出了问题,
     // 保留上一次的锚点并告警, 避免把整张图瞬间平移旋转出去 (这才是"突然全糊"的直接表现)。
-    const double dt_anchor = (anchor_new.trans - m_frontier_anchor_.trans).norm();
-    const Eigen::AngleAxisd aa(anchor_new.rot * m_frontier_anchor_.rot.transpose());
-    if (dt_anchor > m_max_correction_trans_m || std::fabs(aa.angle()) > m_max_correction_rot_rad) {
+    // 注意要比较"最新关键帧在修正前后的位姿跳变", 不能比较 anchor.trans 的
+    // 绝对差: anchor 包含累计旋转, 它作用在远离原点的平移上会放大出虚假的大跳变
+    // (实测位姿只修正 2.67m 时 anchor.trans 差了 4.41m, 导致真回环被误拒并留下接缝).
+    const PoseStamped prev_frontier_pose = poseMul(m_frontier_anchor_, raw_last);
+    const double dt_anchor = (last_corrected.trans - prev_frontier_pose.trans).norm();
+    const Eigen::AngleAxisd aa(last_corrected.rot * prev_frontier_pose.rot.transpose());
+    // 建图结束时的批量回环精化 (final_pass): 之后不再有新帧靠锚点续接, 最新帧的位移可以超过门限
+    if (!final_pass &&
+        (dt_anchor > m_max_correction_trans_m || std::fabs(aa.angle()) > m_max_correction_rot_rad)) {
         std::cout << "[PcdMapManager] WARN reject correction: d_trans=" << dt_anchor
                   << "m d_rot=" << std::fabs(aa.angle()) * 180.0 / M_PI
                   << "deg (limits " << m_max_correction_trans_m << "m/"
                   << m_max_correction_rot_rad * 180.0 / M_PI << "deg); keep previous anchor"
                   << std::endl;
-        return;
+        return false;
     }
     m_frontier_anchor_ = anchor_new;
+
+    // 旧 observations_ 马上会被重建结果整体替换; 先释放, 降低长图全量重建的峰值内存.
+    observations_.clear();
+    observations_.shrink_to_fit();
 
     // 尾部未匹配的本地帧用原始位姿占位 (见上)
     (void)raw_last;
 
-    CloudType::Ptr rebuilt(new CloudType());
+    // 流式体素累加: 不物化整张拼接点云 (35M 点 ≈ 1.7GB), 每个关键帧变换后直接累加,
+    // 峰值内存省掉这一份; 结果与先拼接再体素滤波完全一致.
+    size_t total_pts = 0;
+    for (const auto& sm : submaps_) total_pts += sm.cloud->size();
+    VoxelAccumulatorXYZI acc(std::max(0.02, save_voxel_));
+    acc.reserve(total_pts);
     std::vector<Observation> rebuilt_obs;
     rebuilt_obs.reserve(submaps_.size());
     for (size_t i = 0; i < submaps_.size(); ++i) {
@@ -706,7 +721,7 @@ void PcdMapManager::onBackendOptimized(const std::vector<PoseStamped>& corrected
         T.block<3,1>(0,3) = pose->trans.cast<float>();
         CloudType::Ptr transformed(new CloudType());
         pcl::transformPointCloud(*submaps_[i].cloud, *transformed, T);
-        *rebuilt += *transformed;
+        acc.add(*transformed);
 
         Observation ob;
         ob.origin = pose->trans;
@@ -720,7 +735,7 @@ void PcdMapManager::onBackendOptimized(const std::vector<PoseStamped>& corrected
     // 注意: 这里必须用 int64 版本. 关键帧堆出来的图跨度大且含少量远点,
     // pcl::VoxelGrid 的 int32 索引会溢出并静默返回原始点云 (实测 10.1 M 点原样写盘).
     CloudType::Ptr filtered(new CloudType());
-    voxelDownsampleXYZI(*rebuilt, std::max(0.02, save_voxel_), *filtered);
+    acc.emit(*filtered);
     global_map_ = filtered;
     rebuildVoxels(save_voxel_);
 
@@ -730,6 +745,7 @@ void PcdMapManager::onBackendOptimized(const std::vector<PoseStamped>& corrected
               << " (" << global_map_->size() << " pts), anchor trans="
               << m_frontier_anchor_.trans.norm() << " m" << std::endl;
     ++m_revision_;
+    return true;
 }
 
 bool PcdMapManager::getCorrectionAnchor(PoseStamped& out) {

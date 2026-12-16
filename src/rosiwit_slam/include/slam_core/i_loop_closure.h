@@ -10,6 +10,12 @@ public:
     virtual void addKeyFrame(const KeyFrame& kf) = 0;
     virtual bool detect(PoseStamped& relative_pose, double& cov,
                         std::string& matched_kf_id) = 0;
+    /// 一次检测可返回多个互相一致的回环约束 (同一回访的不同候选). 默认不支持 (返回空),
+    /// 调用方退化为单结果 detect().
+    virtual std::vector<Constraint> detectConstraints(bool& /*any*/) { return {}; }
+    /// 建图结束前的批量回环精化: 所有时隔足够的邻近关键帧两两匹配, 鲁棒位姿图剔除不自洽的回环,
+    /// 返回自洽的回环约束 (调用方交后端做最后一次优化). 默认不支持 (返回空).
+    virtual std::vector<Constraint> detectConstraintsBatch() { return {}; }
     virtual bool saveDatabase(const std::string& path) { (void)path; return false; }
 
     // 导出全部关键帧 (按添加顺序, 含描述子生成失败的帧), 供地图格式导出等用途

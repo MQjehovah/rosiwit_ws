@@ -67,8 +67,9 @@ struct RelativePose2DError {
 
 
 struct RelativePoseError {
-    RelativePoseError(const Eigen::Vector3d& t_rel, const Eigen::Quaterniond& q_rel)
-        : t_rel_(t_rel), q_rel_(q_rel) {}
+    RelativePoseError(const Eigen::Vector3d& t_rel, const Eigen::Quaterniond& q_rel,
+                      double rot_scale = 1.0, double trans_scale = 1.0)
+        : t_rel_(t_rel), q_rel_(q_rel), rot_scale_(rot_scale), trans_scale_(trans_scale) {}
 
     template<typename T>
     bool operator()(const T* const from_t, const T* const from_r,
@@ -99,18 +100,59 @@ struct RelativePoseError {
         T q_delta[3];
         ceres::QuaternionToAngleAxis(error_R, q_delta);
 
-        residuals[0] = rotated_t[0] - T(t_rel_[0]);
-        residuals[1] = rotated_t[1] - T(t_rel_[1]);
-        residuals[2] = rotated_t[2] - T(t_rel_[2]);
-        residuals[3] = q_delta[0];
-        residuals[4] = q_delta[1];
-        residuals[5] = q_delta[2];
+        residuals[0] = (rotated_t[0] - T(t_rel_[0])) * T(trans_scale_);
+        residuals[1] = (rotated_t[1] - T(t_rel_[1])) * T(trans_scale_);
+        residuals[2] = (rotated_t[2] - T(t_rel_[2])) * T(trans_scale_);
+        residuals[3] = q_delta[0] * T(rot_scale_);
+        residuals[4] = q_delta[1] * T(rot_scale_);
+        residuals[5] = q_delta[2] * T(rot_scale_);
 
         return true;
     }
 
     Eigen::Vector3d t_rel_;
     Eigen::Quaterniond q_rel_;
+    double rot_scale_ = 1.0;
+    double trans_scale_ = 1.0;
+};
+
+// 2D 加权相对位姿因子 (水平 from 系): 只约束 (x, y) + yaw, 按信息矩阵加权.
+// 用于"只有部分方向可观测"的回环: 长走廊里沿走廊方向不可观测, 给它一个各向同性的
+// 约束等于凭空捏造沿走廊的位置, 会把整条走廊拉错; 这里不可观测方向的权重接近 0.
+struct RelativePose2DWeightedError {
+    RelativePose2DWeightedError(double mx, double my, double myaw,
+                                double wxx, double wxy, double wyy, double wyaw)
+        : mx_(mx), my_(my), myaw_(myaw),
+          wxx_(wxx), wxy_(wxy), wyy_(wyy), wyaw_(wyaw) {}
+
+    // 本工程四元数块顺序为 (w,x,y,z); yaw 用 ZYX 欧拉角
+    template <typename T>
+    static T yawOf(const T* const q) {
+        return ceres::atan2(T(2.0) * (q[0] * q[3] + q[1] * q[2]),
+                            T(1.0) - T(2.0) * (q[2] * q[2] + q[3] * q[3]));
+    }
+
+    template <typename T>
+    bool operator()(const T* const from_t, const T* const from_r,
+                    const T* const to_t, const T* const to_r,
+                    T* residuals) const {
+        const T psi = yawOf(from_r);
+        const T d0 = to_t[0] - from_t[0];
+        const T d1 = to_t[1] - from_t[1];
+        const T c = ceres::cos(psi), s = ceres::sin(psi);
+        // 水平 from 系里的相对平移
+        const T ex = c * d0 + s * d1 - T(mx_);
+        const T ey = -s * d0 + c * d1 - T(my_);
+        residuals[0] = T(wxx_) * ex + T(wxy_) * ey;
+        residuals[1] = T(wxy_) * ex + T(wyy_) * ey;
+        T d = yawOf(to_r) - psi - T(myaw_);
+        const T two_pi = T(2.0 * M_PI);
+        d = d - two_pi * ceres::floor((d + T(M_PI)) / two_pi);
+        residuals[2] = d * T(wyaw_);
+        return true;
+    }
+
+    double mx_, my_, myaw_, wxx_, wxy_, wyy_, wyaw_;
 };
 
 CeresBackend::CeresBackend() {}
@@ -137,6 +179,9 @@ bool CeresBackend::init(const std::string& config_path) {
                 ? config["mapping"]["backend"] : YAML::Node();
         if (backend) {
             loop_loss_scale_ = backend["loop_loss_scale"].as<double>(loop_loss_scale_);
+            rotation_residual_scale_ =
+                backend["rotation_residual_scale"].as<double>(rotation_residual_scale_);
+            odom_sigma_m_ = backend["odom_sigma_m"].as<double>(odom_sigma_m_);
             max_optimization_trans_m_ =
                 backend["max_optimization_trans_m"].as<double>(max_optimization_trans_m_);
             max_optimization_rot_deg_ =
@@ -167,6 +212,11 @@ bool CeresBackend::init(const std::string& config_path) {
         std::cerr << "[CeresBackend] Failed to parse config: " << e.what() << std::endl;
         return false;
     }
+    std::cout << "[CeresBackend] rotation_residual_scale=" << rotation_residual_scale_
+              << " m/rad, odom_sigma=" << odom_sigma_m_
+              << " m, loop_loss_scale=" << loop_loss_scale_
+              << " m, max_optimization=" << max_optimization_trans_m_ << " m/"
+              << max_optimization_rot_deg_ << " deg" << std::endl;
 #else
     (void)config_path;
 #endif
@@ -179,12 +229,14 @@ void CeresBackend::addKeyFrame(const KeyFrame& kf) {
     if (kf_index_.count(kf.id)) {
         KeyFrameNode& node = keyframes_[kf_index_[kf.id]];
         node.pose = kf.pose;
+        node.init_pose = kf.pose;
         return;
     }
 
     KeyFrameNode node;
     node.id = kf.id;
     node.pose = kf.pose;
+    node.init_pose = kf.pose;
     node.timestamp = kf.timestamp;
     node.wheel_pose = kf.wheel_pose;
     node.has_wheel_pose = kf.has_wheel_pose;
@@ -207,6 +259,8 @@ void CeresBackend::addConstraints(const std::vector<Constraint>& constraints) {
         rel.to_kf = c.to_kf;
         rel.relative_pose = c.relative_pose;
         rel.cov = c.cov;
+        rel.w_xx = c.w_xx; rel.w_xy = c.w_xy; rel.w_yy = c.w_yy; rel.w_yaw = c.w_yaw;
+        rel.m2d_x = c.m2d_x; rel.m2d_y = c.m2d_y; rel.m2d_yaw = c.m2d_yaw;
         constraints_.push_back(rel);
     }
 }
@@ -263,16 +317,19 @@ bool CeresBackend::optimize() {
         addOdom2dConstraints(problem, param_blocks);
         addLoopConstraints(problem, param_blocks);
         ceres::Solver::Options options;
-        options.max_num_iterations = max_iterations_;
+        options.max_num_iterations = final_pass_ ? 200 : max_iterations_;
         options.linear_solver_type = ceres::SPARSE_NORMAL_CHOLESKY;
         options.minimizer_progress_to_stdout = false;
         ceres::Solve(options, &problem, &summary);
         return summary.IsSolutionUsable();
     };
 
+    const size_t last_success_before = last_success_constraints_;
     const size_t new_constraints =
-        constraints_.size() > last_success_constraints_
-            ? constraints_.size() - last_success_constraints_ : 0;
+        constraints_.size() > last_success_before
+            ? constraints_.size() - last_success_before : 0;
+    // 本次优化的回滚点: 事务失败/地图管理器拒绝时, 位姿和约束集都回到这里.
+    const std::vector<RelPoseConstraint> constraints_before = constraints_;
 
     std::vector<PoseStamped> before;
     before.reserve(N);
@@ -284,20 +341,53 @@ bool CeresBackend::optimize() {
         return false;
     }
     // 不自洽的回环会在解里留下大残差: 它没被满足, 却已经通过里程计边把轨迹拉歪了。
-    // 剔除后重解一次 (只剔约束, 不动已解出的位姿 —— 位姿还没写回)。
+    // 先只剔本次新增的 (未经验证), 重解; 仍有老约束不自洽再剔老的, 再重解.
+    // (只剔约束, 不动已解出的位姿 —— 位姿还没写回)
     size_t dropped = 0;
     if (!constraints_.empty()) {
-        dropped = dropInconsistentLoops(trans_blocks, rot_blocks);
+        dropped = dropInconsistentLoops(trans_blocks, rot_blocks, last_success_before, true);
+        // 新约束都在尾部, 剔除 k 个后起点前移 k
+        const size_t first_new = last_success_before - dropped;
         if (dropped > 0) {
             if (!build_and_solve(summary)) {
-                std::cerr << "[CeresBackend] Optimization failed after dropping loops: "
+                std::cerr << "[CeresBackend] Optimization failed after dropping new loops: "
                           << summary.message << std::endl;
                 return false;
+            }
+        }
+        if (first_new > 0) {
+            const size_t dropped_old = dropInconsistentLoops(trans_blocks, rot_blocks, first_new, false);
+            dropped += dropped_old;
+            if (dropped_old > 0) {
+                if (!build_and_solve(summary)) {
+                    std::cerr << "[CeresBackend] Optimization failed after dropping old loops: "
+                              << summary.message << std::endl;
+                    return false;
+                }
             }
         }
     }
 
     updatePoses(param_blocks);
+
+    // 平面化: mapping 约定 z/roll/pitch 不参与优化 (fix_z/fix_rotation).
+    // 3D 相对位姿优化在回环约束下可能产生小的 roll/pitch 误差; 若原样通过
+    // frontier anchor 传播给后续关键帧, 会沿长走廊逐渐变成米级 z/俯仰漂移,
+    // 让地图 z 高度带和地面过滤全部失真. 这里保留每帧入图时的原始 roll/pitch/z,
+    // 只把优化得到的世界 yaw 增量绕竖直轴叠加回去.
+    for (size_t i = 0; i < N; ++i) {
+        auto& kf = keyframes_[i];
+        const Eigen::Matrix3d R_init = kf.init_pose.rot;
+        const double yaw_opt = std::atan2(kf.pose.rot(1, 0), kf.pose.rot(0, 0));
+        const double yaw_init = std::atan2(R_init(1, 0), R_init(0, 0));
+        double dyaw = yaw_opt - yaw_init;
+        while (dyaw > M_PI) dyaw -= 2.0 * M_PI;
+        while (dyaw < -M_PI) dyaw += 2.0 * M_PI;
+        kf.pose.rot =
+            (Eigen::AngleAxisd(dyaw, Eigen::Vector3d::UnitZ()).toRotationMatrix() * R_init)
+                .eval();
+        kf.pose.trans.z() = kf.init_pose.trans.z();
+    }
 
     // 诊断: 证明 optimize 是否真的改变了位姿, 以及回环约束是否进入问题.
     double max_dt = 0.0, max_dr = 0.0;
@@ -306,13 +396,15 @@ bool CeresBackend::optimize() {
         const Eigen::AngleAxisd aa(before[i].rot.transpose() * keyframes_[i].pose.rot);
         max_dr = std::max(max_dr, std::abs(aa.angle()) * 180.0 / M_PI);
     }
-    // 有新增约束时做一次事务检查: 假回环可能让 ICP 自洽, 但会把整条轨迹拉走.
-    // 这里不盲目接受大修正, 而是回滚位姿并丢弃本次新增约束.
-    if (new_constraints > 0 &&
+    // 有新增约束时做一次事务检查: 假回环可能让匹配自洽, 但会把整条轨迹拉走.
+    // 这里不盲目接受大修正, 而是回滚位姿并丢弃本次新增约束 (本次剔掉的老约束也恢复).
+    if (!final_pass_ && new_constraints > 0 &&
         (max_dt > max_optimization_trans_m_ ||
          max_dr > max_optimization_rot_deg_)) {
         for (size_t i = 0; i < N; ++i) keyframes_[i].pose = before[i];
-        constraints_.resize(last_success_constraints_);
+        constraints_ = constraints_before;
+        constraints_.resize(last_success_before);
+        last_success_constraints_ = last_success_before;
         std::cout << "[CeresBackend] REJECT new constraints: max_dt=" << max_dt
                   << "m max_dr=" << max_dr << "deg (limits "
                   << max_optimization_trans_m_ << "m/"
@@ -331,20 +423,64 @@ bool CeresBackend::optimize() {
               << " max_dr=" << max_dr << "deg" << std::endl;
 
     last_success_constraints_ = constraints_.size();
+    // 留回滚点: 地图管理器可能拒绝这次修正 (锚点跳变超限/匹配失败), 届时整体回到优化前
+    snapshot_poses_ = before;
+    snapshot_constraints_ = constraints_before;
+    snapshot_last_success_ = last_success_before;
+    has_snapshot_ = true;
     num_optimizations_++;
+    return true;
+}
+
+bool CeresBackend::optimizeFinal() {
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    if (final_pass_) return optimize();
+    final_pass_ = true;
+    const bool ok = optimize();
+    final_pass_ = false;
+    return ok;
+}
+
+bool CeresBackend::rollbackLastOptimize() {
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    if (!has_snapshot_) return false;
+    const size_t n = snapshot_poses_.size();
+    if (n == 0 || keyframes_.size() < n) { has_snapshot_ = false; return false; }
+    // 优化之后才入图的关键帧: 跟随最后一帧的回滚量做同一刚体变换, 保持轨迹连续
+    if (keyframes_.size() > n) {
+        const PoseStamped& cur = keyframes_[n - 1].pose;
+        PoseStamped d;
+        d.rot = snapshot_poses_[n - 1].rot * cur.rot.transpose();
+        d.trans = snapshot_poses_[n - 1].trans - d.rot * cur.trans;
+        for (size_t i = n; i < keyframes_.size(); ++i) {
+            keyframes_[i].pose.trans = d.rot * keyframes_[i].pose.trans + d.trans;
+            keyframes_[i].pose.rot = d.rot * keyframes_[i].pose.rot;
+        }
+    }
+    for (size_t i = 0; i < n; ++i) keyframes_[i].pose = snapshot_poses_[i];
+    constraints_ = snapshot_constraints_;
+    constraints_.resize(snapshot_last_success_);
+    last_success_constraints_ = snapshot_last_success_;
+    has_snapshot_ = false;
+    std::cout << "[CeresBackend] rollback last optimization: " << n
+              << " keyframes restored, constraints=" << constraints_.size() << std::endl;
     return true;
 }
 
 size_t CeresBackend::dropInconsistentLoops(
     const std::vector<std::array<double, 3>> & trans,
-    const std::vector<std::array<double, 4>> & rot) {
+    const std::vector<std::array<double, 4>> & rot,
+    size_t first_new, bool only_new) {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (constraints_.empty()) return 0;
 
     std::vector<RelPoseConstraint> kept;
     kept.reserve(constraints_.size());
     size_t dropped = 0;
-    for (const auto& c : constraints_) {
+    for (size_t ci = 0; ci < constraints_.size(); ++ci) {
+        const auto& c = constraints_[ci];
+        const bool is_new = ci >= first_new;
+        if (is_new != only_new) { kept.push_back(c); continue; }   // 不在本次判定范围内的原样保留
         const auto from_it = kf_index_.find(c.from_kf);
         const auto to_it = kf_index_.find(c.to_kf);
         if (from_it == kf_index_.end() || to_it == kf_index_.end()) {
@@ -360,6 +496,35 @@ size_t CeresBackend::dropInconsistentLoops(
         q_t.normalize();
         const Eigen::Vector3d t_f(trans[fi][0], trans[fi][1], trans[fi][2]);
         const Eigen::Vector3d t_t(trans[ti][0], trans[ti][1], trans[ti][2]);
+
+        if (c.w_xx > 0.0) {
+            // 部分可观测回环: 只在可观测 (tight) 方向和可观测的 yaw 上检查残差
+            const Eigen::Matrix3d R_f = q_f.toRotationMatrix();
+            const Eigen::Matrix3d R_t = q_t.toRotationMatrix();
+            const double psi_f = std::atan2(R_f(1, 0), R_f(0, 0));
+            const double psi_t = std::atan2(R_t(1, 0), R_t(0, 0));
+            const Eigen::Vector2d d = (t_t - t_f).head<2>();
+            const double cpsi = std::cos(psi_f), spsi = std::sin(psi_f);
+            const Eigen::Vector2d e(cpsi * d.x() + spsi * d.y() - c.m2d_x,
+                                    -spsi * d.x() + cpsi * d.y() - c.m2d_y);
+            // 信息矩阵主特征向量 = 可观测方向
+            const double theta = 0.5 * std::atan2(2.0 * c.w_xy, c.w_xx - c.w_yy);
+            const double e_tight = std::fabs(e.x() * std::cos(theta) + e.y() * std::sin(theta));
+            double dyaw = psi_t - psi_f - c.m2d_yaw;
+            while (dyaw > M_PI) dyaw -= 2.0 * M_PI;
+            while (dyaw < -M_PI) dyaw += 2.0 * M_PI;
+            const double dyaw_deg = std::fabs(dyaw) * 180.0 / M_PI;
+            const bool yaw_tight = c.w_yaw > 1.0 / (10.0 * M_PI / 180.0);
+            if (e_tight > loop_residual_trans_m_ || (yaw_tight && dyaw_deg > loop_residual_rot_deg_)) {
+                ++dropped;
+                std::cout << "[CeresBackend] drop inconsistent 2D loop " << c.from_kf << " -> " << c.to_kf
+                          << " (tight residual " << e_tight << "m / " << dyaw_deg << "deg, limits "
+                          << loop_residual_trans_m_ << "m/" << loop_residual_rot_deg_ << "deg)" << std::endl;
+                continue;
+            }
+            kept.push_back(c);
+            continue;
+        }
 
         // 与 RelativePoseError 同一约定: relative = T_from_to
         const Eigen::Vector3d pred_t = q_f.conjugate() * (t_t - t_f);
@@ -383,7 +548,6 @@ size_t CeresBackend::dropInconsistentLoops(
     }
     if (dropped > 0) {
         constraints_.swap(kept);
-        last_success_constraints_ = constraints_.size();
     }
     return dropped;
 }
@@ -397,6 +561,14 @@ bool CeresBackend::getUpdatedPoses(std::vector<PoseStamped>& poses) {
     return !poses.empty();
 }
 
+bool CeresBackend::getPoseById(const std::string& id, PoseStamped& pose) {
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    const auto it = kf_index_.find(id);
+    if (it == kf_index_.end()) return false;
+    pose = keyframes_[it->second].pose;
+    return true;
+}
+
 void CeresBackend::addOdometryConstraints(ceres::Problem& problem, std::vector<double*>& param_blocks) {
     for (size_t i = 1; i < keyframes_.size(); ++i) {
         const auto& to_kf = keyframes_[i];
@@ -408,9 +580,15 @@ void CeresBackend::addOdometryConstraints(ceres::Problem& problem, std::vector<d
 
         size_t from_i = (i - 1) * 2;
         size_t to_i = i * 2;
+        // 里程计边按真实噪声加权: 相邻关键帧 (~1m) 的相对位移噪声 odom_sigma_m_,
+        // 旋转残差用同一杠杆换算 (rotation_residual_scale_ m/rad).
+        // 以前是单位权重 (sigma≈1m/关键帧): 几条互相矛盾的回环能把一段轨迹在十几帧内
+        // 拉扯/伸缩 1~2m, 单趟墙线被抹糊. 噪声加权后, 这种矛盾只会让回环残差变大 (被剔除),
+        // 不会变形轨迹; 真正的累计漂移 (几米/几百帧, 每帧 1~3cm) 仍然吸收得掉.
+        const double inv_sigma = 1.0 / std::max(1e-3, odom_sigma_m_);
         auto* cost_fn = new ceres::AutoDiffCostFunction<RelativePoseError, 6, 3, 4, 3, 4>(
-            new RelativePoseError(rel_t, rel_q));
-        problem.AddResidualBlock(cost_fn, new ceres::HuberLoss(huber_loss_),
+            new RelativePoseError(rel_t, rel_q, rotation_residual_scale_ * inv_sigma, inv_sigma));
+        problem.AddResidualBlock(cost_fn, final_pass_ ? nullptr : new ceres::HuberLoss(3.0),
                                   param_blocks[from_i], param_blocks[from_i + 1],
                                   param_blocks[to_i], param_blocks[to_i + 1]);
     }
@@ -544,13 +722,23 @@ void CeresBackend::addLoopConstraints(ceres::Problem& problem, std::vector<doubl
 
         size_t from_i = from_idx * 2;
         size_t to_i = to_idx * 2;
+        if (c.w_xx > 0.0) {
+            // 部分可观测回环: 残差已按 sigma 归一化, Cauchy 尺度取 5 sigma
+            auto* cost2d = new ceres::AutoDiffCostFunction<RelativePose2DWeightedError, 3, 3, 4, 3, 4>(
+                new RelativePose2DWeightedError(c.m2d_x, c.m2d_y, c.m2d_yaw,
+                                                c.w_xx, c.w_xy, c.w_yy, c.w_yaw));
+            problem.AddResidualBlock(cost2d, final_pass_ ? nullptr : new ceres::CauchyLoss(25.0),
+                                     param_blocks[from_i], param_blocks[from_i + 1],
+                                     param_blocks[to_i], param_blocks[to_i + 1]);
+            continue;
+        }
         auto* cost_fn = new ceres::AutoDiffCostFunction<RelativePoseError, 6, 3, 4, 3, 4>(
-            new RelativePoseError(t_rel, q_rel));
+            new RelativePoseError(t_rel, q_rel, rotation_residual_scale_));
 
         double weight = 1.0 / c.cov;
         // 回环使用 Cauchy 核: 真回环在尺度内仍会被拉回, 假回环(几十米级残差)
         // 的梯度会被显著压低. 里程计边仍用 Huber, 保持轨迹连续.
-        auto* loss = new ceres::ScaledLoss(
+        auto* loss = final_pass_ ? nullptr : new ceres::ScaledLoss(
             new ceres::CauchyLoss(loop_loss_scale_), weight, ceres::TAKE_OWNERSHIP);
 
         problem.AddResidualBlock(cost_fn, loss,

@@ -136,7 +136,19 @@ void BackendWorker::run(rosiwit_common::CancelToken token) {
         auto item = m_queue.pop_for(std::chrono::milliseconds(10));
         if (item.has_value()) {
             if (item->task == BackendTask::ADD_KF && m_backend) {
-                m_backend->addKeyFrame(item->kf);
+                KeyFrame kf = item->kf;
+                // 后端修正后, 新关键帧以原始前端位姿入队; 入图前叠加当前 frontier anchor,
+                // 与已修正的旧关键帧/地图保持在同一个修正坐标系里.
+                if (m_anchor) {
+                    PoseStamped anchor;
+                    bool have_anchor = false;
+                    {
+                        std::lock_guard<std::mutex> lk(m_anchor->mu);
+                        if (m_anchor->have) { anchor = m_anchor->anchor; have_anchor = true; }
+                    }
+                    if (have_anchor) kf.pose = poseMul(anchor, kf.pose);
+                }
+                m_backend->addKeyFrame(kf);
                 // 轮速因子开启时周期性优化: 原来只有回环接受才 requestOptimize,
                 // 回环一关整个 pose graph (含轮速因子) 从不执行.
                 if (m_backend->wantsPeriodicOptimize() &&
@@ -186,42 +198,119 @@ void BackendWorker::runLoop(rosiwit_common::CancelToken token) {
         }
         if (!m_loop) continue;
 
-        // ScanContext + local-submap GICP 只在这个线程里跑.
+        // 与 optimize/anchor 更新互斥: 回环关键帧与回环库里的旧关键帧必须处于同一修正系.
+        std::lock_guard<std::mutex> frame_lock(m_anchor_update_mu);
+        PoseStamped backend_pose;
+        if (m_backend && m_backend->getPoseById(kf->id, backend_pose)) {
+            // 该帧已经进过后端(可能已被上一次优化修正): 直接用后端位姿,
+            // 避免回环队列滞后时又按新 anchor 重建一次, 造成同一帧两套位姿.
+            kf->pose = backend_pose;
+        } else if (m_anchor) {
+            PoseStamped anchor;
+            bool have_anchor = false;
+            {
+                std::lock_guard<std::mutex> lk(m_anchor->mu);
+                if (m_anchor->have) { anchor = m_anchor->anchor; have_anchor = true; }
+            }
+            if (have_anchor) kf->pose = poseMul(anchor, kf->pose);
+        }
+
+        // ScanContext 候选 + 2D 近距匹配验证只在这个线程里跑.
         m_loop->addKeyFrame(*kf);
-        if (++m_loop_lc_keyframes % 30 != 0) continue;
+        // 统一检测周期: 原来 30 kf 一次, 短暂回访/掉头环很容易在两次检测之间错过.
+        // 15 kf 一次仍保持全局规则, 不针对任何区域.
+        if (++m_loop_lc_keyframes % 15 != 0) continue;
 
-        PoseStamped rel_pose;
-        double cov = 0.0;
-        std::string matched_id;
-        if (!m_loop->detect(rel_pose, cov, matched_id) || !m_backend) continue;
+        // 一次检测可以给出多个互相一致的回环约束 (同一回访的不同候选), 全部交给后端.
+        bool any = false;
+        std::vector<Constraint> loop_constraints = m_loop->detectConstraints(any);
+        if (!any) {
+            PoseStamped rel_pose;
+            double cov = 0.0;
+            std::string matched_id;
+            if (m_loop->detect(rel_pose, cov, matched_id)) {
+                Constraint c;
+                c.from_kf = matched_id;
+                c.to_kf = kf->id;
+                c.relative_pose = rel_pose;
+                c.cov = cov;
+                loop_constraints.push_back(c);
+                any = true;
+            }
+        }
+        if (!any || !m_backend) continue;
 
-        Constraint c;
-        c.from_kf = matched_id;
-        c.to_kf = kf->id;
-        c.relative_pose = rel_pose;
-        c.cov = cov;
-        m_backend->addConstraints({c});
+        m_backend->addConstraints(loop_constraints);
         // 只请求优化, 由主 backend worker 串行执行 Ceres/map rebuild.
         requestOptimize();
     }
 }
 
 void BackendWorker::optimizeAndPublishAnchor() {
-    if (m_backend && m_backend->optimize()) {
-        std::vector<PoseStamped> corrected;
-        if (m_map_mgr && m_backend->getUpdatedPoses(corrected) && !corrected.empty()) {
-            m_map_mgr->onBackendOptimized(corrected);
-            // 同一批修正位姿也要回写给 loop closure: 导出 xzmap 的关键帧位姿来自它,
-            // 不回写就会和已修正的 map.pcd 不一致。
-            if (m_loop) { m_loop->updatePoses(corrected); }
-            PoseStamped anchor;
-            if (m_map_mgr->getCorrectionAnchor(anchor) && m_anchor) {
-                std::lock_guard<std::mutex> lk(m_anchor->mu);
-                m_anchor->anchor = anchor;
-                m_anchor->have = true;
-            }
-        }
+    std::lock_guard<std::mutex> frame_lock(m_anchor_update_mu);
+    if (!m_backend) return;
+    if (!m_backend->optimize()) return;
+    std::vector<PoseStamped> corrected;
+    if (!m_backend->getUpdatedPoses(corrected) || corrected.empty()) return;
+    if (!m_map_mgr) return;
+    // 地图管理器可能因锚点跳变/时间匹配失败而拒绝本次修正. 只有它接受了重建, 才能把
+    // 同一批修正位姿回写给 loop closure 和 anchor; 被拒绝时后端也回到优化前 ——
+    // 后端/地图/回环库三方始终在同一坐标系, 下一次回环检测不会用两套位姿做匹配.
+    const bool accepted = m_map_mgr->onBackendOptimized(corrected);
+    if (!accepted) {
+        m_backend->rollbackLastOptimize();
+        return;
     }
+    // 同一批修正位姿也要回写给 loop closure: 导出 xzmap 的关键帧位姿来自它,
+    // 不回写就会和已修正的 map.pcd 不一致。
+    if (m_loop) { m_loop->updatePoses(corrected); }
+    PoseStamped anchor;
+    if (m_map_mgr->getCorrectionAnchor(anchor) && m_anchor) {
+        std::lock_guard<std::mutex> lk(m_anchor->mu);
+        m_anchor->anchor = anchor;
+        m_anchor->have = true;
+    }
+}
+
+bool BackendWorker::refineAllLoops() {
+    if (!m_loop || !m_backend || !m_map_mgr) return false;
+    // 等回环队列排空: 回环线程把队列里的帧全部加进回环库 (有界等待, 超时也继续 ——
+    // 批量精化用的是回环库里现有关键帧, 少几帧尾部的帧不影响)
+    for (int i = 0; i < 600 && m_loop_queue.size() > 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    // 与回环线程的加帧/检测、主后端线程的 optimize/anchor 更新互斥
+    std::lock_guard<std::mutex> frame_lock(m_anchor_update_mu);
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<Constraint> cons = m_loop->detectConstraintsBatch();
+    if (cons.empty()) {
+        std::cout << "[BackendWorker] batch loop refine: no consistent loops" << std::endl;
+        return false;
+    }
+    std::cout << "[BackendWorker] batch loop refine: " << cons.size()
+              << " consistent loops, final optimization" << std::endl;
+    m_backend->addConstraints(cons);
+    if (!m_backend->optimizeFinal()) {
+        std::cout << "[BackendWorker] batch loop refine: final optimization FAILED, map unchanged" << std::endl;
+        return false;
+    }
+    std::vector<PoseStamped> corrected;
+    if (!m_backend->getUpdatedPoses(corrected) || corrected.empty()) return false;
+    // 建图结束: 之后不再有新帧靠锚点续接, 这次修正不受单帧跳变门限限制
+    if (!m_map_mgr->onBackendOptimized(corrected, /*final_pass=*/true)) {
+        std::cout << "[BackendWorker] batch loop refine: map manager rejected the rebuild" << std::endl;
+        return false;
+    }
+    m_loop->updatePoses(corrected);
+    PoseStamped anchor;
+    if (m_map_mgr->getCorrectionAnchor(anchor) && m_anchor) {
+        std::lock_guard<std::mutex> lk(m_anchor->mu);
+        m_anchor->anchor = anchor;
+        m_anchor->have = true;
+    }
+    std::cout << "[BackendWorker] batch loop refine done in "
+              << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << " s"
+              << std::endl;
+    return true;
 }
 
 // 2026-12-02: Eigen .translate() 是**右乘**, `A.rotate(R); A.translate(t)` 得到的是
@@ -935,13 +1024,20 @@ bool SlamPipeline::handleMapping(const SyncPackage& pkg, SlamOutput& out) {
     if (m_frontend->getKeyFrame(kf)) {
         // 长航时/末端积压时, 极少数关键帧会带明显发散的位姿; 一帧就能把
         // 地图拉出几千米. 入后端/地图前做一次物理门限过滤.
-        bool kf_ok = kf.pose.trans.allFinite() && kf.pose.rot.allFinite() &&
+        // 2026-12-16: 会话一旦被锁存为发散 (noteMappingOdometry: 速度超物理上限), 之后再出的关键帧
+        // 一律不入后端/回环库/地图. 以前只靠 "与上一帧相距 <= 5m" 过滤, 而发散后前端以 5m/s
+        // 匀速漂移、每帧 3m, 全部通过了过滤: 140004361 末尾 IMU 断流后的 ~200 个关键帧
+        // 带着真实点云被放到几百米外, 存图前的批量回环精化又把它们往回拉, 整段末端轨迹被带偏.
+        bool kf_ok = !m_mapping_latch.diverged() &&
+                     kf.pose.trans.allFinite() && kf.pose.rot.allFinite() &&
                      std::fabs(kf.pose.trans.z()) <= 50.0;
         if (kf_ok && m_have_map_kf) {
             const double dp = (kf.pose.trans - m_last_map_kf.trans).norm();
             const double dr = Eigen::AngleAxisd(
                 kf.pose.rot * m_last_map_kf.rot.transpose()).angle();
-            if (dp > 5.0 || dr > 1.2) kf_ok = false;
+            // 关键帧按距离生成, 正常相邻关键帧步长 1.0~1.1 m (整包 p99.9 = 1.12 m); 前端漂移时
+            // 每步 3 m 也能通过原来的 5 m 门限, 这里收紧到 2.5 m.
+            if (dp > 2.5 || dr > 1.2) kf_ok = false;
         }
         if (!kf_ok) {
             // 每轮会话重新计数 (原来是函数级 static: 跑久了"前 10 条"额度用光后
@@ -1291,8 +1387,18 @@ void SlamPipeline::cancelMapLoad() {
     if (m_localization) m_localization->cancelSetMap();
 }
 
+bool SlamPipeline::refineLoopsBeforeSave() {
+    if (m_mode != PipelineMode::MAPPING || m_batch_refined || !m_backend_worker) return false;
+    m_batch_refined = true;
+    return m_backend_worker->refineAllLoops();
+}
+
 bool SlamPipeline::saveMap(const std::string& path) {
     if (!m_map_mgr) return false;
+
+    // 建图结束: 存图前做一次批量回环精化 (见 refineLoopsBeforeSave). 每轮建图只做一次;
+    // 回环模块不支持 / 未启用时什么也不发生.
+    refineLoopsBeforeSave();
 
     // 只产出一个地图文件. 先让 map_manager 按它自己的口径落盘
     // (动态点过滤 + save_voxel 重采样 + 体素重建), 这一步的副作用后面还要用.
@@ -1426,6 +1532,7 @@ bool SlamPipeline::resetForNewMapping(const std::string& config_path) {
     m_last_map_kf = PoseStamped();
     m_kf_skip_log = 0;
     m_mapping_latch.reset();   // 发散锁存是按会话算的
+    m_batch_refined = false;   // 结束时的批量回环精化每轮建图做一次
     //
     // 1) 停后端 worker: stopAsync() 只置停止并 detach, 不 join (后端可能正卡在 optimize).
     //    worker 只持有自己的 shared_ptr<IBackend/IMapManager/AnchorState>, 不会访问本对象,

@@ -127,6 +127,20 @@ add_executable(bench_mapping src/tools/bench_mapping.cpp)
 target_link_libraries(bench_mapping rosiwit_slam_ros1_lib ${catkin_LIBRARIES})
 add_dependencies(bench_mapping ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
 
+# 离线回环链路验证 (开发工具, 不安装): 用导出的关键帧回放入图/检测/优化全流程,
+# 代码与在线一致 (ScanContextLoopClosure + CeresBackend), 不需要重跑建图.
+add_executable(offline_loop_test src/tools/offline_loop_test.cpp)
+target_link_libraries(offline_loop_test rosiwit_slam)
+
+# 批量回环 + 位姿图精化 (开发工具, 不安装): 对导出的全部关键帧两两做 2D 近距匹配,
+# 只在强可观测方向建约束, 鲁棒求解并剔除不自洽回环.
+add_executable(batch_loop_refine src/tools/batch_loop_refine.cpp)
+target_link_libraries(batch_loop_refine rosiwit_slam)
+
+# 单对关键帧的 2D 匹配诊断 (开发工具, 不安装)
+add_executable(match_probe src/tools/match_probe.cpp)
+target_link_libraries(match_probe rosiwit_slam)
+
 add_executable(map_cleanup src/tools/map_cleanup.cpp)
 target_link_libraries(map_cleanup rosiwit_slam_ros1_lib)
 add_dependencies(map_cleanup ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})

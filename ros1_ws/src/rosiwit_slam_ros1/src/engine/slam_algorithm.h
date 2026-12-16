@@ -221,6 +221,11 @@ public:
     bool isExtending() const;
     /// 本轮建图会话是否已发散 (前端状态物理上不可能)。发散的扩展会话不会被并入旧图。
     bool isMappingDiverged(std::string* why = nullptr) const;
+    /// 建图结束、存图之前: 批量回环精化 (全部关键帧两两匹配 + 鲁棒位姿图 + 最后一次优化,
+    /// 地图按精化后的位姿重建; 见 batch_loop_refine.h)。耗时几分钟到十几分钟 (大图)。
+    /// 只拿结构锁 (与 reset/装图互斥), 不拿热路径锁 core_mu_: 精化只碰回环库/后端/地图管理器
+    /// 各自的锁, 与后端线程同类. 每轮建图只做一次; 回环模块不支持时返回 false, 什么也不发生.
+    bool refineLoopsBeforeSave();
     /// 飞行记录仪手动落盘; 返回文件路径(空=无数据) —— /slam/dump_recorder 服务用
     std::string dumpFlightRecorder(const std::string& reason);
     bool getGridInfo(rosiwit_slam::GridInfo& out) const;

@@ -13,6 +13,9 @@ namespace rosiwit_slam {
 
 struct KeyFrameNode {
     PoseStamped pose;
+    // 入图时冻结的原始位姿 (用于回环优化后的平面化: 保留原始 roll/pitch/z,
+    // 只接受平面 x/y/yaw 修正, 防止 3D 姿态小误差随 anchor 累积成 z/俯仰漂移).
+    PoseStamped init_pose;
     std::string id;
     int64_t timestamp = 0;
     // 入图时冻结的相邻里程计测量, 不能每次 optimize 从当前(可能已修正)
@@ -29,6 +32,9 @@ struct RelPoseConstraint {
     std::string to_kf;
     PoseStamped relative_pose;
     double cov = 1.0;
+    // 2D 加权 (见 Constraint::w_xx): w_xx > 0 时生效
+    double w_xx = -1.0, w_xy = 0.0, w_yy = 0.0, w_yaw = 0.0;
+    double m2d_x = 0.0, m2d_y = 0.0, m2d_yaw = 0.0;
 };
 
 class CeresBackend : public IBackend {
@@ -40,10 +46,14 @@ public:
     void addKeyFrame(const KeyFrame& kf) override;
     void addConstraints(const std::vector<Constraint>& constraints) override;
     bool optimize() override;
+    /// 建图结束时的最后一次优化 (批量回环精化): 全高斯代价 (不加 Huber/Cauchy), 不做单次修正幅度事务检查
+    bool optimizeFinal() override;
     /// 轮速因子开启时需要周期性优化 (不再依赖回环触发)
     // 2D 先验/轮速因子都需要周期优化, 否则后端只在有回环时才跑, 因子永不生效.
 
     bool getUpdatedPoses(std::vector<PoseStamped>& poses) override;
+    bool getPoseById(const std::string& id, PoseStamped& pose) override;
+    bool rollbackLastOptimize() override;
 
 private:
     void addOdometryConstraints(ceres::Problem& problem, std::vector<double*>& param_blocks);
@@ -58,10 +68,24 @@ private:
     std::unordered_map<std::string, size_t> kf_index_;
     std::recursive_mutex m_mutex;
 
+    // 最近一次成功 optimize() 的回滚点 (供地图管理器拒绝修正时 rollbackLastOptimize 使用)
+    std::vector<PoseStamped> snapshot_poses_;
+    std::vector<RelPoseConstraint> snapshot_constraints_;
+    size_t snapshot_last_success_ = 0;
+    bool has_snapshot_ = false;
+    // optimizeFinal() 期间为真: 残差块不加鲁棒核, 且跳过 "单次修正幅度" 事务检查
+    bool final_pass_ = false;
+
     int optimize_period_ = 10;
     int num_optimizations_ = 0;
     double huber_loss_ = 1.0;
     double loop_loss_scale_ = 5.0;          // 回环因子 Cauchy 核尺度(m); 假回环会被强降权
+    // 旋转残差以弧度计, 与平移米 1:1 混合会让姿态约束比平移弱 ~57 倍:
+    // 优化器会靠把回环中段扭转十几度来"凑"平移残差, 真回环也被整图修正上限回滚.
+    // 乘以等效杠杆臂(m/rad)后, 旋转与平移残差量纲接近, 修正沿轨迹平滑分布.
+    double rotation_residual_scale_ = 10.0; // m/rad
+    // 里程计边的平移噪声 (m/关键帧), 相邻关键帧约 1m. LIO 相对漂移一般 1~3cm, 这里留了余量.
+    double odom_sigma_m_ = 0.10;
     double max_optimization_trans_m_ = 20.0; // 单次含新约束优化的最大平移修正
     double max_optimization_rot_deg_ = 60.0; // 单次含新约束优化的最大旋转修正
     int max_iterations_ = 50;
@@ -84,9 +108,12 @@ private:
     double odom2d_tx_ = 0.0, odom2d_ty_ = 0.0;
     double wheel_sigma_xy_ = 0.49;   // m
     double wheel_sigma_yaw_ = 0.154; // rad
-    /// 剔除残差超限的回环约束, 返回剔除数量
+    /// 剔除残差超限的回环约束, 返回剔除数量.
+    /// only_new=true 只判定下标 >= first_new 的 (本次新增, 未经验证) 约束;
+    /// only_new=false 只判定下标 < first_new 的 (已确立) 约束. 新约束总在尾部.
     size_t dropInconsistentLoops(const std::vector<std::array<double, 3>> & trans,
-                                 const std::vector<std::array<double, 4>> & rot);
+                                 const std::vector<std::array<double, 4>> & rot,
+                                 size_t first_new, bool only_new);
 };
 
 } // namespace rosiwit_slam

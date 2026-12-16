@@ -384,6 +384,12 @@ bool SlamAlgorithm::isMappingDiverged(std::string* why) const {
     return algo_raw_ && algo_raw_->isMappingDiverged(why);
 }
 
+bool SlamAlgorithm::refineLoopsBeforeSave() {
+    // 只拿结构锁: 批量精化可能持续十几分钟, 不能把前端热路径 (core_mu_) 一起挡住.
+    std::lock_guard<std::timed_mutex> excl(core_excl_mu_);
+    return algo_raw_ && algo_raw_->refineLoopsBeforeSave();
+}
+
 bool SlamAlgorithm::resetCore() {
     // 重建会替换核心内部对象: 必须与"装载地图/导出整图"互斥。
     // 200ms 拿不到就明确失败 (调用方是 ROS 服务线程, 不能在这里挂住 spinner)。

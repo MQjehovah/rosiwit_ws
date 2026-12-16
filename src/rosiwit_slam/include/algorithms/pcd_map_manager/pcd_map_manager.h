@@ -28,7 +28,7 @@ public:
                    bool align = true, double max_fitness = 1.0);
     bool getGlobalMap(PointVec& out) override;
     bool addSubMap(const KeyFrame& kf) override;
-    void onBackendOptimized(const std::vector<PoseStamped>& corrected) override;
+    bool onBackendOptimized(const std::vector<PoseStamped>& corrected, bool final_pass = false) override;
     bool getCorrectionAnchor(PoseStamped& out) override;
 
     /// 用给定点云生成 2D 栅格 (扩展建图: 合并后的点云, 坐标系已变换到旧图),
@@ -106,7 +106,10 @@ private:
     // 长时建图内存上限: 每个关键帧点云都留在 submaps_ 供后端重建, 45min/2km 路线会
     // 线性涨到数 GB. 超过上限后丢最旧关键帧; 一旦截断, 后端重建只覆盖最近窗口,
     // 为安全起见 onBackendOptimized 直接跳过重建 (保留增量 global_map_).
-    size_t max_submap_points_ = 5000000;   // yaml: map_manager.max_submap_points
+    // 不能截断 submaps: 一旦截断 onBackendOptimized 会跳过整图重建和锚点更新,
+    // 后续回环修正进不了 map.pcd/map.pgm, 新关键帧也会留在旧坐标系.
+    // 点云本身已由回环模块共享持有, 这里保留全部关键帧只增加很少的容器开销.
+    size_t max_submap_points_ = 50000000;  // yaml: map_manager.max_submap_points
     bool submaps_truncated_ = false;
     void trimSubmaps();
     PoseStamped m_frontier_anchor_;      // 前沿锚点 A = G_last*P_last^{-1}, 新位姿经 A∘R 转到修正系
