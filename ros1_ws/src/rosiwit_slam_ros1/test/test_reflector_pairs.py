@@ -79,6 +79,19 @@ class ClusterTest(unittest.TestCase):
         self.assertAlmostEqual(0.6, ys[1], places=4)
 
 
+    def test_max_extent_rejects_wide_specular_wall_band(self):
+        # 镜面墙带: 沿切向连续宽 0.6m; 真正反光板是窄簇
+        wide = [(5.0, y, 0.0, 900.0) for y in np.linspace(0.0, 0.6, 15)]
+        narrow = [(5.0, y, 0.0, 900.0) for y in (1.0, 1.05, 1.10)]
+        pts = wide + narrow
+        xyz = np.array([p[:3] for p in pts])
+        it = np.array([p[3] for p in pts])
+        out = cluster_centroids(xyz, it, intensity_min=100.0, min_range=0.3,
+                                link_dist=0.08, min_pts=2, max_pts=300,
+                                max_extent=0.25)
+        self.assertEqual(1, len(out))
+        self.assertAlmostEqual(1.05, out[0][1], places=3)
+
     def test_link_distance_must_be_smaller_than_the_pair_gap(self):
         # 这是现场踩过的坑: link_dist=0.20 会把间距 0.199m 的那对连成一个簇,
         # 间距编码直接消失。0.08 才能把两块板分开。

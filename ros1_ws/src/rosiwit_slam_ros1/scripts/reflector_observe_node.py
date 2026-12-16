@@ -103,6 +103,9 @@ class ReflectorObserveNode(object):
                                       p.get('cluster_min_pts', 3)))
         self.scan_max_pts = int(p.get('scan_cluster_max_pts',
                                       p.get('cluster_max_pts', 300)))
+        self.scan_cluster_max_extent = float(
+            p.get('scan_cluster_max_extent', 0.25))
+        self.scan_landmark_gate = float(p.get('scan_landmark_gate', 0.0))
 
         # ---- 板对: 间距编码 = 身份 (2D/3D 共用同套编码) ----
         codes = []
@@ -122,6 +125,12 @@ class ReflectorObserveNode(object):
 
         self.sigma_xy = float(p.get('sigma_xy', 0.05))
         self.sigma_range = float(p.get('sigma_range', 0.15))
+        self.landmarks = {}
+        for lm in (p.get('pair_landmarks', []) or []):
+            try:
+                self.landmarks[str(lm['name'])] = (float(lm['x']), float(lm['y']))
+            except (KeyError, TypeError, ValueError):
+                pass
         self.matcher = PairMatcher(p.get('pair_landmarks', []) or [],
                                    max_range=float(p.get('max_match_range', 20.0)),
                                    max_correction=float(p.get('max_correction', 10.0)),
@@ -206,10 +215,11 @@ class ReflectorObserveNode(object):
     # ---------- 主回调 ----------
     def _process_detections(self, xyz, it, R_lb, t_lb, detector,
                             link_dist, min_pts, max_pts, intensity_min,
-                            min_range, t, stamp, source):
+                            min_range, t, stamp, source, max_extent=None):
         clusters = cluster_centroids(
             xyz, it, intensity_min=intensity_min, min_range=min_range,
-            link_dist=link_dist, min_pts=min_pts, max_pts=max_pts)
+            link_dist=link_dist, min_pts=min_pts, max_pts=max_pts,
+            max_extent=max_extent)
         if len(clusters) < 2:
             return
         pairs = detector.detect(clusters)
@@ -217,6 +227,30 @@ class ReflectorObserveNode(object):
             return
 
         body = [pair_to_body(pr, R_lb, t_lb) for pr in pairs]
+
+        # 2D 反光贴: 用已知四端点地标做位置一致性门控, 过滤掉随车移动的
+        # 墙面/护栏镜面高反光带误配对. 需要较新的定位位姿.
+        if (source == '2d' and self.scan_landmark_gate > 0.0 and
+                self.landmarks):
+            if (self.pose is None or
+                    t - self.pose[3] > self.pose_timeout):
+                rospy.loginfo_throttle(
+                    30.0, '[reflector_pair] 2d obs skipped: pose stale/unavailable')
+                return
+            px, py, pyaw = self.pose[0], self.pose[1], self.pose[2]
+            cy, sy = math.cos(pyaw), math.sin(pyaw)
+            gated = []
+            for pb in body:
+                lm = self.landmarks.get(pb['name'])
+                if lm is None:
+                    continue
+                wx = px + cy * pb['x'] - sy * pb['y']
+                wy = py + sy * pb['x'] + cy * pb['y']
+                if math.hypot(wx - lm[0], wy - lm[1]) <= self.scan_landmark_gate:
+                    gated.append(pb)
+            body = gated
+            if not body:
+                return
 
         for pb in body:
             key = (source, pb['name'])
@@ -269,14 +303,15 @@ class ReflectorObserveNode(object):
             intensity_min=self.scan_intensity_min,
             min_range=rmin, max_range=rmax)
         if xyz.shape[0] == 0:
-            rospy.logwarn_throttle(
-                5.0, '[reflector_pair] 2d scan has no valid reflector points '
-                     '(intensity_min=%.1f)', self.scan_intensity_min)
+            rospy.loginfo_throttle(
+                30.0, '[reflector_pair] 2d scan has no valid reflector points '
+                      '(intensity_min=%.1f)', self.scan_intensity_min)
             return
         self._process_detections(
             xyz, it, self.L2_R_lb, self.L2_t_lb, self.detector_2d,
             self.scan_link_dist, self.scan_min_pts, self.scan_max_pts,
-            self.scan_intensity_min, rmin, t, msg.header.stamp, '2d')
+            self.scan_intensity_min, rmin, t, msg.header.stamp, '2d',
+            max_extent=self.scan_cluster_max_extent)
 
     def publish_fix(self, fix, stamp, source='3d'):
         m = PoseWithCovarianceStamped()

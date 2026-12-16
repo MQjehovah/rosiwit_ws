@@ -265,6 +265,51 @@ class ObserveNodeTest(unittest.TestCase):
         self.assertAlmostEqual(3.0, rows[0]['x'], delta=0.03)
         self.assertAlmostEqual(0.0, rows[0]['y'], delta=0.03)
 
+    def _make_scan_pair(self):
+        n = 1000
+        amin = -2.18
+        inc = 0.00436325
+        ranges = [20.0] * n
+        intens = [50.0] * n
+        for y in (-0.1, 0.1):
+            ang = math.atan2(y, 3.0)
+            c = int(round((ang - amin) / inc))
+            for i in range(c - 3, c + 4):
+                if 0 <= i < n:
+                    ranges[i] = math.hypot(3.0, y)
+                    intens[i] = 1000.0
+        return self.module.LaserScan(ranges, intens, t=10.0,
+                                     angle_min=amin, angle_max=2.18,
+                                     angle_increment=inc)
+
+    def test_scan_2d_landmark_gate_rejects_false_pair_far_from_landmark(self):
+        log = os.path.join(self.tmp, 'obs2d_gate.jsonl')
+        node = self.make_node(
+            use_2d=True, scan_intensity_min=500.0,
+            laser_in_base=IDENTITY_MOUNT,
+            observation_log=log,
+            reflector_pairs=[{'code': 0.20, 'name': 'A-1'}],
+            pair_landmarks=[{'name': 'A-1', 'x': 50.0, 'y': 50.0}],
+            scan_landmark_gate=2.0)
+        node.pose_cb(self.module.PoseStamped(0.0, 0.0, 0.0, t=10.0))
+        node.scan_cb(self._make_scan_pair())
+        self.assertEqual([], read_jsonl(log))
+
+    def test_scan_2d_landmark_gate_accepts_pair_near_landmark(self):
+        log = os.path.join(self.tmp, 'obs2d_gate_ok.jsonl')
+        node = self.make_node(
+            use_2d=True, scan_intensity_min=500.0,
+            laser_in_base=IDENTITY_MOUNT,
+            observation_log=log,
+            reflector_pairs=[{'code': 0.20, 'name': 'A-1'}],
+            pair_landmarks=[{'name': 'A-1', 'x': 3.0, 'y': 0.0}],
+            scan_landmark_gate=2.0)
+        node.pose_cb(self.module.PoseStamped(0.0, 0.0, 0.0, t=10.0))
+        node.scan_cb(self._make_scan_pair())
+        rows = read_jsonl(log)
+        self.assertEqual(1, len(rows))
+        self.assertEqual('A-1', rows[0]['key'])
+
     def test_does_not_record_pairs_that_match_no_code(self):
         log = os.path.join(self.tmp, 'obs.jsonl')
         node = self.make_node(observation_log=log,

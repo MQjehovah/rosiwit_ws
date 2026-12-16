@@ -95,7 +95,8 @@ def scan_to_xyz(ranges, intensities, angle_min, angle_increment,
 
 # ---------------------------------------------------------------- 聚类
 def cluster_centroids(xyz, intensity, intensity_min=100.0, min_range=0.3,
-                      link_dist=0.20, min_pts=3, max_pts=300):
+                      link_dist=0.20, min_pts=3, max_pts=300,
+                      max_extent=None):
     """强度阈值 + 3D 网格邻接聚类 -> [(x, y, z, n_pts)]。
 
     xyz: (N,3) 点; intensity: (N,) 强度。与核心 detector 同一套几何参数,
@@ -180,7 +181,14 @@ def cluster_centroids(xyz, intensity, intensity_min=100.0, min_range=0.3,
     for ids in groups.values():
         if len(ids) < min_pts or len(ids) > max_pts:
             continue
-        c = sel[ids].mean(axis=0)
+        pts = sel[ids]
+        if max_extent is not None and float(max_extent) > 0.0:
+            # 2D 反光贴在激光正对墙面/护栏时，镜面反射会连成很宽的簇；
+            # 真正的反光板是窄的紧凑簇。用簇的包围盒对角线筛掉宽簇。
+            ext = float(np.linalg.norm(pts.max(axis=0) - pts.min(axis=0)))
+            if ext > float(max_extent):
+                continue
+        c = pts.mean(axis=0)
         out.append((float(c[0]), float(c[1]), float(c[2]), len(ids)))
     return out
 
