@@ -15,10 +15,15 @@
 #   nohup python .../scripts/reflector_absolute_node.py > /tmp/reflector_viz_node.log 2>&1 &
 
 rate: 5.0
+# 2D/3D 兼容: 同一节点可同时订阅 3D 点云与 2D LaserScan; 用 use_3d/use_2d 开关。
+use_3d: true
+use_2d: true
 cloud_topic: /vanjee_points722
+scan_topic: /scan
 pose_topic: /curr_localization_pose
 frame: map
 
+# ---- 3D 激光反光贴检测 ----
 # 反光贴饱和 246~255, 墙面 110~200
 intensity_min: 150.0
 # 必须 < 最小对间距 (0.199), 否则一对的两块会被连成一个簇
@@ -28,6 +33,20 @@ cluster_max_pts: 300
 min_range: 0.3
 
 lidar_in_base: {x: 0.512, y: 0.0, z: 0.952, roll: 42.112, pitch: 1.444, yaw: 89.927}
+
+# ---- 2D 激光反光贴检测 (WJ_716N, /scan, frame=laser) ----
+# 14004361 TF: base_footprint <- laser = xyz(0.470, 0.0, 0.185), rpy(0,0,0)
+laser_in_base: {x: 0.470, y: 0.0, z: 0.185, roll: 0.0, pitch: 0.0, yaw: 0.0}
+# WJ_716N 强度 0~1000 (反光贴饱和 ~1000); 现场可按墙面对比调整
+scan_intensity_min: 800.0
+scan_min_range: 0.3
+scan_max_range: 25.0
+scan_cluster_link_dist: 0.08   # 必须 < 最小对间距 0.199m
+scan_cluster_min_pts: 2        # 2D 角度分辨率 0.25°, 远处一块贴纸可能只有 2~3 点
+scan_cluster_max_pts: 300
+scan_pair_max_range: 20.0
+scan_pair_tolerance: 0.035
+scan_pair_dz_max: 0.15
 
 reflector_pairs:
   - {code: 0.20, name: A-1}

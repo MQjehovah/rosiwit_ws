@@ -54,6 +54,22 @@ class _PointCloud2(object):
         self.data = b''.join(struct.pack('<ffff', *p) for p in points)
 
 
+class _LaserScan(object):
+    def __init__(self, ranges, intensities, t=0.0,
+                 angle_min=-2.18, angle_max=2.18,
+                 angle_increment=0.00436325,
+                 range_min=0.1, range_max=30.0):
+        self.header = _Header(t)
+        self.header.frame_id = 'laser'
+        self.angle_min = angle_min
+        self.angle_max = angle_max
+        self.angle_increment = angle_increment
+        self.range_min = range_min
+        self.range_max = range_max
+        self.ranges = list(ranges)
+        self.intensities = list(intensities)
+
+
 class _Pose(object):
     def __init__(self):
         self.position = types.SimpleNamespace(x=0.0, y=0.0, z=0.0)
@@ -138,6 +154,7 @@ def load_node_with_stubs():
     sensor_msgs = types.ModuleType('sensor_msgs')
     sensor_msgs.msg = types.ModuleType('sensor_msgs.msg')
     sensor_msgs.msg.PointCloud2 = _PointCloud2
+    sensor_msgs.msg.LaserScan = _LaserScan
     geometry_msgs = types.ModuleType('geometry_msgs')
     geometry_msgs.msg = types.ModuleType('geometry_msgs.msg')
     geometry_msgs.msg.PoseStamped = _PoseStamped
@@ -216,6 +233,37 @@ class ObserveNodeTest(unittest.TestCase):
         # 观测话题上就是账本里那一行
         payload = [m for (t, m) in self.rospy.published if t == '/reflector_observations'][0]
         self.assertEqual('A-1', json.loads(payload.data)['key'])
+
+    def test_scan_2d_records_pair_with_source(self):
+        log = os.path.join(self.tmp, 'obs2d.jsonl')
+        node = self.make_node(
+            use_2d=True, scan_intensity_min=500.0,
+            laser_in_base=IDENTITY_MOUNT,
+            observation_log=log,
+            reflector_pairs=[{'code': 0.20, 'name': 'A-1'}])
+        n = 1000
+        amin = -2.18
+        inc = 0.00436325
+        ranges = [20.0] * n
+        intens = [50.0] * n
+        # 两块反光贴: (3.0, -0.1) 和 (3.0, +0.1), 间距 0.20m
+        for y in (-0.1, 0.1):
+            ang = math.atan2(y, 3.0)
+            c = int(round((ang - amin) / inc))
+            for i in range(c - 3, c + 4):
+                if 0 <= i < n:
+                    ranges[i] = math.hypot(3.0, y)
+                    intens[i] = 1000.0
+        scan = self.module.LaserScan(ranges, intens, t=10.0,
+                                     angle_min=amin, angle_max=2.18,
+                                     angle_increment=inc)
+        node.scan_cb(scan)
+        rows = read_jsonl(log)
+        self.assertEqual(1, len(rows))
+        self.assertEqual('A-1', rows[0]['key'])
+        self.assertEqual('2d', rows[0]['source'])
+        self.assertAlmostEqual(3.0, rows[0]['x'], delta=0.03)
+        self.assertAlmostEqual(0.0, rows[0]['y'], delta=0.03)
 
     def test_does_not_record_pairs_that_match_no_code(self):
         log = os.path.join(self.tmp, 'obs.jsonl')

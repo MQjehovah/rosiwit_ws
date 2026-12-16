@@ -25,12 +25,13 @@ import sys
 import numpy as np
 import rospy
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
-from sensor_msgs.msg import PointCloud2
+from sensor_msgs.msg import LaserScan, PointCloud2
 from std_msgs.msg import String
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from reflector_pairs import (ObservationLog, PairDetector, PairMatcher,
-                             cluster_centroids, make_observation, pair_to_body)
+                             cluster_centroids, make_observation, pair_to_body,
+                             scan_to_xyz)
 
 
 def rpy_to_R(roll, pitch, yaw):
@@ -64,6 +65,9 @@ class ReflectorObserveNode(object):
     def __init__(self):
         p = rospy.get_param('~')
         self.cloud_topic = p.get('cloud_topic', '/vanjee_points722')
+        self.scan_topic = p.get('scan_topic', '/scan')
+        self.use_3d = as_bool(p.get('use_3d', True))
+        self.use_2d = as_bool(p.get('use_2d', False))
         self.pose_topic = p.get('pose_topic', '/curr_localization_pose')
         self.frame = p.get('frame', 'map')
         self.rate = float(p.get('rate', 5.0))
@@ -83,16 +87,38 @@ class ReflectorObserveNode(object):
         self.t_lb = (float(lb.get('x', 0.4145)), float(lb.get('y', 0.0193)),
                      float(lb.get('z', 0.9844)))
 
-        # ---- 板对: 间距编码 = 身份 ----
+        # ---- 2D 激光 (LaserScan, frame=laser; 14004361 实测 TF) ----
+        l2 = p.get('laser_in_base', {}) or {}
+        self.L2_R_lb = rpy_to_R(deg2rad(float(l2.get('roll', 0.0))),
+                                deg2rad(float(l2.get('pitch', 0.0))),
+                                deg2rad(float(l2.get('yaw', 0.0))))
+        self.L2_t_lb = (float(l2.get('x', 0.470)), float(l2.get('y', 0.0)),
+                        float(l2.get('z', 0.185)))
+        self.scan_intensity_min = float(p.get('scan_intensity_min', 800.0))
+        self.scan_min_range = float(p.get('scan_min_range', 0.3))
+        self.scan_max_range = float(p.get('scan_max_range', 25.0))
+        self.scan_link_dist = float(p.get('scan_cluster_link_dist',
+                                          p.get('cluster_link_dist', 0.20)))
+        self.scan_min_pts = int(p.get('scan_cluster_min_pts',
+                                      p.get('cluster_min_pts', 3)))
+        self.scan_max_pts = int(p.get('scan_cluster_max_pts',
+                                      p.get('cluster_max_pts', 300)))
+
+        # ---- 板对: 间距编码 = 身份 (2D/3D 共用同套编码) ----
         codes = []
         for c in (p.get('reflector_pairs', []) or []):
             code = float(c['code'])
             name = str(c.get('name') or ('P%.2f' % code))
             codes.append((code, name))
-        self.detector = PairDetector(codes,
-                                     tol=float(p.get('pair_tolerance', 0.035)),
-                                     dz_max=float(p.get('pair_dz_max', 0.15)),
-                                     max_range=float(p.get('pair_max_range', 12.0)))
+        tol = float(p.get('pair_tolerance', 0.035))
+        pair_max_range = float(p.get('pair_max_range', 12.0))
+        pair_dz_max = float(p.get('pair_dz_max', 0.15))
+        self.detector = PairDetector(codes, tol=tol, dz_max=pair_dz_max,
+                                     max_range=pair_max_range)
+        self.detector_2d = PairDetector(
+            codes, tol=float(p.get('scan_pair_tolerance', tol)),
+            dz_max=float(p.get('scan_pair_dz_max', pair_dz_max)),
+            max_range=float(p.get('scan_pair_max_range', pair_max_range)))
 
         self.sigma_xy = float(p.get('sigma_xy', 0.05))
         self.sigma_range = float(p.get('sigma_range', 0.15))
@@ -121,15 +147,23 @@ class ReflectorObserveNode(object):
                                            PoseWithCovarianceStamped, queue_size=2)
 
         self.pose = None
-        self._last = 0.0
+        self._last_3d = 0.0
+        self._last_2d = 0.0
         self._static_checked = False
-        rospy.Subscriber(self.cloud_topic, PointCloud2, self.cloud_cb, queue_size=2)
+        if self.use_3d:
+            rospy.Subscriber(self.cloud_topic, PointCloud2,
+                             self.cloud_cb, queue_size=2)
+        if self.use_2d:
+            rospy.Subscriber(self.scan_topic, LaserScan,
+                             self.scan_cb, queue_size=2)
         rospy.Subscriber(self.pose_topic, PoseStamped, self.pose_cb, queue_size=2)
         rospy.on_shutdown(self.shutdown)
-        rospy.loginfo('[reflector_pair] codes=%s log=%s abs=%s',
+        rospy.loginfo('[reflector_pair] codes=%s log=%s abs=%s src=%s%s',
                       ', '.join('%s=%.2fm' % (n, c) for (c, n) in codes),
                       self.log.path or '(off)',
-                      self.absolute_topic if self.publish_absolute else '(off)')
+                      self.absolute_topic if self.publish_absolute else '(off)',
+                      '3d' if self.use_3d else '',
+                      '+2d:%s' % self.scan_topic if self.use_2d else '')
 
     # ---------- 输入 ----------
     def pose_cb(self, msg):
@@ -170,32 +204,28 @@ class ReflectorObserveNode(object):
         return xyz, arr['i'].astype(np.float64)
 
     # ---------- 主回调 ----------
-    def cloud_cb(self, msg):
-        t = msg.header.stamp.to_sec()
-        if t - self._last < 1.0 / self.rate:
-            return
-        self._last = t
-
-        xyz, it = self.parse_cloud(msg)
-        if xyz is None or xyz.shape[0] == 0:
-            return
+    def _process_detections(self, xyz, it, R_lb, t_lb, detector,
+                            link_dist, min_pts, max_pts, intensity_min,
+                            min_range, t, stamp, source):
         clusters = cluster_centroids(
-            xyz, it, intensity_min=self.intensity_min, min_range=self.min_range,
-            link_dist=self.link_dist, min_pts=self.min_pts, max_pts=self.max_pts)
+            xyz, it, intensity_min=intensity_min, min_range=min_range,
+            link_dist=link_dist, min_pts=min_pts, max_pts=max_pts)
         if len(clusters) < 2:
             return
-        pairs = self.detector.detect(clusters)
+        pairs = detector.detect(clusters)
         if not pairs:
             return
 
-        body = [pair_to_body(pr, self.R_lb, self.t_lb) for pr in pairs]
+        body = [pair_to_body(pr, R_lb, t_lb) for pr in pairs]
 
         for pb in body:
-            last = self._last_obs.get(pb['name'], -1e9)
+            key = (source, pb['name'])
+            last = self._last_obs.get(key, -1e9)
             if t - last < self.obs_min_interval:
                 continue
-            self._last_obs[pb['name']] = t
-            obs = make_observation(pb, t, self.session, self.sigma_xy)
+            self._last_obs[key] = t
+            obs = make_observation(pb, t, self.session, self.sigma_xy,
+                                   source=source)
             self.log.write(obs, t)
             self.pub_obs.publish(String(data=json.dumps(obs, ensure_ascii=False,
                                                         sort_keys=True)))
@@ -208,9 +238,47 @@ class ReflectorObserveNode(object):
         fix = self.matcher.match(body, self.pose[:3])
         if fix is None:
             return
-        self.publish_fix(fix, msg.header.stamp)
+        self.publish_fix(fix, stamp, source=source)
 
-    def publish_fix(self, fix, stamp):
+    def cloud_cb(self, msg):
+        t = msg.header.stamp.to_sec()
+        if t - self._last_3d < 1.0 / self.rate:
+            return
+        self._last_3d = t
+
+        xyz, it = self.parse_cloud(msg)
+        if xyz is None or xyz.shape[0] == 0:
+            return
+        self._process_detections(
+            xyz, it, self.R_lb, self.t_lb, self.detector,
+            self.link_dist, self.min_pts, self.max_pts,
+            self.intensity_min, self.min_range, t, msg.header.stamp, '3d')
+
+    def scan_cb(self, msg):
+        t = msg.header.stamp.to_sec()
+        if t - self._last_2d < 1.0 / self.rate:
+            return
+        self._last_2d = t
+        if not self.use_2d:
+            return
+        rmin = max(float(msg.range_min), self.scan_min_range)
+        rmax = min(float(msg.range_max), self.scan_max_range)
+        xyz, it = scan_to_xyz(
+            msg.ranges, getattr(msg, 'intensities', None),
+            msg.angle_min, msg.angle_increment,
+            intensity_min=self.scan_intensity_min,
+            min_range=rmin, max_range=rmax)
+        if xyz.shape[0] == 0:
+            rospy.logwarn_throttle(
+                5.0, '[reflector_pair] 2d scan has no valid reflector points '
+                     '(intensity_min=%.1f)', self.scan_intensity_min)
+            return
+        self._process_detections(
+            xyz, it, self.L2_R_lb, self.L2_t_lb, self.detector_2d,
+            self.scan_link_dist, self.scan_min_pts, self.scan_max_pts,
+            self.scan_intensity_min, rmin, t, msg.header.stamp, '2d')
+
+    def publish_fix(self, fix, stamp, source='3d'):
         m = PoseWithCovarianceStamped()
         m.header.stamp = stamp
         m.header.frame_id = self.frame
@@ -233,8 +301,8 @@ class ReflectorObserveNode(object):
         self.pub_abs.publish(m)
         rospy.loginfo_throttle(
             2.0,
-            '[reflector_pair] fix n=%d x=%.3f y=%.3f yaw=%.2fdeg sig_yaw=%.2fdeg rms=%.3fm',
-            fix['n_pairs'], fix['x'], fix['y'], math.degrees(fix['yaw']),
+            '[reflector_pair] fix src=%s n=%d x=%.3f y=%.3f yaw=%.2fdeg sig_yaw=%.2fdeg rms=%.3fm',
+            source, fix['n_pairs'], fix['x'], fix['y'], math.degrees(fix['yaw']),
             math.degrees(fix['sigma_yaw']), fix['rms'])
 
     def shutdown(self):

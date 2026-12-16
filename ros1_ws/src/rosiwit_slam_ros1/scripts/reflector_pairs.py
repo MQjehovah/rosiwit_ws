@@ -54,6 +54,45 @@ def circular_mean(angles):
     return math.atan2(s, c)
 
 
+# ---------------------------------------------------------------- 2D 激光
+def scan_to_xyz(ranges, intensities, angle_min, angle_increment,
+                intensity_min=0.0, min_range=0.0, max_range=30.0):
+    """2D LaserScan 极坐标 -> laser 系 3D 点 (z=0) + 有效强度。
+
+    无效/超量程/低强度点先过滤；intensity_min>0 时缺少强度通道直接判无目标。
+    返回 ``(xyz (M,3), intensity (M,))``，无有效点返回空数组。
+    """
+    empty_xyz = np.empty((0, 3), dtype=np.float64)
+    empty_it = np.empty((0,), dtype=np.float64)
+    r = np.asarray(ranges, dtype=np.float64).ravel()
+    n = int(r.shape[0])
+    if n == 0:
+        return empty_xyz, empty_it
+    has_it = False
+    if intensities is None:
+        it = np.zeros(n, dtype=np.float64)
+    else:
+        it = np.asarray(intensities, dtype=np.float64).ravel()
+        has_it = (it.shape[0] == n)
+        if not has_it:
+            if intensity_min > 0.0:
+                return empty_xyz, empty_it
+            it = np.zeros(n, dtype=np.float64)
+    valid = np.isfinite(r) & (r >= float(min_range)) & (r <= float(max_range))
+    if intensity_min > 0.0:
+        if not has_it:
+            return empty_xyz, empty_it
+        valid &= np.isfinite(it) & (it >= float(intensity_min))
+    idx = np.nonzero(valid)[0]
+    if idx.size == 0:
+        return empty_xyz, empty_it
+    ang = float(angle_min) + idx.astype(np.float64) * float(angle_increment)
+    rr = r[idx]
+    xyz = np.column_stack((rr * np.cos(ang), rr * np.sin(ang),
+                           np.zeros(idx.size, dtype=np.float64)))
+    return xyz, it[idx]
+
+
 # ---------------------------------------------------------------- 聚类
 def cluster_centroids(xyz, intensity, intensity_min=100.0, min_range=0.3,
                       link_dist=0.20, min_pts=3, max_pts=300):
@@ -232,7 +271,8 @@ def pair_to_body(pair, R_lb, t_lb):
                 sep_err=pair['sep_err'], x=b[0], y=b[1], z=b[2], yaw=yaw)
 
 
-def make_observation(pair_body, stamp, session='', sigma_xy=0.05):
+def make_observation(pair_body, stamp, session='', sigma_xy=0.05,
+                     source=None):
     """body 系板对 -> 观测账本一行 (JSON 可序列化)。
 
     注意: 这里 **没有 map 坐标**。坐标是后处理用优化后的位姿算出来的派生量,
@@ -240,7 +280,7 @@ def make_observation(pair_body, stamp, session='', sigma_xy=0.05):
     """
     sep = max(float(pair_body['sep']), 0.05)
     sig_yaw = math.atan2(sigma_xy, sep)
-    return dict(
+    obs = dict(
         t=round(float(stamp), 6), session=str(session),
         type='reflector_pair', key=str(pair_body['name']),
         x=round(float(pair_body['x']), 4),
@@ -252,6 +292,9 @@ def make_observation(pair_body, stamp, session='', sigma_xy=0.05):
         sigma_xy=float(sigma_xy), sigma_yaw=round(sig_yaw, 6),
         meta=dict(code=float(pair_body['code'])),
     )
+    if source is not None:
+        obs['source'] = str(source)
+    return obs
 
 
 # ---------------------------------------------------------------- 账本 IO

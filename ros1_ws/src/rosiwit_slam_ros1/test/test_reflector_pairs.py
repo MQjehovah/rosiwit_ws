@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
 from reflector_pairs import (ObservationLog, PairDetector, PairMatcher,
                              canonical_axis, cluster_centroids,
                              make_observation, pair_to_body, read_jsonl,
-                             solve_2d, wrap_pi)
+                             scan_to_xyz, solve_2d, wrap_pi)
 
 CODES = [(0.20, 'A-1'), (0.29, 'A-2'), (0.41, 'B-1'), (0.50, 'B-2')]
 IDENTITY_R = np.eye(3)
@@ -37,6 +37,31 @@ def pair_body_from_known(kx, ky, kyaw, pose, sep, name):
     yaw = canonical_axis(math.cos(kyaw - pose[2]), math.sin(kyaw - pose[2]))
     return dict(name=name, code=sep, sep=sep, sep_err=0.0,
                 x=bx, y=by, z=0.1, yaw=yaw)
+
+
+class Scan2DTest(unittest.TestCase):
+    def test_converts_polar_scan_to_xyz_and_filters_intensity_and_range(self):
+        # 0 deg range 1m -> (1,0,0); 90 deg range 2m -> (0,2,0)
+        # 180 deg low intensity -> filtered; 270 deg inf -> filtered
+        ranges = [1.0, 2.0, 3.0, float('inf')]
+        intens = [900.0, 900.0, 100.0, 900.0]
+        xyz, it = scan_to_xyz(ranges, intens, angle_min=0.0,
+                              angle_increment=math.pi / 2.0,
+                              intensity_min=500.0, min_range=0.1,
+                              max_range=30.0)
+        self.assertEqual((2, 3), xyz.shape)
+        self.assertAlmostEqual(1.0, xyz[0, 0], places=6)
+        self.assertAlmostEqual(0.0, xyz[0, 1], places=6)
+        self.assertAlmostEqual(0.0, xyz[0, 2], places=6)
+        self.assertAlmostEqual(0.0, xyz[1, 0], places=6)
+        self.assertAlmostEqual(2.0, xyz[1, 1], places=6)
+        self.assertEqual([900.0, 900.0], list(it))
+
+    def test_missing_intensity_is_rejected_when_threshold_enabled(self):
+        xyz, it = scan_to_xyz([1.0, 2.0], [], 0.0, 0.1,
+                              intensity_min=500.0)
+        self.assertEqual(0, len(xyz))
+        self.assertEqual(0, len(it))
 
 
 class ClusterTest(unittest.TestCase):
@@ -153,6 +178,12 @@ class ObservationTest(unittest.TestCase):
         self.assertAlmostEqual(0.3, obs['y'], places=6)
         self.assertNotIn('map_x', obs)
         self.assertNotIn('map_y', obs)
+
+    def test_observation_can_mark_source(self):
+        pb = dict(name='A-1', code=0.2, sep=0.2, sep_err=0.01,
+                  x=2.0, y=0.3, z=0.0, yaw=0.05)
+        obs = make_observation(pb, 1.0, source='2d')
+        self.assertEqual('2d', obs['source'])
 
     def test_yaw_sigma_is_weaker_for_a_short_pair(self):
         short = make_observation(dict(name='A-1', code=0.2, sep=0.20, sep_err=0.0,
