@@ -87,7 +87,9 @@ public:
     virtual bool predictAt(double /*t*/, PoseStamped& /*out*/) { return false; }
 
     /// 绝对约束 (GNSS/UWB/反光标/二维码): 地图系位姿 + 协方差 [rot(3),trans(3)]. 默认忽略.
-    virtual void onAbsolute(const PoseStamped& /*pose*/, const Eigen::Matrix<double, 6, 6>& /*cov*/) {}
+    /// trusted=true 表示可信地标来源 (反光贴), 普通区域也允许弱轴/强锚修正.
+    virtual void onAbsolute(const PoseStamped& /*pose*/, const Eigen::Matrix<double, 6, 6>& /*cov*/,
+                            bool /*trusted*/ = true) {}
 
     /// 按需触发一次**全局重定位** (上层 /global_localization 用)。
     /// 默认空实现: 不支持全局检索的实现忽略即可。

@@ -533,7 +533,7 @@ void Ros1SlamInterface::amclStep() {
     m.pose.covariance[21] = kUntrustedVarRot;
     m.pose.covariance[28] = kUntrustedVarRot;
     m.pose.covariance[35] = std::max(0.0, e.cov_yaw);
-    engine_.onAbsoluteMsg(
+    engine_.onAbsoluteUntrustedMsg(
         boost::make_shared<geometry_msgs::PoseWithCovarianceStamped>(m));
     amcl_last_feed_wall_ = wall;
 }

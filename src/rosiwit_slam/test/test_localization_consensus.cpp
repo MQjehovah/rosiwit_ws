@@ -36,17 +36,19 @@ TEST(LocalizationConsensus, HandlesInvalidOrZeroWeakDir) {
 }
 
 TEST(AbsoluteCorridorGate, NonCorridorWeakAbsoluteIsIgnored) {
-    // 普通区域: 2D 绝对观测必须忽略 (防止拉偏 3D 进入禁行区/虚拟墙)
-    EXPECT_EQ(absoluteObservationGate(false, false, false), AbsoluteGateMode::kIgnore);
-    // 即使 2D 自行报告"强锚"(协方差很小), 普通区域也不能重锚核心:
-    // 录包回放 458s 处 AMCL 粒子塌缩到沿廊偏 1.8m 的错误解并触发 1.84m 跳变
-    EXPECT_EQ(absoluteObservationGate(true, false, false), AbsoluteGateMode::kIgnore);
-    // 长走廊退化模式: 只允许沿弱轴的平移分量
-    EXPECT_EQ(absoluteObservationGate(false, false, true), AbsoluteGateMode::kWeakAxisOnly);
-    EXPECT_EQ(absoluteObservationGate(true, false, true), AbsoluteGateMode::kWeakAxisOnly);
+    // 普通区域: 不可信 2D (AMCL) 绝对观测必须忽略
+    EXPECT_EQ(absoluteObservationGate(false, false, false, false), AbsoluteGateMode::kIgnore);
+    // 即使 2D 自行报告"强锚"(协方差很小), 普通区域也不能重锚核心
+    EXPECT_EQ(absoluteObservationGate(true, false, false, false), AbsoluteGateMode::kIgnore);
+    // 长走廊退化模式: 不可信 2D 只允许沿弱轴的平移分量
+    EXPECT_EQ(absoluteObservationGate(false, false, true, false), AbsoluteGateMode::kWeakAxisOnly);
+    EXPECT_EQ(absoluteObservationGate(true, false, true, false), AbsoluteGateMode::kWeakAxisOnly);
+    // 可信绝对观测 (反光贴): 普通区域也可只沿弱轴拉回; 强锚则完整观测
+    EXPECT_EQ(absoluteObservationGate(false, false, false, true), AbsoluteGateMode::kWeakAxisOnly);
+    EXPECT_EQ(absoluteObservationGate(true, false, false, true), AbsoluteGateMode::kFull);
     // 电梯 2D 主模式保持原有完整行为
-    EXPECT_EQ(absoluteObservationGate(false, true, false), AbsoluteGateMode::kFull);
-    EXPECT_EQ(absoluteObservationGate(true, true, false), AbsoluteGateMode::kFull);
+    EXPECT_EQ(absoluteObservationGate(false, true, false, false), AbsoluteGateMode::kFull);
+    EXPECT_EQ(absoluteObservationGate(true, true, false, true), AbsoluteGateMode::kFull);
 }
 
 TEST(AbsoluteCorridorGate, ProjectsDeltaOntoCorridorWeakAxis) {

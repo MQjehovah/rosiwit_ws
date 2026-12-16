@@ -245,7 +245,8 @@ void SlamAlgorithm::voCB(const nav_msgs::Odometry::ConstPtr& msg) {
     algo_->onVisualOdometry(p.time, composeRight(p, imu_child));
 }
 
-void SlamAlgorithm::absoluteCB(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg) {
+void SlamAlgorithm::absoluteCB(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg,
+                               bool trusted) {
     // 同 voCB: 核心输入热路径必须持 core_mu_ (absolute.enabled=true 时是活的).
     std::lock_guard<std::mutex> core_lk(core_mu_);
     if (!algo_) return;
@@ -273,7 +274,7 @@ void SlamAlgorithm::absoluteCB(const geometry_msgs::PoseWithCovarianceStamped::C
     //     0.4), 各向异性的绝对观测 (反光板 / 2D 激光 AMCL) 一个方向都采纳不了
     //     (舱内切图回放实测: 强锚一次都没触发).
     cov.block<3, 3>(0, 0) = base_imu.R.transpose() * cov.block<3, 3>(0, 0) * base_imu.R;
-    algo_->onAbsolute(p, cov);
+    algo_->onAbsolute(p, cov, trusted);
 }
 
 void SlamAlgorithm::onInitialPoseMsg(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg) {

@@ -692,9 +692,10 @@ bool SlamPipeline::getPoseCov(PoseStamped& out, Eigen::Matrix<double, 6, 6>& cov
     return m_localization->getPoseWithCov(out, cov);
 }
 
-void SlamPipeline::onAbsolute(const PoseStamped& pose, const Eigen::Matrix<double, 6, 6>& cov) {
+void SlamPipeline::onAbsolute(const PoseStamped& pose, const Eigen::Matrix<double, 6, 6>& cov,
+                              bool trusted) {
     if (m_mode.load() == PipelineMode::LOCALIZATION && m_localization) {
-        m_localization->onAbsolute(pose, cov);
+        m_localization->onAbsolute(pose, cov, trusted);
     }
 }
 

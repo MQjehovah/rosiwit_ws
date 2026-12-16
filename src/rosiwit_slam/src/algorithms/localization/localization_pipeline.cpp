@@ -4890,7 +4890,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                                                        m_abs_cfg.strong_sigma, m_abs_cfg.strong_yaw_sigma);
         const bool elevator_mode = m_elevator_active.load() || m_elevator_lock.load();
         const bool corridor_weak_mode = (m_corridor_out.state != CorridorState::Normal);
-        const AbsoluteGateMode abs_gate = absoluteObservationGate(abs_strong, elevator_mode, corridor_weak_mode);
+        const AbsoluteGateMode abs_gate =
+            absoluteObservationGate(abs_strong, elevator_mode, corridor_weak_mode, m_abs_trusted);
         if (abs_gate != AbsoluteGateMode::kIgnore && dyaw_deg <= m_abs_cfg.max_yaw_deg) {
             const bool weak_only = (abs_gate == AbsoluteGateMode::kWeakAxisOnly);
             bool apply_abs = true;
@@ -6455,12 +6456,14 @@ std::string LocalizationPipeline::poseFusionDiagnostics() const {
 }
 
 void LocalizationPipeline::onAbsolute(const PoseStamped& pose,
-                                      const Eigen::Matrix<double, 6, 6>& cov) {
+                                      const Eigen::Matrix<double, 6, 6>& cov,
+                                      bool trusted) {
     std::lock_guard<std::mutex> lk(m_state_mu);
     if (!m_abs_cfg.enabled) return;
     m_abs_pose = pose;
     m_abs_cov = cov;
     m_abs_time = pose.time;
+    m_abs_trusted = trusted;
     m_has_abs = true;
     // 2D 主模式 (电梯/换层) 用的主位姿: 保留最近一次绝对观测 (base 系, z 由地图地面给).
     {

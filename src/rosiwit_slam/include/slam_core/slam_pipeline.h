@@ -182,7 +182,7 @@ public:
     bool getPoseCov(PoseStamped& out, Eigen::Matrix<double, 6, 6>& cov) override;
     /// init 时从配置读到的雷达 -> IMU 外参 (定位模式输出点云转到 IMU 系用); 配置里没有或格式不对返回 false。
     bool getLidarToImu(Eigen::Matrix4f& out) const;
-    double getMatchingDegree() const override;    void onAbsolute(const PoseStamped& pose, const Eigen::Matrix<double, 6, 6>& cov) override;
+    double getMatchingDegree() const override;    void onAbsolute(const PoseStamped& pose, const Eigen::Matrix<double, 6, 6>& cov, bool trusted = true) override;
     /// 运动先验的等效不确定度 (米/弧度)
     bool priorUncertainty(double& xy_sigma, double& yaw_sigma) const override;
     std::string poseFusionDiagnostics() const override;

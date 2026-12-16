@@ -87,7 +87,8 @@ public:
     /// 先验不确定度 (米/弧度): 由运动先验的打滑权重推出.
     bool priorUncertainty(double& xy_sigma, double& yaw_sigma) const override;
     bool predictAt(double t, PoseStamped& out) override;
-    void onAbsolute(const PoseStamped& pose, const Eigen::Matrix<double, 6, 6>& cov) override;
+    void onAbsolute(const PoseStamped& pose, const Eigen::Matrix<double, 6, 6>& cov,
+                    bool trusted = true) override;
 
     // 供离线评估/调试: 最近一帧配准结果与置信度 (加锁返回快照, 供 ROS2 多线程读)
     MatchResult lastMatch() const {
@@ -692,6 +693,7 @@ private:
     // 本帧消费的绝对观测是否为 "强锚" (各方向可信, 位姿由它支撑; 见 localization_health.h).
     // 只在 onLidar 的跟踪线程里读写.
     bool m_abs_strong = false;
+    bool m_abs_trusted = true;
 
     // L8: 统一地图存储底座 (可选; 算法经 IMapStore 取数据)
     std::unique_ptr<IMapStore> m_store;

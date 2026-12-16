@@ -378,6 +378,75 @@ class ObserveNodeTest(unittest.TestCase):
         # 一对 20cm 板: yaw 必须按弱观测标注, 不能装作很准
         self.assertGreater(msg.pose.covariance[35], 0.04)
 
+    def _make_scan_blobs(self, points, t=10.0):
+        n = 1000
+        amin = -2.18
+        inc = 0.00436325
+        ranges = [20.0] * n
+        intens = [50.0] * n
+        for (x, y) in points:
+            r = math.hypot(x, y)
+            ang = math.atan2(y, x)
+            c = int(round((ang - amin) / inc))
+            for i in range(c - 3, c + 4):
+                if 0 <= i < n:
+                    ranges[i] = r
+                    intens[i] = 1000.0
+        return self.module.LaserScan(ranges, intens, t=t,
+                                     angle_min=amin, angle_max=2.18,
+                                     angle_increment=inc)
+
+    def _board_node(self, **extra):
+        params = dict(
+            use_2d=True, scan_intensity_min=500.0,
+            laser_in_base=IDENTITY_MOUNT,
+            observation_log='', reflector_pairs=[],
+            publish_absolute=True, absolute_topic='/absolute_pose',
+            absolute_sources='2d',
+            board_landmarks=[{'name': 'L1', 'x': 10.0, 'y': 0.0},
+                             {'name': 'L2', 'x': 10.0, 'y': 4.0}],
+            board_min_boards=2, board_max_rms=0.25)
+        params.update(extra)
+        return self.make_node(**params)
+
+    def _board_fixes(self):
+        return [m for (topic, m) in self.rospy.published
+                if topic == '/absolute_pose']
+
+    def test_board_fix_requires_two_boards_when_configured(self):
+        # 真值位姿 (8,2,0): 两块贴纸 body 坐标 (2,-2)/(2,2); 当前位姿偏 0.5m.
+        node = self._board_node()
+        node.pose_cb(self.module.PoseStamped(7.5, 2.0, 0.0, t=10.0))
+        node.scan_cb(self._make_scan_blobs([(2.0, -2.0), (2.0, 2.0)]))
+        fixes = self._board_fixes()
+        self.assertEqual(1, len(fixes))
+        self.assertAlmostEqual(8.0, fixes[0].pose.pose.position.x, delta=0.05)
+        self.assertAlmostEqual(2.0, fixes[0].pose.pose.position.y, delta=0.05)
+        self.assertLess(fixes[0].pose.covariance[35], 0.01)
+
+    def test_board_fix_rejects_single_board_when_min_two(self):
+        node = self._board_node(board_min_boards=2)
+        node.pose_cb(self.module.PoseStamped(8.0, 2.0, 0.0, t=10.0))
+        # 只有 L1 可见 -> n_boards=1, 应被 board_min_boards 拦下
+        node.scan_cb(self._make_scan_blobs([(2.0, -2.0)]))
+        self.assertEqual([], self._board_fixes())
+
+    def test_board_fix_filters_normal_incidence_glint(self):
+        # 贴纸正好在正横方向 (激光系 x≈0): 是镜面正反射伪影, 不用于注入
+        node = self._board_node(
+            board_landmarks=[{'name': 'G', 'x': 0.0, 'y': 3.0}],
+            board_min_boards=1)
+        node.pose_cb(self.module.PoseStamped(0.0, 0.0, 0.0, t=10.0))
+        node.scan_cb(self._make_scan_blobs([(0.0, 3.0)]))
+        self.assertEqual([], self._board_fixes())
+
+    def test_board_fix_rejects_high_residual_geometry(self):
+        # 两块贴纸间距被急转/畸变压缩 (2.8m vs 已知 4m): 解算 rms 超限
+        node = self._board_node(board_max_rms=0.25)
+        node.pose_cb(self.module.PoseStamped(8.0, 2.0, 0.0, t=10.0))
+        node.scan_cb(self._make_scan_blobs([(2.0, -1.4), (2.0, 1.4)]))
+        self.assertEqual([], self._board_fixes())
+
 
 if __name__ == '__main__':
     unittest.main()

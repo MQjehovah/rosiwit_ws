@@ -29,9 +29,9 @@ from sensor_msgs.msg import LaserScan, PointCloud2
 from std_msgs.msg import String
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from reflector_pairs import (ObservationLog, PairDetector, PairMatcher,
-                             cluster_centroids, make_observation, pair_to_body,
-                             scan_to_xyz)
+from reflector_pairs import (BoardMatcher, ObservationLog, PairDetector,
+                             PairMatcher, cluster_centroids, make_observation,
+                             pair_to_body, rotate, scan_to_xyz)
 
 
 def rpy_to_R(roll, pitch, yaw):
@@ -142,6 +142,31 @@ class ReflectorObserveNode(object):
                                    max_correction_deg=float(p.get('max_correction_deg', 20.0)),
                                    sigma_xy=self.sigma_xy,
                                    sigma_yaw_min=float(p.get('sigma_yaw_min', 0.02)))
+        # 新贴反光贴的单块/多块板地标关联 (不依赖间距编码).
+        board_landmarks = p.get('board_landmarks', []) or []
+        self.use_boards = as_bool(p.get('use_boards', bool(board_landmarks)))
+        self.board_min_range = float(p.get('board_min_range', 1.2))
+        self.board_max_range = float(p.get('board_max_range', 25.0))
+        # 2D 镜面正反射: 光束垂直于光面时高强簇落在正横方向 (激光系 x≈0),
+        # 随车移动像"滑动反光贴" (回放中近墙 body x≈0.5、远墙同); 真贴纸不会长期停在正横.
+        self.board_min_abs_x = float(p.get('board_min_abs_x', 0.30))
+        # 单板只能靠当前航向做平移修正; 当前航向有偏差时远墙反光贴会把沿廊位置
+        # 拉偏 (回放实测单板修正 -0.33m, 多板强解算 ~0.0m). 默认要求 >=2 块联立.
+        self.board_min_boards = int(p.get('board_min_boards', 1))
+        # 多板联立解算残差上限: 车辆急转/扫描畸变时板对间距会短暂变形 (回放 623s 残差 0.6m),
+        # 这类帧直接丢弃, 不用错误几何去拉位姿.
+        self.board_max_rms = float(p.get('board_max_rms', 0.0))
+        self.board_matcher = None
+        if self.use_boards and board_landmarks:
+            self.board_matcher = BoardMatcher(
+                board_landmarks,
+                assoc_gate=float(p.get('board_assoc_gate', 3.0)),
+                max_correction=float(p.get('board_max_correction', 3.0)),
+                max_correction_deg=float(p.get('board_max_correction_deg', 10.0)),
+                sigma_xy=float(p.get('board_sigma_xy', 0.08)),
+                sigma_yaw_min=float(p.get('sigma_yaw_min', 0.02)))
+        # 离雷达太近的高强簇是车体自反射 (回放实测 3D pair ~0.5m, 2D ~0.55m), 不是墙面反光贴.
+        self.min_pair_range = float(p.get('min_pair_range', 0.8))
 
         # ---- 观测账本 ----
         self.session = str(p.get('session', ''))
@@ -151,6 +176,8 @@ class ReflectorObserveNode(object):
 
         # ---- 输出 ----
         self.publish_absolute = as_bool(p.get('publish_absolute', False))
+        # 旧板对(间距编码)注入在 14004361 上仍不稳定, 可单独停用, 让 board_landmarks 接管.
+        self.publish_pair_fixes = as_bool(p.get('publish_pair_fixes', True))
         self.absolute_topic = p.get('absolute_topic', '/absolute_pose_reflector_pair')
         self.pub_obs = rospy.Publisher(p.get('observation_topic',
                                              '/reflector_observations'),
@@ -225,6 +252,8 @@ class ReflectorObserveNode(object):
             xyz, it, intensity_min=intensity_min, min_range=min_range,
             link_dist=link_dist, min_pts=min_pts, max_pts=max_pts,
             max_extent=max_extent)
+        if source == '2d' and self.board_matcher is not None:
+            self._process_board_fix(clusters, R_lb, t_lb, t, stamp)
         if len(clusters) < 2:
             return
         pairs = detector.detect(clusters)
@@ -232,6 +261,10 @@ class ReflectorObserveNode(object):
             return
 
         body = [pair_to_body(pr, R_lb, t_lb) for pr in pairs]
+        body = [pb for pb in body
+                if math.hypot(pb['x'], pb['y']) >= self.min_pair_range]
+        if not body:
+            return
 
         # 2D 反光贴: 用已知四端点地标做位置一致性门控, 过滤掉随车移动的
         # 墙面/护栏镜面高反光带误配对. 需要较新的定位位姿.
@@ -269,7 +302,9 @@ class ReflectorObserveNode(object):
             self.pub_obs.publish(String(data=json.dumps(obs, ensure_ascii=False,
                                                         sort_keys=True)))
 
-        if not self.publish_absolute or self.pub_abs is None or self.pose is None:
+        if not self.publish_absolute or not self.publish_pair_fixes:
+            return
+        if self.pub_abs is None or self.pose is None:
             return
         if source not in self.absolute_sources:
             return
@@ -280,6 +315,38 @@ class ReflectorObserveNode(object):
         if fix is None:
             return
         self.publish_fix(fix, stamp, source=source)
+
+    def _process_board_fix(self, clusters, R_lb, t_lb, t, stamp):
+        """2D 高强窄簇 -> map 系反光贴地标就近关联 -> 绝对位姿修正."""
+        if not clusters:
+            return
+        if self.pose is None or t - self.pose[3] > self.pose_timeout:
+            rospy.loginfo_throttle(
+                30.0, '[reflector_pair] board fix skipped: pose stale/unavailable')
+            return
+        body_pts = []
+        for (cx, cy, cz, cn) in clusters:
+            rng = math.hypot(cx, cy)
+            if rng < self.board_min_range or rng > self.board_max_range:
+                continue
+            if abs(cx) < self.board_min_abs_x:
+                continue
+            b = rotate(R_lb, (cx, cy, cz))
+            body_pts.append(dict(x=b[0] + t_lb[0], y=b[1] + t_lb[1],
+                                 z=b[2] + t_lb[2]))
+        if not body_pts:
+            return
+        fix = self.board_matcher.match(body_pts, self.pose[:3])
+        if fix is None:
+            return
+        if fix['n_boards'] < self.board_min_boards:
+            return
+        if self.board_max_rms > 0.0 and fix['rms'] > self.board_max_rms:
+            rospy.loginfo_throttle(
+                10.0, '[reflector_pair] board fix rejected: rms=%.2f > %.2f',
+                fix['rms'], self.board_max_rms)
+            return
+        self.publish_fix(fix, stamp, source='board')
 
     def cloud_cb(self, msg):
         t = msg.header.stamp.to_sec()

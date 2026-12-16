@@ -76,9 +76,12 @@ observation_topic: /reflector_observations
 observation_min_interval: 0.2
 session: ''
 
-# 2026-12-16: 新地图端点更新后反光贴地标需重新标定, 暂时关闭反光贴绝对位姿注入,
-# 节点继续运行并发布 /reflector_observations 供重新标定/诊断; 2D AMCL 保持开启.
-publish_absolute: false
+# 2026-12-17: 2D 反光贴单板/多板地标关联注入 (替代不稳定的 4 对间距编码).
+# 新贴纸在 14004361 录包上按同帧多贴纸相对几何 + 地图墙面/岛端标定,
+# 8 个地标覆盖走廊 s≈50..120m (U=(-0.8475,-0.5308), V=(0.5308,-0.8475), P0=(-55,-84)).
+# 仅发布可信 /absolute_pose; 旧 pair 仍可观测但默认不注入 (publish_pair_fixes=false).
+publish_absolute: true
+publish_pair_fixes: false
 absolute_sources: "2d"
 single_pair_yaw_sigma: 0.25
 absolute_topic: /absolute_pose
@@ -89,3 +92,27 @@ max_match_range: 25.0
 max_correction: 15.0
 max_correction_deg: 10.0
 pose_timeout: 1.0
+
+# ---- 单板/多板地标关联 (不依赖间距编码) ----
+use_boards: true
+board_landmarks:
+  - {name: N2, x: -99.404, y: -107.150}
+  - {name: F2, x: -98.529, y: -123.581}
+  - {name: N4, x: -111.430, y: -114.682}
+  - {name: A2, x: -109.097, y: -130.200}
+  - {name: B1, x: -139.931, y: -132.533}
+  - {name: F5, x: -139.082, y: -148.980}
+  - {name: N6, x: -152.000, y: -140.091}
+  - {name: B2, x: -151.116, y: -156.517}
+board_min_range: 1.2
+board_max_range: 25.0
+board_assoc_gate: 3.0
+board_max_correction: 3.0
+board_max_correction_deg: 8.0
+board_sigma_xy: 0.08
+# 2D 镜面正反射 (激光系 x≈0, 随车滑动) 不是真贴纸: 过滤正横方向簇.
+board_min_abs_x: 0.30
+# 单板修正受当前航向偏差影响 (回放 10° 量级可造成 0.3m 沿廊偏置), 要求 >=2 块联立.
+board_min_boards: 2
+# 急转/扫描畸变时板几何残差过大, 丢弃该帧.
+board_max_rms: 0.25

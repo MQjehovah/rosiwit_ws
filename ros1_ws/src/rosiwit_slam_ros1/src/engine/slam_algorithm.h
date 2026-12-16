@@ -268,7 +268,10 @@ public:
     void discardPendingInput();
     void onVoMsg(const nav_msgs::Odometry::ConstPtr& msg) { voCB(msg); }
     void onAbsoluteMsg(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg)
-    { absoluteCB(msg); }
+    { absoluteCB(msg, true); }
+    /// 不可信绝对观测 (2D AMCL 直接注入): 普通区域被门控忽略, 只在走廊弱轴/电梯模式生效.
+    void onAbsoluteUntrustedMsg(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg)
+    { absoluteCB(msg, false); }
 
     /// 把任务投到注入的执行器 (lane 由使用方声明, 例如 "disk_read").
     /// 返回 false = 被拒绝 (池满/已关停/无执行器)。
@@ -353,7 +356,7 @@ private:
     void applySelfFilter(rosiwit_slam::CloudType::Ptr& cloud);
 
     void voCB(const nav_msgs::Odometry::ConstPtr& msg);
-    void absoluteCB(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg);
+    void absoluteCB(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg, bool trusted);
     void onOutput(const rosiwit_slam::SlamOutput& out);
     /// 真正的帧处理 (只在跟踪线程 frontendLoop 上跑; **调用方已持 core_mu_**)
     void processImuLocked(const sensor_msgs::Imu::ConstPtr& msg);

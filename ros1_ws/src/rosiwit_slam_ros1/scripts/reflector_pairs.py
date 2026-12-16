@@ -489,3 +489,87 @@ class PairMatcher(object):
                     sigma_xy=self.sigma_xy / math.sqrt(n),
                     sigma_yaw=max(self.sigma_yaw_min, sig_yaw),
                     names=names, seps=seps)
+
+
+class BoardMatcher(object):
+    """单块/多块反光贴按地图位置关联 -> 绝对位姿修正 (不依赖板对间距编码)。
+
+    现场新贴的反光贴可能只有单块能看清/间距编码不稳; 这里直接把 2D 高强
+    窄簇质心投到 map 系, 在 ``assoc_gate`` 内就近关联到已知反光贴地图点,
+    再按 2D 刚体 (>=2 块) 或平移 (1 块) 修正当前位姿. 每块地标至多匹配一次。
+    """
+
+    def __init__(self, known, assoc_gate=3.0, max_correction=3.0,
+                 max_correction_deg=10.0, sigma_xy=0.08, sigma_yaw_min=0.02):
+        self.known = []
+        for k in known:
+            self.known.append((str(k['name']), float(k['x']), float(k['y'])))
+        self.assoc_gate = float(assoc_gate)
+        self.max_correction = float(max_correction)
+        self.yaw_lim = math.radians(float(max_correction_deg))
+        self.sigma_xy = float(sigma_xy)
+        self.sigma_yaw_min = float(sigma_yaw_min)
+
+    def match(self, boards_body, pose):
+        """boards_body: [dict(x,y,...)] body 系板质心; pose: (x,y,yaw) map 系。
+
+        返回 None 或 dict(x, y, yaw, n_boards, n_pairs, rms, bearing,
+        sigma_xy, sigma_yaw, names)。
+        """
+        if not self.known or not boards_body:
+            return None
+        px, py, pyaw = float(pose[0]), float(pose[1]), float(pose[2])
+        c, s = math.cos(pyaw), math.sin(pyaw)
+        cands = []
+        for bi, b in enumerate(boards_body):
+            bx, by = float(b['x']), float(b['y'])
+            mx = c * bx - s * by + px
+            my = s * bx + c * by + py
+            for li, (name, kx, ky) in enumerate(self.known):
+                d = math.hypot(kx - mx, ky - my)
+                if d <= self.assoc_gate:
+                    cands.append((d, bi, li, mx, my))
+        if not cands:
+            return None
+        cands.sort()
+        used_b = set()
+        used_l = set()
+        known_pts, det_pts, names = [], [], []
+        for d, bi, li, mx, my in cands:
+            if bi in used_b or li in used_l:
+                continue
+            used_b.add(bi)
+            used_l.add(li)
+            name, kx, ky = self.known[li]
+            known_pts.append((kx, ky))
+            det_pts.append((mx, my))
+            names.append(name)
+        n = len(known_pts)
+        if n == 0:
+            return None
+        if n >= 2:
+            yaw_c, rx, ry, rms = solve_2d(known_pts, det_pts)
+            sig_yaw = self.sigma_yaw_min / math.sqrt(n)
+        else:
+            yaw_c = 0.0
+            rx = known_pts[0][0] - det_pts[0][0]
+            ry = known_pts[0][1] - det_pts[0][1]
+            rms = math.hypot(rx, ry)
+            sig_yaw = math.pi * 0.5   # 单块不给航向信息
+        if abs(yaw_c) > self.yaw_lim:
+            return None
+        cc, ss = math.cos(yaw_c), math.sin(yaw_c)
+        est_x = cc * px - ss * py + rx
+        est_y = ss * px + cc * py + ry
+        if math.hypot(est_x - px, est_y - py) > self.max_correction:
+            return None
+        kx = sum(p[0] for p in known_pts) / float(n)
+        ky = sum(p[1] for p in known_pts) / float(n)
+        bearing = 0.0
+        if math.hypot(kx - est_x, ky - est_y) > 1e-3:
+            bearing = math.atan2(ky - est_y, kx - est_x)
+        return dict(x=est_x, y=est_y, yaw=pyaw + yaw_c,
+                    n_boards=n, n_pairs=n, rms=rms, bearing=bearing,
+                    sigma_xy=self.sigma_xy / math.sqrt(n),
+                    sigma_yaw=max(self.sigma_yaw_min, sig_yaw),
+                    names=names)

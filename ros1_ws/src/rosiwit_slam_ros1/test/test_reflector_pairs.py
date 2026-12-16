@@ -14,8 +14,8 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 '..', 'scripts'))
-from reflector_pairs import (ObservationLog, PairDetector, PairMatcher,
-                             canonical_axis, cluster_centroids,
+from reflector_pairs import (BoardMatcher, ObservationLog, PairDetector,
+                             PairMatcher, canonical_axis, cluster_centroids,
                              make_observation, pair_to_body, read_jsonl,
                              scan_to_xyz, solve_2d, wrap_pi)
 
@@ -147,6 +147,70 @@ class PairDetectorTest(unittest.TestCase):
         self.assertAlmostEqual(0.25, p['center'][1], places=6)
         self.assertAlmostEqual(0.0, p['axis'][0], places=6)
         self.assertAlmostEqual(1.0, p['axis'][1], places=6)
+
+
+class BoardMatcherTest(unittest.TestCase):
+    """单块反光贴按墙面地图位置关联 -> 沿廊位姿修正 (不依赖间距编码)。"""
+
+    def _body_board(self, lx, ly, pose):
+        c, s = math.cos(pose[2]), math.sin(pose[2])
+        dx, dy = lx - pose[0], ly - pose[1]
+        return dict(name='', x=c * dx + s * dy, y=-s * dx + c * dy, z=0.0)
+
+    def test_single_board_corrects_translation_only(self):
+        known = [dict(name='N1', x=10.0, y=0.0)]
+        mb = BoardMatcher(known, assoc_gate=3.0, max_correction=3.0,
+                          sigma_xy=0.08)
+        true_pose = (0.0, 0.0, 0.0)
+        wrong_pose = (0.6, 0.0, 0.0)       # 当前沿廊偏 0.6m
+        bodies = [self._body_board(10.0, 0.0, true_pose)]
+        fix = mb.match(bodies, wrong_pose)
+        self.assertIsNotNone(fix)
+        self.assertEqual(1, fix['n_boards'])
+        self.assertAlmostEqual(0.0, fix['x'], places=6)
+        self.assertAlmostEqual(0.0, fix['y'], places=6)
+        self.assertAlmostEqual(0.0, fix['yaw'], places=6)
+        self.assertGreater(fix['sigma_yaw'], 1.0)   # 单板不能可靠定航向
+
+    def test_two_boards_correct_translation_and_yaw(self):
+        known = [dict(name='N1', x=10.0, y=0.0),
+                 dict(name='N2', x=20.0, y=5.0)]
+        mb = BoardMatcher(known, assoc_gate=3.0, max_correction=3.0,
+                          sigma_xy=0.08)
+        true_pose = (1.0, 2.0, 0.1)
+        wrong_pose = (1.6, 2.0, 0.1 + math.radians(2.0))
+        bodies = [self._body_board(k['x'], k['y'], true_pose) for k in known]
+        fix = mb.match(bodies, wrong_pose)
+        self.assertIsNotNone(fix)
+        self.assertEqual(2, fix['n_boards'])
+        self.assertAlmostEqual(true_pose[0], fix['x'], places=5)
+        self.assertAlmostEqual(true_pose[1], fix['y'], places=5)
+        self.assertAlmostEqual(true_pose[2], fix['yaw'], places=5)
+
+    def test_rejects_boards_far_from_map_landmarks(self):
+        mb = BoardMatcher([dict(name='N1', x=10.0, y=0.0)],
+                          assoc_gate=3.0, max_correction=3.0)
+        bodies = [self._body_board(30.0, 0.0, (0.0, 0.0, 0.0))]
+        self.assertIsNone(mb.match(bodies, (0.0, 0.0, 0.0)))
+
+    def test_rejects_excessive_pose_correction(self):
+        mb = BoardMatcher([dict(name='N1', x=10.0, y=0.0)],
+                          assoc_gate=3.0, max_correction=1.0)
+        # 观测到的板离地标 2.5m (在 assoc_gate 内), 但修正量超过 max_correction
+        bodies = [dict(name='', x=12.5, y=0.0, z=0.0)]
+        self.assertIsNone(mb.match(bodies, (0.0, 0.0, 0.0)))
+
+    def test_associates_nearest_and_uses_each_landmark_once(self):
+        known = [dict(name='N1', x=10.0, y=0.0),
+                 dict(name='N2', x=12.0, y=0.0)]
+        mb = BoardMatcher(known, assoc_gate=3.0, max_correction=3.0)
+        # 两个观测都靠近 N1/N2; 最近分配应一对一, 而不是都配到 N1
+        bodies = [self._body_board(10.1, 0.0, (0.0, 0.0, 0.0)),
+                  self._body_board(12.2, 0.0, (0.0, 0.0, 0.0))]
+        fix = mb.match(bodies, (0.0, 0.0, 0.0))
+        self.assertIsNotNone(fix)
+        self.assertEqual(2, fix['n_boards'])
+        self.assertEqual(['N1', 'N2'], sorted(fix['names']))
 
 
 class AxisTest(unittest.TestCase):

@@ -38,14 +38,17 @@ inline double consensusTranslationInnovation(double dx, double dy,
 // 规则:
 //   - 电梯 2D 主模式: 保持完整观测;
 //   - 3D 处于长走廊退化模式: 只允许沿 3D 弱轴的平移修正 (2D 不修横向/航向);
-//   - 其他普通区域: 忽略所有 2D 绝对观测 (即使协方差很小/强锚).
+//   - 其他普通区域: 2D 可忽略所有绝对观测 (即使协方差很小/强锚);
+//     可信来源 (反光贴地标) 普通区域非强锚只沿弱轴拉回, 强锚才完整观测.
 enum class AbsoluteGateMode { kIgnore, kWeakAxisOnly, kFull };
 
-inline AbsoluteGateMode absoluteObservationGate(bool /*abs_strong*/, bool elevator_mode,
-                                                bool corridor_weak_mode) {
+inline AbsoluteGateMode absoluteObservationGate(bool abs_strong, bool elevator_mode,
+                                                bool corridor_weak_mode,
+                                                bool trusted = false) {
     if (elevator_mode) return AbsoluteGateMode::kFull;
     if (corridor_weak_mode) return AbsoluteGateMode::kWeakAxisOnly;
-    return AbsoluteGateMode::kIgnore;
+    if (!trusted) return AbsoluteGateMode::kIgnore;
+    return abs_strong ? AbsoluteGateMode::kFull : AbsoluteGateMode::kWeakAxisOnly;
 }
 
 /// 把平移修正 (dx,dy) 投影到弱轴 (wx,wy) 上; 弱轴无效时输出 0 并返回 false.
