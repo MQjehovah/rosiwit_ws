@@ -35,6 +35,31 @@ TEST(LocalizationConsensus, HandlesInvalidOrZeroWeakDir) {
     EXPECT_NEAR(consensusTranslationInnovation(0.3, -0.4, 0.0, 0.0, false), 0.5, 1e-9);
 }
 
+TEST(AbsoluteCorridorGate, NonCorridorWeakAbsoluteIsIgnored) {
+    // 普通区域: 非强锚的 2D 绝对观测必须忽略 (防止拉偏 3D 进入禁行区/虚拟墙)
+    EXPECT_EQ(absoluteObservationGate(false, false, false), AbsoluteGateMode::kIgnore);
+    // 长走廊退化模式: 只允许沿弱轴的平移分量
+    EXPECT_EQ(absoluteObservationGate(false, false, true), AbsoluteGateMode::kWeakAxisOnly);
+    // 绝对强锚或电梯 2D 主模式保持原有完整行为
+    EXPECT_EQ(absoluteObservationGate(true, false, false), AbsoluteGateMode::kFull);
+    EXPECT_EQ(absoluteObservationGate(false, true, false), AbsoluteGateMode::kFull);
+}
+
+TEST(AbsoluteCorridorGate, ProjectsDeltaOntoCorridorWeakAxis) {
+    double ox = 0.0, oy = 0.0;
+    const double wx = -0.84752158, wy = -0.53076093;
+    // 沿弱轴 0.8m + 横向 0.6m -> 只保留沿弱轴 0.8m
+    const double dx = wx * 0.8 + (-wy) * 0.6;
+    const double dy = wy * 0.8 + (wx) * 0.6;
+    ASSERT_TRUE(projectTranslationOntoAxis(dx, dy, wx, wy, ox, oy));
+    EXPECT_NEAR(ox, wx * 0.8, 1e-6);
+    EXPECT_NEAR(oy, wy * 0.8, 1e-6);
+    // 弱轴无效 -> 不采纳任何平移
+    EXPECT_FALSE(projectTranslationOntoAxis(1.0, 2.0, 0.0, 0.0, ox, oy));
+    EXPECT_NEAR(ox, 0.0, 1e-9);
+    EXPECT_NEAR(oy, 0.0, 1e-9);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

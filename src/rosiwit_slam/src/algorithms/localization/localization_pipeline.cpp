@@ -4878,55 +4878,87 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             if (axis.allFinite()) dyaw = aa.angle() * axis.dot(up_abs);
         }
         const double dyaw_deg = std::fabs(dyaw) * 57.2957795;
-        if (dyaw_deg <= m_abs_cfg.max_yaw_deg) {
-            // 绝对强锚 (2026-12-05): 这个观测通过了航向门限、确实被本帧消费; 若平面内所有平移
-            // 方向 (地图系 x-y 协方差的最大特征值) 和航向的 sigma 都足够小, 本帧位姿就是由它
-            // 支撑的 —— 状态机据此把它算作强证据, 不再看 3D 匹配的得分 (见 localization_health.h).
-            {
-                const double a = C2(0, 0), b = C2(0, 1), c = C2(1, 1);
-                const double lam_max = 0.5 * (a + c) +
-                                       std::sqrt(std::max(0.0, 0.25 * (a - c) * (a - c) + b * b));
-                m_abs_strong = absoluteIsStrongAnchor(std::sqrt(std::max(0.0, lam_max)), yaw_sigma,
-                                                      m_abs_cfg.strong_sigma, m_abs_cfg.strong_yaw_sigma);
-            }
-            if (d2.norm() > m_abs_cfg.reset_trans) {
-                // 大修正: 完整重锚, 避免"这一帧混合、下一帧被先验拉回"。只采纳被观测的量
-                // (平面位置 + 航向); z / roll / pitch 沿用当前位姿.
-                PoseStamped np = out_pose;
-                np.time = f.end_time;
-                np.trans.head<2>() = m_abs_pose.trans.head<2>();
-                np.rot = out_pose.rot * Eigen::AngleAxisd(dyaw, up_abs).toRotationMatrix();
-                adoptPoseRelock(np, "absolute");
-                out_pose = m_pose;
-            } else if (accepted && m_fusion && m_fusion->name() != "direct") {
-                // eskf 且本帧匹配被接收 (2026-12-05 长走廊反光贴): 交给估计器做一次观测更新, 不在这里
-                // 混进 out_pose. 下面的融合更新把 out_pose 当作扫描匹配结果 (带的是匹配的协方差) ——
-                // 走廊里匹配沿廊增益为 0, 混进去的沿廊修正就被当成"不可观"丢掉 (reset_trans 以下的
-                // 沿廊偏差修不掉). 按时间先后: 绝对观测 (采样时刻) 先于扫描匹配 (帧末) 处理,
-                // 估计器才能回退到采样时刻 (见 EkfPoseFusion::onAbsolute).
-                std::lock_guard<std::mutex> fk(m_fusion_mu);
-                m_fusion->onAbsolute(m_abs_pose, m_abs_cov);
-            } else {
-                out_pose.trans.head<2>() += d2;
-                if (yaw_sigma <= m_abs_cfg.yaw_sigma_max) {
-                    // 只转航向 (绕重力轴), 不做 3D slerp: 那会把没被观测的 roll/pitch 也拉向观测值.
-                    out_pose.rot = (Eigen::Quaterniond(out_pose.rot) *
-                                    Eigen::Quaterniond(Eigen::AngleAxisd(m_abs_cfg.alpha * dyaw, up_abs)))
-                                       .normalized()
-                                       .toRotationMatrix();
+        // 2D 绝对观测参与 3D 的门控 (2026-12-17 实车: 普通区域被 2D 沿廊偏移解拉进禁行区/虚拟墙):
+        //   - 强锚 / 电梯 2D 主模式: 保持完整观测;
+        //   - 3D 长走廊退化模式: 只允许沿 3D 弱轴的平移修正, 不修横向/航向;
+        //   - 普通区域: 忽略非强锚 2D 绝对观测, 3D 不再被 2D 拉偏.
+        const double a_c2 = C2(0, 0), b_c2 = C2(0, 1), c_c2 = C2(1, 1);
+        const double lam_max_c2 = 0.5 * (a_c2 + c_c2) +
+                                  std::sqrt(std::max(0.0, 0.25 * (a_c2 - c_c2) * (a_c2 - c_c2) + b_c2 * b_c2));
+        const bool abs_strong = absoluteIsStrongAnchor(std::sqrt(std::max(0.0, lam_max_c2)), yaw_sigma,
+                                                       m_abs_cfg.strong_sigma, m_abs_cfg.strong_yaw_sigma);
+        const bool elevator_mode = m_elevator_active.load() || m_elevator_lock.load();
+        const bool corridor_weak_mode = (m_corridor_out.state != CorridorState::Normal);
+        const AbsoluteGateMode abs_gate = absoluteObservationGate(abs_strong, elevator_mode, corridor_weak_mode);
+        if (abs_gate != AbsoluteGateMode::kIgnore && dyaw_deg <= m_abs_cfg.max_yaw_deg) {
+            const bool weak_only = (abs_gate == AbsoluteGateMode::kWeakAxisOnly);
+            bool apply_abs = true;
+            Eigen::Vector2d d2_use = d2;
+            Eigen::Matrix<double, 6, 6> abs_cov_use = m_abs_cov;
+            if (weak_only) {
+                // 只保留沿 3D 弱轴的分量; 2D 沿弱轴不确定度超限则整帧忽略; 垂直方向/航向给巨大方差,
+                // 让 ESKF 与 direct 两条路径都只沿弱轴更新.
+                const double wx = m_last_match.trans_weak_dir.x();
+                const double wy = m_last_match.trans_weak_dir.y();
+                double pdx = 0.0, pdy = 0.0;
+                const bool valid_axis = projectTranslationOntoAxis(d2.x(), d2.y(), wx, wy, pdx, pdy);
+                const double wn = std::hypot(wx, wy);
+                if (valid_axis && wn > 1e-6) {
+                    const double ux = wx / wn, uy = wy / wn;
+                    const double var_w = std::max(0.0, ux * ux * C2(0, 0) + 2.0 * ux * uy * C2(0, 1) +
+                                                        uy * uy * C2(1, 1));
+                    const double sig_w = std::sqrt(var_w);
+                    if (!(sig_w <= m_abs_cfg.sigma_max)) {
+                        apply_abs = false;   // 2D 沿弱轴自己都没把握, 不参与
+                    } else {
+                        d2_use << pdx, pdy;
+                        const double BIG = 1e6;
+                        abs_cov_use.block<2, 2>(3, 3) <<
+                            var_w * ux * ux + BIG * uy * uy, (var_w - BIG) * ux * uy,
+                            (var_w - BIG) * ux * uy, var_w * uy * uy + BIG * ux * ux;
+                        abs_cov_use.block<3, 3>(0, 3).setZero();
+                        abs_cov_use.block<3, 3>(3, 0).setZero();
+                        abs_cov_use.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity() * BIG;
+                    }
+                } else {
+                    apply_abs = false;       // 没有有效弱轴 -> 不采纳 2D
                 }
-                // 本帧 3D 匹配没被接收时, 下面的融合/先验锚定 (if (accepted)) 不会执行, 先验的
-                // 位置锚点留在旧处 -> 下一帧 guess 又从旧锚点出发, 这次修正等于白做 (实测: 输出
-                // 永远停在离绝对观测一半距离处). 与被接收帧同样把先验锚定到输出位姿 (onAnchor:
-                // 重锚 + 速度观测照常, 不学陀螺零偏 —— 绝对锚的航向可观性弱于 3D 匹配).
-                if (!accepted) {
-                    std::lock_guard<std::mutex> prior_lk(m_prior_mu);
-                    if (m_prior) m_prior->onAnchor(out_pose);   // 重锚 + 速度观测, 不学陀螺零偏
+            }
+            if (apply_abs) {
+                m_abs_strong = abs_strong;
+                if (d2_use.norm() > m_abs_cfg.reset_trans) {
+                    // 大修正: 重锚; weak_only 时只沿弱轴平移, 不覆盖横向/航向.
+                    PoseStamped np = out_pose;
+                    np.time = f.end_time;
+                    if (weak_only) {
+                        np.trans.head<2>() = out_pose.trans.head<2>() + d2_use;
+                    } else {
+                        np.trans.head<2>() = m_abs_pose.trans.head<2>();
+                        np.rot = out_pose.rot * Eigen::AngleAxisd(dyaw, up_abs).toRotationMatrix();
+                    }
+                    adoptPoseRelock(np, "absolute");
+                    out_pose = m_pose;
+                } else if (accepted && m_fusion && m_fusion->name() != "direct") {
+                    std::lock_guard<std::mutex> fk(m_fusion_mu);
+                    m_fusion->onAbsolute(m_abs_pose, abs_cov_use);
+                } else {
+                    out_pose.trans.head<2>() += d2_use;
+                    if (!weak_only && yaw_sigma <= m_abs_cfg.yaw_sigma_max) {
+                        out_pose.rot = (Eigen::Quaterniond(out_pose.rot) *
+                                        Eigen::Quaterniond(Eigen::AngleAxisd(m_abs_cfg.alpha * dyaw, up_abs)))
+                                           .normalized()
+                                           .toRotationMatrix();
+                    }
+                    if (!accepted) {
+                        std::lock_guard<std::mutex> prior_lk(m_prior_mu);
+                        if (m_prior) m_prior->onAnchor(out_pose);
+                    }
                 }
             }
         }
         m_has_abs = false;    // 一次性消费
-        resetCorridorState(); // 绝对锚: 走廊状态/累计量/重锁节流全部清零
+        // 长走廊弱轴跟踪中不要因为 2D 小修正反复清走廊状态; 忽略的观测也不清.
+        if (abs_gate == AbsoluteGateMode::kFull) resetCorridorState();
     }
     // ★YawTransProbe (2026-11-26 现场): 静止时 yaw 自转的链路定位 —— 分辨
     //   "匹配解在转" 还是 "后处理把输出拉走"。 1.5Hz, 仅 LocProbe。

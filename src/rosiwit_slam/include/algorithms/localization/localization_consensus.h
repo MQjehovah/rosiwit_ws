@@ -26,4 +26,36 @@ inline double consensusTranslationInnovation(double dx, double dy,
     return std::hypot(dx - along * wx, dy - along * wy);
 }
 
+// ==================== 2D 绝对观测参与 3D 的走廊门控 ====================
+//
+// 实车 14004361 (2026-12-17): 普通区域里 AMCL 仍以 1Hz 注入；其协方差一个方向紧、另一个方向松，
+// 原 normal_feed 只看"至少一个方向紧"就放行，加上核心 absolute.sigma_max=1.0，松方向也被采纳，
+// 持续把 3D 位姿沿走廊拉到 AMCL 的偏移解 (进入禁行区/虚拟墙, 导航无法规划).
+// 规则:
+//   - 绝对强锚 (各方向 sigma 都很小) / 电梯 2D 主模式: 保持完整观测;
+//   - 3D 处于长走廊退化模式: 只允许沿 3D 弱轴的平移修正 (2D 不修横向/航向);
+//   - 其他普通区域: 忽略非强锚的 2D 绝对观测.
+enum class AbsoluteGateMode { kIgnore, kWeakAxisOnly, kFull };
+
+inline AbsoluteGateMode absoluteObservationGate(bool abs_strong, bool elevator_mode,
+                                                bool corridor_weak_mode) {
+    if (abs_strong || elevator_mode) return AbsoluteGateMode::kFull;
+    if (corridor_weak_mode) return AbsoluteGateMode::kWeakAxisOnly;
+    return AbsoluteGateMode::kIgnore;
+}
+
+/// 把平移修正 (dx,dy) 投影到弱轴 (wx,wy) 上; 弱轴无效时输出 0 并返回 false.
+inline bool projectTranslationOntoAxis(double dx, double dy, double wx, double wy,
+                                       double& ox, double& oy) {
+    ox = 0.0;
+    oy = 0.0;
+    const double n = std::hypot(wx, wy);
+    if (!(n > 1e-6)) return false;
+    const double ux = wx / n, uy = wy / n;
+    const double along = dx * ux + dy * uy;
+    ox = along * ux;
+    oy = along * uy;
+    return true;
+}
+
 }  // namespace rosiwit_slam
