@@ -245,11 +245,24 @@ void Ros1SlamInterface::amclStep() {
             amcl_.configure(amcl_cfg_);
             amcl_cfg_loaded_ = true;
         }
-        // ROI 平移/首次加载统一走 setMap + 重新播种 (不依赖核心新增接口, 兼容现有 core 库).
+        // ROI 平移: 必须从 AMCL 自己的上一帧估计恢复粒子, 不能回落到核心位姿重新播种!
+        // 否则每隔 0.5*ROI(25m) 就把 3D 沿廊漂移复制进 2D AMCL, 长走廊里 2D 永远纠不了偏.
+        // 首次建图/换图才从核心位姿(或 switch_seed)播种.
+        const rosiwit_slam::AmclEstimate prev_est = amcl_.estimate();
+        const bool keep_est = recenter && amcl_seeded_ && prev_est.valid;
         amcl_.setMap(g);
-        amcl_seeded_ = false;
-        amcl_seed_need_ = true;
-        amcl_seed_wall_ = wall;
+        if (keep_est) {
+            amcl_.initPose(prev_est.x, prev_est.y, prev_est.yaw,
+                           std::max(prev_est.cov_xx, 0.01), prev_est.cov_xy,
+                           std::max(prev_est.cov_yy, 0.01), std::max(prev_est.cov_yaw, 1e-4));
+            amcl_seeded_ = true;
+            amcl_seed_need_ = false;
+            amcl_dev_streak_ = 0;
+        } else {
+            amcl_seeded_ = false;
+            amcl_seed_need_ = true;
+            amcl_seed_wall_ = wall;
+        }
         amcl_grid_msg_ = snap;
         amcl_roi_valid_ = true;
         amcl_roi_cropped_ = cropped;
@@ -420,7 +433,10 @@ void Ros1SlamInterface::amclStep() {
             const double disc = std::sqrt(std::max(0.0, (a - c) * (a - c) + 4.0 * b * b));
             const double lam_min = std::max(0.0, 0.5 * (tr - disc));
             const bool observable_dir = std::sqrt(lam_min) <= amcl_strong_sigma_;
-            if (yaw_sd > amcl_strong_yaw_sigma_ || !observable_dir) return;
+            // 正常行驶时粒子云 yaw sigma ~4~5deg; 核心 absolute.yaw_sigma_max 默认 0.10rad(5.7deg),
+            // 这里至少放到与核心同一口径, 否则 2D AMCL 在行驶中永远被门限挡在外面.
+            const double yaw_limit = std::max(amcl_strong_yaw_sigma_, 0.10);
+            if (yaw_sd > yaw_limit || !observable_dir) return;
             if (amcl_dev_streak_ < 2) return;
             if (wall - amcl_last_feed_wall_ < 1.0 / std::max(0.1, amcl_healthy_feed_hz_)) return;
         } else {
