@@ -27,6 +27,7 @@
 #include "algorithms/localization/corridor_relock.h"
 #include "algorithms/localization/elevator_2d_gate.h"   // localization.elevator.mode 解析 (纯函数)
 #include "algorithms/localization/localization_health.h"
+#include "algorithms/localization/localization_consensus.h"
 #include "algorithms/localization/dynamic/voxel_visibility_filter.h"
 #include "algorithms/localization/landmark/landmark_axis_tracker.h"
 #include "slam_core/i_map_store.h"
@@ -704,6 +705,8 @@ private:
     V3D m_corr_prev = V3D::Zero();
     bool m_corr_prev_valid = false;
     int m_consistent_cnt = 0;
+    // 3D 匹配平移多帧一致性 (防沿廊两个局部解单帧交替)
+    PlanarMatchConsensus m_match_consensus;
 };
 
 } // namespace rosiwit_slam

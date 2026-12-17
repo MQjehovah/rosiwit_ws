@@ -65,4 +65,91 @@ inline bool projectTranslationOntoAxis(double dx, double dy, double wx, double w
     return true;
 }
 
+// ==================== 3D 匹配平移多帧一致性 ====================
+//
+// 长走廊/对称结构里 3D 配准沿廊可能有两个局部解, 单帧交替切换 (A,B,A,B...).
+// 这里不加新门限/配置, 只用固定短窗口的时间一致性: 匹配残差 (match - guess)
+// 与已确认残差一致就跟随; 若突然跳到另一处, 作为候选观察, 连续 3 帧都落在同一
+// 候选附近才切换 (确认), 期间输出沿用已确认残差 + 当前 guess 运动预测 -> 不来回跳.
+class PlanarMatchConsensus {
+public:
+    static constexpr double kAgreeMeters = 0.50;   // 残差一致容差 (实现细节, 非配置门限)
+    static constexpr int    kConfirmFrames = 3;    // 新解连续确认帧数
+    static constexpr double kResetGapSec = 0.5;    // 断帧/重定位后重新起算
+
+    void reset() {
+        m_valid = false;
+        m_pending = false;
+        m_pending_count = 0;
+        m_has_time = false;
+    }
+
+    void force(double t, double gx, double gy, double cx, double cy) {
+        m_valid = true;
+        m_commit_x = cx - gx;
+        m_commit_y = cy - gy;
+        m_pending = false;
+        m_pending_count = 0;
+        m_last_t = t;
+        m_has_time = true;
+    }
+
+    void update(double t, double gx, double gy, double cx, double cy,
+                double& ox, double& oy) {
+        const double dx = cx - gx;
+        const double dy = cy - gy;
+        if (!m_valid || (m_has_time &&
+                         (t - m_last_t > kResetGapSec || t < m_last_t - kResetGapSec))) {
+            force(t, gx, gy, cx, cy);
+            ox = cx;
+            oy = cy;
+            return;
+        }
+        m_last_t = t;
+        m_has_time = true;
+        if (std::hypot(dx - m_commit_x, dy - m_commit_y) <= kAgreeMeters) {
+            m_commit_x = dx;
+            m_commit_y = dy;
+            m_pending = false;
+            m_pending_count = 0;
+            ox = cx;
+            oy = cy;
+            return;
+        }
+        if (m_pending && std::hypot(dx - m_pend_x, dy - m_pend_y) <= kAgreeMeters) {
+            ++m_pending_count;
+            m_pend_x = dx;
+            m_pend_y = dy;
+        } else {
+            m_pending = true;
+            m_pending_count = 1;
+            m_pend_x = dx;
+            m_pend_y = dy;
+        }
+        if (m_pending_count >= kConfirmFrames) {
+            m_commit_x = dx;
+            m_commit_y = dy;
+            m_pending = false;
+            m_pending_count = 0;
+            ox = cx;
+            oy = cy;
+            return;
+        }
+        // 候选未确认: 保持已确认残差, 随当前 guess 运动预测输出.
+        ox = gx + m_commit_x;
+        oy = gy + m_commit_y;
+    }
+
+private:
+    bool m_valid = false;
+    double m_commit_x = 0.0;
+    double m_commit_y = 0.0;
+    bool m_pending = false;
+    int m_pending_count = 0;
+    double m_pend_x = 0.0;
+    double m_pend_y = 0.0;
+    double m_last_t = 0.0;
+    bool m_has_time = false;
+};
+
 }  // namespace rosiwit_slam

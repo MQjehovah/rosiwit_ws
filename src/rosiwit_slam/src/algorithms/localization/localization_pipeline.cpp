@@ -3359,11 +3359,13 @@ void LocalizationPipeline::resetCorridorState() {
     m_corridor_out = CorridorOutput{};
     m_last_corridor_submit_t = -1.0e9;
     m_last_corridor_submit_travel = 0.0;
+    m_match_consensus.reset();
 }
 
 void LocalizationPipeline::adoptPoseRelock(const PoseStamped& pose, const char* tag) {
     // 重锚公共路径 (走廊沿轴重锁 / 大绝对修正): 位姿与它依赖的所有状态一起换掉。
     m_out_lim_bypass = true;
+    m_match_consensus.reset();
     m_pose = pose;
     m_last_accepted = pose;
     m_have_last_accepted = true;
@@ -4576,6 +4578,18 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         // (localization_accept.h). 融合层把它当零新息的观测: 位姿不动, 协方差按可观测方向收缩.
         bool keep_prior = false;
         accepted = ok && acceptMatch(res, scan, guess, &reject_reason, &keep_prior);
+        if (accepted && !keep_prior && res.converged &&
+            m_corridor_out.state != CorridorState::Normal) {
+            // 走廊退化态里 3D 匹配沿廊可能有两个局部解单帧交替, 用固定短窗口一致性压住:
+            // 未确认的另一解保持上一确认残差 + guess 运动预测, 连续 3 帧一致才切换.
+            double ox = 0.0, oy = 0.0;
+            m_match_consensus.update(f.end_time, guess.trans.x(), guess.trans.y(),
+                                     res.pose.trans.x(), res.pose.trans.y(), ox, oy);
+            res.pose.trans.x() = ox;
+            res.pose.trans.y() = oy;
+        } else if (accepted && !keep_prior) {
+            m_match_consensus.reset();   // Normal 区保持原行为, 进走廊后重新起算
+        }
         out_pose = (accepted && !keep_prior) ? res.pose : guess;
 
         // ---- 冻结逃逸 (2026-11-25) ----
@@ -4617,6 +4631,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 const double jump = (res.pose.trans - guess.trans).norm();
                 accepted = true;
                 out_pose = res.pose;
+                m_match_consensus.force(f.end_time, guess.trans.x(), guess.trans.y(),
+                                        res.pose.trans.x(), res.pose.trans.y());
                 reject_reason = "escape";
                 m_escape_last_fire_t = f.end_time;
                 m_escape_cnt = 0;

@@ -66,6 +66,49 @@ TEST(AbsoluteCorridorGate, ProjectsDeltaOntoCorridorWeakAxis) {
     EXPECT_NEAR(oy, 0.0, 1e-9);
 }
 
+TEST(MatchConsensus, AlternatingTwoSolutionsDoesNotOscillate) {
+    PlanarMatchConsensus c;
+    double ox = 0.0, oy = 0.0;
+    // 两个沿廊竞争解 A/B 交替出现; guess 在原点.
+    c.update(0.0, 0.0, 0.0, 1.0, 0.0, ox, oy);
+    EXPECT_NEAR(ox, 1.0, 1e-9);
+    for (int i = 1; i <= 10; ++i) {
+        const double cx = (i % 2 == 1) ? -0.8 : 1.0;
+        c.update(i * 0.1, 0.0, 0.0, cx, 0.0, ox, oy);
+        EXPECT_NEAR(ox, 1.0, 1e-9) << "单帧/交替的另一解不能拉动输出";
+    }
+}
+
+TEST(MatchConsensus, ConfirmedNewSolutionSwitchesAfterWindow) {
+    PlanarMatchConsensus c;
+    double ox = 0.0, oy = 0.0;
+    c.update(0.0, 0.0, 0.0, 1.0, 0.0, ox, oy);     // 确认解 A=1.0
+    c.update(0.1, 0.0, 0.0, -0.8, 0.0, ox, oy);    // 候选1 -> 保持 A
+    EXPECT_NEAR(ox, 1.0, 1e-9);
+    c.update(0.2, 0.0, 0.0, -0.8, 0.0, ox, oy);    // 候选2 -> 保持 A
+    EXPECT_NEAR(ox, 1.0, 1e-9);
+    c.update(0.3, 0.0, 0.0, -0.8, 0.0, ox, oy);    // 候选3 -> 确认切换
+    EXPECT_NEAR(ox, -0.8, 1e-9);
+}
+
+TEST(MatchConsensus, FollowsGuessMotionAndSlowDrift) {
+    PlanarMatchConsensus c;
+    double ox = 0.0, oy = 0.0;
+    c.update(0.0, 0.0, 0.0, 0.05, 0.0, ox, oy);
+    // guess 前进 0.5m, 匹配残差缓慢变化 0.05m -> 直接跟随
+    c.update(0.1, 0.5, 0.0, 0.55 + 0.05, 0.0, ox, oy);
+    EXPECT_NEAR(ox, 0.60, 1e-9);
+    EXPECT_NEAR(oy, 0.0, 1e-9);
+}
+
+TEST(MatchConsensus, ResetsAfterLongGap) {
+    PlanarMatchConsensus c;
+    double ox = 0.0, oy = 0.0;
+    c.update(0.0, 0.0, 0.0, 1.0, 0.0, ox, oy);
+    c.update(2.0, 0.0, 0.0, -0.8, 0.0, ox, oy);   // 断帧 >0.5s: 重新起算
+    EXPECT_NEAR(ox, -0.8, 1e-9);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
