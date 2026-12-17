@@ -1,0 +1,4 @@
+[gerrit]
+host=gerrit.xzrobot.com
+port=29418
+project=sw50/rosiwit_ws.git
