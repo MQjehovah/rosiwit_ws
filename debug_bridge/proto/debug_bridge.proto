@@ -155,12 +155,18 @@ message CloudFrame {
   uint32 count = 2;
   float voxel = 3;
   Compression compression = 4;
-  bytes xyz_cm = 5; // int16 LE [count*3], centimeters, zlib when ZLIB
+  // int16 LE [count*3], centimeters (round((xyz - origin) * 100)), zlib when ZLIB.
+  // 点坐标相对 origin_x/y/z 编码: 大地图坐标超出 ±327.67m 时不再被 int16 夹到边界.
+  bytes xyz_cm = 5;
   uint32 seq = 6;
   string stream = 7;
   // 每个点的标量强度 uint8 [count], 与 xyz_cm 同一顺序, zlib when ZLIB.
   // 雷达点云是 intensity; overlay 调试云是持久度 w(0~255). 空 = 该流没有强度.
   bytes intensity = 10;
+  // xyz_cm 的量化原点 (map 系, m). 缺省/0 = 旧行为 (原点 0).
+  double origin_x = 11;
+  double origin_y = 12;
+  double origin_z = 13;
 }
 
 message StreamInfo {

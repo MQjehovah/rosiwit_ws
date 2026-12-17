@@ -437,8 +437,13 @@ def encode_cloud(stream, c, voxel, max_points):
     pts = voxelize(c["points"], voxel, max_points)
     count = len(pts)
     iw = None
+    origin = [0.0, 0.0, 0.0]
     if _np is not None and isinstance(pts, _np.ndarray):
-        xyz = _np.asarray(pts[:, :3], dtype=_np.float64)
+        if count > 0:
+            mn = _np.min(pts[:, :3], axis=0)
+            mx = _np.max(pts[:, :3], axis=0)
+            origin = [float((mn[i] + mx[i]) * 0.5) for i in range(3)]
+        xyz = _np.asarray(pts[:, :3], dtype=_np.float64) - _np.asarray(origin)
         xyz_cm = _np.clip(_np.round(xyz * 100.0), -32768, 32767).astype("<i2")
         body = zlib.compress(xyz_cm.tobytes(), ZLIB_LEVEL)
         if c.get("has_intensity"):
@@ -450,6 +455,12 @@ def encode_cloud(stream, c, voxel, max_points):
             iv = _np.clip(_np.round(iv), 0, 255).astype("u1")
             iw = zlib.compress(iv.tobytes(), ZLIB_LEVEL)
     else:
+        if count > 0:
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            zs = [p[2] for p in pts]
+            origin = [(min(xs) + max(xs)) * 0.5, (min(ys) + max(ys)) * 0.5,
+                      (min(zs) + max(zs)) * 0.5]
         raw = bytearray(count * 6)
         off = 0
         for p in pts:
@@ -457,9 +468,9 @@ def encode_cloud(stream, c, voxel, max_points):
                 "<hhh",
                 raw,
                 off,
-                clamp_int(int(round(p[0] * 100.0)), -32768, 32767),
-                clamp_int(int(round(p[1] * 100.0)), -32768, 32767),
-                clamp_int(int(round(p[2] * 100.0)), -32768, 32767),
+                clamp_int(int(round((p[0] - origin[0]) * 100.0)), -32768, 32767),
+                clamp_int(int(round((p[1] - origin[1]) * 100.0)), -32768, 32767),
+                clamp_int(int(round((p[2] - origin[2]) * 100.0)), -32768, 32767),
             )
             off += 6
         body = zlib.compress(bytes(raw), ZLIB_LEVEL)
@@ -477,6 +488,9 @@ def encode_cloud(stream, c, voxel, max_points):
         + pb_bytes(5, body)
         + pb_uint(6, next_seq())
         + pb_string(7, stream)
+        + pb_double(11, origin[0])
+        + pb_double(12, origin[1])
+        + pb_double(13, origin[2])
     )
     if iw is not None:
         frame += pb_bytes(10, iw)
@@ -527,22 +541,23 @@ def voxelize(points, voxel, max_points):
             idx.sort()              # 保持原始点序，取每个体素第一次出现的点
             out = points[idx]
             if max_points and out.shape[0] > max_points:
-                out = out[:max_points]
+                stride = int(math.ceil(float(out.shape[0]) / max_points))
+                out = out[::stride][:max_points]
             return out
         except Exception:
             points = points.tolist()
     seen = set()
     out = []
     inv = 1.0 / voxel
-    limit = max_points if max_points and max_points > 0 else 10 ** 9
     for p in points:
         key = (int(p[0] * inv), int(p[1] * inv), int(p[2] * inv))
         if key in seen:
             continue
         seen.add(key)
         out.append(p)
-        if len(out) >= limit:
-            break
+    if max_points and len(out) > max_points:
+        stride = int(math.ceil(float(len(out)) / max_points))
+        out = out[::stride][:max_points]
     return out
 
 

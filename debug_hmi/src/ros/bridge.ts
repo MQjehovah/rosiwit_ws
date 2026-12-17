@@ -1008,6 +1008,9 @@ async function decodeCloud(frame: any): Promise<CloudData> {
   if (raw.byteLength < count * 6) throw new Error(`点云数据不足：${raw.byteLength} < ${count * 6}`)
 
   const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength)
+  const originX = Number(frame.origin_x) || 0
+  const originY = Number(frame.origin_y) || 0
+  const originZ = Number(frame.origin_z) || 0
   const positions = new Float32Array(count * 3)
   let minX = Infinity
   let minY = Infinity
@@ -1016,9 +1019,9 @@ async function decodeCloud(frame: any): Promise<CloudData> {
   let maxY = -Infinity
   let maxZ = -Infinity
   for (let i = 0; i < count; i++) {
-    const x = view.getInt16(i * 6, true) / 100
-    const y = view.getInt16(i * 6 + 2, true) / 100
-    const z = view.getInt16(i * 6 + 4, true) / 100
+    const x = view.getInt16(i * 6, true) / 100 + originX
+    const y = view.getInt16(i * 6 + 2, true) / 100 + originY
+    const z = view.getInt16(i * 6 + 4, true) / 100 + originZ
     positions[i * 3] = x
     positions[i * 3 + 1] = y
     positions[i * 3 + 2] = z
