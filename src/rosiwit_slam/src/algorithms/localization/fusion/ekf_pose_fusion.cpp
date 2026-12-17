@@ -525,7 +525,12 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
     // 退化方向不喂速度: 沿廊滑动时相邻匹配的位移不是真速度, 喂进去会形成
     // "匹配滑移 -> 速度偏大 -> 先验冲出去 -> 匹配再滑" 的正反馈 (2026-11-30 现场:
     // 30s 内 odom 10.5m, 位姿 path 22m/净位移 1.9m, 表现为持续回撤)。
-    if (m_cfg.match_vel_r > 0.0 && res.trans_ratio >= m_cfg.match_vel_min_ratio) {
+    // 走廊沿轴保持态不喂匹配位移速度 (沿轴滑动不是真实速度);
+    // 且单帧位移换算出的速度不能超过既有里程计物理上限 max_odom_speed ——
+    // 匹配错解单帧跳 6.8m (0.1s -> 68m/s) 曾从这里灌进 m_v, predict 按它外推数米
+    // (14004361 2026-12-17 18:07:36 走廊回撤 5.5m 后丢定位)。
+    if (m_cfg.match_vel_r > 0.0 && res.trans_ratio >= m_cfg.match_vel_min_ratio &&
+        !m_axis_hold) {
         if (m_lv_have_prev && !in_place && pose.time > m_lv_prev_pose.time &&
             pose.time - m_lv_prev_pose.time < 1.0) {
             const double dtv = pose.time - m_lv_prev_pose.time;
@@ -539,7 +544,8 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
             const Eigen::Vector2d z((c * dpw.x() + s * dpw.y()) / dtv,
                                     (-s * dpw.x() + c * dpw.y()) / dtv);
             const double r = m_cfg.match_vel_r * m_cfg.match_vel_r;
-            if (z.allFinite()) {
+            const double vmax = m_cfg.max_odom_speed;
+            if (z.allFinite() && (vmax <= 0.0 || z.norm() <= vmax)) {
                 for (int i = 0; i < 2; ++i) {
                     const double k = m_v_cov(i, i) / (m_v_cov(i, i) + r);
                     m_v(i) += k * (z(i) - m_v(i));

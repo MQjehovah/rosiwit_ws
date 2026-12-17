@@ -407,3 +407,71 @@ TEST(PoseFusion, AbsoluteYawObservationRotatesAboutWorldVerticalOnly) {
     EXPECT_NEAR(roll, 42.112 * d2r, 1e-9);
     EXPECT_NEAR(pitch, 1.444 * d2r, 1e-9);
 }
+
+// ---------------------------------------------------------------------------
+// 2026-12-17 14004361 走廊回撤回归: 3D 匹配单帧沿走廊跳 6.8m 时, 融合层的
+// "匹配位移 -> 速度观测" 不能把 6.8m/0.1s≈68m/s 的假速度灌进 ESKF; 否则
+// predict 会用这个速度把位姿外推数米 (实车 18:07:36 位姿回跳 5.5m 后丢失).
+TEST(PoseFusion, CorridorMatchJumpDoesNotSpikeVelocity) {
+    EkfPoseFusion f;
+    PoseFusionConfig cfg;
+    cfg.chi2_gate = 0.0;          // 本用例只看速度观测是否被离谱跳变污染
+    cfg.trans_update_mode = 1;
+    cfg.match_vel_r = 0.3;
+    cfg.match_vel_min_ratio = 0.30;
+    cfg.max_odom_speed = 3.0;
+    cfg.up_body = V3D::UnitZ();
+    cfg.up_body_valid = true;
+    f.configure(cfg);
+
+    f.reset(MakePose(1.0, 0.0, 0.0));
+    f.setAlongAxisHold(true);     // 走廊态: 沿弱轴 (x) 不应跟匹配平移
+    IMUSample imu;
+    imu.time = 1.0;               // 非零起点: predict 的 dt=t-m_last_imu_time 才会外推
+    imu.acc = V3D(0.0, 0.0, 9.81);
+    f.onImu(imu);
+
+    Eigen::Matrix<double, 6, 6> cov = SmallCov();
+    cov.block<3, 3>(3, 3) = Eigen::Vector3d(1.0, 1e-4, 1e-4).asDiagonal();
+    MatchResult res;
+    res.trans_ratio = 0.5;        // 即便原始匹配自认可观, 走廊态也不该喂匹配速度
+    res.trans_weak_dir = V3D::UnitX();
+
+    f.onMatch(MakePose(1.1, 0.0, 0.07), cov, res);
+    f.onMatch(MakePose(1.2, 0.0, 0.14), cov, res);
+    // 单帧沿弱轴错 6.8m (对应实车 18:07:36 的错解位移)
+    f.onMatch(MakePose(1.3, -6.8, 0.21), cov, res);
+
+    const PoseStamped out = f.predict(1.3);
+    // 旧实现: 速度被污染到约 -60m/s, predict 把 x 外推到十几米外
+    EXPECT_LT(std::abs(out.trans.x()), 0.5);
+}
+
+// 普通区域 (非走廊) 同样不能让单帧离谱错解 (6.8m/0.1s) 变成匹配速度观测。
+TEST(PoseFusion, OutlierMatchJumpDoesNotSpikeVelocity) {
+    EkfPoseFusion f;
+    PoseFusionConfig cfg;
+    cfg.chi2_gate = 0.0;
+    cfg.trans_update_mode = 1;
+    cfg.match_vel_r = 0.3;
+    cfg.match_vel_min_ratio = 0.30;
+    cfg.max_odom_speed = 3.0;
+    cfg.up_body = V3D::UnitZ();
+    cfg.up_body_valid = true;
+    f.configure(cfg);
+    f.reset(MakePose(1.0, 0.0, 0.0));
+    IMUSample imu;
+    imu.time = 1.0;
+    imu.acc = V3D(0.0, 0.0, 9.81);
+    f.onImu(imu);
+
+    MatchResult res;
+    res.trans_ratio = 0.5;
+    res.trans_weak_dir = V3D::UnitX();
+    f.onMatch(MakePose(1.1, 0.0, 0.07), SmallCov(), res);
+    f.onMatch(MakePose(1.2, 0.0, 0.14), SmallCov(), res);
+    f.onMatch(MakePose(1.3, -6.8, 0.21), SmallCov(), res);
+
+    const PoseStamped out = f.predict(1.3);
+    EXPECT_LT(std::abs(out.trans.x()), 0.5);
+}
