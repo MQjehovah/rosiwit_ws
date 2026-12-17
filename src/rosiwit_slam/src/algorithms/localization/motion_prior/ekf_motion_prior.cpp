@@ -506,7 +506,18 @@ void EkfMotionPrior::updateFromPose(const PoseStamped& pose, bool learn_bias) {
                 // 31.6s, 与本回路推算的 1/(0.5·(1-e⁻¹)/10) 逐点吻合。该误差的 z
                 // 分量再经融合层泄漏成 yaw 幻影。倾角不是零偏的观测 —— 只取新息
                 // 在重力轴上的投影 (yaw 分量的学习率与旧实现完全一致)。
-                const V3D up_sensor = (R_prior.transpose() * V3D::UnitZ()).normalized();
+                // ★学习方向固定为安装外参给出的重力轴 (2026-12-17 根因)。上面的 R_priorᵀẑ 会跟着
+                // 锚点 (融合输出) 的倾斜走: 锚点每被带斜一次, up_sensor 就偏出重力面一分, 零偏被
+                // 学到垂直重力轴的方向上 —— 那个分量对航向不可观 (重力校正把它吸收成姿态偏置,
+                // 航向环纠正不了), 却经杆臂轨道项变成虚假平移速度 (14004361 停桩 7.5h:
+                // 0.124 rad/s -> 预测位姿 0.09 m/s 漂出 8m)。安装重力轴是传感器系常量, 锚点怎么斜
+                // 都带不偏。倾角新息 (标称安装角误差/坡度) 是把真实重力轴转到安装重力轴的那次
+                // 旋转, 其转轴同时垂直于两者, 所以照样一点不漏进 yaw 分量 (2026-11-26 的结论
+                // 不变)。没有安装外参时保持原样。
+                V3D up_sensor = m_cfg.up_body_valid ? m_cfg.up_body
+                                                    : (R_prior.transpose() * V3D::UnitZ());
+                if (up_sensor.norm() < 1e-9) up_sensor = R_prior.transpose() * V3D::UnitZ();
+                up_sensor.normalize();
                 const double yaw_err = qe.w() * qe.vec().dot(up_sensor);
                 m_gyro_bias -= dtb * m_cfg.gyro_bias_gain * (yaw_err * up_sensor);
                 m_gyro_bias = m_gyro_bias.cwiseMax(-m_cfg.gyro_bias_max)

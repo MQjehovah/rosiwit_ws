@@ -794,16 +794,22 @@ void EkfPoseFusion::onAbsolute(const PoseStamped& pose,
         S_a.trans = m_p;
         S_a.rot = m_R;
     }
-    // ---- 新息 (与观测同时刻): 平面位置 + 绕重力轴的航向 ----
+    // ---- 新息 (与观测同时刻): 平面位置 + 绕重力轴 (世界 z) 的航向 ----
     Eigen::Vector3d e_trans = pose.trans - S_a.trans;
     e_trans.z() = 0.0;                 // 2D 观测不观测 z
+    // up (传感器系的重力轴) 只用于把协方差投影到重力轴上 —— 那一步坐标系是对的。
     Eigen::Vector3d up = m_up_valid ? m_up_body
                                     : (m_cfg.up_body_valid ? m_cfg.up_body
                                                            : Eigen::Vector3d::UnitZ());
     if (!up.allFinite() || up.norm() < 1e-9) up = Eigen::Vector3d::UnitZ();
     up.normalize();
+    // 航向新息 = 世界系旋转向量的 z 分量 (e_rot 是左乘的相对旋转, 与 onMatch 同款)。
+    // ★不能对 up 点乘 (2026-12-17 根因): up 是 IMU 系的向量 (本车 (-0.025,0.67,0.74)), 当世界轴
+    // 用时新息只剩 0.742 倍, 修正还绕一根与世界 z 夹角 42° 的轴转 —— 67% 变成倾斜进了状态
+    // (= 运动先验的锚点), 先验的零偏被学到垂直重力轴的方向上 (14004361 停桩 7.5h:
+    // 0.124 rad/s -> 预测位姿 0.09 m/s 漂出 8m)。见 test_pose_fusion / test_ekf_prior。
     const Eigen::Vector3d e_rot = rotLog(pose.rot * S_a.rot.transpose());
-    const double e_yaw = e_rot.dot(up);
+    const double e_yaw = e_rot.z();
     // ---- 观测噪声: 平移取协方差的平面块 (world 系); z 没被观测 (无论提供方怎么填, 反光板节点
     // 填的是 0); 航向取旋转协方差在重力轴上的分量 ----
     Eigen::Matrix3d R_trans = Eigen::Matrix3d::Zero();
@@ -843,9 +849,10 @@ void EkfPoseFusion::onAbsolute(const PoseStamped& pose,
     const double k_yaw =
         (p_yaw + R_yaw > 1e-12) ? std::min(m_cfg.gain_rot, p_yaw / (p_yaw + R_yaw)) : 0.0;
     // ---- 应用: 先修到 t_a 的状态, 再把 (t_a, now] 的相对运动接回来 (与 onMatch 同一写法) ----
+    // 航向修正是世界系的旋转: 绕世界 z 左乘, roll/pitch 原样保留。
     const Eigen::Vector3d p_fix = S_a.trans + d_trans;
     const Eigen::Matrix3d R_fix =
-        Eigen::AngleAxisd(k_yaw * e_yaw, up).toRotationMatrix() * S_a.rot;
+        Eigen::AngleAxisd(k_yaw * e_yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix() * S_a.rot;
     if (delayed) {
         m_p = p_fix + R_fix * dp_rel;
         m_R = R_fix * dR_rel;

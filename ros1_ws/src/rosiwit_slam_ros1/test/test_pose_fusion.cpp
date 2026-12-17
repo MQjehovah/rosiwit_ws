@@ -346,3 +346,64 @@ TEST(PoseFusion, YawGainFollowsObservability) {
     f.onMatch(MakePose(t, 0.0, 0.0, 1.0 * M_PI / 180.0), SmallCov(), MatchResult{});
     EXPECT_GT(f.diag().last_gain_yaw, 0.5);
 }
+
+// ---------------------------------------------------------------------------
+// 2026-12-17 根因回归 (14004361 停桩 7.5h 后陀螺零偏垂直重力轴分量涨到 0.124 rad/s,
+// 起步后预测位姿以 0.09 m/s 漂出 8m): 绝对观测的航向修正绕错了轴。
+//
+// onAbsolute 的新息 e_rot = rotLog(pose.rot * S_a.rot^T) 是**世界系**旋转向量, 却对
+// **传感器系**的重力轴 up_body 点乘, 修正也绕这个向量做左乘: 雷达俯装 42° 时它是一个
+// 与世界 z 夹角 42° 的"世界轴"。结果每次绝对航向修正只有 55% (0.742²) 落在航向上,
+// 另外 67% 变成绕水平轴的倾斜进了融合状态 —— 也就是运动先验的锚点; 锚点带倾斜,
+// 先验的 up_sensor = Rᵀẑ 就偏离重力轴, 零偏学习被带到水平方向 (见 test_ekf_prior)。
+// 2D 绝对观测只观测绕重力轴 (世界 z) 的航向: 修正必须绕世界 z, roll/pitch 一点不动。
+TEST(PoseFusion, AbsoluteYawObservationRotatesAboutWorldVerticalOnly) {
+    const double d2r = M_PI / 180.0;
+    auto rotZ = [](double a) {
+        return Eigen::AngleAxisd(a, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    };
+    // 实车安装 R_bl = Rz(89.927°)·Ry(1.444°)·Rx(42.112°)
+    const M3D R_bl = rotZ(89.927 * d2r) *
+                     Eigen::AngleAxisd(1.444 * d2r, Eigen::Vector3d::UnitY()).toRotationMatrix() *
+                     Eigen::AngleAxisd(42.112 * d2r, Eigen::Vector3d::UnitX()).toRotationMatrix();
+    const V3D up_body = (R_bl.transpose() * V3D::UnitZ()).normalized();   // (-0.025, 0.670, 0.742)
+
+    EkfPoseFusion f;
+    PoseFusionConfig cfg;
+    cfg.gain_rot = 0.8;          // 强观测下航向增益取这个上限 (重置后 P_rot=0.05 ≫ 观测方差)
+    cfg.up_body = up_body;
+    cfg.up_body_valid = true;
+    f.configure(cfg);
+
+    const double base_yaw = 1.2 * d2r;                 // 车体朝向 (实车停桩)
+    PoseStamped p0;
+    p0.time = 0.0;
+    p0.rot = rotZ(base_yaw) * R_bl;
+    f.reset(p0);
+
+    double t = 0.0;
+    for (int i = 0; i < 40; ++i) {                    // 0.2 s @200Hz 静止 IMU
+        t += 0.005;
+        IMUSample s;
+        s.time = t;
+        s.acc = up_body * 9.81;
+        f.onImu(s);
+    }
+
+    // 绝对观测: 航向比状态多 3°, 位置相同, 强观测协方差
+    PoseStamped ab = p0;
+    ab.time = t;
+    ab.rot = rotZ(base_yaw + 3.0 * d2r) * R_bl;
+    f.onAbsolute(ab, SmallCov());
+
+    const PoseStamped out = f.predict(t);
+    // 航向 (传感器位姿 = 车体朝向 + 安装偏航 89.927°): 强观测下增益取上限 0.8 -> 采纳 0.8 × 3°
+    // (旧实现先对传感器系 up 点乘, 只剩 0.742 × 0.8 × 3°)
+    const double yaw = std::atan2(out.rot(1, 0), out.rot(0, 0));
+    EXPECT_NEAR(yaw, (1.2 + 89.927 + 0.8 * 3.0) * d2r, 1e-6);
+    // roll/pitch: 2D 观测不观测倾斜, 必须保持标称安装角 (旧实现被带偏约 1.6°)
+    const double roll = std::atan2(out.rot(2, 1), out.rot(2, 2));
+    const double pitch = std::asin(-out.rot(2, 0));
+    EXPECT_NEAR(roll, 42.112 * d2r, 1e-9);
+    EXPECT_NEAR(pitch, 1.444 * d2r, 1e-9);
+}

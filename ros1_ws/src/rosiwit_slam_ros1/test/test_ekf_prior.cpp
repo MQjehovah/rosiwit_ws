@@ -5,6 +5,8 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <cmath>
+#include <random>
+#include "algorithms/localization/fusion/ekf_pose_fusion.h"
 #include "algorithms/localization/motion_prior/ekf_motion_prior.h"
 
 using namespace rosiwit_slam;
@@ -334,4 +336,212 @@ TEST(EkfPrior, AnchorYawInnovationIsNotLearnedAsGyroBias) {
         << " 标定值=" << b_cal.dot(cfg.up_body);
     // 未学到的零偏 (0.02 rad/s) 在一帧 (0.1s) 内只会让预测偏 0.002 rad
     EXPECT_LT(max_yaw_err, 0.01) << "重锚没有生效, 预测航向被零偏带着漂走: " << max_yaw_err;
+}
+
+namespace {
+// 实车 14004361 安装: R_bl = Rz(89.927°)·Ry(1.444°)·Rx(42.112°) (雷达俯装 42°, 安装偏航 90°)
+M3D realMount() {
+    const double d2r = M_PI / 180.0;
+    return Eigen::AngleAxisd(89.927 * d2r, V3D::UnitZ()).toRotationMatrix() *
+           Eigen::AngleAxisd(1.444 * d2r, V3D::UnitY()).toRotationMatrix() *
+           Eigen::AngleAxisd(42.112 * d2r, V3D::UnitX()).toRotationMatrix();
+}
+M3D rotZ(double rad) {
+    return Eigen::AngleAxisd(rad, V3D::UnitZ()).toRotationMatrix();
+}
+}   // namespace
+
+// ---------------------------------------------------------------------------
+// 2026-12-17 根因回归 (14004361 停桩 7.5h): 零偏学习方向不能跟着锚点倾斜。
+//
+// updateFromPose 只把航向新息学在 up_sensor = R_priorᵀẑ 上 (2026-11-26)。锚点 (融合输出)
+// 的 roll/pitch 一旦带倾斜 —— 现场是 onAbsolute 把传感器系重力轴当世界轴, 每次绝对
+// 航向修正都给状态注入一次倾斜 —— 先验内部姿态跟着斜, up_sensor 就偏离重力轴: 零偏被
+// 学到**垂直于重力轴**的方向上。这个分量对航向不可观 (重力校正把它吸收成姿态偏置,
+// 航向环纠正不了), 却经杆臂轨道项 ω×ρ 变成虚假平移速度 (实机 0.09 m/s)。
+//
+// 最小复现: 锚点隔帧带一次倾斜, 航向新息一正一负相抵。沿重力轴的学习照常抵消;
+// 只要学习方向随锚点倾斜, 垂直分量就逐对累积。
+TEST(EkfPrior, AnchorTiltDoesNotRedirectGyroBiasLearning) {
+    const double d2r = M_PI / 180.0;
+    // 传感器 x 轴与重力轴夹角 91.44° (安装俯仰 1.444°): 倾斜会让 up_sensor 在水平面内偏移
+    const M3D R_bl = realMount();
+    const V3D up_body = (R_bl.transpose() * V3D::UnitZ()).normalized();
+
+    MotionPriorConfig cfg = ekfCfg();
+    cfg.use_odom = false;
+    cfg.use_gravity = true;          // 重力校正: 锚点倾斜在下一帧只被纠正一部分
+    cfg.gravity_gain = 0.05;
+    cfg.gravity = 9.81;
+    cfg.imu_calib_samples = 50;
+    cfg.gyro_bias_gain = 1.0;
+    cfg.up_body = up_body;
+    cfg.up_body_valid = true;
+
+    EkfMotionPrior prior;
+    prior.configure(cfg);
+    PoseStamped p0;
+    p0.time = 0.0;
+    p0.rot = rotZ(1.2 * d2r) * R_bl;     // 标称安装姿态, 车体朝向 1.2° (实车停桩)
+    prior.reset(p0);
+    const M3D R_nominal = p0.rot;
+
+    // 世界系水平轴: 即 onAbsolute 误用的那个"世界轴"的水平部分 (绕它转 = 纯倾斜)
+    const V3D h_world(-0.0376, 0.9993, 0.0);
+    const double tilt = -0.05;           // 倾斜量 (rad)
+    const double eps = 0.008;            // 每帧航向步长 (rad), 一正一负
+
+    const V3D bias_true(0.004, -0.007, 0.012);
+    double t = 0.0;
+    V3D b_cal = V3D::Zero();
+    for (int k = 0; k < 3000; ++k) {              // 300 s @10Hz
+        for (int i = 0; i < 20; ++i) {            // 200Hz
+            t += 0.005;
+            IMUSample s;
+            s.time = t;
+            s.gyro = bias_true;
+            s.acc = up_body * 9.81;
+            prior.onImu(s);
+        }
+        PoseStamped anchor;
+        anchor.time = t;
+        if (k % 2 == 0)
+            anchor.rot = Eigen::AngleAxisd(tilt, h_world).toRotationMatrix() * rotZ(eps) * R_nominal;
+        else
+            anchor.rot = rotZ(-eps) * R_nominal;
+        prior.onMatch(anchor);
+        if (k == 5) b_cal = prior.gyroBias();     // 静态标定 (50 样本) 已完成
+    }
+    const V3D err = prior.gyroBias() - b_cal;
+    const V3D err_perp = err - err.dot(up_body) * up_body;
+    EXPECT_LT(err_perp.norm(), 1e-6)
+        << "锚点倾斜把零偏学习带到了垂直重力轴的方向: b=(" << prior.gyroBias().transpose()
+        << ") 标定值=(" << b_cal.transpose() << ")";
+}
+
+// ---------------------------------------------------------------------------
+// 2026-12-17 事故回归 (14004361: 停桩 7.5h 后 09:32 预测位姿以 0.09 m/s 漂出 8m, 四次 LOST):
+// 先验 + 融合闭环, 机器人停在反光贴视野内。现场条件逐项还原。旧实现在本用例里静止 0.5h
+// 零偏垂直分量漂 0.0062 rad/s (+y, -z 方向, ≈0.012 rad/s/h), 与日志的 0.014 rad/s/h 同方向
+// 同量级; 修 onAbsolute 的转轴后不再增长。
+//   - 融合层约 0.8 Hz 收到一次强绝对观测, 其航向相对 3D 地图差 -3.4°
+//     (桩上 2D 与 3D 航向差 3~4°; AMCL vs_core 航向 4.35° 是旁证);
+//   - 匹配航向抖动 0.6°, 匹配器报告的 roll/pitch 协方差 15°;
+//   - 静止加速度方向与标称安装差 1.4°。
+// 机器人真的静止, 陀螺零偏在垂直重力轴方向上不该变 —— 判据就是这个改变量。
+TEST(EkfPrior, BiasStaysOnGravityAxisWhileParkedNearAbsoluteAnchor) {
+    const double d2r = M_PI / 180.0;
+    const M3D R_bl = realMount();
+    const V3D t_bl(0.512, 0.0, 0.952);
+    const V3D up_body = (R_bl.transpose() * V3D::UnitZ()).normalized();
+    const M3D R_base0 = rotZ(1.2 * d2r);                 // 车体朝向 1.2° (实车停桩)
+    const V3D base0(0.73, -0.55, 0.0);
+    PoseStamped truth;
+    truth.time = 0.0;
+    truth.rot = R_base0 * R_bl;
+    truth.trans = base0 + R_base0 * t_bl;
+
+    MotionPriorConfig pcfg = ekfCfg();
+    pcfg.use_gravity = true;
+    pcfg.gravity_gain = 0.05;
+    pcfg.gravity = 9.81;
+    pcfg.imu_calib_samples = 200;
+    pcfg.static_gyro_std = 0.02;
+    pcfg.static_accel_std = 0.15;
+    pcfg.gyro_bias_gain = 1.0;
+    pcfg.up_body = up_body;
+    pcfg.up_body_valid = true;
+    pcfg.lever_arm = R_bl.transpose() * t_bl;
+    pcfg.lever_valid = true;
+    pcfg.r_base_lidar = R_bl;
+
+    PoseFusionConfig fcfg;
+    fcfg.trans_update_mode = 1;
+    fcfg.degenerate_trans_ratio = 0.30;
+    fcfg.match_vel_min_ratio = 0.30;
+    fcfg.up_body = up_body;
+    fcfg.up_body_valid = true;
+    fcfg.lever_arm = pcfg.lever_arm;
+    fcfg.lever_valid = true;
+    fcfg.r_base_lidar = R_bl;
+
+    EkfMotionPrior prior;
+    prior.configure(pcfg);
+    EkfPoseFusion fusion;
+    fusion.configure(fcfg);
+    prior.reset(truth);
+    fusion.reset(truth);
+
+    const V3D bias_true(0.004, -0.007, 0.012);
+    const V3D acc_up = (Eigen::AngleAxisd(1.38 * d2r, V3D::UnitX()).toRotationMatrix() * up_body)
+                           .normalized();        // 加速度计说的"上", 与标称安装差 1.4°
+    std::mt19937 rng(11);
+    std::normal_distribution<double> gyro_noise(0.0, 0.003), acc_noise(0.0, 0.05);
+    std::normal_distribution<double> yaw_noise(0.0, 0.6 * d2r), pos_noise(0.0, 0.02);
+
+    Eigen::Matrix<double, 6, 6> C = Eigen::Matrix<double, 6, 6>::Identity();   // 匹配协方差
+    C(0, 0) = C(1, 1) = (15.0 * d2r) * (15.0 * d2r);
+    C(2, 2) = (0.5 * d2r) * (0.5 * d2r);
+    C(3, 3) = C(4, 4) = 0.04 * 0.04;
+    C(5, 5) = 0.01;
+    Eigen::Matrix<double, 6, 6> C_abs = Eigen::Matrix<double, 6, 6>::Identity();   // 强绝对观测
+    C_abs(0, 0) = C_abs(1, 1) = C_abs(2, 2) = (0.6 * d2r) * (0.6 * d2r);
+    C_abs(3, 3) = C_abs(4, 4) = 0.05 * 0.05;
+    C_abs(5, 5) = 1.0;
+
+    const double dt_imu = 0.005;
+    long imu_idx = 0, odom_idx = 0;
+    auto deliver_until = [&](double wall) {
+        while (imu_idx * dt_imu <= wall + 1e-9) {           // 200Hz IMU: 先验 -> 融合 (与管线同序)
+            IMUSample s;
+            s.time = imu_idx * dt_imu;
+            s.gyro = bias_true + V3D(gyro_noise(rng), gyro_noise(rng), gyro_noise(rng));
+            s.acc = acc_up * 9.88 + V3D(acc_noise(rng), acc_noise(rng), acc_noise(rng));
+            prior.onImu(s);
+            fusion.setGyroBias(prior.gyroBias());
+            fusion.onImu(s);
+            ++imu_idx;
+        }
+        while (odom_idx * 0.02 <= wall + 1e-9) {            // 50Hz odom: 静止
+            PoseStamped o;
+            o.time = odom_idx * 0.02;
+            o.trans = t_bl;
+            o.rot = R_bl;
+            prior.onOdom(o);
+            fusion.onOdom(o);
+            ++odom_idx;
+        }
+    };
+
+    const double abs_yaw_offset = -3.4 * d2r;
+    V3D b_cal = V3D::Zero();
+    for (int k = 0; k < 18000; ++k) {                       // 0.5 h @10Hz
+        const double t_a = (k + 1) * 0.1;
+        deliver_until(t_a + 0.05);                          // 50 ms 处理延迟
+        if (k % 12 == 0) {                                  // ~0.8 Hz 绝对观测
+            PoseStamped ab;
+            ab.time = t_a - 0.15;                           // 反光贴节点打的是上一帧扫描的时间
+            const M3D Rb = rotZ(1.2 * d2r + abs_yaw_offset);
+            ab.rot = Rb * R_bl;
+            ab.trans = base0 + Rb * t_bl + V3D(pos_noise(rng), pos_noise(rng), 0.0);
+            fusion.onAbsolute(ab, C_abs);
+        }
+        MatchResult res;
+        res.converged = true;
+        res.fitness = 0.99;
+        res.trans_ratio = 0.8;
+        res.pose = truth;                                   // 3D 匹配锚在地图上, 航向带抖动
+        res.pose.time = t_a;
+        res.pose.rot = (R_base0 * rotZ(yaw_noise(rng))) * R_bl;
+        res.pose.trans = truth.trans + V3D(pos_noise(rng), pos_noise(rng), 0.0);
+        fusion.setAlongAxisHold(false);
+        fusion.onMatch(res.pose, C, res);
+        prior.onMatch(fusion.predict(t_a));                 // 先验锚定融合输出 (与管线同序)
+        if (k == 20) b_cal = prior.gyroBias();              // 静态标定 (200 样本 = 1.0s) 已完成
+    }
+    const V3D err = prior.gyroBias() - b_cal;
+    const V3D err_perp = err - err.dot(up_body) * up_body;
+    EXPECT_LT(err_perp.norm(), 2e-3)
+        << "静止 0.5h 陀螺零偏在垂直重力轴方向上漂移: |err_perp|=" << err_perp.norm()
+        << " rad/s, err=(" << err.transpose() << ")";
 }
