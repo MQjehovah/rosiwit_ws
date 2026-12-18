@@ -205,6 +205,7 @@ public:
     bool m_rgb_enabled = true;
     PoseStamped m_last_map_kf;
     bool m_have_map_kf = false;
+    int m_kf_stale_reject = 0;   // 连续因 m_last_map_kf 过期被拒的帧数; 达到阈值后重设参考帧
     std::atomic<int> m_kf_skip_log{0};        // 本轮会话内被发散门丢掉的关键帧计数 (日志用)
     std::atomic<int> m_backend_null_drop_n{0}; // pipeline 成员, 每次重建重新计数
     // (都用 atomic: 旧前端线程 abandon 后可能还有一帧在 handleMapping 里)

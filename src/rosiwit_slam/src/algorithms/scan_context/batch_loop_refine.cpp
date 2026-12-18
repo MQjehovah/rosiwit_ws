@@ -344,9 +344,29 @@ std::string BatchLoopRefine::solve(const std::vector<BatchLoopKeyframe>& kfs, co
             max_ds = std::max(max_ds, std::fabs(ds));
             max_dth = std::max(max_dth, std::fabs(dth));
         }
-        *sane = max_ds <= 1.0 && max_dth <= 5.0 * M_PI / 180.0;
+        // 2026-12-18: 原门限 1.0m / 5deg 过松, 实测 0.80m/0.55deg 的批量精化
+        // 通过了校验但地图纵向被压短 20+ 米. 正常精化把修正摊在整条轨迹上,
+        // 单步只有几厘米, 收紧到 0.25m / 1deg; 超过说明有一段被撕开/带偏.
+        *sane = max_ds <= 0.25 && max_dth <= 1.0 * M_PI / 180.0;
         log << "strain: max step-length change " << max_ds << " m, max yaw-increment change "
-            << max_dth * 180.0 / M_PI << " deg -> " << (*sane ? "ok" : "NOT SANE, refine rejected") << "\n";
+            << max_dth * 180.0 / M_PI << " deg (limits 0.25m/1deg) -> "
+            << (*sane ? "ok" : "NOT SANE, refine rejected") << "\n";
+    }
+    // 解后整体残差门限: 即使单步应变没超限, 大量约束仍互相矛盾 (中位数/rms 偏高)
+    // 也会把轨迹整体压短/拉歪. 只在应变检查通过时再检查, 避免重复日志.
+    if (sane && *sane) {
+        std::vector<double> r;
+        for (const BatchLoop& l : loops) if (l.active) r.push_back(l.resid);
+        std::sort(r.begin(), r.end());
+        double s2 = 0.0;
+        for (double v : r) s2 += v * v;
+        const double rms = r.empty() ? 0.0 : std::sqrt(s2 / r.size());
+        const double med = r.empty() ? 0.0 : r[r.size() / 2];
+        const bool ok = r.empty() || (med <= p.resid_median_max && rms <= p.resid_rms_max);
+        log << "residual gate: active " << r.size() << ", median " << med << ", rms " << rms
+            << " (limits " << p.resid_median_max << "/" << p.resid_rms_max << ") -> "
+            << (ok ? "ok" : "NOT SANE, refine rejected") << "\n";
+        if (!ok) *sane = false;
     }
     return log.str();
 }
@@ -397,6 +417,8 @@ void BatchLoopRefine::loadParams(const YAML::Node& b, BatchLoopParams& p) {
     if (b["dump_dir"]) p.dump_dir = b["dump_dir"].as<std::string>();
     if (b["threads"]) p.threads = b["threads"].as<int>();
     if (b["resid_thr"]) p.resid_thr = b["resid_thr"].as<double>();
+    if (b["resid_median_max"]) p.resid_median_max = b["resid_median_max"].as<double>();
+    if (b["resid_rms_max"]) p.resid_rms_max = b["resid_rms_max"].as<double>();
     if (b["drop_frac"]) p.drop_frac = b["drop_frac"].as<double>();
     if (b["iters"]) p.iters = b["iters"].as<int>();
     if (b["odom_sigma"]) p.odom_sigma = b["odom_sigma"].as<double>();

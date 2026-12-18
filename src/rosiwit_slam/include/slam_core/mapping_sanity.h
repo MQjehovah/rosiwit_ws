@@ -43,10 +43,16 @@ public:
             trip(odom.time, v, true);
             return true;
         }
+        // 2026-12-18: 单帧速度尖峰 (手持甩动 / 一次 IMU 缺口) 不应永久锁存整段会话,
+        // 连续 kOverSpeedFrames 帧超限才判定发散; 非有限值仍立即锁存.
         if (v > max_speed_mps_) {
-            trip(odom.time, v, false);
-            return true;
+            if (++over_speed_frames_ >= kOverSpeedFrames) {
+                trip(odom.time, v, false);
+                return true;
+            }
+            return false;
         }
+        over_speed_frames_ = 0;
         return false;
     }
 
@@ -88,9 +94,11 @@ public:
         speed_ = 0.0;
         time_ = 0.0;
         non_finite_ = false;
+        over_speed_frames_ = 0;
     }
 
 private:
+    static constexpr int kOverSpeedFrames = 3;
     void trip(double t, double v, bool non_finite) {
         diverged_ = true;
         time_ = t;
@@ -102,6 +110,7 @@ private:
     mutable std::mutex mu_;
     bool diverged_ = false;
     bool non_finite_ = false;
+    int over_speed_frames_ = 0;
     double speed_ = 0.0;
     double time_ = 0.0;
 };

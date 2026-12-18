@@ -398,7 +398,9 @@ bool CeresBackend::optimize() {
     }
     // 有新增约束时做一次事务检查: 假回环可能让匹配自洽, 但会把整条轨迹拉走.
     // 这里不盲目接受大修正, 而是回滚位姿并丢弃本次新增约束 (本次剔掉的老约束也恢复).
-    if (!final_pass_ && new_constraints > 0 &&
+    // final_pass (批量精化) 同样受单次修正幅度约束: 去掉该检查曾让 27m 的
+    // 轨迹调整直接落盘. 超限时回滚并拒绝本次新增约束, 地图保持优化前.
+    if (new_constraints > 0 &&
         (max_dt > max_optimization_trans_m_ ||
          max_dr > max_optimization_rot_deg_)) {
         for (size_t i = 0; i < N; ++i) keyframes_[i].pose = before[i];
@@ -588,7 +590,10 @@ void CeresBackend::addOdometryConstraints(ceres::Problem& problem, std::vector<d
         const double inv_sigma = 1.0 / std::max(1e-3, odom_sigma_m_);
         auto* cost_fn = new ceres::AutoDiffCostFunction<RelativePoseError, 6, 3, 4, 3, 4>(
             new RelativePoseError(rel_t, rel_q, rotation_residual_scale_ * inv_sigma, inv_sigma));
-        problem.AddResidualBlock(cost_fn, final_pass_ ? nullptr : new ceres::HuberLoss(3.0),
+        // final_pass 也保留 Huber: 去掉鲁棒核会让个别异常里程计边在最后一次优化里
+        // 把整条轨迹拉歪 (2026-12-18 批量精化实测 final pass 无鲁棒核时 cost 卡在 3791,
+        // max_dt 27m).
+        problem.AddResidualBlock(cost_fn, new ceres::HuberLoss(3.0),
                                   param_blocks[from_i], param_blocks[from_i + 1],
                                   param_blocks[to_i], param_blocks[to_i + 1]);
     }
@@ -724,10 +729,13 @@ void CeresBackend::addLoopConstraints(ceres::Problem& problem, std::vector<doubl
         size_t to_i = to_idx * 2;
         if (c.w_xx > 0.0) {
             // 部分可观测回环: 残差已按 sigma 归一化, Cauchy 尺度取 5 sigma
+            // 2026-12-18: 原来写的是 25.0 (25 sigma), 对坏回环几乎不降权; 改为 5.0
             auto* cost2d = new ceres::AutoDiffCostFunction<RelativePose2DWeightedError, 3, 3, 4, 3, 4>(
                 new RelativePose2DWeightedError(c.m2d_x, c.m2d_y, c.m2d_yaw,
                                                 c.w_xx, c.w_xy, c.w_yy, c.w_yaw));
-            problem.AddResidualBlock(cost2d, final_pass_ ? nullptr : new ceres::CauchyLoss(25.0),
+            // final_pass 也保留 Cauchy 核: 否则冲突回环在最后一次优化里会被硬拉,
+            // 实测把轨迹拉偏 27m.
+            problem.AddResidualBlock(cost2d, new ceres::CauchyLoss(5.0),
                                      param_blocks[from_i], param_blocks[from_i + 1],
                                      param_blocks[to_i], param_blocks[to_i + 1]);
             continue;
@@ -738,7 +746,8 @@ void CeresBackend::addLoopConstraints(ceres::Problem& problem, std::vector<doubl
         double weight = 1.0 / c.cov;
         // 回环使用 Cauchy 核: 真回环在尺度内仍会被拉回, 假回环(几十米级残差)
         // 的梯度会被显著压低. 里程计边仍用 Huber, 保持轨迹连续.
-        auto* loss = final_pass_ ? nullptr : new ceres::ScaledLoss(
+        // final_pass 也保留 Cauchy 核, 防止少数冲突回环在最后优化里硬拉轨迹.
+        auto* loss = new ceres::ScaledLoss(
             new ceres::CauchyLoss(loop_loss_scale_), weight, ceres::TAKE_OWNERSHIP);
 
         problem.AddResidualBlock(cost_fn, loss,

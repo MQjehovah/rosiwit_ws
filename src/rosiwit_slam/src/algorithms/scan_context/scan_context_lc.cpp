@@ -297,8 +297,12 @@ Constraint ScanContextLoopClosure::makeConstraint(const KeyFrameRecord& cand, co
         sig_yaw = m_match_sigma_yaw_deg;
     } else if (m.yaw_sharp >= m_match_obs_min_drop && ev_tight >= 2) {
         sig_yaw = (ev_tight >= 3) ? m_match_sigma_yaw_weak_tight_deg : m_match_sigma_yaw_soft_deg;
-    } else if (std::fabs(dth) > m_match_yaw_free_cap_deg * M_PI / 180.0) {
-        dth = 0.0;   // 不可观测/不可信方向上的 yaw 测量是噪声, 不能要求几度的修正
+    } else {
+        // 2026-12-18: 不可观测 (yaw_sharp < min) 或只有 1 个证据的弱 yaw 一律用里程计.
+        // 旧逻辑只丢弃 > yaw_free_cap_deg (5deg) 的测量, 留下的 <=5deg 噪声仍会以 20deg sigma
+        // 入图; 实测 loop23 (obs yaw=0.023, evidence=1) 带入 -5deg 修正, 一次 optimize 把末端
+        // 扭了 4.26deg / 1.35m.
+        dth = 0.0;
     }
     // 测量 (候选水平机体系)
     const double mx = ox + c_t * utx + c_l * ulx;
@@ -433,7 +437,12 @@ std::vector<Constraint> ScanContextLoopClosure::detectConstraints(bool& any) {
     cands.reserve(cand_end);
     for (size_t i = 0; i < cand_end; ++i) {
         if (!m_keyframes[i].has_descriptor || m_keyframes[i].pts_fine.x.size() < 30) continue;
-        const double pd = (m_keyframes[i].pose.trans - latest.pose.trans).norm();
+        // 2026-12-18: 回环匹配只在水平面 (x/y/yaw) 上做, 距离门也必须只看 XY.
+        // 原来用 3D norm 把 z 漂移算进去: 手持长包前端 z 漂了 -10m 后,
+        // 终点回访起点时空间候选和 odom 门 (10m) 会把起点帧全部过滤掉,
+        // 导致同一段底部走廊/弯道两次经过始终无法闭合 (双层墙).
+        const double pd = std::hypot(m_keyframes[i].pose.trans.x() - latest.pose.trans.x(),
+                                     m_keyframes[i].pose.trans.y() - latest.pose.trans.y());
         cands.push_back({i, 0.0, pd, m_spatial_loop_radius_m > 0.0 && pd <= m_spatial_loop_radius_m});
     }
     if (cands.empty()) {
