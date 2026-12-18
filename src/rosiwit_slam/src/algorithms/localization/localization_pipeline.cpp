@@ -3187,14 +3187,21 @@ bool LocalizationPipeline::tryBoundedRecovery(const CloudType::Ptr& scan) {
         }
         return tot ? static_cast<double>(hit) / tot : 0.0;
     };
-    // 3) 粗搜索: ±R 平移 × ±180° yaw (先用子集打分)
+    // 3) 粗搜索: ±R 平移 × 当前航向邻域 yaw (先用子集打分)
+    //    有界局部恢复不是全局重定位: 姿态由 IMU/里程计连续跟踪, 不应在长走廊/对称场景里
+    //    翻到 ±180° 的几何别名 (实机 17:28 机器人静止时被判到 18m/180° 外的对称解).
+    //    大角度航向恢复交给二阶段全局重定位; 这里复用 seed_max_yaw_deg (默认 15°) 作范围.
     struct Cand {
         double score;
         double dx, dy, dyaw;
     };
     std::vector<Cand> cands;
     const int nxy = static_cast<int>(std::ceil(R / step_xy));
-    for (double dyaw = -180.0; dyaw < 180.0; dyaw += yaw_step) {
+    const double yaw_limit = std::max(0.0, m_global_cfg.seed_max_yaw_deg);
+    const int nyaw = static_cast<int>(std::ceil(yaw_limit / yaw_step));
+    for (int ky = -nyaw; ky <= nyaw; ++ky) {
+        const double dyaw = ky * yaw_step;
+        if (std::fabs(dyaw) > yaw_limit + 1e-9) continue;
         const double a = dyaw * M_PI / 180.0;
         const double ca = std::cos(a), sa = std::sin(a);
         for (int ix = -nxy; ix <= nxy; ++ix) {
@@ -4250,6 +4257,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 m_seed_pending = false;
                 m_hyp.reset(m_pose);
                 m_hyp_ambiguous_prev = false;
+                // 本帧后续配准必须从刚恢复的位姿出发; 继续用恢复前算好的 stale guess
+                // 会把 bounded recovery 刚锁定的位姿在同帧又覆盖掉.
+                guess = m_pose;
             }
         }
     }
@@ -4944,6 +4954,16 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                     apply_abs = false;       // 没有有效弱轴 -> 不采纳 2D
                 }
             }
+            // 弱轴模式只做"小修正": 修正量超过 reset_trans 说明 2D 观测和当前 3D 位姿/地图
+            // 坐标已经不在一个量级 (实机 17:28 AMCL 偏移 274m, 沿弱轴投影 122m), 不能靠
+            // onAbsolute 增益把整车瞬移过去; 大修正应走全局重定位/人工注入.
+            if (weak_only && d2_use.norm() > m_abs_cfg.reset_trans) {
+                apply_abs = false;
+                diag::log('I', "LocPipeline",
+                          "absolute weak-axis rejected: correction=" +
+                              std::to_string(d2_use.norm()) + " > reset_trans=" +
+                              std::to_string(m_abs_cfg.reset_trans));
+            }
             // 可信反光贴 (非电梯) 的大修正不能硬重锚: 首次看到贴纸时 1~2m 误差按每帧
             // trusted_max_step / trusted_max_yaw_deg 渐进拉回; 电梯 2D 主模式保持原重锚行为.
             const bool smooth_trusted = m_abs_trusted && !elevator_mode && !weak_only &&
@@ -4974,11 +4994,15 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                     out_pose = m_pose;
                 } else if (accepted && m_fusion && m_fusion->name() != "direct") {
                     std::lock_guard<std::mutex> fk(m_fusion_mu);
+                    // 始终把"当前位姿 + 方向门控后的修正量 d2_use"交给融合层:
+                    // 弱轴模式下原始 m_abs_pose 带着整份 2D/3D 坐标系偏差 (例: AMCL 偏 274m),
+                    // 若直接透传, onAbsolute 会把垂直分量丢掉后仍沿弱轴灌入上百米误差.
                     PoseStamped abs_use = m_abs_pose;
+                    abs_use.trans = out_pose.trans;
+                    abs_use.trans.head<2>() += d2_use;
+                    if (weak_only) abs_use.rot = out_pose.rot;
                     if (smooth_trusted) {
                         // 给融合器一个"朝观测走一步"的目标, 避免 ESKF 按原始观测一次拉满.
-                        abs_use.trans = out_pose.trans;
-                        abs_use.trans.head<2>() += d2_use;
                         if (yaw_sigma <= m_abs_cfg.yaw_sigma_max) {
                             const double yaw_step = limitedYawStep(m_abs_cfg.alpha * dyaw);
                             abs_use.rot = (Eigen::Quaterniond(out_pose.rot) *

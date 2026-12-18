@@ -938,9 +938,8 @@ export function deriveBridgeUrl(rosUrl: string): string {
     }
     u.search = ''
     u.hash = ''
-    let out = u.toString()
-    if (!out.endsWith('/')) out += '/'
-    return out
+    if (!u.pathname.endsWith('/')) u.pathname += '/'
+    return u.toString()
   } catch {
     return ''
   }
@@ -961,9 +960,10 @@ export function normalizeBridgeUrl(url: string): string {
     } else if (/\/8089\/?$/.test(u.pathname)) {
       u.pathname = u.pathname.replace(/8089(\/?)$/, '9100$1')
     }
-    let out = u.toString()
-    if (!out.endsWith('/')) out += '/'
-    return out
+    // Add the trailing slash to the pathname, not the full URL: tunnel URLs
+    // carry ?token=... and appending '/' after the query would corrupt it.
+    if (!u.pathname.endsWith('/')) u.pathname += '/'
+    return u.toString()
   } catch {
     return trimmed
   }

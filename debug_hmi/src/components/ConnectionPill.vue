@@ -44,8 +44,13 @@
         <span v-if="state.status === 'open'" class="sep">·</span>
         <span v-if="state.status === 'open'">数据 {{ ageText }}</span>
       </div>
-      <div v-if="state.error" class="err">{{ state.error }}</div>
-      <div class="cur" :title="state.url">{{ state.url }}</div>
+      <div v-if="state.error" class="err">
+        {{ state.error }}
+        <span v-if="isTunnelUrl" class="err-hint">
+          如果隧道 token 已过期，请到终端「设备隧道」重新复制带 token 的连接地址。
+        </span>
+      </div>
+      <div class="cur" :title="maskedUrl">{{ maskedUrl }}</div>
     </div>
   </div>
 </template>
@@ -81,6 +86,12 @@ const ageText = computed(() => {
   if (age < 1000) return `${age}ms`
   return `${(age / 1000).toFixed(1)}s`
 })
+
+const isTunnelUrl = computed(() => /\/tunnel\//.test(state.url))
+
+const maskedUrl = computed(() =>
+  state.url.replace(/([?&]token=)[^&]+/i, '$1***'),
+)
 
 watch(
   () => state.url,
@@ -257,6 +268,10 @@ onBeforeUnmount(() => {
   line-height: 1.5;
   color: #fca5a5;
   word-break: break-all;
+}
+.err-hint {
+  display: block;
+  color: #9fb4c7;
 }
 .cur {
   margin-top: 6px;

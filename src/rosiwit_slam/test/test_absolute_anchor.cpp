@@ -92,12 +92,51 @@ Eigen::Matrix<double, 6, 6> trustedAbsCov() {
     return C;
 }
 
+// 带非对称柱子的 8m 房间: rotated=false 柱子在地图 A 的位置, rotated=true 是 A 绕房间中心
+// (4,4) 旋转 180° 后的副本. 用来构造"当前朝向匹配较差、180° 翻转别名反而完美匹配"的对称场景.
+CloudType::Ptr makeRoomWithRotatedPillars(bool rotated) {
+    CloudType::Ptr c(new CloudType());
+    const double S = 8.0;
+    for (double t = 0; t <= S; t += 0.05)
+        for (double z = 0.2; z <= 2.0; z += 0.1) {
+            c->push_back(mkPoint(static_cast<float>(t), 0.0f, static_cast<float>(z)));
+            c->push_back(mkPoint(static_cast<float>(t), static_cast<float>(S), static_cast<float>(z)));
+            c->push_back(mkPoint(0.0f, static_cast<float>(t), static_cast<float>(z)));
+            c->push_back(mkPoint(static_cast<float>(S), static_cast<float>(t), static_cast<float>(z)));
+        }
+    // 3 个非共线柱子: 绕 (4,4) 旋转 180° 后不能靠平移与另一组完全重合.
+    const double base[3][2] = {{2.3, 2.2}, {3.1, 5.4}, {6.2, 4.1}};
+    for (const auto& add : base) {
+        const double cx = rotated ? 8.0 - add[0] : add[0];
+        const double cy = rotated ? 8.0 - add[1] : add[1];
+        for (double z = 0.0; z <= 2.0; z += 0.05) {
+            for (double a = 0; a < 6.28; a += 0.2) {
+                c->push_back(mkPoint(static_cast<float>(cx + 0.2 * std::cos(a)),
+                                     static_cast<float>(cy + 0.2 * std::sin(a)),
+                                     static_cast<float>(z)));
+            }
+        }
+    }
+    return c;
+}
+
+// 机器人在 (4,4, yaw=0) 看到 roomA 的车体系扫描 (地图点减 robot pose).
+CloudType::Ptr roomScanAtCenter() {
+    CloudType::Ptr map = makeRoomWithRotatedPillars(false);
+    CloudType::Ptr out(new CloudType());
+    out->reserve(map->size());
+    for (const auto& p : map->points)
+        out->push_back(mkPoint(p.x - 4.0f, p.y - 4.0f, p.z));
+    return out;
+}
+
 // 把地图和配置写到 /tmp, 返回配置路径; 失败返回空串. extra 追加在 absolute 段末尾 (所以 extra 里
 // localization 下的键要退回 2 空格缩进).
 // local_map: global (默认) 模式下管道假定匹配器自带全图 (经地图账本), 本夹具没有账本, 匹配器
 // 实际拿不到目标 —— 扫描匹配恒失败. 需要"匹配被接受"的测试用 radius_submap.
 std::string writeFiles(const std::string& tag, const CloudType::Ptr& map, const std::string& extra,
-                       const std::string& local_map = "global") {
+                       const std::string& local_map = "global",
+                       const std::string& matcher = "pp_icp") {
     const std::string base = "/tmp/rosiwit_test_absolute_anchor_" + tag;
     const std::string pcd = base + ".pcd";
     const std::string cfg = base + ".yaml";
@@ -108,7 +147,7 @@ std::string writeFiles(const std::string& tag, const CloudType::Ptr& map, const 
          "    relocalizer: none\n"
          "    motion_prior: constant_velocity\n"
          "    local_map: " << local_map << "\n"
-         "    matcher: pp_icp\n"
+         "    matcher: " << matcher << "\n"
          "    monitor: threshold\n"
          "    map_maintainer: none\n"
          "  matcher:\n"
@@ -171,6 +210,115 @@ CloudType::Ptr corridorScan() {
             c->push_back(mkPoint(static_cast<float>(dx), 1.5f, static_cast<float>(z)));
         }
     return c;
+}
+
+// 在长走廊弱轴方向注入一个 2D AMCL 风格、已偏移 300m 的 untrusted 绝对观测:
+// AMCL 沿走廊弱轴(地图 x)的 sigma 0.3m (<= sigma_max), 垂直方向 sigma 2m (非强锚).
+// 修复前该观测会把原始 300m 偏移直接灌进 ESKF onAbsolute, 位姿沿廊瞬移几十米;
+// 修复后应拒绝这种超过 reset_trans 的弱轴大修正, 位姿留在 (5,1.5) 附近.
+TEST(AbsoluteAnchorTest, FarUntrustedWeakAxisAbsoluteDoesNotJumpCorridorPose) {
+    const CloudType::Ptr map = makeCorridor();
+    const std::string extra =
+        "  local_map:\n    radius: 20.0\n"
+        "  pose_fusion: eskf\n"
+        "  global:\n    relocation_fitness: 0.80\n"
+        "  corridor:\n"
+        "    ratio_enter: 2.0\n"
+        "    suspect_frames: 1\n"
+        "    enter_travel_m: 0.0\n"
+        "    relock_enabled: false\n"
+        "  fusion:\n    trans_update_mode: 1\n";
+    const std::string cfg = writeFiles("far_abs", map, extra, "radius_submap", "gicp");
+    ASSERT_FALSE(cfg.empty());
+    LocalizationPipeline lp;
+    ASSERT_TRUE(lp.init(cfg));
+    lp.setMap("/tmp/rosiwit_test_absolute_anchor_far_abs.pcd");
+    lp.setInitPose(makePose(5.0, 1.5, 0.0, 0.0));
+    for (int i = 0; i < 5; ++i) {
+        LidarFrame f;
+        f.cloud = corridorScan();
+        f.start_time = i * 0.1;
+        f.end_time = i * 0.1 + 0.1;
+        lp.onLidar(f);
+    }
+    // 第 5 帧注入远偏 AMCL 观测 (untrusted)
+    LidarFrame f;
+    f.cloud = corridorScan();
+    f.start_time = 0.5;
+    f.end_time = 0.6;
+    Eigen::Matrix<double, 6, 6> C = trustedAbsCov();
+    C(3, 3) = 0.30 * 0.30;    // 沿廊弱轴 x: sigma 0.3m
+    C(4, 4) = 2.0 * 2.0;      // 垂直方向不可信
+    PoseStamped a = makePose(305.0, 1.5, 0.0, 0.0);
+    a.time = f.start_time;
+    lp.onAbsolute(a, C, /*trusted=*/false);
+    lp.onLidar(f);
+    PoseStamped e;
+    ASSERT_TRUE(lp.getPose(e));
+    EXPECT_LT(std::fabs(e.trans.x() - 5.0), 1.0) << "远偏 2D 绝对观测不应让走廊位姿瞬移";
+    EXPECT_NEAR(e.trans.y(), 1.5, 0.5);
+    // 高频输出 (HMI/定位状态) 直接来自融合 predict, 不受 OutLim 限幅; 同样不能跳到别处.
+    PoseStamped pred;
+    ASSERT_TRUE(lp.predictAt(0.6, pred));
+    EXPECT_LT(std::fabs(pred.trans.x() - 5.0), 2.0) << "融合预测位姿同样不能瞬移";
+    // 再跑 10 帧正常走廊帧, 位姿不应沿廊被拖走.
+    for (int i = 0; i < 10; ++i) {
+        LidarFrame nf;
+        nf.cloud = corridorScan();
+        nf.start_time = 0.6 + i * 0.1;
+        nf.end_time = 0.7 + i * 0.1;
+        lp.onLidar(nf);
+    }
+    ASSERT_TRUE(lp.getPose(e));
+    EXPECT_LT(std::fabs(e.trans.x() - 5.0), 1.0) << "后续正常帧不应被远偏绝对观测留下偏移";
+}
+
+// 静止状态下的 bounded recovery 不应接受 180° 翻转的对称别名.
+// 地图里只有 roomA 的 180° 旋转副本 (柱子位置绕 (4,4) 旋转 180°), 当前位姿朝 0° 的扫描
+// 对当前朝向只匹配墙/地, 对 180° 翻转解柱子也完全重合 -> 旧搜索 ±180° 会锁到翻转解.
+// 恢复候选必须受当前航向邻域约束: 应留在接近 0° 的解, 而不是翻到 ±180°.
+TEST(AbsoluteAnchorTest, BoundedRecoveryRejectsFlippedYawAliasWhileStationary) {
+    const CloudType::Ptr map = makeRoomWithRotatedPillars(true);
+    const std::string extra =
+        "  local_map:\n    radius: 20.0\n"
+        "  pose_fusion: direct\n"
+        "  global:\n"
+        "    relocation_fitness: 0.70\n"
+        "    retry_interval: 1\n";
+    const std::string cfg = writeFiles("alias", map, extra, "radius_submap");
+    ASSERT_FALSE(cfg.empty());
+    LocalizationPipeline lp;
+    ASSERT_TRUE(lp.init(cfg));
+    lp.setMap("/tmp/rosiwit_test_absolute_anchor_alias.pcd");
+    lp.setInitPose(makePose(4.0, 4.0, 0.0, 0.0));
+    for (int i = 0; i < 3; ++i) {
+        LidarFrame f;
+        f.cloud = roomScanAtCenter();
+        f.start_time = i * 0.1;
+        f.end_time = i * 0.1 + 0.1;
+        lp.onLidar(f);
+    }
+    for (int i = 3; i < 40; ++i) {
+        LidarFrame f;
+        f.cloud.reset(new CloudType());   // 空帧: 连续 lost_patience 帧后稳定判 LOST
+        f.start_time = i * 0.1;
+        f.end_time = i * 0.1 + 0.1;
+        lp.onLidar(f);
+    }
+    ASSERT_EQ(lp.getStatus(), ILocalization::LOST);
+    for (int k = 0; k < 3; ++k) {
+        LidarFrame f;
+        f.cloud = roomScanAtCenter();
+        f.start_time = 4.5 + k * 0.1;
+        f.end_time = 4.6 + k * 0.1;
+        lp.onLidar(f);
+    }
+    PoseStamped e;
+    ASSERT_TRUE(lp.getPose(e));
+    const double yaw_deg = std::atan2(e.rot(1, 0), e.rot(0, 0)) * 180.0 / M_PI;
+    double err = std::fabs(yaw_deg);
+    while (err > 180.0) err = std::fabs(360.0 - err);
+    EXPECT_LT(err, 30.0) << "静止恢复不能锁到 180° 翻转的走廊别名, yaw=" << yaw_deg;
 }
 
 // 每帧扫描匹配都被接受 (沿廊退化), 同时有一个各方向可信的绝对观测说车沿廊在 seed + 0.8 m 处
