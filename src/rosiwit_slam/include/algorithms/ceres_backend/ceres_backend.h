@@ -46,7 +46,7 @@ public:
     void addKeyFrame(const KeyFrame& kf) override;
     void addConstraints(const std::vector<Constraint>& constraints) override;
     bool optimize() override;
-    /// 建图结束时的最后一次优化 (批量回环精化): 全高斯代价 (不加 Huber/Cauchy), 不做单次修正幅度事务检查
+    /// 建图结束时的最后一次优化 (批量回环精化): 保留 Huber/Cauchy 鲁棒核, 同样做单次修正幅度事务检查
     bool optimizeFinal() override;
     /// 轮速因子开启时需要周期性优化 (不再依赖回环触发)
     // 2D 先验/轮速因子都需要周期优化, 否则后端只在有回环时才跑, 因子永不生效.
@@ -73,7 +73,7 @@ private:
     std::vector<RelPoseConstraint> snapshot_constraints_;
     size_t snapshot_last_success_ = 0;
     bool has_snapshot_ = false;
-    // optimizeFinal() 期间为真: 残差块不加鲁棒核, 且跳过 "单次修正幅度" 事务检查
+    // optimizeFinal() 期间为真: 允许更多迭代 (鲁棒核与事务检查仍然保留)
     bool final_pass_ = false;
 
     int optimize_period_ = 10;

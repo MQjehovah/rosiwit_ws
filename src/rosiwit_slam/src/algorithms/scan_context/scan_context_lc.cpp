@@ -297,8 +297,12 @@ Constraint ScanContextLoopClosure::makeConstraint(const KeyFrameRecord& cand, co
         sig_yaw = m_match_sigma_yaw_deg;
     } else if (m.yaw_sharp >= m_match_obs_min_drop && ev_tight >= 2) {
         sig_yaw = (ev_tight >= 3) ? m_match_sigma_yaw_weak_tight_deg : m_match_sigma_yaw_soft_deg;
-    } else if (std::fabs(dth) > m_match_yaw_free_cap_deg * M_PI / 180.0) {
-        dth = 0.0;   // 不可观测/不可信方向上的 yaw 测量是噪声, 不能要求几度的修正
+    } else {
+        // 2026-12-18: 不可观测 (yaw_sharp < min) 或只有 1 个证据的弱 yaw 一律用里程计.
+        // 旧逻辑只丢弃 > yaw_free_cap_deg (5deg) 的测量, 留下的 <=5deg 噪声仍会以 20deg sigma
+        // 入图; 实测 loop23 (obs yaw=0.023, evidence=1) 带入 -5deg 修正, 一次 optimize 把末端
+        // 扭了 4.26deg / 1.35m.
+        dth = 0.0;
     }
     // 测量 (候选水平机体系)
     const double mx = ox + c_t * utx + c_l * ulx;

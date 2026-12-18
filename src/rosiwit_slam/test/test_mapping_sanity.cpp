@@ -47,24 +47,41 @@ TEST(DivergenceLatch, SpeedJustBelowLimitIsFine) {
 
 TEST(DivergenceLatch, ImpossibleSpeedLatches) {
     DivergenceLatch latch(5.0);
-    EXPECT_TRUE(latch.feed(odomAt(1.0, 0.0, 0.0, 1500.0)));              // 现场末端速度
+    // 连续 3 帧超限才锁存: 单帧尖峰 (手持甩动/一次 IMU 缺口) 不应永久丢弃整段会话.
+    EXPECT_FALSE(latch.feed(odomAt(1.0, 0.0, 0.0, 1500.0)));             // 现场末端速度
+    EXPECT_FALSE(latch.feed(odomAt(1.1, 0.0, 0.0, 1500.0)));
+    EXPECT_TRUE(latch.feed(odomAt(1.2, 0.0, 0.0, 1500.0)));
     EXPECT_TRUE(latch.diverged());
     EXPECT_DOUBLE_EQ(latch.speed(), 1500.0);
-    EXPECT_DOUBLE_EQ(latch.time(), 1.0);
+    EXPECT_DOUBLE_EQ(latch.time(), 1.2);
+}
+
+TEST(DivergenceLatch, SingleSpeedSpikeDoesNotLatch) {
+    DivergenceLatch latch(5.0);
+    EXPECT_FALSE(latch.feed(odomAt(1.0, 0.0, 0.0, 9.0)));
+    EXPECT_FALSE(latch.feed(odomAt(1.1, 0.1, 0.0, 1.0)));                // 恢复正常, 计数器清零
+    EXPECT_FALSE(latch.feed(odomAt(1.2, 0.2, 0.0, 9.0)));
+    EXPECT_FALSE(latch.feed(odomAt(1.3, 0.3, 0.0, 9.0)));
+    EXPECT_FALSE(latch.feed(odomAt(1.4, 0.4, 0.0, 1.0)));
+    EXPECT_FALSE(latch.diverged());
 }
 
 TEST(DivergenceLatch, LatchStaysAfterSpeedLooksNormalAgain) {
     DivergenceLatch latch(5.0);
     latch.feed(odomAt(1.0, 0.0, 0.0, 1500.0));
-    EXPECT_FALSE(latch.feed(odomAt(1.1, 24000.0, 16000.0, 0.0)));        // 之后速度回落也不算恢复
+    latch.feed(odomAt(1.1, 0.0, 0.0, 1500.0));
+    latch.feed(odomAt(1.2, 0.0, 0.0, 1500.0));
+    EXPECT_FALSE(latch.feed(odomAt(1.3, 24000.0, 16000.0, 0.0)));        // 之后速度回落也不算恢复
     EXPECT_TRUE(latch.diverged());
 }
 
 TEST(DivergenceLatch, OnlyFirstTripIsReported) {
     DivergenceLatch latch(5.0);
-    EXPECT_TRUE(latch.feed(odomAt(1.0, 0.0, 0.0, 9.0)));
-    EXPECT_FALSE(latch.feed(odomAt(1.1, 9.0, 0.0, 99.0)));               // 日志只打一次
-    EXPECT_DOUBLE_EQ(latch.speed(), 9.0);                                // 记的是第一次
+    EXPECT_FALSE(latch.feed(odomAt(1.0, 0.0, 0.0, 9.0)));
+    EXPECT_FALSE(latch.feed(odomAt(1.1, 0.0, 0.0, 9.0)));
+    EXPECT_TRUE(latch.feed(odomAt(1.2, 0.0, 0.0, 9.0)));
+    EXPECT_FALSE(latch.feed(odomAt(1.3, 9.0, 0.0, 99.0)));               // 日志只打一次
+    EXPECT_DOUBLE_EQ(latch.speed(), 9.0);                                // 记的是触发时的速度
 }
 
 TEST(DivergenceLatch, NonFiniteLatches) {
@@ -82,6 +99,8 @@ TEST(DivergenceLatch, NonFiniteLatches) {
 TEST(DivergenceLatch, ResetClearsForTheNextSession) {
     DivergenceLatch latch(5.0);
     latch.feed(odomAt(1.0, 0.0, 0.0, 1500.0));
+    latch.feed(odomAt(1.1, 0.0, 0.0, 1500.0));
+    latch.feed(odomAt(1.2, 0.0, 0.0, 1500.0));
     latch.reset();
     EXPECT_FALSE(latch.diverged());
     EXPECT_FALSE(latch.feed(odomAt(0.0, 0.0, 0.0, 1.0)));

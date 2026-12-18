@@ -84,6 +84,10 @@ struct BatchLoopParams {
     double odom_yaw_deg = 0.3;     // 相邻关键帧相对 yaw 噪声 (deg)
     double resid_thr = 5.0;        // 归一化残差 (sigma) 超过此值的回环被剔除
     double drop_frac = 0.05;       // 每轮最多剔除的比例 (至少 3 条)
+    // 解后整体残差门限 (归一化 sigma): 中位数/rms 超限说明约束集仍互相矛盾,
+    // 安全网拒绝本次精化 (2026-12-18 实测一次压短 20m 的结果 median 0.81/rms 1.35).
+    double resid_median_max = 0.75;
+    double resid_rms_max = 1.25;
     int iters = 30;
 };
 
@@ -122,7 +126,8 @@ public:
     /// 3) 鲁棒位姿图 (全高斯代价): 求解 -> 剔除残差最大的回环 -> 再求解, 直到没有回环超过 resid_thr.
     ///    loops[*].active/resid 被更新; poses = 精化后的 (x, y, yaw) * N.
     ///    sane (可空): 精化后相邻关键帧的步长/航向增量相对里程计的改变是否都在物理范围内
-    ///    (步长改变 > 1 m 或航向增量改变 > 5 deg 即为 false, 调用方应放弃本次精化).
+    ///    (步长改变 > 0.25 m 或航向增量改变 > 1 deg 即为 false), 且解后回环残差中位数/rms
+    ///    不超过 resid_median_max/resid_rms_max; 不满足时调用方应放弃本次精化.
     /// 返回每轮日志.
     static std::string solve(const std::vector<BatchLoopKeyframe>& kfs, const BatchLoopParams& p,
                              std::vector<BatchLoop>& loops, std::vector<double>& poses, bool* sane = nullptr);

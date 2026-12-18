@@ -1029,16 +1029,18 @@ bool SlamPipeline::handleMapping(const SyncPackage& pkg, SlamOutput& out) {
         // 一律不入后端/回环库/地图. 以前只靠 "与上一帧相距 <= 5m" 过滤, 而发散后前端以 5m/s
         // 匀速漂移、每帧 3m, 全部通过了过滤: 140004361 末尾 IMU 断流后的 ~200 个关键帧
         // 带着真实点云被放到几百米外, 存图前的批量回环精化又把它们往回拉, 整段末端轨迹被带偏.
-        bool kf_ok = !m_mapping_latch.diverged() &&
-                     kf.pose.trans.allFinite() && kf.pose.rot.allFinite() &&
-                     std::fabs(kf.pose.trans.z()) <= 50.0;
+        const bool pose_sane = !m_mapping_latch.diverged() &&
+                               kf.pose.trans.allFinite() && kf.pose.rot.allFinite() &&
+                               std::fabs(kf.pose.trans.z()) <= 50.0;
+        bool kf_ok = pose_sane;
+        bool stale_gate_reject = false;
         if (kf_ok && m_have_map_kf) {
             const double dp = (kf.pose.trans - m_last_map_kf.trans).norm();
             const double dr = Eigen::AngleAxisd(
                 kf.pose.rot * m_last_map_kf.rot.transpose()).angle();
             // 关键帧按距离生成, 正常相邻关键帧步长 1.0~1.1 m (整包 p99.9 = 1.12 m); 前端漂移时
             // 每步 3 m 也能通过原来的 5 m 门限, 这里收紧到 2.5 m.
-            if (dp > 2.5 || dr > 1.2) kf_ok = false;
+            if (dp > 2.5 || dr > 1.2) { kf_ok = false; stale_gate_reject = true; }
         }
         if (!kf_ok) {
             // 每轮会话重新计数 (原来是函数级 static: 跑久了"前 10 条"额度用光后
@@ -1048,7 +1050,19 @@ bool SlamPipeline::handleMapping(const SyncPackage& pkg, SlamOutput& out) {
                           << " p=" << kf.pose.trans.transpose()
                           << " (total=" << m_kf_skip_log << ")" << std::endl;
             }
+            // 一次关键帧跳变后 m_last_map_kf 不更新, 后续正常帧会一直超过 2.5m 被永久拒绝
+            // (v2 实测丢了尾段 150 帧). 若未触发发散锁存且连续 5 帧都是参考帧过期,
+            // 重设参考帧到当前帧, 防止后续关键帧被饿死.
+            if (stale_gate_reject && pose_sane && ++m_kf_stale_reject >= 5) {
+                std::cerr << "[Map] re-seed last map keyframe after "
+                          << m_kf_stale_reject << " consecutive stale-gate rejections"
+                          << std::endl;
+                m_last_map_kf = kf.pose;
+                m_have_map_kf = true;
+                m_kf_stale_reject = 0;
+            }
         } else {
+            m_kf_stale_reject = 0;
             m_last_map_kf = kf.pose;
             m_have_map_kf = true;
             ++m_frame_count;
