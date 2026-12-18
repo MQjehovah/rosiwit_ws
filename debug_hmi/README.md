@@ -40,9 +40,12 @@ mv ~/.local/node-v18.20.4-linux-x64 ~/.local/node
 
 ```bash
 cp .env.example .env.local
-# VITE_BRIDGE_URL=wss://dev.xzrobot.com/terminal/tunnel/<SN>/<TOKEN>/127.0.0.1/9100/
+# VITE_BRIDGE_URL=wss://dev.xzrobot.com/terminal/tunnel/XZ-SC50/<SN>/127.0.0.1/9100/?token=<TOKEN>
 # VITE_TUNNEL_URL=wss://…（同上，会出现在顶栏的「远程隧道」预设里）
 ```
+
+远程隧道的 `?token=...` 从 terminal 页面「设备隧道」复制（默认 30 分钟有效）；
+过期后重新复制即可，连接失败时可以据此判断是否 token 失效。
 
 ## 显示模型（RViz 风格）
 
