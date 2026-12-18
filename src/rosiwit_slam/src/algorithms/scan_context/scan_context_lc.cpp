@@ -437,7 +437,12 @@ std::vector<Constraint> ScanContextLoopClosure::detectConstraints(bool& any) {
     cands.reserve(cand_end);
     for (size_t i = 0; i < cand_end; ++i) {
         if (!m_keyframes[i].has_descriptor || m_keyframes[i].pts_fine.x.size() < 30) continue;
-        const double pd = (m_keyframes[i].pose.trans - latest.pose.trans).norm();
+        // 2026-12-18: 回环匹配只在水平面 (x/y/yaw) 上做, 距离门也必须只看 XY.
+        // 原来用 3D norm 把 z 漂移算进去: 手持长包前端 z 漂了 -10m 后,
+        // 终点回访起点时空间候选和 odom 门 (10m) 会把起点帧全部过滤掉,
+        // 导致同一段底部走廊/弯道两次经过始终无法闭合 (双层墙).
+        const double pd = std::hypot(m_keyframes[i].pose.trans.x() - latest.pose.trans.x(),
+                                     m_keyframes[i].pose.trans.y() - latest.pose.trans.y());
         cands.push_back({i, 0.0, pd, m_spatial_loop_radius_m > 0.0 && pd <= m_spatial_loop_radius_m});
     }
     if (cands.empty()) {
