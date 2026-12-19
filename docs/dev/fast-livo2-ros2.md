@@ -150,19 +150,19 @@ ros2 bag play remap_ros2 --clock
   - 注意：NTU VIRAL 的相机是 **mono8 单色相机**，所以点云颜色 `r==g==b`（100%），看起来是黑白；
     彩色建图见 6.4 的 Retail_Street。
 
-#### 建图结果（`docs/artifacts/fastlivo2_ntu_eee03/`）
+#### 建图结果（`docs/dev/artifacts/fastlivo2_ntu_eee03/`）
 
 点云俯视（按高度着色，红线为轨迹）：
 
-![map top view](../artifacts/fastlivo2_ntu_eee03/map_topdown_height.png)
+![map top view](artifacts/fastlivo2_ntu_eee03/map_topdown_height.png)
 
 3D 斜视图：
 
-![map 3d](../artifacts/fastlivo2_ntu_eee03/map_3d_height.png)
+![map 3d](artifacts/fastlivo2_ntu_eee03/map_3d_height.png)
 
 轨迹与真值对比（红=FAST-LIVO2，蓝=Leica GT）：
 
-![traj vs gt](../artifacts/fastlivo2_ntu_eee03/traj_vs_gt.png)
+![traj vs gt](artifacts/fastlivo2_ntu_eee03/traj_vs_gt.png)
 
 文件：
 
@@ -204,15 +204,15 @@ ros2 bag play remap_ros2 --clock
     （`[ savePCD ] voxel 0.05 m: 18895135 -> 779848 points (int64 grid)`）；
   - 颜色统计 mean `[124, 115, 109]`、std `[62, 59, 59]` —— 是真实彩色（不是灰度）。
 
-#### 结果（`docs/artifacts/fastlivo2_retail_street/`）
+#### 结果（`docs/dev/artifacts/fastlivo2_retail_street/`）
 
 3D 街景（可以看到店铺招牌、绿植，说明 RGB 正常）：
 
-![retail 3d](../artifacts/fastlivo2_retail_street/retail_3d_rgb.png)
+![retail 3d](artifacts/fastlivo2_retail_street/retail_3d_rgb.png)
 
 俯视（真实 RGB）：
 
-![retail top](../artifacts/fastlivo2_retail_street/retail_topdown_rgb.png)
+![retail top](artifacts/fastlivo2_retail_street/retail_topdown_rgb.png)
 
 > 对比：NTU VIRAL 的相机是 **mono8 单色相机**，所以点云 `r==g==b`（100%）看起来是黑白的；
 > Retail_Street 是彩色相机，才有上面的颜色。这是数据源差异，不是算法问题。
@@ -221,7 +221,7 @@ ros2 bag play remap_ros2 --clock
 > 会因整数溢出**静默返回原始点云**。本包已改成内置的 `voxelDownsampleInt64()`（int64 key，
 > 21 bit/轴，哈希表 + 质心/颜色平均），0.05 m 甚至更小都能正常降采样；
 > 上面这次运行已直接用节点内 0.05 m 降采样（779,848 点）。
-> `docs/artifacts/` 里放的 PCD 是再按 0.1%~99.9% 去掉离群点后的版本（729,701 点），仅便于可视化。
+> `docs/dev/artifacts/` 里放的 PCD 是再按 0.1%~99.9% 去掉离群点后的版本（729,701 点），仅便于可视化。
 
 ### 6.5 核心版 `fast_livo2_frontend`（离线回放验证）
 
@@ -251,9 +251,9 @@ NTU VIRAL `eee_03`（整段 181 s）结果：
 
 轨迹对比（红=核心，绿=独立包，蓝=Leica 真值，均已 SE3 对齐）：
 
-![compare](../artifacts/fastlivo2_core_ntu_eee03/compare_core_vs_standalone.png)
+![compare](artifacts/fastlivo2_core_ntu_eee03/compare_core_vs_standalone.png)
 
-结果文件：`docs/artifacts/fastlivo2_core_ntu_eee03/`
+结果文件：`docs/dev/artifacts/fastlivo2_core_ntu_eee03/`
 （`trajectory_eee03.txt`、`metrics.txt`、`traj_vs_gt.png`、`compare_core_vs_standalone.png`）。
 
 ### 6.6 标准节点 + `default.yaml`（播包出图，正式管线）
@@ -310,13 +310,13 @@ NTU VIRAL `eee_03`（整段 181 s）实测：
 
 轨迹对比（红=标准节点，绿=离线回放，蓝=Leica 真值，均 SE3 对齐）：
 
-![compare](../artifacts/fastlivo2_stdnode_ntu_eee03/compare_stdnode_vs_replay.png)
+![compare](artifacts/fastlivo2_stdnode_ntu_eee03/compare_stdnode_vs_replay.png)
 
 建图结果（高度着色；`eee_03` 相机是 mono8，彩色点实际是灰度，用高度色看得更清楚）：
 
-![map3d](../artifacts/fastlivo2_stdnode_ntu_eee03/map_3d.png)
+![map3d](artifacts/fastlivo2_stdnode_ntu_eee03/map_3d.png)
 
-结果文件：`docs/artifacts/fastlivo2_stdnode_ntu_eee03/`
+结果文件：`docs/dev/artifacts/fastlivo2_stdnode_ntu_eee03/`
 （`trajectory_eee03.txt`、`metrics.txt`、`map_3d.png`、`map_top.png`、
 `compare_stdnode_vs_replay.png`、`node_tail.txt`）。PCD 不入库。
 

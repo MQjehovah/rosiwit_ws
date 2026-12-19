@@ -30,7 +30,7 @@
 | # | 线程 | 谁创建 | 周期/触发 | 干什么 |
 |---|---|---|---|---|
 | T1 | `io_spinner` | `main.cpp` `AsyncSpinner(1)` | 事件 | 默认回调队列：IMU/雷达/scan/odom/lift 订阅、`/initialpose`；3 个定时器**只做触发**（投递任务，不转换） |
-| T2 | `srv_spinner` | `main.cpp` `AsyncSpinner(1, srv_queue_)` | 事件 | 9 个服务的回调（与 T1 隔离，见 `docs/ros1/ros1_code_review.md` P1-1） |
+| T2 | `srv_spinner` | `main.cpp` `AsyncSpinner(1, srv_queue_)` | 事件 | 9 个服务的回调（与 T1 隔离，见 `docs/dev/ros1/ros1_code_review.md` P1-1） |
 | T3 | `slam_tick` | `PeriodicThread` | 20 ms | `/lio_odom` + **大消息排空**（每次最多一条：点云/轨迹/栅格/整图） |
 | T4 | `slam_pub` | `PeriodicThread` | 20 ms | 只发**小消息**：`/curr_localization_pose`、`/slam/info`、`/slam_warning_code`、TF `map->odom`；并**投递** planar 任务 |
 | T5 | `frontend` | `SlamAlgorithm` | 输入驱动 | 消费 IMU/激光队列，`processImu/processLidar`、`base_->tryPopAndProcess()`（持 `core_mu_`） |

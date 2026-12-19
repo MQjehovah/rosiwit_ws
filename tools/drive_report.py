@@ -307,7 +307,7 @@ def report_erosion(log):
         # 它和之后某帧的 target_points 常常不是同一份裁剪, 差值带有位置造成的误差 (几个百分点)。
         print('近似 (旧日志, 没有 [TargetBuild]): 采样的裁剪点数 -> 1~20s 后目标点数, 两个数可能来自不同位置的裁剪')
         print('  (11-27 那趟的近似值给出 "判死 47~1109", 但文件逐点对比是 0: 当时判死点落盘时被写成 128'
-              ' (11-28 修复, 见 docs/handover/HANDOVER_2026-11-27.md §1.6); 现在以 tools/wmap_diff.py 为准)')
+              ' (11-28 修复, 见 docs/archive/handover/HANDOVER_2026-11-27.md §1.6); 现在以 tools/wmap_diff.py 为准)')
         rows = []
         for b in log.builds:
             d = next((d for d in log.drops if b['t'] + 1.0 <= d['t'] <= b['t'] + 20.0), None)

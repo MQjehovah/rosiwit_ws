@@ -533,7 +533,7 @@ git commit -am "feat(exploration): region-aware frontier preference via /room_la
 
 **Files:**
 - Create: `scripts/sim/explore_eval.py`
-- Create: `docs/artifacts/explore_baseline.json`（首批基线数据）
+- Create: `docs/dev/artifacts/explore_baseline.json`（首批基线数据）
 
 **Interfaces:**
 - Produces: `python3 scripts/sim/explore_eval.py --scenario <world> --runs 5 --out <json>`
@@ -556,7 +556,7 @@ def test_metrics_from_trace(tmp_path):
 
 - [ ] **Step 4: 跑测试确认通过** → PASS
 
-- [ ] **Step 5: 在仿真里跑基线**（`distance` 模式 + `enable_gain: false` + `region_pref: false`），5 次取中位，存 `docs/artifacts/explore_baseline.json`。
+- [ ] **Step 5: 在仿真里跑基线**（`distance` 模式 + `enable_gain: false` + `region_pref: false`），5 次取中位，存 `docs/dev/artifacts/explore_baseline.json`。
 
 - [ ] **Step 6: Commit**
 

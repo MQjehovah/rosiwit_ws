@@ -4,7 +4,7 @@
 
 | 文档 | 内容 |
 |---|---|
-| [`../runbooks/ros1_deploy_runbook.md`](../runbooks/ros1_deploy_runbook.md) | 部署/回滚/版本/现场配置手册 |
+| [`../../runbooks/ros1_deploy_runbook.md`](../../runbooks/ros1_deploy_runbook.md) | 部署/回滚/版本/现场配置手册 |
 | `ros1_navigation_architecture.md` | ROS1 导航架构（`rosiwit_navigation_ros1`） |
 | `ros1_thread_model.md` | ROS1 SLAM 节点线程模型（2026-11-20 设计） |
 | `ros1_interface_audit.md` | 与厂家 `xz_3d_slam` 接口兼容审计 |
