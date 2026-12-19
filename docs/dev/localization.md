@@ -14,6 +14,47 @@
 - ROS1 接口兼容层见 [`ros1.md`](ros1.md) 和
   [`../runbooks/ros1_deploy_runbook.md`](../runbooks/ros1_deploy_runbook.md)。
 
+### 1.1 定位状态机口径（2026-12-19 核对代码）
+
+文档统一采用五态概念模型 `INIT / CREDIBLE / DEGRADED / LOST / RELOCATE`，但代码里分三层，
+含义不能混用：
+
+| 层次 | 取值 | 说明 |
+|---|---|---|
+| 文档概念状态 | `INIT / CREDIBLE / DEGRADED / LOST / RELOCATE` | 用于学习文档与跨模块讨论的统一口径 |
+| 核心健康监测 `MonitorLevel`（`localization_stage_types.h`） | `INIT=0 / CREDIBLE=1 / DEGRADED=2 / LOST=3` | 健康等级分类；**没有独立的 RELOCATE 枚举** |
+| 核心定位状态 `ILocalization::Status`（`i_localization.h`） | `INIT / LOCALIZED / LOST` | 定位生命周期；原 `RECOVERING` 语义已并入 `INIT`（未确认/重定位中） |
+| ROS1 `/slam/info.location_status`（`pose_publisher.cpp`） | `0=SUCCESS(LOCALIZED) / 1=INIT(RECOVERING/重定位中) / 2=FAILED(LOST)` | 对外协议映射；`DEGRADED` 不单独映射，仍属 `LOCALIZED` 侧 |
+| ROS1 `[locstate] health` 日志 | `0=INIT / 1=TRACKING / 2=DEGRADED / 3=LOST` | 仅用于日志展示（按 matching_degree 细分），不是 `/slam/info` 字段 |
+
+关键结论：
+
+- `CREDIBLE/DEGRADED` 是健康等级；`ILocalization::Status` 只有 `INIT/LOCALIZED/LOST`，
+  `DEGRADED` 仍可能返回 `LOCALIZED` 并输出位姿，由上层按降级策略限速/停车；
+- `RELOCATE` 不是核心枚举：它是 `LOST` 后的重定位行为阶段；有界恢复成功或全局重定位
+  找到候选后先进入 `INIT`，连续健康帧验证通过才回到 `LOCALIZED`；
+- 文档统一状态图：
+
+```mermaid
+stateDiagram-v2
+  [*] --> INIT
+  INIT --> CREDIBLE: 连续 N 帧健康
+  INIT --> LOST: 连续 K 帧不健康/超时
+  CREDIBLE --> DEGRADED: 一致性/匹配质量下降
+  DEGRADED --> CREDIBLE: 连续 M 帧恢复
+  CREDIBLE --> LOST: 连续 K 帧严重失效
+  DEGRADED --> LOST: 连续 K 帧不健康
+  LOST --> RELOCATE: 开始重定位
+  RELOCATE --> INIT: 找到候选位姿，进入验证
+  RELOCATE --> LOST: 失败/超时
+```
+
+代码位置：
+- `src/rosiwit_slam/include/slam_core/localization_stage_types.h`：`MonitorLevel` 枚举；
+- `src/rosiwit_slam/include/slam_core/i_localization.h`：`ILocalization::Status` 与 `RECOVERING → INIT` 注释；
+- `src/rosiwit_slam/src/algorithms/localization/localization_pipeline.cpp`：状态迁移与 `INIT → LOCALIZED` / `LOCALIZED → LOST` 计数；
+- `ros1_ws/src/rosiwit_slam_ros1/src/interface/pose_publisher.cpp`：`location_status` 与日志 `health` 映射。
+
 ## 2. 关键问题与结论
 
 ### 2.1 原地转弯丢定位（2026-11-23）

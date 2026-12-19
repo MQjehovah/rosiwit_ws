@@ -69,9 +69,12 @@
 
 | 中文 | 英文 | 说明 |
 |---|---|---|
-| 健康度 | health | 位姿可信程度的整体判断 |
-| 降级 | degraded | 可用但不可信 |
-| 丢失 | lost | 不可用，需重定位 |
+| 健康度 | health | 位姿可信程度的整体判断（INIT / CREDIBLE / DEGRADED / LOST / RELOCATE） |
+| 初始化/未确认 | INIT | 启动、换图或候选位姿验证期 |
+| 可信 | CREDIBLE | 定位正常、位姿可信跟踪 |
+| 降级 | DEGRADED | 可用但可信度下降，需限制使用 |
+| 丢失 | LOST | 不可用，需重定位 |
+| 重定位 | RELOCATE | 主动重定位阶段；可并入 INIT 或独立枚举 |
 | 新息 | innovation | 观测与预测之差 |
 | 卡方检验 | chi-square test | 判断观测是否离群 |
 | 归一化误差平方 | NEES | 校验协方差是否诚实 |

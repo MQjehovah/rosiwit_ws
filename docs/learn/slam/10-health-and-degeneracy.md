@@ -65,16 +65,30 @@ flowchart TB
 
 ## 状态机设计
 
+统一采用五态概念模型：`INIT / CREDIBLE / DEGRADED / LOST / RELOCATE`。
+
+- `INIT`：启动、换图、尚未确认位姿，或重定位候选位姿的验证期；
+- `CREDIBLE`：定位可信，正常跟踪；
+- `DEGRADED`：位姿仍可用但可信度下降，需要限速/限制任务；
+- `LOST`：位姿不可信，必须安全停车并禁止继续执行；
+- `RELOCATE`：主动重定位阶段（概念阶段；实现上可单独枚举，也可能并入 `INIT` 或由后台重定位线程表达）。
+
 ```mermaid
 stateDiagram-v2
   [*] --> INIT
-  INIT --> TRACKING: 连续 N 帧全部判据通过
-  TRACKING --> DEGRADED: 任一判据越界（未连续）
-  DEGRADED --> TRACKING: 连续 M 帧恢复
-  DEGRADED --> LOST: 连续 K 帧越界
-  LOST --> TRACKING: 重定位成功且连续 N 帧通过
-  LOST --> LOST: 重定位失败（保持停车）
+  INIT --> CREDIBLE: 连续 N 帧全部判据通过
+  INIT --> LOST: 连续 K 帧不健康或超时
+  CREDIBLE --> DEGRADED: 任一判据越界（未连续）
+  DEGRADED --> CREDIBLE: 连续 M 帧恢复
+  CREDIBLE --> LOST: 连续 K 帧严重越界
+  DEGRADED --> LOST: 连续 K 帧不健康
+  LOST --> RELOCATE: 触发重定位
+  RELOCATE --> INIT: 找到候选位姿，进入验证期
+  RELOCATE --> LOST: 失败或超时（保持停车）
 ```
+
+> 不要把“健康等级”和“对外生命周期状态”混成一层：前者可以给出 `CREDIBLE/DEGRADED`，
+> 后者可能只暴露 `INIT/LOCALIZED/LOST`。关键是接口语义与下游行为一致，而不是枚举数量相同。
 
 三个参数（N/M/K）决定“灵敏度 vs 稳定性”：
 
@@ -84,13 +98,15 @@ stateDiagram-v2
 
 ## 下游必须消费状态
 
-三态如果没有下游差异，等于没做：
+状态没有下游差异，等于没做：
 
 | 状态 | 规划 | 控制 | 用户可见 |
 |---|---|---|---|
-| TRACKING | 正常 | 正常 | 正常 |
+| INIT | 等待定位确认，不下发长距离任务 | 保持安全/限速或停车 | 初始化/验证中 |
+| CREDIBLE | 正常 | 正常 | 正常 |
 | DEGRADED | 不穿越未知、不做长距离规划 | 降速 | 提示定位质量下降 |
-| LOST | 停止规划 | 停车 | 提示需重定位 |
+| LOST | 停止规划 | 停车 | 提示定位丢失 |
+| RELOCATE | 停止原任务规划 | 保持停车 | 提示重定位中 |
 
 ## 常见坑（类型化）
 
@@ -101,7 +117,7 @@ stateDiagram-v2
 | 有判据但只打日志不生效 | 现场看起来“正常” |
 | 运动学判据用错坐标系 | 误报/漏报同时存在 |
 | 没有记录各判据的越界率 | 无法调参，只能猜 |
-| 三态没有下游差异 | 等于二值 |
+| 状态没有下游差异 | 等于二值 |
 
 ## 自测题
 

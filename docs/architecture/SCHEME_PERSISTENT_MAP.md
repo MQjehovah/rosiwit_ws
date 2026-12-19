@@ -44,11 +44,16 @@ map.overlay.pcd    工作图 = 底图(降采样 0.3) + overlay，**每个点 int
 子图 (session)     机器人中心滚动子图（odom 系，覆盖式更新）。
     定位成功即开建、一直在建；只在"工作图锚不住"时作为匹配目标顶上。
 
-状态机（判据 = fitness_w 与 static_support，见 §4）：
-  LOCALIZED : fitness_w ≥ 0.75 且 static_support ≥ τ_s   → 目标 = 工作图
-  DEGRADED  : fitness_w ≥ 0.75 但 static_support < τ_s   → 目标 = 子图(桥接), 锚冻结
-  LOST      : fitness_w < 0.75 连续 lost_patience 帧      → 重定位
+地图锚定状态机（判据 = fitness_w 与 static_support，见 §4）：
+  CREDIBLE/LOCALIZED : fitness_w ≥ 0.75 且 static_support ≥ τ_s   → 目标 = 工作图
+  DEGRADED           : fitness_w ≥ 0.75 但 static_support < τ_s   → 目标 = 子图(桥接), 锚冻结
+  LOST               : fitness_w < 0.75 连续 lost_patience 帧      → 触发 RELOCATE（重定位）
 ```
+
+> 本节是**地图锚定视角**的状态划分，不是通用定位健康状态机；统一五态口径
+> （`INIT / CREDIBLE / DEGRADED / LOST / RELOCATE`）及与代码枚举 `MonitorLevel`、
+> `ILocalization::Status`、ROS `location_status` 的映射见
+> [`../dev/localization.md`](../dev/localization.md) §1.1。
 
 ## 3. w 账本（唯一权威规则）
 
@@ -147,7 +152,7 @@ w = 128 即 ELite 的 ε 初值 0.5（对数几率 0）。
 锚定判据 static_support = 本帧内点中落在 w≥128 体素的占比
     ≥ τ_s → 允许 map→odom 更新（限速 ≤2cm/0.5°）→ LOCALIZED
     < τ_s → 冻结 map→odom（沿用最后有效值）→ DEGRADED（位姿照发）
-    连续 lost_patience 帧 fitness_w < 0.75 → LOST → 重定位
+    连续 lost_patience 帧 fitness_w < 0.75 → LOST → RELOCATE（重定位）
 大幅修正 > 0.5 m → 按"重定位事件"处理，不静默拉回
 ```
 
