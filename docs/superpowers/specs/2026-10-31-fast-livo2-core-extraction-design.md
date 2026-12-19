@@ -2,7 +2,7 @@
 
 > 日期：2026-10-31
 > 状态：待评审
-> 关联：`docs/dev/fast-livo2-ros2.md`、`ros2_ws/src/fast_livo2`（独立包，作为参考实现与验证基准）
+> 关联：`docs/archive/details/mapping/fast-livo2-ros2.md`、`ros2_ws/src/fast_livo2`（独立包，作为参考实现与验证基准）
 
 ## 1. 意图（为什么做）
 
@@ -232,7 +232,7 @@ ROS2 SlamNode ── onImu  ─┐
 4. **ROS2 接口**：订阅图像 + 配置 + 彩色地图发布；用 NTU `eee_03` 复测。
 5. **ROS1 接口**（可选/后续）：`input_pipeline` 图像接入 + 配置。
 6. **回归与文档**：`fast_lio2` 回归、standalone 测试、更新
-   `docs/dev/fast-livo2-ros2.md` 与核心 README。
+   `docs/archive/details/mapping/fast-livo2-ros2.md` 与核心 README。
 
 ## 6. 验证标准
 

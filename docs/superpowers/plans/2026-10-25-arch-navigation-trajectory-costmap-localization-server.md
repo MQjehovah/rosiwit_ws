@@ -241,7 +241,7 @@
 > ### 覆盖路线化（下一轮的唯一方向，已与用户确认）
 > **问题定性**：缺陷不在控制器，而在覆盖层的路径契约——每行重规划 + approach
 > 拼接，导致 nav2 那套"跟一条稳定路径"的跟踪律失效（实测照搬后只剩 22.6%、
-> 轨迹 162m）。参考实现摘录见 `docs/dev/nav2-rpp-reference.md`。
+> 轨迹 162m）。参考实现摘录见 `docs/archive/details/navigation/nav2-rpp-reference.md`。
 >
 > **做法**（参考 `fields2cover` 的 SwathGenerator+Route、`opennav_coverage`
 > 的一次出 route）：

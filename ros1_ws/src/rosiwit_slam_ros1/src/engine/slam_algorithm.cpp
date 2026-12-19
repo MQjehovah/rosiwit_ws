@@ -102,7 +102,7 @@ void SlamAlgorithm::start()
     frontend_.reset(new rosiwit_common::Thread("slam_fe",
         [this](rosiwit_common::CancelToken token) { frontendLoop(token); }));
     // 发布不再由引擎驱动: 小消息走 io 线程的 20ms 定时器, 大消息在线程池任务里
-    // 就地 publish (见 docs/dev/ros1/ros1_thread_model.md)。
+    // 就地 publish (见 docs/archive/details/ros1/ros1_thread_model.md)。
     ROS_INFO("[slam_algo] started: frontend thread%s",
              executor_ ? " (+ injected executor)" : "");
 }

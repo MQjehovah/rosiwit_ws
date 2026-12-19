@@ -5,7 +5,7 @@
 #   ./scripts/sim/run_nav_sim.sh --driver stress --label new
 #   ./scripts/sim/run_nav_sim.sh --driver goal --label old --binary ~/sim_verify/node_old
 #
-# 前置: ROS1 melodic + ~/rosiwit_ws/ros1_ws 已 catkin_make, 见 docs/dev/nav-ros1-thread-model.md
+# 前置: ROS1 melodic + ~/rosiwit_ws/ros1_ws 已 catkin_make, 见 docs/archive/details/navigation/nav-ros1-thread-model.md
 # 注意: 不要开 `set -u` —— sourcing /opt/ros/*/setup.bash 会引用未定义变量。
 set -o pipefail
 

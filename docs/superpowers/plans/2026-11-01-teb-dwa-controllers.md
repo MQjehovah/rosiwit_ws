@@ -147,5 +147,5 @@ Modify `scripts/sim/run_nav_sim.sh`（`--goal x,y,yaw`、`--keepout-at t,x,y`）
 
 - [ ] **Step 1:** 先单场景冒烟（teb × corridor × clean），确认不崩、≤8 ms
 - [ ] **Step 2:** 跑完 4×2×5×3 = 120 次（每次数十秒，分批跑）
-- [ ] **Step 3:** 写 `docs/dev/controller-comparison-2026-11.md`：表格 + 归因（控制层/规划层/安全层）
+- [ ] **Step 3:** 写 `docs/archive/details/navigation/controller-comparison-2026-11.md`：表格 + 归因（控制层/规划层/安全层）
 - [ ] **Step 4:** 提交

@@ -8,7 +8,7 @@
 
 **Tech Stack:** C++17 / catkin (ROS1 melodic) / gtest / WSL2 + Gazebo 仿真（`scripts/sim/run_nav_sim.sh`）
 
-**Spec:** 证据与本轮定位过程见 `docs/dev/nav-ros1-thread-model.md`（线程模型 + 仿真 A/B 方法）与下方 Background。
+**Spec:** 证据与本轮定位过程见 `docs/archive/details/navigation/nav-ros1-thread-model.md`（线程模型 + 仿真 A/B 方法）与下方 Background。
 
 ## Background（本轮实测数据，WSL Gazebo）
 
@@ -200,7 +200,7 @@ git commit -am "fix(nav): 路径轮廓检查被拒时先放宽规划余量重试
 - [ ] **Step 1: 写复现脚本**（先不改参数，量基线：`replan_on_blocked=false`、`replan_max_interval=20`）
 - [ ] **Step 2: 量基线 3 次**，记录：被堵后多久换路、是否进 recovery、最终状态
 - [ ] **Step 3: 调参复测**（`replan_on_blocked=true`、`replan_max_interval` 8、`replan_min_interval` 1.5）同场景 3 次
-- [ ] **Step 4: 把有数据支撑的参数写进 `simulation.yaml`，并把结论写进 `docs/dev/nav-ros1-thread-model.md`**
+- [ ] **Step 4: 把有数据支撑的参数写进 `simulation.yaml`，并把结论写进 `docs/archive/details/navigation/nav-ros1-thread-model.md`**
 - [ ] **Step 5: 提交**
 
 ```bash

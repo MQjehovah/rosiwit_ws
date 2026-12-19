@@ -154,15 +154,15 @@ ros2 bag play remap_ros2 --clock
 
 点云俯视（按高度着色，红线为轨迹）：
 
-![map top view](artifacts/fastlivo2_ntu_eee03/map_topdown_height.png)
+![map top view](../../../dev/artifacts/fastlivo2_ntu_eee03/map_topdown_height.png)
 
 3D 斜视图：
 
-![map 3d](artifacts/fastlivo2_ntu_eee03/map_3d_height.png)
+![map 3d](../../../dev/artifacts/fastlivo2_ntu_eee03/map_3d_height.png)
 
 轨迹与真值对比（红=FAST-LIVO2，蓝=Leica GT）：
 
-![traj vs gt](artifacts/fastlivo2_ntu_eee03/traj_vs_gt.png)
+![traj vs gt](../../../dev/artifacts/fastlivo2_ntu_eee03/traj_vs_gt.png)
 
 文件：
 
@@ -208,11 +208,11 @@ ros2 bag play remap_ros2 --clock
 
 3D 街景（可以看到店铺招牌、绿植，说明 RGB 正常）：
 
-![retail 3d](artifacts/fastlivo2_retail_street/retail_3d_rgb.png)
+![retail 3d](../../../dev/artifacts/fastlivo2_retail_street/retail_3d_rgb.png)
 
 俯视（真实 RGB）：
 
-![retail top](artifacts/fastlivo2_retail_street/retail_topdown_rgb.png)
+![retail top](../../../dev/artifacts/fastlivo2_retail_street/retail_topdown_rgb.png)
 
 > 对比：NTU VIRAL 的相机是 **mono8 单色相机**，所以点云 `r==g==b`（100%）看起来是黑白的；
 > Retail_Street 是彩色相机，才有上面的颜色。这是数据源差异，不是算法问题。
@@ -251,7 +251,7 @@ NTU VIRAL `eee_03`（整段 181 s）结果：
 
 轨迹对比（红=核心，绿=独立包，蓝=Leica 真值，均已 SE3 对齐）：
 
-![compare](artifacts/fastlivo2_core_ntu_eee03/compare_core_vs_standalone.png)
+![compare](../../../dev/artifacts/fastlivo2_core_ntu_eee03/compare_core_vs_standalone.png)
 
 结果文件：`docs/dev/artifacts/fastlivo2_core_ntu_eee03/`
 （`trajectory_eee03.txt`、`metrics.txt`、`traj_vs_gt.png`、`compare_core_vs_standalone.png`）。
@@ -310,11 +310,11 @@ NTU VIRAL `eee_03`（整段 181 s）实测：
 
 轨迹对比（红=标准节点，绿=离线回放，蓝=Leica 真值，均 SE3 对齐）：
 
-![compare](artifacts/fastlivo2_stdnode_ntu_eee03/compare_stdnode_vs_replay.png)
+![compare](../../../dev/artifacts/fastlivo2_stdnode_ntu_eee03/compare_stdnode_vs_replay.png)
 
 建图结果（高度着色；`eee_03` 相机是 mono8，彩色点实际是灰度，用高度色看得更清楚）：
 
-![map3d](artifacts/fastlivo2_stdnode_ntu_eee03/map_3d.png)
+![map3d](../../../dev/artifacts/fastlivo2_stdnode_ntu_eee03/map_3d.png)
 
 结果文件：`docs/dev/artifacts/fastlivo2_stdnode_ntu_eee03/`
 （`trajectory_eee03.txt`、`metrics.txt`、`map_3d.png`、`map_top.png`、

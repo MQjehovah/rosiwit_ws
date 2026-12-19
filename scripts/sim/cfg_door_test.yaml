@@ -64,7 +64,7 @@ costmap_update_rate: 5.0
 # spinner 线程数
 # 1 = 单线程 (默认)。控制/传感器回调都在同一个 spinner 上, action/path 生命周期无竞态。
 # 重活 (updateCostmap + publishLocalCostmap) 已挪到节点内 costmap_worker_ 线程,
-# 代价地图不需要再加 spinner; 见 docs/dev/nav-ros1-thread-model.md
+# 代价地图不需要再加 spinner; 见 docs/archive/details/navigation/nav-ros1-thread-model.md
 spinner_threads: 1
 
 # ---- 重规划策略 ----

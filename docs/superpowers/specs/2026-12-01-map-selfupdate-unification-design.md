@@ -2,7 +2,7 @@
 
 状态：**草案，待评审**（未动代码）
 对象：`src/rosiwit_slam`（核心）＋ `ros1_ws/src/rosiwit_slam_ros1`（接口层）
-背景文档：`docs/dev/2026-12-01-localization-optimization-review.md`（现状测绘＋性能分档）
+背景文档：`docs/archive/details/localization/2026-12-01-localization-optimization-review.md`（现状测绘＋性能分档）
 
 ---
 
