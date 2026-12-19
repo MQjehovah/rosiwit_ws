@@ -425,7 +425,7 @@ git commit -m "feat(slam-ros2): feed camera images and publish colored cloud for
 **Interfaces:**
 - 使用 Task 9 的 ROS2 节点 + `fast_livo2_frontend`，跑 `eee_03_ros2`（1x，181 s）。
 
-- [ ] **Step 1: 记录基线**：先跑独立包（已有 `docs/artifacts/fastlivo2_ntu_eee03/metrics.txt`，ATE 0.257 m）作为对照。
+- [ ] **Step 1: 记录基线**：先跑独立包（已有 `docs/dev/artifacts/fastlivo2_ntu_eee03/metrics.txt`，ATE 0.257 m）作为对照。
 
 - [ ] **Step 2: 跑核心版**（关闭后端/回环以对齐口径）：
   `global.modules.frontend: fast_livo2_frontend`、`backend` 置空/关闭、`mapping.camera.*` 填 NTU 内参。
@@ -437,7 +437,7 @@ Expected: ATE ≤ 0.30 m；轨迹长度 ~137 m；VIO 持续更新；无 error。
 - [ ] **Step 4: 提交结果与文档**
 
 ```bash
-git add scripts/eval_ate.py docs/dev/fast-livo2-ros2.md docs/artifacts/
+git add scripts/eval_ate.py docs/dev/fast-livo2-ros2.md docs/dev/artifacts/
 git commit -m "test(slam-core): verify fast_livo2 core on NTU VIRAL eee_03"
 ```
 

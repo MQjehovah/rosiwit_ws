@@ -144,7 +144,7 @@
 >   `scripts/recovery_check.py`。
 >
 > ### 覆盖完成率的继续修复（第二轮）
-> 用可视化定位（`docs/artifacts/coverage_before_rowfix.png`：区域上方整片橙色
+> 用可视化定位（`docs/dev/artifacts/coverage_before_rowfix.png`：区域上方整片橙色
 > = 被一次性标记 blocked）后修了三处：
 > 1. **行缺少"离墙车体半径"校验**：新增 `CoverageConfig::robot_inset`
 >    （= footprint 半宽 0.31m）+ `halo_` 距离场；`passable()` 同时要求
@@ -164,8 +164,8 @@
 > - 可视化工具（纯 python，不依赖 numpy/matplotlib）：
 >   `scripts/render_coverage.py`（地图+覆盖状态+轨迹）、
 >   `scripts/render_route.py`（地图+轨迹按速度着色+目标圈）。
->   产物示例：`docs/artifacts/coverage_before_rowfix.png`、
->   `docs/artifacts/route_clean_mppi.png`。
+>   产物示例：`docs/dev/artifacts/coverage_before_rowfix.png`、
+>   `docs/dev/artifacts/route_clean_mppi.png`。
 > - 定位拉偏回归也固化：`scripts/localization_kidnap_check.py`
 >   （实测 0.8s / 0.131m 恢复，health 回 TRACKING，accepted=1 coast=0）。
 >
@@ -221,7 +221,7 @@
 >
 > 实测（3×2 m，sweep 0.5，speed 0.25）：**97.1%（5.83/6.00 m²），
 > `done: rate=0.971` blocked=0.18 m²，轨迹 27.5 m**，图上能看到 4 行平行
-> 往返 + 端点掉头的弓字形（`docs/artifacts/coverage_boustrophedon_97.png`）。
+> 往返 + 端点掉头的弓字形（`docs/dev/artifacts/coverage_boustrophedon_97.png`）。
 > 仍未到 100%：左上/左中还有 0.18 m²（区域边缘 + 一个左端小环），
 > 下一步是把行端点的 headland 与 `xy_goal_tolerance` 对齐、以及消除左端小环。
 >
@@ -235,7 +235,7 @@
 > 4. 太短的行（<0.4m）不要跟，也不要用 disk 标 blocked（会吃掉 3.65 m² 区域），
 >    改成按行线段标记
 >
-> 可视化：`docs/artifacts/coverage_before_rowfix.png`（修前行线死循环）、
+> 可视化：`docs/dev/artifacts/coverage_before_rowfix.png`（修前行线死循环）、
 > `coverage_after_rowfix.png`（95%）、`coverage_99p5_6m2.png`（6 m² / 99.5%）。
 >
 > ### 覆盖路线化（下一轮的唯一方向，已与用户确认）
@@ -536,7 +536,7 @@ g++ -O2 -std=c++17 -I include -I src -I /usr/include/eigen3 \
 python3 plan_coverage.py /tmp/r.csv /tmp/reg_roomA.txt 0.5 0.31
 ```
 
-证据：`docs/artifacts/plan_map_roomA_{rot,arc}.png`、`plan_map_roomA_{rot,arc}_cov.png`、
+证据：`docs/dev/artifacts/plan_map_roomA_{rot,arc}.png`、`plan_map_roomA_{rot,arc}_cov.png`、
 `plan_map_L_arc[_cov].png`、`plan_map_clutter_arc[_cov].png`、`plan_3x2_{rot,arc}.png`。
 
 ---

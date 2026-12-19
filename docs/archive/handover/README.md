@@ -1,8 +1,8 @@
 # 交接记录
 
 按时间倒序保留每次收尾快照；旧快照中的参数、设备状态和待办可能已过期，执行前先对照当前配置和
-[`../architecture/SCHEME_PERSISTENT_MAP.md`](../architecture/SCHEME_PERSISTENT_MAP.md) 及
-[`../runbooks/`](../runbooks/) 最新手册。
+[`../../architecture/SCHEME_PERSISTENT_MAP.md`](../../architecture/SCHEME_PERSISTENT_MAP.md) 及
+[`../../runbooks/`](../../runbooks/) 最新手册。
 
 | 文档 | 覆盖范围 |
 |---|---|

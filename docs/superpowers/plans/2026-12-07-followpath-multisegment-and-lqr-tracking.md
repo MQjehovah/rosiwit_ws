@@ -70,7 +70,7 @@ Verify：启动日志 `config fingerprint` 带 controller=lqr；`rosparam get` �
 
 - 用 5L path.json seg0/seg1、以及合成路径，跑仿真对比：
   原版 vs 新版（lat95、航向 3 s p2p、用时、w 饱和率）。
-- 记录到 spec/plan 或 `docs/analysis/`（可选）。
+- 记录到 spec/plan 或 `docs/dev/`（可选）。
 
 Verify：5L seg0 @0.5：用时 ≤ 62 s、航向 p2p 中位 ≤ 8°、lat95 ≤ 10 cm。
 
