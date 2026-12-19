@@ -13,7 +13,12 @@
 | 足迹/碰撞轮廓 | footprint | 用于避障的真实车体多边形轮廓 |
 | 外参 | extrinsic | 传感器/车体间的刚体变换 |
 | 位姿 | pose | 位置 + 姿态（2D 为 `x,y,yaw`；3D 为 SE(3)） |
-| 定位健康 | localization health | GOOD / DEGRADED / LOST 等可信度状态 |
+| 定位健康 | localization health | 位姿可信程度的整体判断，统一五态：INIT / CREDIBLE / DEGRADED / LOST / RELOCATE |
+| 初始化/未确认 | INIT | 启动、换图、尚未确认位姿，或重定位候选位姿的验证期 |
+| 可信 | CREDIBLE | 定位正常、位姿可信跟踪 |
+| 降级 | DEGRADED | 位姿仍可用但可信度下降，需限速/限制任务 |
+| 丢失 | LOST | 位姿不可信，必须安全停车 |
+| 重定位 | RELOCATE | 主动重定位阶段；实现上可并入 INIT 或独立枚举 |
 | 位姿年龄 | pose age | 当前时间与位姿时间戳之差 |
 | 重定位 | relocalization | 丢失后重新确定全局位姿 |
 | 定位跳变 | pose jump | 位姿在相邻时刻发生非连续跳变 |

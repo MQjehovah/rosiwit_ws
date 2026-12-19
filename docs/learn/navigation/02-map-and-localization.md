@@ -31,7 +31,7 @@ free_thresh: 0.25
 |---|---|---|
 | `map→odom` + `odom→base` | 给 TF 全局位姿 | 定位跳变会传遍所有下游 |
 | `/odom` / 速度 | 控制器前馈与平滑 | 误差累积/打滑 |
-| 健康状态（good/degraded/lost） | 任务/安全降级 | 指标单一导致“自信地错” |
+| 健康状态（INIT/CREDIBLE/DEGRADED/LOST/RELOCATE） | 任务/安全降级 | 指标单一导致“自信地错” |
 
 **关键原则**：导航不能只消费位姿，还必须消费**置信度/健康状态**；否则定位丢失后控制器仍会“正常”执行错误路径。
 
@@ -51,20 +51,26 @@ free_thresh: 0.25
 
 ## 4. 定位健康的基本设计
 
+统一按五态描述（不同代码实现可能把 `RELOCATE` 合并进 `INIT` 或单独枚举）：
+
 ```mermaid
 stateDiagram-v2
-  [*] --> GOOD
-  GOOD --> DEGRADED: 匹配分数/一致性下降
-  DEGRADED --> GOOD: 恢复稳定
+  [*] --> INIT
+  INIT --> CREDIBLE: 连续 N 帧通过校验
+  INIT --> LOST: 连续 K 帧不健康或超时
+  CREDIBLE --> DEGRADED: 匹配分数/一致性下降
+  DEGRADED --> CREDIBLE: 连续 M 帧恢复稳定
+  CREDIBLE --> LOST: 连续 K 帧严重越界
   DEGRADED --> LOST: 持续超阈/过期
-  LOST --> RELOCALIZING: 发起重定位
-  RELOCALIZING --> GOOD: 重定位通过校验
-  RELOCALIZING --> LOST: 失败/超时
+  LOST --> RELOCATE: 发起重定位
+  RELOCATE --> INIT: 找到候选位姿并进入验证
+  RELOCATE --> LOST: 失败/超时（保持停车）
 ```
 
 - 每个状态都必须有进入/退出条件与超时；
 - 单指标（如匹配分数）不足以判定健康，需至少两个相互独立的证据（匹配 + 运动学一致性、多帧一致性等）；
-- 降级状态应触发明确行为（限速/靠边停/任务暂停），而不是静默继续。
+- 降级状态应触发明确行为（限速/靠边停/任务暂停），而不是静默继续；
+- `LOST` 与 `RELOCATE` 期间都应保持安全停车，不能继续执行原路径。
 
 ## 5. 实现要点
 
