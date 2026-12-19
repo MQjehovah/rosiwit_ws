@@ -821,13 +821,13 @@ Expected: `0 errors, 0 failures`；节点日志与 override 内容同 Task 3 Ste
 ### Task 7: 文档与收尾验证
 
 **Files:**
-- Modify: `docs/ros1_deploy_runbook.md`
+- Modify: `docs/runbooks/ros1_deploy_runbook.md`
 - Modify: `docs/superpowers/specs/2026-12-09-extrinsic-source-design.md`（补一句 `init_z` 部分已被取代）
 - Modify: `docs/superpowers/specs/2026-12-10-config-naming-align-design.md`（状态行 + 文末验证记录）
 
 - [x] **Step 1: 更新 runbook**
 
-`git grep -nE 'planar_lock_enable|planar_lock_z|ground_follow_z|init_z|imu_init_samples|wheel_min_span' -- docs/ros1_deploy_runbook.md`
+`git grep -nE 'planar_lock_enable|planar_lock_z|ground_follow_z|init_z|imu_init_samples|wheel_min_span' -- docs/runbooks/ros1_deploy_runbook.md`
 逐处换成新键名；补一段"升级注意"：
 - ROS1 出厂建图默认 `mapping.frontend.planar.mode: lock_zrp`（地面锁在 z=0，footprint 坐标系）；
 - `sensor_height` 实机由 TF（`base_footprint ← 传感器`）推导，启动日志看 `[planar] sensor_height=… (TF …)`；

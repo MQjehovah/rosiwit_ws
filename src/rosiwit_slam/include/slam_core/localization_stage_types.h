@@ -230,7 +230,7 @@ struct LocalMapConfig {
     double cache_move = 0.5;         // 位姿移动小于该值时复用上一帧局部地图(m)
     // ---- 子图窗口锚 (2026-11-25 实验后默认关闭) ----
     // 想法: 只有"已验证帧"才把窗口中心吸附到匹配位姿, 弱帧保持旧锚点, 防止弱匹配
-    // 把子图窗口带偏. 同包对照(见 docs/LOCALIZATION_ANCHOR_2026-11-25.md):
+    // 把子图窗口带偏. 同包对照(见 docs/archive/LOCALIZATION_ANCHOR_2026-11-25.md):
     //   关闭 98.5~99.8%; 打开 lag=1m 99.4%; 打开 lag=8m+可信门限 85.6%(单次).
     // 没有证据显示更好, 而窗口滞后本身有"把匹配往后拽"的风险 -> 默认关, 仅留实验.
     bool   anchor_hold = false;          // 总开关; false = 按当前估计建图(旧行为)
@@ -636,7 +636,7 @@ struct MaintainerConfig {
     // <= 0: 回落到历史值 0.2m/2°。
     double view_min_trans = 2.0;
     double view_min_rot_deg = 30.0;
-    // ---- w 证据模型 (2026-11-27, 移植 ELite 式 5/6; docs/SCHEME_PERSISTENT_MAP.md §3) ----
+    // ---- w 证据模型 (2026-11-27, 移植 ELite 式 5/6; docs/architecture/SCHEME_PERSISTENT_MAP.md §3) ----
     // 一票的强度随"观测到地图点的距离 x"指数衰减, x → 1.2σ 时归零 (中性)。不再有
     // "落在体素里就记满票"的硬边界 —— 那个体素边界正是底图被侵蚀的根源 (实机 3 分钟
     // 判死 1.06 万点): free 票对掠过墙面 30cm 内的射线全记满, 命中票却只认与地图点同体素。

@@ -23,7 +23,7 @@ namespace rosiwit_common
 
 // ---- 线程优先级 (nice) ----
 // 只用普通调度策略里的 nice (同进程线程之间比较), **不碰 SCHED_FIFO/RR**:
-// 系统级实时优先级曾让整机硬重启 (docs/ros1_deploy_runbook.md §4.1)。
+// 系统级实时优先级曾让整机硬重启 (docs/runbooks/ros1_deploy_runbook.md §4.1)。
 // 背景 (2026-12-05): 整机过载时栅格重建/发布/后端与跑激光-惯性里程计的跟踪线程平权,
 // 跟踪线程被拖到每秒只处理 28 个 IMU, 里程计发散。后台线程创建时降优先级。
 inline constexpr int kNiceTracking = -5;         // 跟踪线程: 调低 nice 需要 CAP_SYS_NICE, 设不上就保持 0

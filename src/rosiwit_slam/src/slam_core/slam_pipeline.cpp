@@ -772,7 +772,7 @@ void SlamPipeline::onLidar(const LidarFrame& f) {
 
 namespace {
 // 跟踪线程的实时优先级。systemd 单元用 LimitRTPRIO=40 放行 (xzrobot.service.d/10-slam-rt.conf, 见
-// docs/ros1_deploy_runbook.md §4.1); 没放行时 pthread_setschedparam 返回 EPERM。
+// docs/runbooks/ros1_deploy_runbook.md §4.1); 没放行时 pthread_setschedparam 返回 EPERM。
 constexpr int kTrackRTPriority = 40;
 
 const char* schedPolicyName(int policy) {

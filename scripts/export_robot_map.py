@@ -2,7 +2,7 @@
 """把一次建图结果导出成机器人（xz_3d_slam）可直接使用的地图包。
 
 背景：机器人内部 SLAM 的 xzmap 有几条硬约定，任一条不对，定位就会"看起来贴墙、
-实际 inlier 上不去"。这些约定是在真机上逐项验证出来的（见 docs/robot_map_export.md）：
+实际 inlier 上不去"。这些约定是在真机上逐项验证出来的（见 docs/runbooks/map_import_export.md）：
 
 1. 关键帧点必须是**关键帧局部坐标**
      map_updater.cpp:581     保存: p_local = T⁻¹ · p_world

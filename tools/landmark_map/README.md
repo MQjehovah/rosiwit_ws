@@ -31,7 +31,7 @@
 `poses.csv`：`kf,t,x,y,yaw,session`（建图/优化后的关键帧位姿）。
 
 观测账本由 **插件节点** `reflector_observe_node.py` 现场产出
-（`type=reflector_pair`，带 `yaw`），见 `docs/reflector_pair_plugin.md`。
+（`type=reflector_pair`，带 `yaw`），见 `docs/dev/reflector_pair_plugin.md`。
 
 ## 工具
 

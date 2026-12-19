@@ -62,7 +62,7 @@ CloudType::Ptr filterByMapProximity(const CloudType::Ptr& scan,
 /// 本例只"上报"这组量用于诊断: 用本估计器算出的 λmin/λmax 在正常帧只有 ~4e-3,
 /// 与 degeneracy_ratio_soft(0.05) 量纲不匹配, 直接把 has_hessian 置位会让
 /// partial_update 把正常帧的修正压到 ~8% -> 实测 14% LOST. 要启用必须先按现场
-/// 数据重新标定 soft 门限 (见 docs/HANDOVER_2026-11-25_device_sync.md).
+/// 数据重新标定 soft 门限 (见 docs/handover/HANDOVER_2026-11-25_device_sync.md).
 /// 返回 false = 有效平面点不足(<30), 不可判定 (此时调用方应保持原行为).
 bool evaluateObservability(const pcl::KdTreeFLANN<PointType>& kdtree,
                            const CloudType& scan,

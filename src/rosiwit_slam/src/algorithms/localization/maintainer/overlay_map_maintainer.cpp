@@ -305,7 +305,7 @@ uint32_t OverlayMapMaintainer::currentUnitKey() const {
 }
 
 // ============================================================================
-// w 证据模型 (2026-11-27, 移植 ELite 式 5/6; docs/SCHEME_PERSISTENT_MAP.md §3)
+// w 证据模型 (2026-11-27, 移植 ELite 式 5/6; docs/architecture/SCHEME_PERSISTENT_MAP.md §3)
 //
 // 旧模型: 命中 = 扫描端点**落在体素里** +8; free = 射线采样点**落在体素里** -8。
 // 体素 0.3m 下这两条硬边界一个太松一个太紧: free 票对从墙前 30cm 内掠过的射线全记满,
