@@ -3,6 +3,7 @@
 > 汇总自 `nav-ros1-thread-model.md`、`nav2-rpp-reference.md`、`controller-comparison-2026-11.md`、
 > `narrow-door-075-investigation.md`、`2026-10-28-hardening-wave.md`、`2026-10-29-audit-wave.md`
 > 及 `ros1_navigation_architecture.md`；最后更新：2026-12-19。
+> 系统原理与工程方法见 [`../learn/navigation/README.md`](../learn/navigation/README.md)。
 
 ## 1. 模块与默认架构
 
