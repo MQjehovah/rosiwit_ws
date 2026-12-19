@@ -114,7 +114,7 @@ graph LR
 
 **验收**：20 场景回放，p95 < 5 s、召回 > 95%、误锁 < 1%；单次检索 CPU < 200 ms；失败有明确原因码。
 
-**进展（2026-11，详见 [docs/dev/relocalization-speedup.md](docs/dev/relocalization-speedup.md)）**
+**进展（2026-11，详见 [docs/archive/details/localization/relocalization-speedup.md](docs/archive/details/localization/relocalization-speedup.md)）**
 
 - 新增 core 基准工具 `tools/reloc_bench`：地图 + 轨迹 → N 个"冷启动"场景（地图内合成扫描 + 噪声/丢点），
   输出 p50/p95/max、召回、误锁，可复现、无 ROS 依赖。

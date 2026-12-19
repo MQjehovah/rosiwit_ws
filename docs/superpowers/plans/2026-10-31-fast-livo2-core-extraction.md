@@ -420,7 +420,7 @@ git commit -m "feat(slam-ros2): feed camera images and publish colored cloud for
 
 **Files:**
 - Create: `scripts/eval_ate.py`（SE3 Umeyama，读 TUM 位姿与 GT）
-- Modify: `docs/dev/fast-livo2-ros2.md`（追加核心版验证记录）
+- Modify: `docs/archive/details/mapping/fast-livo2-ros2.md`（追加核心版验证记录）
 
 **Interfaces:**
 - 使用 Task 9 的 ROS2 节点 + `fast_livo2_frontend`，跑 `eee_03_ros2`（1x，181 s）。
@@ -437,7 +437,7 @@ Expected: ATE ≤ 0.30 m；轨迹长度 ~137 m；VIO 持续更新；无 error。
 - [ ] **Step 4: 提交结果与文档**
 
 ```bash
-git add scripts/eval_ate.py docs/dev/fast-livo2-ros2.md docs/dev/artifacts/
+git add scripts/eval_ate.py docs/archive/details/mapping/fast-livo2-ros2.md docs/dev/artifacts/
 git commit -m "test(slam-core): verify fast_livo2 core on NTU VIRAL eee_03"
 ```
 
@@ -447,7 +447,7 @@ git commit -m "test(slam-core): verify fast_livo2 core on NTU VIRAL eee_03"
 
 **Files:**
 - Create: `scripts/record_odom_baseline.py`（或复用现有录制脚本）
-- Modify: `docs/dev/fast-livo2-ros2.md`
+- Modify: `docs/archive/details/mapping/fast-livo2-ros2.md`
 
 - [ ] **Step 1: 改动前基线**：用本地 bag（或 NTU）跑 `fast_lio2_frontend`，保存 `odom_pose` 为 TUM。
 
@@ -458,7 +458,7 @@ Expected: 最大漂移 < 1 cm，ATE 变化 < 0.01 m。
 - [ ] **Step 3: 提交**
 
 ```bash
-git add scripts/record_odom_baseline.py docs/dev/fast-livo2-ros2.md
+git add scripts/record_odom_baseline.py docs/archive/details/mapping/fast-livo2-ros2.md
 git commit -m "test(slam-core): fast_lio2 regression baseline after LIVO integration"
 ```
 
@@ -468,7 +468,7 @@ git commit -m "test(slam-core): fast_lio2 regression baseline after LIVO integra
 
 **Files:**
 - Modify: `README.md`（`src/rosiwit_slam`）
-- Modify: `docs/dev/fast-livo2-ros2.md`
+- Modify: `docs/archive/details/mapping/fast-livo2-ros2.md`
 - Modify: `docs/superpowers/specs/2026-10-31-fast-livo2-core-extraction-design.md`（状态改为"已实现"）
 
 - [ ] **Step 1: 更新架构文档**（核心算法列表加 `fast_livo2`，前端选择说明、yaml 示例、GPLv3 提示）。

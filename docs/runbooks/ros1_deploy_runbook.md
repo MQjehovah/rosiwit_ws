@@ -181,7 +181,7 @@ sudo systemctl restart xzrobot
 - 我们节点启动是 `startup_mode: mapping`（`config/default.yaml`）。App 切图后会变 LOCALIZATION；
   若要开机即定位，改这个参数。
 - `/lio_odom`、`/slam/fusion_diag` 仍在发；`/world_cloud` 已删除（导航改订原始雷达，见
-  `docs/dev/ros1/ros1_thread_model.md` §2）。
+  `docs/archive/details/ros1/ros1_thread_model.md` §2）。
 - 本次没跑长时间定位精度对比（需要实车走一段）；建议上机后跑 10 分钟并看
   `[locstate]` 的 `matching` 与 `location_status` 抖动。
 

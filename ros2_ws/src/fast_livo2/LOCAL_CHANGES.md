@@ -92,4 +92,4 @@
 
 ## 构建 / 运行 / 验证
 
-见 `docs/dev/fast-livo2-ros2.md`。
+见 `docs/archive/details/mapping/fast-livo2-ros2.md`。

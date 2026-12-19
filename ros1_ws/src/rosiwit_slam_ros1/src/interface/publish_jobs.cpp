@@ -1,7 +1,7 @@
 // ============================================================================
 // publish_jobs.cpp — 低价值/耗时消息: 构造 + 发布都在线程池里做
 //
-// 线程模型 (§docs/dev/ros1/ros1_thread_model.md):
+// 线程模型 (§docs/archive/details/ros1/ros1_thread_model.md):
 //   io  线程: 订阅回调 + 20ms 心跳 (位姿/TF/slam_info/告警码, 都是小消息)
 //   pool     : 点云抽稀/转换、栅格转 msg、2D 匹配、在线标定 —— 含它们自己的 publish
 // 大消息不再经过任何"输出线程": ROS1 的 publish() 在调用线程上序列化, 与其来回转手,

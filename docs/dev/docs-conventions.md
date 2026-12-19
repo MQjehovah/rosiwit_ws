@@ -11,6 +11,7 @@
 5. 目录约定（顶层 6 类）：
    - 设计规格放 `docs/superpowers/specs/YYYY-MM-DD-<topic>-design.md`，实施计划放 `docs/superpowers/plans/`；
    - 当前方案总纲放 `docs/architecture/`；可执行运维手册放 `docs/runbooks/`；
-   - 现场复盘/审查结论/专项实验/ROS1 专项放 `docs/dev/`（ROS1 在 `docs/dev/ros1/`，图表在 `docs/dev/artifacts/`）；
+   - 技术主题汇总放 `docs/dev/`（mapping/localization/navigation/ros1），图表放 `docs/dev/artifacts/`；
+     原始详细调查文档归档在 `docs/archive/details/`；
    - 学习资料放 `docs/learn/`；
    - 交接快照放 `docs/archive/handover/`；被取代的方案/实验放 `docs/archive/`。
