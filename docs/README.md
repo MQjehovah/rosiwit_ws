@@ -12,7 +12,7 @@
   - [`dev/localization.md`](dev/localization.md)：定位链路、原地转丢定位、全局重定位、线程/帧耗时、优化评审
   - [`dev/navigation.md`](dev/navigation.md)：导航/规划/控制、窄通道、线程模型与加固记录
   - [`dev/ros1.md`](dev/ros1.md)：ROS1 接口兼容层结构与验证汇总
-- **学习资料**：[`learn/slam/README.md`](learn/slam/README.md)（SLAM 00~12 章 + 附录）。
+- **学习资料**：[`learn/slam/README.md`](learn/slam/README.md)（SLAM 00~12 章 + 附录）、[`learn/navigation/README.md`](learn/navigation/README.md)（导航 00~12 章 + 附录）。
 - **设计/计划历史**：`superpowers/specs/`、`superpowers/plans/`。
 - **历史与详细归档**：`archive/`（旧方案）、`archive/handover/`（交接快照）、`archive/details/`（合并前的详细调查记录）。
 
@@ -23,7 +23,7 @@
 | `architecture/` | 当前有效方案总纲 |
 | `runbooks/` | 可执行运维手册 + `deploy/` 脚本与 launch 模板 |
 | `dev/` | 活跃主题汇总（mapping/localization/navigation/ros1）、文档约定、图表（`dev/artifacts/`） |
-| `learn/` | SLAM 学习文档系列 |
+| `learn/` | SLAM 与导航学习文档系列（`slam/`、`navigation/`） |
 | `superpowers/` | 设计规格 `specs/` 与实施计划 `plans/` |
 | `archive/` | 旧方案、交接快照（`archive/handover/`）、详细调查原文（`archive/details/`） |
 
@@ -45,7 +45,8 @@
 - [`dev/docs-conventions.md`](dev/docs-conventions.md)：文档写作约定。
 
 ### 学习
-- [`learn/slam/README.md`](learn/slam/README.md)：SLAM 系统学习系列。
+- [`learn/slam/README.md`](learn/slam/README.md)：SLAM 系统学习系列（00~12 章 + 附录）。
+- [`learn/navigation/README.md`](learn/navigation/README.md)：导航系统学习系列（00~12 章 + 附录）。
 
 ## 历史归档
 
