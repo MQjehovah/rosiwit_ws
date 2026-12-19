@@ -144,7 +144,7 @@
 - 没有 TF 高度的环境（出厂建图 `lock_zrp`）：建图告警并按 `none`（与改动前一样不锁地面），节点照常启动、定位不受
   影响；日志有 `[FastLio2 Config] WARN: … 按 none 处理` 和 `[planar] sensor_height=config (TF … unavailable)`
   两行可查。要锁地面：修好 TF，或在建图配置里给 `mapping.frontend.planar.sensor_height`。
-- 现场配置里的旧键不再生效（按出厂值走）：升级前要按对照表改名（见 `docs/ros1_deploy_runbook.md` §17）。
+- 现场配置里的旧键不再生效（按出厂值走）：升级前要按对照表改名（见 `docs/runbooks/ros1_deploy_runbook.md` §17）。
 - 现场配置里若还写着旧键：不读取；建图解析器打一条 WARN 指出旧键已废弃、新键是什么。
 
 ## 验证
@@ -244,7 +244,7 @@
 | 出厂 yaml 叶子核对 | 7 份相对改动前逐叶子对比：只删旧键、改名（值不变）、新增 `planar.{mode, z, sensor_height}`；**0 个叶子改值** |
 
 现场配置巡查（2026-12-10，只读）：14003AO3 有 `imu_init_samples: 400`、14003AO7 有 `planar_lock_enable: true` +
-`planar_lock_z: 0.0`，升级前要按 `docs/ros1_deploy_runbook.md` §17 处理；14003BP6 无旧键；14004361 / 14004861 没有现场配置文件。
+`planar_lock_z: 0.0`，升级前要按 `docs/runbooks/ros1_deploy_runbook.md` §17 处理；14003BP6 无旧键；14004361 / 14004861 没有现场配置文件。
 
 ### 评审后修复（2026-12-10，整条分支的独立审查之后）
 

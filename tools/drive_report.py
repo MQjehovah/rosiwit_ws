@@ -6,7 +6,7 @@
     python3 tools/drive_report.py <日志路径> 02:39:40             # 指定日志与起始时刻 (今天)
     python3 tools/drive_report.py <日志> 02:39:40 --speed 0.6 0.95 --by-speed
 
-各节看什么 (背景见 docs/SCHEME_PERSISTENT_MAP.md §3.1):
+各节看什么 (背景见 docs/architecture/SCHEME_PERSISTENT_MAP.md §3.1):
   侵蚀     被 w 账本判死的工作图点 (底图 + 已升格提交点)。两个精确来源: 账本的 [maint] dead_base (全局判死体素总数, 每 100 帧
            一条) 和 [TargetBuild] (每次建目标时这份裁剪里剔除了多少点)。健康: ~0 且不随时间涨;
            涨到上千还在线性增长 = 账本在删真实的墙。旧日志没有这两行时回退到近似配对 (见 report_erosion)。
@@ -307,7 +307,7 @@ def report_erosion(log):
         # 它和之后某帧的 target_points 常常不是同一份裁剪, 差值带有位置造成的误差 (几个百分点)。
         print('近似 (旧日志, 没有 [TargetBuild]): 采样的裁剪点数 -> 1~20s 后目标点数, 两个数可能来自不同位置的裁剪')
         print('  (11-27 那趟的近似值给出 "判死 47~1109", 但文件逐点对比是 0: 当时判死点落盘时被写成 128'
-              ' (11-28 修复, 见 docs/HANDOVER_2026-11-27.md §1.6); 现在以 tools/wmap_diff.py 为准)')
+              ' (11-28 修复, 见 docs/handover/HANDOVER_2026-11-27.md §1.6); 现在以 tools/wmap_diff.py 为准)')
         rows = []
         for b in log.builds:
             d = next((d for d in log.drops if b['t'] + 1.0 <= d['t'] <= b['t'] + 20.0), None)
