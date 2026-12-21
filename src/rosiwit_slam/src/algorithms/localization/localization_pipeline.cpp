@@ -674,6 +674,22 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
             sc.min_score         = getv<double>(lm, "min_score", sc.min_score);
             sc.min_margin        = getv<double>(lm, "min_margin", sc.min_margin);
             sc.min_overlap       = getv<double>(lm, "min_overlap", sc.min_overlap);
+            m_landmark_cfg.min_input_points =
+                getv<int>(lm, "min_input_points", m_landmark_cfg.min_input_points);
+            m_landmark_cfg.min_sig_points =
+                getv<int>(lm, "min_sig_points", m_landmark_cfg.min_sig_points);
+            m_landmark_cfg.use_intensity_landmarks =
+                getv<bool>(lm, "use_intensity_landmarks", m_landmark_cfg.use_intensity_landmarks);
+            m_landmark_cfg.landmark_intensity_min =
+                getv<double>(lm, "landmark_intensity_min", m_landmark_cfg.landmark_intensity_min);
+            m_landmark_cfg.learn_min_fitness =
+                getv<double>(lm, "learn_min_fitness", m_landmark_cfg.learn_min_fitness);
+            m_landmark_cfg.learn_voxel_m =
+                getv<double>(lm, "learn_voxel_m", m_landmark_cfg.learn_voxel_m);
+            m_landmark_cfg.max_landmark_points =
+                getv<int>(lm, "max_landmark_points", m_landmark_cfg.max_landmark_points);
+            m_landmark_cfg.min_landmark_points =
+                getv<int>(lm, "min_landmark_points", m_landmark_cfg.min_landmark_points);
         }
     }
     // 快照只在 enabled 时构建 (shadow 也需要快照才能统计)。
@@ -922,12 +938,18 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
                       "dynamic removal requested but map_maintainer=none -> disabled");
         }
     }
-    // 长走廊 landmark 沿轴跟踪 (默认关): 无状态、纯内存, 不写任何缓存文件。
+    // 长走廊强度 landmark 沿轴跟踪 (默认关): 无状态、纯内存, 不写任何缓存文件。
     if (m_landmark_cfg.enabled) {
         m_landmark_tracker = std::make_unique<LandmarkAxisTracker>(m_landmark_cfg);
+        if (m_landmark_cfg.use_intensity_landmarks) {
+            m_intensity_landmarks = std::make_unique<IntensityLandmarkMap>(
+                m_landmark_cfg.learn_voxel_m,
+                static_cast<size_t>(std::max(1, m_landmark_cfg.max_landmark_points)));
+        }
         diag::log('I', "LocPipeline",
                   std::string("corridor landmark tracker enabled (shadow=") +
-                      (m_landmark_cfg.shadow ? "1" : "0") + ")");
+                      (m_landmark_cfg.shadow ? "1" : "0") +
+                      (m_intensity_landmarks ? ", intensity_landmarks=1" : "") + ")");
     }
     // 地图更新线程 (见头文件 m_map_update): 在初始化线程上创建; 线程入口自己再显式降回普通调度,
     // 不依赖创建者是什么调度策略。
@@ -2158,6 +2180,12 @@ void LocalizationPipeline::setMapData(const MapData& data) {
         m_snapshot_valid = false;
     }
     m_has_cached_target = false;
+    if (m_intensity_landmarks) m_intensity_landmarks->clear();
+    {
+        std::lock_guard<std::mutex> lk(m_ext_landmark_mu);
+        m_ext_landmark_pts.clear();
+        m_ext_landmark_stamp = -1.0;
+    }
     resetSessionMap();
     resetCorridorState();                  // 换图: 走廊累计量/状态/重锁节流清零
     m_map_path = data.meta.map_id;
@@ -5186,18 +5214,63 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     // 非 ground_plane 的平面约束仍在这里做 (scan_plane 等需要融合前的观测);
     // ground_plane 在融合后对最终输出做 (见下方输出限速之前).
     if (m_planar_cfg.mode != "ground_plane") m_planar.apply(out_pose, scan, ground_scan);
-    // ---- 长走廊 landmark: 沿弱轴连续跟踪 (默认关, 不重锚) ----
-    // 只在走廊退化态、匹配被接受时计算一次 1D 观测; 真正应用在下面融合层
-    // (EKF 做标量增益更新 / direct 直接软修正), 不 reset 任何状态。
+    // ---- 长走廊强度 landmark (2026-12-21): 不标定, 2D/3D 高强回波自学习沿轴 landmark ----
+    //   学习: 定位置信 (LOCALIZED+accepted+fitness>=learn_min_fitness) 时把当前帧 3D 高强点
+    //         和 2D 激光透传高强点 (已在 lidar 系) 按 out_pose 投到 map 系, 体素去重累积。
+    //   匹配: 退化走廊 (Corridor) + accepted 时, 当前高强点 vs landmark map 的 1D 强度/占用
+    //         签名相关 -> 只给沿弱轴 AxisObservation; 真正应用在下面融合层 (shadow 只记日志)。
     AxisObservation landmark_obs;
     bool have_landmark = false;
-    if (m_landmark_tracker && accepted && m_corridor.state() == CorridorState::Corridor &&
-        m_cached_target && !m_cached_target->empty()) {
+    if (m_landmark_tracker) {
+        std::vector<IntensityLandmarkPoint> body_pts;
+        const float ith = static_cast<float>(m_landmark_cfg.landmark_intensity_min);
+        if (scan) {
+            for (const auto& p : scan->points) {
+                if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+                    !std::isfinite(p.intensity) || p.intensity < ith) {
+                    continue;
+                }
+                IntensityLandmarkPoint lp;
+                lp.x = p.x; lp.y = p.y; lp.z = p.z; lp.intensity = p.intensity;
+                body_pts.push_back(lp);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_ext_landmark_mu);
+            if (!m_ext_landmark_pts.empty() && m_ext_landmark_stamp > 0.0 &&
+                f.end_time - m_ext_landmark_stamp <= 0.5 &&
+                m_ext_landmark_stamp - f.end_time <= 0.5) {
+                body_pts.insert(body_pts.end(), m_ext_landmark_pts.begin(),
+                                m_ext_landmark_pts.end());
+            }
+        }
+        if (m_intensity_landmarks && m_status == LOCALIZED && accepted &&
+            res.fitness >= m_landmark_cfg.learn_min_fitness && !body_pts.empty()) {
+            m_intensity_landmarks->addBodyScan(body_pts, out_pose);
+        }
         Eigen::Vector3d axis(res.trans_weak_dir.x(), res.trans_weak_dir.y(), 0.0);
-        if (axis.norm() > 0.2) {
+        if (accepted && m_corridor.state() == CorridorState::Corridor &&
+            axis.norm() > 0.2 && m_intensity_landmarks) {
             axis.normalize();
-            landmark_obs = m_landmark_tracker->observe(match_scan, out_pose, m_cached_target, axis);
-            have_landmark = landmark_obs.valid;
+            if (m_intensity_landmarks->size() >=
+                static_cast<size_t>(std::max(1, m_landmark_cfg.min_landmark_points))) {
+                CloudType::Ptr scan_lm(new CloudType());
+                scan_lm->reserve(body_pts.size());
+                for (const auto& p : body_pts) {
+                    PointType q;
+                    q.x = p.x; q.y = p.y; q.z = p.z; q.intensity = p.intensity;
+                    scan_lm->push_back(q);
+                }
+                ensureCloudDims(*scan_lm);
+                CloudType::Ptr map_lm(new CloudType());
+                m_intensity_landmarks->toCloud(*map_lm);
+                landmark_obs = m_landmark_tracker->observe(scan_lm, out_pose, map_lm, axis);
+                have_landmark = landmark_obs.valid;
+            } else {
+                landmark_obs.reason = "no_landmark_map";
+                landmark_obs.scan_points = static_cast<int>(body_pts.size());
+                landmark_obs.map_points = static_cast<int>(m_intensity_landmarks->size());
+            }
             if (have_landmark) {
                 const double now = out_pose.time;
                 if (now - m_landmark_last_log_s >= 1.0) {
@@ -5208,11 +5281,12 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                        << " score=" << landmark_obs.score
                        << " second=" << landmark_obs.second
                        << " ov=" << landmark_obs.overlap
+                       << " map=" << m_intensity_landmarks->size()
+                       << " scan=" << body_pts.size()
                        << (m_landmark_cfg.shadow ? " shadow=1" : " shadow=0");
                     diag::log('I', "LocPipeline", os.str());
                 }
             } else {
-                // 诊断 (2026-12-02): landmark 之前 0 观测且无日志, 看不出卡在哪道门。
                 const double now = out_pose.time;
                 if (now - m_landmark_last_log_s >= 1.0) {
                     m_landmark_last_log_s = now;
@@ -6529,6 +6603,14 @@ std::string LocalizationPipeline::poseFusionDiagnostics() const {
        << ",\"shadow_trans_diff\":" << d.shadow_trans_diff
         << "}";
     return os.str();
+}
+
+void LocalizationPipeline::onIntensityLandmarks(
+        const std::vector<IntensityLandmarkPoint>& pts, double stamp) {
+    if (!m_landmark_cfg.enabled) return;
+    std::lock_guard<std::mutex> lk(m_ext_landmark_mu);
+    m_ext_landmark_pts = pts;
+    m_ext_landmark_stamp = stamp;
 }
 
 void LocalizationPipeline::onAbsolute(const PoseStamped& pose,

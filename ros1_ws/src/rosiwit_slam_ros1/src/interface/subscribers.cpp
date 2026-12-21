@@ -87,6 +87,55 @@ void Ros1SlamInterface::laserScanCB(const sensor_msgs::LaserScan::ConstPtr& msg)
             }
         }
     }
+    // 2026-12-21: 长走廊不标定强度 landmark: 2D 激光反光贴回波强度饱和 (1000),
+    // 按阈值提取高强光束 -> 转到核心 lidar 系 -> 交给核心做在线 landmark 自学习/沿轴匹配.
+    if (corridor_landmark_enabled_ && corridor_landmark_scan2d_ &&
+        slam_mode_ == SlamMode::LOCALIZATION && msg &&
+        msg->ranges.size() == msg->intensities.size() && !msg->ranges.empty() &&
+        tf_buffer_ && !msg->header.frame_id.empty()) {
+        geometry_msgs::TransformStamped tf_l;
+        bool have_l = (corridor_landmark_lidar_frame_ == msg->header.frame_id);
+        if (have_l) {
+            tf_l.transform.rotation.w = 1.0;
+            tf_l.transform.translation = geometry_msgs::Vector3();
+        } else {
+            try {
+                tf_l = tf_buffer_->lookupTransform(corridor_landmark_lidar_frame_,
+                                                   msg->header.frame_id,
+                                                   msg->header.stamp, ros::Duration(0.03));
+                have_l = true;
+            } catch (const tf2::TransformException&) {
+                have_l = false;
+            }
+        }
+        if (have_l) {
+            const auto& q = tf_l.transform.rotation;
+            const Eigen::Quaterniond rot(q.w, q.x, q.y, q.z);
+            const Eigen::Vector3d trans(tf_l.transform.translation.x,
+                                        tf_l.transform.translation.y,
+                                        tf_l.transform.translation.z);
+            std::vector<rosiwit_slam::IntensityLandmarkPoint> pts;
+            const float th = static_cast<float>(corridor_landmark_scan2d_intensity_min_);
+            for (size_t i = 0; i < msg->ranges.size(); ++i) {
+                const float r = msg->ranges[i];
+                const float it = msg->intensities[i];
+                if (!std::isfinite(r) || !std::isfinite(it) || it < th) continue;
+                if (r < msg->range_min || r > msg->range_max) continue;
+                const double a = msg->angle_min + msg->angle_increment * static_cast<double>(i);
+                const Eigen::Vector3d p_laser(r * std::cos(a), r * std::sin(a), 0.0);
+                const Eigen::Vector3d p = rot * p_laser + trans;
+                rosiwit_slam::IntensityLandmarkPoint up;
+                up.x = static_cast<float>(p.x());
+                up.y = static_cast<float>(p.y());
+                up.z = static_cast<float>(p.z());
+                up.intensity = it;
+                pts.push_back(up);
+            }
+            if (!pts.empty()) {
+                engine_.onIntensityLandmarks(pts, msg->header.stamp.toSec());
+            }
+        }
+    }
     if (scan_window_start_.isZero()) { scan_window_start_ = now; scan_count_ = 0; return; }
     ++scan_count_;
     const double dt = (now - scan_window_start_).toSec();

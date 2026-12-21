@@ -30,6 +30,7 @@
 #include "algorithms/localization/localization_consensus.h"
 #include "algorithms/localization/dynamic/voxel_visibility_filter.h"
 #include "algorithms/localization/landmark/landmark_axis_tracker.h"
+#include "algorithms/localization/landmark/intensity_landmark_map.h"
 #include "slam_core/i_map_store.h"
 
 namespace rosiwit_slam {
@@ -90,6 +91,8 @@ public:
     bool predictAt(double t, PoseStamped& out) override;
     void onAbsolute(const PoseStamped& pose, const Eigen::Matrix<double, 6, 6>& cov,
                     bool trusted = true) override;
+    void onIntensityLandmarks(const std::vector<IntensityLandmarkPoint>& pts,
+                              double stamp) override;
 
     // 供离线评估/调试: 最近一帧配准结果与置信度 (加锁返回快照, 供 ROS2 多线程读)
     MatchResult lastMatch() const {
@@ -281,6 +284,12 @@ private:
     // 每帧一维观测 -> 只挪沿轴分量; 不 reset 先验/融合/子图, 不重锚。
     LandmarkAxisConfig m_landmark_cfg;
     std::unique_ptr<LandmarkAxisTracker> m_landmark_tracker;
+    // 不标定强度 landmark: 定位置信时把 2D/3D 高强回波按当前位姿累积到 map 系,
+    // 退化走廊里与当前高强扫描做沿弱轴 1D 签名相关; 无人工标定/不写缓存文件。
+    std::unique_ptr<IntensityLandmarkMap> m_intensity_landmarks;
+    mutable std::mutex m_ext_landmark_mu;
+    std::vector<IntensityLandmarkPoint> m_ext_landmark_pts;
+    double m_ext_landmark_stamp = -1.0;
     double m_landmark_last_log_s = 0.0;
     double m_last_corridor_submit_t = -1.0e9;
     double m_last_corridor_submit_travel = 0.0;

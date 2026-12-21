@@ -80,6 +80,12 @@ public:
         std::lock_guard<std::mutex> lk(core_mu_);
         if (algo_) algo_->onRelative(pose, cov);
     }
+    /// 2D 激光高强回波点透传 (长走廊不标定强度 landmark)
+    void onIntensityLandmarks(const std::vector<rosiwit_slam::IntensityLandmarkPoint>& pts,
+                              double stamp) {
+        std::lock_guard<std::mutex> lk(core_mu_);
+        if (algo_) algo_->onIntensityLandmarks(pts, stamp);
+    }
     rosiwit_slam::SlamBase* base() const { return base_; }
 
     const std::string& configPath() const { return config_path_; }

@@ -1268,6 +1268,9 @@ localization:
 
     # 长走廊沿弱轴 landmark 跟踪 (纯内存, 无缓存文件; 连续跟踪, 不是重锚)
     # 每帧从 1D 签名相关得到一个沿轴修正量, 只挪沿轴一维; 不 reset 先验/融合/子图。
+    # 2026-12-21: 不标定强度 landmark: 定位置信时把 2D/3D 激光的高强回波 (反光贴)
+    # 在线累积成 map 系 landmark 云 (不依赖底图反射率/无需人工标定), 退化走廊里用
+    # 当前高强回波 vs landmark 云做 1D 强度/占用签名相关 -> 沿弱轴修正。
     corridor_landmark:
       enabled: false
       shadow: true            # 只统计不应用
@@ -1278,11 +1281,21 @@ localization:
       bin_m: 0.10             # 1D 签名 bin
       window_m: 25.0          # 以当前位姿为中心的窗口 (单侧)
       use_intensity: true     # 地图没有反射率时自动退回占用通道
-      intensity_weight: 0.4
+      intensity_weight: 0.55  # 高强 landmark 用反射率权重（越高越只看反光贴尖峰）
       search_radius_m: 3.0    # 沿轴搜索半径
       min_score: 0.45         # 最低 ZNCC
       min_margin: 0.12        # 主峰 - 次峰 (排除 ±0.5m)
       min_overlap: 0.35
+      min_input_points: 5     # 强度 landmark 点数下限 (3D/2D 高强回波)
+      min_sig_points: 5
+      use_intensity_landmarks: true  # 用实时高强回波自学习 map 系 landmark 云
+      landmark_intensity_min: 95.0   # 3D 扫描高强阈值 (现场普通面 p95~90)
+      learn_min_fitness: 0.70        # 只在这以上且 accepted 时学习 landmark
+      learn_voxel_m: 0.15            # landmark 去重体素 (m)
+      max_landmark_points: 20000
+      min_landmark_points: 8         # landmark 数达标后才开始沿轴匹配
+      use_scan2d: true               # ROS1 层透传 2D 激光 /scan 高强回波
+      scan2d_intensity_min: 200.0    # 2D 激光反光贴阈值 (现场反光贴饱和 1000)
 
   # ---- 旧独立定位器 gicp_localization (modules.localization=gicp_localization 时) ----
   gicp_localization:
