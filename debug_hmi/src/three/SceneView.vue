@@ -76,7 +76,7 @@ import {
   toggleMeasure,
 } from '../ros/app'
 import { loadGridCache, saveGridCache } from '../ros/gridCache'
-import type { CloudData, GridData } from '../ros/decode'
+import { laserToCloud, type CloudData, type GridData } from '../ros/decode'
 import { quatToRpy } from '../ros/tf'
 import {
   applyTransform,
@@ -318,16 +318,25 @@ function cloudColors(d: { colorMode: string }, cloud: CloudData): Float32Array |
   return null
 }
 
-function warnMissingIntensity(d: { id: string; topic: string; source: string }): void {
+function warnMissingIntensity(d: {
+  id: string
+  topic: string
+  source: string
+  type?: string
+  renderer?: string
+}): void {
   const key = `${d.source}:${d.id}`
   if (warnedIntensity.has(key)) return
   warnedIntensity.add(key)
+  const laser = d.renderer === 'laser' || !!d.type?.includes('LaserScan')
   pushLog(
     'warn',
     `${d.topic}：没有 intensity 通道，无法按「强度/持久度」着色。` +
       (d.source === 'pcd'
         ? '该 PCD 不含 intensity 字段；若这是旧缓存，请重新选择文件。'
-        : '请确认设备上的 debug_bridge 已更新到 v4（2026-11-24 之后，带 CloudFrame.intensity），且点云本身带 intensity 字段。'),
+        : laser
+          ? '该 LaserScan 没有 intensities，或设备端 debug_bridge 尚未更新到支持激光强度的版本。'
+          : '请确认设备上的 debug_bridge 已更新到 v4（2026-11-24 之后，带 CloudFrame.intensity），且点云本身带 intensity 字段。'),
   )
 }
 
@@ -376,24 +385,31 @@ function syncDisplayLayers(): void {
 
 // ---------------------------------------------------------------- topic frames
 
-function applyTopicCloud(topic: string, cloud: CloudData): void {
-  const d = state.displays.find((x) => x.topic === topic)
-  if (!d || !d.enabled || d.renderer !== 'points') return
-  const entry = ensureDynamic(topic, 'points')
+function renderTopicCloud(
+  d: { id: string; topic: string; type?: string; source: string; renderer: string; colorMode: string; color: string; pointSize: number },
+  cloud: CloudData,
+): void {
+  const entry = ensureDynamic(d.topic, d.renderer)
   if (!entry || !(entry.layer instanceof PointCloudLayer)) return
-  lastTopicCloud.set(topic, cloud)
   if (d.colorMode === 'intensity' && !cloud.colors) warnMissingIntensity(d)
-  else if (cloud.colors) warnedIntensity.delete(`topic:${d.id}`)
-  // intensity: 用服务端带来的 uint8 标量 (overlay 的持久度 w / 雷达强度) 着色,
-  // 固定色标不随 min/max 拉伸; height: 本地按 z 上色; flat: 用条目颜色.
+  else if (cloud.colors) warnedIntensity.delete(`${d.source}:${d.id}`)
+  // intensity: 用服务端/解码器带来的标量着色 (2D 激光自动拉伸, 点云固定 0~255 色标);
+  // height: 本地按 z 上色; flat: 用条目颜色.
   const colors = cloudColors(d, cloud)
   entry.layer.setPoints(cloud.positions, colors)
-  appliedClouds.set(topic, { positions: cloud.positions, mode: d.colorMode, color: d.color })
+  appliedClouds.set(d.topic, { positions: cloud.positions, mode: d.colorMode, color: d.color })
   if (!colors) entry.layer.setColor(hexColor(d.color))
   entry.layer.setSize(d.pointSize)
   entry.layer.setVisible(true)
-  placeInMap(entry.layer.object, cloud.frame)
-  state.pointCounts[topic] = cloud.count
+  placeInMap(entry.layer.object, cloud.frame || 'map')
+  state.pointCounts[d.topic] = cloud.count
+}
+
+function applyTopicCloud(topic: string, cloud: CloudData): void {
+  const d = state.displays.find((x) => x.topic === topic)
+  if (!d || !d.enabled || d.renderer !== 'points') return
+  lastTopicCloud.set(topic, cloud)
+  renderTopicCloud(d, cloud)
 }
 
 function applyTopicGrid(topic: string, grid: GridData): void {
@@ -415,27 +431,12 @@ function applyTopicGrid(topic: string, grid: GridData): void {
   }
 }
 
-function laserPositions(l: {
-  ranges: Float32Array
-  angle_min: number
-  angle_increment: number
-  range_min: number
-  range_max: number
-}): Float32Array {
-  const pts: number[] = []
-  for (let i = 0; i < l.ranges.length; i++) {
-    const r = l.ranges[i]
-    if (!Number.isFinite(r) || r < l.range_min || r > l.range_max) continue
-    const a = l.angle_min + i * l.angle_increment
-    pts.push(r * Math.cos(a), r * Math.sin(a), 0.15)
-  }
-  return new Float32Array(pts)
-}
-
 function applyTopicLaser(l: {
   stream: string
   frame: string
+  stamp?: number
   ranges: Float32Array
+  intensities?: Float32Array | null
   angle_min: number
   angle_increment: number
   range_min: number
@@ -443,15 +444,10 @@ function applyTopicLaser(l: {
 }): void {
   const d = state.displays.find((x) => x.topic === l.stream)
   if (!d || !d.enabled || d.renderer !== 'laser') return
-  const entry = ensureDynamic(l.stream, 'laser')
-  if (!entry || !(entry.layer instanceof PointCloudLayer)) return
-  const positions = laserPositions(l)
-  entry.layer.setPoints(positions, null)
-  entry.layer.setColor(hexColor(d.color))
-  entry.layer.setSize(d.pointSize)
-  entry.layer.setVisible(true)
-  placeInMap(entry.layer.object, l.frame)
-  state.pointCounts[l.stream] = positions.length / 3
+  const cloud = laserToCloud(l, { z: 0.15 })
+  if (!cloud) return
+  lastTopicCloud.set(l.stream, cloud)
+  renderTopicCloud(d, cloud)
 }
 
 function applyTopicPath(p: { stream: string; frame: string; poses: Array<{ x: number; y: number; z: number }> }): void {

@@ -162,6 +162,7 @@ export class DebugRosClient {
         range_min: l.range_min,
         range_max: l.range_max,
         ranges: Array.from(l.ranges),
+        intensities: l.intensities ? Array.from(l.intensities) : [],
       })
     })
     this.bridge.onPolygon((p) => {

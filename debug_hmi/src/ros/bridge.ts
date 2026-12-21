@@ -87,6 +87,8 @@ export interface LaserData {
   range_min: number
   range_max: number
   ranges: Float32Array
+  /** 与 ranges 同下标的强度值；设备端未带 intensities 时为 null */
+  intensities: Float32Array | null
 }
 
 export interface PolygonData {
@@ -703,6 +705,12 @@ export class BridgeClient {
     if (msg.laser) {
       const raw = msg.laser.ranges as Uint8Array
       const copy = raw ? raw.slice() : new Uint8Array(0)
+      const rawI = msg.laser.intensities as Uint8Array | undefined
+      let intensities: Float32Array | null = null
+      if (rawI && rawI.byteLength >= 4) {
+        const copyI = rawI.slice()
+        intensities = new Float32Array(copyI.buffer, 0, Math.floor(copyI.byteLength / 4))
+      }
       const stream: string = msg.laser.stream || ''
       this.resolveAny(stream)
       for (const fn of this.laserListeners) {
@@ -716,6 +724,7 @@ export class BridgeClient {
           range_min: Number(msg.laser.range_min) || 0,
           range_max: Number(msg.laser.range_max) || 0,
           ranges: new Float32Array(copy.buffer, 0, Math.floor(copy.byteLength / 4)),
+          intensities,
         })
       }
       return

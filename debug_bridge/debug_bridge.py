@@ -366,6 +366,11 @@ def encode_laser(msg, stream):
         raw = struct.pack("<%df" % len(ranges), *ranges)
     except Exception:
         raw = b""
+    intensities = msg.get("intensities") or []
+    try:
+        raw_i = struct.pack("<%df" % len(intensities), *intensities) if intensities else b""
+    except Exception:
+        raw_i = b""
     frame = (
         pb_message(1, header(msg.get("frame"), msg.get("stamp")))
         + pb_float(2, msg.get("angle_min", 0.0))
@@ -375,6 +380,7 @@ def encode_laser(msg, stream):
         + pb_float(6, msg.get("range_max", 0.0))
         + pb_bytes(7, raw)
         + pb_string(8, stream)
+        + pb_bytes(9, raw_i)
     )
     return envelope(ENV_LASER, frame)
 
@@ -866,6 +872,7 @@ def grid_dict(msg):
 
 
 def laser_dict(msg):
+    intensities = getattr(msg, "intensities", None)
     return {
         "kind": KIND_LASER,
         "frame": msg.header.frame_id,
@@ -876,6 +883,7 @@ def laser_dict(msg):
         "range_min": msg.range_min,
         "range_max": msg.range_max,
         "ranges": list(msg.ranges),
+        "intensities": list(intensities) if intensities else [],
     }
 
 
@@ -1524,9 +1532,11 @@ class DemoSource(object):
             }
             CACHE.touch("/slam/info", 64)
             ranges = []
+            intensities = []
             for i in range(720):
                 a = i * math.pi / 360.0
                 ranges.append(6.0 + 0.5 * math.sin(a * 3.0 + t))
+                intensities.append(200.0 + 1800.0 * (0.5 + 0.5 * math.sin(a * 5.0 + t)))
             set_topic_data(
                 "/scan",
                 {
@@ -1539,6 +1549,7 @@ class DemoSource(object):
                     "range_min": 0.1,
                     "range_max": 20.0,
                     "ranges": ranges,
+                    "intensities": intensities,
                 },
             )
             poses = []

@@ -127,6 +127,17 @@ assert(
 )
 assert(floatIntensityColors(null, 3) === null, 'float intensity missing -> null')
 
+// LaserScan 的强度范围因雷达而异（0~1 / 0~255 / 数百~数千），需要按本帧有效点自动拉伸。
+const stretchedLaser = floatIntensityColors(new Float32Array([0, 0.5, 1]), 3, { stretch: true })
+assert(
+  stretchedLaser &&
+    stretchedLaser[0] < 0.4 &&
+    stretchedLaser[2] > 0.4 &&
+    stretchedLaser[6] > 0.8 &&
+    stretchedLaser[8] < 0.2,
+  'float intensity stretch option',
+)
+
 // 全 0 字节 = 三个 0 坐标，属于有效点
 assert(
   decodePointCloud2({
@@ -175,6 +186,28 @@ const scan = decodeLaserScan({
 })
 assert(scan && scan.count === 2, 'laser scan filters invalid ranges')
 assert(scan && near(scan.positions[0], 1) && near(scan.positions[3], 0), 'laser scan xy')
+assert(scan && scan.colors === null, 'laser scan without intensities has no colors')
+
+const scanWithIntensity = decodeLaserScan({
+  header: { frame_id: 'laser' },
+  angle_min: 0,
+  angle_max: Math.PI,
+  angle_increment: Math.PI / 2,
+  range_min: 0.1,
+  range_max: 10,
+  ranges: [1, 2, null, 0.01],
+  intensities: [10, 20, 99, 30],
+})
+assert(scanWithIntensity && scanWithIntensity.count === 2, 'laser scan intensity filters invalid ranges')
+assert(scanWithIntensity && scanWithIntensity.colors && scanWithIntensity.colors.length === 6, 'laser scan intensity colors')
+assert(
+  scanWithIntensity &&
+    scanWithIntensity.colors &&
+    Math.abs(scanWithIntensity.colors[0] - scanWithIntensity.colors[3]) +
+      Math.abs(scanWithIntensity.colors[2] - scanWithIntensity.colors[5]) >
+      0.2,
+  'laser scan intensity colors vary by beam',
+)
 
 // ------------------------------------------------------------------ PointCloud (旧版)
 

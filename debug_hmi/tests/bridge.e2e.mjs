@@ -96,6 +96,11 @@ assert(laser.laser.ranges.byteLength > 0, 'laser ranges')
 const laserBytes = Uint8Array.from(laser.laser.ranges)
 const ranges = new Float32Array(laserBytes.buffer)
 assert(ranges.length > 100, 'laser range count')
+assert(laser.laser.intensities.byteLength === laser.laser.ranges.byteLength, 'laser intensities length')
+const intensityBytes = Uint8Array.from(laser.laser.intensities)
+const intensities = new Float32Array(intensityBytes.buffer)
+assert(intensities.length === ranges.length, 'laser intensity count')
+assert(intensities.some((v) => v > 0), 'laser intensities non-zero')
 
 // 通用话题：Path / Polygon
 subscribe('/global_path', 2)
