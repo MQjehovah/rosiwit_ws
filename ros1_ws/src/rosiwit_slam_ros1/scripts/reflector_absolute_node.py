@@ -11,12 +11,18 @@
 # 为什么需要位姿: 雷达点云是 lidar 系 (安装 pitch 39.37°), 不能直接取 x,y。
 # 变换链: lidar -> base_footprint (静态外参, 见 lidar_in_base) -> map (curr_localization_pose)。
 # locate 模式下用"当前位姿"只做坐标搬运, 匹配结果 C 是绝对修正, 不会自证。
+#
+# 观测来源 (param ~source):
+#   cloud (默认) 3D 雷达 /vanjee_points722 (intensity 阈值 + 3D 聚类)
+#   scan         2D 激光 /scan (LaserScan intensities 阈值 + 相邻光束聚类);
+#                现场反光贴 2D 激光回波饱和 (1000), 普通面 <=~100, 检测更稳.
+#                laser 系 -> base_footprint 用 scan_in_base 外参.
 import math
 import itertools
 import os
 import rospy
 import numpy as np
-from sensor_msgs.msg import PointCloud2
+from sensor_msgs.msg import PointCloud2, LaserScan
 import sensor_msgs.point_cloud2 as pc2
 from geometry_msgs.msg import PoseWithCovarianceStamped, PoseStamped
 
@@ -46,7 +52,12 @@ class ReflectorNode(object):
         p = rospy.get_param('~')
         self.mode = str(p.get('mode', 'locate'))
         self.calibrate = (self.mode == 'calibrate')
+        self.source = str(p.get('source', 'cloud')).strip().lower()
+        if self.source not in ('cloud', 'scan'):
+            rospy.logwarn('[reflector] unknown source "%s" -> cloud', self.source)
+            self.source = 'cloud'
         self.cloud_topic = p.get('cloud_topic', '/vanjee_points722')
+        self.scan_topic = p.get('scan_topic', '/scan')
         self.pose_topic = p.get('pose_topic', '/curr_localization_pose')
         self.frame = p.get('frame', 'map')
         self.absolute_topic = p.get('absolute_topic', '/absolute_pose')
@@ -73,6 +84,14 @@ class ReflectorNode(object):
         self.max_match_range = float(p.get('max_match_range', 20.0))
         self.max_correction = float(p.get('max_correction', 10.0))
         self.max_correction_deg = float(p.get('max_correction_deg', 20.0))
+
+        # ---- 2D 激光 (/scan) 检测参数 (source: scan) ----
+        self.scan_intensity_min = float(p.get('scan_intensity_min', 200.0))
+        self.scan_cluster_min_pts = int(p.get('scan_cluster_min_pts', 1))
+        sb = p.get('scan_in_base', {}) or {}
+        self.scan_x = float(sb.get('x', 0.470))
+        self.scan_y = float(sb.get('y', 0.0))
+        self.scan_yaw = float(sb.get('yaw', 0.0))
 
         # ---- lidar -> base_footprint 静态外参 (URDF: base_link->lidar + base_footprint z=0.07) ----
         lb = p.get('lidar_in_base', {}) or {}
@@ -102,11 +121,19 @@ class ReflectorNode(object):
         self.pose = None            # (x, y, yaw, stamp)
         self.pub = rospy.Publisher(self.absolute_topic, PoseWithCovarianceStamped, queue_size=2)
         rospy.Subscriber(self.pose_topic, PoseStamped, self.pose_cb, queue_size=2)
-        rospy.Subscriber(self.cloud_topic, PointCloud2, self.cloud_cb, queue_size=2)
+        if self.source == 'scan':
+            rospy.Subscriber(self.scan_topic, LaserScan, self.scan_cb, queue_size=2)
+        else:
+            rospy.Subscriber(self.cloud_topic, PointCloud2, self.cloud_cb, queue_size=2)
         rospy.on_shutdown(self.save_calib)
-        rospy.loginfo('[reflector] mode=%s known=%d intensity>=%.0f cloud=%s pose=%s',
-                      self.mode, len(self.known), self.intensity_min,
-                      self.cloud_topic, self.pose_topic)
+        if self.source == 'scan':
+            rospy.loginfo('[reflector] mode=%s source=scan known=%d intensity>=%.0f scan=%s pose=%s',
+                          self.mode, len(self.known), self.scan_intensity_min,
+                          self.scan_topic, self.pose_topic)
+        else:
+            rospy.loginfo('[reflector] mode=%s source=cloud known=%d intensity>=%.0f cloud=%s pose=%s',
+                          self.mode, len(self.known), self.intensity_min,
+                          self.cloud_topic, self.pose_topic)
 
     # ---------- 输入 ----------
     def pose_cb(self, msg):
@@ -272,9 +299,66 @@ class ReflectorNode(object):
                         sum(q[2] for q in g) / k))
         return out
 
-    def to_map(self, p):
-        """lidar 系点 -> map 系 (x,y); 忽略 z"""
+    def detect_scan(self, msg):
+        """2D 激光强度阈值 + 相邻光束聚类 -> laser 系 (x,y) 质心列表"""
+        ranges = getattr(msg, 'ranges', None)
+        ints = getattr(msg, 'intensities', None)
+        if not ranges or not ints or len(ranges) != len(ints):
+            return []
+        try:
+            inc = float(msg.angle_increment)
+            amin = float(msg.angle_min)
+            rmin = max(float(msg.range_min), self.min_range)
+            rmax = float(msg.range_max)
+        except Exception:
+            return []
+        if not (inc > 0.0) or not (rmax > rmin):
+            return []
+        out = []
+        cur = []
+
+        def flush():
+            if len(cur) < self.scan_cluster_min_pts:
+                return
+            sx = sy = 0.0
+            for idx, r in cur:
+                a = amin + idx * inc
+                sx += r * math.cos(a)
+                sy += r * math.sin(a)
+            k = float(len(cur))
+            out.append((sx / k, sy / k))
+
+        for i, (r, it) in enumerate(zip(ranges, ints)):
+            try:
+                r = float(r)
+                it = float(it)
+            except Exception:
+                r = float('nan')
+                it = 0.0
+            ok = (it >= self.scan_intensity_min and
+                  math.isfinite(r) and r >= rmin and r <= rmax)
+            if ok:
+                cur.append((i, r))
+            else:
+                if cur:
+                    flush()
+                    cur = []
+        if cur:
+            flush()
+        return out
+
+    def to_base(self, p):
+        """传感器系点 -> base_footprint 系 (x,y)"""
+        if self.source == 'scan':
+            x, y = float(p[0]), float(p[1])
+            c, s = math.cos(self.scan_yaw), math.sin(self.scan_yaw)
+            return (c * x - s * y + self.scan_x, s * x + c * y + self.scan_y)
         b = self.R_lb.dot(np.array(p, dtype=float)) + self.t_lb
+        return (float(b[0]), float(b[1]))
+
+    def to_map(self, p):
+        """传感器系点 -> map 系 (x,y); 忽略 z"""
+        b = self.to_base(p)
         x, y, yaw, _ = self.pose
         c, s = math.cos(yaw), math.sin(yaw)
         return (c * b[0] - s * b[1] + x, s * b[0] + c * b[1] + y)
@@ -356,22 +440,11 @@ class ReflectorNode(object):
         return (x, y, yaw, res, bearing)
 
     # ---------- 主回调 ----------
-    def cloud_cb(self, msg):
-        if self.pose is None:
-            return
-        if msg.header.stamp.to_sec() - self.pose[3] > self.pose_timeout:
-            rospy.logwarn_throttle(5.0, '[reflector] pose stale, skip')
-            return
-        t = msg.header.stamp.to_sec()
-        if t - self._last_det < 0.18:      # 5 Hz 足够, 省 CPU
-            return
-        self._last_det = t
-        det = self.detect(msg)
-        if not det:
-            return
+    def handle_detections(self, det, stamp):
+        t = stamp.to_sec()
         det_map = [self.to_map(p) for p in det]
         if self.calibrate:
-            self.accumulate(det_map, msg.header.stamp.to_sec())
+            self.accumulate(det_map, t)
             return
         if not self.known or len(det_map) < self.min_reflectors:
             return
@@ -387,7 +460,41 @@ class ReflectorNode(object):
         out_x = c * px - s * py + rx
         out_y = s * px + c * py + ry
         out_yaw = pyaw + yaw_c
-        self.publish(out_x, out_y, out_yaw, msg.header.stamp, rms, bearing)
+        self.publish(out_x, out_y, out_yaw, stamp, rms, bearing)
+
+    def cloud_cb(self, msg):
+        if self.source != 'cloud':
+            return
+        if self.pose is None:
+            return
+        if msg.header.stamp.to_sec() - self.pose[3] > self.pose_timeout:
+            rospy.logwarn_throttle(5.0, '[reflector] pose stale, skip')
+            return
+        t = msg.header.stamp.to_sec()
+        if t - self._last_det < 0.18:      # 5 Hz 足够, 省 CPU
+            return
+        self._last_det = t
+        det = self.detect(msg)
+        if not det:
+            return
+        self.handle_detections(det, msg.header.stamp)
+
+    def scan_cb(self, msg):
+        if self.source != 'scan':
+            return
+        if self.pose is None:
+            return
+        if msg.header.stamp.to_sec() - self.pose[3] > self.pose_timeout:
+            rospy.logwarn_throttle(5.0, '[reflector] pose stale, skip')
+            return
+        t = msg.header.stamp.to_sec()
+        if t - self._last_det < 0.18:      # 5 Hz 足够, 省 CPU
+            return
+        self._last_det = t
+        det = self.detect_scan(msg)
+        if not det:
+            return
+        self.handle_detections(det, msg.header.stamp)
 
     def publish(self, x, y, yaw, stamp, rms, bearing=0.0):
         m = PoseWithCovarianceStamped()

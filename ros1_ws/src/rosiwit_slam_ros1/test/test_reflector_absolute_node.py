@@ -82,6 +82,20 @@ class _Field(object):
         self.name, self.offset = name, offset
 
 
+class _LaserScan(object):
+    """Minimal LaserScan stub for 2D-laser reflector detection tests."""
+
+    def __init__(self, ranges, intensities, angle_min=0.0, angle_increment=0.1,
+                 range_min=0.1, range_max=30.0, t=0.0):
+        self.header = _Header(t)
+        self.ranges = list(ranges)
+        self.intensities = list(intensities)
+        self.angle_min = angle_min
+        self.angle_increment = angle_increment
+        self.range_min = range_min
+        self.range_max = range_max
+
+
 class _PointCloud2Raw(object):
     """带 fields/data 的点云: 只有它能走到 numpy 快路径。
 
@@ -162,6 +176,7 @@ def load_node_with_stubs():
     sensor_msgs = types.ModuleType('sensor_msgs')
     sensor_msgs.msg = types.ModuleType('sensor_msgs.msg')
     sensor_msgs.msg.PointCloud2 = _PointCloud2
+    sensor_msgs.msg.LaserScan = _LaserScan
     sensor_msgs.point_cloud2 = types.ModuleType('sensor_msgs.point_cloud2')
     sensor_msgs.point_cloud2.read_points = (
         lambda msg, field_names=None, skip_nans=False: iter(msg._points))
@@ -259,6 +274,62 @@ class ReflectorNodeTest(unittest.TestCase):
         self.assertEqual(slow, fast)
         self.assertEqual(3, len(fast))
 
+
+    # ---- 2D laser source (/scan intensity) ----
+    def scan(self, ranges, intensities, angle_min=0.0, angle_increment=0.1,
+             range_min=0.1, range_max=30.0, t=100.0):
+        return self.module.LaserScan(ranges, intensities, angle_min,
+                                     angle_increment, range_min, range_max, t)
+
+    def test_scan_detect_clusters_high_intensity_beams(self):
+        # 2026-12-21 140045E5: 2D laser /scan intensities saturate at 1000 on
+        # reflective stickers, normal surfaces <= ~100. Contiguous high beams
+        # form one cluster; low-intensity and too-close returns are ignored.
+        node = self.make_node(source='scan', min_range=0.3,
+                              scan_intensity_min=200.0,
+                              scan_cluster_min_pts=1)
+        ranges = [3.0] * 10 + [0.1, 3.0]
+        ints = [50.0] * 8 + [1000.0, 1000.0, 1000.0, 1000.0]
+        inc = 0.1
+        dets = node.detect_scan(self.scan(ranges, ints, angle_min=0.0,
+                                          angle_increment=inc))
+        # indices 8,9 form one cluster; 10 is inside min_range -> ignored;
+        # 11 is a separate 1-beam cluster.
+        self.assertEqual(2, len(dets))
+        dets = sorted(dets)
+        self.assertAlmostEqual(3.0 * math.cos(1.1), dets[0][0], places=5)
+        self.assertAlmostEqual(3.0 * math.sin(1.1), dets[0][1], places=5)
+        self.assertAlmostEqual(1.5 * (math.cos(0.8) + math.cos(0.9)),
+                               dets[1][0], places=5)
+        self.assertAlmostEqual(1.5 * (math.sin(0.8) + math.sin(0.9)),
+                               dets[1][1], places=5)
+
+    def test_scan_cb_publishes_pose_from_known_reflectors_with_extrinsic(self):
+        node = self.make_node(source='scan', min_range=0.3,
+                              scan_intensity_min=200.0,
+                              scan_cluster_min_pts=1,
+                              scan_in_base={'x': 0.47, 'y': 0.0, 'yaw': 0.0},
+                              max_match_range=20.0,
+                              reflectors=reflectors((10.47, 0.0), (11.47, 2.0)))
+        node.pose_cb(self.pose_msg(0.0, 0.0, 0.0, 100.0))
+        a0 = 0.0
+        a1 = math.atan2(2.0, 11.0)
+        r0 = 10.0
+        r1 = math.hypot(11.0, 2.0)
+        ranges = [r0, 3.0, r1]
+        ints = [1000.0, 50.0, 1000.0]
+        node.scan_cb(self.scan(ranges, ints, angle_min=0.0,
+                               angle_increment=a1 / 2.0, t=100.0))
+        self.assertEqual(1, len(self.rospy.published))
+        msg = self.rospy.published[0]
+        self.assertAlmostEqual(0.0, msg.pose.pose.position.x, places=3)
+        self.assertAlmostEqual(0.0, msg.pose.pose.position.y, places=3)
+
+    def test_scan_cb_keeps_old_cloud_default(self):
+        node = self.make_node(min_range=0.3, cluster_link_dist=0.2)
+        self.assertEqual('cloud', node.source)
+        self.assertEqual(1, len(node.detect(self.cloud(
+            [(3.0, 0.5, -0.1, 200.0)] * 5))))
 
     # ---- match: association gates ----
     def test_match_ignores_known_reflectors_beyond_max_match_range(self):

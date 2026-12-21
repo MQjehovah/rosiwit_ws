@@ -13,7 +13,9 @@
 #       curr_localization_pose 把它转到 map 系; 匹配得到的 C 是绝对修正。
 
 mode: locate                     # locate | calibrate
-cloud_topic: /vanjee_points722   # 3D 点云 (必须带 intensity)
+source: cloud                    # cloud = 3D 点云 /vanjee_points722 | scan = 2D 激光 /scan
+cloud_topic: /vanjee_points722   # 3D 点云 (必须带 intensity; source=cloud)
+scan_topic: /scan                # 2D 激光 LaserScan (source=scan; 必须带 intensities)
 pose_topic: /curr_localization_pose  # map 系 base_footprint 位姿 (定位节点发布)
 frame: map                       # 发布位姿的参考系
 absolute_topic: /absolute_pose   # 与 localization.absolute.topic 一致
@@ -22,6 +24,12 @@ intensity_min: 100.0             # 反光板强度阈值 (现场按实测调; �
 cluster_link_dist: 0.20          # 3D 邻接聚类连接距离 (m)
 cluster_min_pts: 3               # 一个簇最少点数 (去噪)
 cluster_max_pts: 300             # 一个簇最多点数 (排除大片高反光地面)
+
+# ---- 2D 激光源 (source: scan) 参数 ----
+scan_intensity_min: 200.0        # 2D 激光反光贴强度阈值 (现场反光贴实测饱和 1000; 普通面 ~36~102)
+scan_cluster_min_pts: 1          # 相邻高强光束最少点数 (远处贴纸可能只打中 1~2 束)
+# laser -> base_footprint 静态外参 (TF base_footprint <- laser, 2D 激光水平安装)
+scan_in_base: {x: 0.470, y: 0.0, yaw: 0.0}
 min_reflectors: 2                # 至少匹配到几块板才发布
 residual_max: 0.20               # 配准残差门限 (m), 超过丢弃
 sigma_xy: 0.05                   # 横向 (垂直视线) 标准差 (m)
