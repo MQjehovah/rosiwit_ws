@@ -1,7 +1,7 @@
 #!/bin/bash
 # 打包 debug_bridge 为 .deb (Linux 上用 dpkg-deb; Windows 可用 build_deb.py)
 #
-#   VERSION=0.1.0 bash packaging/debug_bridge/build_deb.sh
+#   VERSION=0.1.0 bash scripts/deb/debug_bridge/build_deb.sh
 #
 # 输出: artifacts/debs/xzrobot-debug-bridge_<ver>_all.deb
 # 纯 Python (依赖 ROS/系统 python 包, 都写在 Depends 里), Architecture: all。
@@ -10,7 +10,7 @@ set -e
 VERSION="${VERSION:-0.1.0}"
 PKG="xzrobot-debug-bridge"
 HERE="$(cd "$(dirname "$0")" && pwd)"
-ROOT="$(cd "$HERE/../.." && pwd)"
+ROOT="$(cd "$HERE/../../.." && pwd)"
 SRC="$ROOT/debug_bridge"
 OUT="${OUT:-$ROOT/artifacts/debs}"
 

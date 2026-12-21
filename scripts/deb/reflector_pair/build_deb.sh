@@ -1,7 +1,7 @@
 #!/bin/bash
 # 打包反光贴板对定位插件为 .deb
 #
-#   VERSION=0.1.0 bash packaging/reflector_pair/build_deb.sh
+#   VERSION=0.1.0 bash scripts/deb/reflector_pair/build_deb.sh
 #
 # 输出: artifacts/debs/xzrobot-reflector-pair_<ver>_all.deb
 # 纯 Python + yaml, 所以 Architecture: all, amd64/arm64 都能装。
@@ -10,7 +10,7 @@ set -e
 VERSION="${VERSION:-0.1.0}"
 PKG="xzrobot-reflector-pair"
 HERE="$(cd "$(dirname "$0")" && pwd)"
-ROOT="$(cd "$HERE/../.." && pwd)"
+ROOT="$(cd "$HERE/../../.." && pwd)"
 SRC="$ROOT/ros1_ws/src/rosiwit_slam_ros1"
 OUT="${OUT:-$ROOT/artifacts/debs}"
 DEST_REL="opt/ros/melodic/share/rosiwit_slam_ros1"
