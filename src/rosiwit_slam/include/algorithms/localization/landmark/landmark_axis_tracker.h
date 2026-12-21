@@ -20,7 +20,11 @@ struct LandmarkAxisConfig {
     int    min_sig_points = 5;       // 窗口内有效点下限
     // 2026-12-21: 不标定强度 landmark 自学习 (不依赖底图反射率)
     bool   use_intensity_landmarks = true;
-    double landmark_intensity_min = 150.0;  // 3D 高强阈值 (普通面 p99.5~106, 反光贴 253/254)
+    // 2D/3D 反光贴输入开关与强度阈值 (都可按现场单独配置)
+    bool   use_scan2d = true;               // ROS1 透传的 2D /scan 高强回波
+    double scan2d_intensity_min = 200.0;    // 2D 反光贴阈值 (现场饱和 1000, 普通面 ~150)
+    bool   use_scan3d = true;               // 3D 扫描高强回波
+    double scan3d_intensity_min = 150.0;    // 3D 高强阈值 (普通面 p99.5~106, 反光贴 253/254)
     double learn_min_fitness = 0.70;        // 只在这以上且 accepted 时把高强点写入 landmark map
     double learn_voxel_m = 0.35;            // 2D 反光贴聚类合并半径 (同一贴多帧/多束)
     int    max_landmark_points = 20000;

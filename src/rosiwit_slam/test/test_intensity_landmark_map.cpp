@@ -158,9 +158,9 @@ TEST(IntensityLandmark, SparseTrackerRejectsAmbiguousAndOutOfRange) {
     LandmarkAxisTracker tracker(cfg);
     const PoseStamped pose = identityPose();
 
-    // 同一侧面 3m 内有两个候选 -> 不唯一, 拒绝.
+    // 同一侧面 max_offset_m 内有两个候选 -> 不唯一, 拒绝.
     std::vector<IntensityLandmarkPoint> map2 = {
-        {0.0f, 0.8f, 0.0f, 1000.0f}, {1.5f, 0.8f, 0.0f, 1000.0f},
+        {0.0f, 0.8f, 0.0f, 1000.0f}, {0.5f, 0.8f, 0.0f, 1000.0f},
     };
     std::vector<IntensityLandmarkPoint> body = {{0.2f, 0.8f, 0.0f, 1000.0f}};
     AxisObservation obs = tracker.observeSparse(
@@ -168,14 +168,30 @@ TEST(IntensityLandmark, SparseTrackerRejectsAmbiguousAndOutOfRange) {
     EXPECT_FALSE(obs.valid);
     EXPECT_STREQ("no_unique_match", obs.reason);
 
-    // 唯一候选但偏移 1.0m > max_offset_m -> 拒绝 (可能是未学习的新反光贴).
+    // 唯一候选但偏移 1.0m > max_offset_m -> 拒绝 (可能是未学习的新反光贴);
+    // 注意关联窗也被 max_offset_m 限制, 所以直接判为未匹配.
     std::vector<IntensityLandmarkPoint> map1 = {
         {2.0f, 0.8f, 0.0f, 1000.0f},
     };
     body = {{1.0f, 0.8f, 0.0f, 1000.0f}};
     obs = tracker.observeSparse(body, pose, map1, Eigen::Vector3d::UnitX());
     EXPECT_FALSE(obs.valid);
-    EXPECT_STREQ("offset", obs.reason);
+    EXPECT_STREQ("no_match", obs.reason);
+}
+
+TEST(IntensityLandmark, SparseTrackerIgnoresFarCandidatesOutsideMaxOffset) {
+    // 密集反光贴走廊: 3m 搜索窗内还有 2.5m 外的下一个锚点, 但超出 max_offset_m=0.8,
+    // 不能把它算成候选造成“模糊”, 近处唯一候选应正常给出沿轴偏移.
+    LandmarkAxisTracker tracker(sparseCfg());
+    std::vector<IntensityLandmarkPoint> map = {
+        {0.2f, 0.8f, 0.0f, 1000.0f}, {2.5f, 0.8f, 0.0f, 1000.0f},
+    };
+    std::vector<IntensityLandmarkPoint> body = {{0.0f, 0.8f, 0.0f, 1000.0f}};
+    const AxisObservation obs = tracker.observeSparse(
+        body, identityPose(), map, Eigen::Vector3d::UnitX());
+    ASSERT_TRUE(obs.valid) << obs.reason;
+    EXPECT_NEAR(obs.offset, 0.2, 0.05);
+    EXPECT_NEAR(obs.score, 1.0, 1e-6);
 }
 
 TEST(IntensityLandmark, SparseTrackerNeedsConsistentInliers) {

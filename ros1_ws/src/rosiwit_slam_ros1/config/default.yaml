@@ -1289,7 +1289,8 @@ localization:
       min_input_points: 5     # 强度 landmark 点数下限 (3D/2D 高强回波)
       min_sig_points: 5
       use_intensity_landmarks: true  # 用实时高强回波自学习 map 系 landmark 云
-      landmark_intensity_min: 150.0   # 3D 扫描高强阈值 (现场普通面 p95~90)
+      use_scan3d: true               # 3D lidar high-intensity returns as landmarks
+      scan3d_intensity_min: 150.0    # 3D reflector threshold (normal wall p99.5~106, reflectors 253/254)   # 3D 扫描高强阈值 (现场普通面 p95~90)
       learn_min_fitness: 0.70        # 只在这以上且 accepted 时学习 landmark
       learn_voxel_m: 0.35            # landmark 去重体素 (m)
       max_landmark_points: 20000
