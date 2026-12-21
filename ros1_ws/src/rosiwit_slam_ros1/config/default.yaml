@@ -1298,7 +1298,10 @@ localization:
       min_match_landmarks: 2         # at least N consistent landmark clusters to accept
       match_lateral_tol_m: 0.5       # lateral tolerance perpendicular to weak axis
       match_cluster_m: 0.25          # cluster radius for current-frame landmark points
-      match_inlier_m: 0.30           # consensus tolerance between matched cluster offsets         # landmark 数达标后才开始沿轴匹配
+      match_inlier_m: 0.30           # consensus tolerance between matched cluster offsets
+      joint_vote_tol_m: 0.10         # joint multi-anchor voting tolerance (dense reflectors)
+      joint_min_votes: 2             # min landmark clusters agreeing in joint voting
+      joint_min_margin: 1            # best votes minus second-best distinct offset votes         # landmark 数达标后才开始沿轴匹配
       use_scan2d: true               # ROS1 层透传 2D 激光 /scan 高强回波
       scan2d_intensity_min: 200.0    # 2D 激光反光贴阈值 (现场反光贴饱和 1000)
 

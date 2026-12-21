@@ -704,6 +704,12 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
                 getv<double>(lm, "match_cluster_m", m_landmark_cfg.match_cluster_m);
             m_landmark_cfg.match_inlier_m =
                 getv<double>(lm, "match_inlier_m", m_landmark_cfg.match_inlier_m);
+            m_landmark_cfg.joint_vote_tol_m =
+                getv<double>(lm, "joint_vote_tol_m", m_landmark_cfg.joint_vote_tol_m);
+            m_landmark_cfg.joint_min_votes =
+                getv<int>(lm, "joint_min_votes", m_landmark_cfg.joint_min_votes);
+            m_landmark_cfg.joint_min_margin =
+                getv<int>(lm, "joint_min_margin", m_landmark_cfg.joint_min_margin);
         }
     }
     // 快照只在 enabled 时构建 (shadow 也需要快照才能统计)。

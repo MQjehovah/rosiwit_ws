@@ -37,6 +37,11 @@ struct LandmarkAxisConfig {
     double match_lateral_tol_m = 0.5;       // 垂直于弱轴的横向容差 (同一面墙/位置)
     double match_cluster_m = 0.25;          // 当前帧 landmark 点聚类半径 (m)
     double match_inlier_m = 0.30;           // 多簇偏移一致容差 (m)
+    // 密集反光贴 (同一面墙连续多个锚点, 单簇多候选) 联合投票: 每个簇对候选偏移投票,
+    // 取票数最多且领先次峰 >= joint_min_margin 的偏移作为沿轴观测。
+    double joint_vote_tol_m = 0.10;         // 投票容差 (m)
+    int    joint_min_votes = 2;             // 联合投票最少簇数
+    int    joint_min_margin = 1;            // 最高票 - 次高票 (与主峰 > 2*vote_tol)
     LongitudinalSignatureConfig signature;
 };
 

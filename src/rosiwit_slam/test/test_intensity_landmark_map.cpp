@@ -194,6 +194,31 @@ TEST(IntensityLandmark, SparseTrackerIgnoresFarCandidatesOutsideMaxOffset) {
     EXPECT_NEAR(obs.score, 1.0, 1e-6);
 }
 
+TEST(IntensityLandmark, SparseTrackerJointVotesDenseReflectors) {
+    // 密集反光贴: 每个观测簇附近都有多个 map 锚点, 单簇都是模糊的;
+    // 两个簇的候选偏移集合只在 +0.3 处有公共交集 -> 联合投票应恢复 +0.3.
+    LandmarkAxisConfig cfg = sparseCfg();
+    cfg.min_match_landmarks = 2;
+    cfg.joint_vote_tol_m = 0.10;
+    cfg.joint_min_votes = 2;
+    cfg.joint_min_margin = 1;
+    LandmarkAxisTracker tracker(cfg);
+    std::vector<IntensityLandmarkPoint> map = {
+        {0.0f, 0.8f, 0.0f, 1000.0f}, {0.3f, 0.8f, 0.0f, 1000.0f},
+        {0.5f, 0.8f, 0.0f, 1000.0f}, {1.3f, 0.8f, 0.0f, 1000.0f},
+        {1.7f, 0.8f, 0.0f, 1000.0f}, {1.9f, 0.8f, 0.0f, 1000.0f},
+    };
+    // 估算位姿偏移 -0.3 (观测世界坐标整体偏 -0.3): 簇 s=0.0 和 s=1.0.
+    std::vector<IntensityLandmarkPoint> body = {
+        {0.0f, 0.8f, 0.0f, 1000.0f}, {1.0f, 0.8f, 0.0f, 1000.0f},
+    };
+    const AxisObservation obs = tracker.observeSparse(
+        body, identityPose(), map, Eigen::Vector3d::UnitX());
+    ASSERT_TRUE(obs.valid) << obs.reason;
+    EXPECT_NEAR(obs.offset, 0.3, 0.05);
+    EXPECT_NEAR(obs.score, 2.0, 1e-6);
+}
+
 TEST(IntensityLandmark, SparseTrackerNeedsConsistentInliers) {
     LandmarkAxisConfig cfg = sparseCfg();
     cfg.min_match_landmarks = 2;
