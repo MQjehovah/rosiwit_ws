@@ -10,13 +10,13 @@ amd64 / arm64 都能装。
 **A. Linux / WSL（用 dpkg-deb）**
 
 ```bash
-VERSION=0.1.0 bash packaging/reflector_pair/build_deb.sh
+VERSION=0.1.0 bash scripts/deb/reflector_pair/build_deb.sh
 ```
 
 **B. Windows / 无 dpkg 环境（纯 Python 构造 ar + tar.gz）**
 
 ```bash
-py -3.12 packaging/reflector_pair/build_deb.py --version 0.1.0
+py -3.12 scripts/deb/reflector_pair/build_deb.py --version 0.1.0
 ```
 
 输出：`artifacts/debs/xzrobot-reflector-pair_<ver>_all.deb`

@@ -8,7 +8,7 @@
   /usr/share/doc/xzrobot-debug-bridge/README.md
   postinst / prerm / postrm
 
-用法: python packaging/debug_bridge/build_deb.py [--version 0.1.0] [--out artifacts/debs]
+用法: python scripts/deb/debug_bridge/build_deb.py [--version 0.1.0] [--out artifacts/debs]
 """
 from __future__ import print_function
 
@@ -21,7 +21,7 @@ import tarfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.abspath(os.path.join(HERE, '..', '..'))
+ROOT = os.path.abspath(os.path.join(HERE, '..', '..', '..'))
 SRC = os.path.join(ROOT, 'debug_bridge')
 
 PKG = 'xzrobot-debug-bridge'

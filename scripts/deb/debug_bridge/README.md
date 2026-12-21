@@ -16,9 +16,9 @@
 
 ```bash
 # 推荐（不依赖 dpkg-deb，Windows 也能跑）
-python packaging/debug_bridge/build_deb.py --version 0.1.0
+python scripts/deb/debug_bridge/build_deb.py --version 0.1.0
 # 或 Linux 上
-VERSION=0.1.0 bash packaging/debug_bridge/build_deb.sh
+VERSION=0.1.0 bash scripts/deb/debug_bridge/build_deb.sh
 ```
 
 输出默认在 `artifacts/debs/xzrobot-debug-bridge_<ver>_all.deb`，可用 `--out` / `OUT=` 改。

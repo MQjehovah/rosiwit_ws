@@ -6,7 +6,7 @@
   control.tar.gz  ./control (+ ./md5sums)
   data.tar.gz     ./opt/...
 
-用法: python packaging/reflector_pair/build_deb.py [--version 0.1.0]
+用法: python scripts/deb/reflector_pair/build_deb.py [--version 0.1.0]
 """
 from __future__ import print_function
 
@@ -19,7 +19,7 @@ import tarfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.abspath(os.path.join(HERE, '..', '..'))
+ROOT = os.path.abspath(os.path.join(HERE, '..', '..', '..'))
 SRC = os.path.join(ROOT, 'ros1_ws', 'src', 'rosiwit_slam_ros1')
 PKG = 'xzrobot-reflector-pair'
 DEST_REL = 'opt/ros/melodic/share/rosiwit_slam_ros1'
