@@ -336,7 +336,8 @@ class ReflectorNode(object):
                 r = float('nan')
                 it = 0.0
             ok = (it >= self.scan_intensity_min and
-                  math.isfinite(r) and r >= rmin and r <= rmax)
+                  not math.isnan(r) and not math.isinf(r) and
+                  r >= rmin and r <= rmax)
             if ok:
                 cur.append((i, r))
             else:
