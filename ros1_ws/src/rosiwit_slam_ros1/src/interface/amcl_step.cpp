@@ -141,12 +141,17 @@ void Ros1SlamInterface::amclStep() {
     if (slam_mode_ != SlamMode::LOCALIZATION) return;
     if (map_switch_busy_.load()) return;
     std::lock_guard<std::mutex> api_lk(g_amcl_api_mu);
+    // 电梯 2D 定位的两种来源 (同一套播种/门控/喂入逻辑, 只换扫描来源与匹配器):
+    //   use_ndt=false: /scan (2D 激光) + AMCL 粒子滤波 (amcl / amcl_primary)
+    //   use_ndt=true : 压扁的 3D 点云 + 2D NDT 配准 (ndt 试验模式, 2026-12-21)
+    const bool use_ndt = ndt_mode_;
+    const char* tag = use_ndt ? "[ndt]" : "[amcl]";
     // 核心没开绝对约束 (localization.absolute.enabled=false) 时 onAbsolute 是空操作: 提供了也白提供.
     static bool warned_no_absolute = false;
     if (!engine_.useAbsolute() && !warned_no_absolute) {
         warned_no_absolute = true;
-        ROS_WARN("[ros1_slam] localization.elevator.mode=amcl but localization.absolute.enabled=false:"
-                 " the AMCL pose is ignored by the core");
+        ROS_WARN("[ros1_slam] localization.elevator.mode=%s but localization.absolute.enabled=false:"
+                 " the 2D pose is ignored by the core", elevator_mode_.c_str());
         return;
     }
 
@@ -187,10 +192,18 @@ void Ros1SlamInterface::amclStep() {
         return;
     }
 
-    // ---- 1. 新扫描 (与平面约束共用点缓存) ----
+    // ---- 1. 新扫描 (amcl: 与平面约束共用 /scan 点缓存; ndt: 压扁的 3D 点云虚拟扫描) ----
     std::vector<rosiwit_slam::PlanarPoint> pts;
     double sensor_x = 0.0, sensor_y = 0.0;
-    {
+    if (use_ndt) {
+        std::lock_guard<std::mutex> lk(ndt_scan_mu_);
+        if (ndt_scan_seq_ == amcl_scan_seq_) return;
+        pts = ndt_pts_base_;
+        sensor_x = ndt_sensor_x_;
+        sensor_y = ndt_sensor_y_;
+        amcl_scan_stamp_ = ndt_pts_stamp_;
+        amcl_scan_seq_ = ndt_scan_seq_;
+    } else {
         std::lock_guard<std::mutex> lk(planar_mu_);
         if (planar_scan_seq_ == amcl_scan_seq_) return;
         pts = planar_pts_base_;
@@ -220,7 +233,7 @@ void Ros1SlamInterface::amclStep() {
                 return true;
             }
         }
-        const rosiwit_slam::AmclEstimate est = amcl_.estimate();
+        const rosiwit_slam::AmclEstimate est = use_ndt ? ndt_.estimate() : amcl_.estimate();
         if (amcl_seeded_ && est.valid) {
             cx = est.x;
             cy = est.y;
@@ -238,7 +251,7 @@ void Ros1SlamInterface::amclStep() {
     const bool source_changed = (snap != amcl_grid_msg_);
     double roi_cx = 0.0, roi_cy = 0.0;
     const bool have_roi_center = roiCenter(roi_cx, roi_cy);
-    bool need_build = source_changed || !amcl_roi_valid_ || !amcl_.ready();
+    bool need_build = source_changed || !amcl_roi_valid_ || !(use_ndt ? ndt_.ready() : amcl_.ready());
     bool recenter = false;
     if (!need_build && amcl_roi_cropped_ && amcl_roi_radius_ > 0.0 && have_roi_center &&
         std::hypot(roi_cx - amcl_roi_cx_, roi_cy - amcl_roi_cy_) > 0.5 * amcl_roi_radius_) {
@@ -267,16 +280,25 @@ void Ros1SlamInterface::amclStep() {
             amcl_.configure(amcl_cfg_);
             amcl_cfg_loaded_ = true;
         }
+        if (use_ndt && !ndt_cfg_loaded_) {
+            ndt_cfg_ = rosiwit_slam::Ndt2dConfig();
+            if (ndt_resolution_ > 0.0) ndt_cfg_.resolution = ndt_resolution_;
+            if (ndt_min_score_ > 0.0) ndt_cfg_.min_score = ndt_min_score_;
+            ndt_.configure(ndt_cfg_);
+            ndt_cfg_loaded_ = true;
+        }
         // ROI 平移: 必须从 AMCL 自己的上一帧估计恢复粒子, 不能回落到核心位姿重新播种!
         // 否则每隔 0.5*ROI(25m) 就把 3D 沿廊漂移复制进 2D AMCL, 长走廊里 2D 永远纠不了偏.
         // 首次建图/换图才从核心位姿(或 switch_seed)播种.
-        const rosiwit_slam::AmclEstimate prev_est = amcl_.estimate();
+        const rosiwit_slam::AmclEstimate prev_est = use_ndt ? ndt_.estimate() : amcl_.estimate();
         const bool keep_est = recenter && amcl_seeded_ && prev_est.valid;
-        amcl_.setMap(g);
+        if (use_ndt) ndt_.setMap(g); else amcl_.setMap(g);
         if (keep_est) {
-            amcl_.initPose(prev_est.x, prev_est.y, prev_est.yaw,
-                           std::max(prev_est.cov_xx, 0.01), prev_est.cov_xy,
-                           std::max(prev_est.cov_yy, 0.01), std::max(prev_est.cov_yaw, 1e-4));
+            const double kxx = std::max(prev_est.cov_xx, 0.01);
+            const double kyy = std::max(prev_est.cov_yy, 0.01);
+            const double kyaw = std::max(prev_est.cov_yaw, 1e-4);
+            if (use_ndt) ndt_.initPose(prev_est.x, prev_est.y, prev_est.yaw, kxx, prev_est.cov_xy, kyy, kyaw);
+            else amcl_.initPose(prev_est.x, prev_est.y, prev_est.yaw, kxx, prev_est.cov_xy, kyy, kyaw);
             amcl_seeded_ = true;
             amcl_seed_need_ = false;
             amcl_dev_streak_ = 0;
@@ -295,7 +317,7 @@ void Ros1SlamInterface::amclStep() {
         }
         const double ms = std::chrono::duration<double, std::milli>(
                               std::chrono::steady_clock::now() - t0).count();
-        std::cout << "[amcl] map " << g.width << "x" << g.height << " res=" << g.resolution
+        std::cout << tag << " map " << g.width << "x" << g.height << " res=" << g.resolution
                   << " origin=(" << g.origin_x << "," << g.origin_y << ")"
                   << (cropped ? " ROI_center=(" : " full center=(")
                   << use_cx << "," << use_cy << ")"
@@ -306,7 +328,10 @@ void Ros1SlamInterface::amclStep() {
     // ---- 3. 里程计 (只取增量; 先于播种设置, 播种时参考点会复位到最新里程计) ----
     {
         std::lock_guard<std::mutex> lk(amcl_odom_mu_);
-        if (amcl_odom_valid_) amcl_.setOdometry(amcl_odom_x_, amcl_odom_y_, amcl_odom_yaw_);
+        if (amcl_odom_valid_) {
+            if (use_ndt) ndt_.setOdometry(amcl_odom_x_, amcl_odom_y_, amcl_odom_yaw_);
+            else amcl_.setOdometry(amcl_odom_x_, amcl_odom_y_, amcl_odom_yaw_);
+        }
     }
 
     // ---- 4. 播种 / 重新播种 ----
@@ -315,7 +340,8 @@ void Ros1SlamInterface::amclStep() {
         amcl_jump_seq_ = jump;
         amcl_seed_need_ = true;
         amcl_seed_wall_ = wall;
-        if (amcl_seeded_ && amcl_.estimate().valid) g_amcl_seed_is_jump = true;
+        const rosiwit_slam::AmclEstimate cur_est = use_ndt ? ndt_.estimate() : amcl_.estimate();
+        if (amcl_seeded_ && cur_est.valid) g_amcl_seed_is_jump = true;
     }
     if (!amcl_seeded_) amcl_seed_need_ = true;
     if (amcl_seed_need_) {
@@ -354,18 +380,23 @@ void Ros1SlamInterface::amclStep() {
             cp = currentPoseSnapshot();
         }
         if (!std::isfinite(cp.x) || !std::isfinite(cp.y) || !std::isfinite(cp.yaw)) return;
-        // 错误的 initialpose 保护: 用同一套带射线一致性的 AMCL 似然评估候选位姿 vs 当前 AMCL 位姿.
-        // 当前 AMCL 有明确观测支撑、候选位姿解释度明显更差 -> 拒绝覆盖粒子云, 并把保持的 AMCL 位姿
+        // 错误的 initialpose 保护: 用同一套带射线一致性的 2D 似然评估候选位姿 vs 当前 2D 位姿.
+        // 当前 2D 有明确观测支撑、候选位姿解释度明显更差 -> 拒绝覆盖, 并把保持的 2D 位姿
         // 强制喂回核心 (核心已被 /initialpose 改偏时由绝对约束拉回).
+        auto explained_at = [&](double ex, double ey, double eyaw) {
+            return use_ndt ? ndt_.explainedAt(ex, ey, eyaw, pts, sensor_x, sensor_y)
+                           : amcl_.explainedAt(ex, ey, eyaw, pts, sensor_x, sensor_y);
+        };
         bool reject_seed = false;
-        if (!use_switch && g_amcl_seed_is_jump && amcl_seeded_ && amcl_.ready()) {
-            const rosiwit_slam::AmclEstimate prev = amcl_.estimate();
+        const bool two_d_ready = use_ndt ? ndt_.ready() : amcl_.ready();
+        if (!use_switch && g_amcl_seed_is_jump && amcl_seeded_ && two_d_ready) {
+            const rosiwit_slam::AmclEstimate prev = use_ndt ? ndt_.estimate() : amcl_.estimate();
             if (prev.valid) {
-                const double cand_expl = amcl_.explainedAt(cp.x, cp.y, cp.yaw, pts, sensor_x, sensor_y);
-                const double cur_expl = amcl_.explainedAt(prev.x, prev.y, prev.yaw, pts, sensor_x, sensor_y);
+                const double cand_expl = explained_at(cp.x, cp.y, cp.yaw);
+                const double cur_expl = explained_at(prev.x, prev.y, prev.yaw);
                 if (cur_expl >= 0.30 && cand_expl < 0.70 * cur_expl) {
-                    std::cout << "[amcl] reject /initialpose seed (explained cand=" << cand_expl
-                              << " current=" << cur_expl << "): restore core to AMCL pose ("
+                    std::cout << tag << " reject /initialpose seed (explained cand=" << cand_expl
+                              << " current=" << cur_expl << "): restore core to 2D pose ("
                               << prev.x << ", " << prev.y << ", " << prev.yaw * 180.0 / M_PI
                               << "deg)" << std::endl;
                     // 核心刚被错误 initialpose 改偏: 立刻用 AMCL 保持的正确位姿把核心恢复,
@@ -389,15 +420,15 @@ void Ros1SlamInterface::amclStep() {
         }
         if (!reject_seed) {
             const double syaw_sigma = amcl_init_sigma_yaw_deg_ * M_PI / 180.0;
-            amcl_.initPose(cp.x, cp.y, cp.yaw,
-                           amcl_init_sigma_xy_ * amcl_init_sigma_xy_, 0.0,
-                           amcl_init_sigma_xy_ * amcl_init_sigma_xy_, syaw_sigma * syaw_sigma);
+            const double sxy_var = amcl_init_sigma_xy_ * amcl_init_sigma_xy_;
+            if (use_ndt) ndt_.initPose(cp.x, cp.y, cp.yaw, sxy_var, 0.0, sxy_var, syaw_sigma * syaw_sigma);
+            else amcl_.initPose(cp.x, cp.y, cp.yaw, sxy_var, 0.0, sxy_var, syaw_sigma * syaw_sigma);
             amcl_seeded_ = true;
             amcl_seed_need_ = false;
             amcl_updates_ = 0;
             amcl_dev_streak_ = 0;
             g_amcl_seed_is_jump = false;
-            std::cout << "[amcl] seeded at (" << cp.x << ", " << cp.y << ", "
+            std::cout << tag << " seeded at (" << cp.x << ", " << cp.y << ", "
                       << cp.yaw * 180.0 / M_PI << "deg) sigma_xy=" << amcl_init_sigma_xy_
                       << " sigma_yaw=" << amcl_init_sigma_yaw_deg_ << "deg switch="
                       << (use_switch ? 1 : 0) << " loc_ready=" << (loc_ready ? 1 : 0)
@@ -408,9 +439,9 @@ void Ros1SlamInterface::amclStep() {
 
     // ---- 5. 滤波器更新 ----
     amcl_last_update_wall_ = wall;
-    if (!amcl_.update(pts, sensor_x, sensor_y)) return;
+    if (!(use_ndt ? ndt_.update(pts, sensor_x, sensor_y) : amcl_.update(pts, sensor_x, sensor_y))) return;
     ++amcl_updates_;
-    const rosiwit_slam::AmclEstimate e = amcl_.estimate();
+    const rosiwit_slam::AmclEstimate e = use_ndt ? ndt_.estimate() : amcl_.estimate();
     if (!e.valid) return;
 
     // 诊断: 1Hz 状态行 + (debug_publish 时) 粒子云
@@ -420,7 +451,7 @@ void Ros1SlamInterface::amclStep() {
     if (wall - amcl_last_log_wall_ >= 1.0) {
         amcl_last_log_wall_ = wall;
         std::ostringstream os;
-        os << "[amcl] gate=" << phaseName(phase) << " area_type=" << amcl_area_type_
+        os << tag << " gate=" << phaseName(phase) << " area_type=" << amcl_area_type_
            << " lift(cur_floor/reach/valid)=" << lift_is_current_floor_.load() << "/"
            << lift_is_reach_.load() << "/" << lift_valid_.load()
            << " est=(" << e.x << ", " << e.y << ", " << e.yaw * 180.0 / M_PI
@@ -429,12 +460,12 @@ void Ros1SlamInterface::amclStep() {
            << std::sqrt(std::max(0.0, e.cov_yaw)) * 180.0 / M_PI
            << "deg) cw=" << e.cluster_weight << " n=" << e.particles
            << " L=" << e.avg_likelihood << " expl=" << e.explained << " neff=" << e.n_effective
-           << " inject=" << amcl_.recoveryFraction()
+           << " inject=" << (use_ndt ? 0.0 : amcl_.recoveryFraction())
            << " vs_core=(" << dxy << "m, " << dyaw * 180.0 / M_PI
            << "deg) 3d=" << (healthy3d ? "healthy" : "weak")
            << " updates=" << amcl_updates_;   // 带时间戳: 回放分析按这一行对齐
         ROS_INFO_STREAM(os.str());
-        if (debug_publish_ && amcl_particles_puber_.getNumSubscribers() > 0) {
+        if (!use_ndt && debug_publish_ && amcl_particles_puber_.getNumSubscribers() > 0) {
             geometry_msgs::PoseArray pa;
             pa.header.frame_id = kMapFrame;
             pa.header.stamp = amcl_scan_stamp_;
@@ -551,17 +582,22 @@ void Ros1SlamInterface::onInitialPoseMsg(const geometry_msgs::PoseWithCovariance
     const double qn = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
     const double yaw = std::atan2(2.0 * (q.w * q.z + q.x * q.y),
                                   1.0 - 2.0 * (q.y * q.y + q.z * q.z));
-    const rosiwit_slam::AmclEstimate prev = amcl_.estimate();
+    const bool use_ndt = ndt_mode_;
+    const char* tag = use_ndt ? "[ndt]" : "[amcl]";
+    const rosiwit_slam::AmclEstimate prev = use_ndt ? ndt_.estimate() : amcl_.estimate();
+    const bool loc_ready = use_ndt ? ndt_.ready() : amcl_.ready();
     if (g_amcl_api_have_scan && wall - g_amcl_api_scan_wall < 1.5 &&
-        amcl_.ready() && prev.valid && amcl_updates_ >= amcl_min_updates_ &&
+        loc_ready && prev.valid && amcl_updates_ >= amcl_min_updates_ &&
         std::isfinite(pos.x) && std::isfinite(pos.y) && std::isfinite(qn) && qn >= 0.5) {
-        const double cand_expl = amcl_.explainedAt(pos.x, pos.y, yaw, g_amcl_api_pts,
-                                                   g_amcl_api_sensor_x, g_amcl_api_sensor_y);
-        const double cur_expl = amcl_.explainedAt(prev.x, prev.y, prev.yaw, g_amcl_api_pts,
-                                                  g_amcl_api_sensor_x, g_amcl_api_sensor_y);
+        const double cand_expl = use_ndt
+            ? ndt_.explainedAt(pos.x, pos.y, yaw, g_amcl_api_pts, g_amcl_api_sensor_x, g_amcl_api_sensor_y)
+            : amcl_.explainedAt(pos.x, pos.y, yaw, g_amcl_api_pts, g_amcl_api_sensor_x, g_amcl_api_sensor_y);
+        const double cur_expl = use_ndt
+            ? ndt_.explainedAt(prev.x, prev.y, prev.yaw, g_amcl_api_pts, g_amcl_api_sensor_x, g_amcl_api_sensor_y)
+            : amcl_.explainedAt(prev.x, prev.y, prev.yaw, g_amcl_api_pts, g_amcl_api_sensor_x, g_amcl_api_sensor_y);
         if (cur_expl >= 0.30 && cand_expl < 0.70 * cur_expl) {
-            std::cout << "[amcl] reject /initialpose (explained cand=" << cand_expl
-                      << " current=" << cur_expl << "): keep core/AMCL pose ("
+            std::cout << tag << " reject /initialpose (explained cand=" << cand_expl
+                      << " current=" << cur_expl << "): keep core/2D pose ("
                       << prev.x << ", " << prev.y << ", " << prev.yaw * 180.0 / M_PI
                       << "deg)" << std::endl;
             return;

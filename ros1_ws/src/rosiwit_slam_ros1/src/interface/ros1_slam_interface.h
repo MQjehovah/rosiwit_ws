@@ -45,6 +45,7 @@
 #include "slam_core/slam_types.h"
 #include "localization/planar_scan_matcher.hpp"
 #include "localization/amcl/amcl_localizer.h"
+#include "algorithms/localization/ndt2d/ndt2d_localizer.h"
 #include "algorithms/localization/elevator_2d_gate.h"
 #include "xzrobot_ros_dependency/CommonBoolService.h"
 #include "xzrobot_ros_dependency/CommonIntRequestService.h"
@@ -209,6 +210,8 @@ private:
 
     // ---- [T6] 订阅回调 ----
     void laserScanCB(const sensor_msgs::LaserScan::ConstPtr& msg);   // 只做频率统计
+    /// 3D 雷达点云压扁成虚拟 2D 扫描 (elevator.mode = ndt 时才订阅/处理, 2026-12-21 试验).
+    void lidarCloudCB(const sensor_msgs::PointCloud2::ConstPtr& msg);
     void chassisOdomCB(const nav_msgs::Odometry::ConstPtr& msg);     // -> 核心 onOdom
     /// 视觉里程计 (相对观测): /slam/vo_odom -> 核心 onRelative (只有相对运动, 无绝对位置)
     void voOdomCB(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg);
@@ -455,14 +458,15 @@ private:
     //   播种位姿 currentPoseSnapshot() (tick 写) + engine_.poseJumpSeq() (服务线程写, atomic)
     // 打开/关闭由应用层控制 (elevator_2d_gate.h): lift_type=1 (电梯前准备点) 打开, 0/-1 关闭;
     // 关闭后若 3D 还没恢复健康, 2D 位姿最多再提供 amcl_handover_timeout_ 秒等 3D 接管.
-    // ---- 电梯期间的 2D 定位 (配置段 localization.elevator.*, 2026-12-05) ----
+    // ---- 电梯期间的 2D 定位 (配置段 localization.elevator.*, 2026-12-05; ndt 试验模式 2026-12-21) ----
     //   mode: none = 关闭 (不做 2D 定位);
     //         amcl = 本仓库自实现的粒子滤波 (默认): 位姿走核心的绝对约束通路.
+    //         ndt  = 压扁的 3D 点云 + 2D NDT 配准 (试验): 同上通路, 扫描来自 3D 雷达不是 /scan.
     //   打开/关闭的时机由应用层控制 (elevator_2d_gate.h): lift_type=1 (电梯前准备点) 打开, 0/-1 关闭;
     //   关闭后若 3D 还没恢复健康, 2D 位姿最多再提供 handover_timeout 秒等 3D 接管.
     bool use_2d_assist_ = true;                 // 总开关 localization.use_2d_assist (缺省 true 兼容旧配置; false = 关闭所有 2D 定位辅助)
     std::string elevator_mode_;                 // 配置里的原文 (没配 = amcl)
-    bool amcl_enabled_ = false;                 // 总开关打开且 mode != none (派生)
+    bool amcl_enabled_ = false;                 // 总开关打开且 mode != none (派生): 2D 定位步骤是否运行
     double amcl_roi_radius_ = 50.0;             // AMCL 定位栅格 ROI 半径 (m): 大图只构建附近局部距离场; <=0 = 整图
     double amcl_handover_timeout_ = 3.0;        // 应用层关闭后, 等 3D 接管的最多时间 (s)
     double amcl_init_sigma_xy_ = 0.3;        // 播种位置 sigma (m): 切图初值的位置精度
@@ -523,6 +527,33 @@ private:
     int amcl_area_type_ = -1;                 // 诊断日志用 (amclStep 里读)
     ros::Publisher amcl_particles_puber_;    // slam/debug/amcl_particles  PoseArray 1Hz (debug_publish)
     ros::Publisher amcl_pose_puber_;         // slam/debug/amcl_pose       PoseWithCovarianceStamped 每次更新
+
+    // ---- 电梯 2D 定位的 NDT 试验模式 (elevator.mode = ndt, 2026-12-21) ----
+    // 扫描不用 /scan, 而是 3D 雷达点云按高度带压扁成虚拟 2D 扫描 (lidarCloudCB -> ndt_pts_base_);
+    // 匹配用 Ndt2dLocalizer. 其余 (lift_type 门控 / 播种 / 门控 / 喂入绝对约束) 与 amcl 共用 amclStep
+    // 的同一套逻辑和 amcl_* 状态变量 (同一时刻只有一个生效).
+    bool ndt_mode_ = false;                        // 生效模式 = ndt (且 use_2d_assist 开)
+    double ndt_resolution_ = 0.5;                  // NDT 格边长 (m)
+    double ndt_min_score_ = 0.5;                   // 平均 NDT 响应下限 (收敛质量)
+    ros::Subscriber lidar_scan_sub_;               // 仅 ndt 模式订阅 3D 雷达点云
+    double ndt_z_min_ = 0.20;                      // 压扁高度带 (base_link z, m): 去掉地面/天花板
+    double ndt_z_max_ = 2.20;
+    double ndt_scan_min_range_ = 0.25;             // 虚拟扫描水平距离范围 (m, 从 3D 雷达原点算)
+    double ndt_scan_max_range_ = 12.0;
+    double ndt_scan_bin_rad_ = 0.5 * M_PI / 180.0; // 方位角分箱宽 (rad): 每箱取最近点, 像一帧 2D 激光
+    // 自过滤: 与 mapping.frontend.self_filter 同一组数 (base_link 下机体盒, 去掉车体自身回波)
+    bool ndt_self_filter_ = true;
+    double ndt_self_x_min_ = -0.45, ndt_self_x_max_ = 0.75;
+    double ndt_self_y_min_ = -0.55, ndt_self_y_max_ = 0.55;
+    double ndt_self_z_min_ = 0.05, ndt_self_z_max_ = 1.40;
+    std::mutex ndt_scan_mu_;                       // io 线程写, amclStep 读
+    std::vector<rosiwit_slam::PlanarPoint> ndt_pts_base_;
+    double ndt_sensor_x_ = 0.0, ndt_sensor_y_ = 0.0;
+    ros::Time ndt_pts_stamp_;
+    uint64_t ndt_scan_seq_ = 0;
+    rosiwit_slam::Ndt2dLocalizer ndt_;             // 状态只在 amclStep 里读写 (同 amcl_)
+    rosiwit_slam::Ndt2dConfig ndt_cfg_;
+    bool ndt_cfg_loaded_ = false;
     ros::Publisher warning_code_puber_;       // slam_warning_code String       10 (T7)
 
     // "最新优先": 上一份还在算就丢掉本帧 (点云/栅格都是最新状态才有意义)

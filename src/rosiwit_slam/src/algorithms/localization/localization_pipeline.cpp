@@ -355,9 +355,10 @@ bool LocalizationPipeline::init(const std::string& config_path) {
         if (pl && pl["tilt_sigma_deg"]) m_tilt_sigma_deg = pl["tilt_sigma_deg"].as<double>(0.03);
         if (pl && pl["tilt_output"]) m_tilt_output = pl["tilt_output"].as<bool>(false);
     }
-    // ---- 电梯方案开关: localization.elevator.mode = none | amcl | amcl_primary (2026-12-10) ----
+    // ---- 电梯方案开关: localization.elevator.mode = none | amcl | amcl_primary | ndt (2026-12-10, ndt 2026-12-21) ----
     // amcl: 之前的行为 —— AMCL 只经 /absolute_pose 绝对约束喂核心, 3D 主导, 进梯锁 z/roll/pitch.
     // amcl_primary: 电梯期间 2D 主输出 (方案 B) —— 3D 只跑影子, z 取地图地面, 出梯后等 3D 稳定再接管.
+    // ndt: 同 amcl 的角色, 但 2D 位姿来自压扁的 3D 点云 + 2D NDT 配准 (试验模式, 不跑粒子滤波).
     // 开机读一次, 整轮跑同一种方案; 改完重启 slam 生效.
     {
         const YAML::Node el = loc["elevator"];
@@ -371,12 +372,11 @@ bool LocalizationPipeline::init(const std::string& config_path) {
         m_elevator_mode = effectiveElevator2dMode(use_2d_assist, ev, &recognized);
         if (!recognized) {
             std::cerr << "[LocPipeline] unknown localization.elevator.mode '" << ev
-                      << "' (none|amcl|amcl_primary); using amcl (previous behavior)" << std::endl;
+                      << "' (none|amcl|amcl_primary|ndt); using amcl (previous behavior)" << std::endl;
         }
         std::cout << "[LocPipeline] 2d_assist=" << (use_2d_assist ? "on" : "off")
                   << " elevator.mode=" << ev
-                  << " effective_mode=" << (m_elevator_mode == Elevator2dMode::AmclPrimary ? "amcl_primary"
-                                            : m_elevator_mode == Elevator2dMode::Amcl ? "amcl" : "none")
+                  << " effective_mode=" << elevator2dModeName(m_elevator_mode)
                   << " (2d_primary=" << (elevator2dIsPrimary(m_elevator_mode) ? 1 : 0) << ")"
                   << std::endl;
     }
@@ -1798,7 +1798,8 @@ void LocalizationPipeline::setElevatorActive(bool on) {
                          " no 2D poses; falling back to amcl (previous behavior)" << std::endl;
         }
         const bool primary = primary_cfg && m_abs_cfg.enabled;
-        std::cout << "[elevator] set active=1 mode=" << (primary ? "amcl_primary" : "amcl")
+        std::cout << "[elevator] set active=1 mode="
+                  << elevator2dModeName(primary ? Elevator2dMode::AmclPrimary : m_elevator_mode)
                   << std::endl;
         m_elevator_2d_primary.store(primary);
         m_elevator_wait3d.store(false);

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <sys/stat.h>
@@ -94,6 +95,96 @@ void Ros1SlamInterface::laserScanCB(const sensor_msgs::LaserScan::ConstPtr& msg)
         scan_window_start_ = now;
         scan_count_ = 0;
         std::cout << "[ros1_slam] /scan freq = " << scan_hz_ << " Hz" << std::endl;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 3D 雷达点云压扁成"虚拟 2D 扫描" (电梯定位试验模式 elevator.mode = ndt, 2026-12-21)
+//   变换到 base_link -> 取高度带 [ndt_z_min_, ndt_z_max_] (去掉地面/天花板) -> 去掉车体自身盒
+//   (与 mapping.frontend.self_filter 同一组数) -> 投影到 xy -> 按方位角分箱, 每箱取最近点 (像一帧
+//   2D 激光扫描: 角度均匀、每个方向一个最近回波) -> 存 ndt_pts_base_ (车体系点) 给 amclStep 的
+//   ndt 路径用. 只在 ndt 模式订阅 (lidar_scan_sub_); 其它模式零开销.
+// ----------------------------------------------------------------------------
+void Ros1SlamInterface::lidarCloudCB(const sensor_msgs::PointCloud2::ConstPtr& msg) {
+    if (!ndt_mode_ || !msg) return;
+    if (slam_mode_ != SlamMode::LOCALIZATION) return;
+    // 字段偏移 (万集点云: x/y/z float32)
+    int ox = -1, oy = -1, oz = -1;
+    for (const auto& f : msg->fields) {
+        if (f.name == "x") ox = static_cast<int>(f.offset);
+        else if (f.name == "y") oy = static_cast<int>(f.offset);
+        else if (f.name == "z") oz = static_cast<int>(f.offset);
+    }
+    if (ox < 0 || oy < 0 || oz < 0 || msg->point_step < sizeof(float)) return;
+    if (msg->data.empty() || msg->width == 0 || msg->height == 0) return;
+
+    // TF base_link <- 点云坐标系 (完整旋转: 3D 雷达是斜装的)
+    geometry_msgs::TransformStamped tf;
+    bool have_tf = (msg->header.frame_id == "base_link");
+    if (have_tf) {
+        tf.transform.rotation.w = 1.0;
+        tf.transform.rotation.x = tf.transform.rotation.y = tf.transform.rotation.z = 0.0;
+        tf.transform.translation.x = tf.transform.translation.y = tf.transform.translation.z = 0.0;
+    } else if (tf_buffer_ && !msg->header.frame_id.empty()) {
+        try {
+            tf = tf_buffer_->lookupTransform("base_link", msg->header.frame_id,
+                                             msg->header.stamp, ros::Duration(0.03));
+            have_tf = true;
+        } catch (const tf2::TransformException&) {
+            have_tf = false;
+        }
+    }
+    if (!have_tf) return;
+    const auto& q = tf.transform.rotation;
+    const Eigen::Quaterniond rot(q.w, q.x, q.y, q.z);
+    const Eigen::Vector3d trans(tf.transform.translation.x, tf.transform.translation.y,
+                                tf.transform.translation.z);
+
+    const int bins = std::max(1, static_cast<int>(std::lround(2.0 * M_PI / std::max(1e-3, ndt_scan_bin_rad_))));
+    std::vector<float> best_r(static_cast<size_t>(bins), 1e30f);
+    std::vector<rosiwit_slam::PlanarPoint> best_pt(static_cast<size_t>(bins));
+    const size_t n = static_cast<size_t>(msg->width) * msg->height;
+    const size_t step = msg->point_step;
+    const uint8_t* base = msg->data.data();
+    for (size_t i = 0; i < n; ++i) {
+        const uint8_t* p = base + i * step;
+        float fx, fy, fz;
+        std::memcpy(&fx, p + ox, sizeof(float));
+        std::memcpy(&fy, p + oy, sizeof(float));
+        std::memcpy(&fz, p + oz, sizeof(float));
+        if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(fz)) continue;
+        const Eigen::Vector3d q3 = rot * Eigen::Vector3d(fx, fy, fz) + trans;
+        if (q3.z() < ndt_z_min_ || q3.z() > ndt_z_max_) continue;
+        if (ndt_self_filter_ && q3.x() > ndt_self_x_min_ && q3.x() < ndt_self_x_max_ &&
+            q3.y() > ndt_self_y_min_ && q3.y() < ndt_self_y_max_ &&
+            q3.z() > ndt_self_z_min_ && q3.z() < ndt_self_z_max_) {
+            continue;
+        }
+        const double dx = q3.x() - trans.x(), dy = q3.y() - trans.y();
+        const double r = std::hypot(dx, dy);
+        if (r < ndt_scan_min_range_ || r > ndt_scan_max_range_) continue;
+        int b = static_cast<int>(std::floor((std::atan2(q3.y(), q3.x()) + M_PI) /
+                                            (2.0 * M_PI) * static_cast<double>(bins)));
+        if (b < 0) b = 0;
+        if (b >= bins) b = bins - 1;
+        if (r < static_cast<double>(best_r[static_cast<size_t>(b)])) {
+            best_r[static_cast<size_t>(b)] = static_cast<float>(r);
+            best_pt[static_cast<size_t>(b)] = {q3.x(), q3.y()};
+        }
+    }
+    std::vector<rosiwit_slam::PlanarPoint> pts;
+    pts.reserve(static_cast<size_t>(bins));
+    for (int b = 0; b < bins; ++b) {
+        if (best_r[static_cast<size_t>(b)] < 1e29f) pts.push_back(best_pt[static_cast<size_t>(b)]);
+    }
+    if (pts.size() < 20) return;
+    {
+        std::lock_guard<std::mutex> lk(ndt_scan_mu_);
+        ndt_pts_base_.swap(pts);
+        ndt_sensor_x_ = trans.x();
+        ndt_sensor_y_ = trans.y();
+        ndt_pts_stamp_ = msg->header.stamp;
+        ++ndt_scan_seq_;
     }
 }
 

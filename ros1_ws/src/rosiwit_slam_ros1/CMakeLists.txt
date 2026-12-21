@@ -380,6 +380,12 @@ if(CATKIN_ENABLE_TESTING)
         target_link_libraries(test_elevator_gate rosiwit_slam_ros1_lib)
     endif()
 
+    # 2026-12-21: 电梯 2D 定位 ndt 试验模式 — 压扁 3D 点云 + 2D NDT 配准 (algorithms/localization/ndt2d)
+    catkin_add_gtest(test_ndt2d_localizer ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_ndt2d_localizer.cpp)
+    if(TARGET test_ndt2d_localizer)
+        target_link_libraries(test_ndt2d_localizer rosiwit_slam_ros1_lib)
+    endif()
+
     catkin_add_gtest(test_overlay_map_maintainer ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_overlay_map_maintainer.cpp)
     if(TARGET test_overlay_map_maintainer)
         target_link_libraries(test_overlay_map_maintainer rosiwit_slam_ros1_lib)

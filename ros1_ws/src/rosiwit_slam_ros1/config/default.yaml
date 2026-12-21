@@ -1090,6 +1090,10 @@ localization:
   #                       影子, z 取当前地图地面 (不锁 z); 出梯后状态 INIT 等 3D, 3D 连续 15 帧
   #                       稳定 (fitness>=0.8, inliers>=300, 与 2D 差<=0.3m/3deg) 才一次性接管.
   #                       同样要求 absolute.enabled=true; 否则核心告警并退回 amcl 的行为.
+  #       ndt           = 试验模式 (2026-12-21): 扫描不用 /scan, 而是把 3D 雷达点云按高度带压扁成
+  #                       虚拟 2D 扫描 (见下面的 ndt 段), 匹配器用 2D NDT (确定性 Gauss-Newton,
+  #                       对齐旧 xz_3d_slam 的 2D NDT 做法); 角色与提供策略同 amcl (3D 主导,
+  #                       位姿经绝对约束喂核心, 非主模式). absolute.enabled 同样要 true.
   # 开机读一次, 整轮跑同一种方案; 改完重启 slam 生效. 写错的值按 amcl 处理并告警.
   # 为什么需要: 轿厢里斜装的 3D 雷达对底图的匹配度只有 ~0.13, 3D 定位给不出证据; 2D 激光在离地
   #   0.115m 看到轿厢完整的三面墙. (实测数据见 docs/superpowers/plans/2026-12-05-scan-grid-elevator-localization.md)
@@ -1104,8 +1108,8 @@ localization:
   #   3D 健康 -> 滤波器降频只为发现偏差; 2D 位姿自身可信 (absolute.strong_*) 且连续两次与
   #              核心位姿偏差超过 feed_min_* 时才以 healthy_feed_hz 提供 (纠偏), 平时不干扰 3D 的解.
   # 需要 TF: base_link <- /scan 的 frame_id (把扫描点换到车体系).
-  # 单测: test_amcl_localizer / test_absolute_anchor / test_elevator_gate;
-  # 诊断: 日志 [amcl] 行 (1Hz), 话题 slam/debug/amcl_pose (每次更新) / amcl_particles (debug_publish).
+  # 单测: test_amcl_localizer / test_ndt2d_localizer / test_absolute_anchor / test_elevator_gate;
+  # 诊断: 日志 [amcl] / [ndt] 行 (1Hz), 话题 slam/debug/amcl_pose (每次更新) / amcl_particles (debug_publish).
   elevator:
     mode: amcl
     handover_timeout: 3.0       # 应用层关闭后, 等 3D 接管的最多时间 (s)
@@ -1130,6 +1134,14 @@ localization:
       odom_alpha: 0.2            # 里程计模型噪声 alpha1..4 (同一个值; 前进 / 倒车对称, 同参考实现)
       recovery: true             # 丢失后注入随机粒子找回 (主模式似然比基线降 >15% 才注入; 回放里轿厢内
                                  #   和倒车出舱全程为 0)
+    ndt:                         # mode=ndt 时生效的压扁/配准参数 (不配的用代码默认值)
+      z_min: 0.20                # 压扁高度带 (base_link z, m): 去掉地面 (0) / 天花板
+      z_max: 2.20
+      scan_min_range: 0.25       # 虚拟扫描水平距离范围 (m, 从 3D 雷达原点算)
+      scan_max_range: 12.0
+      bin_deg: 0.5               # 方位角分箱宽 (deg): 每箱取最近点, 像一帧 2D 激光扫描
+      resolution: 0.5            # NDT 格边长 (m): 对齐旧实现 0.5
+      min_score: 0.5             # 平均 NDT 响应 (0~1) 下限: 低于它判配准没收敛, 不提供位姿
 
   # ---- 地图维护 (map_maintainer: overlay) —— 非破坏性: 原图冻结, 变化存为叠加层 ----
   maintainer:

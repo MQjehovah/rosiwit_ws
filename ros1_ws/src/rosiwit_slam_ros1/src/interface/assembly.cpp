@@ -148,17 +148,41 @@ Ros1SlamInterface::Ros1SlamInterface(ros::NodeHandle& nh, ros::NodeHandle& pnh,
                 if (am["odom_alpha"]) amcl_odom_alpha_ = am["odom_alpha"].as<double>();
                 if (am["recovery"]) amcl_recovery_ = am["recovery"].as<bool>();
             }
+            // 试验模式 ndt (2026-12-21): 3D 点云压扁成虚拟 2D 扫描 + 2D NDT 配准的参数
+            if (el["ndt"]) {
+                const YAML::Node nd = el["ndt"];
+                if (nd["z_min"]) ndt_z_min_ = nd["z_min"].as<double>();
+                if (nd["z_max"]) ndt_z_max_ = nd["z_max"].as<double>();
+                if (nd["scan_min_range"]) ndt_scan_min_range_ = nd["scan_min_range"].as<double>();
+                if (nd["scan_max_range"]) ndt_scan_max_range_ = nd["scan_max_range"].as<double>();
+                if (nd["bin_deg"]) ndt_scan_bin_rad_ = nd["bin_deg"].as<double>() * M_PI / 180.0;
+                if (nd["resolution"]) ndt_resolution_ = nd["resolution"].as<double>();
+                if (nd["min_score"]) ndt_min_score_ = nd["min_score"].as<double>();
+            }
+        }
+        // 自过滤盒: 与建图前端 mapping.frontend.self_filter 读同一组数 (压扁 3D 点云时去掉车体自身回波)
+        if (yc["mapping"] && yc["mapping"]["frontend"] && yc["mapping"]["frontend"]["self_filter"]) {
+            const YAML::Node sf = yc["mapping"]["frontend"]["self_filter"];
+            if (sf["enabled"]) ndt_self_filter_ = sf["enabled"].as<bool>();
+            if (sf["x_min"]) ndt_self_x_min_ = sf["x_min"].as<double>();
+            if (sf["x_max"]) ndt_self_x_max_ = sf["x_max"].as<double>();
+            if (sf["y_min"]) ndt_self_y_min_ = sf["y_min"].as<double>();
+            if (sf["y_max"]) ndt_self_y_max_ = sf["y_max"].as<double>();
+            if (sf["z_min"]) ndt_self_z_min_ = sf["z_min"].as<double>();
+            if (sf["z_max"]) ndt_self_z_max_ = sf["z_max"].as<double>();
         }
         // mode: none = 关闭 2D 定位; amcl = 之前的行为 (只经绝对约束, 3D 主导);
-        //       amcl_primary = 电梯期间 2D 主输出 (方案 B, 核心 localization.elevator.mode 同名开关).
+        //       amcl_primary = 电梯期间 2D 主输出 (方案 B, 核心 localization.elevator.mode 同名开关);
+        //       ndt = 试验模式: 压扁 3D 点云 + 2D NDT 配准, 角色同 amcl.
         bool mode_recognized = true;
         const std::string elevator_mode_raw = elevator_mode_;
         const rosiwit_slam::Elevator2dMode elevator_mode =
             rosiwit_slam::effectiveElevator2dMode(use_2d_assist_, elevator_mode_, &mode_recognized);
-        amcl_enabled_ = rosiwit_slam::elevator2dUsesAmcl(elevator_mode);
+        amcl_enabled_ = rosiwit_slam::elevator2dEnabled(elevator_mode);
+        ndt_mode_ = rosiwit_slam::elevator2dUsesNdt(elevator_mode);
         if (!mode_recognized) {
             ROS_WARN_STREAM("[ros1_slam] localization.elevator.mode='" << elevator_mode_
-                             << "' unknown (none | amcl | amcl_primary) -> treated as amcl");
+                             << "' unknown (none | amcl | amcl_primary | ndt) -> treated as amcl");
         }
         if (!use_2d_assist_ && elevator_mode_raw != "none") {
             ROS_WARN_STREAM("[ros1_slam] localization.use_2d_assist=false -> ignoring"
@@ -175,17 +199,38 @@ Ros1SlamInterface::Ros1SlamInterface(ros::NodeHandle& nh, ros::NodeHandle& pnh,
                   << " elevator: mode=" << elevator_mode_raw
                   << " (core_2d_primary=" << (elevator_primary2d ? "on" : "off") << ")"
                   << (amcl_enabled_ ? "" : " (2D localization off)")
+                  << (ndt_mode_ ? " (ndt: flattened 3D cloud -> 2D NDT)" : "")
                   << " amcl_roi_radius=" << amcl_roi_radius_ << "m"
                   << " core_absolute=" << (engine_.useAbsolute() ? "on" : "off")
                   << " handover_timeout=" << amcl_handover_timeout_
                   << " init_sigma_xy=" << amcl_init_sigma_xy_
                   << " init_sigma_yaw=" << amcl_init_sigma_yaw_deg_ << "deg"
                   << " particles=" << amcl_min_particles_ << "~" << amcl_max_particles_ << std::endl;
+        if (ndt_mode_) {
+            std::cout << "[ros1_slam] ndt: z band " << ndt_z_min_ << "~" << ndt_z_max_
+                      << "m (base_link), range " << ndt_scan_min_range_ << "~" << ndt_scan_max_range_
+                      << "m, bin " << ndt_scan_bin_rad_ * 180.0 / M_PI << "deg, resolution "
+                      << ndt_resolution_ << "m, min_score " << ndt_min_score_
+                      << ", self_filter=" << (ndt_self_filter_ ? "on" : "off") << std::endl;
+        }
         if (amcl_enabled_ && !engine_.useAbsolute()) {
             ROS_WARN_STREAM("[ros1_slam] localization.elevator.mode=" << elevator_mode_
                             << " but localization.absolute.enabled=false: the 2D pose is ignored by"
                                " the core"
                             << (elevator_primary2d ? " (2D primary needs it; core falls back to amcl)" : ""));
+        }
+        // ndt 模式: 订阅 3D 雷达点云 (与引擎订阅同一话题), 压扁成虚拟 2D 扫描. initSub() 在配置解析之前
+        // 已跑过, 所以放在这里订阅.
+        if (ndt_mode_) {
+            const std::string lidar_topic = engine_.lidarTopic();
+            if (!lidar_topic.empty()) {
+                lidar_scan_sub_ = nh_.subscribe<sensor_msgs::PointCloud2>(
+                    lidar_topic, 10, &Ros1SlamInterface::lidarCloudCB, this);
+                std::cout << "[ros1_slam] ndt: subscribed 3D lidar cloud '" << lidar_topic << "'"
+                          << std::endl;
+            } else {
+                ROS_WARN("[ros1_slam] ndt: engine lidar topic is empty -> no scan source");
+            }
         }
     } catch (const std::exception& e) {
         ROS_WARN_STREAM("[ros1_slam] config parse failed: " << e.what());
