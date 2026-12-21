@@ -222,6 +222,133 @@ TEST(ElevatorGate, NextRideWorksAgain) {
     EXPECT_DOUBLE_EQ(g.active_since, 100.0);
 }
 
+// ---- 2D 位姿回滚/拒绝 initialpose 的保护门槛 (2026-12-21 140045E5 现场) ----
+// 事故: 电梯门控 gate=off 时 AMCL 只是后台维护, 已漂到 170m 外 (expl=0.341);
+// 核心刚用 /relocation 正确重锁 (-228,-69), 播种保护却按写死的 cur_expl>=0.30 判定
+// "新位姿错了", 调 applyInitPose 把核心强写回 AMCL 的漂移位姿 -> INIT/LOST.
+// 回滚是直接写核心位姿的通道: 只允许在电梯 2D 门控真正开启、且 2D 证据过配置门槛时发生.
+TEST(ElevatorGate, RollbackBlockedWhenGateOffEvenIfOldExplainedRuleFires) {
+    Elevator2dOverrideInput in;
+    in.gate_active = false;          // 电梯门控 Off: 后台维护态
+    in.seed_is_jump = true;
+    in.seeded = true;
+    in.ready = true;
+    in.prev_valid = true;
+    in.updates = 20;
+    in.min_updates = 5;
+    in.cur_explained = 0.341;        // 旧规则 0.341 >= 0.30 会触发
+    in.min_explained = 0.4;
+    in.cluster_weight = 1.0;
+    in.min_cluster_weight = 0.2;
+    in.cand_explained = 0.018;
+    EXPECT_FALSE(shouldRollbackInitialPose(in));
+    EXPECT_FALSE(shouldRejectInitialPose(in));
+}
+
+TEST(ElevatorGate, RollbackBlockedWhenBelowConfiguredExplainedGate) {
+    Elevator2dOverrideInput in;
+    in.gate_active = true;
+    in.seed_is_jump = true;
+    in.seeded = true;
+    in.ready = true;
+    in.prev_valid = true;
+    in.updates = 20;
+    in.cur_explained = 0.341;        // < min_explained(0.4)
+    in.min_explained = 0.4;
+    in.cluster_weight = 1.0;
+    in.cand_explained = 0.018;
+    EXPECT_FALSE(shouldRollbackInitialPose(in));
+}
+
+TEST(ElevatorGate, RollbackBlockedWhenClusterWeightLow) {
+    Elevator2dOverrideInput in;
+    in.gate_active = true;
+    in.seed_is_jump = true;
+    in.seeded = true;
+    in.ready = true;
+    in.prev_valid = true;
+    in.updates = 20;
+    in.cur_explained = 0.9;
+    in.min_explained = 0.4;
+    in.cluster_weight = 0.05;        // < min_cluster_weight(0.2)
+    in.min_cluster_weight = 0.2;
+    in.cand_explained = 0.01;
+    EXPECT_FALSE(shouldRollbackInitialPose(in));
+}
+
+TEST(ElevatorGate, RollbackBlockedUntilEnoughUpdates) {
+    Elevator2dOverrideInput in;
+    in.gate_active = true;
+    in.seed_is_jump = true;
+    in.seeded = true;
+    in.ready = true;
+    in.prev_valid = true;
+    in.updates = 2;                  // < min_updates(5)
+    in.min_updates = 5;
+    in.cur_explained = 0.9;
+    in.cluster_weight = 1.0;
+    in.cand_explained = 0.01;
+    EXPECT_FALSE(shouldRollbackInitialPose(in));
+}
+
+TEST(ElevatorGate, RollbackAllowedWhenGateOnAnd2dEvidenceStrong) {
+    Elevator2dOverrideInput in;
+    in.gate_active = true;
+    in.seed_is_jump = true;
+    in.seeded = true;
+    in.ready = true;
+    in.prev_valid = true;
+    in.updates = 20;
+    in.min_updates = 5;
+    in.cur_explained = 0.9;
+    in.min_explained = 0.4;
+    in.cluster_weight = 0.9;
+    in.min_cluster_weight = 0.2;
+    in.cand_explained = 0.05;        // < 0.70 * 0.9
+    EXPECT_TRUE(shouldRollbackInitialPose(in));
+}
+
+TEST(ElevatorGate, RollbackBlockedWhenCandidateExplainedComparable) {
+    Elevator2dOverrideInput in;
+    in.gate_active = true;
+    in.seed_is_jump = true;
+    in.seeded = true;
+    in.ready = true;
+    in.prev_valid = true;
+    in.updates = 20;
+    in.min_updates = 5;
+    in.cur_explained = 0.9;
+    in.min_explained = 0.4;
+    in.cluster_weight = 0.9;
+    in.min_cluster_weight = 0.2;
+    in.cand_explained = 0.8;         // 未低于 0.70 * 0.9 = 0.63
+    EXPECT_FALSE(shouldRollbackInitialPose(in));
+}
+
+TEST(ElevatorGate, InitialPoseGuardDoesNotTrustBackground2d) {
+    Elevator2dOverrideInput in;
+    in.gate_active = false;
+    in.ready = true;
+    in.prev_valid = true;
+    in.updates = 20;
+    in.cur_explained = 0.9;
+    in.cluster_weight = 1.0;
+    in.cand_explained = 0.01;
+    EXPECT_FALSE(shouldRejectInitialPose(in));
+}
+
+TEST(ElevatorGate, InitialPoseGuardRejectsWhenElevator2dStrong) {
+    Elevator2dOverrideInput in;
+    in.gate_active = true;
+    in.ready = true;
+    in.prev_valid = true;
+    in.updates = 20;
+    in.cur_explained = 0.9;
+    in.cluster_weight = 1.0;
+    in.cand_explained = 0.01;
+    EXPECT_TRUE(shouldRejectInitialPose(in));
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

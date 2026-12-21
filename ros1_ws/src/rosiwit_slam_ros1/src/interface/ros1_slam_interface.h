@@ -533,6 +533,7 @@ private:
     // 匹配用 Ndt2dLocalizer. 其余 (lift_type 门控 / 播种 / 门控 / 喂入绝对约束) 与 amcl 共用 amclStep
     // 的同一套逻辑和 amcl_* 状态变量 (同一时刻只有一个生效).
     bool ndt_mode_ = false;                        // 生效模式 = ndt (且 use_2d_assist 开)
+    std::string ndt_lidar_frame_ = "lidar";        // TF 里的雷达帧 fallback (~lidar_frame; 点云 header 可能是驱动自己的名字)
     double ndt_resolution_ = 0.5;                  // NDT 格边长 (m)
     double ndt_min_score_ = 0.5;                   // 平均 NDT 响应下限 (收敛质量)
     ros::Subscriber lidar_scan_sub_;               // 仅 ndt 模式订阅 3D 雷达点云

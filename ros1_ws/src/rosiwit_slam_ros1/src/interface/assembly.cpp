@@ -207,6 +207,7 @@ Ros1SlamInterface::Ros1SlamInterface(ros::NodeHandle& nh, ros::NodeHandle& pnh,
                   << " init_sigma_yaw=" << amcl_init_sigma_yaw_deg_ << "deg"
                   << " particles=" << amcl_min_particles_ << "~" << amcl_max_particles_ << std::endl;
         if (ndt_mode_) {
+            pnh_.param<std::string>("lidar_frame", ndt_lidar_frame_, ndt_lidar_frame_);
             std::cout << "[ros1_slam] ndt: z band " << ndt_z_min_ << "~" << ndt_z_max_
                       << "m (base_link), range " << ndt_scan_min_range_ << "~" << ndt_scan_max_range_
                       << "m, bin " << ndt_scan_bin_rad_ * 180.0 / M_PI << "deg, resolution "

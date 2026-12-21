@@ -383,6 +383,8 @@ void Ros1SlamInterface::amclStep() {
         // 错误的 initialpose 保护: 用同一套带射线一致性的 2D 似然评估候选位姿 vs 当前 2D 位姿.
         // 当前 2D 有明确观测支撑、候选位姿解释度明显更差 -> 拒绝覆盖, 并把保持的 2D 位姿
         // 强制喂回核心 (核心已被 /initialpose 改偏时由绝对约束拉回).
+        // 2026-12-21 140045E5: 仅允许电梯 2D 门控真正开启 (feed_ok) 且证据过配置门槛时回滚;
+        // 门控 Off 时 2D 只是后台维护, 其漂移位姿曾把核心刚正确重锁的位置拉偏 170m.
         auto explained_at = [&](double ex, double ey, double eyaw) {
             return use_ndt ? ndt_.explainedAt(ex, ey, eyaw, pts, sensor_x, sensor_y)
                            : amcl_.explainedAt(ex, ey, eyaw, pts, sensor_x, sensor_y);
@@ -394,7 +396,20 @@ void Ros1SlamInterface::amclStep() {
             if (prev.valid) {
                 const double cand_expl = explained_at(cp.x, cp.y, cp.yaw);
                 const double cur_expl = explained_at(prev.x, prev.y, prev.yaw);
-                if (cur_expl >= 0.30 && cand_expl < 0.70 * cur_expl) {
+                Elevator2dOverrideInput ov;
+                ov.gate_active = feed_ok;   // 电梯 2D 真正开启才允许回滚核心位姿
+                ov.seed_is_jump = g_amcl_seed_is_jump;
+                ov.seeded = amcl_seeded_;
+                ov.ready = two_d_ready;
+                ov.prev_valid = prev.valid;
+                ov.updates = amcl_updates_;
+                ov.min_updates = amcl_min_updates_;
+                ov.cur_explained = cur_expl;
+                ov.min_explained = amcl_min_explained_;
+                ov.cluster_weight = prev.cluster_weight;
+                ov.min_cluster_weight = amcl_min_cluster_weight_;
+                ov.cand_explained = cand_expl;
+                if (shouldRollbackInitialPose(ov)) {
                     std::cout << tag << " reject /initialpose seed (explained cand=" << cand_expl
                               << " current=" << cur_expl << "): restore core to 2D pose ("
                               << prev.x << ", " << prev.y << ", " << prev.yaw * 180.0 / M_PI
@@ -586,8 +601,14 @@ void Ros1SlamInterface::onInitialPoseMsg(const geometry_msgs::PoseWithCovariance
     const char* tag = use_ndt ? "[ndt]" : "[amcl]";
     const rosiwit_slam::AmclEstimate prev = use_ndt ? ndt_.estimate() : amcl_.estimate();
     const bool loc_ready = use_ndt ? ndt_.ready() : amcl_.ready();
+    Elevator2dPhase gate_phase = Elevator2dPhase::Off;
+    {
+        std::lock_guard<std::mutex> gate_lk(amcl_gate_mu_);
+        gate_phase = amcl_gate_.phase;
+    }
+    const bool gate_active = (gate_phase != Elevator2dPhase::Off);
     if (g_amcl_api_have_scan && wall - g_amcl_api_scan_wall < 1.5 &&
-        loc_ready && prev.valid && amcl_updates_ >= amcl_min_updates_ &&
+        gate_active && loc_ready && prev.valid &&
         std::isfinite(pos.x) && std::isfinite(pos.y) && std::isfinite(qn) && qn >= 0.5) {
         const double cand_expl = use_ndt
             ? ndt_.explainedAt(pos.x, pos.y, yaw, g_amcl_api_pts, g_amcl_api_sensor_x, g_amcl_api_sensor_y)
@@ -595,7 +616,20 @@ void Ros1SlamInterface::onInitialPoseMsg(const geometry_msgs::PoseWithCovariance
         const double cur_expl = use_ndt
             ? ndt_.explainedAt(prev.x, prev.y, prev.yaw, g_amcl_api_pts, g_amcl_api_sensor_x, g_amcl_api_sensor_y)
             : amcl_.explainedAt(prev.x, prev.y, prev.yaw, g_amcl_api_pts, g_amcl_api_sensor_x, g_amcl_api_sensor_y);
-        if (cur_expl >= 0.30 && cand_expl < 0.70 * cur_expl) {
+        Elevator2dOverrideInput ov;
+        ov.gate_active = gate_active;
+        ov.seed_is_jump = true;
+        ov.seeded = true;
+        ov.ready = loc_ready;
+        ov.prev_valid = prev.valid;
+        ov.updates = amcl_updates_;
+        ov.min_updates = amcl_min_updates_;
+        ov.cur_explained = cur_expl;
+        ov.min_explained = amcl_min_explained_;
+        ov.cluster_weight = prev.cluster_weight;
+        ov.min_cluster_weight = amcl_min_cluster_weight_;
+        ov.cand_explained = cand_expl;
+        if (shouldRejectInitialPose(ov)) {
             std::cout << tag << " reject /initialpose (explained cand=" << cand_expl
                       << " current=" << cur_expl << "): keep core/2D pose ("
                       << prev.x << ", " << prev.y << ", " << prev.yaw * 180.0 / M_PI
