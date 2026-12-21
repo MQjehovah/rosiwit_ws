@@ -176,8 +176,11 @@ export class BridgeClient {
   hello: BridgeHello | null = null
   lastError = ''
   autoReconnect = true
+  /** 已连接但超过该时长没有收到任何帧时，主动断开并重连（检测半开连接） */
+  staleTimeoutMs = 30000
 
   private subs = new Map<string, SubscribeOptions>()
+  private rawSubs = new Map<string, number>()
   private gridWaiters = new Map<string, Waiter<GridData>[]>()
   private cloudWaiters = new Map<string, Waiter<CloudData>[]>()
   private helloWaiters: HelloWaiter[] = []
@@ -201,6 +204,7 @@ export class BridgeClient {
   private serviceWaiters = new Map<string, Waiter<any>>()
   readonly stats = new Map<string, { count: number; lastSize: number; lastTime: number }>()
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  private staleTimer: ReturnType<typeof setTimeout> | null = null
   private manualClose = false
   private connecting: Promise<void> | null = null
 
@@ -231,6 +235,7 @@ export class BridgeClient {
     if (this.connecting) return this.connecting
     this.manualClose = false
     this.clearReconnect()
+    this.clearStaleTimer()
     if (!this.url) {
       return Promise.reject(new Error('未配置桥接地址'))
     }
@@ -269,6 +274,7 @@ export class BridgeClient {
       this.lastError = 'WebSocket 连接错误'
     }
     ws.onclose = () => {
+      this.clearStaleTimer()
       this.ws = null
       this.connecting = null
       const wasConnected = !!this.hello
@@ -289,7 +295,8 @@ export class BridgeClient {
   disconnect(): void {
     this.manualClose = true
     this.clearReconnect()
-    this.subs.clear()
+    this.clearStaleTimer()
+    // 保留 subs / rawSubs：它们表达“用户想订阅什么”，手动断开再连接后由 hello 自动恢复。
     this.hello = null
     this.connecting = null
     this.dropHelloWaiters(new Error('已断开'))
@@ -325,6 +332,28 @@ export class BridgeClient {
     }
   }
 
+  private resetStaleTimer(): void {
+    this.clearStaleTimer()
+    if (!this.hello || this.staleTimeoutMs <= 0) return
+    this.staleTimer = setTimeout(() => {
+      this.staleTimer = null
+      if (!this.hello) return
+      this.lastError = '连接超时（长时间未收到数据）'
+      try {
+        this.ws?.close()
+      } catch {
+        /* ignore */
+      }
+    }, this.staleTimeoutMs)
+  }
+
+  private clearStaleTimer(): void {
+    if (this.staleTimer !== null) {
+      clearTimeout(this.staleTimer)
+      this.staleTimer = null
+    }
+  }
+
   // ------------------------------------------------------------- subscriptions
 
   setSubscription(stream: string, opts: SubscribeOptions | null): void {
@@ -339,10 +368,16 @@ export class BridgeClient {
   }
 
   clearSubscriptions(): void {
-    for (const stream of this.subs.keys()) {
-      this.sendCommand({ action: ACTION_UNSUBSCRIBE, stream })
+    if (this.connected) {
+      for (const stream of this.subs.keys()) {
+        this.sendCommand({ action: ACTION_UNSUBSCRIBE, stream })
+      }
+      for (const topic of this.rawSubs.keys()) {
+        this.sendCommand({ action: 7, topic })
+      }
     }
     this.subs.clear()
+    this.rawSubs.clear()
   }
 
   private sendSubscribe(stream: string, opts: SubscribeOptions): void {
@@ -556,11 +591,13 @@ export class BridgeClient {
   }
 
   rawSubscribe(topic: string, rate = 2): boolean {
-    return this.sendCommand({ action: 6, topic, rate_hz: rate })
+    this.rawSubs.set(topic, rate)
+    return this.connected ? this.sendCommand({ action: 6, topic, rate_hz: rate }) : false
   }
 
   rawUnsubscribe(topic: string): boolean {
-    return this.sendCommand({ action: 7, topic })
+    this.rawSubs.delete(topic)
+    return this.connected ? this.sendCommand({ action: 7, topic }) : false
   }
 
   cancelGrid(): void {
@@ -585,6 +622,8 @@ export class BridgeClient {
       return
     }
 
+    if (this.hello) this.resetStaleTimer()
+
     if (msg.hello) {
       this.hello = {
         name: msg.hello.name,
@@ -603,8 +642,12 @@ export class BridgeClient {
       }
       for (const fn of this.helloListeners) fn(this.hello)
       this.emitConnection(true)
-      // 断线重连后恢复订阅
+      // 断线重连 / 手动断开再连接后恢复订阅
       for (const [stream, opts] of this.subs) this.sendSubscribe(stream, opts)
+      for (const [topic, rate] of this.rawSubs) {
+        this.sendCommand({ action: 6, topic, rate_hz: rate })
+      }
+      this.resetStaleTimer()
       return
     }
 
