@@ -92,3 +92,111 @@ TEST(IntensityLandmark, AxisTrackerMatchesLearnedReflectors) {
     ASSERT_TRUE(obs.valid) << obs.reason;
     EXPECT_NEAR(obs.offset, 0.6, 0.15);
 }
+
+namespace {
+LandmarkAxisConfig sparseCfg() {
+    LandmarkAxisConfig cfg;
+    cfg.enabled = true;
+    cfg.shadow = true;
+    cfg.max_offset_m = 0.8;
+    cfg.learn_voxel_m = 0.35;
+    cfg.min_landmark_points = 1;
+    cfg.min_match_landmarks = 1;
+    cfg.signature.search_radius_m = 3.0;
+    cfg.match_lateral_tol_m = 0.5;
+    cfg.match_cluster_m = 0.25;
+    cfg.match_inlier_m = 0.30;
+    return cfg;
+}
+PoseStamped identityPose() {
+    PoseStamped p;
+    p.time = 1.0;
+    p.rot = Eigen::Matrix3d::Identity();
+    return p;
+}
+}  // namespace
+
+TEST(IntensityLandmark, SparseTrackerRecoversAlongAxisOffset) {
+    // 真实 landmark 在 map 系; 观测世界坐标整体偏 -0.6 (位姿低估) -> 修正 +0.6.
+    std::vector<IntensityLandmarkPoint> map = {
+        {-6.0f, 0.8f, 0.0f, 500.0f}, {-1.0f, 0.8f, 0.0f, 500.0f},
+        {3.0f, 0.8f, 0.0f, 500.0f},  {7.0f, -0.8f, 0.0f, 500.0f},
+    };
+    std::vector<IntensityLandmarkPoint> body = map;
+    for (auto& p : body) p.x -= 0.6f;
+
+    LandmarkAxisTracker tracker(sparseCfg());
+    const AxisObservation obs = tracker.observeSparse(
+        body, identityPose(), map, Eigen::Vector3d::UnitX());
+    ASSERT_TRUE(obs.valid) << obs.reason;
+    EXPECT_NEAR(obs.offset, 0.6, 0.05);
+    EXPECT_GT(obs.sigma, 0.02);
+    EXPECT_GT(obs.score, 1.5);
+}
+
+TEST(IntensityLandmark, SparseTrackerClustersDuplicateBeams) {
+    std::vector<IntensityLandmarkPoint> map = {
+        {0.0f, 0.8f, 0.0f, 1000.0f}, {5.0f, 0.8f, 0.0f, 1000.0f},
+    };
+    // 同一个反光贴的 3 束激光点聚成一个 landmark.
+    std::vector<IntensityLandmarkPoint> body = {
+        {-0.22f, 0.80f, 0.0f, 1000.0f},
+        {-0.18f, 0.82f, 0.0f, 1000.0f},
+        {-0.19f, 0.78f, 0.0f, 1000.0f},
+    };
+    LandmarkAxisTracker tracker(sparseCfg());
+    const AxisObservation obs = tracker.observeSparse(
+        body, identityPose(), map, Eigen::Vector3d::UnitX());
+    ASSERT_TRUE(obs.valid) << obs.reason;
+    EXPECT_NEAR(obs.offset, 0.2, 0.05);
+    EXPECT_NEAR(obs.score, 1.0, 1e-6);
+}
+
+TEST(IntensityLandmark, SparseTrackerRejectsAmbiguousAndOutOfRange) {
+    LandmarkAxisConfig cfg = sparseCfg();
+    cfg.max_offset_m = 0.8;
+    LandmarkAxisTracker tracker(cfg);
+    const PoseStamped pose = identityPose();
+
+    // 同一侧面 3m 内有两个候选 -> 不唯一, 拒绝.
+    std::vector<IntensityLandmarkPoint> map2 = {
+        {0.0f, 0.8f, 0.0f, 1000.0f}, {1.5f, 0.8f, 0.0f, 1000.0f},
+    };
+    std::vector<IntensityLandmarkPoint> body = {{0.2f, 0.8f, 0.0f, 1000.0f}};
+    AxisObservation obs = tracker.observeSparse(
+        body, pose, map2, Eigen::Vector3d::UnitX());
+    EXPECT_FALSE(obs.valid);
+    EXPECT_STREQ("no_unique_match", obs.reason);
+
+    // 唯一候选但偏移 1.0m > max_offset_m -> 拒绝 (可能是未学习的新反光贴).
+    std::vector<IntensityLandmarkPoint> map1 = {
+        {2.0f, 0.8f, 0.0f, 1000.0f},
+    };
+    body = {{1.0f, 0.8f, 0.0f, 1000.0f}};
+    obs = tracker.observeSparse(body, pose, map1, Eigen::Vector3d::UnitX());
+    EXPECT_FALSE(obs.valid);
+    EXPECT_STREQ("offset", obs.reason);
+}
+
+TEST(IntensityLandmark, SparseTrackerNeedsConsistentInliers) {
+    LandmarkAxisConfig cfg = sparseCfg();
+    cfg.min_match_landmarks = 2;
+    LandmarkAxisTracker tracker(cfg);
+    std::vector<IntensityLandmarkPoint> map = {
+        {-5.0f, 0.8f, 0.0f, 1000.0f}, {5.0f, -0.8f, 0.0f, 1000.0f},
+    };
+    // 只有一个观测匹配 -> 少于 min_match_landmarks, 拒绝.
+    std::vector<IntensityLandmarkPoint> one = {{-5.3f, 0.8f, 0.0f, 1000.0f}};
+    AxisObservation obs = tracker.observeSparse(
+        one, identityPose(), map, Eigen::Vector3d::UnitX());
+    EXPECT_FALSE(obs.valid);
+    EXPECT_STREQ("few_matches", obs.reason);
+
+    // 两个观测都与同一偏移 +0.3 一致 -> 通过.
+    std::vector<IntensityLandmarkPoint> two = {
+        {-5.3f, 0.8f, 0.0f, 1000.0f}, {4.7f, -0.8f, 0.0f, 1000.0f},
+    };
+    obs = tracker.observeSparse(two, identityPose(), map, Eigen::Vector3d::UnitX());
+    ASSERT_TRUE(obs.valid) << obs.reason;
+    EXPECT_NEAR(obs.offset, 0.3, 0.05);
+}
