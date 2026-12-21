@@ -126,12 +126,31 @@ void Ros1SlamInterface::lidarCloudCB(const sensor_msgs::PointCloud2::ConstPtr& m
         tf.transform.rotation.x = tf.transform.rotation.y = tf.transform.rotation.z = 0.0;
         tf.transform.translation.x = tf.transform.translation.y = tf.transform.translation.z = 0.0;
     } else if (tf_buffer_ && !msg->header.frame_id.empty()) {
-        try {
-            tf = tf_buffer_->lookupTransform("base_link", msg->header.frame_id,
-                                             msg->header.stamp, ros::Duration(0.03));
-            have_tf = true;
-        } catch (const tf2::TransformException&) {
-            have_tf = false;
+        // 点云 header.frame_id 可能是驱动自己的名字 (实车万集: "vanjee_lidar"), 而 URDF / TF 里
+        // 雷达帧叫 lidar (或 ~lidar_frame 指定). 直接查 header.frame_id 会永远失败 -> NDT 收不到
+        // 虚拟扫描, amclStep 静默返回. 依次试 header / 配置的雷达帧 / 常见别名.
+        const std::string candidates[] = {msg->header.frame_id, ndt_lidar_frame_, "lidar",
+                                          "vanjee_lidar", "laser"};
+        std::string used_frame;
+        for (const std::string& frame : candidates) {
+            if (frame.empty()) continue;
+            try {
+                tf = tf_buffer_->lookupTransform("base_link", frame,
+                                                 msg->header.stamp, ros::Duration(0.03));
+                have_tf = true;
+                used_frame = frame;
+                break;
+            } catch (const tf2::TransformException&) {
+                have_tf = false;
+            }
+        }
+        if (have_tf && used_frame != msg->header.frame_id) {
+            static bool fallback_logged = false;
+            if (!fallback_logged) {
+                fallback_logged = true;
+                ROS_WARN_STREAM("[ros1_slam] ndt: cloud frame '" << msg->header.frame_id
+                                << "' not in TF; using lidar frame '" << used_frame << "'");
+            }
         }
     }
     if (!have_tf) return;

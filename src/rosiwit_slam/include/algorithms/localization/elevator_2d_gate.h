@@ -168,4 +168,43 @@ struct Elevator2dGate {
     bool running() const { return phase != Elevator2dPhase::Off; }
 };
 
+// ---- 2D 位姿回滚 / initialpose 拒绝保护的门槛 (2026-12-21 140045E5 现场) ----
+// 电梯门控 Off 时 2D 定位只是后台维护: 位姿可能已沿走廊漂移 (实机 vs_core=170m,
+// explained 仅 0.34). 回滚/拒绝会直接改写或挡住核心位姿, 必须限定在电梯 2D 真正开启,
+// 且 2D 位姿证据达到配置门槛 (min_explained / min_cluster_weight / min_updates) 时.
+struct Elevator2dOverrideInput {
+    bool gate_active = false;       // 电梯 2D 门控是否开启 (feed_ok / phase != Off)
+    bool seed_is_jump = false;      // 本轮播种来自核心 pose 跳变
+    bool seeded = false;            // 2D 定位器此前已播种
+    bool ready = false;             // 2D 定位器 ready
+    bool prev_valid = false;        // 有有效 2D 估计
+    int updates = 0;                // 2D 自上次播种后更新次数
+    int min_updates = 5;
+    double cur_explained = 0.0;     // 2D 当前位姿解释度
+    double min_explained = 0.4;
+    double cluster_weight = 1.0;
+    double min_cluster_weight = 0.2;
+    double cand_explained = 0.0;    // 候选 (新核心位姿) 解释度
+};
+
+/// 2D 位姿是否强到可以覆盖/否决核心的 initialpose/relocation.
+inline bool twoDPoseStrongForOverride(const Elevator2dOverrideInput& e) {
+    if (!e.gate_active || !e.ready || !e.prev_valid) return false;
+    if (e.updates < e.min_updates) return false;
+    if (e.cur_explained < e.min_explained) return false;
+    if (e.cluster_weight < e.min_cluster_weight) return false;
+    return true;
+}
+
+/// 是否应拒绝 /initialpose (只拦截, 不改核心位姿).
+inline bool shouldRejectInitialPose(const Elevator2dOverrideInput& e) {
+    return twoDPoseStrongForOverride(e) &&
+           e.cand_explained < 0.70 * e.cur_explained;
+}
+
+/// 是否应在重新播种时用保持的 2D 位姿回滚核心刚应用的 initialpose/relocation.
+inline bool shouldRollbackInitialPose(const Elevator2dOverrideInput& e) {
+    return e.seed_is_jump && e.seeded && shouldRejectInitialPose(e);
+}
+
 }  // namespace rosiwit_slam
