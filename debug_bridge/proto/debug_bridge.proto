@@ -87,6 +87,7 @@ message LaserFrame {
   float range_max = 6;
   bytes ranges = 7; // float32 LE
   string stream = 8; // ROS topic
+  bytes intensities = 9; // float32 LE, optional; empty if source has none
 }
 
 message PolygonFrame {

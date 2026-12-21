@@ -53,7 +53,7 @@
 |---|---|---|
 | `sensor_msgs/PointCloud2` / `PointCloud` | `CloudFrame` | 可传体素 / 点数上限；源点云有 `intensity` 时额外带强度通道 |
 | `nav_msgs/OccupancyGrid` | `GridFrame` | zlib int8 栅格，带 `stream` 话题名 |
-| `sensor_msgs/LaserScan` | `LaserFrame` | float32 ranges，带 `stream` |
+| `sensor_msgs/LaserScan` | `LaserFrame` | float32 ranges + 可选 intensities（float32），带 `stream` |
 | `nav_msgs/Path` | `PathFrame` | 带 `stream` |
 | `geometry_msgs/PolygonStamped` | `PolygonFrame` | 带 `stream` |
 | `sensor_msgs/Image` | `ImageFrame` | 服务端转 JPEG（rgb8/bgr8/mono8/mono16/32FC1） |
@@ -63,6 +63,10 @@
 `CloudFrame.intensity`（field 10）是 uint8，与 `xyz_cm` 同顺序、zlib 压缩，只在源点云含
 `intensity` 字段时出现：雷达是反射强度，`/slam/debug/overlay_map` 是持久度 `w`(0~255)。
 服务端只传数值，不烤颜色；客户端自己上色。
+
+`LaserFrame.intensities`（field 9）是 float32 LE 数组，与 `ranges` 同下标；源 LaserScan 的
+`intensities` 为空时该字段省略。前端按本帧有效点自动拉伸强度色标（兼容 0~1 / 0~255 /
+数百~数千等不同雷达量纲）。
 
 命令：
 

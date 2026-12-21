@@ -400,11 +400,13 @@ function displayDefaults(topic: string, type: string, index: number): DisplayIte
     pointSize: renderer === 'laser' ? 0.12 : 0.07,
     color: PALETTE[index % PALETTE.length],
     colorMode:
-      renderer === 'laser' || renderer === 'path' || renderer === 'polygon'
-        ? 'flat'
-        : topic.indexOf('/slam/debug/overlay') === 0
-          ? 'intensity'
-          : 'height',
+      renderer === 'laser'
+        ? 'intensity'
+        : renderer === 'path' || renderer === 'polygon'
+          ? 'flat'
+          : topic.indexOf('/slam/debug/overlay') === 0
+            ? 'intensity'
+            : 'height',
     stats: { hz: 0, bytes: 0, total: 0, age: -1 },
   }
 }

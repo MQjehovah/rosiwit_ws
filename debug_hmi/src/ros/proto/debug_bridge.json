@@ -231,6 +231,10 @@
             "stream": {
               "type": "string",
               "id": 8
+            },
+            "intensities": {
+              "type": "bytes",
+              "id": 9
             }
           }
         },

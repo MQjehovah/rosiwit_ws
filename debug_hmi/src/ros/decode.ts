@@ -68,6 +68,7 @@ export function intensityColors(values: Uint8Array | null, count: number): Float
 export function floatIntensityColors(
   values: Float32Array | null,
   count: number,
+  opts: { stretch?: boolean } = {},
 ): Float32Array | null {
   if (!values || values.length < count || !count) return null
   let min = Infinity
@@ -79,7 +80,7 @@ export function floatIntensityColors(
     if (v > max) max = v
   }
   if (!Number.isFinite(min)) return null
-  const fixed = min >= 0 && max <= 255
+  const fixed = !opts.stretch && min >= 0 && max <= 255
   const lo = fixed ? 0 : min
   const span = fixed ? 255 : max - min || 1
   const table = lut()
@@ -388,15 +389,36 @@ export function decodeOccupancyGrid(msg: any): GridData | null {
 
 // ------------------------------------------------------------------ LaserScan
 
-export function decodeLaserScan(msg: any): CloudData | null {
-  const ranges = msg?.ranges
-  if (!Array.isArray(ranges) || ranges.length === 0) return null
-  const angleMin = Number(msg.angle_min) || 0
-  const inc = Number(msg.angle_increment) || 0
-  const rangeMin = Number(msg.range_min) || 0
-  const rangeMax = Number(msg.range_max) || Infinity
+export interface LaserScanLike {
+  frame?: string
+  stamp?: number
+  angle_min: number
+  angle_increment: number
+  range_min: number
+  range_max: number
+  ranges: ArrayLike<number>
+  intensities?: ArrayLike<number> | null
+}
+
+/**
+ * LaserScan / LaserData -> CloudData。
+ * 2D 激光的强度范围因雷达而异（0~1 / 0~255 / 数百~数千），按本帧有效点自动拉伸着色。
+ */
+export function laserToCloud(
+  l: LaserScanLike,
+  opts: { z?: number; stretch?: boolean } = {},
+): CloudData | null {
+  const ranges = l.ranges
+  if (!ranges || !ranges.length) return null
+  const angleMin = Number(l.angle_min) || 0
+  const inc = Number(l.angle_increment) || 0
+  const rangeMin = Number(l.range_min) || 0
+  const rangeMax = Number(l.range_max) || Infinity
+  const z = opts.z ?? 0
+  const hasIntensity = !!l.intensities && l.intensities.length >= ranges.length
 
   const positions = new Float32Array(ranges.length * 3)
+  const values = hasIntensity ? new Float32Array(ranges.length) : null
   let n = 0
   let minX = Infinity,
     maxX = -Infinity,
@@ -410,7 +432,11 @@ export function decodeLaserScan(msg: any): CloudData | null {
     const y = Math.sin(a) * r
     positions[n * 3] = x
     positions[n * 3 + 1] = y
-    positions[n * 3 + 2] = 0
+    positions[n * 3 + 2] = z
+    if (values && l.intensities) {
+      const iv = Number(l.intensities[i])
+      values[n] = Number.isFinite(iv) ? iv : 0
+    }
     if (x < minX) minX = x
     if (x > maxX) maxX = x
     if (y < minY) minY = y
@@ -418,14 +444,34 @@ export function decodeLaserScan(msg: any): CloudData | null {
     n++
   }
   if (!n) return null
+  const colors =
+    values && hasIntensity
+      ? floatIntensityColors(values.slice(0, n), n, { stretch: opts.stretch !== false })
+      : null
   return {
     positions: positions.slice(0, n * 3),
-    colors: null,
+    colors,
     count: n,
     total: ranges.length,
-    frame: msg.header?.frame_id ?? '',
-    bbox: { min: [minX, minY, 0], max: [maxX, maxY, 0] },
+    frame: l.frame ?? '',
+    bbox: { min: [minX, minY, z], max: [maxX, maxY, z] },
+    stamp: l.stamp,
   }
+}
+
+export function decodeLaserScan(msg: any): CloudData | null {
+  const ranges = msg?.ranges
+  if (!Array.isArray(ranges) || ranges.length === 0) return null
+  return laserToCloud({
+    frame: msg.header?.frame_id ?? '',
+    stamp: Number(msg.header?.stamp) || undefined,
+    angle_min: Number(msg.angle_min) || 0,
+    angle_increment: Number(msg.angle_increment) || 0,
+    range_min: Number(msg.range_min) || 0,
+    range_max: Number(msg.range_max) || Infinity,
+    ranges,
+    intensities: Array.isArray(msg?.intensities) ? msg.intensities : null,
+  })
 }
 
 // ------------------------------------------------------------------ Path / Polygon

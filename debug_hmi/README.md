@@ -61,7 +61,7 @@ cp .env.example .env.local
 |---|---|---|
 | `sensor_msgs/PointCloud2` / `PointCloud` | 点云 | 点大小、固定色/高度/强度着色、体素、点数上限、频率 |
 | `nav_msgs/OccupancyGrid` | 栅格 | 频率 / 单帧抓取 |
-| `sensor_msgs/LaserScan` | 激光点 | 点大小、颜色、频率 |
+| `sensor_msgs/LaserScan` | 激光点 | 点大小、固定/强度着色、频率（需要设备端 `debug_bridge` 转发 `intensities`） |
 | `nav_msgs/Path` | 折线 | 颜色、频率 |
 | `geometry_msgs/PolygonStamped` | 闭合线 | 颜色、频率 |
 | `sensor_msgs/Image` / `CompressedImage` | 图像 | 频率或手动抓取；点开缩略图看大图 |
