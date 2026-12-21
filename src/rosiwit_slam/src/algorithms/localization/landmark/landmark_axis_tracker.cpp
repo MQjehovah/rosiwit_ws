@@ -149,9 +149,12 @@ AxisObservation LandmarkAxisTracker::observeSparse(
     }
     if (clusters.empty()) { out.reason = "few_points"; return out; }
 
-    // 2) 每个观测簇在 map landmark 里找 (横向 ±tol, 沿轴 ±search_radius) 候选;
-    //    仅唯一候选进入后续一致性投票, 多个候选(模糊)直接跳过.
-    const double search_r = std::max(0.1, m_cfg.signature.search_radius_m);
+    // 2) 每个观测簇在 map landmark 里找 (横向 ±tol, 沿轴 ±assoc_r) 候选;
+    //    沿轴只在 max_offset_m 内找 (反光贴密贴时 3m 搜索窗会同时命中前后两个锚点,
+    //    把本来唯一可用的匹配误判成模糊); 仅唯一候选进入后续一致性投票.
+    const double assoc_lim =
+        std::max(0.05, std::min(m_cfg.max_offset_m, m_cfg.signature.search_radius_m));
+    const double search_r = std::max(0.1, assoc_lim);
     const double lat_tol = std::max(0.05, m_cfg.match_lateral_tol_m);
     const double inlier_m = std::max(0.02, m_cfg.match_inlier_m);
     std::vector<double> deltas;

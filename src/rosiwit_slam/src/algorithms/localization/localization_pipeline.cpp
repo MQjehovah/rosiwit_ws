@@ -680,8 +680,14 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
                 getv<int>(lm, "min_sig_points", m_landmark_cfg.min_sig_points);
             m_landmark_cfg.use_intensity_landmarks =
                 getv<bool>(lm, "use_intensity_landmarks", m_landmark_cfg.use_intensity_landmarks);
-            m_landmark_cfg.landmark_intensity_min =
-                getv<double>(lm, "landmark_intensity_min", m_landmark_cfg.landmark_intensity_min);
+            m_landmark_cfg.use_scan2d =
+                getv<bool>(lm, "use_scan2d", m_landmark_cfg.use_scan2d);
+            m_landmark_cfg.scan2d_intensity_min =
+                getv<double>(lm, "scan2d_intensity_min", m_landmark_cfg.scan2d_intensity_min);
+            m_landmark_cfg.use_scan3d =
+                getv<bool>(lm, "use_scan3d", m_landmark_cfg.use_scan3d);
+            m_landmark_cfg.scan3d_intensity_min =
+                getv<double>(lm, "scan3d_intensity_min", m_landmark_cfg.scan3d_intensity_min);
             m_landmark_cfg.learn_min_fitness =
                 getv<double>(lm, "learn_min_fitness", m_landmark_cfg.learn_min_fitness);
             m_landmark_cfg.learn_voxel_m =
@@ -957,7 +963,11 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         diag::log('I', "LocPipeline",
                   std::string("corridor landmark tracker enabled (shadow=") +
                       (m_landmark_cfg.shadow ? "1" : "0") +
-                      (m_intensity_landmarks ? ", intensity_landmarks=1" : "") + ")");
+                      (m_intensity_landmarks ? ", intensity_landmarks=1" : "") +
+                      std::string(", 2d=") + (m_landmark_cfg.use_scan2d ? "1" : "0") +
+                      "@" + std::to_string(m_landmark_cfg.scan2d_intensity_min) +
+                      ", 3d=" + (m_landmark_cfg.use_scan3d ? "1" : "0") +
+                      "@" + std::to_string(m_landmark_cfg.scan3d_intensity_min) + ")");
     }
     // 地图更新线程 (见头文件 m_map_update): 在初始化线程上创建; 线程入口自己再显式降回普通调度,
     // 不依赖创建者是什么调度策略。
@@ -5232,11 +5242,11 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     bool have_landmark = false;
     if (m_landmark_tracker) {
         std::vector<IntensityLandmarkPoint> body_pts;
-        const float ith = static_cast<float>(m_landmark_cfg.landmark_intensity_min);
-        if (scan) {
+        const float ith3 = static_cast<float>(m_landmark_cfg.scan3d_intensity_min);
+        if (m_landmark_cfg.use_scan3d && scan) {
             for (const auto& p : scan->points) {
                 if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
-                    !std::isfinite(p.intensity) || p.intensity < ith) {
+                    !std::isfinite(p.intensity) || p.intensity < ith3) {
                     continue;
                 }
                 IntensityLandmarkPoint lp;
@@ -5246,10 +5256,15 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         }
         {
             std::lock_guard<std::mutex> lk(m_ext_landmark_mu);
-            if (!m_ext_landmark_pts.empty() && m_ext_landmark_stamp > 0.0 &&
+            if (m_landmark_cfg.use_scan2d && !m_ext_landmark_pts.empty() &&
+                m_ext_landmark_stamp > 0.0 &&
                 std::fabs(f.end_time - m_ext_landmark_stamp) <= 0.35) {
-                body_pts.insert(body_pts.end(), m_ext_landmark_pts.begin(),
-                                m_ext_landmark_pts.end());
+                const float ith2 = static_cast<float>(m_landmark_cfg.scan2d_intensity_min);
+                for (const auto& p : m_ext_landmark_pts) {
+                    if (std::isfinite(p.intensity) && p.intensity >= ith2) {
+                        body_pts.push_back(p);
+                    }
+                }
             }
             // 每帧消费一次, 避免同一帧 2D 激光被后续 3D 帧重复投影到不同位姿上.
             m_ext_landmark_pts.clear();
