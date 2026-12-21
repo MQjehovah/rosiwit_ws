@@ -699,6 +699,13 @@ void SlamPipeline::onAbsolute(const PoseStamped& pose, const Eigen::Matrix<doubl
     }
 }
 
+void SlamPipeline::onIntensityLandmarks(const std::vector<IntensityLandmarkPoint>& pts,
+                                        double stamp) {
+    if (m_mode.load() == PipelineMode::LOCALIZATION && m_localization) {
+        m_localization->onIntensityLandmarks(pts, stamp);
+    }
+}
+
 void SlamPipeline::onVisualLoop(const std::string& from_id, const std::string& to_id,
                                 const PoseStamped& rel, double cov) {
     if (!m_backend) return;

@@ -115,6 +115,20 @@ Ros1SlamInterface::Ros1SlamInterface(ros::NodeHandle& nh, ros::NodeHandle& pnh,
             const YAML::Node pc = yc["localization"]["planar_constraint"];
             if (pc["enabled"]) planar_constraint_enabled_ = pc["enabled"].as<bool>();
         }
+        // 2026-12-21: 长走廊强度 landmark (experimental.corridor_landmark): 2D 激光高强点透传给核心.
+        if (yc["localization"] && yc["localization"]["experimental"] &&
+            yc["localization"]["experimental"]["corridor_landmark"]) {
+            const YAML::Node lm = yc["localization"]["experimental"]["corridor_landmark"];
+            if (lm["enabled"]) corridor_landmark_enabled_ = lm["enabled"].as<bool>();
+            if (lm["use_scan2d"]) corridor_landmark_scan2d_ = lm["use_scan2d"].as<bool>();
+            if (lm["scan2d_intensity_min"]) {
+                corridor_landmark_scan2d_intensity_min_ = lm["scan2d_intensity_min"].as<double>();
+            }
+        }
+        if (corridor_landmark_enabled_ && corridor_landmark_scan2d_) {
+            pnh_.param<std::string>("lidar_frame", corridor_landmark_lidar_frame_,
+                                    corridor_landmark_lidar_frame_);
+        }
         // 2026-12-16: 总开关 localization.use_2d_assist.
         // 缺省 true 保持旧配置行为不变; false 时所有 2D 定位辅助均不生效 (总开关优先于场景子开关).
         use_2d_assist_ = true;

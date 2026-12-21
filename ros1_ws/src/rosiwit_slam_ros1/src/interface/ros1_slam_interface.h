@@ -522,6 +522,11 @@ private:
     bool switch_seed_valid_ = false;
     double switch_seed_x_ = 0.0, switch_seed_y_ = 0.0, switch_seed_yaw_ = 0.0;
     double switch_seed_wall_ = 0.0;
+    // ---- 长走廊不标定强度 landmark 的 2D 激光输入 (experimental.corridor_landmark) ----
+    bool corridor_landmark_enabled_ = false;
+    bool corridor_landmark_scan2d_ = false;
+    double corridor_landmark_scan2d_intensity_min_ = 200.0;
+    std::string corridor_landmark_lidar_frame_ = "lidar";
     // lift/state (JSON) 的三个布尔, 只用于诊断日志: -1 未知, 0 假, 1 真
     std::atomic<int> lift_is_current_floor_{-1}, lift_is_reach_{-1}, lift_valid_{-1};
     int amcl_area_type_ = -1;                 // 诊断日志用 (amclStep 里读)

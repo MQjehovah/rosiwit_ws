@@ -8,6 +8,7 @@
 #include "slam_core/map_merge.h"
 #include "slam_core/i_localization.h"
 #include "slam_core/i_map_manager.h"
+#include "algorithms/localization/landmark/intensity_landmark_map.h"
 #include <cstdint>
 #include <memory>
 
@@ -165,6 +166,9 @@ public:
     /// 绝对约束输入 (地图系位姿 + 协方差; 默认忽略)
     virtual void onAbsolute(const PoseStamped& /*pose*/, const Eigen::Matrix<double, 6, 6>& /*cov*/,
                             bool /*trusted*/ = true) {}
+    /// 2D 激光高强回波 (体质系, 已转 lidar 系; 供不标定强度 landmark 自学习/沿轴匹配; 默认忽略)
+    virtual void onIntensityLandmarks(const std::vector<IntensityLandmarkPoint>& /*pts*/,
+                                      double /*stamp*/) {}
 
     /// 位姿融合诊断 (JSON; 未启用融合/不支持时返回空串)
     virtual std::string poseFusionDiagnostics() const { return std::string(); }

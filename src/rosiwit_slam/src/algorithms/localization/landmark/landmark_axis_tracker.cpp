@@ -40,7 +40,11 @@ AxisObservation LandmarkAxisTracker::observe(const CloudType::Ptr& scan_body,
         scan_pts.push_back(pose.rot * Eigen::Vector3d(p.x, p.y, p.z) + pose.trans);
         scan_int.push_back(p.intensity);
     }
-    if (map_pts.size() < 50 || scan_pts.size() < 50) { out.reason = "few_points"; return out; }
+    const size_t min_in = static_cast<size_t>(std::max(1, m_cfg.min_input_points));
+    if (map_pts.size() < min_in || scan_pts.size() < min_in) {
+        out.reason = "few_points";
+        return out;
+    }
 
     const double center_s = pose.trans.dot(axis);
     const auto map_sig = buildLongitudinalSignature(map_pts, &map_int, axis, center_s,
@@ -49,7 +53,11 @@ AxisObservation LandmarkAxisTracker::observe(const CloudType::Ptr& scan_body,
                                                      m_cfg.signature);
     out.map_points = static_cast<int>(map_sig.points);
     out.scan_points = static_cast<int>(scan_sig.points);
-    if (map_sig.points < 30 || scan_sig.points < 30) { out.reason = "sig_points"; return out; }
+    const size_t min_sig = static_cast<size_t>(std::max(1, m_cfg.min_sig_points));
+    if (map_sig.points < min_sig || scan_sig.points < min_sig) {
+        out.reason = "sig_points";
+        return out;
+    }
 
     const auto m = correlateLongitudinal(map_sig, scan_sig, m_cfg.signature);
     out.score = m.score;
