@@ -52,8 +52,11 @@ inline bool parseAreaType(const std::string& payload, int& area_type) {
 //                 进梯锁 z/roll/pitch
 //   amcl_primary  2D 主模式 (方案 B): 电梯期间 AMCL 位姿直接当主输出, 3D 只跑影子,
 //                 z 取地图地面; 出梯后等 3D 连续稳定再接管
+//   ndt           试验模式 (2026-12-21): 扫描不用 /scan, 而是把 3D 点云按高度带压扁成虚拟 2D 扫描,
+//                 匹配器用 2D NDT (确定性 Gauss-Newton, 对齐旧 xz_3d_slam 的 2D NDT 做法);
+//                 角色同 amcl (3D 主导, 位姿经绝对约束喂核心, 非主模式)
 // 开机读一次, 整轮跑同一种方案; 改完重启 slam 生效.
-enum class Elevator2dMode { None, Amcl, AmclPrimary };
+enum class Elevator2dMode { None, Amcl, AmclPrimary, Ndt };
 
 /// 解析 localization.elevator.mode. 缺省 / 空串 = amcl (老配置行为不变).
 /// 未识别的值按 amcl 处理, 并通过 *recognized=false 让调用方告警.
@@ -73,6 +76,10 @@ inline Elevator2dMode parseElevator2dMode(const std::string& s, bool* recognized
         if (recognized) *recognized = true;
         return Elevator2dMode::AmclPrimary;
     }
+    if (t == "ndt") {
+        if (recognized) *recognized = true;
+        return Elevator2dMode::Ndt;
+    }
     if (recognized) *recognized = false;
     return Elevator2dMode::Amcl;
 }
@@ -86,8 +93,24 @@ inline Elevator2dMode effectiveElevator2dMode(bool use_2d_assist,
     return use_2d_assist ? m : Elevator2dMode::None;
 }
 
-/// 这个模式要不要跑 AMCL (2D 位姿来源). none 不跑.
-inline bool elevator2dUsesAmcl(Elevator2dMode m) { return m != Elevator2dMode::None; }
+/// 这个模式要不要跑 2D 定位步骤 (amcl / amcl_primary / ndt 都跑; none 不跑).
+inline bool elevator2dEnabled(Elevator2dMode m) { return m != Elevator2dMode::None; }
+/// 这个模式要不要跑 AMCL (2D 位姿来源). none / ndt 不跑.
+inline bool elevator2dUsesAmcl(Elevator2dMode m) {
+    return m == Elevator2dMode::Amcl || m == Elevator2dMode::AmclPrimary;
+}
+/// 2D 位姿来源是不是 NDT (压扁 3D 点云 + 2D NDT 配准, 试验模式).
+inline bool elevator2dUsesNdt(Elevator2dMode m) { return m == Elevator2dMode::Ndt; }
+/// 配置名 (日志用).
+inline const char* elevator2dModeName(Elevator2dMode m) {
+    switch (m) {
+        case Elevator2dMode::None: return "none";
+        case Elevator2dMode::Amcl: return "amcl";
+        case Elevator2dMode::AmclPrimary: return "amcl_primary";
+        case Elevator2dMode::Ndt: return "ndt";
+    }
+    return "none";
+}
 
 /// 这个模式要不要把核心切成 2D 主输出 (方案 B).
 inline bool elevator2dIsPrimary(Elevator2dMode m) { return m == Elevator2dMode::AmclPrimary; }

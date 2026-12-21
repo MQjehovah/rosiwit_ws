@@ -58,7 +58,7 @@ TEST(ElevatorGate, ModeDefaultsToAmcl) {
     EXPECT_TRUE(recognized);
 }
 
-// 三个已知值.
+// 三个已知值 (+ 2026-12-21 试验模式 ndt).
 TEST(ElevatorGate, ParsesKnownModes) {
     bool recognized = false;
     EXPECT_EQ(parseElevator2dMode("none", &recognized), Elevator2dMode::None);
@@ -66,6 +66,8 @@ TEST(ElevatorGate, ParsesKnownModes) {
     EXPECT_EQ(parseElevator2dMode("amcl", &recognized), Elevator2dMode::Amcl);
     EXPECT_TRUE(recognized);
     EXPECT_EQ(parseElevator2dMode("amcl_primary", &recognized), Elevator2dMode::AmclPrimary);
+    EXPECT_TRUE(recognized);
+    EXPECT_EQ(parseElevator2dMode(" ndt ", &recognized), Elevator2dMode::Ndt);
     EXPECT_TRUE(recognized);
 }
 
@@ -80,7 +82,7 @@ TEST(ElevatorGate, UnknownModeFallsBackToAmcl) {
 
 // 总开关 localization.use_2d_assist=false: 无论 elevator.mode 配成什么都强制 none.
 TEST(ElevatorGate, MasterSwitchOffForcesNone) {
-    for (const char* raw : {"none", "amcl", "amcl_primary", "unknown"}) {
+    for (const char* raw : {"none", "amcl", "amcl_primary", "ndt", "unknown"}) {
         bool recognized = true;
         EXPECT_EQ(effectiveElevator2dMode(false, raw, &recognized), Elevator2dMode::None) << raw;
     }
@@ -94,14 +96,27 @@ TEST(ElevatorGate, MasterSwitchOffForcesNone) {
     EXPECT_FALSE(recognized);
 }
 
-// none 不开 AMCL; amcl / amcl_primary 都开; 只有 amcl_primary 切核心的 2D 主模式.
+// none 不开 2D 定位步骤; amcl / amcl_primary / ndt 都开; 只有 amcl_primary 切核心的 2D 主模式.
+// AMCL 粒子滤波只服务 amcl / amcl_primary; ndt 是另一条来源 (压扁 3D 点云 + NDT), 不算 AMCL.
 TEST(ElevatorGate, ModeCapabilities) {
+    EXPECT_FALSE(elevator2dEnabled(Elevator2dMode::None));
+    EXPECT_TRUE(elevator2dEnabled(Elevator2dMode::Amcl));
+    EXPECT_TRUE(elevator2dEnabled(Elevator2dMode::AmclPrimary));
+    EXPECT_TRUE(elevator2dEnabled(Elevator2dMode::Ndt));
     EXPECT_FALSE(elevator2dUsesAmcl(Elevator2dMode::None));
     EXPECT_TRUE(elevator2dUsesAmcl(Elevator2dMode::Amcl));
     EXPECT_TRUE(elevator2dUsesAmcl(Elevator2dMode::AmclPrimary));
+    EXPECT_FALSE(elevator2dUsesAmcl(Elevator2dMode::Ndt));
+    EXPECT_FALSE(elevator2dUsesNdt(Elevator2dMode::None));
+    EXPECT_FALSE(elevator2dUsesNdt(Elevator2dMode::Amcl));
+    EXPECT_FALSE(elevator2dUsesNdt(Elevator2dMode::AmclPrimary));
+    EXPECT_TRUE(elevator2dUsesNdt(Elevator2dMode::Ndt));
     EXPECT_FALSE(elevator2dIsPrimary(Elevator2dMode::None));
     EXPECT_FALSE(elevator2dIsPrimary(Elevator2dMode::Amcl));
     EXPECT_TRUE(elevator2dIsPrimary(Elevator2dMode::AmclPrimary));
+    EXPECT_FALSE(elevator2dIsPrimary(Elevator2dMode::Ndt));
+    EXPECT_STREQ(elevator2dModeName(Elevator2dMode::Ndt), "ndt");
+    EXPECT_STREQ(elevator2dModeName(Elevator2dMode::AmclPrimary), "amcl_primary");
 }
 
 // 2D 主模式下核心的 confidence 被强制成高值, ROS1 侧"3D 健康"判断不能代表 2D 该不该喂:
@@ -110,6 +125,7 @@ TEST(ElevatorGate, PrimaryModeIgnores3dHealth) {
     EXPECT_FALSE(elevator2dTreats3dAsUnhealthy(Elevator2dMode::None));
     EXPECT_FALSE(elevator2dTreats3dAsUnhealthy(Elevator2dMode::Amcl));
     EXPECT_TRUE(elevator2dTreats3dAsUnhealthy(Elevator2dMode::AmclPrimary));
+    EXPECT_FALSE(elevator2dTreats3dAsUnhealthy(Elevator2dMode::Ndt));
 }
 
 // ---- 开关 ----
