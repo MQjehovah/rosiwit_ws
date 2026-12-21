@@ -690,6 +690,14 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
                 getv<int>(lm, "max_landmark_points", m_landmark_cfg.max_landmark_points);
             m_landmark_cfg.min_landmark_points =
                 getv<int>(lm, "min_landmark_points", m_landmark_cfg.min_landmark_points);
+            m_landmark_cfg.min_match_landmarks =
+                getv<int>(lm, "min_match_landmarks", m_landmark_cfg.min_match_landmarks);
+            m_landmark_cfg.match_lateral_tol_m =
+                getv<double>(lm, "match_lateral_tol_m", m_landmark_cfg.match_lateral_tol_m);
+            m_landmark_cfg.match_cluster_m =
+                getv<double>(lm, "match_cluster_m", m_landmark_cfg.match_cluster_m);
+            m_landmark_cfg.match_inlier_m =
+                getv<double>(lm, "match_inlier_m", m_landmark_cfg.match_inlier_m);
         }
     }
     // 快照只在 enabled 时构建 (shadow 也需要快照才能统计)。
@@ -5216,9 +5224,10 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     if (m_planar_cfg.mode != "ground_plane") m_planar.apply(out_pose, scan, ground_scan);
     // ---- 长走廊强度 landmark (2026-12-21): 不标定, 2D/3D 高强回波自学习沿轴 landmark ----
     //   学习: 定位置信 (LOCALIZED+accepted+fitness>=learn_min_fitness) 时把当前帧 3D 高强点
-    //         和 2D 激光透传高强点 (已在 lidar 系) 按 out_pose 投到 map 系, 体素去重累积。
-    //   匹配: 退化走廊 (Corridor) + accepted 时, 当前高强点 vs landmark map 的 1D 强度/占用
-    //         签名相关 -> 只给沿弱轴 AxisObservation; 真正应用在下面融合层 (shadow 只记日志)。
+    //         和 2D 激光透传高强点 (已在 lidar 系) 按 out_pose 投到 map 系, 邻域去重累积。
+    //   匹配 (先匹配再学习, 避免当前帧自匹配偏移恒为 0): 退化走廊 (Corridor) + accepted 时,
+    //         当前高强回波聚类后与自学习 landmark 云在弱轴做稀疏关联 (横向按墙、沿轴 ±search),
+    //         只取唯一候选/多簇一致偏移 -> 沿弱轴 AxisObservation; shadow 只记日志。
     AxisObservation landmark_obs;
     bool have_landmark = false;
     if (m_landmark_tracker) {
@@ -5238,39 +5247,34 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         {
             std::lock_guard<std::mutex> lk(m_ext_landmark_mu);
             if (!m_ext_landmark_pts.empty() && m_ext_landmark_stamp > 0.0 &&
-                f.end_time - m_ext_landmark_stamp <= 0.5 &&
-                m_ext_landmark_stamp - f.end_time <= 0.5) {
+                std::fabs(f.end_time - m_ext_landmark_stamp) <= 0.35) {
                 body_pts.insert(body_pts.end(), m_ext_landmark_pts.begin(),
                                 m_ext_landmark_pts.end());
             }
-        }
-        if (m_intensity_landmarks && m_status == LOCALIZED && accepted &&
-            res.fitness >= m_landmark_cfg.learn_min_fitness && !body_pts.empty()) {
-            m_intensity_landmarks->addBodyScan(body_pts, out_pose);
+            // 每帧消费一次, 避免同一帧 2D 激光被后续 3D 帧重复投影到不同位姿上.
+            m_ext_landmark_pts.clear();
+            m_ext_landmark_stamp = -1.0;
         }
         Eigen::Vector3d axis(res.trans_weak_dir.x(), res.trans_weak_dir.y(), 0.0);
         if (accepted && m_corridor.state() == CorridorState::Corridor &&
-            axis.norm() > 0.2 && m_intensity_landmarks) {
+            axis.norm() > 0.2) {
             axis.normalize();
-            if (m_intensity_landmarks->size() >=
-                static_cast<size_t>(std::max(1, m_landmark_cfg.min_landmark_points))) {
-                CloudType::Ptr scan_lm(new CloudType());
-                scan_lm->reserve(body_pts.size());
-                for (const auto& p : body_pts) {
-                    PointType q;
-                    q.x = p.x; q.y = p.y; q.z = p.z; q.intensity = p.intensity;
-                    scan_lm->push_back(q);
+            if (m_landmark_cfg.use_intensity_landmarks && m_intensity_landmarks) {
+                if (m_intensity_landmarks->size() >=
+                    static_cast<size_t>(std::max(1, m_landmark_cfg.min_landmark_points))) {
+                    landmark_obs = m_landmark_tracker->observeSparse(
+                        body_pts, out_pose, m_intensity_landmarks->points(), axis);
+                } else {
+                    landmark_obs.reason = "no_landmark_map";
+                    landmark_obs.scan_points = static_cast<int>(body_pts.size());
+                    landmark_obs.map_points = static_cast<int>(m_intensity_landmarks->size());
                 }
-                ensureCloudDims(*scan_lm);
-                CloudType::Ptr map_lm(new CloudType());
-                m_intensity_landmarks->toCloud(*map_lm);
-                landmark_obs = m_landmark_tracker->observe(scan_lm, out_pose, map_lm, axis);
-                have_landmark = landmark_obs.valid;
-            } else {
-                landmark_obs.reason = "no_landmark_map";
-                landmark_obs.scan_points = static_cast<int>(body_pts.size());
-                landmark_obs.map_points = static_cast<int>(m_intensity_landmarks->size());
+            } else if (!m_landmark_cfg.use_intensity_landmarks && m_cached_target &&
+                       !m_cached_target->empty()) {
+                landmark_obs = m_landmark_tracker->observe(match_scan, out_pose,
+                                                           m_cached_target, axis);
             }
+            have_landmark = landmark_obs.valid;
             if (have_landmark) {
                 const double now = out_pose.time;
                 if (now - m_landmark_last_log_s >= 1.0) {
@@ -5278,10 +5282,10 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                     std::ostringstream os;
                     os << "[landmark] off=" << landmark_obs.offset
                        << " sigma=" << landmark_obs.sigma
-                       << " score=" << landmark_obs.score
-                       << " second=" << landmark_obs.second
+                       << " matches=" << landmark_obs.score
+                       << " amb=" << landmark_obs.second
                        << " ov=" << landmark_obs.overlap
-                       << " map=" << m_intensity_landmarks->size()
+                       << " map=" << (m_intensity_landmarks ? m_intensity_landmarks->size() : 0)
                        << " scan=" << body_pts.size()
                        << (m_landmark_cfg.shadow ? " shadow=1" : " shadow=0");
                     diag::log('I', "LocPipeline", os.str());
@@ -5303,6 +5307,11 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                     diag::log('I', "LocPipeline", os.str());
                 }
             }
+        }
+        // 先匹配后学习: 只用既有 map 做观测, 再把当前高强点并入 map.
+        if (m_intensity_landmarks && m_status == LOCALIZED && accepted &&
+            res.fitness >= m_landmark_cfg.learn_min_fitness && !body_pts.empty()) {
+            m_intensity_landmarks->addBodyScan(body_pts, out_pose);
         }
     }
     if (accepted) {

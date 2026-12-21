@@ -1289,11 +1289,15 @@ localization:
       min_input_points: 5     # 强度 landmark 点数下限 (3D/2D 高强回波)
       min_sig_points: 5
       use_intensity_landmarks: true  # 用实时高强回波自学习 map 系 landmark 云
-      landmark_intensity_min: 95.0   # 3D 扫描高强阈值 (现场普通面 p95~90)
+      landmark_intensity_min: 150.0   # 3D 扫描高强阈值 (现场普通面 p95~90)
       learn_min_fitness: 0.70        # 只在这以上且 accepted 时学习 landmark
-      learn_voxel_m: 0.15            # landmark 去重体素 (m)
+      learn_voxel_m: 0.35            # landmark 去重体素 (m)
       max_landmark_points: 20000
-      min_landmark_points: 8         # landmark 数达标后才开始沿轴匹配
+      min_landmark_points: 8
+      min_match_landmarks: 2         # at least N consistent landmark clusters to accept
+      match_lateral_tol_m: 0.5       # lateral tolerance perpendicular to weak axis
+      match_cluster_m: 0.25          # cluster radius for current-frame landmark points
+      match_inlier_m: 0.30           # consensus tolerance between matched cluster offsets         # landmark 数达标后才开始沿轴匹配
       use_scan2d: true               # ROS1 层透传 2D 激光 /scan 高强回波
       scan2d_intensity_min: 200.0    # 2D 激光反光贴阈值 (现场反光贴饱和 1000)
 

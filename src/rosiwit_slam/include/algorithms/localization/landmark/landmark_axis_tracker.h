@@ -3,6 +3,7 @@
 
 #include <Eigen/Eigen>
 
+#include "algorithms/localization/landmark/intensity_landmark_map.h"
 #include "algorithms/localization/landmark/longitudinal_signature.h"
 #include "slam_core/localization_stage_types.h"
 
@@ -19,11 +20,19 @@ struct LandmarkAxisConfig {
     int    min_sig_points = 5;       // 窗口内有效点下限
     // 2026-12-21: 不标定强度 landmark 自学习 (不依赖底图反射率)
     bool   use_intensity_landmarks = true;
-    double landmark_intensity_min = 95.0;   // 3D 扫描高强阈值 (普通面 p95~90)
+    double landmark_intensity_min = 150.0;  // 3D 高强阈值 (普通面 p99.5~106, 反光贴 253/254)
     double learn_min_fitness = 0.70;        // 只在这以上且 accepted 时把高强点写入 landmark map
-    double learn_voxel_m = 0.15;
+    double learn_voxel_m = 0.35;            // 2D 反光贴聚类合并半径 (同一贴多帧/多束)
     int    max_landmark_points = 20000;
     int    min_landmark_points = 8;         // landmark map 至少这么多点才开始匹配
+    // 稀疏 landmark 沿弱轴关联 (2026-12-21): 1D 占用直方图在自学习稀疏反光贴上
+    // 会因“单帧只看见车旁一小段 ±0.5m、地图覆盖整段走廊”而 ZNCC 退化 -> 改为
+    // 对每个当前 landmark 簇在地图上做 (沿轴 ±search_radius, 横向 ±lateral_tol)
+    // 最近邻关联, 取唯一候选的沿轴偏移, 多簇一致时用中位数稳健估计。
+    int    min_match_landmarks = 2;         // 至少多少簇唯一匹配一致才输出 (1=冒风险保连续)
+    double match_lateral_tol_m = 0.5;       // 垂直于弱轴的横向容差 (同一面墙/位置)
+    double match_cluster_m = 0.25;          // 当前帧 landmark 点聚类半径 (m)
+    double match_inlier_m = 0.30;           // 多簇偏移一致容差 (m)
     LongitudinalSignatureConfig signature;
 };
 
@@ -51,6 +60,13 @@ public:
                             const PoseStamped& pose,
                             const CloudType::Ptr& map_world,
                             const Eigen::Vector3d& axis) const;
+
+    /// 稀疏强度 landmark 沿弱轴关联 (2D/3D 高强回波点对):
+    /// body_pts 为体质系高强点, map_pts 为 map 系自学习 landmark, 返回沿轴修正量。
+    AxisObservation observeSparse(const std::vector<IntensityLandmarkPoint>& body_pts,
+                                  const PoseStamped& pose,
+                                  const std::vector<IntensityLandmarkPoint>& map_pts,
+                                  const Eigen::Vector3d& axis_in) const;
 
 private:
     LandmarkAxisConfig m_cfg;
