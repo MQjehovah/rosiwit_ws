@@ -37,7 +37,7 @@
     <div v-else-if="plugin.kind === 'device' && !state.robotShadow" class="pc-empty">
       等待 {{ plugin.topic }}…
     </div>
-    <div v-else-if="(plugin.kind === 'slamstate' || plugin.kind === 'match') && !state.slamState" class="pc-empty">
+    <div v-else-if="(plugin.kind === 'slamstate' || plugin.kind === 'match' || plugin.kind === 'slam') && !state.slamState" class="pc-empty">
       等待 {{ plugin.topic }}…
     </div>
 
@@ -90,6 +90,7 @@
       </details>
     </div>
 
+    <CombinedSlamBody v-else-if="plugin.kind === 'slam'" />
     <SlamStateBody v-else-if="plugin.kind === 'slamstate'" />
     <MatchProbeBody v-else-if="plugin.kind === 'match'" />
 
@@ -163,6 +164,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { state, type PluginItem } from '../../ros/app'
 import SlamStateBody from './SlamStateBody.vue'
+import CombinedSlamBody from './CombinedSlamBody.vue'
 import MatchProbeBody from './MatchProbeBody.vue'
 import ResourceMonitorBody from './ResourceMonitorBody.vue'
 
@@ -200,7 +202,7 @@ const ageLabel = computed(() => {
   const t =
     props.plugin.kind === 'status'
       ? state.slamTime
-      : props.plugin.kind === 'slamstate' || props.plugin.kind === 'match'
+      : props.plugin.kind === 'slamstate' || props.plugin.kind === 'match' || props.plugin.kind === 'slam'
         ? state.slamStateTime
         : state.shadowTime
   if (!t) return '等待数据…'

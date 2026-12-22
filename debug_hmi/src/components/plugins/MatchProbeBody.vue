@@ -102,7 +102,7 @@
     </div>
 
     <div v-if="coreError" class="mp-note bad">{{ coreError }}</div>
-    <details class="sub">
+    <details v-if="!hideRaw" class="sub">
       <summary>原始 /slam/debug/state</summary>
       <pre class="diag-pre">{{ state.slamStateRaw }}</pre>
     </details>
@@ -112,6 +112,8 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { state } from '../../ros/app'
+
+defineProps<{ hideRaw?: boolean }>()
 
 const s = computed(() => state.slamState)
 const loc = computed(() => s.value?.localization)

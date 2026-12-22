@@ -1,5 +1,6 @@
 <template>
   <div class="ss">
+    <template v-if="showSummary !== false">
     <div class="badges">
       <span class="badge" :class="modeClass">{{ modeText }}</span>
       <span v-if="isLocalizing" class="badge" :class="statusClass">{{ statusText }}</span>
@@ -63,6 +64,7 @@
         连续正常 {{ anchor.okStreak ?? '—' }} · 连续弱 {{ anchor.weakStreak ?? '—' }}
       </dd>
     </dl>
+    </template>
 
     <div v-if="tracking" class="box" :class="overloaded ? 'bad' : ''">
       <div class="box-title">跟踪线程（上一秒）</div>
@@ -130,6 +132,8 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { state } from '../../ros/app'
+
+defineProps<{ showSummary?: boolean }>()
 
 const s = computed(() => state.slamState)
 const loc = computed(() => s.value?.localization)
