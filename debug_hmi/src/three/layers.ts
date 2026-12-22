@@ -14,7 +14,7 @@ export function applyTransform(object: THREE.Object3D, tf: TfTransform): void {
 export class PointCloudLayer {
   readonly object: THREE.Points
   private geometry = new THREE.BufferGeometry()
-  private material: THREE.PointsMaterial
+  private material: THREE.ShaderMaterial
   private colored = false
   private posCap = 0
   private colorCap = 0
@@ -22,18 +22,55 @@ export class PointCloudLayer {
   private colorAttr: THREE.BufferAttribute | null = null
 
   constructor(opts: { size: number; color?: number; opacity?: number; depthWrite?: boolean }) {
-    this.material = new THREE.PointsMaterial({
-      size: opts.size,
-      sizeAttenuation: true,
-      color: opts.color ?? 0xffffff,
-      transparent: true,
-      opacity: opts.opacity ?? 1,
+    this.material = new THREE.ShaderMaterial({
+      uniforms: {
+        uSize: { value: opts.size },
+        uColor: { value: new THREE.Color(opts.color ?? 0xffffff) },
+        uOpacity: { value: opts.opacity ?? 1 },
+        uScale: { value: 900 },
+      },
+      vertexShader: `
+        uniform float uSize;
+        uniform float uScale;
+        uniform vec3 uColor;
+        varying vec3 vColor;
+        #ifdef USE_COLORING
+          attribute vec3 color;
+        #endif
+        void main() {
+          vec4 mv = modelViewMatrix * vec4(position, 1.0);
+          gl_Position = projectionMatrix * mv;
+          gl_PointSize = clamp(uSize * uScale / max(0.1, -mv.z), 1.0, 96.0);
+          #ifdef USE_COLORING
+            vColor = color;
+          #else
+            vColor = uColor;
+          #endif
+        }
+      `,
+      fragmentShader: `
+        uniform float uOpacity;
+        varying vec3 vColor;
+        void main() {
+          vec2 c = gl_PointCoord - vec2(0.5);
+          if (dot(c, c) > 0.25) discard;
+          gl_FragColor = vec4(vColor, uOpacity);
+          #include <colorspace_fragment>
+        }
+      `,
+      transparent: (opts.opacity ?? 1) < 1,
       depthWrite: opts.depthWrite ?? true,
-      vertexColors: false,
     })
     this.object = new THREE.Points(this.geometry, this.material)
     // 有正确包围球后开启视锥裁剪；点云数量大时可省掉大量屏幕外绘制
     this.object.frustumCulled = true
+  }
+
+  /** 更新点大小在世界系下的投影比例（窗口尺寸/相机 FOV/pixelRatio 变化时调用）。 */
+  setViewport(heightCssPx: number, fovDeg: number, pixelRatio = 1): void {
+    const scale =
+      (heightCssPx * pixelRatio) / (2 * Math.tan(THREE.MathUtils.degToRad(fovDeg) / 2))
+    this.material.uniforms.uScale.value = Math.max(1, scale)
   }
 
   setPoints(positions: Float32Array, colors: Float32Array | null): void {
@@ -66,17 +103,15 @@ export class PointCloudLayer {
       }
       if (!this.colored) {
         this.colored = true
-        this.material.vertexColors = true
+        ;(this.material.defines as Record<string, string>).USE_COLORING = ''
         this.material.needsUpdate = true
       }
-      // 顶点色生效时材质系数必须是白色, 否则会被条目颜色二次染色
-      this.material.color.setHex(0xffffff)
     } else if (this.colored) {
       this.geometry.deleteAttribute('color')
       this.colorAttr = null
       this.colorCap = 0
       this.colored = false
-      this.material.vertexColors = false
+      delete (this.material.defines as Record<string, string>).USE_COLORING
       this.material.needsUpdate = true
     }
 
@@ -125,12 +160,11 @@ export class PointCloudLayer {
   }
 
   setSize(size: number): void {
-    this.material.size = size
+    this.material.uniforms.uSize.value = size
   }
 
   setColor(color: number): void {
-    this.material.color.setHex(color)
-    this.material.needsUpdate = true
+    this.material.uniforms.uColor.value.setHex(color)
   }
 
   clear(): void {

@@ -287,25 +287,30 @@ function disposeDynamic(topic: string): void {
   appliedClouds.delete(topic)
 }
 
-function ensureDynamic(topic: string, renderer: string): DynamicLayer | null {
+function ensureDynamic(topic: string, rendererKind: string): DynamicLayer | null {
   const existing = dynamicLayers.get(topic)
-  if (existing && existing.renderer === renderer) return existing
+  if (existing && existing.renderer === rendererKind) return existing
   if (existing) disposeDynamic(topic)
   appliedClouds.delete(topic)
   const d = state.displays.find((x) => x.topic === topic)
   let layer: PointCloudLayer | GridMapLayer | PathLayer
-  if (renderer === 'grid') layer = new GridMapLayer()
-  else if (renderer === 'path' || renderer === 'polygon') layer = new PathLayer(hexColor(d?.color || '#38bdf8'), 0.9)
-  else if (renderer === 'points' || renderer === 'laser') {
+  if (rendererKind === 'grid') layer = new GridMapLayer()
+  else if (rendererKind === 'path' || rendererKind === 'polygon') layer = new PathLayer(hexColor(d?.color || '#38bdf8'), 0.9)
+  else if (rendererKind === 'points' || rendererKind === 'laser') {
     layer = new PointCloudLayer({
       size: d?.pointSize || 0.08,
       color: hexColor(d?.color || '#38bdf8'),
       opacity: 0.95,
     })
+    layer.setViewport(
+      host.value?.clientHeight || 900,
+      camera?.fov ?? 55,
+      renderer?.getPixelRatio() ?? 1,
+    )
   } else {
     return null
   }
-  const entry = { renderer, layer }
+  const entry = { renderer: rendererKind, layer }
   dynamicLayers.set(topic, entry)
   if (scene) scene.add(layer.object)
   return entry
@@ -619,6 +624,10 @@ function resize(): void {
   renderer.domElement.style.height = `${height}px`
   camera.aspect = width / height
   camera.updateProjectionMatrix()
+  const dpr = renderer.getPixelRatio()
+  for (const entry of dynamicLayers.values()) {
+    if (entry.layer instanceof PointCloudLayer) entry.layer.setViewport(height, camera.fov, dpr)
+  }
 }
 
 // ---------------------------------------------------------------- interactions
@@ -763,6 +772,12 @@ function screenshot(): void {
 function animate(): void {
   raf = requestAnimationFrame(animate)
   if (!renderer || !scene || !camera || !controls) return
+  // 页面不可见时暂停绘制，降低 GPU/CPU 占用（数据侧也会自动降频）
+  if (typeof document !== 'undefined' && document.hidden) {
+    fpsTime = performance.now()
+    frameCounter = 0
+    return
+  }
 
   const now = performance.now()
   frameCounter++

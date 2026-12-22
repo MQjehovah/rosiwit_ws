@@ -136,4 +136,91 @@ async function connectAndHello(bridge) {
   bridge.disconnect()
 }
 
+{
+  // 帧预算：突发大量帧时丢弃最旧帧，而不是无限堆积
+  const bridge = new BridgeClient('ws://test/')
+  bridge.autoReconnect = false
+  bridge.maxPendingFrames = 2
+  const ws = await connectAndHello(bridge)
+  const statusBytes = Envelope.encode(
+    Envelope.create({ status: { stream: '/burst', ok: true, message: 'tick' } }),
+  ).finish()
+  const ab = statusBytes.buffer.slice(
+    statusBytes.byteOffset,
+    statusBytes.byteOffset + statusBytes.byteLength,
+  )
+  for (let i = 0; i < 8; i++) {
+    if (ws.onmessage) ws.onmessage({ data: ab })
+  }
+  await new Promise((r) => setTimeout(r, 30))
+  assert(bridge.droppedFrames > 0, `frame budget drops oldest (dropped=${bridge.droppedFrames})`)
+  bridge.disconnect()
+}
+
+{
+  // Worker 池：批量大帧并发解码时应创建多个 Worker，而不是全部排队到单 Worker
+  const prevWorker = globalThis.Worker
+  const workers = []
+  class FakeWorker {
+    constructor() {
+      this.busy = 0
+      this.onmessage = null
+      this.onerror = null
+      workers.push(this)
+    }
+    postMessage(msg) {
+      this.busy++
+      setTimeout(() => {
+        this.busy--
+        if (this.onmessage) {
+          this.onmessage({
+            data: {
+              id: msg.id,
+              ok: true,
+              data: {
+                positions: new Float32Array([0, 0, 0]),
+                colors: null,
+                count: 1,
+                total: 1,
+                frame: 'map',
+                bbox: null,
+              },
+            },
+          })
+        }
+      }, 20)
+    }
+    terminate() {}
+  }
+  globalThis.Worker = FakeWorker
+  try {
+    const bridge = new BridgeClient('ws://test/')
+    bridge.autoReconnect = false
+    bridge.decodePoolSize = 3
+    const ws = await connectAndHello(bridge)
+    const cloudBytes = Envelope.encode(
+      Envelope.create({
+        cloud: {
+          count: 1,
+          stream: '/c',
+          header: { frame_id: 'map' },
+          xyz_cm: new Uint8Array(6),
+        },
+      }),
+    ).finish()
+    const ab = cloudBytes.buffer.slice(
+      cloudBytes.byteOffset,
+      cloudBytes.byteOffset + cloudBytes.byteLength,
+    )
+    for (let i = 0; i < 3; i++) {
+      if (ws.onmessage) ws.onmessage({ data: ab })
+    }
+    await new Promise((r) => setTimeout(r, 80))
+    assert(workers.length >= 2, `decode worker pool uses multiple workers (${workers.length})`)
+    bridge.disconnect()
+  } finally {
+    globalThis.Worker = prevWorker
+  }
+}
+
 if (!process.exitCode) console.log('\nall reconnect tests passed')

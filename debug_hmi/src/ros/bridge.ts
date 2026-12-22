@@ -226,9 +226,22 @@ export class BridgeClient {
   private mapWaiters: Array<Waiter<MapListData>> = []
   private serviceWaiters = new Map<string, Waiter<any>>()
   readonly stats = new Map<string, { count: number; lastSize: number; lastTime: number }>()
-  private decodeWorker: Worker | null = null
+  /** 客户端帧预算：积压超过该数量时丢弃最旧帧，避免弱网把 UI 拖死 */
+  maxPendingFrames = 32
+  droppedFrames = 0
+  decodePoolSize = Math.max(
+    1,
+    Math.min(4, (typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 2 : 2) - 1),
+  )
+  private frameQueue: Uint8Array[] = []
+  private frameBusy = false
+  private decodePool: Array<{
+    worker: Worker
+    pending: Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>
+    busy: number
+  }> = []
   private decodeSeq = 0
-  private decodePending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>
+  private streamSeq = new Map<string, number>()
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private staleTimer: ReturnType<typeof setTimeout> | null = null
   private manualClose = false
@@ -318,7 +331,7 @@ export class BridgeClient {
       if (this.autoReconnect && !this.manualClose) this.scheduleReconnect()
     }
     ws.onmessage = (ev: MessageEvent) => {
-      if (ev.data instanceof ArrayBuffer) void this.handleFrame(new Uint8Array(ev.data))
+      if (ev.data instanceof ArrayBuffer) this.enqueueFrame(new Uint8Array(ev.data))
     }
 
     return this.connecting
@@ -329,6 +342,7 @@ export class BridgeClient {
     this.clearReconnect()
     this.clearStaleTimer()
     // 保留 subs / rawSubs：它们表达“用户想订阅什么”，手动断开再连接后由 hello 自动恢复。
+    this.frameQueue = []
     this.hello = null
     this.connecting = null
     this.dropHelloWaiters(new Error('已断开'))
@@ -670,6 +684,34 @@ export class BridgeClient {
 
   // -------------------------------------------------------------------- frames
 
+  private enqueueFrame(bytes: Uint8Array): void {
+    if (this.frameQueue.length >= this.maxPendingFrames) {
+      this.frameQueue.shift()
+      this.droppedFrames++
+    }
+    this.frameQueue.push(bytes)
+    if (!this.frameBusy) void this.drainFrames()
+  }
+
+  private async drainFrames(): Promise<void> {
+    this.frameBusy = true
+    try {
+      while (this.frameQueue.length) {
+        // 小批量并发处理：多个大帧可同时交给 Worker 池，控制帧仍在同一批内同步生效
+        const batch: Uint8Array[] = []
+        while (this.frameQueue.length && batch.length < 4) {
+          const bytes = this.frameQueue.shift()
+          if (!bytes) break
+          batch.push(bytes)
+        }
+        if (!batch.length) break
+        await Promise.all(batch.map((b) => this.handleFrame(b)))
+      }
+    } finally {
+      this.frameBusy = false
+    }
+  }
+
   private async handleFrame(bytes: Uint8Array): Promise<void> {
     let msg: any
     try {
@@ -963,9 +1005,12 @@ export class BridgeClient {
     }
 
     if (msg.grid) {
+      const stream: string = msg.grid.stream || ''
+      const gen = (this.streamSeq.get(`grid:${stream}`) || 0) + 1
+      this.streamSeq.set(`grid:${stream}`, gen)
       try {
         const grid = await this.decodeHeavy<GridData>('grid', msg.grid)
-        const stream: string = msg.grid.stream || ''
+        if (this.streamSeq.get(`grid:${stream}`) !== gen) return
         this.resolveAny(stream)
         const bucket = this.gridWaiters.get(stream)
         const waiter = bucket?.shift()
@@ -982,9 +1027,12 @@ export class BridgeClient {
     }
 
     if (msg.cloud) {
+      const stream: string = msg.cloud.stream || ''
+      const gen = (this.streamSeq.get(`cloud:${stream}`) || 0) + 1
+      this.streamSeq.set(`cloud:${stream}`, gen)
       try {
         const cloud = await this.decodeHeavy<CloudData>('cloud', msg.cloud)
-        const stream: string = msg.cloud.stream || ''
+        if (this.streamSeq.get(`cloud:${stream}`) !== gen) return
         this.resolveAny(stream)
         const bucket = this.cloudWaiters.get(stream)
         const waiter = bucket?.shift()
@@ -1001,40 +1049,67 @@ export class BridgeClient {
     }
   }
 
-  /** 大帧优先在 Worker 解码，环境不支持（Node/测试）时回退主线程。 */
-  private decodeHeavy<T>(kind: 'grid' | 'cloud', frame: any): Promise<T> {
-    if (typeof Worker !== 'undefined') {
+  /** 大帧优先在 Worker 池解码，环境不支持（Node/测试）时回退主线程。 */
+  private createDecodeSlot() {
+    const worker = new Worker(new URL('./decodeWorker.ts', import.meta.url), { type: 'module' })
+    const slot = { worker, pending: new Map(), busy: 0 }
+    worker.onmessage = (ev: MessageEvent) => {
+      const { id, ok, data, error } = ev.data || {}
+      const pending = slot.pending.get(id)
+      slot.busy = Math.max(0, slot.busy - 1)
+      if (!pending) return
+      slot.pending.delete(id)
+      if (ok) pending.resolve(data)
+      else pending.reject(new Error(error || 'decode worker failed'))
+    }
+    worker.onerror = (ev) => {
+      this.lastError = `解码线程错误：${ev.message || 'unknown'}`
+      for (const pending of slot.pending.values()) pending.reject(new Error(this.lastError))
+      slot.pending.clear()
       try {
-        if (!this.decodeWorker) {
-          const worker = new Worker(new URL('./decodeWorker.ts', import.meta.url), { type: 'module' })
-          worker.onmessage = (ev: MessageEvent) => {
-            const { id, ok, data, error } = ev.data || {}
-            const pending = this.decodePending.get(id)
-            if (!pending) return
-            this.decodePending.delete(id)
-            if (ok) pending.resolve(data)
-            else pending.reject(new Error(error || 'decode worker failed'))
-          }
-          worker.onerror = (ev) => {
-            this.lastError = `解码线程错误：${ev.message || 'unknown'}`
-            for (const pending of this.decodePending.values()) pending.reject(new Error(this.lastError))
-            this.decodePending.clear()
-            try {
-              worker.terminate()
-            } catch {
-              /* ignore */
-            }
-            this.decodeWorker = null
-          }
-          this.decodeWorker = worker
-        }
-        const id = ++this.decodeSeq
-        return new Promise<T>((resolve, reject) => {
-          this.decodePending.set(id, { resolve, reject })
-          this.decodeWorker!.postMessage({ id, kind, frame })
-        })
+        worker.terminate()
+      } catch {
+        /* ignore */
+      }
+      this.decodePool = this.decodePool.filter((s) => s !== slot)
+    }
+    return slot
+  }
+
+  private pickDecodeSlot() {
+    const poolSize = Math.max(1, Math.min(4, this.decodePoolSize))
+    let slot = this.decodePool.reduce((best, cur) => (cur.busy < best.busy ? cur : best), this.decodePool[0])
+    if (!slot || (slot.busy > 0 && this.decodePool.length < poolSize)) {
+      try {
+        this.decodePool.push(this.createDecodeSlot())
+        slot = this.decodePool[this.decodePool.length - 1]
       } catch {
         /* 回退主线程 */
+      }
+    }
+    return slot || null
+  }
+
+  private decodeHeavy<T>(kind: 'grid' | 'cloud', frame: any): Promise<T> {
+    if (typeof Worker !== 'undefined') {
+      const slot = this.pickDecodeSlot()
+      if (slot) {
+        try {
+          const id = ++this.decodeSeq
+          slot.busy++
+          return new Promise<T>((resolve, reject) => {
+            slot.pending.set(id, { resolve, reject })
+            try {
+              slot.worker.postMessage({ id, kind, frame })
+            } catch (e) {
+              slot.pending.delete(id)
+              slot.busy = Math.max(0, slot.busy - 1)
+              reject(e as Error)
+            }
+          })
+        } catch {
+          /* 回退主线程 */
+        }
       }
     }
     return (kind === 'grid' ? decodeGridFallback(frame) : decodeCloudFallback(frame)) as Promise<T>
