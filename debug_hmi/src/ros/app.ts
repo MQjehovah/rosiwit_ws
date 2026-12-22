@@ -48,7 +48,7 @@ export type LayerKey = 'tf' | 'logs' | 'trail'
 export type RendererKind = 'points' | 'grid' | 'laser' | 'path' | 'polygon' | 'json' | 'status' | 'image'
 
 /** 插件 = 绑定一个话题的可视化卡片；系统本身不自动订阅它。 */
-export type PluginKind = 'status' | 'device' | 'slamstate' | 'match' | 'resources'
+export type PluginKind = 'status' | 'device' | 'slamstate' | 'match' | 'resources' | 'slam'
 export type PluginDock = 'left' | 'canvas'
 
 export interface PluginItem {
@@ -623,15 +623,15 @@ export function setDisplayCache(id: string, enabled: boolean): void {
 const PLUGINS_KEY = 'hmi.plugins.v1'
 const PLUGIN_DEFS: PluginItem[] = [
   {
-    id: 'plugin-status',
-    kind: 'status',
-    title: '定位状态',
-    topic: '/slam/info',
+    id: 'plugin-slam',
+    kind: 'slam',
+    title: '定位 / SLAM',
+    topic: '/slam/debug/state',
     enabled: false,
     dock: 'left',
     x: 16,
     y: 16,
-    w: 300,
+    w: 360,
   },
   {
     id: 'plugin-device',
@@ -645,36 +645,14 @@ const PLUGIN_DEFS: PluginItem[] = [
     w: 320,
   },
   {
-    id: 'plugin-slamstate',
-    kind: 'slamstate',
-    title: 'SLAM 状态',
-    topic: '/slam/debug/state',
-    enabled: false,
-    dock: 'left',
-    x: 32,
-    y: 32,
-    w: 360,
-  },
-  {
-    id: 'plugin-match',
-    kind: 'match',
-    title: 'SLAM 匹配透视',
-    topic: '/slam/debug/state',
-    enabled: false,
-    dock: 'left',
-    x: 40,
-    y: 40,
-    w: 360,
-  },
-  {
     id: 'plugin-resources',
     kind: 'resources',
     title: '资源监控',
     topic: '本机/桥接',
     enabled: true,
     dock: 'left',
-    x: 48,
-    y: 48,
+    x: 32,
+    y: 32,
     w: 320,
   },
 ]
@@ -687,7 +665,18 @@ function loadPlugins(): PluginItem[] {
     const parsed = JSON.parse(raw)
     if (!Array.isArray(parsed)) return out
     for (const item of out) {
-      const saved = parsed.find((x: any) => x && x.id === item.id)
+      let saved = parsed.find((x: any) => x && x.id === item.id)
+      // 旧版“定位状态 / SLAM 状态 / 匹配透视”三个插件合并为 plugin-slam，迁移已有布局/开关
+      if (!saved && item.id === 'plugin-slam') {
+        const legacyIds = ['plugin-slamstate', 'plugin-match', 'plugin-status']
+        saved = legacyIds.map((id) => parsed.find((x: any) => x && x.id === id)).find(Boolean)
+        if (!saved) {
+          const enabledLegacy = parsed.some(
+            (x: any) => x && legacyIds.includes(x.id) && x.enabled === true,
+          )
+          if (enabledLegacy) item.enabled = true
+        }
+      }
       if (!saved) continue
       if (typeof saved.enabled === 'boolean') item.enabled = saved.enabled
       if (saved.dock === 'canvas' || saved.dock === 'left') item.dock = saved.dock
@@ -1205,6 +1194,23 @@ function registerHandlers(): void {
     state.slamStateRaw = raw
     state.slamFitnessHistory.push(parsed.localization?.match.fitness ?? null)
     if (state.slamFitnessHistory.length > 180) state.slamFitnessHistory.shift()
+    // 合并插件只订阅 /slam/debug/state；同步一份摘要到 state.slam 供地图管理和其它面板使用
+    if (parsed.map) state.slam.map_name = parsed.map
+    const loc = parsed.localization
+    if (loc) {
+      const p = loc.pose
+      if (p.x !== null && p.y !== null && p.yawDeg !== null) {
+        state.slam.robot_pose = { x: p.x, y: p.y, theta: (p.yawDeg * Math.PI) / 180 }
+      }
+      if (loc.match.fitness !== null) state.slam.matching_degree = loc.match.fitness
+      const st = loc.status
+      state.slam.location_status = st === 'LOCALIZED' ? 0 : st === 'INIT' ? 1 : st === 'LOST' ? 2 : state.slam.location_status
+    }
+    if (parsed.mode) {
+      state.slam.slam_state = parsed.mode === 'mapping' ? 0 : parsed.mode === 'localization' ? 1 : 2
+    }
+    state.slamTime = Date.now()
+    if (!state.maps.length && !state.mapsLoading) void refreshMaps()
   })
 
   ros.onTopic('/rosout_agg', (msg) => {
@@ -1353,6 +1359,7 @@ export function initHmi(): void {
       state.error = ''
       syncSubscriptions()
       void refreshTopics()
+      void refreshMaps()
     }
     if (detail && (status === 'error' || status === 'closed')) state.error = detail
   })
@@ -1436,6 +1443,7 @@ export async function relocate(mapName: string, x: number, y: number, theta: num
 }
 
 export async function refreshMaps(): Promise<void> {
+  if (state.mapsLoading) return
   state.mapsLoading = true
   try {
     const res = await bridge.getMaps()
