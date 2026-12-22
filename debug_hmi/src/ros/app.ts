@@ -623,26 +623,26 @@ export function setDisplayCache(id: string, enabled: boolean): void {
 const PLUGINS_KEY = 'hmi.plugins.v1'
 const PLUGIN_DEFS: PluginItem[] = [
   {
-    id: 'plugin-slam',
-    kind: 'slam',
-    title: '定位 / SLAM',
-    topic: '/slam/debug/state',
-    enabled: false,
-    dock: 'left',
-    x: 16,
-    y: 16,
-    w: 360,
-  },
-  {
     id: 'plugin-device',
     kind: 'device',
     title: '设备信息',
     topic: '/device/robot_shadow',
     enabled: false,
     dock: 'left',
+    x: 16,
+    y: 16,
+    w: 320,
+  },
+  {
+    id: 'plugin-slam',
+    kind: 'slam',
+    title: '定位信息',
+    topic: '/slam/debug/state',
+    enabled: false,
+    dock: 'left',
     x: 24,
     y: 24,
-    w: 320,
+    w: 360,
   },
   {
     id: 'plugin-resources',
