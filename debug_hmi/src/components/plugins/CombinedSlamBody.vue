@@ -22,10 +22,6 @@
           <span>定位状态</span>
           <b :class="statusClass">{{ statusText }}</b>
         </div>
-        <div>
-          <span>匹配度</span>
-          <b>{{ pct(state.slamState?.localization?.match.fitness) }}</b>
-        </div>
       </div>
       <div v-if="currentMap" class="cs-origin">
         origin {{ currentMap.origin_x.toFixed(2) }}, {{ currentMap.origin_y.toFixed(2) }} · res
