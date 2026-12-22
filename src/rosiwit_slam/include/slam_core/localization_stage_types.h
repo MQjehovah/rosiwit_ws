@@ -603,6 +603,15 @@ struct AbsoluteConfig {
     // <=0 关闭限幅 (恢复旧行为).
     double trusted_max_step = 0.35;       // m / 帧
     double trusted_max_yaw_deg = 2.0;     // deg / 帧
+    // ---- 长走廊弱轴 2D 绝对观测: 多帧一致性 + 按协方差注入 (2026-12-22) ----
+    // 多帧一致性确认 (confirm_frames/consistency_m/timeout) 保留; 不再用 reset_trans 硬拒绝
+    // 或固定步长限幅: 确认后按 2D 协方差注入 ESKF, 新息过大按 Cauchy 平滑放大 R
+    // (robustAbsCovScale), 增益由 P/(P+R_eff) 自然决定渐进修正. 独立开关见
+    // localization.corridor.use_2d_assist.
+    int    corridor_weak_confirm_frames = 2;    // 连续一致帧数
+    double corridor_weak_timeout_s = 2.5;       // 超过该间隔重新计数
+    double corridor_weak_consistency_m = 0.5;   // 相邻原始沿轴修正差异上限 (m)
+    double corridor_weak_robust_scale = 0.25;   // Cauchy 新息尺度 (m); <=0 关闭放大
 };
 
 // ==================== 地图维护 (map_maintainer) ====================

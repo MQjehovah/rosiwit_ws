@@ -273,6 +273,7 @@ private:
     CorridorOutput      m_corridor_out;
     bool                m_corridor_block_write = true;
     bool                m_corridor_base_only = true;   // 走廊内匹配目标排除会话子图
+    bool                m_corridor_2d_enabled = true;  // 长走廊是否接入 2D(AMCL/NDT) 弱轴绝对观测
     // 沿轴重锁 (Step 3): 后台 worker + 单槽结果; 只做一维搜索, 输出修正量。
     std::unique_ptr<CorridorRelockWorker> m_corridor_worker;
     CorridorRelockConfig m_corridor_relock_cfg;
@@ -704,6 +705,8 @@ private:
     // 只在 onLidar 的跟踪线程里读写.
     bool m_abs_strong = false;
     bool m_abs_trusted = true;
+    double m_weak_abs_log_s = -1.0e9;        // 弱轴 2D 协方差注入日志节流
+    WeakAxisAbsConsistency m_weak_abs_consistency;   // 长走廊弱轴 2D 多帧一致性确认
 
     // L8: 统一地图存储底座 (可选; 算法经 IMapStore 取数据)
     std::unique_ptr<IMapStore> m_store;

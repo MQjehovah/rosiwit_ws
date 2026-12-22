@@ -44,9 +44,14 @@ enum class AbsoluteGateMode { kIgnore, kWeakAxisOnly, kFull };
 
 inline AbsoluteGateMode absoluteObservationGate(bool abs_strong, bool elevator_mode,
                                                 bool corridor_weak_mode,
-                                                bool trusted = false) {
+                                                bool trusted = false,
+                                                bool corridor_2d_enabled = true) {
     if (elevator_mode) return AbsoluteGateMode::kFull;
-    if (corridor_weak_mode) return AbsoluteGateMode::kWeakAxisOnly;
+    if (corridor_weak_mode) {
+        // 长走廊独立 2D 开关: 只影响不可信 2D (AMCL/NDT); 可信反光贴绝对观测仍可按弱轴注入.
+        if (!trusted && !corridor_2d_enabled) return AbsoluteGateMode::kIgnore;
+        return AbsoluteGateMode::kWeakAxisOnly;
+    }
     if (!trusted) return AbsoluteGateMode::kIgnore;
     return abs_strong ? AbsoluteGateMode::kFull : AbsoluteGateMode::kWeakAxisOnly;
 }
@@ -64,6 +69,75 @@ inline bool projectTranslationOntoAxis(double dx, double dy, double wx, double w
     oy = along * uy;
     return true;
 }
+
+/// 抗差协方差注入: 2D 绝对观测沿弱轴的新息过大时不设固定步长截断,
+/// 而是按 Cauchy 权重平滑放大观测方差 R_eff = R * (1 + (innovation/scale)^2):
+///   ESKF 增益 K=P/(P+R_eff) 自然随新息增大而降低, 多帧渐进收敛;
+///   极远错锁 (如 300m) 方差被放大到极大, 几乎不移动位姿.
+inline double robustAbsCovScale(double innovation, double scale) {
+    if (!std::isfinite(innovation)) return 1.0;
+    if (!(scale > 1e-6)) return 1.0;
+    const double r = innovation / scale;
+    return 1.0 + r * r;
+}
+
+/// 长走廊弱轴 2D 观测多帧一致性确认 (不是步长限幅门控):
+/// 只有连续 confirm_frames 次同方向且原始沿轴修正变化 <= consistency_m 时才确认有效,
+/// 确认后按协方差注入融合 (幅度由 ESKF 的 P/(P+R_eff) 决定, 不做固定步长截断).
+struct WeakAxisAbsConsistencyConfig {
+    int    confirm_frames = 2;
+    double confirm_timeout_s = 2.5;
+    double consistency_m = 0.5;
+};
+
+class WeakAxisAbsConsistency {
+public:
+    void reset() {
+        m_valid = false;
+        m_streak = 0;
+        m_t = 0.0;
+        m_prev_along = 0.0;
+    }
+
+    bool update(double t, double dx, double dy, double wx, double wy,
+                const WeakAxisAbsConsistencyConfig& cfg,
+                int* streak_out = nullptr, double* along_out = nullptr) {
+        if (streak_out) *streak_out = 0;
+        if (along_out) *along_out = 0.0;
+        const double n = std::hypot(wx, wy);
+        if (!(n > 1e-6) || !std::isfinite(t) ||
+            !std::isfinite(dx) || !std::isfinite(dy)) {
+            reset();
+            return false;
+        }
+        const double ux = wx / n, uy = wy / n;
+        const double along = dx * ux + dy * uy;
+        if (!std::isfinite(along)) {
+            reset();
+            return false;
+        }
+        if (along_out) *along_out = along;
+        bool consistent = false;
+        if (m_valid && t >= m_t && (t - m_t) <= cfg.confirm_timeout_s) {
+            if (m_prev_along * along > 0.0 &&
+                std::fabs(along - m_prev_along) <= std::max(0.01, cfg.consistency_m)) {
+                consistent = true;
+            }
+        }
+        m_streak = consistent ? (m_streak + 1) : 1;
+        m_valid = true;
+        m_t = t;
+        m_prev_along = along;
+        if (streak_out) *streak_out = m_streak;
+        return m_streak >= std::max(1, cfg.confirm_frames);
+    }
+
+private:
+    bool   m_valid = false;
+    int    m_streak = 0;
+    double m_t = 0.0;
+    double m_prev_along = 0.0;
+};
 
 // ==================== 3D 匹配平移多帧一致性 ====================
 //

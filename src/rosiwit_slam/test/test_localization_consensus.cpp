@@ -109,6 +109,55 @@ TEST(MatchConsensus, ResetsAfterLongGap) {
     EXPECT_NEAR(ox, -0.8, 1e-9);
 }
 
+TEST(AbsoluteCorridorGate, Corridor2dAssistSwitch) {
+    // 长走廊独立开关只关不可信 2D; 可信反光贴仍可按弱轴注入
+    EXPECT_EQ(absoluteObservationGate(false, false, true, false, false),
+              AbsoluteGateMode::kIgnore);
+    EXPECT_EQ(absoluteObservationGate(true, false, true, false, false),
+              AbsoluteGateMode::kIgnore);
+    EXPECT_EQ(absoluteObservationGate(false, false, true, true, false),
+              AbsoluteGateMode::kWeakAxisOnly);
+    EXPECT_EQ(absoluteObservationGate(false, false, true, false, true),
+              AbsoluteGateMode::kWeakAxisOnly);
+    // 电梯模式不受走廊开关影响
+    EXPECT_EQ(absoluteObservationGate(false, true, false, false, false),
+              AbsoluteGateMode::kFull);
+}
+
+TEST(WeakAxisAbsConsistency, NeedsConsecutiveSameDirectionAndResets) {
+    WeakAxisAbsConsistency c;
+    WeakAxisAbsConsistencyConfig cfg;
+    cfg.confirm_frames = 2;
+    cfg.confirm_timeout_s = 2.5;
+    cfg.consistency_m = 0.5;
+    int streak = 0;
+    double along = 0.0;
+    EXPECT_FALSE(c.update(0.0, 2.0, 0.0, 1.0, 0.0, cfg, &streak, &along));
+    EXPECT_EQ(1, streak);
+    EXPECT_TRUE(c.update(1.0, 1.85, 0.0, 1.0, 0.0, cfg, &streak, &along));
+    EXPECT_EQ(2, streak);
+    // 同方向但跳变超过 consistency_m -> 重新计数
+    EXPECT_FALSE(c.update(2.0, -2.0, 0.0, 1.0, 0.0, cfg, &streak, &along));
+    EXPECT_EQ(1, streak);
+    EXPECT_TRUE(c.update(3.0, -2.0, 0.0, 1.0, 0.0, cfg, &streak, &along));
+    // 间隔超过 timeout -> 重新计数
+    EXPECT_FALSE(c.update(10.0, -2.0, 0.0, 1.0, 0.0, cfg, &streak, &along));
+    EXPECT_EQ(1, streak);
+    // 横向分量不参与弱轴冲突判断
+    EXPECT_TRUE(c.update(11.0, -2.0, 0.5, 1.0, 0.0, cfg, &streak, &along));
+    EXPECT_NEAR(along, -2.0, 1e-9);
+}
+
+TEST(RobustAbsCov, CovarianceGrowsWithInnovationInsteadOfHardGate) {
+    // 小新息保持原协方差; 新息越大方差按 Cauchy 平滑放大 (无二元拒绝门限)
+    EXPECT_NEAR(robustAbsCovScale(0.0, 0.25), 1.0, 1e-12);
+    EXPECT_NEAR(robustAbsCovScale(0.25, 0.25), 2.0, 1e-9);
+    EXPECT_NEAR(robustAbsCovScale(-0.50, 0.25), 5.0, 1e-9);
+    EXPECT_GT(robustAbsCovScale(300.0, 0.25), 1.0e5);
+    // 尺度 <=0 时关闭放大
+    EXPECT_NEAR(robustAbsCovScale(10.0, 0.0), 1.0, 1e-12);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
