@@ -24,6 +24,7 @@ import { parseSlamState, type SlamState } from './slamState'
 import { quatToRpy, TfTree } from './tf'
 import { TopicRateTracker, computeTopicTtl, isTopicActive } from './topicStats'
 import { mergeRobotShadow } from './robotShadow'
+import { polygonAreaPerimeter } from './coords'
 
 const LAN_URL = 'ws://192.168.1.100:9100'
 /** 远程隧道地址（来自 .env.local，通常带 token，不写进源码） */
@@ -141,10 +142,18 @@ export interface Point2 {
   y: number
 }
 
+export interface MeasurePoint extends Point2 {
+  z: number
+}
+
+export type MeasureMode = 'distance' | 'area'
+
 export interface MeasureState {
   active: boolean
-  a: Point2 | null
-  b: Point2 | null
+  mode: MeasureMode
+  a: MeasurePoint | null
+  b: MeasurePoint | null
+  points: MeasurePoint[]
 }
 
 export interface PendingPose {
@@ -170,6 +179,15 @@ export const state = reactive({
   dataAge: -1,
   error: '',
   connectedAt: 0,
+  bridgeVersion: '',
+  link: {
+    latencyMs: -1,
+    jitterMs: 0,
+    connectMs: 0,
+    reconnectCount: 0,
+    droppedFrames: 0,
+    frames: 0,
+  },
 
   slam: { ...initialSlam } as SlamInfo,
   slamTime: 0,
@@ -241,8 +259,12 @@ export const state = reactive({
   estimating: false,
   pendingPose: null as PendingPose | null,
 
-  measure: { active: false, a: null, b: null } as MeasureState,
+  measure: { active: false, mode: 'distance', a: null, b: null, points: [] } as MeasureState,
   measureDistance: 0,
+  measureHorizontal: 0,
+  measureDz: 0,
+  measureArea: 0,
+  measurePerimeter: 0,
 
   /** /slam/info 的 matching_degree 采样（约 2.5Hz，最多 120 点） */
   matchHistory: [] as number[],
@@ -1144,6 +1166,10 @@ function registerHandlers(): void {
   if (handlersReady) return
   handlersReady = true
 
+  bridge.onHello((hello) => {
+    state.bridgeVersion = hello.version
+  })
+
   ros.onTopic('/tf', (msg) => tfTree.ingest(msg, false))
   ros.onTopic('/tf_static', (msg) => tfTree.ingest(msg, true))
 
@@ -1274,6 +1300,30 @@ function registerHandlers(): void {
 // ------------------------------------------------------------------ stats
 
 const topicRateTracker = new TopicRateTracker()
+let linkPingBusy = false
+let lastLinkPing = 0
+
+async function probeLinkLatency(): Promise<void> {
+  if (linkPingBusy || state.status !== 'open') return
+  linkPingBusy = true
+  const t0 = performance.now()
+  try {
+    await bridge.getTopics(3000)
+    const sample = Math.max(0, Math.round((performance.now() - t0) * 10) / 10)
+    const prev = state.link.latencyMs
+    if (prev >= 0) {
+      state.link.jitterMs = Math.round((state.link.jitterMs * 0.7 + Math.abs(sample - prev) * 0.3) * 10) / 10
+      state.link.latencyMs = Math.round((prev * 0.7 + sample * 0.3) * 10) / 10
+    } else {
+      state.link.latencyMs = sample
+      state.link.jitterMs = 0
+    }
+  } catch {
+    /* 链路短暂忙或超时，下次再测 */
+  } finally {
+    linkPingBusy = false
+  }
+}
 
 interface StatsSource {
   count: number
@@ -1336,6 +1386,14 @@ function statsTick(): void {
   }
   state.stats = next
   state.dataAge = newest ? now - newest : -1
+  state.link.connectMs = bridge.linkStats.connectMs
+  state.link.reconnectCount = bridge.linkStats.reconnectCount
+  state.link.droppedFrames = bridge.droppedFrames
+  state.link.frames = bridge.linkStats.frames
+  if (state.status === 'open' && now - lastLinkPing > 2500) {
+    lastLinkPing = now
+    void probeLinkLatency()
+  }
   if (tfTree.version !== state.tfVersion) {
     state.tfVersion = tfTree.version
     state.frames = tfTree.frames()
@@ -1567,6 +1625,17 @@ export function setPendingPose(pose: PendingPose | null): void {
 
 // ------------------------------------------------------------------ measure
 
+function resetMeasureData(): void {
+  state.measure.a = null
+  state.measure.b = null
+  state.measure.points = []
+  state.measureDistance = 0
+  state.measureHorizontal = 0
+  state.measureDz = 0
+  state.measureArea = 0
+  state.measurePerimeter = 0
+}
+
 export function toggleMeasure(): void {
   if (state.measure.active) {
     clearMeasure()
@@ -1574,29 +1643,68 @@ export function toggleMeasure(): void {
   }
   setPendingPose(null)
   state.measure.active = true
-  state.measure.a = null
-  state.measure.b = null
-  state.measureDistance = 0
-  pushLog('info', '测距：在地图上点两个点（Esc 取消）')
+  state.measure.mode = 'distance'
+  resetMeasureData()
+  pushLog('info', '测距：在地图/点云上点两个点（Esc 取消）')
+}
+
+export function setMeasureMode(mode: MeasureMode): void {
+  if (!state.measure.active) return
+  state.measure.mode = mode
+  resetMeasureData()
+  pushLog('info', mode === 'area' ? '面积：依次点击至少 3 个点（Esc 取消）' : '测距：点击两个点（Esc 取消）')
 }
 
 export function clearMeasure(): void {
   state.measure.active = false
-  state.measure.a = null
-  state.measure.b = null
-  state.measureDistance = 0
+  resetMeasureData()
 }
 
-export function setMeasurePoint(x: number, y: number): void {
+export function undoMeasurePoint(): void {
   if (!state.measure.active) return
-  if (!state.measure.a || state.measure.b) {
-    state.measure.a = { x, y }
-    state.measure.b = null
-    state.measureDistance = 0
+  if (state.measure.mode === 'area') {
+    state.measure.points.pop()
+    const { area, perimeter } = polygonAreaPerimeter(state.measure.points)
+    state.measureArea = area
+    state.measurePerimeter = perimeter
     return
   }
-  state.measure.b = { x, y }
-  state.measureDistance = Math.hypot(x - state.measure.a.x, y - state.measure.a.y)
+  if (state.measure.b) {
+    state.measure.b = null
+    state.measureDistance = 0
+    state.measureHorizontal = 0
+    state.measureDz = 0
+  } else {
+    state.measure.a = null
+  }
+}
+
+export function setMeasurePoint(x: number, y: number, z = 0): void {
+  if (!state.measure.active) return
+  const p: MeasurePoint = { x, y, z }
+  if (state.measure.mode === 'area') {
+    if (state.measure.points.length >= 32) return
+    state.measure.points.push(p)
+    const { area, perimeter } = polygonAreaPerimeter(state.measure.points)
+    state.measureArea = area
+    state.measurePerimeter = perimeter
+    return
+  }
+  if (!state.measure.a || state.measure.b) {
+    state.measure.a = p
+    state.measure.b = null
+    state.measureDistance = 0
+    state.measureHorizontal = 0
+    state.measureDz = 0
+    return
+  }
+  state.measure.b = p
+  const dx = x - state.measure.a.x
+  const dy = y - state.measure.a.y
+  const dz = z - state.measure.a.z
+  state.measureDistance = Math.hypot(dx, dy, dz)
+  state.measureHorizontal = Math.hypot(dx, dy)
+  state.measureDz = dz
 }
 
 export function selectRawTopic(topic: string): void {

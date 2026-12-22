@@ -9,7 +9,7 @@
 
     <div v-if="open" class="pop">
       <div class="pop-head">
-        <span>rosbridge</span>
+        <span>设备连接总览</span>
         <button class="close" @click="open = false">×</button>
       </div>
 
@@ -38,22 +38,47 @@
       </div>
 
       <div class="saved-head">
+        <span>当前设备</span>
+        <span class="cur-state" :class="state.status === 'open' ? 'ok' : 'bad'">{{ statusText }}</span>
+      </div>
+      <div class="dev-card current">
+        <div class="dev-meta">
+          <span>设备 {{ currentMeta.deviceId || '—' }}</span>
+          <span>bridge {{ currentMeta.bridgeVersion ? 'v' + currentMeta.bridgeVersion : '—' }}</span>
+          <span>地图 {{ currentMeta.mapName || '—' }}</span>
+          <span>电量 {{ fmtPct(currentMeta.battery) }}</span>
+          <span>磁盘 {{ fmtPct(currentMeta.disk) }}</span>
+        </div>
+      </div>
+
+      <div class="saved-head">
         <span>已保存设备</span>
         <button class="save-btn" title="保存当前地址（token 只存本机浏览器）" @click="saveCurrent">
           保存当前
         </button>
       </div>
-      <div v-if="savedConnections.length" class="presets saved-list">
-        <div v-for="(c, i) in savedConnections" :key="c.url" class="saved-row">
-          <button
-            class="preset grow"
-            :class="{ active: state.url === c.url }"
-            :title="c.url"
-            @click="usePreset(c.url)"
-          >
-            {{ c.name }}
-          </button>
-          <button class="saved-del" title="删除" @click="removeSaved(i)">×</button>
+      <div v-if="enrichedSaved.length" class="device-cards">
+        <div
+          v-for="c in enrichedSaved"
+          :key="c.url"
+          class="dev-card"
+          :class="{ active: c.active, online: c.meta?.online }"
+        >
+          <div class="dev-top">
+            <button class="dev-name-btn" :title="c.url" @click="usePreset(c.url)">{{ c.name }}</button>
+            <span class="dev-status" :class="c.active ? (state.status === 'open' ? 'ok' : 'bad') : c.meta?.online ? 'ok' : c.meta ? 'bad' : ''">
+              {{ savedStatus(c) }}
+            </span>
+            <button class="saved-del" title="删除" @click="removeSaved(c.index)">×</button>
+          </div>
+          <div v-if="c.meta" class="dev-meta">
+            <span>设备 {{ c.meta.deviceId || '—' }}</span>
+            <span>bridge {{ c.meta.bridgeVersion ? 'v' + c.meta.bridgeVersion : '—' }}</span>
+            <span>地图 {{ c.meta.mapName || '—' }}</span>
+            <span>电量 {{ fmtPct(c.meta.battery) }}</span>
+            <span>磁盘 {{ fmtPct(c.meta.disk) }}</span>
+          </div>
+          <div v-else class="dev-meta dim">切换连接后读取设备状态</div>
         </div>
       </div>
 
@@ -83,7 +108,81 @@ const root = ref<HTMLDivElement | null>(null)
 const open = ref(false)
 const urlInput = ref(state.url)
 const SAVED_KEY = 'hmi.connections.v1'
+const META_KEY = 'hmi.connectionMeta.v1'
+interface SavedMeta {
+  deviceId: string
+  bridgeVersion: string
+  mapName: string
+  battery: number | null
+  disk: number | null
+  online: boolean
+  lastSeen: number
+}
 const savedConnections = ref<Array<{ name: string; url: string }>>([])
+const metaMap = ref<Record<string, SavedMeta>>({})
+
+function loadMeta(): void {
+  try {
+    const raw = localStorage.getItem(META_KEY)
+    const parsed = raw ? JSON.parse(raw) : {}
+    if (parsed && typeof parsed === 'object') metaMap.value = parsed
+  } catch {
+    /* ignore */
+  }
+}
+function persistMeta(): void {
+  try {
+    localStorage.setItem(META_KEY, JSON.stringify(metaMap.value))
+  } catch {
+    /* ignore */
+  }
+}
+
+const currentMeta = computed<SavedMeta>(() => {
+  const prop = (state.robotShadow?.property || {}) as Record<string, any>
+  const numOrNull = (v: unknown): number | null => {
+    const n = Number(v)
+    return Number.isFinite(n) && v !== null && v !== '' ? n : null
+  }
+  return {
+    deviceId: String(state.robotShadow?.device_id || ''),
+    bridgeVersion: state.bridgeVersion || '',
+    mapName: state.slam.map_name || String(state.robotShadow?.map_name || ''),
+    battery: numOrNull(prop.bms_soc),
+    disk: numOrNull(prop.disk_space_used_percent),
+    online: state.status === 'open' && state.robotShadow?.online !== false,
+    lastSeen: state.shadowTime || Date.now(),
+  }
+})
+
+watch(
+  currentMeta,
+  (meta) => {
+    if (!meta.deviceId && !meta.bridgeVersion) return
+    metaMap.value[state.url] = { ...meta, online: state.status === 'open' && meta.online }
+    persistMeta()
+  },
+  { deep: true },
+)
+
+const enrichedSaved = computed(() =>
+  savedConnections.value.map((c, index) => ({
+    ...c,
+    index,
+    active: c.url === state.url,
+    meta: c.url === state.url ? currentMeta.value : metaMap.value[c.url] || null,
+  })),
+)
+
+function fmtPct(value: number | null): string {
+  return value == null ? '—' : `${value.toFixed(0)}%`
+}
+
+function savedStatus(c: { active: boolean; meta: SavedMeta | null }): string {
+  if (c.active) return state.status === 'open' ? '在线' : statusText.value
+  if (!c.meta) return '未连接'
+  return c.meta.online ? '上次在线' : '上次离线'
+}
 
 function loadSaved(): void {
   try {
@@ -191,6 +290,7 @@ function onKey(event: KeyboardEvent): void {
 
 onMounted(() => {
   loadSaved()
+  loadMeta()
   document.addEventListener('pointerdown', onDocClick)
   window.addEventListener('keydown', onKey)
 })
@@ -322,6 +422,83 @@ onBeforeUnmount(() => {
   margin-top: 8px;
   font-size: 9.5px;
   color: var(--dim);
+}
+.cur-state.ok {
+  color: #6ee7b7;
+}
+.cur-state.bad {
+  color: #fca5a5;
+}
+.device-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 5px;
+  max-height: 230px;
+  overflow: auto;
+}
+.dev-card {
+  padding: 5px 7px;
+  border: 1px solid #1d2d3d;
+  border-radius: 5px;
+  background: #0b141d;
+}
+.dev-card.current {
+  margin-top: 5px;
+  border-color: rgba(56, 189, 248, 0.25);
+  background: rgba(13, 24, 34, 0.7);
+}
+.dev-card.active {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(56, 189, 248, 0.08);
+}
+.dev-card.online:not(.active) {
+  border-color: rgba(52, 211, 153, 0.25);
+}
+.dev-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.dev-name-btn {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #c3d4e3;
+  font-size: 10.5px;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.dev-name-btn:hover {
+  color: #7dd3fc;
+}
+.dev-status {
+  flex: none;
+  font-size: 9px;
+  color: #6b7f93;
+}
+.dev-status.ok {
+  color: #6ee7b7;
+}
+.dev-status.bad {
+  color: #fca5a5;
+}
+.dev-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  margin-top: 3px;
+  color: #7e91a4;
+  font-size: 9px;
+  line-height: 1.4;
+}
+.dev-meta.dim {
+  color: #4f6375;
 }
 .save-btn {
   border: 0;

@@ -124,8 +124,33 @@
           rpy {{ deg(mapPose.rpy[0]) }}° {{ deg(mapPose.rpy[1]) }}° {{ deg(mapPose.rpy[2]) }}°
         </span>
       </div>
+      <div v-if="tfTreeRows.length" class="tf-tree-box">
+        <div class="tf-tree-head">TF 树（点击节点高亮对应边）</div>
+        <div class="tf-tree">
+          <div
+            v-for="row in tfTreeRows"
+            :key="row.key"
+            class="tf-tree-row"
+            :class="{ selected: selectedFrame === row.node, leaf: !row.hasChildren }"
+            :style="{ paddingLeft: `${row.depth * 14 + 2}px` }"
+            @click="selectedFrame = row.node"
+          >
+            <span class="tf-branch">{{ row.depth ? '└' : '●' }}</span>
+            <span class="tf-node">{{ row.node }}</span>
+            <span v-if="row.edge" class="tf-tag" :class="{ stat: row.edge.is_static }">
+              {{ row.edge.is_static ? 'static' : 'dynamic' }}
+            </span>
+            <span v-if="row.edge" class="tf-age">{{ stampText(row.edge.stamp) }}</span>
+          </div>
+        </div>
+      </div>
       <div class="tf-list">
-        <div v-for="e in state.tfEdges" :key="`${e.parent}>${e.child}`" class="tf-row">
+        <div
+          v-for="e in state.tfEdges"
+          :key="`${e.parent}>${e.child}`"
+          class="tf-row"
+          :class="{ selected: selectedFrame === e.child || selectedFrame === e.parent }"
+        >
           <div class="tf-head">
             <span class="tf-child">{{ e.child }}</span>
             <span class="dim">←</span>
@@ -147,7 +172,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   pushLog,
   refreshTopics as refreshRosTopics,
@@ -163,6 +188,51 @@ const tab = ref<'topics' | 'message' | 'tf'>('topics')
 const search = ref('')
 const messageTopic = ref(state.rawTopic || '/slam/info')
 const liveOnly = ref(false)
+const selectedFrame = ref('')
+
+interface TfTreeRow {
+  key: string
+  node: string
+  depth: number
+  edge: (typeof state.tfEdges)[number] | null
+  hasChildren: boolean
+}
+
+const tfTreeRows = computed<TfTreeRow[]>(() => {
+  void state.tfVersion
+  const edges = state.tfEdges
+  if (!edges.length) return []
+  const nodes = new Set<string>()
+  const childSet = new Set<string>()
+  const children = new Map<string, Array<(typeof state.tfEdges)[number]>>()
+  for (const e of edges) {
+    nodes.add(e.parent)
+    nodes.add(e.child)
+    childSet.add(e.child)
+    const list = children.get(e.parent) ?? []
+    list.push(e)
+    children.set(e.parent, list)
+  }
+  const roots = [...nodes].filter((n) => !childSet.has(n)).sort((a, b) => a.localeCompare(b))
+  if (!roots.length) roots.push(...[...nodes].sort((a, b) => a.localeCompare(b)))
+  const rows: TfTreeRow[] = []
+  const seen = new Set<string>()
+  const walk = (node: string, depth: number, edge: (typeof state.tfEdges)[number] | null, path: Set<string>) => {
+    if (seen.has(node) || path.has(node)) return
+    seen.add(node)
+    const kids = (children.get(node) ?? []).slice().sort((a, b) => a.child.localeCompare(b.child))
+    rows.push({ key: `${edge?.parent ?? 'root'}>${node}`, node, depth, edge, hasChildren: kids.length > 0 })
+    const nextPath = new Set(path)
+    nextPath.add(node)
+    for (const k of kids) walk(k.child, depth + 1, k, nextPath)
+  }
+  for (const r of roots) walk(r, 0, null, new Set())
+  // 处理环形/断链里未遍历到的边
+  for (const e of edges) {
+    if (!seen.has(e.child)) walk(e.child, 0, e, new Set())
+  }
+  return rows
+})
 
 interface TopicRow {
   name: string
@@ -326,6 +396,11 @@ function inspect(topic: string): void {
   subscribe(topic)
 }
 
+function onInspectTopic(e: Event): void {
+  const topic = (e as CustomEvent<string>).detail
+  if (typeof topic === 'string' && topic) subscribe(topic)
+}
+
 async function refreshTopics(): Promise<void> {
   await refreshRosTopics()
 }
@@ -346,7 +421,11 @@ watch(
   },
 )
 
-onBeforeUnmount(() => tempUnsub?.())
+onMounted(() => window.addEventListener('hmi:inspect-topic', onInspectTopic))
+onBeforeUnmount(() => {
+  tempUnsub?.()
+  window.removeEventListener('hmi:inspect-topic', onInspectTopic)
+})
 </script>
 
 <style scoped>
@@ -685,6 +764,49 @@ onBeforeUnmount(() => tempUnsub?.())
   padding: 5px 0;
   border-bottom: 1px solid rgba(30, 42, 56, 0.5);
 }
+.tf-tree-box {
+  flex: none;
+  max-height: 190px;
+  overflow: auto;
+  padding: 5px 6px;
+  border: 1px solid rgba(30, 42, 56, 0.75);
+  border-radius: 5px;
+  background: #0a121a;
+}
+.tf-tree-head {
+  color: var(--dim);
+  font-size: 9px;
+  margin-bottom: 3px;
+}
+.tf-tree-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 3px;
+  border-radius: 3px;
+  font-size: 10px;
+  color: #b9cedf;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.tf-tree-row:hover {
+  background: rgba(56, 189, 248, 0.08);
+}
+.tf-tree-row.selected {
+  background: rgba(56, 189, 248, 0.16);
+  color: #e2f3ff;
+}
+.tf-branch {
+  color: #4f6b82;
+  flex: none;
+}
+.tf-node {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tf-tree-row .tf-tag {
+  margin-left: auto;
+}
 .tf-list {
   flex: 1;
   min-height: 0;
@@ -692,6 +814,10 @@ onBeforeUnmount(() => tempUnsub?.())
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+.tf-row.selected {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(56, 189, 248, 0.08);
 }
 .tf-row {
   flex: none;

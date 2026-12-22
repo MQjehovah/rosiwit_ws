@@ -6,6 +6,7 @@
 
       <div class="spacer" />
 
+      <button class="panel-btn" @click="openPalette" title="命令面板 (Ctrl+K)">命令 Ctrl+K</button>
       <button class="panel-btn" :class="{ on: showLeft }" @click="showLeft = !showLeft" title="显示/隐藏左栏">
         左栏
       </button>
@@ -56,18 +57,68 @@
       />
       <aside v-show="showRight" class="right" :style="{ gridColumn: 5 }"><InspectorPanel /></aside>
     </div>
+
+    <div v-if="paletteOpen" class="cmdk-overlay" @click.self="closePalette">
+      <div class="cmdk" role="dialog" aria-label="命令面板">
+        <div class="cmdk-input-row">
+          <span class="cmdk-prompt">⌘</span>
+          <input
+            ref="paletteInput"
+            v-model="paletteQuery"
+            class="cmdk-input"
+            placeholder="搜索动作、插件、话题…"
+            spellcheck="false"
+            @keydown="onPaletteKeydown"
+          />
+        </div>
+        <div class="cmdk-list">
+          <button
+            v-for="(item, i) in paletteItems"
+            :key="item.id"
+            class="cmdk-item"
+            :class="{ active: i === paletteSelected }"
+            @mousemove="paletteSelected = i"
+            @click="runPaletteItem(item)"
+          >
+            <span class="cmdk-group">{{ item.group }}</span>
+            <span class="cmdk-label">{{ item.label }}</span>
+            <span class="cmdk-hint">{{ item.hint || '' }}</span>
+          </button>
+          <div v-if="!paletteItems.length" class="cmdk-empty">没有匹配项</div>
+        </div>
+        <div class="cmdk-foot">
+          <span>↑↓ 选择</span>
+          <span>Enter 执行</span>
+          <span>Esc 关闭</span>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ConnectionPill from './components/ConnectionPill.vue'
 import ControlPanel from './components/ControlPanel.vue'
 import InspectorPanel from './components/InspectorPanel.vue'
 import LogPanel from './components/LogPanel.vue'
 import PluginOverlay from './components/PluginOverlay.vue'
 import SceneView from './three/SceneView.vue'
-import { dockPluginToCanvas, initHmi } from './ros/app'
+import {
+  dockPluginToCanvas,
+  initHmi,
+  refreshMaps,
+  refreshTopics,
+  selectRawTopic,
+  setLayer,
+  setPluginEnabled,
+  state,
+  toggleMeasure,
+  undockPlugin,
+  viewFit,
+  viewShot,
+  viewTop,
+} from './ros/app'
 
 const LAYOUT_KEY = 'hmi.layout.panels.v1'
 const SPLITTER = 5
@@ -183,14 +234,155 @@ function onDropPlugin(e: DragEvent): void {
   dockPluginToCanvas(id, e.clientX - rect.left - 20, e.clientY - rect.top - 16)
 }
 
+// ---------------------------------------------------------------- command palette
+
+interface PaletteItem {
+  id: string
+  group: string
+  label: string
+  hint?: string
+  run: () => void
+}
+
+const paletteOpen = ref(false)
+const paletteQuery = ref('')
+const paletteSelected = ref(0)
+const paletteInput = ref<HTMLInputElement | null>(null)
+
+const allPaletteItems = computed<PaletteItem[]>(() => {
+  const items: PaletteItem[] = []
+  let seq = 0
+  const add = (group: string, label: string, hint: string, run: () => void) => {
+    items.push({ id: `${group}-${label}-${seq++}`, group, label, hint, run })
+  }
+  add('界面', showLeft.value ? '隐藏左栏' : '显示左栏', '', () => (showLeft.value = !showLeft.value))
+  add('界面', showRight.value ? '隐藏右栏' : '显示右栏', '', () => (showRight.value = !showRight.value))
+  add('视图', '3D 顶视', 'T', () => viewTop())
+  add('视图', '适配内容', 'F', () => viewFit())
+  add('视图', state.view.follow ? '关闭跟随机器人' : '跟随机器人', '', () => {
+    state.view.follow = !state.view.follow
+  })
+  add('视图', '测距', 'M', () => toggleMeasure())
+  add('视图', '截图', '', () => viewShot())
+  add('图层', `${state.layers.tf ? '关闭' : '开启'} TF 图层`, '', () => setLayer('tf', !state.layers.tf))
+  add('图层', `${state.layers.logs ? '关闭' : '开启'} 日志订阅`, '', () => setLayer('logs', !state.layers.logs))
+  add('图层', `${state.layers.trail ? '关闭' : '开启'} 轨迹`, '', () => setLayer('trail', !state.layers.trail))
+  add('工具', '刷新话题列表', '', () => void refreshTopics())
+  add('工具', '刷新地图列表', '', () => void refreshMaps())
+  add('工具', '打开服务调用台', '左栏工具页', () => {
+    showLeft.value = true
+    window.dispatchEvent(new CustomEvent('hmi:control-tab', { detail: 'tools' }))
+  })
+  add('工具', '清空日志', '', () => {
+    state.logs = []
+  })
+  for (const p of state.plugins) {
+    if (p.kind !== 'resources') {
+      add(
+        '插件',
+        `${p.enabled ? '停订' : '订阅'} ${p.title}`,
+        p.topic,
+        () => setPluginEnabled(p.id, !p.enabled),
+      )
+    }
+    add(
+      '插件',
+      `${p.dock === 'canvas' ? '收回左栏' : '投到画布'} ${p.title}`,
+      p.topic,
+      () => {
+        if (p.dock === 'canvas') undockPlugin(p.id)
+        else dockPluginToCanvas(p.id)
+      },
+    )
+  }
+  for (const name of state.topicNames) {
+    add('话题', `检查话题 ${name}`, state.topicTypes[name] || '', () => {
+      showRight.value = true
+      selectRawTopic(name)
+      window.dispatchEvent(new CustomEvent('hmi:inspect-topic', { detail: name }))
+    })
+  }
+  return items
+})
+
+const paletteItems = computed<PaletteItem[]>(() => {
+  const q = paletteQuery.value.trim().toLowerCase()
+  const tokens = q.split(/\s+/).filter(Boolean)
+  const source = q
+    ? allPaletteItems.value
+    : allPaletteItems.value.filter((item) => item.group !== '话题')
+  const filtered = tokens.length
+    ? source.filter((item) =>
+        tokens.every((t) => `${item.group} ${item.label} ${item.hint || ''}`.toLowerCase().includes(t)),
+      )
+    : source
+  return filtered.slice(0, 120)
+})
+
+watch(paletteQuery, () => {
+  paletteSelected.value = 0
+})
+
+function openPalette(): void {
+  paletteOpen.value = true
+  paletteQuery.value = ''
+  paletteSelected.value = 0
+  void nextTick(() => paletteInput.value?.focus())
+}
+
+function closePalette(): void {
+  paletteOpen.value = false
+}
+
+function runPaletteItem(item?: PaletteItem): void {
+  const target = item || paletteItems.value[paletteSelected.value]
+  if (!target) return
+  closePalette()
+  target.run()
+}
+
+function onPaletteKeydown(e: KeyboardEvent): void {
+  if (e.key === 'ArrowDown') {
+    e.preventDefault()
+    paletteSelected.value = Math.min(Math.max(0, paletteItems.value.length - 1), paletteSelected.value + 1)
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault()
+    paletteSelected.value = Math.max(0, paletteSelected.value - 1)
+  } else if (e.key === 'Enter') {
+    e.preventDefault()
+    runPaletteItem()
+  } else if (e.key === 'Escape') {
+    e.preventDefault()
+    closePalette()
+  }
+}
+
+function onWindowKeyDown(e: KeyboardEvent): void {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault()
+    e.stopPropagation()
+    if (paletteOpen.value) closePalette()
+    else openPalette()
+    return
+  }
+  if (!paletteOpen.value) return
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    e.stopPropagation()
+    closePalette()
+  }
+}
+
 onMounted(() => {
   loadLayout()
   window.addEventListener('resize', onWindowResize)
+  window.addEventListener('keydown', onWindowKeyDown, true)
   initHmi()
 })
 onBeforeUnmount(() => {
   stopResize()
   window.removeEventListener('resize', onWindowResize)
+  window.removeEventListener('keydown', onWindowKeyDown, true)
 })
 </script>
 
@@ -303,5 +495,112 @@ onBeforeUnmount(() => {
   min-width: 0;
   min-height: 0;
   overflow: hidden;
+}
+
+.cmdk-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding-top: 11vh;
+  background: rgba(2, 6, 10, 0.52);
+  backdrop-filter: blur(2px);
+}
+.cmdk {
+  width: min(620px, calc(100vw - 32px));
+  max-height: 70vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid #294055;
+  border-radius: 10px;
+  background: #0c141d;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.65);
+}
+.cmdk-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
+}
+.cmdk-prompt {
+  color: var(--accent);
+  font-size: 14px;
+}
+.cmdk-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: #e2f0fb;
+  font-size: 14px;
+}
+.cmdk-input::placeholder {
+  color: #54687a;
+}
+.cmdk-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.cmdk-item {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+  width: 100%;
+  padding: 7px 8px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: #b9cedf;
+  text-align: left;
+  cursor: pointer;
+}
+.cmdk-item.active {
+  border-color: rgba(56, 189, 248, 0.35);
+  background: rgba(56, 189, 248, 0.12);
+  color: #e2f3ff;
+}
+.cmdk-group {
+  color: #5f7a92;
+  font-size: 9.5px;
+}
+.cmdk-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.cmdk-hint {
+  max-width: 210px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #60788e;
+  font-size: 9.5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.cmdk-empty {
+  padding: 22px 12px;
+  text-align: center;
+  color: var(--dim);
+  font-size: 11px;
+}
+.cmdk-foot {
+  display: flex;
+  gap: 14px;
+  padding: 7px 12px;
+  border-top: 1px solid var(--line);
+  color: #54687a;
+  font-size: 9.5px;
 }
 </style>
