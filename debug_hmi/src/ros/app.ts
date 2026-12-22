@@ -443,8 +443,11 @@ function applyTopicCache(d: DisplayItem): void {
 function subscribeDisplay(d: DisplayItem): void {
   if (d.source !== 'topic') return
   if (!d.topic.startsWith('/') || d.renderer === 'status') return
+  // 页面不可见时降到最多 1Hz，恢复可见后再还原；手动模式(0Hz)保持不变
+  const hidden = typeof document !== 'undefined' && document.hidden
+  const rate = hidden && d.rate > 0 ? Math.min(d.rate, 1) : d.rate
   bridge.setSubscription(d.topic, {
-    rate: d.rate,
+    rate,
     voxel: d.voxel,
     max: d.max,
   })
@@ -1318,6 +1321,13 @@ export function initHmi(): void {
 
   window.setInterval(statsTick, 500)
   window.addEventListener('beforeunload', () => ros.disconnect())
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      for (const d of state.displays) {
+        if (d.enabled && d.source === 'topic') subscribeDisplay(d)
+      }
+    })
+  }
   connect(state.url)
 }
 

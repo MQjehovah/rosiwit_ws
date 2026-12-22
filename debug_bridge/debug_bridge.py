@@ -1883,7 +1883,14 @@ CLIENTS_LOCK = threading.Lock()
 LOOP = None
 SOURCE = None
 STOP = threading.Event()
+PUB_COND = threading.Condition()
 CAPTURE_LOCKS = {}
+
+
+def wake_publisher():
+    """订阅/退订/控制指令/退出时唤醒发布线程，避免固定 50ms 轮询。"""
+    with PUB_COND:
+        PUB_COND.notify_all()
 
 
 def stream_available(stream):
@@ -2017,6 +2024,7 @@ class BridgeWS(websocket.WebSocketHandler):
             CLIENTS.append(self.client)
         self.client.send(encode_hello(hello_streams()))
         self.client.send(encode_status("bridge", True, "connected"))
+        wake_publisher()
 
     def on_message(self, message):
         if isinstance(message, TEXT_TYPE):
@@ -2128,6 +2136,7 @@ class BridgeWS(websocket.WebSocketHandler):
                 self.client.send(encode_error("unknown action %s" % action))
         except Exception as e:
             self.client.send(encode_error("%s" % e))
+        wake_publisher()
 
     def _request(self, client, stream, voxel, max_points, refresh):
         if stream == "grid":
@@ -2273,6 +2282,7 @@ class BridgeWS(websocket.WebSocketHandler):
                 SOURCE.release_topic(topic)
             except Exception as e:
                 log("release %s: %s" % (topic, e))
+        wake_publisher()
 
 
 def publisher_loop():
@@ -2294,13 +2304,14 @@ def publisher_loop():
                 interval = 1.0 / sub["rate"]
                 if t0 - sub["last"] < interval:
                     continue
+                # 无论本帧有没有新数据都推进节拍，否则无新数据时会退化成忙循环
+                sub["last"] = t0
                 try:
                     frames = frames_for_stream(stream, sub, client)
                 except Exception as e:
                     log("encode %s: %s" % (stream, e))
                     continue
                 if frames:
-                    sub["last"] = t0
                     target = stream if stream.startswith("/") else (STREAM_TOPICS.get(stream) or [stream])[0]
                     for f in frames:
                         if stream == STREAM_LOGS:
@@ -2336,7 +2347,27 @@ def publisher_loop():
                         )
                     )
                 client.last_stats = t0
-        STOP.wait(0.05)
+
+        # 事件驱动等待：睡到下一个订阅到期/统计节拍/控制看门狗，订阅变更会 wake_publisher
+        tnow = now()
+        delay = 0.5
+        with CLIENTS_LOCK:
+            next_clients = list(CLIENTS)
+        for c in next_clients:
+            if c.closed:
+                continue
+            for sub in c.subs.values():
+                rate = sub.get("rate", 0.0)
+                if rate <= 0:
+                    continue
+                due = sub.get("last", 0.0) + 1.0 / rate
+                delay = min(delay, max(0.0, due - tnow))
+            if c.twist_active:
+                delay = min(delay, max(0.0, c.last_twist + 0.5 - tnow))
+            delay = min(delay, max(0.0, c.last_stats + 0.5 - tnow))
+        with PUB_COND:
+            if not STOP.is_set():
+                PUB_COND.wait(max(0.002, delay))
 
 
 def main(argv=None):
@@ -2374,6 +2405,7 @@ def main(argv=None):
 
     def _stop(signum, frame):
         STOP.set()
+        wake_publisher()
         LOOP.add_callback(LOOP.stop)
 
     signal.signal(signal.SIGINT, _stop)
