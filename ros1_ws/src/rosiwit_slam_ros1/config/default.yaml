@@ -834,6 +834,7 @@ localization:
   # 沿轴搜索在后台 worker (Step 3), 不在跟踪线程。
   corridor:
     enabled: true
+    use_2d_assist: true      # 长走廊独立开关: false = 走廊退化态不接入 2D(AMCL/NDT) 绝对观测
     ratio_enter: 0.06        # trans_ratio (λmin/λmax, 平移块) 低于此判退化
     suspect_frames: 10       # 连续退化帧数 -> Suspect
     enter_travel_m: 2.0      # 退化期间沿弱轴累计位移 (m) -> Corridor
@@ -1080,6 +1081,14 @@ localization:
     # 不再单帧硬重锚跳变; <=0 关闭限幅.
     trusted_max_step: 0.35        # m / 帧
     trusted_max_yaw_deg: 2.0      # deg / 帧
+    # ---- 长走廊弱轴 2D 绝对观测: 多帧一致性 + 按协方差注入 (2026-12-22) ----
+    # 多帧一致确认保留; 确认后按 2D 协方差注入 ESKF (无 reset_trans 硬拒绝/固定步长限幅),
+    # 新息过大按 Cauchy 平滑放大 R, 增益由 P/(P+R_eff) 自然决定. 独立开关见
+    # localization.corridor.use_2d_assist.
+    corridor_weak_confirm_frames: 2   # 同方向/一致修正连续帧数
+    corridor_weak_timeout_s: 2.5      # 超过该间隔重新计数
+    corridor_weak_consistency_m: 0.5  # 相邻两次原始沿轴修正差异上限 (m)
+    corridor_weak_robust_scale: 0.25  # Cauchy 新息尺度 (m); <=0 关闭方差放大
 
   # ---- 电梯 (elevator): 电梯期间的 2D 定位 (2026-12-05) ----
   # mode: none          = 关闭, 不做 2D 定位, 定位全程只靠 3D.

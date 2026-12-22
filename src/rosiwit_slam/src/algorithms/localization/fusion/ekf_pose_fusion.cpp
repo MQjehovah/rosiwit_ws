@@ -344,6 +344,7 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
     TransUpdateResult tres;
     bool use_dir = false;
     bool axis_hold = false;
+    bool hold_requested = false;
     if (dir_mode) {
         // ---- 退化/走廊: 沿轴不修 (2026-12-03, degeneracy-aware) ----
         // 走廊态 (corridor monitor) 或平移退化帧里, 匹配协方差最弱的特征方向 (投到水平面)
@@ -362,7 +363,7 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
                 if (vw.norm() > 1e-6) weak_dir = vw.normalized();
             }
         }
-        const bool hold_requested =
+        hold_requested =
             m_axis_hold ||
             (m_cfg.degenerate_trans_ratio > 0.0 && res.trans_ratio >= 0.0 &&
              res.trans_ratio < m_cfg.degenerate_trans_ratio);
@@ -529,8 +530,14 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
     // 且单帧位移换算出的速度不能超过既有里程计物理上限 max_odom_speed ——
     // 匹配错解单帧跳 6.8m (0.1s -> 68m/s) 曾从这里灌进 m_v, predict 按它外推数米
     // (14004361 2026-12-17 18:07:36 走廊回撤 5.5m 后丢定位)。
-    if (m_cfg.match_vel_r > 0.0 && res.trans_ratio >= m_cfg.match_vel_min_ratio &&
-        !m_axis_hold) {
+    // 2026-12-22: 退化/走廊 hold 期间必须断开匹配速度观测 (原来只看 match_vel_min_ratio 与
+    // m_axis_hold; 现在同时看当前帧的 hold_requested/degenerate 比例, 并清掉速度差分链,
+    // 防止跨走廊段的滑移位移在出走廊后灌进 m_v 造成回撤).
+    const double vel_ratio_min = std::max(m_cfg.match_vel_min_ratio,
+                                          m_cfg.degenerate_trans_ratio);
+    const bool vel_allowed = !m_axis_hold && !hold_requested &&
+                             (res.trans_ratio < 0.0 || res.trans_ratio >= vel_ratio_min);
+    if (m_cfg.match_vel_r > 0.0 && vel_allowed) {
         if (m_lv_have_prev && !in_place && pose.time > m_lv_prev_pose.time &&
             pose.time - m_lv_prev_pose.time < 1.0) {
             const double dtv = pose.time - m_lv_prev_pose.time;
@@ -555,6 +562,9 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
         }
         m_lv_have_prev = true;
         m_lv_prev_pose = pose;
+    } else {
+        // 退化/走廊保持/原地旋转期间断开速度差分链, 恢复后从干净的一帧重新起算.
+        m_lv_have_prev = false;
     }
     m_last_match_time = pose.time;
     // ---- 打滑门控锚点 (只有被接受的匹配才更新) ----
