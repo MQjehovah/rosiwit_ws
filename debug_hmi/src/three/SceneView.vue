@@ -89,6 +89,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
+import { topViewPose } from './viewMath'
 import {
   bridge,
   clearMeasure,
@@ -951,9 +952,10 @@ function topView(): void {
   if (state.robot.source !== '-') center.set(state.robot.x, state.robot.y, 0)
   const size = box.isEmpty() ? new THREE.Vector3(30, 30, 1) : box.getSize(new THREE.Vector3())
   const span = Math.max(size.x, size.y, 20)
-  camera.up.set(0, 1, 0)
-  controls.target.copy(center)
-  camera.position.set(center.x + 0.01, center.y, center.z + span * 1.1)
+  const pose = topViewPose(center, span)
+  camera.up.set(pose.up[0], pose.up[1], pose.up[2])
+  controls.target.set(pose.target[0], pose.target[1], pose.target[2])
+  camera.position.set(pose.position[0], pose.position[1], pose.position[2])
   controls.update()
 }
 
