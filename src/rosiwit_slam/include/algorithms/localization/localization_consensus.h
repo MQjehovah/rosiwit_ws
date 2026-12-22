@@ -8,6 +8,7 @@
 //   原始总平移差会长期 >1.0m. 旧 consensus 拿总新息判"匹配与融合分歧"连续 30 帧 -> LOST.
 //   弱轴不可观测时应剔除弱轴分量, 只用可观测(垂直)方向的新息判分歧; 真实横向/航向错位仍会判丢.
 #pragma once
+#include <algorithm>
 #include <cmath>
 
 namespace rosiwit_slam {
@@ -79,6 +80,16 @@ inline double robustAbsCovScale(double innovation, double scale) {
     if (!(scale > 1e-6)) return 1.0;
     const double r = innovation / scale;
     return 1.0 + r * r;
+}
+
+/// 弱轴 2D 观测的协方差下限: mode1 走廊 hold 会让先验沿轴方差 P 持续增长,
+/// 单用 R_eff = R*Cauchy 仍可能让 K=P/(P+R_eff) 顶到 gain_trans=0.6, 一次注入就
+/// 跳 0.5~0.9m。按当前 P_along 反推所需 R 使沿轴单步增益不超过 gain_max,
+/// 仍是协方差注入 (没有硬拒绝/固定步长), 只是承认 2D 沿廊观测本身很粗。
+inline double weakAxisCovarianceFloor(double p_along, double gain_max) {
+    if (!(p_along > 0.0) || !(gain_max > 0.0)) return 0.0;
+    const double g = std::min(0.99, gain_max);
+    return (1.0 / g - 1.0) * p_along;
 }
 
 /// 长走廊弱轴 2D 观测多帧一致性确认 (不是步长限幅门控):

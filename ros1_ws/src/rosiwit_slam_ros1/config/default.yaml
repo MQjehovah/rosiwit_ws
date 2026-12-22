@@ -1089,6 +1089,7 @@ localization:
     corridor_weak_timeout_s: 2.5      # 超过该间隔重新计数
     corridor_weak_consistency_m: 0.5  # 相邻两次原始沿轴修正差异上限 (m)
     corridor_weak_robust_scale: 0.25  # Cauchy 新息尺度 (m); <=0 关闭方差放大
+    corridor_weak_gain_max: 0.10      # 弱轴 2D 注入单步最大增益 (按 P_along 反推协方差下限)
 
   # ---- 电梯 (elevator): 电梯期间的 2D 定位 (2026-12-05) ----
   # mode: none          = 关闭, 不做 2D 定位, 定位全程只靠 3D.

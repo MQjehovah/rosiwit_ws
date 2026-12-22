@@ -124,6 +124,18 @@ TEST(AbsoluteCorridorGate, Corridor2dAssistSwitch) {
               AbsoluteGateMode::kFull);
 }
 
+TEST(LocalizationConsensus, EvidenceGateUsesObservableComponentInCorridor) {
+    // 走廊 mode1: 3D 匹配与先验沿弱轴差 1.8m、横向只差 0.15m.
+    // 大修正证据门必须只看可观分量 (0.15 < 0.8), 不能判 ambiguous_no_evidence 触发 Escape.
+    const double wx = 1.0, wy = 0.0;
+    EXPECT_NEAR(consensusTranslationInnovation(-1.8, 0.15, wx, wy, true), 0.15, 1e-9);
+    // 非走廊/可观时保留完整 1.8m, 正常的大跳变仍能被拦下.
+    EXPECT_NEAR(consensusTranslationInnovation(-1.8, 0.15, wx, wy, false),
+                std::hypot(1.8, 0.15), 1e-9);
+    // 走廊里横向真的大漂移 (0.9m) 仍要触发证据检查.
+    EXPECT_NEAR(consensusTranslationInnovation(-1.8, 0.9, wx, wy, true), 0.9, 1e-9);
+}
+
 TEST(WeakAxisAbsConsistency, NeedsConsecutiveSameDirectionAndResets) {
     WeakAxisAbsConsistency c;
     WeakAxisAbsConsistencyConfig cfg;
@@ -146,6 +158,18 @@ TEST(WeakAxisAbsConsistency, NeedsConsecutiveSameDirectionAndResets) {
     // 横向分量不参与弱轴冲突判断
     EXPECT_TRUE(c.update(11.0, -2.0, 0.5, 1.0, 0.0, cfg, &streak, &along));
     EXPECT_NEAR(along, -2.0, 1e-9);
+}
+
+TEST(RobustAbsCov, CovarianceFloorLimitsWeakAxisGain) {
+    // 无论先验沿轴方差 P 多大, 注入增益 K=P/(P+R) 不超过 gain_max.
+    for (double p : {0.05, 0.2, 1.0, 5.0}) {
+        const double r = weakAxisCovarianceFloor(p, 0.10);
+        const double k = p / (p + r);
+        EXPECT_NEAR(k, 0.10, 1e-9);
+    }
+    EXPECT_DOUBLE_EQ(weakAxisCovarianceFloor(0.0, 0.10), 0.0);
+    EXPECT_DOUBLE_EQ(weakAxisCovarianceFloor(1.0, 0.0), 0.0);
+    EXPECT_DOUBLE_EQ(weakAxisCovarianceFloor(-1.0, 0.10), 0.0);
 }
 
 TEST(RobustAbsCov, CovarianceGrowsWithInnovationInsteadOfHardGate) {

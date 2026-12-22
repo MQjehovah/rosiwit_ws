@@ -62,6 +62,10 @@ public:
     /// (degeneracy-aware)。默认忽略。
     virtual void setAlongAxisHold(bool /*hold*/) {}
 
+    /// Escape 后连续强匹配渐进锚回: 指定帧数内跳过匹配 chi2 门控,
+    /// 让 ESKF 按单帧修正上限逐步收敛 (不直接 reset 瞬移)。默认忽略。
+    virtual void setChi2Bypass(int /*frames*/) {}
+
     /// 初始化/重定位后锚定 (清速度, 重置协方差)
     virtual void reset(const PoseStamped& pose) = 0;
 

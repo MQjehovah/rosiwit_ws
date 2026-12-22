@@ -453,6 +453,41 @@ TEST(EkfFusionPlanarCov, PlanarBlockCarriesCrossTermsInDiagonalCorridor) {
 
 // 出走廊后, 各向同性的绝对观测沿 (刚才不可观的) 弱轴的增益大于横向 —— P 如实记录了
 // "沿廊不确定". 对角近似在这里失效: 观测的基与 P 的轴不对齐时它给两个世界轴同样的增益.
+// Escape 后的强匹配渐进锚回: 跳过 chi2 门控, 但仍受 ESKF 单帧修正上限约束,
+// 不能一帧跳到匹配位姿 (实机 1.9m Escape 瞬移导致导航离路径点过远).
+TEST(EkfFusionDirectional, Chi2BypassConvergesGraduallyInsteadOfJumping) {
+    EkfPoseFusion f;
+    auto cfg = makeCfg(1);
+    cfg.gain_trans = 0.6;
+    cfg.chi2_gate = 1.0;
+    cfg.max_correction_trans = 0.15;
+    cfg.reject_in_place_trans = false;
+    f.configure(cfg);
+    f.reset(makePose(0, 0, 0, 0));
+    Eigen::Matrix<double, 6, 6> cov = Eigen::Matrix<double, 6, 6>::Identity();
+    cov.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity() * 1e-4;
+    cov.block<3, 3>(3, 3) = Eigen::Matrix3d::Identity() * 0.01;
+    MatchResult res;
+    res.converged = true;
+    res.trans_ratio = 1.0;
+    res.fitness = 0.95;
+    // 先验证正常情况下大新息被 chi2 拒收.
+    f.onMatch(makePose(1.0, 0.0, 0.0, 0.1), cov, res);
+    EXPECT_EQ(1, f.diag().rejected_chi2);
+    EXPECT_NEAR(f.predict(0.1).trans.x(), 0.0, 1e-9);
+    // Escape 放行后: 第一帧只走单帧限幅 0.15m, 不能瞬移 1m.
+    f.setChi2Bypass(3);
+    f.onMatch(makePose(1.0, 0.0, 0.0, 0.2), cov, res);
+    const PoseStamped p1 = f.predict(0.2);
+    EXPECT_GT(p1.trans.x(), 0.10);
+    EXPECT_LE(p1.trans.x(), 0.15 + 1e-6);
+    // 后续继续渐进接近 1m.
+    f.onMatch(makePose(1.0, 0.0, 0.0, 0.3), cov, res);
+    const PoseStamped p2 = f.predict(0.3);
+    EXPECT_GT(p2.trans.x(), p1.trans.x() + 0.05);
+    EXPECT_LT(p2.trans.x(), 0.5);
+}
+
 TEST(EkfFusionPlanarCov, AbsoluteGainIsLargerAlongTheUnobservedAxis) {
     Eigen::Vector3d weak, strong;
     // hold 期间横向匹配很准 (sigma 1cm): 10 帧后横向先验收敛到协方差下限; 沿廊一直没被观测.

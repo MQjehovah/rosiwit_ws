@@ -1,6 +1,7 @@
 // include/algorithms/localization/fusion/ekf_pose_fusion.h
 #pragma once
 #include <Eigen/Eigen>
+#include <algorithm>
 #include <deque>
 #include <string>
 #include "algorithms/localization/motion_prior/odom_vel_window.h"
@@ -27,6 +28,7 @@ public:
 
     // 走廊态: 为真时弱方向平移不修 (degeneracy-aware; 见 onMatch 的 axis_hold)。
     void setAlongAxisHold(bool hold) override { m_axis_hold = hold; }
+    void setChi2Bypass(int frames) override { m_chi2_bypass_frames = std::max(0, frames); }
 
     void reset(const PoseStamped& pose) override;
     void resetRelative() override;
@@ -156,6 +158,7 @@ private:
     double      m_last_trans_ratio = -1.0;                    // <0 = 还没有匹配
     // 走廊态: 由管道按 corridor monitor 置位; 为真时弱方向平移不修 (见 onMatch)。
     bool        m_axis_hold = false;
+    int         m_chi2_bypass_frames = 0;
 
     FusionDiag m_diag;
 };
