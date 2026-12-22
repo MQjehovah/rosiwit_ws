@@ -152,7 +152,7 @@ const fitness = computed(() => match.value?.fitness ?? null)
 const fitnessClass = computed(() => {
   const f = fitness.value
   if (f === null) return 'ghost'
-  if (f >= 0.8) return 'ok'
+  if (f >= 0.85) return 'ok'
   if (f >= 0.6) return 'warn'
   return 'bad'
 })
