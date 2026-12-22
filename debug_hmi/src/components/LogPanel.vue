@@ -1,5 +1,17 @@
 <template>
-  <section class="log-panel" :class="{ collapsed }">
+  <section
+    ref="panelEl"
+    class="log-panel"
+    :class="{ collapsed, resizing: !!drag }"
+    :style="{ height: collapsed ? '32px' : `${height}px` }"
+  >
+    <div
+      v-if="!collapsed"
+      class="log-resizer"
+      title="拖动调整日志高度，双击重置"
+      @pointerdown="startResize"
+      @dblclick="resetHeight"
+    />
     <div class="log-bar">
       <button class="toggle" type="button" @click="collapsed = !collapsed">
         {{ collapsed ? '▲ 日志' : '▼ 日志' }}
@@ -77,7 +89,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   clearMutedSources,
   muteSource,
@@ -86,10 +98,91 @@ import {
   unmuteSource,
 } from '../ros/app'
 
+const HEIGHT_KEY = 'hmi.layout.logHeight'
+const DEFAULT_HEIGHT = 190
+const MIN_HEIGHT = 90
+const MIN_SCENE_HEIGHT = 140
+
 const collapsed = ref(false)
 const moduleFilter = ref('all')
 const search = ref('')
 const useRegex = ref(false)
+const panelEl = ref<HTMLElement | null>(null)
+const height = ref(DEFAULT_HEIGHT)
+const drag = ref<{ startY: number; startH: number; maxH: number } | null>(null)
+
+function loadHeight(): void {
+  try {
+    const saved = Number(localStorage.getItem(HEIGHT_KEY))
+    if (Number.isFinite(saved) && saved >= MIN_HEIGHT) {
+      height.value = saved
+    }
+  } catch {
+    /* ignore */
+  }
+}
+loadHeight()
+
+function maxHeight(): number {
+  const parent = panelEl.value?.parentElement
+  const available = parent ? parent.getBoundingClientRect().height : window.innerHeight - 42
+  return Math.max(MIN_HEIGHT, Math.floor(available - MIN_SCENE_HEIGHT))
+}
+
+function saveHeight(): void {
+  try {
+    localStorage.setItem(HEIGHT_KEY, String(height.value))
+  } catch {
+    /* ignore */
+  }
+}
+
+function startResize(e: PointerEvent): void {
+  if (e.button !== 0) return
+  e.preventDefault()
+  drag.value = { startY: e.clientY, startH: height.value, maxH: maxHeight() }
+  document.body.style.cursor = 'ns-resize'
+  document.body.style.userSelect = 'none'
+  window.addEventListener('pointermove', onResizeMove)
+  window.addEventListener('pointerup', stopResize)
+  window.addEventListener('pointercancel', stopResize)
+}
+
+function onResizeMove(e: PointerEvent): void {
+  if (!drag.value) return
+  const next = drag.value.startH - (e.clientY - drag.value.startY)
+  height.value = Math.round(Math.max(MIN_HEIGHT, Math.min(drag.value.maxH, next)))
+}
+
+function stopResize(): void {
+  window.removeEventListener('pointermove', onResizeMove)
+  window.removeEventListener('pointerup', stopResize)
+  window.removeEventListener('pointercancel', stopResize)
+  if (!drag.value) return
+  drag.value = null
+  document.body.style.cursor = ''
+  document.body.style.userSelect = ''
+  saveHeight()
+}
+
+function resetHeight(): void {
+  height.value = Math.max(MIN_HEIGHT, Math.min(maxHeight(), DEFAULT_HEIGHT))
+  saveHeight()
+}
+
+function fitHeight(): void {
+  height.value = Math.round(Math.max(MIN_HEIGHT, Math.min(maxHeight(), height.value)))
+}
+
+onMounted(() => {
+  fitHeight()
+  window.addEventListener('resize', fitHeight)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', fitHeight)
+  stopResize()
+})
 
 const modules = computed(() =>
   Array.from(new Set(state.logs.map((l) => l.source).filter((x): x is string => !!x))).sort(),
@@ -158,6 +251,7 @@ function clock(time: number): string {
 
 <style scoped>
 .log-panel {
+  position: relative;
   flex: none;
   display: flex;
   flex-direction: column;
@@ -169,6 +263,31 @@ function clock(time: number): string {
 
 .log-panel.collapsed {
   height: 32px;
+}
+
+.log-resizer {
+  position: absolute;
+  top: -3px;
+  left: 0;
+  right: 0;
+  height: 7px;
+  cursor: ns-resize;
+  touch-action: none;
+  z-index: 6;
+}
+.log-resizer::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 3px;
+  height: 1px;
+  background: transparent;
+  transition: background 0.12s ease;
+}
+.log-resizer:hover::after,
+.log-panel.resizing .log-resizer::after {
+  background: var(--accent);
 }
 
 .log-bar {
