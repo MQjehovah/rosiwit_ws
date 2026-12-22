@@ -123,6 +123,10 @@ message TopicStat {
   uint32 bytes = 4;
   uint64 total_bytes = 5;
   float rate_hz = 6;
+  uint32 dropped = 7;
+  float encode_ms = 8;
+  uint32 queued_bytes = 9;
+  uint32 total_dropped = 10;
 }
 
 message RawMessage {
@@ -205,6 +209,8 @@ message ClientCommand {
     RAW_UNSUBSCRIBE = 7;
     PUBLISH_TWIST = 8;
     SET_NAV_GOAL = 9;       // RViz "2D Nav Goal" 远程版: x/y/yaw -> /move_base_simple/goal
+    GET_MAPS = 10;
+    SET_CACHE = 11;         // stream + keep_cache: 保留/释放该话题最后一条消息缓存
   }
   Action action = 1;
   string stream = 2;
@@ -223,6 +229,24 @@ message ClientCommand {
   bool manual = 15; // true: 只有 REQUEST 才发，不按 rate_hz 推送
   float linear_x = 16;
   float angular_z = 17;
+  bool keep_cache = 18;
+}
+
+message MapInfo {
+  int32 id = 1;
+  string name = 2;
+  string uuid = 3;
+  double origin_x = 4;
+  double origin_y = 5;
+  float resolution = 6;
+  string map_yaml = 7;
+  bool current = 8;
+}
+
+message MapList {
+  repeated MapInfo maps = 1;
+  string current_map = 2;
+  string error = 3;
 }
 
 message Envelope {
@@ -243,5 +267,6 @@ message Envelope {
     RawMessage raw = 14;
     ServiceResult service = 15;
     ImageFrame image = 16;
+    MapList maps = 17;
   }
 }

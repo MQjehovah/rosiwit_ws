@@ -3,6 +3,10 @@
     <div class="tabs">
       <button :class="{ active: tab === 'topics' }" @click="tab = 'topics'">话题</button>
       <button :class="{ active: tab === 'message' }" @click="tab = 'message'">消息</button>
+      <button :class="{ active: tab === 'tf' }" @click="tab = 'tf'">
+        TF
+        <span v-if="missingFrames.length" class="tab-badge">{{ missingFrames.length }}</span>
+      </button>
     </div>
 
     <!-- 话题 -->
@@ -37,7 +41,12 @@
             <td class="name">
               <span class="live-dot" :class="{ on: topic.hz > 0 }" />
               <span class="topic-name">{{ topic.name }}</span>
-              <span class="type">{{ topic.type || '—' }}</span>
+              <span class="type">
+                {{ topic.type || '—' }}
+                <template v-if="topic.encodeMs > 0"> · 编码 {{ topic.encodeMs.toFixed(1) }}ms</template>
+                <template v-if="topic.dropped > 0"> · 丢 {{ topic.dropped }}</template>
+                <template v-if="topic.queueBytes > 0"> · 队列 {{ (topic.queueBytes / 1024).toFixed(0) }}KB</template>
+              </span>
             </td>
             <td class="num">{{ topic.hz ? topic.hz.toFixed(1) : '—' }}</td>
             <td class="num">{{ ageText(topic.age) }}</td>
@@ -75,6 +84,44 @@
       </div>
       <pre class="raw">{{ state.rawText || '等待消息…' }}</pre>
     </div>
+
+    <!-- TF / 坐标系检查 -->
+    <div v-show="tab === 'tf'" class="tab-body">
+      <div class="row sub-row">
+        <span>TF 边 {{ state.tfEdges.length }} 条 · frame {{ state.frames.length }} 个</span>
+        <span class="count">v{{ state.tfVersion }}</span>
+      </div>
+      <div v-if="missingFrames.length" class="tf-warn">
+        缺少期望 frame：{{ missingFrames.join(', ') }}
+      </div>
+      <div v-if="mapPose" class="tf-pose">
+        <span>map→base：</span>
+        <span class="mono">
+          x {{ mapPose.x.toFixed(2) }} y {{ mapPose.y.toFixed(2) }} z {{ mapPose.z.toFixed(2) }}
+        </span>
+        <span class="mono">
+          rpy {{ deg(mapPose.rpy[0]) }}° {{ deg(mapPose.rpy[1]) }}° {{ deg(mapPose.rpy[2]) }}°
+        </span>
+      </div>
+      <div class="tf-list">
+        <div v-for="e in state.tfEdges" :key="`${e.parent}>${e.child}`" class="tf-row">
+          <div class="tf-head">
+            <span class="tf-child">{{ e.child }}</span>
+            <span class="dim">←</span>
+            <span class="tf-parent">{{ e.parent }}</span>
+            <span class="tf-tag" :class="{ stat: e.is_static }">{{ e.is_static ? 'static' : 'dynamic' }}</span>
+            <span class="tf-age">{{ stampText(e.stamp) }}</span>
+          </div>
+          <div class="tf-val mono">
+            xyz {{ e.t[0].toFixed(3) }} {{ e.t[1].toFixed(3) }} {{ e.t[2].toFixed(3) }}
+          </div>
+          <div class="tf-val mono">
+            rpy {{ deg(e.rpy[0]) }}° {{ deg(e.rpy[1]) }}° {{ deg(e.rpy[2]) }}°
+          </div>
+        </div>
+        <div v-if="!state.tfEdges.length" class="empty">等待 /tf …</div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -86,10 +133,12 @@ import {
   ros,
   selectRawTopic,
   state,
+  tfTree,
   topicType,
 } from '../ros/app'
+import { quatToRpy } from '../ros/tf'
 
-const tab = ref<'topics' | 'message'>('topics')
+const tab = ref<'topics' | 'message' | 'tf'>('topics')
 const search = ref('')
 const messageTopic = ref(state.rawTopic || '/slam/info')
 const liveOnly = ref(true)
@@ -101,6 +150,9 @@ interface TopicRow {
   size: number
   age: number
   subscribed: boolean
+  encodeMs: number
+  dropped: number
+  queueBytes: number
 }
 
 const allTopics = computed<TopicRow[]>(() => {
@@ -117,6 +169,9 @@ const allTopics = computed<TopicRow[]>(() => {
       size: stat?.size ?? 0,
       age: stat?.age ?? -1,
       subscribed: ros.isSubscribed(name),
+      encodeMs: stat?.encodeMs ?? 0,
+      dropped: stat?.dropped ?? 0,
+      queueBytes: stat?.queueBytes ?? 0,
     })
   }
   // 活跃话题排前面，其余按名字
@@ -137,10 +192,33 @@ const visibleTopics = computed<TopicRow[]>(() => {
 })
 
 function ageText(age: number): string {
-  if (age < 0) return '—'
-  if (age < 1000) return `${age}ms`
-  return `${(age / 1000).toFixed(1)}s`
+  if (!Number.isFinite(age) || age < 0) return '—'
+  if (age < 1000) return `${Math.round(age)}ms`
+  if (age < 60000) return `${(age / 1000).toFixed(1)}s`
+  return `${(age / 60000).toFixed(1)}m`
 }
+
+function stampText(stampSec: number): string {
+  if (!stampSec) return '—'
+  return ageText(Date.now() - stampSec * 1000)
+}
+
+function deg(rad: number): string {
+  return ((rad * 180) / Math.PI).toFixed(1)
+}
+
+const missingFrames = computed(() => {
+  const expected = ['map', 'base_link', 'lidar']
+  return expected.filter((f) => !state.frames.includes(f))
+})
+
+const mapPose = computed(() => {
+  // 读取 version 触发响应式刷新
+  void state.tfVersion
+  const tf = tfTree.lookup('map', 'base_link') ?? tfTree.lookup('map', 'base_footprint')
+  if (!tf) return null
+  return { x: tf.t[0], y: tf.t[1], z: tf.t[2], rpy: quatToRpy(tf.q) }
+})
 
 let tempUnsub: (() => void) | null = null
 let lastFormat = 0
@@ -504,6 +582,82 @@ onBeforeUnmount(() => tempUnsub?.())
   line-height: 1.5;
   color: #a8c0d4;
   white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.tf-warn {
+  flex: none;
+  padding: 5px 7px;
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  border-radius: 5px;
+  background: rgba(251, 191, 36, 0.08);
+  color: #fcd34d;
+  font-size: 10px;
+}
+.tf-pose {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: 10px;
+  color: #9fb4c7;
+  padding: 5px 0;
+  border-bottom: 1px solid rgba(30, 42, 56, 0.5);
+}
+.tf-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.tf-row {
+  flex: none;
+  padding: 5px 6px;
+  border: 1px solid rgba(30, 42, 56, 0.7);
+  border-radius: 5px;
+  background: #0b141d;
+  font-size: 10px;
+}
+.tf-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: #cfe4f5;
+}
+.tf-child {
+  color: #7dd3fc;
+  font-weight: 600;
+}
+.tf-parent {
+  color: #9fb4c7;
+}
+.tf-head .dim {
+  color: #54687a;
+}
+.tf-tag {
+  margin-left: auto;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(56, 189, 248, 0.12);
+  color: #7dd3fc;
+  font-size: 8.5px;
+  text-transform: uppercase;
+}
+.tf-tag.stat {
+  background: rgba(148, 163, 184, 0.16);
+  color: #cbd5e1;
+}
+.tf-age {
+  color: #6b8ba6;
+  font-variant-numeric: tabular-nums;
+  font-size: 9px;
+}
+.tf-val {
+  color: #8fa7bb;
+  font-size: 9.5px;
+  line-height: 1.45;
   word-break: break-all;
 }
 </style>

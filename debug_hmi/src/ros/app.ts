@@ -13,13 +13,15 @@ import {
   type RosStatus,
   type SubscribeOptions,
 } from './debugRos'
+import type { MapInfoData } from './bridge'
 import type { CloudData, GridData } from './decode'
+import { startTunnelTokenRefresh } from './tunnelAuth'
 import { floatIntensityColors } from './decode'
 import type { LoadedMap } from './mapFile'
 import { limitCloud, parseMapFile } from './mapFile'
 import { deleteDisplayMapCache, loadDisplayMapCache, saveDisplayMapCache } from './mapCache'
 import { parseSlamState, type SlamState } from './slamState'
-import { TfTree } from './tf'
+import { quatToRpy, TfTree } from './tf'
 
 const LAN_URL = 'ws://192.168.1.100:9100'
 /** 远程隧道地址（来自 .env.local，通常带 token，不写进源码） */
@@ -84,7 +86,18 @@ export interface DisplayItem {
   pointSize: number
   color: string
   colorMode: 'flat' | 'height' | 'intensity'
+  /** 保留最后一次消息（无客端订阅时桥端仍保留缓存） */
+  cacheLast: boolean
   stats: DisplayStats
+}
+
+export interface TfEdgeRow {
+  parent: string
+  child: string
+  t: [number, number, number]
+  rpy: [number, number, number]
+  stamp: number
+  is_static: boolean
 }
 
 export interface SlamInfo {
@@ -102,6 +115,9 @@ export interface UiTopicStat {
   count: number
   size: number
   age: number
+  dropped?: number
+  encodeMs?: number
+  queueBytes?: number
 }
 
 export interface LogLine {
@@ -203,6 +219,12 @@ export const state = reactive({
   topicTypes: {} as Record<string, string>,
   topicScanning: false,
   frames: [] as string[],
+  tfEdges: [] as TfEdgeRow[],
+  tfVersion: 0,
+
+  maps: [] as MapInfoData[],
+  mapsLoading: false,
+  mapsError: '',
 
   logs: [] as LogLine[],
   logFilter: 'all' as 'all' | 'info' | 'warn' | 'error',
@@ -348,6 +370,7 @@ export function syncSubscriptions(): void {
   for (const d of state.displays) {
     if (d.enabled) subscribeDisplay(d)
     else unsubscribeDisplay(d)
+    applyTopicCache(d)
   }
 }
 
@@ -407,8 +430,14 @@ function displayDefaults(topic: string, type: string, index: number): DisplayIte
           : topic.indexOf('/slam/debug/overlay') === 0
             ? 'intensity'
             : 'height',
+    cacheLast: false,
     stats: { hz: 0, bytes: 0, total: 0, age: -1 },
   }
+}
+
+function applyTopicCache(d: DisplayItem): void {
+  if (d.source !== 'topic' || !d.topic.startsWith('/') || d.renderer === 'status') return
+  bridge.setTopicCache(d.topic, !!d.cacheLast)
 }
 
 function subscribeDisplay(d: DisplayItem): void {
@@ -449,6 +478,7 @@ export function removeDisplay(id: string): void {
   if (i < 0) return
   const [item] = state.displays.splice(i, 1)
   unsubscribeDisplay(item)
+  if (item.source === 'topic' && item.topic.startsWith('/')) bridge.setTopicCache(item.topic, false)
   PCD_CLOUDS.delete(id)
   delete state.pcdCounts[id]
   state.pcdVersion++
@@ -544,6 +574,7 @@ export function updateDisplay(id: string, patch: Partial<DisplayItem>): void {
   saveDisplays()
   if (d.enabled && d.source === 'topic') subscribeDisplay(d)
   else unsubscribeDisplay(d)
+  applyTopicCache(d)
   state.pcdVersion++
 }
 
@@ -562,7 +593,17 @@ export function toggleDisplay(id: string): void {
   d.enabled = !d.enabled
   if (d.enabled && d.source === 'topic') subscribeDisplay(d)
   else unsubscribeDisplay(d)
+  applyTopicCache(d)
   saveDisplays()
+}
+
+export function setDisplayCache(id: string, enabled: boolean): void {
+  const d = state.displays.find((x) => x.id === id)
+  if (!d) return
+  d.cacheLast = enabled
+  applyTopicCache(d)
+  saveDisplays()
+  pushLog('info', `${d.topic} 消息缓存已${enabled ? '开启（保留最后一次）' : '关闭'}`)
 }
 
 // -------------------------------------------------------------- plugins
@@ -1184,6 +1225,9 @@ function statsTick(): void {
       count: stat.count,
       size: stat.lastSize,
       age: stat.lastTime ? now - stat.lastTime : -1,
+      dropped: stat.dropped,
+      encodeMs: stat.encodeMs,
+      queueBytes: stat.queueBytes,
     }
     if (topic === '/slam/info' || topic === '/tf') {
       if (stat.lastTime > newest) newest = stat.lastTime
@@ -1191,19 +1235,50 @@ function statsTick(): void {
   }
   state.stats = next
   state.dataAge = newest ? now - newest : -1
+  if (tfTree.version !== state.tfVersion) {
+    state.tfVersion = tfTree.version
+    state.frames = tfTree.frames()
+    state.tfEdges = tfTree.edges().map((e) => ({
+      parent: e.parent,
+      child: e.child,
+      t: [e.t[0], e.t[1], e.t[2]],
+      rpy: quatToRpy(e.q),
+      stamp: e.stamp || 0,
+      is_static: !!e.is_static,
+    }))
+  }
 }
 
 // ------------------------------------------------------------------ connect
+
+let stopTunnelRefresh: (() => void) | null = null
 
 export function connect(url?: string): void {
   if (url) {
     state.url = url.trim()
     localStorage.setItem('debug_hmi.url', state.url)
   }
+  if (stopTunnelRefresh) {
+    stopTunnelRefresh()
+    stopTunnelRefresh = null
+  }
   ros.connect(state.url)
+  stopTunnelRefresh = startTunnelTokenRefresh(state.url, (nextUrl) => {
+    state.url = nextUrl
+    try {
+      localStorage.setItem('debug_hmi.url', nextUrl)
+    } catch {
+      /* ignore */
+    }
+    ros.replaceUrl(nextUrl)
+  })
 }
 
 export function disconnect(): void {
+  if (stopTunnelRefresh) {
+    stopTunnelRefresh()
+    stopTunnelRefresh = null
+  }
   ros.disconnect()
 }
 
@@ -1308,6 +1383,42 @@ export async function relocate(mapName: string, x: number, y: number, theta: num
     map_name: mapName,
     initial_pose: poseMessage(x, y, theta),
   })
+}
+
+export async function refreshMaps(): Promise<void> {
+  state.mapsLoading = true
+  try {
+    const res = await bridge.getMaps()
+    state.maps = res.maps
+    state.mapsError = res.error
+  } catch (e) {
+    state.mapsError = (e as Error).message
+  } finally {
+    state.mapsLoading = false
+  }
+}
+
+export async function switchMap(
+  map: MapInfoData,
+  x: number,
+  y: number,
+  theta: number,
+): Promise<any> {
+  return callService(
+    '/switch_map',
+    {
+      map_name: map.name,
+      map_dir: map.map_yaml,
+      map_resolution: map.resolution,
+      map_origin: [map.origin_x, map.origin_y, 0.0],
+      map_negate: false,
+      map_occupied_thresh: 0.65,
+      map_free_thresh: 0.25,
+      initial_pose: poseMessage(x, y, theta),
+      vir_obs: '',
+    },
+    20000,
+  )
 }
 
 export function publishInitialPose(x: number, y: number, theta: number): void {

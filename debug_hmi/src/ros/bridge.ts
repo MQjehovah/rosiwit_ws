@@ -8,8 +8,8 @@
 
 import protobuf from 'protobufjs/light'
 import descriptor from './proto/debug_bridge.json'
-import { intensityColors } from './decode'
 import type { CloudData, GridData } from './decode'
+import { decodeCloud as decodeCloudFallback, decodeGrid as decodeGridFallback } from './frameDecode'
 
 const root = protobuf.Root.fromJSON(descriptor as any)
 const Envelope = root.lookupType('debug_bridge.Envelope')
@@ -116,6 +116,27 @@ export interface TopicStatData {
   bytes: number
   total_bytes: number
   rate_hz: number
+  dropped?: number
+  encode_ms?: number
+  queued_bytes?: number
+  total_dropped?: number
+}
+
+export interface MapInfoData {
+  id: number
+  name: string
+  uuid: string
+  origin_x: number
+  origin_y: number
+  resolution: number
+  map_yaml: string
+  current: boolean
+}
+
+export interface MapListData {
+  maps: MapInfoData[]
+  current_map: string
+  error: string
 }
 
 export interface RawData {
@@ -181,6 +202,7 @@ export class BridgeClient {
 
   private subs = new Map<string, SubscribeOptions>()
   private rawSubs = new Map<string, number>()
+  private cachePins = new Set<string>()
   private gridWaiters = new Map<string, Waiter<GridData>[]>()
   private cloudWaiters = new Map<string, Waiter<CloudData>[]>()
   private helloWaiters: HelloWaiter[] = []
@@ -201,8 +223,12 @@ export class BridgeClient {
   private statListeners = new Set<(stat: TopicStatData) => void>()
   private rawListeners = new Set<(raw: RawData) => void>()
   private topicWaiters: Array<Waiter<TopicInfoData[]>> = []
+  private mapWaiters: Array<Waiter<MapListData>> = []
   private serviceWaiters = new Map<string, Waiter<any>>()
   readonly stats = new Map<string, { count: number; lastSize: number; lastTime: number }>()
+  private decodeWorker: Worker | null = null
+  private decodeSeq = 0
+  private decodePending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private staleTimer: ReturnType<typeof setTimeout> | null = null
   private manualClose = false
@@ -226,6 +252,12 @@ export class BridgeClient {
         /* 状态由回调处理 */
       })
     }
+  }
+
+  /** 仅在后台更新重连地址（token 续期用），不断开当前连接。 */
+  replaceUrl(url: string): void {
+    const normalized = normalizeBridgeUrl(url)
+    if (normalized) this.url = normalized
   }
 
   // ---------------------------------------------------------------- lifecycle
@@ -425,6 +457,32 @@ export class BridgeClient {
       stream,
       refresh,
     })
+  }
+
+  /** 请求设备地图列表（/opt/xzrobot/database.db）。 */
+  getMaps(timeout = 8000): Promise<MapListData> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const i = this.mapWaiters.indexOf(waiter)
+        if (i >= 0) this.mapWaiters.splice(i, 1)
+        reject(new Error('获取地图列表超时'))
+      }, timeout)
+      const waiter: Waiter<MapListData> = { resolve, reject, timer }
+      this.mapWaiters.push(waiter)
+      if (!this.sendCommand({ action: 10 })) {
+        clearTimeout(timer)
+        const i = this.mapWaiters.indexOf(waiter)
+        if (i >= 0) this.mapWaiters.splice(i, 1)
+        reject(new Error('发送失败'))
+      }
+    })
+  }
+
+  /** 每话题消息缓存开关：true = 无客户端时也保留最后一条缓存。 */
+  setTopicCache(stream: string, enabled: boolean): boolean {
+    if (enabled) this.cachePins.add(stream)
+    else this.cachePins.delete(stream)
+    return this.connected ? this.sendCommand({ action: 11, stream, keep_cache: enabled }) : false
   }
 
   private request<T>(bucket: Waiter<T>[], timeout: number, command: any): Promise<T> {
@@ -647,6 +705,9 @@ export class BridgeClient {
       for (const [topic, rate] of this.rawSubs) {
         this.sendCommand({ action: 6, topic, rate_hz: rate })
       }
+      for (const stream of this.cachePins) {
+        this.sendCommand({ action: 11, stream, keep_cache: true })
+      }
       this.resetStaleTimer()
       return
     }
@@ -797,6 +858,10 @@ export class BridgeClient {
         bytes: Number(msg.stat.bytes) || 0,
         total_bytes: Number(msg.stat.total_bytes) || 0,
         rate_hz: Number(msg.stat.rate_hz) || 0,
+        dropped: Number(msg.stat.dropped) || 0,
+        encode_ms: Number(msg.stat.encode_ms) || 0,
+        queued_bytes: Number(msg.stat.queued_bytes) || 0,
+        total_dropped: Number(msg.stat.total_dropped) || 0,
       }
       const existing = this.stats.get(stat.topic)
       const lastTime = Date.now() - stat.age_ms
@@ -818,6 +883,29 @@ export class BridgeClient {
       if (waiter) {
         clearTimeout(waiter.timer)
         waiter.resolve(topics)
+      }
+      return
+    }
+
+    if (msg.maps) {
+      const list: MapListData = {
+        maps: (msg.maps.maps || []).map((m: any) => ({
+          id: Number(m.id) || 0,
+          name: m.name || '',
+          uuid: m.uuid || '',
+          origin_x: Number(m.origin_x) || 0,
+          origin_y: Number(m.origin_y) || 0,
+          resolution: Number(m.resolution) || 0.05,
+          map_yaml: m.map_yaml || '',
+          current: !!m.current,
+        })),
+        current_map: msg.maps.current_map || '',
+        error: msg.maps.error || '',
+      }
+      const waiter = this.mapWaiters.shift()
+      if (waiter) {
+        clearTimeout(waiter.timer)
+        waiter.resolve(list)
       }
       return
     }
@@ -876,7 +964,7 @@ export class BridgeClient {
 
     if (msg.grid) {
       try {
-        const grid = await decodeGrid(msg.grid)
+        const grid = await this.decodeHeavy<GridData>('grid', msg.grid)
         const stream: string = msg.grid.stream || ''
         this.resolveAny(stream)
         const bucket = this.gridWaiters.get(stream)
@@ -895,7 +983,7 @@ export class BridgeClient {
 
     if (msg.cloud) {
       try {
-        const cloud = await decodeCloud(msg.cloud)
+        const cloud = await this.decodeHeavy<CloudData>('cloud', msg.cloud)
         const stream: string = msg.cloud.stream || ''
         this.resolveAny(stream)
         const bucket = this.cloudWaiters.get(stream)
@@ -911,6 +999,45 @@ export class BridgeClient {
         this.failWaiter(this.cloudWaiters.get(msg.cloud.stream) ?? [], new Error((e as Error).message))
       }
     }
+  }
+
+  /** 大帧优先在 Worker 解码，环境不支持（Node/测试）时回退主线程。 */
+  private decodeHeavy<T>(kind: 'grid' | 'cloud', frame: any): Promise<T> {
+    if (typeof Worker !== 'undefined') {
+      try {
+        if (!this.decodeWorker) {
+          const worker = new Worker(new URL('./decodeWorker.ts', import.meta.url), { type: 'module' })
+          worker.onmessage = (ev: MessageEvent) => {
+            const { id, ok, data, error } = ev.data || {}
+            const pending = this.decodePending.get(id)
+            if (!pending) return
+            this.decodePending.delete(id)
+            if (ok) pending.resolve(data)
+            else pending.reject(new Error(error || 'decode worker failed'))
+          }
+          worker.onerror = (ev) => {
+            this.lastError = `解码线程错误：${ev.message || 'unknown'}`
+            for (const pending of this.decodePending.values()) pending.reject(new Error(this.lastError))
+            this.decodePending.clear()
+            try {
+              worker.terminate()
+            } catch {
+              /* ignore */
+            }
+            this.decodeWorker = null
+          }
+          this.decodeWorker = worker
+        }
+        const id = ++this.decodeSeq
+        return new Promise<T>((resolve, reject) => {
+          this.decodePending.set(id, { resolve, reject })
+          this.decodeWorker!.postMessage({ id, kind, frame })
+        })
+      } catch {
+        /* 回退主线程 */
+      }
+    }
+    return (kind === 'grid' ? decodeGridFallback(frame) : decodeCloudFallback(frame)) as Promise<T>
   }
 
   private emitError(message: string): void {
@@ -1018,88 +1145,5 @@ export function normalizeBridgeUrl(url: string): string {
     return u.toString()
   } catch {
     return trimmed
-  }
-}
-
-// ------------------------------------------------------------------ decode
-
-async function inflate(bytes: Uint8Array): Promise<Uint8Array> {
-  const DS = (globalThis as any).DecompressionStream
-  if (!DS) throw new Error('浏览器不支持 DecompressionStream（需要 Chrome/Edge 80+）')
-  const stream = new Blob([bytes]).stream().pipeThrough(new DS('deflate'))
-  return new Uint8Array(await new Response(stream).arrayBuffer())
-}
-
-async function decodeGrid(frame: any): Promise<GridData> {
-  const width = Number(frame.width) || 0
-  const height = Number(frame.height) || 0
-  if (!width || !height) throw new Error('栅格尺寸为 0')
-  const raw = Number(frame.compression) === 1 ? await inflate(frame.data) : frame.data
-  const total = width * height
-  if (raw.byteLength < total) throw new Error(`栅格数据不足：${raw.byteLength} < ${total}`)
-  return {
-    stream: frame.stream || '',
-    width,
-    height,
-    resolution: Number(frame.resolution) || 0.05,
-    origin: {
-      x: Number(frame.origin?.x) || 0,
-      y: Number(frame.origin?.y) || 0,
-      theta: Number(frame.origin?.theta) || 0,
-    },
-    data: new Int8Array(raw.buffer, raw.byteOffset, total),
-    frame: frame.header?.frame_id || 'map',
-    stamp: Number(frame.header?.stamp) || 0,
-  }
-}
-
-async function decodeCloud(frame: any): Promise<CloudData> {
-  const count = Number(frame.count) || 0
-  if (!count) throw new Error('点云为空')
-  const raw = Number(frame.compression) === 1 ? await inflate(frame.xyz_cm) : frame.xyz_cm
-  if (raw.byteLength < count * 6) throw new Error(`点云数据不足：${raw.byteLength} < ${count * 6}`)
-
-  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength)
-  const originX = Number(frame.origin_x) || 0
-  const originY = Number(frame.origin_y) || 0
-  const originZ = Number(frame.origin_z) || 0
-  const positions = new Float32Array(count * 3)
-  let minX = Infinity
-  let minY = Infinity
-  let minZ = Infinity
-  let maxX = -Infinity
-  let maxY = -Infinity
-  let maxZ = -Infinity
-  for (let i = 0; i < count; i++) {
-    const x = view.getInt16(i * 6, true) / 100 + originX
-    const y = view.getInt16(i * 6 + 2, true) / 100 + originY
-    const z = view.getInt16(i * 6 + 4, true) / 100 + originZ
-    positions[i * 3] = x
-    positions[i * 3 + 1] = y
-    positions[i * 3 + 2] = z
-    if (x < minX) minX = x
-    if (x > maxX) maxX = x
-    if (y < minY) minY = y
-    if (y > maxY) maxY = y
-    if (z < minZ) minZ = z
-    if (z > maxZ) maxZ = z
-  }
-  // 强度/持久度通道 (可选): uint8 [count], 与 xyz 同顺序; 没有就是 null.
-  let colors: Float32Array | null = null
-  const iv = frame.intensity
-  if (iv && iv.byteLength) {
-    const rawI = Number(frame.compression) === 1 ? await inflate(iv) : iv
-    if (rawI && rawI.byteLength >= count) {
-      colors = intensityColors(rawI as Uint8Array, count)
-    }
-  }
-  return {
-    positions,
-    colors,
-    count,
-    total: count,
-    frame: frame.header?.frame_id || 'map',
-    bbox: count ? { min: [minX, minY, minZ], max: [maxX, maxY, maxZ] } : null,
-    stamp: Number(frame.header?.stamp) || 0,
   }
 }

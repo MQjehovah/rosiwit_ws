@@ -18,9 +18,20 @@
           <option value="warn">warn</option>
           <option value="error">error</option>
         </select>
+        <input
+          v-model="search"
+          class="log-search"
+          placeholder="搜索 / 正则…"
+          spellcheck="false"
+          title="支持正则（如 error|timeout）"
+        />
+        <label class="regex-toggle" title="把搜索框当作正则表达式">
+          <input v-model="useRegex" type="checkbox" /> 正则
+        </label>
         <button class="mini" :class="{ on: state.pausedLogs }" @click="state.pausedLogs = !state.pausedLogs">
           {{ state.pausedLogs ? '继续' : '暂停' }}
         </button>
+        <button class="mini" :disabled="!filteredLogs.length" @click="exportLogs">导出</button>
         <button class="mini" @click="state.logs = []">清空</button>
       </template>
     </div>
@@ -77,6 +88,8 @@ import {
 
 const collapsed = ref(false)
 const moduleFilter = ref('all')
+const search = ref('')
+const useRegex = ref(false)
 
 const modules = computed(() =>
   Array.from(new Set(state.logs.map((l) => l.source).filter((x): x is string => !!x))).sort(),
@@ -86,6 +99,15 @@ const errorCount = computed(() => state.logs.filter((l) => l.level === 'error').
 
 const filteredLogs = computed(() => {
   const muted = new Set(state.mutedSources)
+  const q = search.value.trim()
+  let re: RegExp | null = null
+  if (q && useRegex.value) {
+    try {
+      re = new RegExp(q, 'i')
+    } catch {
+      re = null
+    }
+  }
   return state.logs.filter((l) => {
     if (state.logFilter !== 'all' && l.level !== state.logFilter) return false
     if (moduleFilter.value === '__local__') {
@@ -94,9 +116,38 @@ const filteredLogs = computed(() => {
       return false
     }
     if (l.source && muted.has(l.source)) return false
+    if (q) {
+      const hay = `${l.source || ''} ${l.text}`
+      if (re) {
+        if (!re.test(hay)) return false
+      } else if (!hay.toLowerCase().includes(q.toLowerCase())) {
+        return false
+      }
+    }
     return true
   })
 })
+
+function exportLogs(): void {
+  const lines = filteredLogs.value
+    .slice()
+    .reverse()
+    .map((l) => {
+      const d = new Date(l.time)
+      const iso = d.toISOString()
+      const src = l.source ? ` [${l.source}]` : ''
+      const cnt = l.count > 1 ? ` ×${l.count}` : ''
+      return `${iso} ${l.level.toUpperCase()}${src} ${l.text}${cnt}`
+    })
+  const blob = new Blob([lines.join('\n') + '\n'], { type: 'text/plain;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+  a.href = url
+  a.download = `debug_hmi_logs_${ts}.txt`
+  a.click()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
 
 function clock(time: number): string {
   const d = new Date(time)
@@ -168,6 +219,29 @@ function clock(time: number): string {
   border-radius: 4px;
   padding: 1px 4px;
   font-size: 10px;
+}
+
+.log-search {
+  width: 130px;
+  background: #0b141d;
+  border: 1px solid var(--line);
+  color: var(--text);
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-size: 10px;
+  outline: none;
+}
+.log-search:focus {
+  border-color: #3b6d8d;
+}
+.regex-toggle {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 9.5px;
+  color: #7e91a4;
+  cursor: pointer;
+  white-space: nowrap;
 }
 
 .mini {

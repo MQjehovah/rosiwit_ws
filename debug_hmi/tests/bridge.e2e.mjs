@@ -131,6 +131,16 @@ assert(gm.cloud.count > 0, 'global_map count')
 const stat = await waitFor((m) => m.stat && m.stat.topic, 10000)
 assert(stat.stat.rate_hz >= 0 && stat.stat.total_bytes >= 0, 'stat rate/total')
 
+// 地图列表 / 每话题缓存开关
+send({ action: 10 })
+const mapsMsg = await waitFor((m) => m.maps)
+assert(mapsMsg.maps && mapsMsg.maps.maps.length > 0, 'get_maps returns map list')
+assert(mapsMsg.maps.maps[0].uuid && mapsMsg.maps.maps[0].map_yaml, 'map metadata present')
+send({ action: 11, stream: '/scan', keep_cache: true })
+const cacheOn = await waitFor((m) => m.status && m.status.stream === '/scan' && /cache/.test(m.status.message || ''))
+assert(cacheOn.status.ok === true, 'set_cache on ack')
+send({ action: 11, stream: '/scan', keep_cache: false })
+
 send({ action: 3, x: 1, y: 2, yaw: 0.5 })
 await waitFor((m) => m.status && m.status.stream === 'initialpose')
 

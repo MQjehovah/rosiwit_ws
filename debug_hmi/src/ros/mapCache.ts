@@ -86,6 +86,18 @@ export async function loadDisplayMapCache(
   }
 }
 
+export async function clearAllDisplayMapCache(): Promise<void> {
+  if (typeof indexedDB === 'undefined') return
+  const db = await openDb()
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE, 'readwrite')
+    tx.objectStore(STORE).clear()
+    tx.oncomplete = () => resolve()
+    tx.onerror = () => reject(tx.error ?? new Error('map cache clear failed'))
+  })
+  db.close()
+}
+
 export async function deleteDisplayMapCache(id: string): Promise<void> {
   if (typeof indexedDB === 'undefined') return
   const db = await openDb()

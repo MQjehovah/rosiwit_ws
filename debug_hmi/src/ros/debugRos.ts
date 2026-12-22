@@ -24,10 +24,14 @@ export interface SubscribeOptions {
 
 type TopicHandler = (msg: any) => void
 
-interface TopicStat {
+export interface TopicStat {
   count: number
   lastSize: number
   lastTime: number
+  dropped: number
+  encodeMs: number
+  queueBytes: number
+  totalDropped: number
 }
 
 interface StreamMap {
@@ -178,6 +182,10 @@ export class DebugRosClient {
         count: stat.count,
         lastSize: stat.bytes,
         lastTime: Date.now() - stat.age_ms,
+        dropped: stat.dropped ?? 0,
+        encodeMs: stat.encode_ms ?? 0,
+        queueBytes: stat.queued_bytes ?? 0,
+        totalDropped: stat.total_dropped ?? 0,
       })
     })
     this.bridge.onRaw((raw) => {
@@ -207,6 +215,12 @@ export class DebugRosClient {
   disconnect(): void {
     this.bridge.disconnect()
     this.setStatus('closed')
+  }
+
+  /** 更新后续重连使用的地址（隧道 token 续期），不打断当前连接。 */
+  replaceUrl(url: string): void {
+    this.url = normalizeBridgeUrl(url)
+    this.bridge.replaceUrl(this.url)
   }
 
   private setStatus(status: RosStatus, detail?: string): void {

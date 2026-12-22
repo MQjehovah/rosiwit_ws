@@ -336,6 +336,22 @@
             "rate_hz": {
               "type": "float",
               "id": 6
+            },
+            "dropped": {
+              "type": "uint32",
+              "id": 7
+            },
+            "encode_ms": {
+              "type": "float",
+              "id": 8
+            },
+            "queued_bytes": {
+              "type": "uint32",
+              "id": 9
+            },
+            "total_dropped": {
+              "type": "uint32",
+              "id": 10
             }
           }
         },
@@ -597,6 +613,10 @@
             "angular_z": {
               "type": "float",
               "id": 17
+            },
+            "keep_cache": {
+              "type": "bool",
+              "id": 18
             }
           },
           "nested": {
@@ -611,8 +631,63 @@
                 "RAW_SUBSCRIBE": 6,
                 "RAW_UNSUBSCRIBE": 7,
                 "PUBLISH_TWIST": 8,
-                "SET_NAV_GOAL": 9
+                "SET_NAV_GOAL": 9,
+                "GET_MAPS": 10,
+                "SET_CACHE": 11
               }
+            }
+          }
+        },
+        "MapInfo": {
+          "fields": {
+            "id": {
+              "type": "int32",
+              "id": 1
+            },
+            "name": {
+              "type": "string",
+              "id": 2
+            },
+            "uuid": {
+              "type": "string",
+              "id": 3
+            },
+            "origin_x": {
+              "type": "double",
+              "id": 4
+            },
+            "origin_y": {
+              "type": "double",
+              "id": 5
+            },
+            "resolution": {
+              "type": "float",
+              "id": 6
+            },
+            "map_yaml": {
+              "type": "string",
+              "id": 7
+            },
+            "current": {
+              "type": "bool",
+              "id": 8
+            }
+          }
+        },
+        "MapList": {
+          "fields": {
+            "maps": {
+              "rule": "repeated",
+              "type": "MapInfo",
+              "id": 1
+            },
+            "current_map": {
+              "type": "string",
+              "id": 2
+            },
+            "error": {
+              "type": "string",
+              "id": 3
             }
           }
         },
@@ -635,7 +710,8 @@
                 "stat",
                 "raw",
                 "service",
-                "image"
+                "image",
+                "maps"
               ]
             }
           },
@@ -703,6 +779,10 @@
             "image": {
               "type": "ImageFrame",
               "id": 16
+            },
+            "maps": {
+              "type": "MapList",
+              "id": 17
             }
           }
         }

@@ -16,6 +16,10 @@ export class PointCloudLayer {
   private geometry = new THREE.BufferGeometry()
   private material: THREE.PointsMaterial
   private colored = false
+  private posCap = 0
+  private colorCap = 0
+  private posAttr: THREE.BufferAttribute | null = null
+  private colorAttr: THREE.BufferAttribute | null = null
 
   constructor(opts: { size: number; color?: number; opacity?: number; depthWrite?: boolean }) {
     this.material = new THREE.PointsMaterial({
@@ -28,16 +32,38 @@ export class PointCloudLayer {
       vertexColors: false,
     })
     this.object = new THREE.Points(this.geometry, this.material)
-    this.object.frustumCulled = false // 点云经常部分在视锥外，关掉避免整体被裁
+    // 有正确包围球后开启视锥裁剪；点云数量大时可省掉大量屏幕外绘制
+    this.object.frustumCulled = true
   }
 
   setPoints(positions: Float32Array, colors: Float32Array | null): void {
-    const posAttr = new THREE.BufferAttribute(positions, 3)
-    this.geometry.setAttribute('position', posAttr)
-    this.geometry.computeBoundingSphere()
+    const count = Math.floor(positions.length / 3)
+    if (count > this.posCap) {
+      const cap = Math.max(count, Math.ceil(this.posCap * 1.5), 1024)
+      this.posCap = cap
+      this.posAttr = new THREE.BufferAttribute(new Float32Array(cap * 3), 3)
+      this.posAttr.setUsage(THREE.DynamicDrawUsage)
+      this.geometry.setAttribute('position', this.posAttr)
+    }
+    if (this.posAttr) {
+      const arr = this.posAttr.array as Float32Array
+      arr.set(positions.subarray(0, count * 3))
+      this.posAttr.needsUpdate = true
+    }
 
     if (colors && colors.length) {
-      this.geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3))
+      const cn = Math.floor(colors.length / 3)
+      if (cn > this.colorCap) {
+        const cap = Math.max(cn, Math.ceil(this.colorCap * 1.5), 1024)
+        this.colorCap = cap
+        this.colorAttr = new THREE.BufferAttribute(new Float32Array(cap * 3), 3)
+        this.colorAttr.setUsage(THREE.DynamicDrawUsage)
+        this.geometry.setAttribute('color', this.colorAttr)
+      }
+      if (this.colorAttr) {
+        ;(this.colorAttr.array as Float32Array).set(colors.subarray(0, cn * 3))
+        this.colorAttr.needsUpdate = true
+      }
       if (!this.colored) {
         this.colored = true
         this.material.vertexColors = true
@@ -47,11 +73,51 @@ export class PointCloudLayer {
       this.material.color.setHex(0xffffff)
     } else if (this.colored) {
       this.geometry.deleteAttribute('color')
+      this.colorAttr = null
+      this.colorCap = 0
       this.colored = false
       this.material.vertexColors = false
       this.material.needsUpdate = true
     }
-    this.geometry.setDrawRange(0, positions.length / 3)
+
+    // 只按真实点数算包围球，避免复用容量里的 0 点把包围球撑大
+    if (count > 0) {
+      let minX = Infinity,
+        minY = Infinity,
+        minZ = Infinity,
+        maxX = -Infinity,
+        maxY = -Infinity,
+        maxZ = -Infinity
+      for (let i = 0; i < count; i++) {
+        const x = positions[i * 3]
+        const y = positions[i * 3 + 1]
+        const z = positions[i * 3 + 2]
+        if (x < minX) minX = x
+        if (x > maxX) maxX = x
+        if (y < minY) minY = y
+        if (y > maxY) maxY = y
+        if (z < minZ) minZ = z
+        if (z > maxZ) maxZ = z
+      }
+      const cx = (minX + maxX) / 2
+      const cy = (minY + maxY) / 2
+      const cz = (minZ + maxZ) / 2
+      let r2 = 0
+      for (let i = 0; i < count; i++) {
+        const dx = positions[i * 3] - cx
+        const dy = positions[i * 3 + 1] - cy
+        const dz = positions[i * 3 + 2] - cz
+        const d = dx * dx + dy * dy + dz * dz
+        if (d > r2) r2 = d
+      }
+      this.geometry.boundingSphere = new THREE.Sphere(
+        new THREE.Vector3(cx, cy, cz),
+        Math.sqrt(r2) + 0.001,
+      )
+    } else {
+      this.geometry.boundingSphere = null
+    }
+    this.geometry.setDrawRange(0, count)
   }
 
   setVisible(visible: boolean): void {
@@ -373,6 +439,11 @@ export class PathLayer {
 
   setVisible(visible: boolean): void {
     this.object.visible = visible
+  }
+
+  clear(): void {
+    this.geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3))
+    this.geometry.setDrawRange(0, 0)
   }
 
   setColor(color: number): void {

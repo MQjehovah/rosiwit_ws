@@ -11,6 +11,8 @@ export interface TfTransform {
   child: string
   t: Vec3
   q: Quat
+  stamp?: number
+  is_static?: boolean
 }
 
 export function qMul(a: Quat, b: Quat): Quat {
@@ -104,11 +106,20 @@ export class TfTree {
       const child = item?.child_frame_id
       const tr = item?.transform
       if (!parent || !child || !tr?.translation || !tr?.rotation) continue
+      const hs = item?.header?.stamp
+      const stamp =
+        typeof hs === 'number'
+          ? hs
+          : hs && typeof hs === 'object'
+            ? Number(hs.secs || 0) + Number(hs.nsecs || 0) / 1e9
+            : 0
       target.set(child, {
         parent,
         child,
         t: [tr.translation.x, tr.translation.y, tr.translation.z],
         q: [tr.rotation.x, tr.rotation.y, tr.rotation.z, tr.rotation.w],
+        stamp,
+        is_static: isStatic,
       })
     }
     this.version++

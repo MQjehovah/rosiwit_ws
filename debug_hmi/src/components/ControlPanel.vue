@@ -128,6 +128,18 @@
               <option :value="20">20Hz</option>
             </select>
           </label>
+          <label
+            v-if="d.source === 'topic'"
+            class="cache-toggle"
+            title="开启后停订/断开也保留桥端最后一条消息缓存"
+          >
+            <input
+              type="checkbox"
+              :checked="d.cacheLast"
+              @change="setDisplayCache(d.id, ($event.target as HTMLInputElement).checked)"
+            />
+            缓存
+          </label>
           <button
             v-if="d.source === 'topic'"
             class="mini"
@@ -155,6 +167,12 @@
           <span v-if="d.stats.age >= 0">{{ (d.stats.age / 1000).toFixed(1) }}s 前</span>
           <span v-if="d.renderer !== 'image' && state.pointCounts[d.topic]">
             {{ state.pointCounts[d.topic].toLocaleString() }} 点/格
+          </span>
+          <span v-if="state.stats[d.topic]?.encodeMs">
+            编码 {{ state.stats[d.topic].encodeMs!.toFixed(1) }}ms
+          </span>
+          <span v-if="state.stats[d.topic]?.dropped" class="warn-text">
+            丢 {{ state.stats[d.topic].dropped }}
           </span>
         </div>
         <img
@@ -330,6 +348,62 @@
           </div>
         </div>
       </details>
+
+      <details class="sec">
+        <summary>
+          <span class="sec-title">设备 / 地图管理</span>
+          <span class="sec-meta">{{ state.slam.map_name || '—' }}</span>
+        </summary>
+        <div class="sec-body">
+          <div class="kv-line">
+            <span>当前地图：{{ state.slam.map_name || '—' }}</span>
+            <span>设备：{{ state.robotShadow?.device_id || '—' }}</span>
+          </div>
+          <div class="row">
+            <select v-model="selectedMapUuid" class="select mini-select grow">
+              <option value="">选择地图…</option>
+              <option v-for="m in state.maps" :key="m.uuid" :value="m.uuid">
+                {{ m.name }}{{ m.current ? '（当前）' : '' }} · {{ m.uuid }}
+              </option>
+            </select>
+            <button
+              class="btn small"
+              :disabled="state.mapsLoading || state.status !== 'open'"
+              @click="doRefreshMaps"
+            >
+              {{ state.mapsLoading ? '读取中…' : '刷新' }}
+            </button>
+          </div>
+          <div v-if="selectedMap" class="kv-line">
+            <span>UUID：{{ selectedMap.uuid }}</span>
+            <span>origin：{{ selectedMap.origin_x.toFixed(2) }}, {{ selectedMap.origin_y.toFixed(2) }}</span>
+          </div>
+          <button
+            class="btn small"
+            :disabled="!selectedMap || state.servicePending || state.status !== 'open'"
+            @click="doSwitchMap"
+          >
+            切换地图
+          </button>
+          <p v-if="state.mapsError" class="note warn-text">{{ state.mapsError }}</p>
+          <p class="note">切图以当前定位位姿作为初始位姿，执行前会二次确认。</p>
+        </div>
+      </details>
+
+      <details class="sec">
+        <summary>
+          <span class="sec-title">缓存 / 诊断</span>
+          <span class="sec-meta">{{ cacheMeta }}</span>
+        </summary>
+        <div class="sec-body">
+          <p class="note">{{ cacheText }}</p>
+          <div class="row">
+            <button class="btn small" @click="refreshCacheInfo">刷新占用</button>
+            <button class="btn small" @click="doClearGridCache">清栅格缓存</button>
+            <button class="btn small" @click="doClearMapCache">清本地地图缓存</button>
+          </div>
+        </div>
+      </details>
     </div>
   </div>
 </template>
@@ -348,14 +422,17 @@ import {
   publishInitialPose,
   publishNavGoal,
   pushLog,
+  refreshMaps,
   refreshTopics,
   relocate,
   removeDisplay,
+  setDisplayCache,
   setDisplayPointSize,
   setPendingPose,
   setPluginEnabled,
   state,
   stopMapOperation,
+  switchMap,
   switchSlamMode,
   toggleDisplay,
   undockPlugin,
@@ -364,6 +441,8 @@ import {
   type PluginItem,
   type RendererKind,
 } from '../ros/app'
+import { clearAllDisplayMapCache } from '../ros/mapCache'
+import { clearGridCache } from '../ros/gridCache'
 import PluginCard from './plugins/PluginCard.vue'
 
 const tab = ref<'topics' | 'plugins' | 'tools'>('topics')
@@ -502,6 +581,77 @@ const gridInfo = computed(() => {
   return `${(state.gridCells / 1e6).toFixed(1)}M 格 · ${ageText(Date.now() - state.gridTime)}前`
 })
 
+const selectedMapUuid = ref('')
+const selectedMap = computed(() => state.maps.find((m) => m.uuid === selectedMapUuid.value) || null)
+const cacheMeta = ref('')
+const cacheText = ref('显示项缓存默认关闭；开启“缓存”后桥端保留该话题最后一条消息。')
+
+async function doRefreshMaps(): Promise<void> {
+  await refreshMaps()
+  if (!selectedMapUuid.value) {
+    const cur = state.maps.find((m) => m.current)
+    if (cur) selectedMapUuid.value = cur.uuid
+  }
+}
+
+async function doSwitchMap(): Promise<void> {
+  const m = selectedMap.value
+  if (!m) return
+  const pose = state.slam.robot_pose
+  const text = `切换地图到「${m.name}」(${m.uuid})？\n初始位姿 x=${pose.x.toFixed(2)} y=${pose.y.toFixed(2)} yaw=${((pose.theta * 180) / Math.PI).toFixed(1)}°`
+  if (!window.confirm(text)) return
+  try {
+    await switchMap(m, pose.x, pose.y, pose.theta)
+    pushLog('info', `已请求切换地图：${m.name}`)
+    selectedMapUuid.value = m.uuid
+    void refreshMaps()
+  } catch {
+    /* 已写入日志 */
+  }
+}
+
+async function refreshCacheInfo(): Promise<void> {
+  const parts: string[] = []
+  try {
+    if (navigator.storage?.estimate) {
+      const est = await navigator.storage.estimate()
+      const used = est.usage ?? 0
+      const quota = est.quota ?? 0
+      parts.push(`站点存储 ${(used / 1024 / 1024).toFixed(1)} MB / ${(quota / 1024 / 1024).toFixed(0)} MB`)
+    }
+  } catch {
+    /* ignore */
+  }
+  try {
+    parts.push(`localStorage ${(JSON.stringify(localStorage).length / 1024).toFixed(1)} KB`)
+  } catch {
+    /* ignore */
+  }
+  cacheText.value = parts.join(' · ') || '无法读取缓存占用'
+  cacheMeta.value = parts[0] || '诊断'
+}
+
+async function doClearGridCache(): Promise<void> {
+  try {
+    await clearGridCache()
+    pushLog('info', '已清理栅格缓存')
+    await refreshCacheInfo()
+  } catch (e) {
+    pushLog('warn', `清理栅格缓存失败：${(e as Error).message}`)
+  }
+}
+
+async function doClearMapCache(): Promise<void> {
+  if (!window.confirm('清理所有本地 PCD/xzmap 的 IndexedDB 缓存？')) return
+  try {
+    await clearAllDisplayMapCache()
+    pushLog('info', '已清理本地地图缓存')
+    await refreshCacheInfo()
+  } catch (e) {
+    pushLog('warn', `清理地图缓存失败：${(e as Error).message}`)
+  }
+}
+
 const poseSummary = computed(() => {
   const pose = state.pendingPose
   if (!pose) return state.estimating ? '点选中' : '未选点'
@@ -607,7 +757,16 @@ onMounted(() => {
   window.addEventListener('pointercancel', onGlobalStop)
   window.addEventListener('blur', onGlobalStop)
   document.addEventListener('visibilitychange', onVisibilityChange)
+  void refreshCacheInfo()
 })
+
+watch(
+  () => state.status,
+  (s) => {
+    if (s === 'open') void doRefreshMaps()
+  },
+  { immediate: true },
+)
 onBeforeUnmount(() => {
   stopMotion()
   window.removeEventListener('pointerup', onGlobalStop)
@@ -776,6 +935,25 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 4px;
+}
+
+.cache-toggle {
+  color: #9fb4c7;
+  cursor: pointer;
+}
+
+.warn-text {
+  color: #fbbf24;
+}
+
+.kv-line {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 4px 0 6px;
+  font-size: 10px;
+  color: #8fa7bb;
 }
 
 .point-size-row input[type='range'] {
