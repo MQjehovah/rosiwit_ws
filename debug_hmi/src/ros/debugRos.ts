@@ -32,6 +32,13 @@ export interface TopicStat {
   encodeMs: number
   queueBytes: number
   totalDropped: number
+  rateHz: number
+}
+
+export interface LocalTopicStat {
+  count: number
+  lastSize: number
+  lastTime: number
 }
 
 interface StreamMap {
@@ -83,6 +90,8 @@ export class DebugRosClient {
   status: RosStatus = 'idle'
   lastError = ''
   readonly stats = new Map<string, TopicStat>()
+  /** 本地收到的原始消息（bridge 的 TopicStat 不覆盖 raw 订阅） */
+  readonly localStats = new Map<string, LocalTopicStat>()
 
   private topicHandlers = new Map<string, Set<TopicHandler>>()
   private statusHandlers = new Set<(status: RosStatus, detail?: string) => void>()
@@ -186,11 +195,12 @@ export class DebugRosClient {
         encodeMs: stat.encode_ms ?? 0,
         queueBytes: stat.queued_bytes ?? 0,
         totalDropped: stat.total_dropped ?? 0,
+        rateHz: Number.isFinite(stat.rate_hz) ? stat.rate_hz : 0,
       })
     })
     this.bridge.onRaw((raw) => {
       try {
-        this.dispatch(raw.topic, JSON.parse(raw.json))
+        this.dispatch(raw.topic, JSON.parse(raw.json), raw.json.length)
       } catch {
         /* ignore */
       }
@@ -315,7 +325,13 @@ export class DebugRosClient {
     }
   }
 
-  private dispatch(topic: string, msg: any): void {
+  private dispatch(topic: string, msg: any, size = 0): void {
+    const prev = this.localStats.get(topic)
+    this.localStats.set(topic, {
+      count: (prev?.count ?? 0) + 1,
+      lastSize: size > 0 ? size : (prev?.lastSize ?? 0),
+      lastTime: Date.now(),
+    })
     const set = this.topicHandlers.get(topic)
     if (!set) return
     for (const fn of set) {

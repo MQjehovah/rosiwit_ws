@@ -21,41 +21,62 @@
         <label class="live-toggle">
           <input v-model="liveOnly" type="checkbox" /> 只看活跃
         </label>
-        <span class="count">{{ visibleTopics.length }} / {{ allTopicCount }}</span>
+        <span class="count">活跃 {{ activeCount }} / 共 {{ allTopicCount }}</span>
       </div>
       <table class="topics">
         <thead>
           <tr>
             <th>话题</th>
-            <th class="num">Hz</th>
-            <th class="num">年龄</th>
+            <th class="num" title="最近约 4 秒平滑接收频率">频率</th>
+            <th class="num" title="连续无消息超时窗口；显示剩余 / 总 TTL">TTL</th>
           </tr>
         </thead>
         <tbody>
           <tr
             v-for="topic in visibleTopics"
             :key="topic.name"
-            :class="{ selected: state.rawTopic === topic.name, live: topic.subscribed }"
+            :class="{
+              selected: state.rawTopic === topic.name,
+              active: topic.active,
+              stale: topic.hasStat && !topic.active,
+            }"
             @click="inspect(topic.name)"
           >
             <td class="name">
-              <span class="live-dot" :class="{ on: topic.hz > 0 }" />
+              <span class="live-dot" :class="dotClass(topic)" />
               <span class="topic-name">{{ topic.name }}</span>
               <span class="type">
                 {{ topic.type || '—' }}
+                <template v-if="topic.hasStat">
+                  · 最后 {{ ageText(topic.age) }} · 帧 {{ sizeText(topic.size) }}
+                </template>
+                <template v-if="topic.count > 0"> · {{ topic.count.toLocaleString() }} 条</template>
                 <template v-if="topic.encodeMs > 0"> · 编码 {{ topic.encodeMs.toFixed(1) }}ms</template>
                 <template v-if="topic.dropped > 0"> · 丢 {{ topic.dropped }}</template>
-                <template v-if="topic.queueBytes > 0"> · 队列 {{ (topic.queueBytes / 1024).toFixed(0) }}KB</template>
+                <template v-if="topic.queueBytes > 0">
+                  · 队列 {{ (topic.queueBytes / 1024).toFixed(0) }}KB
+                </template>
               </span>
             </td>
-            <td class="num">{{ topic.hz ? topic.hz.toFixed(1) : '—' }}</td>
-            <td class="num">{{ ageText(topic.age) }}</td>
+            <td class="num">{{ topic.hasStat ? `${topic.hz.toFixed(1)} Hz` : '—' }}</td>
+            <td class="num" :title="ttlTitle(topic)">
+              <template v-if="topic.hasStat && topic.age >= 0">
+                <b :class="ttlClass(topic)">
+                  {{ topic.active ? `${remainingSec(topic).toFixed(1)}s` : '超时' }}
+                </b>
+                <span class="ttl-total"> / {{ (topic.ttl / 1000).toFixed(1) }}s</span>
+              </template>
+              <template v-else>—</template>
+            </td>
+          </tr>
+          <tr v-if="!visibleTopics.length">
+            <td colspan="3" class="empty-row">无匹配话题</td>
           </tr>
         </tbody>
       </table>
       <p class="note">
-        点击行订阅并在「消息」里看最新一条。点云类别长期开着；
-        「扫描全部」会让 rosbridge 停几秒。
+        频率为最近约 4 秒平滑接收频率；TTL 为约 3 个消息周期的超时窗口（2~10s），显示剩余 / 总 TTL。
+        点击行订阅并在「消息」里看最新一条；「扫描全部」会短暂查询设备话题列表。
       </p>
     </div>
 
@@ -141,7 +162,7 @@ import { quatToRpy } from '../ros/tf'
 const tab = ref<'topics' | 'message' | 'tf'>('topics')
 const search = ref('')
 const messageTopic = ref(state.rawTopic || '/slam/info')
-const liveOnly = ref(true)
+const liveOnly = ref(false)
 
 interface TopicRow {
   name: string
@@ -149,6 +170,10 @@ interface TopicRow {
   hz: number
   size: number
   age: number
+  ttl: number
+  active: boolean
+  hasStat: boolean
+  count: number
   subscribed: boolean
   encodeMs: number
   dropped: number
@@ -168,28 +193,57 @@ const allTopics = computed<TopicRow[]>(() => {
       hz: stat?.hz ?? 0,
       size: stat?.size ?? 0,
       age: stat?.age ?? -1,
+      ttl: stat?.ttl ?? 3000,
+      active: stat?.active ?? false,
+      hasStat: !!stat,
+      count: stat?.count ?? 0,
       subscribed: ros.isSubscribed(name),
       encodeMs: stat?.encodeMs ?? 0,
       dropped: stat?.dropped ?? 0,
       queueBytes: stat?.queueBytes ?? 0,
     })
   }
-  // 活跃话题排前面，其余按名字
-  rows.sort((a, b) => {
-    if ((b.hz > 0 ? 1 : 0) !== (a.hz > 0 ? 1 : 0)) return (b.hz > 0 ? 1 : 0) - (a.hz > 0 ? 1 : 0)
-    return a.name.localeCompare(b.name)
-  })
+  // 固定按名字排序，不随活跃状态重排，避免列表来回跳动
+  rows.sort((a, b) => a.name.localeCompare(b.name))
   return rows
 })
 
 const allTopicCount = computed(() => allTopics.value.length)
+const activeCount = computed(() => allTopics.value.filter((row) => row.active).length)
 
 const visibleTopics = computed<TopicRow[]>(() => {
   if (!liveOnly.value) return allTopics.value
-  return allTopics.value.filter(
-    (row) => row.subscribed || row.hz > 0 || (row.age >= 0 && row.age < 15000),
-  )
+  return allTopics.value.filter((row) => row.active || row.subscribed)
 })
+
+function remainingSec(topic: TopicRow): number {
+  return Math.max(0, (topic.ttl - topic.age) / 1000)
+}
+
+function dotClass(topic: TopicRow): string {
+  if (!topic.hasStat || topic.age < 0) return ''
+  if (!topic.active) return 'stale'
+  return remainingSec(topic) < (topic.ttl / 1000) * 0.25 ? 'on warn' : 'on'
+}
+
+function ttlClass(topic: TopicRow): string {
+  if (!topic.active) return 'bad'
+  return remainingSec(topic) < (topic.ttl / 1000) * 0.25 ? 'warn' : 'ok'
+}
+
+function ttlTitle(topic: TopicRow): string {
+  if (!topic.hasStat || topic.age < 0) return '暂无数据'
+  return `上次消息 ${ageText(topic.age)} 前 · TTL ${(topic.ttl / 1000).toFixed(1)}s${
+    topic.active ? '' : '（已超时）'
+  }`
+}
+
+function sizeText(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '—'
+  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(2)} MB`
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${Math.round(bytes)} B`
+}
 
 function ageText(age: number): string {
   if (!Number.isFinite(age) || age < 0) return '—'
@@ -436,8 +490,29 @@ onBeforeUnmount(() => tempUnsub?.())
 .topics tr.selected {
   background: rgba(56, 189, 248, 0.1);
 }
-.topics tr.live .name {
+.topics tr.active .name {
   color: var(--text);
+}
+.topics tr.stale .name {
+  color: #6f8396;
+}
+.topics td b.ok {
+  color: #6ee7b7;
+}
+.topics td b.warn {
+  color: #fcd34d;
+}
+.topics td b.bad {
+  color: #fca5a5;
+}
+.ttl-total {
+  color: #54687a;
+  font-size: 9px;
+}
+.empty-row {
+  text-align: center;
+  color: var(--dim);
+  padding: 14px 4px;
 }
 .name {
   color: #93a8bc;
@@ -466,6 +541,12 @@ onBeforeUnmount(() => tempUnsub?.())
 }
 .live-dot.on {
   background: var(--ok);
+}
+.live-dot.on.warn {
+  background: var(--warn);
+}
+.live-dot.stale {
+  background: #7f2d2d;
 }
 
 .note {

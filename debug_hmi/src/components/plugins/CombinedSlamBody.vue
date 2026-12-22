@@ -26,10 +26,6 @@
           <span>匹配度</span>
           <b>{{ pct(state.slamState?.localization?.match.fitness) }}</b>
         </div>
-        <div>
-          <span>TF</span>
-          <b>{{ state.frames.length }} frame</b>
-        </div>
       </div>
       <div v-if="currentMap" class="cs-origin">
         origin {{ currentMap.origin_x.toFixed(2) }}, {{ currentMap.origin_y.toFixed(2) }} · res
@@ -41,7 +37,7 @@
     <div class="cs-spark">
       <div class="cs-spark-head">
         <span>fitness 曲线（最近 {{ state.slamFitnessHistory.length }}s）</span>
-        <span>当前 {{ pct(state.slamState?.localization?.match.fitness) }} · 阈值 80%</span>
+        <span>当前 {{ pct(state.slamState?.localization?.match.fitness) }}</span>
       </div>
       <svg
         v-if="sparkSegments.length"
@@ -49,10 +45,25 @@
         viewBox="0 0 120 24"
         preserveAspectRatio="none"
       >
-        <line class="spark-threshold" x1="0" y1="4.8" x2="120" y2="4.8" />
+        <line
+          v-for="th in fitnessThresholds"
+          :key="th.label"
+          class="spark-threshold"
+          x1="0"
+          :y1="thresholdY(th.value)"
+          x2="120"
+          :y2="thresholdY(th.value)"
+          :stroke="th.color"
+        />
         <polyline v-for="(seg, i) in sparkSegments" :key="i" class="spark-line" :points="seg" />
       </svg>
       <div v-else class="spark-empty">等待 fitness 曲线…</div>
+      <div class="spark-legend">
+        <span v-for="th in fitnessThresholds" :key="th.label">
+          <i :style="{ background: th.color }" />
+          {{ th.label }} {{ Math.round(th.value * 100) }}%
+        </span>
+      </div>
     </div>
 
     <MatchProbeBody hide-raw />
@@ -98,6 +109,17 @@ const statusClass = computed(() => {
   if (s === 'LOST') return 'bad'
   return ''
 })
+
+// fitness 可信 / 退化 / 丢失阈值线（与 SLAM 默认 monitor 配置一致）
+const fitnessThresholds = [
+  { label: '可信', value: 0.85, color: '#34d399' },
+  { label: '退化', value: 0.70, color: '#fbbf24' },
+  { label: '丢失', value: 0.60, color: '#f87171' },
+] as const
+
+function thresholdY(value: number): number {
+  return Number((24 - Math.min(1, Math.max(0, value)) * 24).toFixed(1))
+}
 
 // fitness 曲线：1Hz 一个点，null 断开
 const sparkSegments = computed(() => {
@@ -225,9 +247,30 @@ function pct(v: number | null | undefined): string {
   vector-effect: non-scaling-stroke;
 }
 .spark-threshold {
-  stroke: rgba(251, 191, 36, 0.45);
   stroke-width: 1;
   stroke-dasharray: 3 3;
+  opacity: 0.85;
+  vector-effect: non-scaling-stroke;
+}
+.spark-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-top: 3px;
+  color: #7e91a4;
+  font-size: 9px;
+}
+.spark-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.spark-legend i {
+  display: inline-block;
+  width: 8px;
+  height: 2px;
+  border-radius: 1px;
 }
 .spark-empty {
   padding: 5px 0;

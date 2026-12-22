@@ -22,6 +22,7 @@ import { limitCloud, parseMapFile } from './mapFile'
 import { deleteDisplayMapCache, loadDisplayMapCache, saveDisplayMapCache } from './mapCache'
 import { parseSlamState, type SlamState } from './slamState'
 import { quatToRpy, TfTree } from './tf'
+import { TopicRateTracker, computeTopicTtl, isTopicActive } from './topicStats'
 
 const LAN_URL = 'ws://192.168.1.100:9100'
 /** 远程隧道地址（来自 .env.local，通常带 token，不写进源码） */
@@ -116,6 +117,9 @@ export interface UiTopicStat {
   count: number
   size: number
   age: number
+  /** 无消息超时判定窗口（≈3 个周期，2~10s） */
+  ttl: number
+  active: boolean
   dropped?: number
   encodeMs?: number
   queueBytes?: number
@@ -1268,24 +1272,59 @@ function registerHandlers(): void {
 
 // ------------------------------------------------------------------ stats
 
-const prevCounts = new Map<string, { count: number; time: number }>()
+const topicRateTracker = new TopicRateTracker()
+
+interface StatsSource {
+  count: number
+  lastSize: number
+  lastTime: number
+  dropped: number
+  encodeMs: number
+  queueBytes: number
+  fallbackHz: number
+}
 
 function statsTick(): void {
   const now = Date.now()
+  const merged = new Map<string, StatsSource>()
+  for (const [topic, stat] of ros.stats) {
+    merged.set(topic, {
+      count: stat.count,
+      lastSize: stat.lastSize,
+      lastTime: stat.lastTime,
+      dropped: stat.dropped,
+      encodeMs: stat.encodeMs,
+      queueBytes: stat.queueBytes,
+      fallbackHz: stat.rateHz,
+    })
+  }
+  // bridge 的 TopicStat 不统计 RAW_SUBSCRIBE 话题，这里用本地收到消息兜底
+  for (const [topic, stat] of ros.localStats) {
+    if (merged.has(topic)) continue
+    merged.set(topic, {
+      count: stat.count,
+      lastSize: stat.lastSize,
+      lastTime: stat.lastTime,
+      dropped: 0,
+      encodeMs: 0,
+      queueBytes: 0,
+      fallbackHz: 0,
+    })
+  }
+
   const next: Record<string, UiTopicStat> = {}
   let newest = 0
-  for (const [topic, stat] of ros.stats) {
-    const prev = prevCounts.get(topic)
-    let hz = 0
-    if (prev && now > prev.time) {
-      hz = ((stat.count - prev.count) * 1000) / (now - prev.time)
-    }
-    prevCounts.set(topic, { count: stat.count, time: now })
+  for (const [topic, stat] of merged) {
+    const hzRaw = topicRateTracker.update(topic, now, stat.count, stat.fallbackHz)
+    const age = stat.lastTime ? Math.max(0, now - stat.lastTime) : -1
+    const ttl = computeTopicTtl(hzRaw)
     next[topic] = {
-      hz: Math.round(hz * 10) / 10,
+      hz: Math.round(hzRaw * 10) / 10,
       count: stat.count,
       size: stat.lastSize,
-      age: stat.lastTime ? now - stat.lastTime : -1,
+      age,
+      ttl,
+      active: isTopicActive(age, ttl),
       dropped: stat.dropped,
       encodeMs: stat.encodeMs,
       queueBytes: stat.queueBytes,
