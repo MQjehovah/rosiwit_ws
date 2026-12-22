@@ -48,7 +48,7 @@ export type LayerKey = 'tf' | 'logs' | 'trail'
 export type RendererKind = 'points' | 'grid' | 'laser' | 'path' | 'polygon' | 'json' | 'status' | 'image'
 
 /** 插件 = 绑定一个话题的可视化卡片；系统本身不自动订阅它。 */
-export type PluginKind = 'status' | 'device' | 'slamstate'
+export type PluginKind = 'status' | 'device' | 'slamstate' | 'match' | 'resources'
 export type PluginDock = 'left' | 'canvas'
 
 export interface PluginItem {
@@ -263,6 +263,14 @@ export const state = reactive({
   view: { fit: 0, top: 0, shot: 0, follow: false },
 
   fps: 0,
+  /** 最近一帧渲染统计（资源监控插件用） */
+  rendererStats: {
+    calls: 0,
+    points: 0,
+    triangles: 0,
+    geometries: 0,
+    textures: 0,
+  },
   pointCounts: {} as Record<string, number>,
 })
 
@@ -389,6 +397,7 @@ function cloudFromLoadedMap(loaded: LoadedMap): CloudData {
   return {
     positions: loaded.positions,
     colors: floatIntensityColors(loaded.intensity, loaded.count),
+    intensity: loaded.intensity ?? null,
     count: loaded.count,
     total: loaded.count,
     frame: loaded.frame || 'map',
@@ -646,6 +655,28 @@ const PLUGIN_DEFS: PluginItem[] = [
     y: 32,
     w: 360,
   },
+  {
+    id: 'plugin-match',
+    kind: 'match',
+    title: 'SLAM 匹配透视',
+    topic: '/slam/debug/state',
+    enabled: false,
+    dock: 'left',
+    x: 40,
+    y: 40,
+    w: 360,
+  },
+  {
+    id: 'plugin-resources',
+    kind: 'resources',
+    title: '资源监控',
+    topic: '本机/桥接',
+    enabled: true,
+    dock: 'left',
+    x: 48,
+    y: 48,
+    w: 320,
+  },
 ]
 
 function loadPlugins(): PluginItem[] {
@@ -667,6 +698,10 @@ function loadPlugins(): PluginItem[] {
   } catch {
     /* ignore */
   }
+  // 资源监控是本机性能，不是话题订阅，始终启用
+  for (const item of out) {
+    if (item.kind === 'resources') item.enabled = true
+  }
   return out
 }
 
@@ -680,6 +715,7 @@ function savePlugins(): void {
 
 /** 插件本身就是一个话题订阅；启停都走这里 */
 function applyPluginSubscription(p: PluginItem): void {
+  if (p.kind === 'resources') return
   if (p.kind === 'status') {
     // /slam/info 用桥的内置 status 流（有结构化解码，且不会和通用话题订阅抢同一个
     // RosSource self.subs 键）；同样是手动订阅/停订。
@@ -690,7 +726,11 @@ function applyPluginSubscription(p: PluginItem): void {
   if (p.enabled) {
     bridge.setSubscription(p.topic, { rate: 1, voxel: 0, max: 0 })
   } else {
-    bridge.setSubscription(p.topic, null)
+    // 多个插件可能共享同一话题（如 /slam/debug/state），还有别的启用插件时不退订
+    const shared = state.plugins.some(
+      (q) => q.id !== p.id && q.enabled && q.topic === p.topic && q.kind !== 'resources',
+    )
+    if (!shared) bridge.setSubscription(p.topic, null)
   }
 }
 
@@ -700,7 +740,7 @@ export function syncPluginSubscriptions(): void {
 
 export function setPluginEnabled(id: string, enabled: boolean): void {
   const p = state.plugins.find((x) => x.id === id)
-  if (!p) return
+  if (!p || p.kind === 'resources') return
   p.enabled = enabled
   applyPluginSubscription(p)
   savePlugins()

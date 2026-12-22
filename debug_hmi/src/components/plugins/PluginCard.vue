@@ -13,9 +13,10 @@
       <code class="pc-topic" :title="plugin.topic">{{ plugin.topic }}</code>
       <span class="pc-age">{{ ageLabel }}</span>
       <button
+        v-if="plugin.kind !== 'resources'"
         class="pc-btn"
         :class="{ on: plugin.enabled }"
-        :title="plugin.enabled ? '停止订阅' : '订阅该话题'"
+        :title="plugin.enabled ? '停止订阅' : '订阅话题'"
         @click="emit('toggle', !plugin.enabled)"
       >
         {{ plugin.enabled ? '停订' : '订阅' }}
@@ -26,7 +27,8 @@
       <button v-else class="pc-btn" title="收回左栏" @click="emit('undock')">收回</button>
     </header>
 
-    <div v-if="!plugin.enabled" class="pc-off">
+    <ResourceMonitorBody v-if="plugin.kind === 'resources'" />
+    <div v-else-if="!plugin.enabled" class="pc-off">
       未订阅 <code>{{ plugin.topic }}</code>
     </div>
     <div v-else-if="plugin.kind === 'status' && !state.slamTime" class="pc-empty">
@@ -35,7 +37,7 @@
     <div v-else-if="plugin.kind === 'device' && !state.robotShadow" class="pc-empty">
       等待 {{ plugin.topic }}…
     </div>
-    <div v-else-if="plugin.kind === 'slamstate' && !state.slamState" class="pc-empty">
+    <div v-else-if="(plugin.kind === 'slamstate' || plugin.kind === 'match') && !state.slamState" class="pc-empty">
       等待 {{ plugin.topic }}…
     </div>
 
@@ -89,6 +91,7 @@
     </div>
 
     <SlamStateBody v-else-if="plugin.kind === 'slamstate'" />
+    <MatchProbeBody v-else-if="plugin.kind === 'match'" />
 
     <div v-else class="pc-body">
       <div class="badges">
@@ -160,6 +163,8 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { state, type PluginItem } from '../../ros/app'
 import SlamStateBody from './SlamStateBody.vue'
+import MatchProbeBody from './MatchProbeBody.vue'
+import ResourceMonitorBody from './ResourceMonitorBody.vue'
 
 const props = defineProps<{ plugin: PluginItem; mode: 'sidebar' | 'canvas' }>()
 const emit = defineEmits<{
@@ -190,11 +195,12 @@ const locClass = computed(() => ({
 }))
 
 const ageLabel = computed(() => {
+  if (props.plugin.kind === 'resources') return '本地实时'
   if (!props.plugin.enabled) return '未订阅'
   const t =
     props.plugin.kind === 'status'
       ? state.slamTime
-      : props.plugin.kind === 'slamstate'
+      : props.plugin.kind === 'slamstate' || props.plugin.kind === 'match'
         ? state.slamStateTime
         : state.shadowTime
   if (!t) return '等待数据…'

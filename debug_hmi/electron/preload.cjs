@@ -1,4 +1,4 @@
-const { contextBridge } = require('electron')
+const { contextBridge, ipcRenderer } = require('electron')
 
 contextBridge.exposeInMainWorld('hmiDesktop', {
   isDesktop: true,
@@ -8,4 +8,5 @@ contextBridge.exposeInMainWorld('hmiDesktop', {
     chrome: process.versions.chrome,
     node: process.versions.node,
   },
+  getSystemStats: () => ipcRenderer.invoke('hmi:system-stats'),
 })

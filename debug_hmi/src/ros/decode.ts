@@ -11,6 +11,8 @@ export interface Vec3Box {
 export interface CloudData {
   positions: Float32Array
   colors: Float32Array | null
+  /** 与点同下标的原始标量（雷达强度 / overlay 持久度 w / PCD intensity）；没有为 null */
+  intensity?: Float32Array | null
   count: number
   total: number
   frame: string
@@ -444,13 +446,14 @@ export function laserToCloud(
     n++
   }
   if (!n) return null
-  const colors =
-    values && hasIntensity
-      ? floatIntensityColors(values.slice(0, n), n, { stretch: opts.stretch !== false })
-      : null
+  const keptValues = values && hasIntensity ? values.slice(0, n) : null
+  const colors = keptValues
+    ? floatIntensityColors(keptValues, n, { stretch: opts.stretch !== false })
+    : null
   return {
     positions: positions.slice(0, n * 3),
     colors,
+    intensity: keptValues,
     count: n,
     total: ranges.length,
     frame: l.frame ?? '',

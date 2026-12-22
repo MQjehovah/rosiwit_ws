@@ -32,6 +32,13 @@ export interface SlamStateSwitches {
   absolute: boolean
 }
 
+export interface SlamStateCovariance {
+  /** 6x6 row-major, order [roll, pitch, yaw, x, y, z] */
+  matrix: number[]
+  diag: number[]
+  sigma: number[]
+}
+
 export interface SlamStateMatch {
   fitness: Num
   fitnessBase: Num
@@ -46,6 +53,14 @@ export interface SlamStateMatch {
   targetSource: string
   targetPoints: Num
   sessionMapPoints: Num
+  residual: Num
+  rmse: Num
+  iterations: Num
+  solverMs: Num
+  evalMs: Num
+  timeLimited: boolean
+  smallestEigRatio: Num
+  covariance: SlamStateCovariance | null
 }
 
 export interface SlamStateCorridor {
@@ -229,6 +244,13 @@ function parseSwitches(s: Raw | undefined): SlamStateSwitches {
   }
 }
 
+function parseCovariance(s: unknown): SlamStateCovariance | null {
+  if (!isObj(s)) return null
+  const matrix = numList(s.matrix)
+  if (matrix.length < 36) return null
+  return { matrix, diag: numList(s.diag), sigma: numList(s.sigma) }
+}
+
 function parseMatch(s: Raw | undefined): SlamStateMatch {
   return {
     fitness: num(s?.fitness),
@@ -244,6 +266,14 @@ function parseMatch(s: Raw | undefined): SlamStateMatch {
     targetSource: str(s?.target_source),
     targetPoints: num(s?.target_points),
     sessionMapPoints: num(s?.session_map_points),
+    residual: num(s?.residual),
+    rmse: num(s?.rmse),
+    iterations: num(s?.iterations),
+    solverMs: num(s?.solver_ms),
+    evalMs: num(s?.eval_ms),
+    timeLimited: bool(s?.time_limited),
+    smallestEigRatio: num(s?.smallest_eig_ratio),
+    covariance: parseCovariance(s?.covariance),
   }
 }
 

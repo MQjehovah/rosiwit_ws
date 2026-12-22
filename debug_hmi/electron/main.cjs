@@ -1,5 +1,5 @@
 /* Electron 主进程：开发时加载 Vite，生产时用本地 HTTP 服务加载 dist。 */
-const { app, BrowserWindow, Menu, session, shell } = require('electron')
+const { app, BrowserWindow, Menu, ipcMain, session, shell } = require('electron')
 const fs = require('node:fs')
 const http = require('node:http')
 const path = require('node:path')
@@ -90,6 +90,25 @@ function saveWindowState(win) {
     /* ignore */
   }
 }
+
+ipcMain.handle('hmi:system-stats', () => {
+  try {
+    const metrics = app.getAppMetrics()
+    let cpuPercent = 0
+    let memoryMB = 0
+    let processCount = 0
+    for (const m of metrics) {
+      const c = m && m.cpu ? Number(m.cpu.percentCPUUsage) : 0
+      const kb = m && m.memory ? Number(m.memory.workingSetSize) : 0
+      if (Number.isFinite(c)) cpuPercent += c
+      if (Number.isFinite(kb)) memoryMB += kb / 1024
+      processCount++
+    }
+    return { ok: true, cpuPercent, memoryMB, processCount }
+  } catch (e) {
+    return { ok: false, error: String(e) }
+  }
+})
 
 function buildMenu() {
   const template = [
