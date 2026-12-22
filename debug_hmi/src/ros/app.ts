@@ -23,6 +23,7 @@ import { deleteDisplayMapCache, loadDisplayMapCache, saveDisplayMapCache } from 
 import { parseSlamState, type SlamState } from './slamState'
 import { quatToRpy, TfTree } from './tf'
 import { TopicRateTracker, computeTopicTtl, isTopicActive } from './topicStats'
+import { mergeRobotShadow } from './robotShadow'
 
 const LAN_URL = 'ws://192.168.1.100:9100'
 /** 远程隧道地址（来自 .env.local，通常带 token，不写进源码） */
@@ -1184,7 +1185,7 @@ function registerHandlers(): void {
       const raw = typeof msg?.data === 'string' ? msg.data : msg
       const obj = typeof raw === 'string' ? JSON.parse(raw) : raw
       if (obj && typeof obj === 'object') {
-        state.robotShadow = obj
+        state.robotShadow = mergeRobotShadow(state.robotShadow, obj)
         state.shadowTime = Date.now()
       }
     } catch (e) {

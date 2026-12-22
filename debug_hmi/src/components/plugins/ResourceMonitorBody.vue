@@ -19,6 +19,10 @@
         <span>显示项 {{ state.displays.filter((d) => d.enabled).length }}</span>
       </div>
       <div v-if="topTopics.length" class="rm-list">
+        <div class="rm-list-head">
+          <span>话题</span>
+          <span>速率</span>
+        </div>
         <div v-for="t in topTopics" :key="t[0]" class="rm-row">
           <span class="rm-name" :title="t[0]">{{ t[0] }}</span>
           <span class="mono">{{ rateText(t[1].rate) }}</span>
@@ -142,11 +146,9 @@ const droppedTotal = computed(() =>
   Object.values(state.stats).reduce((n, s) => n + (s.dropped || 0), 0),
 )
 
+// 保持话题首次出现的顺序，不按瞬时速率重排或隐藏 0 速率的已见话题，避免列表跳动
 const topTopics = computed(() =>
-  Object.entries(state.topicTraffic)
-    .filter(([, v]) => v.rate > 0)
-    .sort((a, b) => b[1].rate - a[1].rate)
-    .slice(0, 4),
+  Object.entries(state.topicTraffic).filter(([, v]) => v.total > 0 || v.rate > 0),
 )
 
 const heapPct = computed(() => {
@@ -250,6 +252,13 @@ function compact(n: number): string {
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+.rm-list-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: #54687a;
+  font-size: 9px;
 }
 .rm-row {
   display: flex;

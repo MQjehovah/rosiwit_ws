@@ -100,7 +100,7 @@
           {{ shadowOnline ? '在线' : '离线' }}
         </span>
         <span class="badge ghost">{{ shadowDevice }}</span>
-        <span class="badge ghost">{{ shadowStateText }}</span>
+        <span class="badge ghost" :title="String(shadow.robot_state || '')">{{ shadowStateText }}</span>
       </div>
 
       <div class="tank-grid">
@@ -163,6 +163,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { state, type PluginItem } from '../../ros/app'
+import { robotStateLabel } from '../../ros/robotShadow'
 import SlamStateBody from './SlamStateBody.vue'
 import CombinedSlamBody from './CombinedSlamBody.vue'
 import MatchProbeBody from './MatchProbeBody.vue'
@@ -252,21 +253,7 @@ const shadowOnline = computed(() => !!shadow.value.online)
 const shadowDevice = computed(
   () => [shadow.value.product_id, shadow.value.product_sub_model].filter(Boolean).join(' ') || '—',
 )
-const shadowStateText = computed(() => {
-  const s = String(shadow.value.robot_state || '')
-  const map: Record<string, string> = {
-    ROBOT_MODE_IDLE: '空闲',
-    ROBOT_MODE_CLEAN: '清洁中',
-    ROBOT_MODE_CLEANING: '清洁中',
-    ROBOT_MODE_MAPPING: '建图中',
-    ROBOT_MODE_CHARGING: '充电中',
-    ROBOT_MODE_PAUSE: '暂停',
-    ROBOT_MODE_ERROR: '故障',
-    ROBOT_MODE_MANUAL: '手动',
-    ROBOT_MODE_RETURN: '回桩中',
-  }
-  return map[s] || s || '—'
-})
+const shadowStateText = computed(() => robotStateLabel(shadow.value.robot_state))
 const shadowPretty = computed(() => JSON.stringify(shadow.value, null, 2))
 
 function pctWidth(value: unknown): string {
