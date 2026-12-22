@@ -58,10 +58,11 @@ export interface PluginItem {
   topic: string
   enabled: boolean
   dock: PluginDock
-  /** 投到画布后的位置（相对视口左上角，px） */
+  /** 投到画布后的位置与尺寸（相对视口左上角，px） */
   x: number
   y: number
   w: number
+  h: number
 }
 
 export interface DisplayStats {
@@ -632,6 +633,7 @@ const PLUGIN_DEFS: PluginItem[] = [
     x: 16,
     y: 16,
     w: 320,
+    h: 320,
   },
   {
     id: 'plugin-slam',
@@ -643,6 +645,7 @@ const PLUGIN_DEFS: PluginItem[] = [
     x: 24,
     y: 24,
     w: 360,
+    h: 520,
   },
   {
     id: 'plugin-resources',
@@ -654,6 +657,7 @@ const PLUGIN_DEFS: PluginItem[] = [
     x: 32,
     y: 32,
     w: 320,
+    h: 360,
   },
 ]
 
@@ -682,7 +686,8 @@ function loadPlugins(): PluginItem[] {
       if (saved.dock === 'canvas' || saved.dock === 'left') item.dock = saved.dock
       if (Number.isFinite(saved.x)) item.x = saved.x
       if (Number.isFinite(saved.y)) item.y = saved.y
-      if (Number.isFinite(saved.w)) item.w = Math.max(220, Math.min(480, saved.w))
+      if (Number.isFinite(saved.w)) item.w = Math.max(260, Math.min(1200, saved.w))
+      if (Number.isFinite(saved.h)) item.h = Math.max(180, Math.min(1400, saved.h))
     }
   } catch {
     /* ignore */
@@ -760,6 +765,13 @@ export function movePlugin(id: string, x: number, y: number): void {
   if (!p) return
   p.x = Math.max(4, Math.round(x))
   p.y = Math.max(4, Math.round(y))
+}
+
+export function resizePlugin(id: string, w: number, h: number): void {
+  const p = state.plugins.find((x) => x.id === id)
+  if (!p) return
+  p.w = Math.max(260, Math.min(1200, Math.round(w)))
+  p.h = Math.max(180, Math.min(1400, Math.round(h)))
 }
 
 export function commitPlugins(): void {

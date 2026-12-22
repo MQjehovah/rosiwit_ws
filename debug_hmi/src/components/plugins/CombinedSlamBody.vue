@@ -38,6 +38,23 @@
       <div v-else class="cs-origin">地图列表尚未返回，暂无地图 ID（确认 bridge 已更新并支持地图列表）</div>
     </div>
 
+    <div class="cs-spark">
+      <div class="cs-spark-head">
+        <span>fitness 曲线（最近 {{ state.slamFitnessHistory.length }}s）</span>
+        <span>当前 {{ pct(state.slamState?.localization?.match.fitness) }} · 阈值 80%</span>
+      </div>
+      <svg
+        v-if="sparkSegments.length"
+        class="cs-spark-svg"
+        viewBox="0 0 120 24"
+        preserveAspectRatio="none"
+      >
+        <line class="spark-threshold" x1="0" y1="4.8" x2="120" y2="4.8" />
+        <polyline v-for="(seg, i) in sparkSegments" :key="i" class="spark-line" :points="seg" />
+      </svg>
+      <div v-else class="spark-empty">等待 fitness 曲线…</div>
+    </div>
+
     <MatchProbeBody hide-raw />
 
     <details class="cs-extra" open>
@@ -80,6 +97,26 @@ const statusClass = computed(() => {
   if (s === 'INIT') return 'warn'
   if (s === 'LOST') return 'bad'
   return ''
+})
+
+// fitness 曲线：1Hz 一个点，null 断开
+const sparkSegments = computed(() => {
+  const h = state.slamFitnessHistory
+  if (h.length < 2) return []
+  const n = h.length
+  const segs: string[] = []
+  let cur: string[] = []
+  h.forEach((v, i) => {
+    if (v === null) {
+      if (cur.length > 1) segs.push(cur.join(' '))
+      cur = []
+      return
+    }
+    const y = 24 - Math.min(1, Math.max(0, v)) * 24
+    cur.push(`${((i / (n - 1)) * 120).toFixed(1)},${y.toFixed(1)}`)
+  })
+  if (cur.length > 1) segs.push(cur.join(' '))
+  return segs
 })
 
 function pct(v: number | null | undefined): string {
@@ -161,6 +198,42 @@ function pct(v: number | null | undefined): string {
   color: #6f8396;
   font-size: 9px;
   line-height: 1.4;
+}
+.cs-spark {
+  padding: 6px 8px;
+  border: 1px solid rgba(30, 42, 56, 0.8);
+  border-radius: 6px;
+  background: rgba(8, 14, 21, 0.55);
+}
+.cs-spark-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--dim);
+  font-size: 9px;
+  margin-bottom: 4px;
+}
+.cs-spark-svg {
+  display: block;
+  width: 100%;
+  height: 44px;
+}
+.spark-line {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.3;
+  vector-effect: non-scaling-stroke;
+}
+.spark-threshold {
+  stroke: rgba(251, 191, 36, 0.45);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+.spark-empty {
+  padding: 5px 0;
+  color: #54687a;
+  font-size: 9.5px;
+  text-align: center;
 }
 .mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
