@@ -65,16 +65,20 @@ export async function decodeCloud(frame: any): Promise<CloudData> {
   }
   // 强度/持久度通道 (可选): uint8 [count], 与 xyz 同顺序; 没有就是 null.
   let colors: Float32Array | null = null
+  let intensity: Float32Array | null = null
   const iv = frame.intensity
   if (iv && iv.byteLength) {
     const rawI = Number(frame.compression) === 1 ? await inflate(iv) : iv
     if (rawI && rawI.byteLength >= count) {
       colors = intensityColors(rawI as Uint8Array, count)
+      intensity = new Float32Array(count)
+      for (let i = 0; i < count; i++) intensity[i] = rawI[i]
     }
   }
   return {
     positions,
     colors,
+    intensity,
     count,
     total: count,
     frame: frame.header?.frame_id || 'map',

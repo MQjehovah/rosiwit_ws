@@ -1,5 +1,9 @@
 <template>
-  <div ref="host" class="viewport" :class="{ estimating: state.estimating, measuring: state.measure.active }">
+  <div
+    ref="host"
+    class="viewport"
+    :class="{ estimating: state.estimating, measuring: state.measure.active, probing: probeActive }"
+  >
     <div class="hud hud-tl">
       <span class="chip">FPS {{ state.fps.toFixed(0) }}</span>
       <span v-if="displayCount" class="chip">{{ displayCount }} 个显示项</span>
@@ -34,6 +38,32 @@
       <button class="chip-btn" @click="clearMeasure">清除</button>
     </div>
 
+    <div v-if="probeInfo" class="probe-card">
+      <div class="probe-head">
+        <span>空间探针 · {{ probeInfo.topic }}</span>
+        <button class="chip-btn" @click="clearProbe">×</button>
+      </div>
+      <div class="probe-body mono">
+        <div>map xyz {{ probeInfo.x.toFixed(3) }} {{ probeInfo.y.toFixed(3) }} {{ probeInfo.z.toFixed(3) }}</div>
+        <div v-if="probeInfo.localFrame && probeInfo.localFrame !== 'map'">
+          local({{ probeInfo.localFrame }}) xyz
+          {{ probeInfo.local[0].toFixed(3) }} {{ probeInfo.local[1].toFixed(3) }} {{ probeInfo.local[2].toFixed(3) }}
+        </div>
+        <div v-if="probeInfo.index >= 0">point #{{ probeInfo.index }} · frame {{ probeInfo.localFrame || '—' }}</div>
+        <div v-if="probeInfo.intensity !== null">
+          强度 / w: {{ probeInfo.intensity.toFixed(3) }}
+          <template v-if="probeInfo.colorMode"> · 着色 {{ probeInfo.colorMode }}</template>
+        </div>
+        <div v-if="probeInfo.grid">
+          栅格 {{ probeInfo.grid.topic }}: [{{ probeInfo.grid.ix }}, {{ probeInfo.grid.iy }}] ·
+          {{ probeInfo.grid.label }} ({{ probeInfo.grid.value }})
+        </div>
+        <div v-if="probeInfo.grid">
+          res {{ probeInfo.grid.resolution }} m · origin {{ probeInfo.grid.ox.toFixed(2) }}, {{ probeInfo.grid.oy.toFixed(2) }}
+        </div>
+      </div>
+    </div>
+
     <div v-if="previewImageData" class="image-preview" @click.self="closeImagePreview">
       <div class="image-card">
         <div class="image-head">
@@ -49,6 +79,7 @@
       <button title="适配内容 (F)" @click="fitView">适配</button>
       <button :class="{ on: state.view.follow }" title="跟随机器人" @click="toggleFollow">跟随</button>
       <button :class="{ on: state.measure.active }" title="测距 (M)" @click="toggleMeasure">测距</button>
+      <button :class="{ on: probeActive }" title="空间探针：点击查询点云 xyz / 强度 w / 栅格" @click="toggleProbe">探针</button>
       <button title="截图" @click="screenshot">截图</button>
     </div>
   </div>
@@ -74,6 +105,7 @@ import {
   state,
   tfTree,
   toggleMeasure,
+  type DisplayItem,
 } from '../ros/app'
 import { loadGridCache, saveGridCache } from '../ros/gridCache'
 import { laserToCloud, type CloudData, type GridData } from '../ros/decode'
@@ -141,6 +173,43 @@ const measureDots = [0, 1].map(() => {
 })
 measureGroup.add(measureLine, ...measureDots)
 measureGroup.visible = false
+
+const probeActive = ref(false)
+const probeGroup = new THREE.Group()
+const probeDot = new THREE.Mesh(
+  new THREE.SphereGeometry(0.1, 12, 8),
+  new THREE.MeshBasicMaterial({ color: 0xfbbf24, depthTest: false }),
+)
+probeDot.renderOrder = 10
+probeGroup.add(probeDot)
+probeGroup.visible = false
+
+interface ProbeGridInfo {
+  topic: string
+  ix: number
+  iy: number
+  value: number
+  label: string
+  resolution: number
+  ox: number
+  oy: number
+}
+
+interface ProbeInfo {
+  topic: string
+  x: number
+  y: number
+  z: number
+  local: [number, number, number]
+  localFrame: string
+  index: number
+  intensity: number | null
+  colorMode: string
+  grid: ProbeGridInfo | null
+}
+
+const probeInfo = ref<ProbeInfo | null>(null)
+let lastStatsPublish = 0
 
 const unsubs: Array<() => void> = []
 const warned = new Set<string>()
@@ -597,6 +666,7 @@ function setupScene(): void {
     tfLayer.object,
     pendingGroup,
     measureGroup,
+    probeGroup,
   ]
   for (const object of all) scene.add(object)
 
@@ -646,8 +716,137 @@ function pointerToGround(event: { clientX: number; clientY: number }): THREE.Vec
 
 let draggingPose = false
 
+function toggleProbe(): void {
+  probeActive.value = !probeActive.value
+  if (!probeActive.value) clearProbe()
+}
+
+function clearProbe(): void {
+  probeInfo.value = null
+  probeGroup.visible = false
+}
+
+function cellLabel(v: number): string {
+  if (v < 0) return '未知'
+  if (v === 0) return '空闲'
+  if (v >= 100) return '占据'
+  return v >= 60 ? '高代价' : v >= 50 ? '中代价' : '低代价'
+}
+
+function probeGridAt(wx: number, wy: number): ProbeGridInfo | null {
+  for (const d of state.displays) {
+    if (d.renderer !== 'grid' || !d.enabled) continue
+    const g = lastGrid.get(d.topic)
+    if (!g || !g.width || !g.height) continue
+    const ix = Math.floor((wx - g.origin.x) / g.resolution)
+    const iy = Math.floor((wy - g.origin.y) / g.resolution)
+    if (ix < 0 || iy < 0 || ix >= g.width || iy >= g.height) continue
+    const value = g.data[iy * g.width + ix]
+    return {
+      topic: d.topic,
+      ix,
+      iy,
+      value,
+      label: cellLabel(value),
+      resolution: g.resolution,
+      ox: g.origin.x,
+      oy: g.origin.y,
+    }
+  }
+  return null
+}
+
+function runProbe(event: PointerEvent): void {
+  if (!renderer || !camera) return
+  const rect = renderer.domElement.getBoundingClientRect()
+  const ndc = new THREE.Vector2(
+    ((event.clientX - rect.left) / rect.width) * 2 - 1,
+    -((event.clientY - rect.top) / rect.height) * 2 + 1,
+  )
+  raycaster.setFromCamera(ndc, camera)
+
+  let best:
+    | {
+        d: DisplayItem
+        cloud: CloudData
+        index: number
+        point: THREE.Vector3
+        dist: number
+      }
+    | null = null
+  for (const [topic, entry] of dynamicLayers.entries()) {
+    if (!(entry.layer instanceof PointCloudLayer) || !entry.layer.object.visible) continue
+    const d = state.displays.find((x) => x.topic === topic && x.enabled && x.source !== undefined)
+    if (!d) continue
+    const cloud = d.source === 'pcd' ? getPcdCloud(d.id) : lastTopicCloud.get(topic)
+    if (!cloud || !cloud.count) continue
+    raycaster.params.Points.threshold = Math.max(0.06, (d.pointSize || 0.08) * 1.8)
+    const hits = raycaster.intersectObject(entry.layer.object, false)
+    const hit = hits[0]
+    if (!hit || hit.index == null || hit.index >= cloud.count) continue
+    if (!best || hit.distance < best.dist) {
+      best = { d, cloud, index: hit.index, point: hit.point.clone(), dist: hit.distance }
+    }
+  }
+
+  if (best) {
+    const { d, cloud, index, point } = best
+    const local: [number, number, number] = [
+      cloud.positions[index * 3] ?? 0,
+      cloud.positions[index * 3 + 1] ?? 0,
+      cloud.positions[index * 3 + 2] ?? 0,
+    ]
+    const intensity = cloud.intensity && index < cloud.intensity.length ? cloud.intensity[index] : null
+    probeInfo.value = {
+      topic: d.topic,
+      x: point.x,
+      y: point.y,
+      z: point.z,
+      local,
+      localFrame: cloud.frame || 'map',
+      index,
+      intensity,
+      colorMode: d.colorMode,
+      grid: probeGridAt(point.x, point.y),
+    }
+    probeGroup.position.copy(point)
+    probeGroup.visible = true
+    return
+  }
+
+  const ground = pointerToGround(event)
+  if (!ground) {
+    clearProbe()
+    return
+  }
+  const grid = probeGridAt(ground.x, ground.y)
+  if (!grid) {
+    clearProbe()
+    return
+  }
+  probeInfo.value = {
+    topic: `栅格 · ${grid.topic}`,
+    x: ground.x,
+    y: ground.y,
+    z: 0,
+    local: [ground.x, ground.y, 0],
+    localFrame: 'map',
+    index: -1,
+    intensity: null,
+    colorMode: '',
+    grid,
+  }
+  probeGroup.position.set(ground.x, ground.y, 0.05)
+  probeGroup.visible = true
+}
+
 function onPointerDown(event: PointerEvent): void {
   if (event.button !== 0) return
+
+  if (probeActive.value) {
+    runProbe(event)
+    return
+  }
 
   if (state.measure.active) {
     const point = pointerToGround(event)
@@ -700,6 +899,7 @@ function onKeyDown(event: KeyboardEvent): void {
       if (controls) controls.enabled = true
     }
     if (state.measure.active) clearMeasure()
+    if (probeInfo.value) clearProbe()
     return
   }
   if (event.key === 'm' || event.key === 'M') {
@@ -867,6 +1067,17 @@ function animate(): void {
 
   controls.update()
   renderer.render(scene, camera)
+  if (now - lastStatsPublish > 500) {
+    lastStatsPublish = now
+    const info = renderer.info
+    state.rendererStats = {
+      calls: info.render.calls || 0,
+      points: info.render.points || 0,
+      triangles: info.render.triangles || 0,
+      geometries: info.memory.geometries || 0,
+      textures: info.memory.textures || 0,
+    }
+  }
 }
 
 watch(
@@ -1193,5 +1404,39 @@ onBeforeUnmount(() => {
   color: #7dd3fc;
   border-color: rgba(56, 189, 248, 0.4);
   background: rgba(56, 189, 248, 0.14);
+}
+.viewport.probing :deep(canvas) {
+  cursor: crosshair;
+}
+.probe-card {
+  position: absolute;
+  right: 14px;
+  bottom: 58px;
+  z-index: 8;
+  width: min(360px, calc(100% - 28px));
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  border-radius: 7px;
+  background: rgba(9, 15, 22, 0.94);
+  box-shadow: 0 8px 26px rgba(0, 0, 0, 0.45);
+  color: #cfe4f5;
+}
+.probe-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-bottom: 1px solid rgba(30, 42, 56, 0.8);
+  color: #fcd34d;
+  font-size: 11px;
+}
+.probe-body {
+  padding: 7px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 10px;
+  line-height: 1.45;
+  word-break: break-word;
 }
 </style>

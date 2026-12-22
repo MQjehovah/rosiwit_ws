@@ -181,6 +181,35 @@ if (broken && broken.localization) {
   assert(broken.mapping && broken.mapping.keyframes === null, 'mapping.keyframes 非数值 -> null')
 }
 
+// 匹配透视扩展字段（协方差/残差/耗时）
+{
+  const matrix = new Array(36).fill(0)
+  matrix[3 * 6 + 3] = 0.04
+  matrix[4 * 6 + 4] = 0.09
+  matrix[2 * 6 + 2] = 0.0004
+  const cov = parseSlamState(
+    JSON.stringify({
+      localization: {
+        match: {
+          residual: 0.012,
+          rmse: 0.034,
+          iterations: 5,
+          solver_ms: 18.5,
+          eval_ms: 2.5,
+          time_limited: true,
+          smallest_eig_ratio: 0.02,
+          covariance: { matrix, diag: matrix.filter((_, i) => i % 7 === 0), sigma: [0, 0, 0.02, 0.2, 0.3, 0] },
+        },
+      },
+    }),
+  )
+  const m = cov && cov.localization && cov.localization.match
+  assert(m && m.residual === 0.012 && m.iterations === 5 && m.timeLimited === true, 'match 扩展字段')
+  assert(m && m.covariance && m.covariance.matrix.length === 36 && m.covariance.sigma[4] === 0.3, 'match 协方差解析')
+  const noCov = parseSlamState('{"localization":{"match":{"covariance":{"matrix":[1,2,3]}}}}')
+  assert(noCov && noCov.localization && noCov.localization.match.covariance === null, '非法协方差矩阵 -> null')
+}
+
 // 多出来的字段忽略
 const extra = parseSlamState('{"mode":"mapping","brand_new_field":123,"localization":{"status":"INIT","future":true}}')
 assert(extra && extra.mode === 'mapping' && extra.localization.status === 'INIT', '未知字段忽略')

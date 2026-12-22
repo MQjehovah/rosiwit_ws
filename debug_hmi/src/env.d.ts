@@ -16,3 +16,18 @@ declare module '*.vue' {
   const component: DefineComponent<{}, {}, any>
   export default component
 }
+
+interface Window {
+  hmiDesktop?: {
+    isDesktop: boolean
+    platform: string
+    versions: { electron: string; chrome: string; node: string }
+    getSystemStats?: () => Promise<{
+      ok: boolean
+      cpuPercent?: number
+      memoryMB?: number
+      processCount?: number
+      error?: string
+    }>
+  }
+}

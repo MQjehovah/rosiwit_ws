@@ -11,6 +11,7 @@ self.onmessage = async (ev: MessageEvent) => {
       const data = await decodeCloud(frame)
       const transfer: Transferable[] = [data.positions.buffer]
       if (data.colors) transfer.push(data.colors.buffer)
+      if (data.intensity) transfer.push(data.intensity.buffer)
       ;(self as any).postMessage({ id, ok: true, data }, transfer)
     }
   } catch (e) {
