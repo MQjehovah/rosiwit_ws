@@ -25,17 +25,46 @@
     <div v-if="noSources" class="empty-hint">
       在左侧「话题」里添加要订阅的话题
     </div>
-    <div v-if="state.measure.active || state.measure.a" class="hud hud-measure">
-      <span v-if="!state.measure.a" class="chip">测距：点第一个点</span>
-      <span v-else-if="!state.measure.b" class="chip">测距：点第二个点</span>
-      <span v-else class="chip accent">
-        测距 {{ state.measureDistance.toFixed(2) }} m
-        <template v-if="state.measure.a && state.measure.b">
-          · Δx {{ Math.abs(state.measure.b.x - state.measure.a.x).toFixed(2) }} · Δy
-          {{ Math.abs(state.measure.b.y - state.measure.a.y).toFixed(2) }}
-        </template>
-      </span>
-      <button class="chip-btn" @click="clearMeasure">清除</button>
+    <div v-if="state.measure.active || state.measure.a || state.measure.points.length" class="hud hud-measure">
+      <template v-if="state.measure.mode === 'distance'">
+        <span v-if="!state.measure.a" class="chip">测距：点第一个点</span>
+        <span v-else-if="!state.measure.b" class="chip">测距：点第二个点</span>
+        <span v-else class="chip accent">
+          空间 {{ state.measureDistance.toFixed(2) }} m · 水平
+          {{ state.measureHorizontal.toFixed(2) }} m · Δz {{ state.measureDz.toFixed(2) }} m
+        </span>
+        <button v-if="state.measure.a" class="chip-btn" @click="copyMeasurePoint(state.measure.a, 'A')">
+          复制A
+        </button>
+        <button v-if="state.measure.b" class="chip-btn" @click="copyMeasurePoint(state.measure.b, 'B')">
+          复制B
+        </button>
+      </template>
+      <template v-else>
+        <span v-if="state.measure.points.length < 3" class="chip">
+          面积：已点 {{ state.measure.points.length }} 个点（至少 3 个）
+        </span>
+        <span v-else class="chip accent">
+          面积 {{ state.measureArea.toFixed(2) }} m² · 周长
+          {{ state.measurePerimeter.toFixed(2) }} m · {{ state.measure.points.length }} 点
+        </span>
+        <button
+          class="chip-btn"
+          :disabled="state.measure.points.length < 3"
+          @click="copyMeasurePolygon"
+        >
+          复制点
+        </button>
+      </template>
+      <button
+        v-if="state.measure.active"
+        class="chip-btn"
+        @click="setMeasureMode(state.measure.mode === 'distance' ? 'area' : 'distance')"
+      >
+        {{ state.measure.mode === 'distance' ? '面积模式' : '测距模式' }}
+      </button>
+      <button v-if="state.measure.active" class="chip-btn" @click="undoMeasurePoint">撤销</button>
+      <button v-if="state.measure.active" class="chip-btn" @click="clearMeasure">清除</button>
     </div>
 
     <div v-if="probeInfo" class="probe-card">
@@ -44,10 +73,10 @@
         <button class="chip-btn" @click="clearProbe">×</button>
       </div>
       <div class="probe-body mono">
-        <div>map xyz {{ probeInfo.x.toFixed(3) }} {{ probeInfo.y.toFixed(3) }} {{ probeInfo.z.toFixed(3) }}</div>
-        <div v-if="probeInfo.localFrame && probeInfo.localFrame !== 'map'">
-          local({{ probeInfo.localFrame }}) xyz
-          {{ probeInfo.local[0].toFixed(3) }} {{ probeInfo.local[1].toFixed(3) }} {{ probeInfo.local[2].toFixed(3) }}
+        <div v-for="row in probeFrameRows" :key="row.frame" class="probe-coord">
+          <span class="probe-frame">{{ row.frame }}</span>
+          <span class="probe-xyz">{{ row.pt ? row.text : '—' }}</span>
+          <button class="chip-btn" :disabled="!row.pt" @click="copyText(row.text, row.frame)">复制</button>
         </div>
         <div v-if="probeInfo.index >= 0">point #{{ probeInfo.index }} · frame {{ probeInfo.localFrame || '—' }}</div>
         <div v-if="probeInfo.intensity !== null">
@@ -101,16 +130,20 @@ import {
   onTopicGrid,
   pushLog,
   ros,
+  setMeasureMode,
   setMeasurePoint,
   setPendingPose,
   state,
   tfTree,
   toggleMeasure,
+  undoMeasurePoint,
   type DisplayItem,
+  type MeasurePoint,
 } from '../ros/app'
 import { loadGridCache, saveGridCache } from '../ros/gridCache'
 import { laserToCloud, type CloudData, type GridData } from '../ros/decode'
 import { quatToRpy } from '../ros/tf'
+import { transformPoint } from '../ros/coords'
 import {
   applyTransform,
   GridMapLayer,
@@ -154,22 +187,22 @@ const groundPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0)
 const raycaster = new THREE.Raycaster()
 
 const measureGroup = new THREE.Group()
+const MAX_MEASURE_DOTS = 32
 const measureLineGeom = new THREE.BufferGeometry()
 measureLineGeom.setAttribute(
   'position',
-  new THREE.BufferAttribute(new Float32Array([0, 0, 0.05, 0, 0, 0.05]), 3),
+  new THREE.BufferAttribute(new Float32Array((MAX_MEASURE_DOTS + 1) * 3), 3),
 )
+measureLineGeom.setDrawRange(0, 0)
 const measureLine = new THREE.Line(
   measureLineGeom,
   new THREE.LineDashedMaterial({ color: 0xfbbf24, dashSize: 0.35, gapSize: 0.2 }),
 )
-measureLine.computeLineDistances()
-const measureDots = [0, 1].map(() => {
-  const dot = new THREE.Mesh(
-    new THREE.RingGeometry(0.12, 0.2, 24),
-    new THREE.MeshBasicMaterial({ color: 0xfbbf24, side: THREE.DoubleSide }),
-  )
-  dot.position.z = 0.05
+const measureDotGeom = new THREE.RingGeometry(0.12, 0.2, 24)
+const measureDotMaterial = new THREE.MeshBasicMaterial({ color: 0xfbbf24, side: THREE.DoubleSide })
+const measureDots = Array.from({ length: MAX_MEASURE_DOTS }, () => {
+  const dot = new THREE.Mesh(measureDotGeom, measureDotMaterial)
+  dot.visible = false
   return dot
 })
 measureGroup.add(measureLine, ...measureDots)
@@ -211,6 +244,54 @@ interface ProbeInfo {
 
 const probeInfo = ref<ProbeInfo | null>(null)
 let lastStatsPublish = 0
+
+const probeFrameRows = computed(() => {
+  const info = probeInfo.value
+  if (!info) return []
+  void state.tfVersion
+  const mapPt = { x: info.x, y: info.y, z: info.z }
+  const candidates = ['map', 'odom', 'base_link', 'lidar']
+  if (info.localFrame) candidates.push(info.localFrame)
+  const frames = Array.from(
+    new Set(
+      candidates.filter(
+        (f) => f === 'map' || f === info.localFrame || state.frames.includes(f),
+      ),
+    ),
+  ).slice(0, 6)
+  return frames.map((frame) => {
+    const pt = transformPoint(mapPt, frame, 'map', tfTree)
+    return {
+      frame,
+      pt,
+      text: pt ? `${pt.x.toFixed(4)} ${pt.y.toFixed(4)} ${pt.z.toFixed(4)}` : '',
+    }
+  })
+})
+
+async function copyText(text: string, label: string): Promise<void> {
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    pushLog('info', `已复制 ${label} 坐标：${text}`)
+  } catch (e) {
+    pushLog('warn', `复制失败：${(e as Error).message}`)
+  }
+}
+
+function copyMeasurePoint(point: MeasurePoint, label: string): void {
+  void copyText(
+    `${point.x.toFixed(4)} ${point.y.toFixed(4)} ${point.z.toFixed(4)}`,
+    `测点 ${label} (map)`,
+  )
+}
+
+function copyMeasurePolygon(): void {
+  const text = state.measure.points
+    .map((p, i) => `${i + 1}: ${p.x.toFixed(4)}, ${p.y.toFixed(4)}, ${p.z.toFixed(4)}`)
+    .join('\n')
+  void copyText(text, '测量多边形 (map)')
+}
 
 const unsubs: Array<() => void> = []
 const warned = new Set<string>()
@@ -598,21 +679,41 @@ function applyVisibility(): void {
 // ---------------------------------------------------------------- interactions
 
 function syncMeasure(): void {
-  const { active, a, b } = state.measure
-  measureGroup.visible = active && !!a
-  measureDots[0].visible = !!a
-  measureDots[1].visible = !!b
-  if (a) measureDots[0].position.set(a.x, a.y, 0.05)
-  if (b) measureDots[1].position.set(b.x, b.y, 0.05)
-  if (a && b) {
-    const pos = measureLineGeom.getAttribute('position') as THREE.BufferAttribute
-    pos.setXYZ(0, a.x, a.y, 0.05)
-    pos.setXYZ(1, b.x, b.y, 0.05)
-    pos.needsUpdate = true
+  const { active, mode, a, b, points } = state.measure
+  const shown = mode === 'area' ? points : a ? (b ? [a, b] : [a]) : []
+  measureGroup.visible = active && shown.length > 0
+  measureDots.forEach((dot, i) => {
+    const p = shown[i]
+    dot.visible = !!p
+    if (p) dot.position.set(p.x, p.y, p.z + 0.04)
+  })
+  const pos = measureLineGeom.getAttribute('position') as THREE.BufferAttribute
+  let n = 0
+  if (mode === 'distance') {
+    if (a && b) {
+      pos.setXYZ(0, a.x, a.y, a.z + 0.02)
+      pos.setXYZ(1, b.x, b.y, b.z + 0.02)
+      n = 2
+    }
+  } else if (points.length >= 2) {
+    for (let i = 0; i < points.length && i < MAX_MEASURE_DOTS; i++) {
+      const p = points[i]
+      pos.setXYZ(i, p.x, p.y, p.z + 0.02)
+    }
+    n = Math.min(points.length, MAX_MEASURE_DOTS)
+    if (points.length >= 3) {
+      const p = points[0]
+      pos.setXYZ(n, p.x, p.y, p.z + 0.02)
+      n++
+    }
+  }
+  pos.needsUpdate = true
+  measureLineGeom.setDrawRange(0, n)
+  measureLine.visible = n >= 2
+  if (n >= 2) {
     measureLineGeom.computeBoundingSphere()
     measureLine.computeLineDistances()
   }
-  measureLine.visible = !!(a && b)
 }
 
 function setupScene(): void {
@@ -757,8 +858,14 @@ function probeGridAt(wx: number, wy: number): ProbeGridInfo | null {
   return null
 }
 
-function runProbe(event: PointerEvent): void {
-  if (!renderer || !camera) return
+function raycastCloudPoint(event: PointerEvent | MouseEvent): {
+  d: DisplayItem
+  cloud: CloudData
+  index: number
+  point: THREE.Vector3
+  dist: number
+} | null {
+  if (!renderer || !camera) return null
   const rect = renderer.domElement.getBoundingClientRect()
   const ndc = new THREE.Vector2(
     ((event.clientX - rect.left) / rect.width) * 2 - 1,
@@ -766,15 +873,13 @@ function runProbe(event: PointerEvent): void {
   )
   raycaster.setFromCamera(ndc, camera)
 
-  let best:
-    | {
-        d: DisplayItem
-        cloud: CloudData
-        index: number
-        point: THREE.Vector3
-        dist: number
-      }
-    | null = null
+  let best: {
+    d: DisplayItem
+    cloud: CloudData
+    index: number
+    point: THREE.Vector3
+    dist: number
+  } | null = null
   for (const [topic, entry] of dynamicLayers.entries()) {
     if (!(entry.layer instanceof PointCloudLayer) || !entry.layer.object.visible) continue
     const d = state.displays.find((x) => x.topic === topic && x.enabled && x.source !== undefined)
@@ -789,6 +894,12 @@ function runProbe(event: PointerEvent): void {
       best = { d, cloud, index: hit.index, point: hit.point.clone(), dist: hit.distance }
     }
   }
+  return best
+}
+
+function runProbe(event: PointerEvent): void {
+  if (!renderer || !camera) return
+  const best = raycastCloudPoint(event)
 
   if (best) {
     const { d, cloud, index, point } = best
@@ -850,8 +961,9 @@ function onPointerDown(event: PointerEvent): void {
   }
 
   if (state.measure.active) {
-    const point = pointerToGround(event)
-    if (point) setMeasurePoint(point.x, point.y)
+    const hit = raycastCloudPoint(event)
+    const point = hit ? hit.point : pointerToGround(event)
+    if (point) setMeasurePoint(point.x, point.y, point.z)
     return
   }
 
@@ -1215,6 +1327,9 @@ onBeforeUnmount(() => {
   left: 50%;
   transform: translateX(-50%);
   align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+  max-width: calc(100% - 40px);
   pointer-events: auto;
   z-index: 5;
 }
@@ -1440,5 +1555,28 @@ onBeforeUnmount(() => {
   font-size: 10px;
   line-height: 1.45;
   word-break: break-word;
+}
+.probe-coord {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr) auto;
+  gap: 5px;
+  align-items: center;
+}
+.probe-frame {
+  color: #7f97ab;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.probe-xyz {
+  color: #cfe4f5;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.probe-coord .chip-btn {
+  padding: 1px 5px;
+  font-size: 9px;
 }
 </style>

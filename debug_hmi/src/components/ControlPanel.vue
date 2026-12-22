@@ -351,6 +351,55 @@
 
       <details class="sec">
         <summary>
+          <span class="sec-title">服务调用台</span>
+          <span class="sec-meta">{{ serviceBusy ? '调用中…' : serviceName }}</span>
+        </summary>
+        <div class="sec-body">
+          <div class="row">
+            <select v-model="serviceName" class="select mini-select grow" @change="onServiceChange">
+              <option v-for="s in SERVICE_OPTIONS" :key="s.name" :value="s.name">{{ s.name }}</option>
+            </select>
+            <button
+              class="btn small"
+              :disabled="serviceBusy || state.status !== 'open'"
+              @click="callGenericService"
+            >
+              {{ serviceBusy ? '调用中…' : '调用' }}
+            </button>
+          </div>
+          <textarea
+            v-model="serviceArgsText"
+            class="input service-args"
+            rows="5"
+            spellcheck="false"
+            placeholder='JSON 参数，例如 {"mode": 1}'
+          ></textarea>
+          <div class="row">
+            <button class="btn small" @click="fillServiceTemplate">填充示例</button>
+            <button class="btn small" :disabled="!serviceResult" @click="copyServiceResult">复制结果</button>
+          </div>
+          <pre v-if="serviceResult" class="diag-pre service-result-pre">{{ serviceResult }}</pre>
+          <div v-if="serviceHistory.length" class="svc-history">
+            <div class="svc-history-title">最近调用</div>
+            <button
+              v-for="h in serviceHistory"
+              :key="h.id"
+              class="svc-history-row"
+              :class="h.ok ? 'ok' : 'bad'"
+              :title="h.args"
+              @click="loadServiceHistory(h)"
+            >
+              <span class="mono">{{ h.time }}</span>
+              <span class="svc-name">{{ h.name }}</span>
+              <span class="svc-state">{{ h.ok ? '成功' : '失败' }}</span>
+            </button>
+          </div>
+          <p class="note">仅调用 bridge 白名单服务；执行前会显示 JSON 并二次确认。</p>
+        </div>
+      </details>
+
+      <details class="sec">
+        <summary>
           <span class="sec-title">设备 / 地图管理</span>
           <span class="sec-meta">{{ state.slam.map_name || '—' }}</span>
         </summary>
@@ -413,6 +462,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import {
   addDisplay,
   bridge,
+  callService,
   changeDisplaySource,
   dockPluginToCanvas,
   dumpRecorder,
@@ -580,6 +630,118 @@ const gridInfo = computed(() => {
   if (!state.gridTime) return ''
   return `${(state.gridCells / 1e6).toFixed(1)}M 格 · ${ageText(Date.now() - state.gridTime)}前`
 })
+
+// -------------------------------------------------------------- service console
+
+interface ServiceHistoryItem {
+  id: number
+  time: string
+  name: string
+  args: string
+  ok: boolean
+  result: string
+}
+
+const SERVICE_OPTIONS = [
+  { name: '/slam/mode_switch', template: '{\n  "mode": 1\n}' },
+  { name: '/slam/dump_recorder', template: '{}' },
+  { name: '/stop_map_operation', template: '{}' },
+  { name: '/switch_map', template: '{}' },
+  { name: '/localization/switch_map', template: '{}' },
+  { name: '/relocation', template: '{}' },
+  { name: '/localization/relocalize', template: '{}' },
+  { name: '/localization/set_initial_pose', template: '{}' },
+  { name: '/update_map_operation', template: '{}' },
+]
+
+const serviceName = ref(SERVICE_OPTIONS[0].name)
+const serviceArgsText = ref(SERVICE_OPTIONS[0].template)
+const serviceResult = ref('')
+const serviceBusy = ref(false)
+const serviceHistory = ref<ServiceHistoryItem[]>([])
+let serviceHistorySeq = 1
+
+function templateForService(name: string): string {
+  if (name === '/stop_map_operation' || name === '/switch_map' || name === '/localization/switch_map' || name === '/relocation') {
+    return JSON.stringify({ map_name: state.slam.map_name || '' }, null, 2)
+  }
+  return SERVICE_OPTIONS.find((s) => s.name === name)?.template ?? '{}'
+}
+
+function fillServiceTemplate(): void {
+  serviceArgsText.value = templateForService(serviceName.value)
+}
+
+function onServiceChange(): void {
+  serviceResult.value = ''
+  fillServiceTemplate()
+}
+
+function pushServiceHistory(ok: boolean, result: string): void {
+  const d = new Date()
+  const pad = (n: number) => String(n).padStart(2, '0')
+  serviceHistory.value.unshift({
+    id: serviceHistorySeq++,
+    time: `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`,
+    name: serviceName.value,
+    args: serviceArgsText.value,
+    ok,
+    result,
+  })
+  if (serviceHistory.value.length > 8) serviceHistory.value.length = 8
+}
+
+async function callGenericService(): Promise<void> {
+  if (serviceBusy.value || state.status !== 'open') return
+  let args: Record<string, unknown>
+  try {
+    const parsed = JSON.parse(serviceArgsText.value.trim() || '{}')
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('参数必须是 JSON 对象')
+    }
+    args = parsed as Record<string, unknown>
+  } catch (e) {
+    serviceResult.value = `JSON 解析失败：${(e as Error).message}`
+    return
+  }
+  const preview = JSON.stringify(args, null, 2)
+  if (!window.confirm(`调用服务 ${serviceName.value}？\n${preview}`)) return
+  serviceBusy.value = true
+  try {
+    const res = await callService(serviceName.value, args, 20000)
+    const text = JSON.stringify(res, null, 2)
+    serviceResult.value = text
+    pushServiceHistory(true, text)
+  } catch (e) {
+    const text = (e as Error).message
+    serviceResult.value = text
+    pushServiceHistory(false, text)
+  } finally {
+    serviceBusy.value = false
+  }
+}
+
+function loadServiceHistory(h: ServiceHistoryItem): void {
+  serviceName.value = h.name
+  serviceArgsText.value = h.args
+  serviceResult.value = h.result
+}
+
+async function copyServiceResult(): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(serviceResult.value)
+    pushLog('info', '已复制服务调用结果')
+  } catch (e) {
+    pushLog('warn', `复制失败：${(e as Error).message}`)
+  }
+}
+
+function onControlTabEvent(e: Event): void {
+  const tabName = (e as CustomEvent<string>).detail
+  if (tabName === 'topics' || tabName === 'plugins' || tabName === 'tools') {
+    tab.value = tabName
+  }
+}
 
 const selectedMapUuid = ref('')
 const selectedMap = computed(() => state.maps.find((m) => m.uuid === selectedMapUuid.value) || null)
@@ -756,6 +918,7 @@ onMounted(() => {
   window.addEventListener('pointerup', onGlobalStop)
   window.addEventListener('pointercancel', onGlobalStop)
   window.addEventListener('blur', onGlobalStop)
+  window.addEventListener('hmi:control-tab', onControlTabEvent)
   document.addEventListener('visibilitychange', onVisibilityChange)
   void refreshCacheInfo()
 })
@@ -772,6 +935,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('pointerup', onGlobalStop)
   window.removeEventListener('pointercancel', onGlobalStop)
   window.removeEventListener('blur', onGlobalStop)
+  window.removeEventListener('hmi:control-tab', onControlTabEvent)
   document.removeEventListener('visibilitychange', onVisibilityChange)
 })
 </script>
@@ -1185,6 +1349,64 @@ onBeforeUnmount(() => {
 }
 
 .mini.danger {
+  color: #fca5a5;
+}
+
+.service-args {
+  width: 100%;
+  margin-top: 6px;
+  resize: vertical;
+  min-height: 86px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
+  line-height: 1.45;
+}
+.service-result-pre {
+  max-height: 150px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.svc-history {
+  margin-top: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.svc-history-title {
+  color: var(--dim);
+  font-size: 9px;
+  margin-bottom: 1px;
+}
+.svc-history-row {
+  display: grid;
+  grid-template-columns: 54px minmax(0, 1fr) auto;
+  gap: 5px;
+  align-items: center;
+  width: 100%;
+  padding: 2px 4px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: #0b141d;
+  color: #8fa7bb;
+  font-size: 9.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.svc-history-row:hover {
+  border-color: #2b4054;
+}
+.svc-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.svc-state {
+  font-size: 9px;
+}
+.svc-history-row.ok .svc-state {
+  color: #6ee7b7;
+}
+.svc-history-row.bad .svc-state {
   color: #fca5a5;
 }
 

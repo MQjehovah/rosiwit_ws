@@ -15,9 +15,41 @@
         <span>累计 {{ bytesText(state.totalBytes) }}</span>
       </div>
       <div class="rm-sub">
-        <span>丢帧 {{ droppedTotal }}</span>
+        <span>桥端丢帧 {{ droppedTotal }}</span>
+        <span>前端丢帧 {{ state.link.droppedFrames }}</span>
         <span>显示项 {{ state.displays.filter((d) => d.enabled).length }}</span>
       </div>
+      <div class="rm-grid link-grid">
+        <div>
+          <span class="rm-label">WebSocket 延迟</span>
+          <b :class="latencyClass">{{ state.link.latencyMs >= 0 ? state.link.latencyMs.toFixed(1) + ' ms' : '—' }}</b>
+        </div>
+        <div>
+          <span class="rm-label">抖动</span>
+          <b>{{ state.link.jitterMs.toFixed(1) }} ms</b>
+        </div>
+        <div>
+          <span class="rm-label">握手耗时</span>
+          <b>{{ state.link.connectMs ? state.link.connectMs + ' ms' : '—' }}</b>
+        </div>
+        <div>
+          <span class="rm-label">重连次数</span>
+          <b :class="{ warn: state.link.reconnectCount > 0 }">{{ state.link.reconnectCount }}</b>
+        </div>
+        <div>
+          <span class="rm-label">bridge 版本</span>
+          <b>{{ state.bridgeVersion ? 'v' + state.bridgeVersion : '—' }}</b>
+        </div>
+        <div>
+          <span class="rm-label">累计帧数</span>
+          <b>{{ compact(state.link.frames) }}</b>
+        </div>
+      </div>
+      <div class="rm-title rate-title">吞吐趋势（最近 30s）</div>
+      <svg v-if="rateSpark" class="rate-spark" viewBox="0 0 120 24" preserveAspectRatio="none">
+        <polyline :points="rateSpark" />
+      </svg>
+      <div v-else class="rate-empty">等待吞吐数据…</div>
       <div v-if="topTopics.length" class="rm-list">
         <div class="rm-list-head">
           <span>话题</span>
@@ -107,7 +139,9 @@ const heap = reactive({
 })
 
 let timer: number | null = null
+let rateTimer: number | null = null
 let disposed = false
+const rateHistory = ref<number[]>([])
 
 async function poll(): Promise<void> {
   const mem = (performance as any).memory
@@ -136,10 +170,33 @@ async function poll(): Promise<void> {
 onMounted(() => {
   void poll()
   timer = window.setInterval(() => void poll(), 1000)
+  rateTimer = window.setInterval(() => {
+    const next = state.totalRate
+    rateHistory.value.push(Number.isFinite(next) ? next : 0)
+    if (rateHistory.value.length > 60) rateHistory.value.shift()
+  }, 500)
 })
 onBeforeUnmount(() => {
   disposed = true
   if (timer !== null) clearInterval(timer)
+  if (rateTimer !== null) clearInterval(rateTimer)
+})
+
+const rateSpark = computed(() => {
+  const h = rateHistory.value
+  if (h.length < 2) return ''
+  const max = Math.max(...h, 1)
+  return h
+    .map((v, i) => `${((i / (h.length - 1)) * 120).toFixed(1)},${(22 - (v / max) * 22).toFixed(1)}`)
+    .join(' ')
+})
+
+const latencyClass = computed(() => {
+  const v = state.link.latencyMs
+  if (v < 0) return ''
+  if (v > 300) return 'bad'
+  if (v > 100) return 'warn'
+  return 'ok'
 })
 
 const droppedTotal = computed(() =>
@@ -245,6 +302,32 @@ function compact(n: number): string {
   flex-wrap: wrap;
   margin-top: 4px;
   color: #6f8396;
+  font-size: 9.5px;
+}
+.link-grid {
+  margin-top: 6px;
+}
+.rate-title {
+  margin-top: 6px;
+  margin-bottom: 2px;
+}
+.rate-spark {
+  display: block;
+  width: 100%;
+  height: 36px;
+  border: 1px solid rgba(30, 42, 56, 0.7);
+  border-radius: 4px;
+  background: #080e15;
+}
+.rate-spark polyline {
+  fill: none;
+  stroke: #38bdf8;
+  stroke-width: 1.2;
+  vector-effect: non-scaling-stroke;
+}
+.rate-empty {
+  padding: 5px 0;
+  color: #54687a;
   font-size: 9.5px;
 }
 .rm-list {

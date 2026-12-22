@@ -229,6 +229,13 @@ export class BridgeClient {
   /** 客户端帧预算：积压超过该数量时丢弃最旧帧，避免弱网把 UI 拖死 */
   maxPendingFrames = 32
   droppedFrames = 0
+  readonly linkStats = {
+    frames: 0,
+    bytes: 0,
+    reconnectCount: 0,
+    connectMs: 0,
+  }
+  private connectStartedAt = 0
   decodePoolSize = Math.max(
     1,
     Math.min(4, (typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 2 : 2) - 1),
@@ -285,6 +292,7 @@ export class BridgeClient {
       return Promise.reject(new Error('未配置桥接地址'))
     }
 
+    if (!this.connecting) this.connectStartedAt = Date.now()
     const ws = new WebSocket(this.url)
     ws.binaryType = 'arraybuffer'
     this.ws = ws
@@ -331,7 +339,11 @@ export class BridgeClient {
       if (this.autoReconnect && !this.manualClose) this.scheduleReconnect()
     }
     ws.onmessage = (ev: MessageEvent) => {
-      if (ev.data instanceof ArrayBuffer) this.enqueueFrame(new Uint8Array(ev.data))
+      if (ev.data instanceof ArrayBuffer) {
+        this.linkStats.frames++
+        this.linkStats.bytes += ev.data.byteLength
+        this.enqueueFrame(new Uint8Array(ev.data))
+      }
     }
 
     return this.connecting
@@ -362,6 +374,7 @@ export class BridgeClient {
 
   private scheduleReconnect(): void {
     this.clearReconnect()
+    this.linkStats.reconnectCount++
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null
       if (this.manualClose) return
@@ -736,6 +749,9 @@ export class BridgeClient {
       }
       this.lastError = ''
       this.connecting = null
+      if (this.connectStartedAt > 0) {
+        this.linkStats.connectMs = Math.max(0, Date.now() - this.connectStartedAt)
+      }
       for (const waiter of this.helloWaiters.splice(0)) {
         clearTimeout(waiter.timer)
         waiter.resolve()
