@@ -80,6 +80,7 @@ void EkfPoseFusion::reset(const PoseStamped& pose) {
     m_have_prev_match = false;
     m_odom_slip_weight = 1.0;
     m_diag = FusionDiag{};
+    m_chi2_bypass_frames = 0;
     m_diag.yaw_bias = m_bg_yaw;         // 零偏是传感器属性: 重定位不清, 只清互协方差
     m_P_theta_bg = 0.0;                 // θ 已重新给种, 与零偏不再相关
     m_hist.clear();
@@ -385,7 +386,12 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
         }
     }
     m_diag.last_chi2 = chi2;
-    if (m_cfg.chi2_gate > 0.0 && chi2 > m_cfg.chi2_gate) {
+    bool chi2_bypass = false;
+    if (m_chi2_bypass_frames > 0) {
+        --m_chi2_bypass_frames;
+        chi2_bypass = true;
+    }
+    if (!chi2_bypass && m_cfg.chi2_gate > 0.0 && chi2 > m_cfg.chi2_gate) {
         ++m_diag.rejected_chi2;
         m_Pt.diagonal().array() += 0.02;   // 拒收后放宽, 让下一帧更容易通过
         m_P_rot.array() += 0.005;

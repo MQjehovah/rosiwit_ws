@@ -825,6 +825,8 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
             getv<double>(abc, "corridor_weak_consistency_m", m_abs_cfg.corridor_weak_consistency_m);
         m_abs_cfg.corridor_weak_robust_scale =
             getv<double>(abc, "corridor_weak_robust_scale", m_abs_cfg.corridor_weak_robust_scale);
+        m_abs_cfg.corridor_weak_gain_max =
+            getv<double>(abc, "corridor_weak_gain_max", m_abs_cfg.corridor_weak_gain_max);
     }
     m_store_name = getv<std::string>(loc, "map_store", m_store_name);
     m_store_leaf = getv<double>(loc, "map_store_leaf", m_store_leaf);
@@ -3434,6 +3436,7 @@ void LocalizationPipeline::resetCorridorState() {
     m_last_corridor_submit_travel = 0.0;
     m_match_consensus.reset();
     m_weak_abs_consistency.reset();
+    m_strong_anchor_frames = 0;
 }
 
 void LocalizationPipeline::adoptPoseRelock(const PoseStamped& pose, const char* tag) {
@@ -3449,6 +3452,7 @@ void LocalizationPipeline::adoptPoseRelock(const PoseStamped& pose, const char* 
     m_has_cached_target = false;
     m_deskew_prev_valid = false;
     m_maha_bypass_frames = 5;
+    m_strong_anchor_frames = 0;
     m_corr_prev_valid = false;
     m_consistent_cnt = 0;
     {
@@ -3519,14 +3523,35 @@ bool LocalizationPipeline::acceptMatch(const MatchResult& res, const CloudType::
         return false;
     };
     if (!res.converged) return reject("not_converged");
+    // mode 1 走廊弱轴不可观判定: 后面的大修正证据门、平移新息门、Escape 都要用同一口径。
+    const bool dir_update_active =
+        m_fusion_name == "eskf" && m_fusion_cfg.trans_update_mode == 1;
+    Eigen::Vector3d weak = Eigen::Vector3d::Zero();
+    bool have_weak = false;
+    if (dir_update_active) {
+        weak = Eigen::Vector3d(res.trans_weak_dir.x(), res.trans_weak_dir.y(), 0.0);
+        if (weak.norm() > 1e-6) { weak.normalize(); have_weak = true; }
+    }
+    const bool weak_unobservable =
+        have_weak &&
+        (m_corridor_out.state != CorridorState::Normal ||
+         (m_accept_cfg.degenerate_trans_ratio > 0.0 &&
+          res.trans_ratio >= 0.0 &&
+          res.trans_ratio < m_accept_cfg.degenerate_trans_ratio));
+    bool strong_anchor_bypass = false;
+    if (m_strong_anchor_frames > 0) {
+        --m_strong_anchor_frames;
+        strong_anchor_bypass = true;
+    }
     // Mahalanobis 门控: 修正量相对匹配协方差异常大 -> 判离群, 不采信
     // (协方差加下限: 匹配协方差是估计自身不确定度, 极小时会误拒正常修正)
-    if (m_maha_bypass_frames > 0) {
+    if (strong_anchor_bypass || m_maha_bypass_frames > 0) {
         // 注入位姿 (重定位 / 2D 约束) 后放行几帧. 理由: reset 运动先验会丢掉
         // "3D 匹配 vs IMU 先验" 的固有 roll/pitch 偏置 (~12°), 创新门限会因此
         // 每帧都拒; 而拒绝的帧不会进入 onMatch, 偏置永远学不回来 -> 死锁在 INIT.
-        --m_maha_bypass_frames;
-        if (reject_reason) *reject_reason = "bypass_after_reseed";
+        if (m_maha_bypass_frames > 0) --m_maha_bypass_frames;
+        if (reject_reason) *reject_reason =
+            strong_anchor_bypass ? "bypass_after_escape" : "bypass_after_reseed";
     } else if (m_accept_cfg.mahalanobis_gate) {
         Eigen::Matrix<double, 6, 1> e;
         poseInnovation(res.pose, guess, e);
@@ -3591,20 +3616,6 @@ bool LocalizationPipeline::acceptMatch(const MatchResult& res, const CloudType::
         // 2026-12-03: 可观帧沿弱轴的允许新息按**预测沿轴不确定度**放宽 (k·σ_pred):
         // 走廊里 P 随过程噪声增长, 出走廊/特征处沿轴新息就是累计漂移, 固定 0.6m
         // 会把锚回拒掉。可观测方向仍用 max_trans_innov。
-        const bool dir_update_active =
-            m_fusion_name == "eskf" && m_fusion_cfg.trans_update_mode == 1;
-        Eigen::Vector3d weak = Eigen::Vector3d::Zero();
-        bool have_weak = false;
-        if (dir_update_active) {
-            weak = Eigen::Vector3d(res.trans_weak_dir.x(), res.trans_weak_dir.y(), 0.0);
-            if (weak.norm() > 1e-6) { weak.normalize(); have_weak = true; }
-        }
-        const bool weak_unobservable =
-            have_weak &&
-            (m_corridor_out.state != CorridorState::Normal ||
-             (m_accept_cfg.degenerate_trans_ratio > 0.0 &&
-              res.trans_ratio >= 0.0 &&
-              res.trans_ratio < m_accept_cfg.degenerate_trans_ratio));
         const Eigen::Vector3d d = e.tail<3>();
         double perp = d.norm();
         double along = 0.0;
@@ -3624,7 +3635,7 @@ bool LocalizationPipeline::acceptMatch(const MatchResult& res, const CloudType::
                                          std::sqrt(std::max(0.0, var)));
             }
         }
-        if (m_accept_cfg.max_trans_innov > 0.0 &&
+        if (!strong_anchor_bypass && m_accept_cfg.max_trans_innov > 0.0 &&
             (perp > m_accept_cfg.max_trans_innov * std::sqrt(widen) ||
              along > along_cap * std::sqrt(widen))) {
             return reject("innov_trans");
@@ -3642,11 +3653,19 @@ bool LocalizationPipeline::acceptMatch(const MatchResult& res, const CloudType::
         const double corr_rot =
             std::acos(std::max(-1.0, std::min(1.0, (dR_ev.trace() - 1.0) * 0.5))) *
             57.2957795;
-        const double corr_t = (res.pose.trans - guess.trans).norm();
+        // 走廊 mode1: 弱轴位移由 directional hold 故意不跟, 原始 3D 匹配与先验沿弱轴
+        // 差 >0.8m 是预期状态, 不能当"大修正无证据"拒绝 —— 否则 coast 累积后会触发
+        // Escape 把位姿瞬移到不可观的原始匹配上 (实机 0.8~0.9m 跳变)。
+        const Eigen::Vector3d corr_vec = res.pose.trans - guess.trans;
+        const double corr_t =
+            (weak_unobservable && have_weak)
+                ? consensusTranslationInnovation(corr_vec.x(), corr_vec.y(),
+                                                 weak.x(), weak.y(), true)
+                : corr_vec.norm();
         // 触发门槛 = 真正的"大跳变"量级 (15°/0.8m)。实测 0.4m/2° 属于正常修正,
         // 用 0.4m 做门槛会把正常修正全部拒掉 -> 位姿无法校正 -> 先验漂移自转 ->
         // 匹配更差 (2026-11-26 16:52 现场第二次丢定位就是这个原因)。
-        if ((corr_rot > 15.0 || corr_t > 0.8) && m_matcher) {
+        if (!strong_anchor_bypass && (corr_rot > 15.0 || corr_t > 0.8) && m_matcher) {
             const double r_guess = m_matcher->evaluateResidual(scan, guess);
             if (r_guess > 1e-9 && res.residual > r_guess * 0.8) {
                 return reject("ambiguous_no_evidence");
@@ -4067,6 +4086,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             }
             // 注入位姿后的门限放行 (见 acceptMatch): 让被 reset 掉的先验偏置重新学回来.
             m_maha_bypass_frames = 5;
+            m_strong_anchor_frames = 0;
             {
                 std::lock_guard<std::mutex> prior_lk(m_prior_mu);
                 if (m_prior) m_prior->resetPose(pending_pose);   // 保留零偏 (重定位自转根因)
@@ -4656,7 +4676,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         bool keep_prior = false;
         accepted = ok && acceptMatch(res, scan, guess, &reject_reason, &keep_prior);
         if (accepted && !keep_prior && res.converged &&
-            m_corridor_out.state != CorridorState::Normal) {
+            m_corridor_out.state != CorridorState::Normal && m_strong_anchor_frames <= 0) {
             // 走廊退化态里 3D 匹配沿廊可能有两个局部解单帧交替, 用固定短窗口一致性压住:
             // 未确认的另一解保持上一确认残差 + guess 运动预测, 连续 3 帧一致才切换.
             double ox = 0.0, oy = 0.0;
@@ -4674,9 +4694,32 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         // 典型场景: 位姿偏出 max_trans_innov 后被永久拒收, 匹配却每帧稳定指向真值.
         // 错误匹配(相似结构)通常帧间乱跳, 过不了这里的"彼此一致"检查.
         if (m_accept_cfg.escape_enabled) {
+            const Eigen::Vector3d esc_delta = res.pose.trans - guess.trans;
+            Eigen::Vector3d esc_weak = Eigen::Vector3d::Zero();
+            bool esc_have_weak = false;
+            bool esc_weak_unobs = false;
+            if (m_fusion_name == "eskf" && m_fusion_cfg.trans_update_mode == 1) {
+                esc_weak = Eigen::Vector3d(res.trans_weak_dir.x(), res.trans_weak_dir.y(), 0.0);
+                if (esc_weak.norm() > 1e-6) {
+                    esc_weak.normalize();
+                    esc_have_weak = true;
+                    esc_weak_unobs =
+                        m_corridor_out.state != CorridorState::Normal ||
+                        (m_accept_cfg.degenerate_trans_ratio > 0.0 &&
+                         res.trans_ratio >= 0.0 &&
+                         res.trans_ratio < m_accept_cfg.degenerate_trans_ratio);
+                }
+            }
+            const double esc_obs_jump = consensusTranslationInnovation(
+                esc_delta.x(), esc_delta.y(), esc_weak.x(), esc_weak.y(),
+                esc_weak_unobs && esc_have_weak);
+            // 走廊弱轴差异不可观: 只有存在可观测方向分歧时才允许 Escape;
+            // 纯沿弱轴的 3D 匹配漂移不能靠 Escape 重置位姿 (会瞬移)。
+            const bool esc_observable =
+                !esc_weak_unobs || esc_obs_jump > m_accept_cfg.escape_consist_trans;
             const bool candidate = !accepted && ok && res.converged && !m_seed_pending &&
-                res.fitness >= m_accept_cfg.min_coverage &&
-                (res.pose.trans - guess.trans).norm() <= m_accept_cfg.escape_max_jump;
+                res.fitness >= m_accept_cfg.min_coverage && esc_observable &&
+                esc_delta.norm() <= m_accept_cfg.escape_max_jump;
             bool consistent = false;
             if (candidate) {
                 if (!m_escape_prev_valid) {
@@ -4705,33 +4748,31 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 f.end_time - m_escape_last_fire_t >= m_accept_cfg.escape_cooldown_s) {
                 // 放行: 位姿直接放到匹配结果上, 并把先验/融合一起重置到该位姿
                 // (与外部注入位姿同一条路径), 之后靠 bypass 让偏置重新学回来.
-                const double jump = (res.pose.trans - guess.trans).norm();
+                const double jump = esc_delta.norm();
                 accepted = true;
                 out_pose = res.pose;
-                m_match_consensus.force(f.end_time, guess.trans.x(), guess.trans.y(),
-                                        res.pose.trans.x(), res.pose.trans.y());
+                m_match_consensus.reset();
                 reject_reason = "escape";
                 m_escape_last_fire_t = f.end_time;
                 m_escape_cnt = 0;
                 m_escape_prev_valid = false;
                 m_coast_count = 0;
+                // 不再直接 reset 先验/融合 (那会让 1~2m 位移一帧瞬移, 实机导致导航
+                // "离跟踪路径点过远"). 改为接下来若干帧放行同一强匹配, 由 ESKF 的
+                // max_correction_trans 单帧上限连续渐进收敛。
+                m_strong_anchor_frames = std::max(m_strong_anchor_frames, 30);
                 m_maha_bypass_frames = std::max(m_maha_bypass_frames, 5);
-                m_last_accepted = res.pose;
-                m_have_last_accepted = true;
                 m_consistent_cnt = 0;
                 m_corr_prev_valid = false;
                 {
-                    std::lock_guard<std::mutex> prior_lk(m_prior_mu);
-                    if (m_prior) m_prior->reset(res.pose);
-                }
-                {
                     std::lock_guard<std::mutex> fk(m_fusion_mu);
-                    if (m_fusion) m_fusion->reset(res.pose);
+                    if (m_fusion) m_fusion->setChi2Bypass(m_strong_anchor_frames);
                 }
                 std::cout << "[Escape] jump=" << jump
                           << " fit=" << res.fitness
                           << " inl=" << res.inliers
-                          << " t=" << f.end_time << std::endl;
+                          << " t=" << f.end_time
+                          << " gradual=" << m_strong_anchor_frames << std::endl;
             }
         }
 
@@ -5031,7 +5072,24 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                         } else {
                             const double cov_scale =
                                 robustAbsCovScale(along, m_abs_cfg.corridor_weak_robust_scale);
-                            const double var_eff = std::max(1e-6, std::max(var_w, 1e-6) * cov_scale);
+                            double p_along = 0.0;
+                            if (m_fusion) {
+                                Eigen::Matrix<double, 6, 6> P;
+                                bool have_p = false;
+                                {
+                                    std::lock_guard<std::mutex> fk(m_fusion_mu);
+                                    have_p = m_fusion->getCov(P);
+                                }
+                                if (have_p) {
+                                    p_along = ux * ux * P(3, 3) + 2.0 * ux * uy * P(3, 4) +
+                                              uy * uy * P(4, 4);
+                                }
+                            }
+                            const double var_eff = std::max(
+                                1e-6,
+                                std::max(std::max(var_w, 1e-6) * cov_scale,
+                                         weakAxisCovarianceFloor(
+                                             p_along, m_abs_cfg.corridor_weak_gain_max)));
                             const double big = std::max(1e6, var_eff * 1e4 + 1e6);
                             d2_use << pdx, pdy;
                             abs_cov_use.block<2, 2>(3, 3) <<
@@ -5047,7 +5105,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                                               std::to_string(along) + " var_in=" +
                                               std::to_string(var_w) + " var_eff=" +
                                               std::to_string(var_eff) + " scale=" +
-                                              std::to_string(cov_scale) + " streak=" +
+                                              std::to_string(cov_scale) + " p_along=" +
+                                              std::to_string(p_along) + " streak=" +
                                               std::to_string(streak));
                             }
                         }

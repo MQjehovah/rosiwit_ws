@@ -612,6 +612,7 @@ struct AbsoluteConfig {
     double corridor_weak_timeout_s = 2.5;       // 超过该间隔重新计数
     double corridor_weak_consistency_m = 0.5;   // 相邻原始沿轴修正差异上限 (m)
     double corridor_weak_robust_scale = 0.25;   // Cauchy 新息尺度 (m); <=0 关闭放大
+    double corridor_weak_gain_max = 0.10;       // 弱轴 2D 注入单步最大增益 (按 P_along 反推协方差下限)
 };
 
 // ==================== 地图维护 (map_maintainer) ====================
