@@ -349,6 +349,15 @@ function syncDisplayLayers(): void {
     const entry = ensureDynamic(d.topic, d.renderer)
     if (!entry) continue
     entry.layer.setVisible(d.enabled)
+    if (!d.enabled && !d.cacheLast) {
+      if (entry.layer instanceof PointCloudLayer || entry.layer instanceof GridMapLayer || entry.layer instanceof PathLayer) {
+        entry.layer.clear()
+      }
+      lastTopicCloud.delete(d.topic)
+      lastGrid.delete(d.topic)
+      appliedClouds.delete(d.topic)
+      continue
+    }
     if (entry.layer instanceof PointCloudLayer) {
       entry.layer.setSize(d.pointSize)
       const cloud = d.source === 'pcd' ? getPcdCloud(d.id) : lastTopicCloud.get(d.topic)

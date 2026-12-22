@@ -77,6 +77,7 @@ ENV_STAT = 13
 ENV_RAW = 14
 ENV_SERVICE = 15
 ENV_IMAGE = 16
+ENV_MAPS = 17
 
 ACTION_SUBSCRIBE = 0
 ACTION_UNSUBSCRIBE = 1
@@ -88,6 +89,8 @@ ACTION_RAW_SUBSCRIBE = 6
 ACTION_RAW_UNSUBSCRIBE = 7
 ACTION_PUBLISH_TWIST = 8
 ACTION_SET_NAV_GOAL = 9   # 2026-12-02: RViz "2D Nav Goal" 远程版 (x/y/yaw 复用 7/8/9 字段)
+ACTION_GET_MAPS = 10
+ACTION_SET_CACHE = 11
 NAV_GOAL_TOPIC = "/move_base_simple/goal"   # 与 RViz 默认一致; 导航节点 rviz_goal_topic 订阅它
 
 COMP_NONE = 0
@@ -417,7 +420,8 @@ def encode_topics(topics):
     return envelope(ENV_TOPICS, frame)
 
 
-def encode_stat(topic, count, age_ms, size, total_bytes=0, rate_hz=0.0):
+def encode_stat(topic, count, age_ms, size, total_bytes=0, rate_hz=0.0,
+                dropped=0, encode_ms=0.0, queued_bytes=0, total_dropped=0):
     frame = (
         pb_string(1, topic)
         + pb_uint(2, count)
@@ -425,8 +429,31 @@ def encode_stat(topic, count, age_ms, size, total_bytes=0, rate_hz=0.0):
         + pb_uint(4, size)
         + pb_uint(5, total_bytes)
         + pb_float(6, rate_hz)
+        + pb_uint(7, dropped)
+        + pb_float(8, encode_ms)
+        + pb_uint(9, queued_bytes)
+        + pb_uint(10, total_dropped)
     )
     return envelope(ENV_STAT, frame)
+
+
+def encode_maps(maps, current_map, error=""):
+    frame = b""
+    for m in maps:
+        item = (
+            pb_uint(1, m.get("id", 0))
+            + pb_string(2, m.get("name", ""))
+            + pb_string(3, m.get("uuid", ""))
+            + pb_double(4, m.get("origin_x", 0.0))
+            + pb_double(5, m.get("origin_y", 0.0))
+            + pb_float(6, m.get("resolution", 0.05))
+            + pb_string(7, m.get("map_yaml", ""))
+            + pb_bool(8, m.get("current", False))
+        )
+        frame += pb_message(1, item)
+    frame += pb_string(2, current_map or "")
+    frame += pb_string(3, error or "")
+    return envelope(ENV_MAPS, frame)
 
 
 def encode_raw(topic, typ, text, stamp):
@@ -635,6 +662,25 @@ CLOUDS = {}
 GRID = {"data": None}
 # 通用话题缓存: topic -> {"kind":..., "stamp":..., "recv":..., ...}
 TOPIC_DATA = {}
+# 用户显式开启“保留最后一次消息”的话题；无客户端时也不丢弃 TOPIC_DATA
+KEEP_CACHE_LOCK = threading.Lock()
+KEEP_CACHE = set()
+# 多客户端共享的编码缓存: (stream, recv, voxel, max) -> (frame, used_voxel, ts)
+ENCODE_CACHE_LOCK = threading.Lock()
+ENCODE_CACHE = {}
+
+
+def set_cache_pin(topic, enabled):
+    with KEEP_CACHE_LOCK:
+        if enabled:
+            KEEP_CACHE.add(topic)
+        else:
+            KEEP_CACHE.discard(topic)
+
+
+def is_cache_pinned(topic):
+    with KEEP_CACHE_LOCK:
+        return topic in KEEP_CACHE
 
 
 def set_topic_data(topic, data):
@@ -1222,9 +1268,12 @@ class RosSource(object):
                 sub.unregister()
             except Exception:
                 pass
-        with STORE_LOCK:
-            TOPIC_DATA.pop(topic, None)
-        log("released %s (no clients)" % topic)
+        if not is_cache_pinned(topic):
+            with STORE_LOCK:
+                TOPIC_DATA.pop(topic, None)
+            log("released %s (no clients)" % topic)
+        else:
+            log("released %s (no clients, cache kept)" % topic)
 
     def ensure_stream(self, stream):
         from sensor_msgs.msg import PointCloud2, LaserScan
@@ -1408,6 +1457,31 @@ class RosSource(object):
         if code != 1:
             raise RuntimeError("getTopicTypes failed: %s" % msg)
         return state
+
+    def get_maps(self):
+        import sqlite3
+        root = "/opt/xzrobot"
+        db = os.path.join(root, "database.db")
+        con = sqlite3.connect(db, timeout=5)
+        rows = con.execute(
+            "select id,name,uuid,originX,originY,resolution from map order by id"
+        ).fetchall()
+        con.close()
+        current = CACHE.slam.get("map_name", "") if CACHE.slam else ""
+        maps = []
+        for mid, name, uuid, ox, oy, res in rows:
+            yaml_path = os.path.join(root, "maps", uuid, "map.yaml")
+            maps.append({
+                "id": int(mid),
+                "name": name or "",
+                "uuid": uuid or "",
+                "origin_x": float(ox or 0.0),
+                "origin_y": float(oy or 0.0),
+                "resolution": float(res or 0.05),
+                "map_yaml": yaml_path,
+                "current": (name == current),
+            })
+        return maps, current
 
     def type_of(self, topic):
         t = now()
@@ -1661,6 +1735,19 @@ class DemoSource(object):
     def raw_subscribe(self, topic, cb):
         raise RuntimeError("raw subscribe not available in demo mode")
 
+    def get_maps(self):
+        current = CACHE.slam.get("map_name", "demo") if CACHE.slam else "demo"
+        return ([{
+            "id": 1,
+            "name": current,
+            "uuid": "demo",
+            "origin_x": self.ox,
+            "origin_y": self.oy,
+            "resolution": self.res,
+            "map_yaml": "/opt/xzrobot/maps/demo/map.yaml",
+            "current": True,
+        }], current)
+
 
 # --------------------------------------------------------------------------- ws
 
@@ -1676,6 +1763,8 @@ class Client(object):
         self.raw_last = {}
         self.last_stats = 0.0
         self.sent = {}  # topic -> {count, total, size, last}
+        self.dropped = {}  # topic -> 背压/超大帧丢弃计数
+        self.encode_ms = {}  # topic -> 最近编码耗时 ms
         self.stat_prev = {}
         self.last_twist = 0.0
         self.twist_active = False
@@ -1708,9 +1797,14 @@ class Client(object):
         # 单帧硬上限: 再大就整帧丢掉 (否则 TCP 顺序发送会堵住所有流)
         if len(payload) > MAX_FRAME_BYTES:
             self.dropped_big += 1
+            if topic:
+                self.dropped[topic] = self.dropped.get(topic, 0) + 1
             return
         # 每话题只保留最新一帧 (旧帧直接丢弃: 反正下一帧就是更新的状态)
         with self.send_lock:
+            old = self.pending.get(topic or "\x00frame")
+            if old is not None and topic:
+                self.dropped[topic] = self.dropped.get(topic, 0) + 1
             self.pending[topic or "\x00frame"] = payload
             if self.flush_scheduled or self.unsent > MAX_BUFFERED_BYTES:
                 return
@@ -1843,6 +1937,33 @@ def encode_within_budget(stream, data, voxel, max_points, max_bytes):
     return frame, v
 
 
+def encode_topic_cached(stream, data, voxel, max_points, max_bytes=None):
+    """多客户端共享编码结果：同一话题同一帧(voxel/max 相同)只编码一次。"""
+    if max_bytes is None:
+        max_bytes = MAX_FRAME_BYTES
+    key = (stream, data.get("recv", 0.0), round(float(voxel or 0.0), 4), int(max_points or 0))
+    tnow = now()
+    with ENCODE_CACHE_LOCK:
+        hit = ENCODE_CACHE.get(key)
+        # 清理过期/超量缓存
+        if len(ENCODE_CACHE) > 48:
+            dead = [k for k, v in ENCODE_CACHE.items() if tnow - v[2] > 15.0]
+            for k in dead:
+                ENCODE_CACHE.pop(k, None)
+            if len(ENCODE_CACHE) > 48:
+                oldest = sorted(ENCODE_CACHE.items(), key=lambda kv: kv[1][2])[:16]
+                for k, _ in oldest:
+                    ENCODE_CACHE.pop(k, None)
+        if hit is not None and tnow - hit[2] <= 10.0:
+            return hit[0], hit[1]
+    frame, used_voxel = encode_within_budget(stream, data, voxel or 0.0,
+                                             max_points or 0, max_bytes)
+    if frame is not None:
+        with ENCODE_CACHE_LOCK:
+            ENCODE_CACHE[key] = (frame, used_voxel, tnow)
+    return frame, used_voxel
+
+
 def frames_for_stream(stream, sub, client):
     out = []
     if stream == STREAM_TF:
@@ -1864,7 +1985,7 @@ def frames_for_stream(stream, sub, client):
             out.append(encode_log(e))
     elif stream.startswith("/"):
         data = get_topic_data(stream)
-        if not data or now() - data["recv"] > 10.0:
+        if not data:
             return out
         # 去重键用 recv (桥接收到 ROS 消息的本地时间), 不用 header.stamp:
         # /curr_scan_point 这类话题的 header.stamp 可能冻结(定位位姿时间不更新),
@@ -1872,8 +1993,12 @@ def frames_for_stream(stream, sub, client):
         recv = data.get("recv", 0.0)
         if sub.get("last_recv") == recv:
             return out
-        frame, used_voxel = encode_within_budget(stream, data, sub.get("voxel", 0.0),
+        if now() - recv > 10.0 and not is_cache_pinned(stream):
+            return out
+        t_enc = now()
+        frame, used_voxel = encode_topic_cached(stream, data, sub.get("voxel", 0.0),
                                                 sub.get("max", 0), MAX_FRAME_BYTES)
+        client.encode_ms[stream] = (now() - t_enc) * 1000.0
         if frame is not None:
             sub["last_recv"] = recv
             if used_voxel > 0 and used_voxel != sub.get("voxel", 0.0):
@@ -1929,6 +2054,7 @@ class BridgeWS(websocket.WebSocketHandler):
         manual = bool(fields.get(15, 0))
         linear_x = fields.get(16, 0.0)
         angular_z = fields.get(17, 0.0)
+        keep_cache = bool(fields.get(18, 0))
 
         try:
             if action == ACTION_SUBSCRIBE:
@@ -1977,6 +2103,18 @@ class BridgeWS(websocket.WebSocketHandler):
                 self._service(self.client, service, args_json, request_id)
             elif action == ACTION_GET_TOPICS:
                 self._topics(self.client)
+            elif action == ACTION_GET_MAPS:
+                self._maps(self.client)
+            elif action == ACTION_SET_CACHE:
+                if stream.startswith("/"):
+                    set_cache_pin(stream, keep_cache)
+                    if not keep_cache and hasattr(SOURCE, "release_topic"):
+                        try:
+                            SOURCE.release_topic(stream)
+                        except Exception:
+                            pass
+                    self.client.send(encode_status(
+                        stream, True, "cache on" if keep_cache else "cache off"))
             elif action == ACTION_RAW_SUBSCRIBE:
                 self._raw_subscribe(self.client, topic, rate)
             elif action == ACTION_RAW_UNSUBSCRIBE:
@@ -2012,7 +2150,9 @@ class BridgeWS(websocket.WebSocketHandler):
                     voxel_eff = 0.05
                 cached = SOURCE.topic_data(stream)
                 timeout = 60.0
-                if cached is not None and now() - cached["recv"] < 3.0 and not refresh:
+                if cached is not None and not refresh and (
+                    now() - cached["recv"] < 3.0 or is_cache_pinned(stream)
+                ):
                     data = cached
                 else:
                     client.send(
@@ -2027,8 +2167,10 @@ class BridgeWS(websocket.WebSocketHandler):
                     client.send(encode_error("no message on %s" % stream))
                     return
                 client.send(encode_status(stream, True, "encoding"))
-                frame, voxel_eff = encode_within_budget(stream, data, voxel_eff, max_points or 0,
-                                                        MAX_FRAME_BYTES)
+                t_enc = now()
+                frame, voxel_eff = encode_topic_cached(stream, data, voxel_eff, max_points or 0,
+                                                       MAX_FRAME_BYTES)
+                client.encode_ms[stream] = (now() - t_enc) * 1000.0
                 if frame is None:
                     client.send(encode_error("unsupported message on %s" % stream))
                     return
@@ -2069,6 +2211,18 @@ class BridgeWS(websocket.WebSocketHandler):
                 client.send(encode_topics(topics))
             except Exception as e:
                 client.send(encode_error("get_topics: %s" % e))
+
+        t = threading.Thread(target=run)
+        t.daemon = True
+        t.start()
+
+    def _maps(self, client):
+        def run():
+            try:
+                maps, current = SOURCE.get_maps()
+                client.send(encode_maps(maps, current))
+            except Exception as e:
+                client.send(encode_maps([], "", "get_maps: %s" % e))
 
         t = threading.Thread(target=run)
         t.daemon = True
@@ -2173,7 +2327,13 @@ def publisher_loop():
                     client.stat_prev[topic] = (st["count"], t0)
                     age_ms = int(max(0.0, t0 - st["last"]) * 1000)
                     client.send(
-                        encode_stat(topic, st["count"], age_ms, st["size"], st["total"], rate)
+                        encode_stat(
+                            topic, st["count"], age_ms, st["size"], st["total"], rate,
+                            client.dropped.get(topic, 0),
+                            client.encode_ms.get(topic, 0.0),
+                            min(int(client.unsent), 0xFFFFFFFF),
+                            client.dropped_big,
+                        )
                     )
                 client.last_stats = t0
         STOP.wait(0.05)

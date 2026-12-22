@@ -37,6 +37,26 @@
         </button>
       </div>
 
+      <div class="saved-head">
+        <span>已保存设备</span>
+        <button class="save-btn" title="保存当前地址（token 只存本机浏览器）" @click="saveCurrent">
+          保存当前
+        </button>
+      </div>
+      <div v-if="savedConnections.length" class="presets saved-list">
+        <div v-for="(c, i) in savedConnections" :key="c.url" class="saved-row">
+          <button
+            class="preset grow"
+            :class="{ active: state.url === c.url }"
+            :title="c.url"
+            @click="usePreset(c.url)"
+          >
+            {{ c.name }}
+          </button>
+          <button class="saved-del" title="删除" @click="removeSaved(i)">×</button>
+        </div>
+      </div>
+
       <div class="pop-meta">
         <span>9100 = debug_bridge</span>
         <span class="sep">·</span>
@@ -62,6 +82,50 @@ import { connect, disconnect, state, urlPresets } from '../ros/app'
 const root = ref<HTMLDivElement | null>(null)
 const open = ref(false)
 const urlInput = ref(state.url)
+const SAVED_KEY = 'hmi.connections.v1'
+const savedConnections = ref<Array<{ name: string; url: string }>>([])
+
+function loadSaved(): void {
+  try {
+    const raw = localStorage.getItem(SAVED_KEY)
+    const parsed = raw ? JSON.parse(raw) : []
+    if (Array.isArray(parsed)) {
+      savedConnections.value = parsed
+        .filter((x) => x && typeof x.name === 'string' && typeof x.url === 'string')
+        .map((x) => ({ name: x.name, url: x.url }))
+    }
+  } catch {
+    /* ignore */
+  }
+}
+function persistSaved(): void {
+  try {
+    localStorage.setItem(SAVED_KEY, JSON.stringify(savedConnections.value))
+  } catch {
+    /* ignore */
+  }
+}
+function saveCurrent(): void {
+  const url = urlInput.value.trim() || state.url
+  if (!url) return
+  let name = ''
+  try {
+    const u = new URL(url)
+    name = window.prompt('设备名称', u.hostname + (u.port ? ':' + u.port : '')) || ''
+  } catch {
+    name = window.prompt('设备名称', url) || ''
+  }
+  name = name.trim()
+  if (!name) return
+  const existing = savedConnections.value.find((c) => c.url === url)
+  if (existing) existing.name = name
+  else savedConnections.value.push({ name, url })
+  persistSaved()
+}
+function removeSaved(i: number): void {
+  savedConnections.value.splice(i, 1)
+  persistSaved()
+}
 
 const statusText = computed(() => {
   const map: Record<string, string> = {
@@ -126,6 +190,7 @@ function onKey(event: KeyboardEvent): void {
 }
 
 onMounted(() => {
+  loadSaved()
   document.addEventListener('pointerdown', onDocClick)
   window.addEventListener('keydown', onKey)
 })
@@ -249,6 +314,51 @@ onBeforeUnmount(() => {
   border-color: rgba(56, 189, 248, 0.6);
   background: rgba(56, 189, 248, 0.12);
   color: #7dd3fc;
+}
+.saved-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 8px;
+  font-size: 9.5px;
+  color: var(--dim);
+}
+.save-btn {
+  border: 0;
+  background: transparent;
+  color: #7dd3fc;
+  font-size: 10px;
+  cursor: pointer;
+}
+.saved-list {
+  flex-direction: column;
+}
+.saved-row {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+.saved-row .grow {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+.saved-del {
+  border: 1px solid #2a3a4b;
+  background: #0b141d;
+  color: #7e91a4;
+  border-radius: 3px;
+  width: 20px;
+  height: 20px;
+  line-height: 1;
+  cursor: pointer;
+}
+.saved-del:hover {
+  color: #fca5a5;
+  border-color: #7f1d1d;
 }
 .pop-meta {
   display: flex;
