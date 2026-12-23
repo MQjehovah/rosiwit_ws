@@ -1,7 +1,7 @@
 {
   "name": "debug_hmi",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "description": "rosiwit 调试用 HMI（Vue 3 + Three.js + rosbridge + debug_bridge）",
   "author": "rosiwit",

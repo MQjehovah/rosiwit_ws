@@ -456,7 +456,7 @@ function displayDefaults(topic: string, type: string, index: number): DisplayIte
     enabled: true,
     rate: renderer === 'points' ? 2 : renderer === 'laser' ? 5 : renderer === 'grid' ? 1 : renderer === 'image' ? 1 : 2,
     voxel: renderer === 'points' ? 0.05 : 0,
-    max: renderer === 'points' ? 300000 : 0,
+    max: renderer === 'points' ? 1000000 : 0,
     pointSize: renderer === 'laser' ? 0.12 : 0.07,
     color: PALETTE[index % PALETTE.length],
     colorMode:
