@@ -1,6 +1,7 @@
 import os
 import struct
 import sys
+import threading
 import types
 import unittest
 
@@ -80,6 +81,118 @@ class OptimizationsTest(unittest.TestCase):
         self.assertTrue(db.is_cache_pinned("/scan"))
         db.set_cache_pin("/scan", False)
         self.assertFalse(db.is_cache_pinned("/scan"))
+
+    def test_clear_all_caches_releases_memory(self):
+        db.CACHE.set_tf(False, [{"parent": "map", "child": "base_link", "t": (0, 0, 0), "q": (0, 0, 0, 1)}])
+        db.CACHE.slam = {"map_name": "demo"}
+        db.CACHE.add_log(2, "/demo", "hello", 1.0)
+        db.set_topic_data("/scan", {"kind": "laser", "stamp": 1.0})
+        db.set_cloud("/global_map", [(0.0, 0.0, 0.0)], "map", 1.0)
+        db.set_grid({"w": 2, "h": 2, "res": 0.1, "ox": 0, "oy": 0, "frame": "map", "stamp": 1.0, "data": [-1, -1, -1, -1]})
+        db.set_cache_pin("/scan", True)
+        with db.ENCODE_CACHE_LOCK:
+            db.ENCODE_CACHE[("x", 1.0, 0.0, 0)] = (b"f", 0.0, 1.0)
+        db.clear_all_caches()
+        self.assertEqual(db.CACHE.tf_snapshot(False), [])
+        self.assertIsNone(db.CACHE.slam)
+        self.assertEqual(db.CACHE.max_log_seq(), 0)
+        self.assertIsNone(db.get_topic_data("/scan"))
+        self.assertIsNone(db.get_cloud("/global_map"))
+        self.assertIsNone(db.get_grid())
+        self.assertFalse(db.is_cache_pinned("/scan"))
+        self.assertEqual(db.ENCODE_CACHE, {})
+
+    def test_ros_release_all_unregisters_builtin_and_request_subs(self):
+        class FakeSub(object):
+            def __init__(self):
+                self.unregistered = False
+
+            def unregister(self):
+                self.unregistered = True
+
+        subs = [FakeSub() for _ in range(3)]
+        pub = FakeSub()
+        src = object.__new__(db.RosSource)
+        src.lock = threading.Lock()
+        src.subs = {"/tf": subs[0], "/slam/info": subs[1], "/global_map": subs[2]}
+        src.sub_specs = {"/tf": ("cls", None, 0), "/slam/info": ("cls", None, 0), "/global_map": ("cls", None, 0)}
+        src.topic_types = {"/tf": "tf2_msgs/TFMessage"}
+        src.types_at = 1.0
+        src.twist_pub = pub
+        n = src.release_all()
+        self.assertEqual(n, 3)
+        self.assertEqual(src.subs, {})
+        self.assertEqual(src.sub_specs, {})
+        self.assertEqual(src.topic_types, {})
+        self.assertIsNone(src.twist_pub)
+        self.assertTrue(all(s.unregistered for s in subs))
+        self.assertTrue(pub.unregistered)
+
+    def test_on_close_marks_idle_when_last_client(self):
+        class DummyClient(object):
+            closed = False
+            twist_active = False
+            subs = {}
+
+            def close_raw(self):
+                pass
+
+        class DummySource(object):
+            def release_topic(self, topic):
+                pass
+
+        old_clients = list(db.CLIENTS)
+        old_since = db.IDLE_SINCE
+        old_source = db.SOURCE
+        old_now = db.now
+        try:
+            client = DummyClient()
+            handler = object.__new__(db.BridgeWS)
+            handler.client = client
+            db.CLIENTS[:] = [client]
+            db.IDLE_SINCE = 0.0
+            db.SOURCE = DummySource()
+            db.now = lambda: 1234.0
+            handler.on_close()
+            self.assertEqual(db.CLIENTS, [])
+            self.assertTrue(client.closed)
+            self.assertEqual(db.IDLE_SINCE, 1234.0)
+        finally:
+            db.CLIENTS[:] = old_clients
+            db.IDLE_SINCE = old_since
+            db.SOURCE = old_source
+            db.now = old_now
+
+    def test_idle_release_only_after_timeout(self):
+        old_release_s = db.IDLE_RELEASE_S
+        old_since = db.IDLE_SINCE
+        old_clients = list(db.CLIENTS)
+        old_fn = db.release_all_resources
+        calls = []
+        try:
+            db.IDLE_RELEASE_S = 10.0
+            db.IDLE_SINCE = 100.0
+            db.CLIENTS[:] = []
+            db.release_all_resources = lambda duration=0.0: calls.append(duration)
+            self.assertFalse(db.maybe_release_idle(109.0))
+            self.assertEqual(calls, [])
+            self.assertTrue(db.maybe_release_idle(111.0))
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(db.IDLE_SINCE, 0.0)
+            self.assertFalse(db.maybe_release_idle(200.0))
+            self.assertEqual(len(calls), 1)
+
+            # 有客户端时取消 idle 计时
+            db.CLIENTS[:] = [object()]
+            db.IDLE_SINCE = 100.0
+            self.assertFalse(db.maybe_release_idle(999.0))
+            self.assertEqual(db.IDLE_SINCE, 0.0)
+            self.assertEqual(len(calls), 1)
+        finally:
+            db.IDLE_RELEASE_S = old_release_s
+            db.IDLE_SINCE = old_since
+            db.CLIENTS[:] = old_clients
+            db.release_all_resources = old_fn
 
 
 if __name__ == "__main__":
