@@ -76,6 +76,26 @@ class OptimizationsTest(unittest.TestCase):
         self.assertEqual(a, b)
         self.assertEqual(len(calls), 1)
 
+    def test_encode_within_budget_shrinks_cloud_until_it_fits(self):
+        calls = []
+
+        def fake_encode(stream, data, sub):
+            calls.append((sub.get("voxel"), sub.get("max")))
+            # 模拟压缩后大小与点数上限成正比
+            return b"x" * int((sub.get("max") or 0) * 20)
+
+        orig = db.encode_topic_frame
+        db.encode_topic_frame = fake_encode
+        try:
+            frame, used_voxel = db.encode_within_budget(
+                "/slam/debug/overlay_map", {"kind": "cloud"}, 0.3, 1000000, 393216
+            )
+        finally:
+            db.encode_topic_frame = orig
+        self.assertLessEqual(len(frame), 393216)
+        self.assertGreater(used_voxel, 0.3)
+        self.assertLess(calls[-1][1], 1000000)
+
     def test_cache_pin_toggle(self):
         db.set_cache_pin("/scan", True)
         self.assertTrue(db.is_cache_pinned("/scan"))
