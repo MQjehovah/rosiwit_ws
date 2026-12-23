@@ -92,44 +92,127 @@ inline double weakAxisCovarianceFloor(double p_along, double gain_max) {
     return (1.0 / g - 1.0) * p_along;
 }
 
-/// 长走廊弱轴 2D 观测多帧一致性确认 (不是步长限幅门控):
-/// 只有连续 confirm_frames 次同方向且原始沿轴修正变化 <= consistency_m 时才确认有效,
-/// 确认后按协方差注入融合 (幅度由 ESKF 的 P/(P+R_eff) 决定, 不做固定步长截断).
-struct WeakAxisAbsConsistencyConfig {
-    int    confirm_frames = 2;
-    double confirm_timeout_s = 2.5;
-    double consistency_m = 0.5;
+// ==================== 长走廊纵向弱轴融合 (2026-12-23 重做) ====================
+//
+// 旧实现的问题:
+//   1) 只对 2D 绝对位姿与当前 3D 位姿做差, 没有按观测时间对齐; 2D 估计滞后/冻结时,
+//      残差随车运动持续增大并被当成"纵向误差"确认;
+//   2) 确认后仍用无上限 Cauchy 方差放大 (现场 robust_scale=0.05), 1~2m 的真实残差
+//      方差被放大 100~1800 倍, ESKF 增益只剩千分之几, 确认了也修不动;
+//   3) 对 2D 与 3D 的运动是否一致没有任何检查, 2D 冻结期间会给出持续同向假残差;
+//   4) 直接注入 6x6 各向异性 onAbsolute, 没有统一的单拍步长上限.
+//
+// 新实现:
+//   - 用观测时刻的 3D 估计 (由调用方按 m_abs_time 插值) 计算沿轴残差;
+//   - 检查相邻 2D 绝对观测的沿轴位移是否与 3D 估计位移一致 (motion gate), 拒收滞后/冻结源;
+//   - 连续 confirm_frames 次同号且变化 <= consistency_m 才确认, 超大残差 (max_offset_m) 拒收;
+//   - 确认后输出 (along, sigma, max_step) 交给 ESKF 的 onAxisObservation 做协方差更新;
+//     鲁棒性由时序/运动/offset 门限负责, 不再用无上限方差放大把已确认观测压没;
+//     单拍修正由 max_step 硬限幅 (仍无跳变).
+struct WeakAxisLongitudinalConfig {
+    int    confirm_frames = 2;          // 连续一致帧数
+    double confirm_timeout_s = 2.5;     // 相邻样本最大间隔 (s)
+    double consistency_m = 0.5;         // 相邻残差允许变化 (m)
+    double max_offset_m = 2.0;          // > 此值的沿轴残差视为坏观测 (m)
+    double min_sigma_m = 0.15;          // 观测 sigma 下限 (m)
+    double max_step_m = 0.25;           // 单次确认更新的沿轴步长上限 (m)
+    double motion_slack_m = 0.35;       // 2D 与 3D 位移差的固定容差 (m)
+    double motion_ratio = 0.25;         // 2D 与 3D 位移差的相对容差 (按 |d_est|)
 };
 
-class WeakAxisAbsConsistency {
+struct WeakAxisLongitudinalResult {
+    bool   update = false;        // 本帧是否可注入 ESKF
+    bool   motion_reject = false; // 2D 与 3D 位移不一致 (冻结/滞后/坏源)
+    bool   offset_reject = false; // 沿轴残差超过 max_offset_m
+    double along = 0.0;           // 沿轴残差 (m), 正值沿弱轴正方向
+    double sigma = 0.0;           // 观测 sigma (m), 交给 onAxisObservation
+    double max_step = 0.0;        // 单拍步长上限 (m)
+    int    streak = 0;
+};
+
+class WeakAxisLongitudinalFilter {
 public:
     void reset() {
+        m_have_prev = false;
+        m_prev_t = 0.0;
+        m_prev_abs_x = m_prev_abs_y = 0.0;
+        m_prev_est_x = m_prev_est_y = 0.0;
+        m_have_axis = false;
+        m_axis_x = m_axis_y = 0.0;
         m_valid = false;
         m_streak = 0;
-        m_t = 0.0;
+        m_last_t = 0.0;
         m_prev_along = 0.0;
     }
 
-    bool update(double t, double dx, double dy, double wx, double wy,
-                const WeakAxisAbsConsistencyConfig& cfg,
-                int* streak_out = nullptr, double* along_out = nullptr) {
-        if (streak_out) *streak_out = 0;
-        if (along_out) *along_out = 0.0;
-        const double n = std::hypot(wx, wy);
-        if (!(n > 1e-6) || !std::isfinite(t) ||
-            !std::isfinite(dx) || !std::isfinite(dy)) {
+    WeakAxisLongitudinalResult update(double t,
+                                      double abs_x, double abs_y,
+                                      double est_x, double est_y,
+                                      double wx, double wy, double var_along,
+                                      const WeakAxisLongitudinalConfig& cfg) {
+        WeakAxisLongitudinalResult out;
+        if (!std::isfinite(t) || !std::isfinite(abs_x) || !std::isfinite(abs_y) ||
+            !std::isfinite(est_x) || !std::isfinite(est_y) ||
+            !std::isfinite(var_along)) {
             reset();
-            return false;
+            return out;
+        }
+        const double n = std::hypot(wx, wy);
+        if (!(n > 1e-6) || !std::isfinite(wx) || !std::isfinite(wy)) {
+            reset();
+            return out;
         }
         const double ux = wx / n, uy = wy / n;
-        const double along = dx * ux + dy * uy;
-        if (!std::isfinite(along)) {
-            reset();
-            return false;
+        // 走廊方向改变 (转弯/换走廊): 旧 streak/参考作废.
+        if (m_have_axis && (ux * m_axis_x + uy * m_axis_y) < 0.985) {
+            m_valid = false;
+            m_streak = 0;
+            m_have_prev = false;
         }
-        if (along_out) *along_out = along;
+        m_have_axis = true;
+        m_axis_x = ux;
+        m_axis_y = uy;
+
+        const double dx = abs_x - est_x;
+        const double dy = abs_y - est_y;
+        const double along = dx * ux + dy * uy;
+        out.along = along;
+
+        const double gate = (cfg.max_offset_m > 0.0 && std::isfinite(along) &&
+                             std::fabs(along) > cfg.max_offset_m);
+        if (gate) {
+            m_valid = false;
+            m_streak = 0;
+            storePrev(t, abs_x, abs_y, est_x, est_y);
+            out.offset_reject = true;
+            out.along = along;
+            out.streak = 0;
+            return out;
+        }
+
+        // 2D 绝对源运动一致性: 2D 的沿轴位移应与同期 3D 估计的沿轴位移一致.
+        if (m_have_prev && t > m_prev_t + 1e-6) {
+            const double dt = t - m_prev_t;
+            const double max_dt = std::max(cfg.confirm_timeout_s * 2.0, 3.0);
+            if (dt <= max_dt) {
+                const double d_abs = (abs_x - m_prev_abs_x) * ux + (abs_y - m_prev_abs_y) * uy;
+                const double d_est = (est_x - m_prev_est_x) * ux + (est_y - m_prev_est_y) * uy;
+                const double tol = std::max(0.05, cfg.motion_slack_m) +
+                                   std::max(0.0, cfg.motion_ratio) * std::fabs(d_est);
+                if (std::fabs(d_abs - d_est) > tol) {
+                    m_valid = false;
+                    m_streak = 0;
+                    storePrev(t, abs_x, abs_y, est_x, est_y);
+                    out.motion_reject = true;
+                    out.along = along;
+                    return out;
+                }
+            }
+        }
+        storePrev(t, abs_x, abs_y, est_x, est_y);
+
         bool consistent = false;
-        if (m_valid && t >= m_t && (t - m_t) <= cfg.confirm_timeout_s) {
+        if (m_valid && t >= m_last_t && (t - m_last_t) <= std::max(0.01, cfg.confirm_timeout_s)) {
             if (m_prev_along * along > 0.0 &&
                 std::fabs(along - m_prev_along) <= std::max(0.01, cfg.consistency_m)) {
                 consistent = true;
@@ -137,16 +220,39 @@ public:
         }
         m_streak = consistent ? (m_streak + 1) : 1;
         m_valid = true;
-        m_t = t;
+        m_last_t = t;
         m_prev_along = along;
-        if (streak_out) *streak_out = m_streak;
-        return m_streak >= std::max(1, cfg.confirm_frames);
+        out.streak = m_streak;
+        if (m_streak < std::max(1, cfg.confirm_frames)) return out;
+
+        const double base = std::max(std::sqrt(std::max(0.0, var_along)),
+                                     std::max(1e-6, cfg.min_sigma_m));
+        out.along = along;
+        out.sigma = base;
+        out.max_step = std::max(0.0, cfg.max_step_m);
+        out.update = true;
+        return out;
     }
 
 private:
+    void storePrev(double t, double ax, double ay, double ex, double ey) {
+        m_have_prev = true;
+        m_prev_t = t;
+        m_prev_abs_x = ax;
+        m_prev_abs_y = ay;
+        m_prev_est_x = ex;
+        m_prev_est_y = ey;
+    }
+
+    bool   m_have_prev = false;
+    double m_prev_t = 0.0;
+    double m_prev_abs_x = 0.0, m_prev_abs_y = 0.0;
+    double m_prev_est_x = 0.0, m_prev_est_y = 0.0;
+    bool   m_have_axis = false;
+    double m_axis_x = 0.0, m_axis_y = 0.0;
     bool   m_valid = false;
     int    m_streak = 0;
-    double m_t = 0.0;
+    double m_last_t = 0.0;
     double m_prev_along = 0.0;
 };
 

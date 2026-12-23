@@ -611,8 +611,11 @@ struct AbsoluteConfig {
     int    corridor_weak_confirm_frames = 2;    // 连续一致帧数
     double corridor_weak_timeout_s = 2.5;       // 超过该间隔重新计数
     double corridor_weak_consistency_m = 0.5;   // 相邻原始沿轴修正差异上限 (m)
-    double corridor_weak_robust_scale = 0.25;   // Cauchy 新息尺度 (m); <=0 关闭放大
-    double corridor_weak_gain_max = 0.10;       // 弱轴 2D 注入单步最大增益 (按 P_along 反推协方差下限)
+    double corridor_weak_robust_scale = 0.25;   // 已废弃: 新流程由时序/运动/offset 门限替代 (保留键)
+    double corridor_weak_gain_max = 0.10;       // direct 回退单次最大增益; ESKF 走 max_step/协方差
+    double corridor_weak_max_offset_m = 2.0;    // 走廊弱轴残差硬上界 (m), 超过按坏观测拒收
+    double corridor_weak_min_sigma_m = 0.15;    // 走廊弱轴观测 sigma 下限 (m)
+    double corridor_weak_max_step_m = 0.25;     // 走廊弱轴单次确认更新的步长上限 (m)
 };
 
 // ==================== 地图维护 (map_maintainer) ====================

@@ -334,8 +334,61 @@ TEST(AbsoluteAnchorTest, WeakAxisInjectionOnRejectedMatchDoesNotJumpPose) {
     PoseStamped after;
     ASSERT_TRUE(lp.getPose(after));
     const double step = std::fabs(after.trans.x() - before.trans.x());
-    EXPECT_LT(step, 0.05) << "accepted=false 的弱轴注入不能整段跳到输出位姿, step=" << step;
+    EXPECT_GT(step, 0.01) << "确认后的弱轴注入应产生有界修正, step=" << step;
+    EXPECT_LE(step, 0.25) << "accepted=false 的弱轴注入不能整段跳到输出位姿, step=" << step;
     EXPECT_NEAR(after.trans.y(), 1.5, 0.03);
+}
+
+// 重做后的弱轴纵向融合: 1Hz、连续一致的沿轴观测应逐拍有界地把位姿拉回;
+// 旧实现被无上限 Cauchy 方差压成几乎 0, 永远修不动.
+TEST(AbsoluteAnchorTest, WeakAxisFusionConvergesGraduallyFromConsistentObservations) {
+    const CloudType::Ptr map = makeCorridor();
+    const std::string extra =
+        "    corridor_weak_confirm_frames: 2\n"
+        "    corridor_weak_consistency_m: 0.5\n"
+        "    corridor_weak_robust_scale: 0.05\n"
+        "    corridor_weak_max_offset_m: 2.0\n"
+        "    corridor_weak_min_sigma_m: 0.15\n"
+        "    corridor_weak_max_step_m: 0.20\n"
+        "  local_map:\n    radius: 20.0\n"
+        "  pose_fusion: eskf\n"
+        "  fusion:\n    trans_update_mode: 1\n";
+    // min_coverage=1.5 让 3D 匹配全部被拒收, 单独观察弱轴融合对位姿的作用.
+    const std::string cfg = writeFiles("weak_converge", map, extra, "radius_submap", "gicp", 1.5);
+    ASSERT_FALSE(cfg.empty());
+    LocalizationPipeline lp;
+    ASSERT_TRUE(lp.init(cfg));
+    lp.setMap("/tmp/rosiwit_test_absolute_anchor_weak_converge.pcd");
+    lp.setInitPose(makePose(5.0, 1.5, 0.0, 0.0));
+
+    Eigen::Matrix<double, 6, 6> C = trustedAbsCov();
+    C(3, 3) = 0.30 * 0.30;   // 沿廊弱轴
+    C(4, 4) = 2.0 * 2.0;     // 垂直方向不可信
+    double prev_x = 5.0;
+    double max_step = 0.0;
+    // 40 帧 x 0.1s = 4s; 第 5/15/25/35 帧 (1Hz) 各注入一次同一绝对观测 (偏 +0.8m).
+    for (int i = 0; i < 40; ++i) {
+        LidarFrame f;
+        f.cloud = corridorScan();
+        f.start_time = i * 0.1;
+        f.end_time = i * 0.1 + 0.1;
+        if (i >= 4 && (i - 4) % 10 == 0) {
+            PoseStamped a = makePose(5.8, 1.5, 0.0, 0.0);
+            a.time = f.start_time;
+            lp.onAbsolute(a, C, /*trusted=*/true);
+        }
+        lp.onLidar(f);
+        PoseStamped e;
+        ASSERT_TRUE(lp.getPose(e));
+        max_step = std::max(max_step, std::fabs(e.trans.x() - prev_x));
+        prev_x = e.trans.x();
+    }
+    EXPECT_LE(max_step, 0.21) << "单帧修正不能跳变, max_step=" << max_step;
+    EXPECT_GT(prev_x, 5.3) << "连续一致的弱轴观测应把纵向误差拉回来, x=" << prev_x;
+    EXPECT_LT(prev_x, 5.86);
+    PoseStamped e;
+    ASSERT_TRUE(lp.getPose(e));
+    EXPECT_NEAR(e.trans.y(), 1.5, 0.05);
 }
 
 // 自学习强度 landmark: 仅确认后的 landmark 参与匹配; 确认后的沿轴观测需要连续帧一致,

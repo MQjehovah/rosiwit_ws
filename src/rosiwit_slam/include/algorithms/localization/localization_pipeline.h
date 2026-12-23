@@ -711,8 +711,8 @@ private:
     // 只在 onLidar 的跟踪线程里读写.
     bool m_abs_strong = false;
     bool m_abs_trusted = true;
-    double m_weak_abs_log_s = -1.0e9;        // 弱轴 2D 协方差注入日志节流
-    WeakAxisAbsConsistency m_weak_abs_consistency;   // 长走廊弱轴 2D 多帧一致性确认
+    double m_weak_abs_log_s = -1.0e9;        // 弱轴 2D 融合日志节流
+    WeakAxisLongitudinalFilter m_weak_abs_filter;   // 长走廊纵向弱轴融合 (时序+运动一致性+限幅)
 
     // L8: 统一地图存储底座 (可选; 算法经 IMapStore 取数据)
     std::unique_ptr<IMapStore> m_store;

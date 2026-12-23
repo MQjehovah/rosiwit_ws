@@ -837,6 +837,12 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
             getv<double>(abc, "corridor_weak_robust_scale", m_abs_cfg.corridor_weak_robust_scale);
         m_abs_cfg.corridor_weak_gain_max =
             getv<double>(abc, "corridor_weak_gain_max", m_abs_cfg.corridor_weak_gain_max);
+        m_abs_cfg.corridor_weak_max_offset_m =
+            getv<double>(abc, "corridor_weak_max_offset_m", m_abs_cfg.corridor_weak_max_offset_m);
+        m_abs_cfg.corridor_weak_min_sigma_m =
+            getv<double>(abc, "corridor_weak_min_sigma_m", m_abs_cfg.corridor_weak_min_sigma_m);
+        m_abs_cfg.corridor_weak_max_step_m =
+            getv<double>(abc, "corridor_weak_max_step_m", m_abs_cfg.corridor_weak_max_step_m);
     }
     m_store_name = getv<std::string>(loc, "map_store", m_store_name);
     m_store_leaf = getv<double>(loc, "map_store_leaf", m_store_leaf);
@@ -998,8 +1004,12 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
     }
     diag::log('I', "LocPipeline",
               std::string("corridor 2d_assist=") + (m_corridor_2d_enabled ? "on" : "off") +
-                  ", weak_robust_scale=" +
-                  std::to_string(m_abs_cfg.corridor_weak_robust_scale));
+                  ", weak_max_offset=" +
+                  std::to_string(m_abs_cfg.corridor_weak_max_offset_m) +
+                  ", weak_min_sigma=" +
+                  std::to_string(m_abs_cfg.corridor_weak_min_sigma_m) +
+                  ", weak_max_step=" +
+                  std::to_string(m_abs_cfg.corridor_weak_max_step_m));
     // 地图更新线程 (见头文件 m_map_update): 在初始化线程上创建; 线程入口自己再显式降回普通调度,
     // 不依赖创建者是什么调度策略。
     if (m_maintainer && !m_map_update) {
@@ -3441,7 +3451,7 @@ void LocalizationPipeline::resetCorridorState() {
     m_last_corridor_submit_t = -1.0e9;
     m_last_corridor_submit_travel = 0.0;
     m_match_consensus.reset();
-    m_weak_abs_consistency.reset();
+    m_weak_abs_filter.reset();
     m_landmark_consistency.reset();
     m_strong_anchor_frames = 0;
 }
@@ -5053,80 +5063,74 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             bool apply_abs = true;
             Eigen::Vector2d d2_use = d2;
             Eigen::Matrix<double, 6, 6> abs_cov_use = m_abs_cov;
+            double weak_along = 0.0;
+            double weak_sigma = 0.0;
+            double weak_max_step = 0.0;
+            double weak_wx = 0.0;
+            double weak_wy = 0.0;
             if (weak_only) {
-                // 只保留沿 3D 弱轴的分量; 先做多帧一致性确认 (保留), 再做协方差注入:
-                //   确认后按 2D 协方差投影作为观测方差, 新息大时按 Cauchy 权重平滑放大
-                //   (robustAbsCovScale); ESKF 增益 K=P/(P+R_eff) 自行决定渐进修正幅度,
-                //   不做 reset_trans 硬拒绝 / 固定步长截断; 垂直弱轴与航向给巨大方差.
+                // 走廊弱轴纵向融合 (2026-12-23 重做):
+                //   1) 残差按观测时间 (m_abs_time) 的 3D 估计计算, 消除运动中的时间错位;
+                //   2) 检查 2D 与 3D 的同期沿轴位移是否一致, 拒收冻结/滞后的 2D 源;
+                //   3) 时序一致性 + 超大残差拒收门;
+                //   4) 确认后交给 ESKF onAxisObservation: 协方差更新 + 单拍 max_step 限幅,
+                //      取代旧的无上限 Cauchy 方差放大 (确认了也修不动).
                 const double wx = m_last_match.trans_weak_dir.x();
                 const double wy = m_last_match.trans_weak_dir.y();
-                double pdx = 0.0, pdy = 0.0;
-                const bool valid_axis = projectTranslationOntoAxis(d2.x(), d2.y(), wx, wy, pdx, pdy);
                 const double wn = std::hypot(wx, wy);
-                if (valid_axis && wn > 1e-6) {
-                    WeakAxisAbsConsistencyConfig ccfg;
-                    ccfg.confirm_frames = m_abs_cfg.corridor_weak_confirm_frames;
-                    ccfg.confirm_timeout_s = m_abs_cfg.corridor_weak_timeout_s;
-                    ccfg.consistency_m = m_abs_cfg.corridor_weak_consistency_m;
-                    int streak = 0;
-                    double along = 0.0;
-                    const bool confirmed = m_weak_abs_consistency.update(
-                        out_pose.time, pdx, pdy, wx, wy, ccfg, &streak, &along);
-                    if (!confirmed) {
-                        apply_abs = false;  // 多帧一致性确认中 / 突变重置
-                        if (out_pose.time - m_weak_abs_log_s >= 1.0) {
-                            m_weak_abs_log_s = out_pose.time;
-                            diag::log('I', "LocPipeline",
-                                      "absolute weak-axis pending: along=" +
-                                          std::to_string(along) + " streak=" +
-                                          std::to_string(streak) + "/" +
-                                          std::to_string(std::max(1, ccfg.confirm_frames)));
-                        }
+                if (wn > 1e-6) {
+                    const double ux = wx / wn, uy = wy / wn;
+                    const double var_w = std::max(0.0, ux * ux * C2(0, 0) +
+                                                        2.0 * ux * uy * C2(0, 1) +
+                                                        uy * uy * C2(1, 1));
+                    PoseStamped est_at_abs = out_pose;
+                    if (m_fusion && m_fusion->name() != "direct" && m_abs_time > 0.0) {
+                        std::lock_guard<std::mutex> fk(m_fusion_mu);
+                        const PoseStamped pp = m_fusion->predict(m_abs_time);
+                        if (pp.time > 0.0 && pp.trans.allFinite()) est_at_abs = pp;
+                    }
+                    if (!std::isfinite(var_w) || !est_at_abs.trans.allFinite()) {
+                        apply_abs = false;
                     } else {
-                        const double ux = wx / wn, uy = wy / wn;
-                        const double var_w = std::max(0.0, ux * ux * C2(0, 0) + 2.0 * ux * uy * C2(0, 1) +
-                                                            uy * uy * C2(1, 1));
-                        if (!std::isfinite(var_w)) {
+                        WeakAxisLongitudinalConfig ccfg;
+                        ccfg.confirm_frames = m_abs_cfg.corridor_weak_confirm_frames;
+                        ccfg.confirm_timeout_s = m_abs_cfg.corridor_weak_timeout_s;
+                        ccfg.consistency_m = m_abs_cfg.corridor_weak_consistency_m;
+                        ccfg.max_offset_m = m_abs_cfg.corridor_weak_max_offset_m;
+                        ccfg.min_sigma_m = m_abs_cfg.corridor_weak_min_sigma_m;
+                        ccfg.max_step_m = m_abs_cfg.corridor_weak_max_step_m;
+                        const WeakAxisLongitudinalResult wres = m_weak_abs_filter.update(
+                            m_abs_time, m_abs_pose.trans.x(), m_abs_pose.trans.y(),
+                            est_at_abs.trans.x(), est_at_abs.trans.y(),
+                            wx, wy, var_w, ccfg);
+                        if (!wres.update) {
                             apply_abs = false;
-                        } else {
-                            const double cov_scale =
-                                robustAbsCovScale(along, m_abs_cfg.corridor_weak_robust_scale);
-                            double p_along = 0.0;
-                            if (m_fusion) {
-                                Eigen::Matrix<double, 6, 6> P;
-                                bool have_p = false;
-                                {
-                                    std::lock_guard<std::mutex> fk(m_fusion_mu);
-                                    have_p = m_fusion->getCov(P);
-                                }
-                                if (have_p) {
-                                    p_along = ux * ux * P(3, 3) + 2.0 * ux * uy * P(3, 4) +
-                                              uy * uy * P(4, 4);
-                                }
+                            if (out_pose.time - m_weak_abs_log_s >= 1.0) {
+                                m_weak_abs_log_s = out_pose.time;
+                                const char* why = wres.motion_reject ? "motion_mismatch"
+                                                  : (wres.offset_reject ? "offset_outlier"
+                                                                        : "pending");
+                                diag::log('I', "LocPipeline",
+                                          std::string("absolute weak-axis ") + why +
+                                              ": along=" + std::to_string(wres.along) +
+                                              " streak=" + std::to_string(wres.streak) + "/" +
+                                              std::to_string(std::max(1, ccfg.confirm_frames)));
                             }
-                            const double var_eff = std::max(
-                                1e-6,
-                                std::max(std::max(var_w, 1e-6) * cov_scale,
-                                         weakAxisCovarianceFloor(
-                                             p_along, m_abs_cfg.corridor_weak_gain_max)));
-                            const double big = std::max(1e6, var_eff * 1e4 + 1e6);
-                            d2_use << pdx, pdy;
-                            abs_cov_use.block<2, 2>(3, 3) <<
-                                var_eff * ux * ux + big * uy * uy, (var_eff - big) * ux * uy,
-                                (var_eff - big) * ux * uy, var_eff * uy * uy + big * ux * ux;
-                            abs_cov_use.block<3, 3>(0, 3).setZero();
-                            abs_cov_use.block<3, 3>(3, 0).setZero();
-                            abs_cov_use.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity() * big;
+                        } else {
+                            weak_along = wres.along;
+                            weak_sigma = wres.sigma;
+                            weak_max_step = wres.max_step;
+                            weak_wx = wx;
+                            weak_wy = wy;
                             if (out_pose.time - m_weak_abs_log_s >= 1.0) {
                                 m_weak_abs_log_s = out_pose.time;
                                 diag::log('I', "LocPipeline",
                                           "absolute weak-axis inject: along=" +
-                                              std::to_string(along) + " var_in=" +
-                                              std::to_string(var_w) + " var_eff=" +
-                                              std::to_string(var_eff) + " scale=" +
-                                              std::to_string(cov_scale) + " p_along=" +
-                                              std::to_string(p_along) + " streak=" +
-                                              std::to_string(streak));
+                                              std::to_string(weak_along) + " var_in=" +
+                                              std::to_string(var_w) + " sigma=" +
+                                              std::to_string(weak_sigma) + " max_step=" +
+                                              std::to_string(weak_max_step) + " streak=" +
+                                              std::to_string(wres.streak));
                             }
                         }
                     }
@@ -5134,87 +5138,105 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                     apply_abs = false;       // 没有有效弱轴 -> 不采纳 2D
                 }
             }
-            // 可信反光贴 (非电梯) 的大修正不能硬重锚: 首次看到贴纸时 1~2m 误差按每帧
-            // trusted_max_step / trusted_max_yaw_deg 渐进拉回; 电梯 2D 主模式保持原重锚行为.
-            const bool smooth_trusted = m_abs_trusted && !elevator_mode && !weak_only &&
-                                        m_abs_cfg.trusted_max_step > 0.0;
-            if (smooth_trusted) {
-                const double n = d2_use.norm();
-                if (n > m_abs_cfg.trusted_max_step) {
-                    d2_use *= (m_abs_cfg.trusted_max_step / n);
-                }
-            }
-            auto limitedYawStep = [&](double raw_step) {
-                double yaw_step = raw_step;
-                if (smooth_trusted && m_abs_cfg.trusted_max_yaw_deg > 0.0) {
-                    const double lim = m_abs_cfg.trusted_max_yaw_deg * M_PI / 180.0;
-                    yaw_step = std::max(-lim, std::min(lim, yaw_step));
-                }
-                return yaw_step;
-            };
             if (apply_abs) {
                 m_abs_strong = abs_strong;
-                if (!weak_only && !smooth_trusted && d2_use.norm() > m_abs_cfg.reset_trans) {
-                    // 大修正: 重锚. 电梯 2D 主模式保持原行为; 可信反光贴走下方限幅渐进路径.
-                    PoseStamped np = out_pose;
-                    np.time = f.end_time;
-                    np.trans.head<2>() = m_abs_pose.trans.head<2>();
-                    np.rot = out_pose.rot * Eigen::AngleAxisd(dyaw, up_abs).toRotationMatrix();
-                    adoptPoseRelock(np, "absolute");
-                    out_pose = m_pose;
-                } else if ((accepted || weak_only) && m_fusion &&
-                           m_fusion->name() != "direct") {
-                    {
-                        std::lock_guard<std::mutex> fk(m_fusion_mu);
-                        // 始终把"当前位姿 + 方向门控后的修正量 d2_use"交给融合层:
-                        // 弱轴模式下原始 m_abs_pose 带着整份 2D/3D 坐标系偏差 (例: AMCL 偏 274m),
-                        // 若直接透传, onAbsolute 会把垂直分量丢掉后仍沿弱轴灌入上百米误差.
-                        PoseStamped abs_use = m_abs_pose;
-                        abs_use.trans = out_pose.trans;
-                        abs_use.trans.head<2>() += d2_use;
-                        if (weak_only) abs_use.rot = out_pose.rot;
-                        if (smooth_trusted) {
-                            // 给融合器一个"朝观测走一步"的目标, 避免 ESKF 按原始观测一次拉满.
-                            if (yaw_sigma <= m_abs_cfg.yaw_sigma_max) {
-                                const double yaw_step = limitedYawStep(m_abs_cfg.alpha * dyaw);
-                                abs_use.rot = (Eigen::Quaterniond(out_pose.rot) *
-                                               Eigen::Quaterniond(Eigen::AngleAxisd(yaw_step, up_abs)))
-                                                  .normalized()
-                                                  .toRotationMatrix();
-                            } else {
-                                abs_use.rot = out_pose.rot;
+                if (weak_only) {
+                    // 弱轴纵向观测: 走 ESKF 标量轴观测 (协方差更新 + 单拍 max_step 限幅).
+                    if (m_fusion && m_fusion->name() != "direct") {
+                        {
+                            std::lock_guard<std::mutex> fk(m_fusion_mu);
+                            const double wn = std::hypot(weak_wx, weak_wy);
+                            if (wn > 1e-6) {
+                                const Eigen::Vector3d axis(weak_wx / wn, weak_wy / wn, 0.0);
+                                m_fusion->onAxisObservation(axis, weak_along,
+                                                            weak_sigma, weak_max_step);
                             }
+                            if (!accepted) out_pose = m_fusion->predict(out_pose.time);
                         }
-                        m_fusion->onAbsolute(abs_use, abs_cov_use);
-                        // 匹配被拒帧没有后面的 onMatch/predict 输出路径; 弱轴注入仍必须
-                        // 经 ESKF 协方差限幅后体现在本帧输出上, 不能退化成整段 out_pose += d2_use.
-                        if (weak_only && !accepted) {
-                            out_pose = m_fusion->predict(out_pose.time);
+                        if (!accepted) {
+                            std::lock_guard<std::mutex> prior_lk(m_prior_mu);
+                            if (m_prior) m_prior->onAnchor(out_pose);
                         }
-                    }
-                    if (weak_only && !accepted) {
-                        std::lock_guard<std::mutex> prior_lk(m_prior_mu);
-                        if (m_prior) m_prior->onAnchor(out_pose);
-                    }
-                } else {
-                    // direct/无融合回退: 弱轴注入同样只能用受限增益, 不能把 d2_use 整段灌进输出.
-                    if (weak_only) {
+                    } else {
+                        const double wn = std::hypot(weak_wx, weak_wy);
                         const double weak_gain = std::max(
                             0.0, std::min(1.0, m_abs_cfg.corridor_weak_gain_max));
-                        out_pose.trans.head<2>() += weak_gain * d2_use;
+                        double step = weak_along * weak_gain;
+                        if (weak_max_step > 0.0) {
+                            step = std::max(-weak_max_step, std::min(weak_max_step, step));
+                        }
+                        if (wn > 1e-6) {
+                            out_pose.trans += Eigen::Vector3d(weak_wx / wn * step,
+                                                              weak_wy / wn * step, 0.0);
+                        }
+                        if (!accepted) {
+                            std::lock_guard<std::mutex> prior_lk(m_prior_mu);
+                            if (m_prior) m_prior->onAnchor(out_pose);
+                        }
+                    }
+                } else {
+                    // 可信反光贴 (非电梯) 的大修正不能硬重锚: 首次看到贴纸时 1~2m 误差按每帧
+                    // trusted_max_step / trusted_max_yaw_deg 渐进拉回; 电梯 2D 主模式保持原重锚行为.
+                    const bool smooth_trusted = m_abs_trusted && !elevator_mode &&
+                                                m_abs_cfg.trusted_max_step > 0.0;
+                    if (smooth_trusted) {
+                        const double n = d2_use.norm();
+                        if (n > m_abs_cfg.trusted_max_step) {
+                            d2_use *= (m_abs_cfg.trusted_max_step / n);
+                        }
+                    }
+                    auto limitedYawStep = [&](double raw_step) {
+                        double yaw_step = raw_step;
+                        if (smooth_trusted && m_abs_cfg.trusted_max_yaw_deg > 0.0) {
+                            const double lim = m_abs_cfg.trusted_max_yaw_deg * M_PI / 180.0;
+                            yaw_step = std::max(-lim, std::min(lim, yaw_step));
+                        }
+                        return yaw_step;
+                    };
+                    if (!smooth_trusted && d2_use.norm() > m_abs_cfg.reset_trans) {
+                        // 大修正: 重锚. 电梯 2D 主模式保持原行为; 可信反光贴走下方限幅渐进路径.
+                        PoseStamped np = out_pose;
+                        np.time = f.end_time;
+                        np.trans.head<2>() = m_abs_pose.trans.head<2>();
+                        np.rot = out_pose.rot * Eigen::AngleAxisd(dyaw, up_abs).toRotationMatrix();
+                        adoptPoseRelock(np, "absolute");
+                        out_pose = m_pose;
+                    } else if (accepted && m_fusion && m_fusion->name() != "direct") {
+                        {
+                            std::lock_guard<std::mutex> fk(m_fusion_mu);
+                            // 始终把"当前位姿 + 方向门控后的修正量 d2_use"交给融合层:
+                            // 2D 原始观测带着整份坐标系偏差 (例: AMCL 偏 274m), 直接透传会被拉偏.
+                            PoseStamped abs_use = m_abs_pose;
+                            abs_use.trans = out_pose.trans;
+                            abs_use.trans.head<2>() += d2_use;
+                            if (smooth_trusted) {
+                                // 给融合器一个"朝观测走一步"的目标, 避免 ESKF 按原始观测一次拉满.
+                                if (yaw_sigma <= m_abs_cfg.yaw_sigma_max) {
+                                    const double yaw_step = limitedYawStep(m_abs_cfg.alpha * dyaw);
+                                    abs_use.rot = (Eigen::Quaterniond(out_pose.rot) *
+                                                   Eigen::Quaterniond(Eigen::AngleAxisd(yaw_step, up_abs)))
+                                                      .normalized()
+                                                      .toRotationMatrix();
+                                } else {
+                                    abs_use.rot = out_pose.rot;
+                                }
+                            }
+                            m_fusion->onAbsolute(abs_use, abs_cov_use);
+                        }
                     } else {
+                        // direct/无融合回退.
                         out_pose.trans.head<2>() += d2_use;
-                    }
-                    if (!weak_only && yaw_sigma <= m_abs_cfg.yaw_sigma_max) {
-                        const double yaw_step = limitedYawStep(m_abs_cfg.alpha * dyaw);
-                        out_pose.rot = (Eigen::Quaterniond(out_pose.rot) *
-                                        Eigen::Quaterniond(Eigen::AngleAxisd(yaw_step, up_abs)))
-                                           .normalized()
-                                           .toRotationMatrix();
-                    }
-                    if (!accepted) {
-                        std::lock_guard<std::mutex> prior_lk(m_prior_mu);
-                        if (m_prior) m_prior->onAnchor(out_pose);
+                        if (yaw_sigma <= m_abs_cfg.yaw_sigma_max) {
+                            const double yaw_step = limitedYawStep(m_abs_cfg.alpha * dyaw);
+                            out_pose.rot = (Eigen::Quaterniond(out_pose.rot) *
+                                            Eigen::Quaterniond(Eigen::AngleAxisd(yaw_step, up_abs)))
+                                               .normalized()
+                                               .toRotationMatrix();
+                        }
+                        if (!accepted) {
+                            std::lock_guard<std::mutex> prior_lk(m_prior_mu);
+                            if (m_prior) m_prior->onAnchor(out_pose);
+                        }
                     }
                 }
             }
@@ -5708,7 +5730,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         m_corridor_out = m_corridor.update(ci);
         if (m_corridor_out.entered || m_corridor_out.exited) {
             m_has_cached_target = false;   // 目标模式变了: 下一帧按新模式重建
-            m_weak_abs_consistency.reset();
+            m_weak_abs_filter.reset();
         }
         if (m_corridor_out.entered) {
             diag::log('I', "LocPipeline",
