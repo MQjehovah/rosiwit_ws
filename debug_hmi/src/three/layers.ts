@@ -168,8 +168,11 @@ export class PointCloudLayer {
   }
 
   clear(): void {
-    this.geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3))
+    // 保留已分配的 position/color 属性；只清绘制范围。
+    // 若替换成空属性，posAttr 仍指向旧 buffer，重新启用后 setPoints 不会重建，
+    // 导致新帧写入已脱离 geometry 的旧 buffer，显示为空白。
     this.geometry.setDrawRange(0, 0)
+    this.geometry.boundingSphere = null
   }
 
   get count(): number {
