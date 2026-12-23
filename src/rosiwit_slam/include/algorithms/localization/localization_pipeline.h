@@ -25,6 +25,7 @@
 #include "algorithms/localization/smoother/fixed_lag_smoother.h"
 #include "algorithms/localization/corridor_monitor.h"
 #include "algorithms/localization/corridor_relock.h"
+#include "algorithms/localization/corridor_longitudinal_belief.h"
 #include "algorithms/localization/elevator_2d_gate.h"   // localization.elevator.mode 解析 (纯函数)
 #include "algorithms/localization/localization_health.h"
 #include "algorithms/localization/localization_consensus.h"
@@ -274,6 +275,20 @@ private:
     bool                m_corridor_block_write = true;
     bool                m_corridor_base_only = true;   // 走廊内匹配目标排除会话子图
     bool                m_corridor_2d_enabled = true;  // 长走廊是否接入 2D(AMCL/NDT) 弱轴绝对观测
+    // 长走廊估计模式: legacy=原状态机+弱轴点观测; multi_hypothesis=纵向一维多假设贝叶斯滤波
+    CorridorLongitudinalMode      m_corridor_estimator_mode = CorridorLongitudinalMode::Legacy;
+    CorridorLongitudinalBeliefConfig m_corridor_belief_cfg;
+    CorridorLongitudinalBelief    m_corridor_belief;
+    double m_corridor_belief_last_guess_s = 0.0;
+    bool   m_corridor_belief_have_guess = false;
+    int    m_corridor_belief_release_streak = 0;
+    double m_corridor_belief_log_s = -1.0e9;
+    double m_corridor_belief_3d_log_s = -1.0e9;
+    void resetCorridorBelief();
+    void predictCorridorBelief(const PoseStamped& guess, double now);
+    void updateCorridorBeliefAfterMatch(const MatchResult& res, const PoseStamped& guess,
+                                        const CloudType::Ptr& scan, bool accepted, double now);
+    bool corridorBaseOnlyActive() const;
     // 沿轴重锁 (Step 3): 后台 worker + 单槽结果; 只做一维搜索, 输出修正量。
     std::unique_ptr<CorridorRelockWorker> m_corridor_worker;
     CorridorRelockConfig m_corridor_relock_cfg;

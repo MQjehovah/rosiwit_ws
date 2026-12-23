@@ -28,6 +28,11 @@ public:
 
     // 走廊态: 为真时弱方向平移不修 (degeneracy-aware; 见 onMatch 的 axis_hold)。
     void setAlongAxisHold(bool hold) override { m_axis_hold = hold; }
+    void setAlongAxisHoldAxis(const Eigen::Vector3d& axis) override {
+        m_axis_hold_dir = axis;
+        m_axis_hold_dir.z() = 0.0;
+        if (m_axis_hold_dir.norm() > 1e-6) m_axis_hold_dir.normalize();
+    }
     void setChi2Bypass(int frames) override { m_chi2_bypass_frames = std::max(0, frames); }
 
     void reset(const PoseStamped& pose) override;
@@ -90,6 +95,7 @@ private:
     // 走廊里只好整个平移协方差都不收缩)
     Eigen::Vector3d m_P_rot = Eigen::Vector3d::Constant(0.1);
     Eigen::Matrix3d m_Pt = Eigen::Matrix3d::Identity() * 0.1;
+    Eigen::Vector3d m_axis_hold_dir = Eigen::Vector3d::Zero();   // 零 = 自动取匹配协方差弱方向
 
     double m_last_imu_time = -1.0;
     bool   m_have_imu = false;

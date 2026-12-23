@@ -2,6 +2,7 @@
 #define FAST_GICP_FAST_GICP_HPP
 
 #include <Eigen/Core>
+#include <Eigen/Eigenvalues>
 #include <Eigen/Geometry>
 
 #include <atomic>

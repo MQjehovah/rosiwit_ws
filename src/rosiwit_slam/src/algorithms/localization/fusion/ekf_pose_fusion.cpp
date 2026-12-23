@@ -364,6 +364,12 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
                 if (vw.norm() > 1e-6) weak_dir = vw.normalized();
             }
         }
+        // 显式 hold 轴优先: 上层纵向多假设滤波器管理的走廊方向, 即使当前匹配
+        // 协方差特征方向漂到别处, 也必须沿该轴保持 (否则错位解会灌进 ESKF).
+        if (m_axis_hold && m_axis_hold_dir.head<2>().squaredNorm() > 1e-12) {
+            weak_dir = Eigen::Vector3d(m_axis_hold_dir.x(), m_axis_hold_dir.y(), 0.0);
+            weak_dir.normalize();
+        }
         hold_requested =
             m_axis_hold ||
             (m_cfg.degenerate_trans_ratio > 0.0 && res.trans_ratio >= 0.0 &&

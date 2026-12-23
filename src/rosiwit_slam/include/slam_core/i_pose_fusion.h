@@ -62,6 +62,9 @@ public:
     /// (degeneracy-aware)。默认忽略。
     virtual void setAlongAxisHold(bool /*hold*/) {}
 
+    /// 显式指定"沿轴保持"的世界系平面方向 (零向量 = 沿用匹配协方差弱方向)。
+    virtual void setAlongAxisHoldAxis(const Eigen::Vector3d& /*axis*/) {}
+
     /// Escape 后连续强匹配渐进锚回: 指定帧数内跳过匹配 chi2 门控,
     /// 让 ESKF 按单帧修正上限逐步收敛 (不直接 reset 瞬移)。默认忽略。
     virtual void setChi2Bypass(int /*frames*/) {}

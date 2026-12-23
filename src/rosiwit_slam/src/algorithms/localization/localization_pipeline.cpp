@@ -482,8 +482,43 @@ bool LocalizationPipeline::init(const std::string& config_path) {
                 m_corridor_relock_cfg.candidates     = getv<int>(cc, "relock_candidates", m_corridor_relock_cfg.candidates);
                 m_corridor_relock_cfg.gain           = getv<double>(cc, "relock_gain", m_corridor_relock_cfg.gain);
                 m_corridor_relock_cfg.max_age_s      = getv<double>(cc, "relock_max_age_s", m_corridor_relock_cfg.max_age_s);
+                const std::string cmode = getv<std::string>(cc, "mode", std::string("legacy"));
+                m_corridor_estimator_mode = parseCorridorLongitudinalMode(cmode);
+                if (cmode != "legacy" && cmode != "multi_hypothesis" && cmode != "mh") {
+                    std::cerr << "[LocPipeline] unknown localization.corridor.mode '" << cmode
+                              << "' (legacy|multi_hypothesis); using legacy" << std::endl;
+                }
+                m_corridor_belief_cfg.range_m = getv<double>(cc, "belief_range_m", m_corridor_belief_cfg.range_m);
+                m_corridor_belief_cfg.step_m = getv<double>(cc, "belief_step_m", m_corridor_belief_cfg.step_m);
+                m_corridor_belief_cfg.init_sigma_m =
+                    getv<double>(cc, "belief_init_sigma_m", m_corridor_belief_cfg.init_sigma_m);
+                m_corridor_belief_cfg.motion_sigma_m =
+                    getv<double>(cc, "belief_process_sigma_m", m_corridor_belief_cfg.motion_sigma_m);
+                m_corridor_belief_cfg.motion_sigma_ratio =
+                    getv<double>(cc, "belief_process_ratio", m_corridor_belief_cfg.motion_sigma_ratio);
+                m_corridor_belief_cfg.min_meas_sigma_m =
+                    getv<double>(cc, "belief_min_sigma_m", m_corridor_belief_cfg.min_meas_sigma_m);
+                m_corridor_belief_cfg.student_nu =
+                    getv<double>(cc, "belief_student_nu", m_corridor_belief_cfg.student_nu);
+                m_corridor_belief_cfg.outlier_prob =
+                    getv<double>(cc, "belief_outlier_prob", m_corridor_belief_cfg.outlier_prob);
+                m_corridor_belief_cfg.birth_prob =
+                    getv<double>(cc, "belief_birth_prob", m_corridor_belief_cfg.birth_prob);
+                m_corridor_belief_cfg.mode_radius_m =
+                    getv<double>(cc, "belief_mode_radius_m", m_corridor_belief_cfg.mode_radius_m);
+                m_corridor_belief_cfg.min_mode_mass =
+                    getv<double>(cc, "belief_min_mode_mass", m_corridor_belief_cfg.min_mode_mass);
+                m_corridor_belief_cfg.max_step_m =
+                    getv<double>(cc, "belief_max_step_m", m_corridor_belief_cfg.max_step_m);
+                m_corridor_belief_cfg.max_predict_step_m =
+                    getv<double>(cc, "belief_max_predict_step_m", m_corridor_belief_cfg.max_predict_step_m);
+                m_corridor_belief_cfg.consistency_m =
+                    getv<double>(cc, "belief_consistency_m", m_corridor_belief_cfg.consistency_m);
+                m_corridor_belief_cfg.release_frames =
+                    getv<int>(cc, "belief_release_frames", m_corridor_belief_cfg.release_frames);
             }
             m_corridor.configure(ccfg);
+            m_corridor_belief.configure(m_corridor_belief_cfg);
         }
         m_global_cfg.voxel_resolution   = getv<double>(gc, "voxel_resolution", m_global_cfg.voxel_resolution);
         m_global_cfg.icp_max_corr_dist  = getv<double>(gc, "icp_max_corr_dist", m_global_cfg.icp_max_corr_dist);
@@ -1003,13 +1038,20 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
                       "@" + std::to_string(m_landmark_cfg.scan3d_intensity_min) + ")");
     }
     diag::log('I', "LocPipeline",
-              std::string("corridor 2d_assist=") + (m_corridor_2d_enabled ? "on" : "off") +
+              std::string("corridor mode=") +
+                  corridorLongitudinalModeName(m_corridor_estimator_mode) +
+                  ", 2d_assist=" + (m_corridor_2d_enabled ? "on" : "off") +
                   ", weak_max_offset=" +
                   std::to_string(m_abs_cfg.corridor_weak_max_offset_m) +
                   ", weak_min_sigma=" +
                   std::to_string(m_abs_cfg.corridor_weak_min_sigma_m) +
                   ", weak_max_step=" +
-                  std::to_string(m_abs_cfg.corridor_weak_max_step_m));
+                  std::to_string(m_abs_cfg.corridor_weak_max_step_m) +
+                  (m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis
+                       ? ", belief_range=" + std::to_string(m_corridor_belief_cfg.range_m) +
+                             ", belief_step=" + std::to_string(m_corridor_belief_cfg.step_m) +
+                             ", belief_max_step=" + std::to_string(m_corridor_belief_cfg.max_step_m)
+                       : std::string()));
     // 地图更新线程 (见头文件 m_map_update): 在初始化线程上创建; 线程入口自己再显式降回普通调度,
     // 不依赖创建者是什么调度策略。
     if (m_maintainer && !m_map_update) {
@@ -3075,8 +3117,7 @@ CloudType::Ptr LocalizationPipeline::buildTarget(const PoseStamped& pose,
     // 走廊退化帧: 只用工作图 (底图 + 已提交的静态结构), **不把会话子图放进目标**。
     // 子图是"自己刚走过时写进去的点": 沿廊不可观测时, 它会把位姿往回对齐 (自证),
     // 表现为一直回撤。禁写 (block_map_write) 只挡了写, 挡不住读。
-    const bool base_only =
-        m_corridor_base_only && m_corridor.state() == CorridorState::Corridor;
+    const bool base_only = corridorBaseOnlyActive();
     if (!base_only && m_on_submap && m_status.load() == LOCALIZED) {
         if (w) w->clear();          // 联合目标 (底图∪子图) 目前没有 w 通道
         return buildJointTarget(pose);
@@ -3401,6 +3442,7 @@ bool LocalizationPipeline::tryBoundedRecovery(const CloudType::Ptr& scan) {
 }
 
 void LocalizationPipeline::tryApplyCorridorRelock(double now) {
+    if (m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis) return;
     if (!m_corridor_worker) return;
     if (!m_initialized.load() || m_status.load() != LOCALIZED) return;
     CorridorRelockResult r;
@@ -3444,6 +3486,20 @@ void LocalizationPipeline::tryApplyCorridorRelock(double now) {
                   " fit=" + std::to_string(r.fitness_refined));
 }
 
+void LocalizationPipeline::resetCorridorBelief() {
+    m_corridor_belief.reset();
+    m_corridor_belief_have_guess = false;
+    m_corridor_belief_last_guess_s = 0.0;
+    m_corridor_belief_release_streak = 0;
+}
+
+bool LocalizationPipeline::corridorBaseOnlyActive() const {
+    return m_corridor_base_only &&
+           (m_corridor.state() == CorridorState::Corridor ||
+            (m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
+             m_corridor_belief.active()));
+}
+
 void LocalizationPipeline::resetCorridorState() {
     if (m_corridor_worker) { CorridorRelockResult stale; m_corridor_worker->take(stale); }   // 换图/绝对重锚: 清掉未消费的重锁结果
     m_corridor.reset();
@@ -3452,8 +3508,155 @@ void LocalizationPipeline::resetCorridorState() {
     m_last_corridor_submit_travel = 0.0;
     m_match_consensus.reset();
     m_weak_abs_filter.reset();
+    resetCorridorBelief();
     m_landmark_consistency.reset();
     m_strong_anchor_frames = 0;
+}
+
+void LocalizationPipeline::predictCorridorBelief(const PoseStamped& guess, double now) {
+    (void)now;
+    if (m_corridor_estimator_mode != CorridorLongitudinalMode::MultiHypothesis) return;
+    if (!guess.trans.allFinite() || !std::isfinite(guess.time)) return;
+    if (!m_corridor_belief.active()) {
+        if (m_corridor_out.state == CorridorState::Normal) return;
+        double ax = m_last_match.trans_weak_dir.x();
+        double ay = m_last_match.trans_weak_dir.y();
+        double n = std::hypot(ax, ay);
+        if (!(n > 0.2)) {
+            ax = m_corridor_out.dir_x;
+            ay = m_corridor_out.dir_y;
+            n = std::hypot(ax, ay);
+        }
+        if (!(n > 0.2) || !std::isfinite(n)) return;
+        ax /= n;
+        ay /= n;
+        const double s_guess = guess.trans.x() * ax + guess.trans.y() * ay;
+        m_corridor_belief.activate(s_guess, ax, ay);
+        m_corridor_belief_have_guess = true;
+        m_corridor_belief_last_guess_s = s_guess;
+        m_corridor_belief_release_streak = 0;
+        diag::log('I', "LocPipeline",
+                  "corridor belief activate: axis=(" + std::to_string(ax) + "," +
+                      std::to_string(ay) + ") s=" + std::to_string(s_guess) +
+                      " sigma=" + std::to_string(m_corridor_belief_cfg.init_sigma_m));
+        return;
+    }
+    const double ax = m_corridor_belief.axisX();
+    const double ay = m_corridor_belief.axisY();
+    const double s_guess = guess.trans.x() * ax + guess.trans.y() * ay;
+    if (!m_corridor_belief_have_guess) {
+        m_corridor_belief_have_guess = true;
+        m_corridor_belief_last_guess_s = s_guess;
+        return;
+    }
+    const double ds = s_guess - m_corridor_belief_last_guess_s;
+    if (!std::isfinite(ds) ||
+        (m_corridor_belief_cfg.max_predict_step_m > 0.0 &&
+         std::fabs(ds) > m_corridor_belief_cfg.max_predict_step_m)) {
+        // 先验跳变/重锚: 旧后验不再适用, 以当前预测重新起算 (保留轴).
+        m_corridor_belief.activate(s_guess, ax, ay);
+        m_corridor_belief_release_streak = 0;
+        diag::log('I', "LocPipeline",
+                  "corridor belief reset (prior jump ds=" + std::to_string(ds) +
+                      "): s=" + std::to_string(s_guess));
+    } else {
+        m_corridor_belief.predict(ds);
+    }
+    m_corridor_belief_last_guess_s = s_guess;
+}
+
+void LocalizationPipeline::updateCorridorBeliefAfterMatch(const MatchResult& res,
+                                                           const PoseStamped& guess,
+                                                           const CloudType::Ptr& scan,
+                                                           bool accepted, double now) {
+    (void)accepted;
+    if (m_corridor_estimator_mode != CorridorLongitudinalMode::MultiHypothesis) return;
+    if (!m_corridor_belief.active() || !res.converged) return;
+    // 只有真正退化帧的弱方向才用于更新走廊轴; 掉头/出口 trans_ratio 恢复后的特征方向
+    // 可能漂到别处, 不能用它改掉 belief 正在管理的走廊轴.
+    if (res.trans_ratio >= 0.0 && res.trans_ratio <= m_corridor_belief_cfg.weak_trans_ratio) {
+        const double wx = res.trans_weak_dir.x();
+        const double wy = res.trans_weak_dir.y();
+        if (std::hypot(wx, wy) > 0.2 && !m_corridor_belief.updateAxis(wx, wy, 0.98)) {
+            const double ax = wx / std::hypot(wx, wy);
+            const double ay = wy / std::hypot(wx, wy);
+            const double s = guess.trans.x() * ax + guess.trans.y() * ay;
+            m_corridor_belief.activate(s, ax, ay);
+            m_corridor_belief_have_guess = true;
+            m_corridor_belief_last_guess_s = s;
+            m_corridor_belief_release_streak = 0;
+            diag::log('I', "LocPipeline",
+                      "corridor belief reset (axis changed): axis=(" + std::to_string(ax) +
+                          "," + std::to_string(ay) + ") s=" + std::to_string(s));
+            return;
+        }
+    }
+    if (!std::isfinite(res.trans_ratio) ||
+        res.trans_ratio < m_corridor_belief_cfg.observable_trans_ratio) {
+        m_corridor_belief_release_streak = 0;
+        return;
+    }
+    const double ax = m_corridor_belief.axisX();
+    const double ay = m_corridor_belief.axisY();
+    const double s3 = res.pose.trans.x() * ax + res.pose.trans.y() * ay;
+    const double s_guess = guess.trans.x() * ax + guess.trans.y() * ay;
+    if (!std::isfinite(s3) || !std::isfinite(s_guess)) return;
+
+    // 大纵向修正必须有"显著优于先验"的残差证据; 否则只是另一个稳定局部解,
+    // 不进入 belief (也不允许它把后验拽过去).
+    bool discriminating = true;
+    const double corr = std::fabs(s3 - s_guess);
+    if (m_corridor_belief_cfg.discrim_trans_m > 0.0 &&
+        corr > m_corridor_belief_cfg.discrim_trans_m && m_matcher && scan && !scan->empty()) {
+        const double r_guess = m_matcher->evaluateResidual(scan, guess);
+        if (r_guess > 1e-12 &&
+            res.residual > r_guess * m_corridor_belief_cfg.discrim_residual_ratio) {
+            discriminating = false;
+        }
+    }
+    if (!discriminating) {
+        m_corridor_belief_release_streak = 0;
+        if (now - m_corridor_belief_3d_log_s >= 1.0) {
+            m_corridor_belief_3d_log_s = now;
+            diag::log('I', "LocPipeline",
+                      "corridor belief 3D reject (ambiguous): s3=" + std::to_string(s3) +
+                          " mean=" + std::to_string(m_corridor_belief.mean()) +
+                          " corr=" + std::to_string(corr));
+        }
+        return;
+    }
+    Eigen::Matrix2d C2;
+    C2 << res.cov(3, 3), res.cov(3, 4), res.cov(4, 3), res.cov(4, 4);
+    double var_axis = ax * ax * C2(0, 0) + 2.0 * ax * ay * C2(0, 1) + ay * ay * C2(1, 1);
+    if (!std::isfinite(var_axis) || var_axis < 0.0) var_axis = 0.0;
+    const double sigma_3d = std::max(m_corridor_belief_cfg.min_meas_sigma_m,
+                                     std::sqrt(var_axis));
+    m_corridor_belief.updateGaussian(s3, sigma_3d);
+    const double post_mean = m_corridor_belief.mean();
+    const bool consistent =
+        std::fabs(s3 - post_mean) <= m_corridor_belief_cfg.consistency_m;
+    if (consistent && m_corridor_belief.confident()) {
+        ++m_corridor_belief_release_streak;
+    } else {
+        m_corridor_belief_release_streak = 0;
+    }
+    if (now - m_corridor_belief_3d_log_s >= 1.0) {
+        m_corridor_belief_3d_log_s = now;
+        diag::log('I', "LocPipeline",
+                  "corridor belief 3D update: s3=" + std::to_string(s3) +
+                      " mean=" + std::to_string(post_mean) +
+                      " sigma=" + std::to_string(m_corridor_belief.sigma()) +
+                      " peak=" + std::to_string(m_corridor_belief.peakMass()) +
+                      " conf=" + std::to_string(m_corridor_belief.confident() ? 1 : 0) +
+                      " release=" + std::to_string(m_corridor_belief_release_streak));
+    }
+    if (m_corridor_belief_release_streak >=
+            std::max(1, m_corridor_belief_cfg.release_frames) &&
+        m_corridor_out.state == CorridorState::Normal) {
+        diag::log('I', "LocPipeline",
+                  "corridor belief release (3D observable & consistent)");
+        resetCorridorBelief();
+    }
 }
 
 void LocalizationPipeline::resetIntensityLandmarks() {
@@ -3501,6 +3704,7 @@ void LocalizationPipeline::adoptPoseRelock(const PoseStamped& pose, const char* 
     m_smoother.reset(m_pose);
     m_hyp.reset(m_pose);
     m_hyp_ambiguous_prev = false;
+    resetCorridorBelief();
     // 这里不动走廊状态: 调用方决定是"保留走廊只清累计" (沿轴重锁, onAnchor)
     // 还是"完整重置" (绝对重锚/换图, resetCorridorState)。
     m_acq = AcquisitionState();
@@ -3512,6 +3716,7 @@ void LocalizationPipeline::adoptPoseRelock(const PoseStamped& pose, const char* 
 }
 
 void LocalizationPipeline::maybeSubmitCorridorRelock(const CloudType::Ptr& scan, double now) {
+    if (m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis) return;
     if (!m_corridor_worker || !m_corridor_relock_cfg.enabled) return;
     if (!m_initialized.load() || m_status.load() != LOCALIZED) return;
     if (m_corridor_out.state != CorridorState::Corridor) return;
@@ -3551,21 +3756,31 @@ bool LocalizationPipeline::acceptMatch(const MatchResult& res, const CloudType::
         return false;
     };
     if (!res.converged) return reject("not_converged");
-    // mode 1 走廊弱轴不可观判定: 后面的大修正证据门、平移新息门、Escape 都要用同一口径。
+    // 走廊弱轴不可观判定: 后面的大修正证据门、平移新息门、Escape 都要用同一口径。
     const bool dir_update_active =
         m_fusion_name == "eskf" && m_fusion_cfg.trans_update_mode == 1;
+    const bool belief_managed =
+        m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
+        m_corridor_belief.active();
     Eigen::Vector3d weak = Eigen::Vector3d::Zero();
     bool have_weak = false;
-    if (dir_update_active) {
+    if (belief_managed) {
+        // 纵向多假设滤波激活时: 沿廊方向由 belief 管理, 3D 匹配只提供可观测(横向/航向)分量.
+        // 沿廊的错位解不再导致整帧被拒/判 LOST, 也不能靠证据门/Escape 重置纵向.
+        weak = Eigen::Vector3d(m_corridor_belief.axisX(), m_corridor_belief.axisY(), 0.0);
+        if (weak.norm() > 1e-6) { weak.normalize(); have_weak = true; }
+    } else if (dir_update_active) {
         weak = Eigen::Vector3d(res.trans_weak_dir.x(), res.trans_weak_dir.y(), 0.0);
         if (weak.norm() > 1e-6) { weak.normalize(); have_weak = true; }
     }
     const bool weak_unobservable =
         have_weak &&
-        (m_corridor_out.state != CorridorState::Normal ||
-         (m_accept_cfg.degenerate_trans_ratio > 0.0 &&
-          res.trans_ratio >= 0.0 &&
-          res.trans_ratio < m_accept_cfg.degenerate_trans_ratio));
+        (belief_managed ||
+         (dir_update_active &&
+          (m_corridor_out.state != CorridorState::Normal ||
+           (m_accept_cfg.degenerate_trans_ratio > 0.0 &&
+            res.trans_ratio >= 0.0 &&
+            res.trans_ratio < m_accept_cfg.degenerate_trans_ratio))));
     bool strong_anchor_bypass = false;
     if (m_strong_anchor_frames > 0) {
         --m_strong_anchor_frames;
@@ -4245,6 +4460,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         }
         guess.time = f.end_time;
     }
+    // 长走廊 multi_hypothesis: 先按运动先验推进纵向 belief (本帧匹配/2D 观测稍后更新).
+    predictCorridorBelief(guess, f.end_time);
     // 定位路径原来直接用原始点云做 GICP；建图前端有 IMU 去畸变, 定位路径没有,
     // 转圈时一帧 100ms 内的旋转会让扫描在时间上被拉斜, 表现为 fitness 从 0.9
     // 掉到 0.4~0.7、inlier 比例骤降, 但 accepted 仍为 1. 这里按逐点时间戳和
@@ -4440,8 +4657,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         //    模式已变 (进/出桥接) -> 丢弃 spare, 继续用旧目标, 本帧按新模式重新请求;
         //    这样切换永远不阻塞跟踪线程。
         //    走廊模式 (base_only): 联合目标一律不接 (spare 里也不接 joint)。
-        const bool base_only =
-            m_corridor_base_only && m_corridor.state() == CorridorState::Corridor;
+        const bool base_only = corridorBaseOnlyActive();
         if (m_target_ready) {
             std::lock_guard<std::mutex> lk(m_target_mu);
             if (m_spare_joint == m_on_submap && !(base_only && m_spare_joint)) {
@@ -4704,8 +4920,12 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         // (localization_accept.h). 融合层把它当零新息的观测: 位姿不动, 协方差按可观测方向收缩.
         bool keep_prior = false;
         accepted = ok && acceptMatch(res, scan, guess, &reject_reason, &keep_prior);
+        const bool belief_managed_consensus =
+            m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
+            m_corridor_belief.active();
         if (accepted && !keep_prior && res.converged &&
-            m_corridor_out.state != CorridorState::Normal && m_strong_anchor_frames <= 0) {
+            m_corridor_out.state != CorridorState::Normal && m_strong_anchor_frames <= 0 &&
+            !belief_managed_consensus) {
             // 走廊退化态里 3D 匹配沿廊可能有两个局部解单帧交替, 用固定短窗口一致性压住:
             // 未确认的另一解保持上一确认残差 + guess 运动预测, 连续 3 帧一致才切换.
             double ox = 0.0, oy = 0.0;
@@ -4727,7 +4947,20 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             Eigen::Vector3d esc_weak = Eigen::Vector3d::Zero();
             bool esc_have_weak = false;
             bool esc_weak_unobs = false;
-            if (m_fusion_name == "eskf" && m_fusion_cfg.trans_update_mode == 1) {
+            const bool belief_managed_escape =
+                m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
+                m_corridor_belief.active();
+            if (belief_managed_escape) {
+                // 纵向已由 belief 管理: 沿该轴的大跳变不是可观测证据, 不能触发 Escape;
+                // 只有横向/航向的可观测分歧才允许逃逸.
+                esc_weak = Eigen::Vector3d(m_corridor_belief.axisX(),
+                                           m_corridor_belief.axisY(), 0.0);
+                if (esc_weak.norm() > 1e-6) {
+                    esc_weak.normalize();
+                    esc_have_weak = true;
+                    esc_weak_unobs = true;
+                }
+            } else if (m_fusion_name == "eskf" && m_fusion_cfg.trans_update_mode == 1) {
                 esc_weak = Eigen::Vector3d(res.trans_weak_dir.x(), res.trans_weak_dir.y(), 0.0);
                 if (esc_weak.norm() > 1e-6) {
                     esc_weak.normalize();
@@ -4994,6 +5227,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
 
     out_pose.time = f.end_time;
     m_abs_strong = false;
+    // 长走廊 multi_hypothesis: 在 2D/融合之前，把 3D 匹配的纵向分量按"可观+有区分度"证据
+    // 更新进 belief (不直接改位姿; 位置修正在融合块用 onAxisObservation 有界注入).
+    updateCorridorBeliefAfterMatch(res, guess, match_scan, accepted, f.end_time);
     // L19 绝对约束 (2026-11-30): 按协方差的主方向采纳 —— 只跟随可信方向。
     // 反光板/2D 约束常各向异性 (同一横截面的反光板: 横向准、沿视线方向弱),
     // 各向同性混合会把沿廊位置一起拽偏; 修正量大时直接重锚, 而不是"慢慢混"。
@@ -5054,7 +5290,11 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         const bool abs_strong = absoluteIsStrongAnchor(std::sqrt(std::max(0.0, lam_max_c2)), yaw_sigma,
                                                        m_abs_cfg.strong_sigma, m_abs_cfg.strong_yaw_sigma);
         const bool elevator_mode = m_elevator_active.load() || m_elevator_lock.load();
-        const bool corridor_weak_mode = (m_corridor_out.state != CorridorState::Normal);
+        const bool belief_active_abs =
+            m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
+            m_corridor_belief.active();
+        const bool corridor_weak_mode =
+            (m_corridor_out.state != CorridorState::Normal) || belief_active_abs;
         const AbsoluteGateMode abs_gate =
             absoluteObservationGate(abs_strong, elevator_mode, corridor_weak_mode,
                                     m_abs_trusted, m_corridor_2d_enabled);
@@ -5069,6 +5309,83 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             double weak_wx = 0.0;
             double weak_wy = 0.0;
             if (weak_only) {
+                if (m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis) {
+                    // 纵向多假设模式: 2D 沿轴观测按鲁棒似然更新 belief; 位姿注入在融合块
+                    // (onMatch 之后) 统一做, 避免在匹配前把错误纵向灌进 out_pose.
+                    if (!m_corridor_belief.active()) {
+                        double ax = m_last_match.trans_weak_dir.x();
+                        double ay = m_last_match.trans_weak_dir.y();
+                        double n = std::hypot(ax, ay);
+                        if (!(n > 0.2)) {
+                            ax = res.trans_weak_dir.x();
+                            ay = res.trans_weak_dir.y();
+                            n = std::hypot(ax, ay);
+                        }
+                        if (!(n > 0.2)) {
+                            ax = m_corridor_out.dir_x;
+                            ay = m_corridor_out.dir_y;
+                            n = std::hypot(ax, ay);
+                        }
+                        if (n > 0.2 && std::isfinite(n)) {
+                            ax /= n;
+                            ay /= n;
+                            const double s0 = out_pose.trans.x() * ax + out_pose.trans.y() * ay;
+                            m_corridor_belief.activate(s0, ax, ay);
+                            m_corridor_belief_have_guess = true;
+                            m_corridor_belief_last_guess_s = s0;
+                            m_corridor_belief_release_streak = 0;
+                            diag::log('I', "LocPipeline",
+                                      "corridor belief activate (2d): axis=(" +
+                                          std::to_string(ax) + "," + std::to_string(ay) +
+                                          ") s=" + std::to_string(s0));
+                        }
+                    }
+                    if (m_corridor_belief.active()) {
+                        const double ax = m_corridor_belief.axisX();
+                        const double ay = m_corridor_belief.axisY();
+                        double var_axis = ax * ax * C2(0, 0) +
+                                          2.0 * ax * ay * C2(0, 1) +
+                                          ay * ay * C2(1, 1);
+                        if (!std::isfinite(var_axis) || var_axis < 0.0) var_axis = 0.0;
+                        const double sigma = std::max(m_corridor_belief_cfg.min_meas_sigma_m,
+                                                      std::sqrt(var_axis));
+                        double s_obs = m_abs_pose.trans.x() * ax + m_abs_pose.trans.y() * ay;
+                        // 2D 观测时间 m_abs_time 与当前帧对齐: 加两时刻间融合预测的沿轴位移.
+                        if (m_fusion && m_fusion->name() != "direct" &&
+                            m_abs_time > 0.0 && f.end_time > m_abs_time) {
+                            PoseStamped p_now, p_abs;
+                            {
+                                std::lock_guard<std::mutex> fk(m_fusion_mu);
+                                p_now = m_fusion->predict(f.end_time);
+                                p_abs = m_fusion->predict(m_abs_time);
+                            }
+                            if (p_now.trans.allFinite() && p_abs.trans.allFinite()) {
+                                const double ds = (p_now.trans.x() - p_abs.trans.x()) * ax +
+                                                  (p_now.trans.y() - p_abs.trans.y()) * ay;
+                                if (std::isfinite(ds) &&
+                                    (m_corridor_belief_cfg.max_predict_step_m <= 0.0 ||
+                                     std::fabs(ds) <= m_corridor_belief_cfg.max_predict_step_m * 2.0)) {
+                                    s_obs += ds;
+                                }
+                            }
+                        }
+                        if (std::isfinite(s_obs)) {
+                            m_corridor_belief.updateGaussian(s_obs, sigma);
+                        }
+                        if (f.end_time - m_corridor_belief_log_s >= 1.0) {
+                            m_corridor_belief_log_s = f.end_time;
+                            diag::log('I', "LocPipeline",
+                                      "corridor belief 2D update: s_obs=" +
+                                          std::to_string(s_obs) + " mean=" +
+                                          std::to_string(m_corridor_belief.mean()) +
+                                          " sigma=" + std::to_string(m_corridor_belief.sigma()) +
+                                          " peak=" + std::to_string(m_corridor_belief.peakMass()) +
+                                          " conf=" +
+                                          std::to_string(m_corridor_belief.confident() ? 1 : 0));
+                        }
+                    }
+                    apply_abs = false;
+                } else {
                 // 走廊弱轴纵向融合 (2026-12-23 重做):
                 //   1) 残差按观测时间 (m_abs_time) 的 3D 估计计算, 消除运动中的时间错位;
                 //   2) 检查 2D 与 3D 的同期沿轴位移是否一致, 拒收冻结/滞后的 2D 源;
@@ -5137,6 +5454,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 } else {
                     apply_abs = false;       // 没有有效弱轴 -> 不采纳 2D
                 }
+                }   // end legacy weak-axis path
             }
             if (apply_abs) {
                 m_abs_strong = abs_strong;
@@ -5474,6 +5792,12 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             } else {
                 m_landmark_consistency.reset();
             }
+            // multi_hypothesis: 纵向由 belief 统一管理, intensity landmark 只保留观测/日志,
+            // 不再重复注入沿轴 (避免两个纵向滤波器相互拉扯; 掉头错峰时也不按错位姿学习新 landmark).
+            if (m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
+                m_corridor_belief.active()) {
+                have_landmark = false;
+            }
             const double now = out_pose.time;
             if (now - m_landmark_last_log_s >= 1.0) {
                 m_landmark_last_log_s = now;
@@ -5520,7 +5844,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         bool allow_learn = m_intensity_landmarks && m_status == LOCALIZED && accepted &&
                            res.fitness >= m_landmark_cfg.learn_min_fitness &&
                            !body_pts.empty() && m_inconsistent_streak == 0 &&
-                           m_unhealthy_streak == 0;
+                           m_unhealthy_streak == 0 &&
+                           !(m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
+                             m_corridor_belief.active());
         if (allow_learn && landmark_obs_attempted) {
             if (landmark_raw_valid) {
                 if (std::fabs(landmark_obs.offset) > m_landmark_cfg.learn_conflict_m)
@@ -5533,6 +5859,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         if (allow_learn) m_intensity_landmarks->addBodyScan(body_pts, out_pose);
     }
     if (accepted) {
+        const bool belief_active_fusion =
+            m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
+            m_corridor_belief.active();
         // ★顺序 (2026-11-26 根因): 先融合, 再让先验锚定**融合输出** (见下方)。
         //   旧顺序先锚定原始匹配 —— 匹配在长墙/对称区是"谷底自由"量 (GICP 每帧
         //   返回输入+0.3°), 锚定它等于把棘轮直接灌进 guess (yaw 4~6°/s 自转),
@@ -5546,8 +5875,33 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             if (m_fusion) {
                 // 走廊态: 沿弱轴不修 (degeneracy-aware), 让 P 随过程噪声增长;
                 // 出走廊/特征恢复后正常增益把累计漂移锚回来。
-                m_fusion->setAlongAxisHold(m_corridor_out.state != CorridorState::Normal);
+                // multi_hypothesis: belief 激活时显式沿走廊轴保持 (即使 trans_ratio 恢复),
+                // 3D 只更新横向/航向, 纵向由 belief 后验注入.
+                m_fusion->setAlongAxisHold(m_corridor_out.state != CorridorState::Normal ||
+                                           belief_active_fusion);
+                if (belief_active_fusion) {
+                    m_fusion->setAlongAxisHoldAxis(
+                        Eigen::Vector3d(m_corridor_belief.axisX(), m_corridor_belief.axisY(), 0.0));
+                } else {
+                    m_fusion->setAlongAxisHoldAxis(Eigen::Vector3d::Zero());
+                }
                 m_fusion->onMatch(out_pose, res.cov, res);
+                if (belief_active_fusion && m_corridor_belief.confident() &&
+                    m_fusion->name() != "direct") {
+                    const double ax = m_corridor_belief.axisX();
+                    const double ay = m_corridor_belief.axisY();
+                    const PoseStamped fp = m_fusion->predict(out_pose.time);
+                    if (fp.trans.allFinite()) {
+                        const double est_s = fp.trans.x() * ax + fp.trans.y() * ay;
+                        const double off = m_corridor_belief.mean() - est_s;
+                        const double sig = std::max(m_corridor_belief_cfg.min_meas_sigma_m,
+                                                    m_corridor_belief.sigma());
+                        if (std::isfinite(off)) {
+                            m_fusion->onAxisObservation(Eigen::Vector3d(ax, ay, 0.0), off,
+                                                        sig, m_corridor_belief_cfg.max_step_m);
+                        }
+                    }
+                }
             }
             const FusionDiag fdg = m_fusion ? m_fusion->diag() : FusionDiag{};
             // 沿弱轴 landmark: 在匹配观测之后、predict 之前做标量更新 (不 reset)。
@@ -5614,6 +5968,21 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 }
             }
         }
+        if (m_fusion && m_fusion->name() == "direct" && belief_active_fusion &&
+            m_corridor_belief.confident()) {
+            const double ax = m_corridor_belief.axisX();
+            const double ay = m_corridor_belief.axisY();
+            const double est_s = out_pose.trans.x() * ax + out_pose.trans.y() * ay;
+            double step = m_corridor_belief.mean() - est_s;
+            if (m_corridor_belief_cfg.max_step_m > 0.0) {
+                step = std::max(-m_corridor_belief_cfg.max_step_m,
+                                std::min(m_corridor_belief_cfg.max_step_m, step));
+            }
+            if (std::isfinite(step)) {
+                out_pose.trans.x() += ax * step;
+                out_pose.trans.y() += ay * step;
+            }
+        }
         // ★写图一致性: 融合位姿与本次匹配的差。收敛窗口内 (重定位后融合按协方差增益
         //   逼近地图值时) 这个差是 1° 以内; 以未收敛位姿写图会把收敛
         //   过程的偏差烙进子图 (实机测: 激光 vs 子图恒差 1.25°, 2026-11-26)。
@@ -5648,6 +6017,45 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 std::lock_guard<std::mutex> fk(m_fusion_mu);
                 m_fusion->onAxisObservation(landmark_obs.axis, landmark_obs.offset,
                                             landmark_obs.sigma, m_landmark_cfg.max_step_m);
+                out_pose = m_fusion->predict(out_pose.time);
+            }
+            std::lock_guard<std::mutex> prior_lk(m_prior_mu);
+            if (m_prior) m_prior->onAnchor(out_pose);
+        }
+    }
+    // multi_hypothesis: 匹配被拒帧也要把 belief 纵向后验经融合限幅体现在输出上,
+    // 否则姿态/横向还在但沿轴预测会自由漂移.
+    if (!accepted && m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
+        m_corridor_belief.active() && m_corridor_belief.confident()) {
+        const double ax = m_corridor_belief.axisX();
+        const double ay = m_corridor_belief.axisY();
+        if (!m_fusion || m_fusion->name() == "direct") {
+            const double est_s = out_pose.trans.x() * ax + out_pose.trans.y() * ay;
+            double step = m_corridor_belief.mean() - est_s;
+            if (m_corridor_belief_cfg.max_step_m > 0.0) {
+                step = std::max(-m_corridor_belief_cfg.max_step_m,
+                                std::min(m_corridor_belief_cfg.max_step_m, step));
+            }
+            if (std::isfinite(step)) {
+                out_pose.trans.x() += ax * step;
+                out_pose.trans.y() += ay * step;
+            }
+            std::lock_guard<std::mutex> prior_lk(m_prior_mu);
+            if (m_prior) m_prior->onAnchor(out_pose);
+        } else {
+            {
+                std::lock_guard<std::mutex> fk(m_fusion_mu);
+                const PoseStamped fp = m_fusion->predict(out_pose.time);
+                if (fp.trans.allFinite()) {
+                    const double est_s = fp.trans.x() * ax + fp.trans.y() * ay;
+                    const double off = m_corridor_belief.mean() - est_s;
+                    const double sig = std::max(m_corridor_belief_cfg.min_meas_sigma_m,
+                                                m_corridor_belief.sigma());
+                    if (std::isfinite(off)) {
+                        m_fusion->onAxisObservation(Eigen::Vector3d(ax, ay, 0.0), off, sig,
+                                                    m_corridor_belief_cfg.max_step_m);
+                    }
+                }
                 out_pose = m_fusion->predict(out_pose.time);
             }
             std::lock_guard<std::mutex> prior_lk(m_prior_mu);
@@ -5729,9 +6137,17 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         ci.abs_anchor = false;
         m_corridor_out = m_corridor.update(ci);
         if (m_corridor_out.entered || m_corridor_out.exited) {
-            m_has_cached_target = false;   // 目标模式变了: 下一帧按新模式重建
+            // multi_hypothesis: belief 保持期间 base_only 目标模式不变 (走廊退出但纵向
+            // 仍由 belief 管理), 不强制重建目标, 避免换目标引起 3D 匹配局部峰漂移.
+            const bool keep_target =
+                m_corridor_out.exited &&
+                m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
+                m_corridor_belief.active();
+            if (!keep_target) m_has_cached_target = false;   // 目标模式变了: 下一帧按新模式重建
             m_weak_abs_filter.reset();
         }
+        // multi_hypothesis: 走廊模式退出不复位 belief —— 纵向后验继续持有, 直到 3D
+        // 纵向观测既可观又通过证据门并与后验一致时由 updateCorridorBeliefAfterMatch 释放.
         if (m_corridor_out.entered) {
             diag::log('I', "LocPipeline",
                       "corridor mode ON tratio=" + std::to_string(res.trans_ratio) +
@@ -5745,8 +6161,12 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         maybeSubmitCorridorRelock(match_scan, f.end_time);
     }
     // 退化帧禁止自更新写图: 错位姿的扫描会把"错走廊"固化成自洽错图, 比漂移更危险。
+    const bool corridor_weak_hold =
+        m_corridor_out.state != CorridorState::Normal ||
+        (m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
+         m_corridor_belief.active());
     const bool corridor_write_ok =
-        !(m_corridor_block_write && m_corridor_out.state == CorridorState::Corridor);
+        !(m_corridor_block_write && corridor_weak_hold);
     m_frame_perf->mark(2);     // post 子阶段: 输出限速 之后
     // ---- 子图窗口锚 (2026-11-25) ----
     // 判据都不看点数(对接工位只有 ~200 点但位姿是对的):
@@ -6688,11 +7108,18 @@ std::string LocalizationPipeline::debugStatsJson() {
 
     w.beginObject("corridor");
     w.str("state", corridorName(corridor));                      // Normal | Suspect | Corridor
+    w.str("mode", corridorLongitudinalModeName(m_corridor_estimator_mode));
     w.boolean("in_long_corridor", corridor == CorridorState::Corridor);
-    w.boolean("base_only_target",
-              m_corridor_base_only && corridor == CorridorState::Corridor);
+    w.boolean("base_only_target", corridorBaseOnlyActive());
     w.num("axis_travel_m", axis_travel);
     w.num("since_anchor_m", since_anchor);
+    if (m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis) {
+        w.boolean("belief_active", m_corridor_belief.active());
+        w.boolean("belief_confident", m_corridor_belief.confident());
+        w.num("belief_mean", m_corridor_belief.mean());
+        w.num("belief_sigma", m_corridor_belief.sigma());
+        w.num("belief_peak_mass", m_corridor_belief.peakMass());
+    }
     w.endObject();
 
     w.beginObject("anchor");
