@@ -172,6 +172,13 @@ message CloudFrame {
   double origin_x = 11;
   double origin_y = 12;
   double origin_z = 13;
+  // 实际生效的点数上限 / 裁剪前原始点数 / 实际生效的机器人半径裁剪 (m, 0=未裁剪)
+  uint32 max_points = 14;
+  uint32 source_count = 15;
+  float range_radius = 16;
+  // 半径裁剪中心 (map 帧, 当前机器人位置). range_radius=0 时无意义.
+  double center_x = 17;
+  double center_y = 18;
 }
 
 message StreamInfo {
@@ -230,6 +237,8 @@ message ClientCommand {
   float linear_x = 16;
   float angular_z = 17;
   bool keep_cache = 18;
+  // >0: 只返回以机器人当前位置为圆心、该半径 (m) 内的点云 (map 帧), 在体素去重前裁剪
+  float range_radius = 19;
 }
 
 message MapInfo {

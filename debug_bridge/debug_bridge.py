@@ -48,7 +48,7 @@ try:
 except NameError:
     TEXT_TYPE = str
 
-VERSION = "9"
+VERSION = "10"
 # 单帧点云进入缓存前最多保留多少点（/global_map 有 600 万点，全量 Python tuple
 # 会吃掉 1.5GB+ 内存和大量 CPU）。HMI 显示上限通常 30 万，100 万足够；
 # 需要全量时用 DEBUG_BRIDGE_MAX_CLOUD_POINTS=0 关闭上限。
@@ -469,8 +469,90 @@ def encode_service(request_id, service, ok, text):
     return envelope(ENV_SERVICE, frame)
 
 
-def encode_cloud(stream, c, voxel, max_points):
-    pts = voxelize(c["points"], voxel, max_points)
+def robot_pose_map():
+    """当前机器人位置 (map 帧 x,y): 优先 map->base_link TF, 回退 /slam/info robot_pose."""
+    try:
+        rb = _chain_to_map("base_link")
+    except Exception:
+        rb = None
+    if rb is not None:
+        t = rb[1]
+        return (float(t[0]), float(t[1]))
+    s = CACHE.slam
+    if s and s.get("x") is not None and s.get("y") is not None:
+        try:
+            return (float(s["x"]), float(s["y"]))
+        except Exception:
+            pass
+    return None
+
+
+def crop_cloud_points(points, cx, cy, radius):
+    """只保留 map 帧 XY 平面内到 (cx, cy) 距离 <= radius 的点."""
+    if points is None or radius <= 0:
+        return points
+    r2 = float(radius) * float(radius)
+    if _np is not None and isinstance(points, _np.ndarray):
+        if len(points) == 0:
+            return points
+        dx = points[:, 0] - float(cx)
+        dy = points[:, 1] - float(cy)
+        return points[(dx * dx + dy * dy) <= r2]
+    return [
+        p for p in points
+        if (float(p[0]) - float(cx)) ** 2 + (float(p[1]) - float(cy)) ** 2 <= r2
+    ]
+
+
+def ensure_pose_streams():
+    """开启半径裁剪时确保桥端也订阅了位姿来源, 不依赖 HMI 是否恰好打开 TF/定位插件."""
+    src = globals().get("SOURCE")
+    if src is None or not hasattr(src, "ensure_stream"):
+        return
+    for stream in (STREAM_TF, STREAM_STATUS):
+        try:
+            src.ensure_stream(stream)
+        except Exception as e:
+            log("ensure pose stream %s: %s" % (stream, e))
+
+
+def prepare_cloud_range(data, range_radius, wait=False):
+    """解析并校验机器人半径裁剪; 返回 (实际半径, 中心, 警告文本)."""
+    try:
+        rr = float(range_radius or 0.0)
+    except Exception:
+        rr = 0.0
+    if rr <= 0 or not data or data.get("kind") != KIND_CLOUD:
+        return 0.0, None, ""
+    frame = data.get("frame") or "map"
+    if frame not in ("map", "world"):
+        return 0.0, None, "range ignored: frame %s is not map" % frame
+    center = robot_pose_map()
+    if center is None:
+        ensure_pose_streams()
+        center = robot_pose_map()
+        if center is None and wait:
+            deadline = now() + 1.0
+            while center is None and now() < deadline:
+                time.sleep(0.05)
+                center = robot_pose_map()
+    if center is None:
+        return 0.0, None, "robot pose unavailable: range ignored"
+    return max(0.01, min(500.0, rr)), center, ""
+
+
+def encode_cloud(stream, c, voxel, max_points, range_radius=0.0, center=None):
+    src = c.get("points")
+    source_count = len(src) if src is not None else 0
+    used_range = 0.0
+    cx = 0.0
+    cy = 0.0
+    if range_radius and range_radius > 0 and center is not None:
+        cx = float(center[0])
+        cy = float(center[1])
+        src = crop_cloud_points(src, cx, cy, range_radius)
+        used_range = float(range_radius)
+    pts = voxelize(src, voxel, max_points)
     count = len(pts)
     iw = None
     origin = [0.0, 0.0, 0.0]
@@ -527,6 +609,11 @@ def encode_cloud(stream, c, voxel, max_points):
         + pb_double(11, origin[0])
         + pb_double(12, origin[1])
         + pb_double(13, origin[2])
+        + pb_uint(14, int(max_points or 0))
+        + pb_uint(15, int(source_count))
+        + pb_float(16, used_range)
+        + pb_double(17, cx)
+        + pb_double(18, cy)
     )
     if iw is not None:
         frame += pb_bytes(10, iw)
@@ -2008,7 +2095,10 @@ def hello_streams():
 def encode_topic_frame(topic, data, sub):
     kind = data.get("kind")
     if kind == KIND_CLOUD:
-        return encode_cloud(topic, data, sub.get("voxel", 0.0), sub.get("max", 0))
+        return encode_cloud(
+            topic, data, sub.get("voxel", 0.0), sub.get("max", 0),
+            sub.get("range", 0.0), sub.get("center"),
+        )
     if kind == KIND_GRID:
         return encode_grid(data, topic)
     if kind == KIND_LASER:
@@ -2024,15 +2114,17 @@ def encode_topic_frame(topic, data, sub):
     return None
 
 
-def encode_within_budget(stream, data, voxel, max_points, max_bytes):
+def encode_within_budget(stream, data, voxel, max_points, max_bytes,
+                         range_radius=0.0, center=None):
     """编码一帧; 超预算的点云逐级降采样重编, 返回 (frame, 实际 voxel)."""
-    frame = encode_topic_frame(stream, data, {"voxel": voxel, "max": max_points})
+    mp = max_points or MAX_CLOUD_POINTS
+    sub = {"voxel": voxel, "max": mp, "range": range_radius, "center": center}
+    frame = encode_topic_frame(stream, data, sub)
     if frame is None or len(frame) <= max_bytes:
         return frame, voxel
     if data.get("kind") != KIND_CLOUD:
         return frame, voxel      # 栅格/图像不能靠 voxel 降采样
     v = voxel if voxel > 0 else 0.05
-    mp = max_points or MAX_CLOUD_POINTS
     # 先加粗体素；体素 >=1m 仍超预算时按当前帧大小等比例收缩点数上限，
     # 保证请求总能返回而不是卡到超时（overlay_map 等大图很容易超过 384KB）。
     for _ in range(16):
@@ -2048,17 +2140,29 @@ def encode_within_budget(stream, data, voxel, max_points, max_bytes):
             mp = max(1000, int(mp * shrink))
         elif v == prev_v and mp > 1000:
             mp = max(1000, int(mp * 0.5))
-        frame = encode_topic_frame(stream, data, {"voxel": v, "max": mp})
+        sub = {"voxel": v, "max": mp, "range": range_radius, "center": center}
+        frame = encode_topic_frame(stream, data, sub)
         if frame is None or len(frame) <= max_bytes:
             return frame, v
     return frame, v
 
 
-def encode_topic_cached(stream, data, voxel, max_points, max_bytes=None):
-    """多客户端共享编码结果：同一话题同一帧(voxel/max 相同)只编码一次。"""
+def encode_topic_cached(stream, data, voxel, max_points, max_bytes=None,
+                        range_radius=0.0, center=None):
+    """多客户端共享编码结果：同一话题同一帧(voxel/max/范围裁剪相同)只编码一次。"""
     if max_bytes is None:
         max_bytes = MAX_FRAME_BYTES
-    key = (stream, data.get("recv", 0.0), round(float(voxel or 0.0), 4), int(max_points or 0))
+    center_key = None
+    if range_radius and range_radius > 0 and center is not None:
+        center_key = (round(float(center[0]), 2), round(float(center[1]), 2))
+    key = (
+        stream,
+        data.get("recv", 0.0),
+        round(float(voxel or 0.0), 4),
+        int(max_points or 0),
+        round(float(range_radius or 0.0), 3),
+        center_key,
+    )
     tnow = now()
     with ENCODE_CACHE_LOCK:
         hit = ENCODE_CACHE.get(key)
@@ -2073,8 +2177,14 @@ def encode_topic_cached(stream, data, voxel, max_points, max_bytes=None):
                     ENCODE_CACHE.pop(k, None)
         if hit is not None and tnow - hit[2] <= 10.0:
             return hit[0], hit[1]
-    frame, used_voxel = encode_within_budget(stream, data, voxel or 0.0,
-                                             max_points or 0, max_bytes)
+    if range_radius and range_radius > 0:
+        frame, used_voxel = encode_within_budget(
+            stream, data, voxel or 0.0, max_points or 0, max_bytes,
+            range_radius=range_radius, center=center,
+        )
+    else:
+        frame, used_voxel = encode_within_budget(stream, data, voxel or 0.0,
+                                                 max_points or 0, max_bytes)
     if frame is not None:
         with ENCODE_CACHE_LOCK:
             ENCODE_CACHE[key] = (frame, used_voxel, tnow)
@@ -2108,16 +2218,36 @@ def frames_for_stream(stream, sub, client):
         # /curr_scan_point 这类话题的 header.stamp 可能冻结(定位位姿时间不更新),
         # 只比 stamp 会把之后所有新帧都丢掉, HMI 看起来就是 0Hz 不刷新。
         recv = data.get("recv", 0.0)
-        if sub.get("last_recv") == recv:
+        range_eff = 0.0
+        center = None
+        if sub.get("range", 0.0) > 0:
+            range_eff, center, warn = prepare_cloud_range(data, sub.get("range", 0.0))
+            if warn and now() - sub.get("range_warn_at", 0.0) > 10.0:
+                sub["range_warn_at"] = now()
+                client.send(encode_status(stream, True, warn))
+        pose_key = None
+        if range_eff > 0 and center is not None:
+            # 机器人移动超过约 0.5m 才重新裁剪编码，避免原地抖动反复算
+            pose_key = (int(round(float(center[0]) * 2.0)), int(round(float(center[1]) * 2.0)))
+        dedupe_key = (recv, round(float(range_eff), 3), pose_key)
+        if sub.get("last_key") == dedupe_key:
             return out
         if now() - recv > 10.0 and not is_cache_pinned(stream):
             return out
         t_enc = now()
-        frame, used_voxel = encode_topic_cached(stream, data, sub.get("voxel", 0.0),
-                                                sub.get("max", 0), MAX_FRAME_BYTES)
+        if range_eff > 0:
+            frame, used_voxel = encode_topic_cached(
+                stream, data, sub.get("voxel", 0.0), sub.get("max", 0), MAX_FRAME_BYTES,
+                range_radius=range_eff, center=center,
+            )
+        else:
+            frame, used_voxel = encode_topic_cached(
+                stream, data, sub.get("voxel", 0.0), sub.get("max", 0), MAX_FRAME_BYTES,
+            )
         client.encode_ms[stream] = (now() - t_enc) * 1000.0
         if frame is not None:
             sub["last_recv"] = recv
+            sub["last_key"] = dedupe_key
             if used_voxel > 0 and used_voxel != sub.get("voxel", 0.0):
                 sub["voxel"] = used_voxel     # 记住, 下帧直接从这里开始 (地图大时自动变粗)
             out.append(frame)
@@ -2175,6 +2305,7 @@ class BridgeWS(websocket.WebSocketHandler):
         linear_x = fields.get(16, 0.0)
         angular_z = fields.get(17, 0.0)
         keep_cache = bool(fields.get(18, 0))
+        range_radius = float(fields.get(19, 0.0) or 0.0)
 
         try:
             if action == ACTION_SUBSCRIBE:
@@ -2192,9 +2323,11 @@ class BridgeWS(websocket.WebSocketHandler):
                     "rate": rate,
                     "voxel": min(1.0, max(0.0, voxel if voxel > 0 else default_voxel)),
                     "max": max_points or 0,
+                    "range": max(0.0, min(500.0, range_radius)),
                     "last": 0.0,
                     "last_static": 0.0,
                     "last_recv": None,
+                    "last_key": None,
                 }
                 self.client.send(
                     encode_status(stream, True, "manual" if manual else "subscribed %.1fHz" % rate)
@@ -2207,7 +2340,7 @@ class BridgeWS(websocket.WebSocketHandler):
                 except Exception as e:
                     log("release %s: %s" % (stream, e))
             elif action == ACTION_REQUEST:
-                self._request(self.client, stream, voxel, max_points, refresh)
+                self._request(self.client, stream, voxel, max_points, refresh, range_radius)
             elif action == ACTION_SET_INITIAL_POSE:
                 SOURCE.set_initial_pose(x, y, yaw)
                 self.client.send(encode_status("initialpose", True, "published"))
@@ -2250,7 +2383,7 @@ class BridgeWS(websocket.WebSocketHandler):
             self.client.send(encode_error("%s" % e))
         wake_publisher()
 
-    def _request(self, client, stream, voxel, max_points, refresh):
+    def _request(self, client, stream, voxel, max_points, refresh, range_radius=0.0):
         if stream == "grid":
             stream = "/map"
         if not stream.startswith("/"):
@@ -2289,8 +2422,21 @@ class BridgeWS(websocket.WebSocketHandler):
                     return
                 client.send(encode_status(stream, True, "encoding"))
                 t_enc = now()
-                frame, voxel_eff = encode_topic_cached(stream, data, voxel_eff, max_points or 0,
-                                                       MAX_FRAME_BYTES)
+                range_eff = 0.0
+                center = None
+                if range_radius > 0:
+                    range_eff, center, warn = prepare_cloud_range(data, range_radius, wait=True)
+                    if warn:
+                        client.send(encode_status(stream, True, warn))
+                if range_eff > 0:
+                    frame, voxel_eff = encode_topic_cached(
+                        stream, data, voxel_eff, max_points or 0, MAX_FRAME_BYTES,
+                        range_radius=range_eff, center=center,
+                    )
+                else:
+                    frame, voxel_eff = encode_topic_cached(
+                        stream, data, voxel_eff, max_points or 0, MAX_FRAME_BYTES,
+                    )
                 client.encode_ms[stream] = (now() - t_enc) * 1000.0
                 if frame is None:
                     client.send(encode_error("unsupported message on %s" % stream))
