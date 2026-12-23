@@ -214,6 +214,88 @@ class OptimizationsTest(unittest.TestCase):
             db.CLIENTS[:] = old_clients
             db.release_all_resources = old_fn
 
+    def test_encode_cloud_crops_by_robot_radius_and_reports_meta(self):
+        data = {
+            "kind": db.KIND_CLOUD,
+            "frame": "map",
+            "stamp": 1.0,
+            "has_intensity": False,
+            "points": [
+                (1.0, 0.0, 0.0),
+                (0.0, -4.9, 0.0),
+                (10.0, 0.0, 0.0),
+                (20.0, 0.0, 0.0),
+                (21.0, 0.0, 0.0),
+            ],
+        }
+        frame = db.encode_cloud(
+            "/slam/debug/overlay_map", data, 0.0, db.MAX_CLOUD_POINTS, 5.0, (0.0, 0.0)
+        )
+        env = db.pb_decode(frame)
+        cloud = db.pb_decode(env[3])
+        self.assertEqual(cloud.get(2), 2, "only points inside 5m stay")
+        self.assertEqual(cloud.get(14), db.MAX_CLOUD_POINTS)
+        self.assertEqual(cloud.get(15), 5, "source_count keeps pre-crop count")
+        self.assertAlmostEqual(cloud.get(16), 5.0, places=5)
+        self.assertAlmostEqual(cloud.get(17, 0.0), 0.0, places=5)
+        self.assertAlmostEqual(cloud.get(18, 0.0), 0.0, places=5)
+
+    def test_prepare_cloud_range_uses_robot_pose_and_falls_back(self):
+        old_slam = db.CACHE.slam
+        old_tf_static = dict(db.CACHE.tf_static)
+        old_tf_dynamic = dict(db.CACHE.tf_dynamic)
+        try:
+            db.CACHE.tf_static.clear()
+            db.CACHE.tf_dynamic.clear()
+            db.CACHE.slam = {"x": 12.5, "y": -3.0}
+            rr, center, warn = db.prepare_cloud_range(
+                {"kind": db.KIND_CLOUD, "frame": "map"}, 30.0
+            )
+            self.assertEqual(rr, 30.0)
+            self.assertEqual(center, (12.5, -3.0))
+            self.assertEqual(warn, "")
+
+            db.CACHE.slam = None
+            rr, center, warn = db.prepare_cloud_range(
+                {"kind": db.KIND_CLOUD, "frame": "map"}, 30.0
+            )
+            self.assertEqual(rr, 0.0)
+            self.assertIsNone(center)
+            self.assertIn("robot pose unavailable", warn)
+
+            db.CACHE.slam = {"x": 12.5, "y": -3.0}
+            rr, center, warn = db.prepare_cloud_range(
+                {"kind": db.KIND_CLOUD, "frame": "lidar"}, 30.0
+            )
+            self.assertEqual(rr, 0.0)
+            self.assertIn("not map", warn)
+        finally:
+            db.CACHE.slam = old_slam
+            db.CACHE.tf_static.clear()
+            db.CACHE.tf_static.update(old_tf_static)
+            db.CACHE.tf_dynamic.clear()
+            db.CACHE.tf_dynamic.update(old_tf_dynamic)
+
+    def test_encode_within_budget_passes_range_and_center(self):
+        seen = []
+
+        def fake_encode(stream, data, sub):
+            seen.append(dict(sub))
+            return b"ok"
+
+        orig = db.encode_topic_frame
+        db.encode_topic_frame = fake_encode
+        try:
+            frame, _ = db.encode_within_budget(
+                "/slam/debug/overlay_map", {"kind": db.KIND_CLOUD}, 0.1, 100, 1000,
+                range_radius=25.0, center=(1.5, 2.5),
+            )
+        finally:
+            db.encode_topic_frame = orig
+        self.assertEqual(frame, b"ok")
+        self.assertEqual(seen[0]["range"], 25.0)
+        self.assertEqual(seen[0]["center"], (1.5, 2.5))
+
 
 if __name__ == "__main__":
     unittest.main()
