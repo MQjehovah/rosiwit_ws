@@ -98,8 +98,9 @@
               min="0"
               max="1"
               step="0.01"
-              :value="d.voxel"
-              @change="updateDisplay(d.id, { voxel: Number(($event.target as HTMLInputElement).value) || 0 })"
+              :value="numberFieldValue(d, 'voxel')"
+              @input="onNumberFieldInput(d, 'voxel', $event)"
+              @change="onNumberFieldChange(d, 'voxel', $event)"
             />
           </label>
           <label v-if="d.renderer === 'points'">
@@ -109,8 +110,9 @@
               type="number"
               min="0"
               step="10000"
-              :value="d.max"
-              @change="updateDisplay(d.id, { max: Number(($event.target as HTMLInputElement).value) || 0 })"
+              :value="numberFieldValue(d, 'max')"
+              @input="onNumberFieldInput(d, 'max', $event)"
+              @change="onNumberFieldChange(d, 'max', $event)"
             />
           </label>
           <label v-if="d.source === 'topic'">
@@ -510,6 +512,33 @@ function doAddDisplay(): void {
   if (!newTopic.value) return
   addDisplay(newTopic.value)
   newTopic.value = ''
+}
+
+// 编辑中的数字输入保留原始字符串，避免 500ms 状态刷新触发重渲染时把输入值改回旧值
+const editingNumbers = reactive<Record<string, string>>({})
+
+function numberFieldKey(id: string, field: 'voxel' | 'max'): string {
+  return `${id}:${field}`
+}
+
+function numberFieldValue(d: DisplayItem, field: 'voxel' | 'max'): string | number {
+  const key = numberFieldKey(d.id, field)
+  return key in editingNumbers ? editingNumbers[key] : d[field]
+}
+
+function onNumberFieldInput(d: DisplayItem, field: 'voxel' | 'max', event: Event): void {
+  const raw = (event.target as HTMLInputElement).value
+  editingNumbers[numberFieldKey(d.id, field)] = raw
+  if (raw === '') return
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return
+  if (field === 'voxel') updateDisplay(d.id, { voxel: Math.max(0, Math.min(1, n)) })
+  else updateDisplay(d.id, { max: Math.max(0, Math.round(n)) })
+}
+
+function onNumberFieldChange(d: DisplayItem, field: 'voxel' | 'max', event: Event): void {
+  onNumberFieldInput(d, field, event)
+  delete editingNumbers[numberFieldKey(d.id, field)]
 }
 
 async function onDisplayPcd(id: string, event: Event): Promise<void> {
