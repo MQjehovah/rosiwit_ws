@@ -8,6 +8,8 @@ public:
     virtual ~IBackend() = default;
     virtual bool init(const std::string& config_path) = 0;
     virtual void addKeyFrame(const KeyFrame& kf) = 0;
+    /// 扩展建图: 旧图关键帧作为固定锚点加入后端 (不参与里程计链, 只供跨会话回环约束使用)
+    virtual void addPriorPose(const std::string& /*id*/, const PoseStamped& /*pose*/) {}
     virtual void addConstraints(const std::vector<Constraint>& constraints) = 0;
     virtual bool optimize() = 0;
     /// 建图结束时的最后一次优化 (批量回环精化的结果): 与 optimize() 相同, 但不做 "单次修正幅度"

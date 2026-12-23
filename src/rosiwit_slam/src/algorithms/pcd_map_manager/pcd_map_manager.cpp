@@ -295,20 +295,17 @@ void PcdMapManager::trimSubmaps()
     for (const auto& sm : submaps_) total += sm.cloud ? sm.cloud->size() : 0;
     if (total <= max_submap_points_) return;
 
-    size_t drop = 0;
-    while (drop + 1 < submaps_.size() && total > max_submap_points_) {
-        total -= submaps_[drop].cloud ? submaps_[drop].cloud->size() : 0;
-        ++drop;
-    }
-    submaps_.erase(submaps_.begin(), submaps_.begin() + drop);
-    submaps_truncated_ = true;
-    static size_t trim_log_count = 0;
-    if (++trim_log_count <= 3 || trim_log_count % 100 == 0) {
-        std::cout << "[PcdMapManager] submaps trimmed: dropped " << drop
-                  << " oldest keyframes (cap " << max_submap_points_
-                  << " pts, " << submaps_.size() << " left)" << std::endl;
+    // 不在运行期丢弃旧关键帧: onBackendOptimized 依赖完整 submaps_ 才能按回环修正位姿
+    // 重建整图; 一旦截断就会永久拒绝重建, 之后所有回环修正都被回滚 -> 地图持续漂移/叠图.
+    // keyframe 点云与回环库共享 shared_ptr, 这里只多保留容器引用, 几乎不增加内存.
+    static size_t cap_log_count = 0;
+    if (++cap_log_count <= 3 || cap_log_count % 500 == 0) {
+        std::cout << "[PcdMapManager] submap points " << total << " exceed cap "
+                  << max_submap_points_ << "; keep all keyframes for loop-closure rebuild ("
+                  << submaps_.size() << " kfs)" << std::endl;
     }
 }
+
 
 void PcdMapManager::trimObservations()
 {

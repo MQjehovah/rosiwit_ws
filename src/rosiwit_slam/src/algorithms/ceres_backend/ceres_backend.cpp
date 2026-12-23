@@ -251,6 +251,11 @@ void CeresBackend::addKeyFrame(const KeyFrame& kf) {
     keyframes_.push_back(node);
 }
 
+void CeresBackend::addPriorPose(const std::string& id, const PoseStamped& pose) {
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    prior_poses_[id] = pose;
+}
+
 void CeresBackend::addConstraints(const std::vector<Constraint>& constraints) {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     for (const auto& c : constraints) {
@@ -296,6 +301,31 @@ bool CeresBackend::optimize() {
         param_blocks.push_back(rot_blocks[i].data());
     }
 
+    // 扩展建图固定锚点: 旧图关键帧作为常量参数块参与跨会话回环约束.
+    std::vector<std::string> prior_ids;
+    prior_ids.reserve(prior_poses_.size());
+    for (const auto& kv : prior_poses_) prior_ids.push_back(kv.first);
+    std::vector<std::array<double, 3>> prior_trans_blocks(prior_ids.size());
+    std::vector<std::array<double, 4>> prior_rot_blocks(prior_ids.size());
+    std::unordered_map<std::string, std::pair<double*, double*>> prior_blocks;
+    prior_blocks.reserve(prior_ids.size());
+    for (size_t i = 0; i < prior_ids.size(); ++i) {
+        const PoseStamped& p = prior_poses_[prior_ids[i]];
+        prior_trans_blocks[i][0] = p.trans.x();
+        prior_trans_blocks[i][1] = p.trans.y();
+        prior_trans_blocks[i][2] = p.trans.z();
+        Eigen::Quaterniond q(p.rot);
+        q.normalize();
+        prior_rot_blocks[i][0] = q.w();
+        prior_rot_blocks[i][1] = q.x();
+        prior_rot_blocks[i][2] = q.y();
+        prior_rot_blocks[i][3] = q.z();
+        if (prior_rot_blocks[i][0] < 0.0) {
+            for (int j = 0; j < 4; ++j) prior_rot_blocks[i][j] = -prior_rot_blocks[i][j];
+        }
+        prior_blocks[prior_ids[i]] = {prior_trans_blocks[i].data(), prior_rot_blocks[i].data()};
+    }
+
     // Ceres 1.x 没有 RemoveResidualBlock, 所以"剔除坏回环后重解"要靠重建 Problem
     auto build_and_solve = [&](ceres::Solver::Summary& summary) -> bool {
         ceres::Problem problem;
@@ -312,10 +342,22 @@ bool CeresBackend::optimize() {
             problem.SetParameterBlockConstant(param_blocks[0]);
             problem.SetParameterBlockConstant(param_blocks[1]);
         }
+        for (size_t i = 0; i < prior_ids.size(); ++i) {
+            double* tp = prior_trans_blocks[i].data();
+            double* rp = prior_rot_blocks[i].data();
+            problem.AddParameterBlock(tp, 3);
+#if CERES_VERSION_MAJOR >= 2 && CERES_VERSION_MINOR >= 2
+            problem.AddParameterBlock(rp, 4, new ceres::QuaternionManifold());
+#else
+            problem.AddParameterBlock(rp, 4, new ceres::QuaternionParameterization());
+#endif
+            problem.SetParameterBlockConstant(tp);
+            problem.SetParameterBlockConstant(rp);
+        }
         addOdometryConstraints(problem, param_blocks);
         addWheelConstraints(problem, param_blocks);
         addOdom2dConstraints(problem, param_blocks);
-        addLoopConstraints(problem, param_blocks);
+        addLoopConstraints(problem, param_blocks, prior_blocks);
         ceres::Solver::Options options;
         options.max_num_iterations = final_pass_ ? 200 : max_iterations_;
         options.linear_solver_type = ceres::SPARSE_NORMAL_CHOLESKY;
@@ -483,24 +525,37 @@ size_t CeresBackend::dropInconsistentLoops(
         const auto& c = constraints_[ci];
         const bool is_new = ci >= first_new;
         if (is_new != only_new) { kept.push_back(c); continue; }   // 不在本次判定范围内的原样保留
-        const auto from_it = kf_index_.find(c.from_kf);
-        const auto to_it = kf_index_.find(c.to_kf);
-        if (from_it == kf_index_.end() || to_it == kf_index_.end()) {
+        // 会话关键帧或扩展建图的旧图固定锚点都能定位到当前位姿
+        auto pose_of = [&](const std::string& id, Eigen::Vector3d& t,
+                           Eigen::Quaterniond& q) -> bool {
+            const auto it = kf_index_.find(id);
+            if (it != kf_index_.end() && it->second < trans.size()) {
+                const size_t i = it->second;
+                q = Eigen::Quaterniond(rot[i][0], rot[i][1], rot[i][2], rot[i][3]);
+                t = Eigen::Vector3d(trans[i][0], trans[i][1], trans[i][2]);
+                return true;
+            }
+            const auto pit = prior_poses_.find(id);
+            if (pit != prior_poses_.end()) {
+                q = Eigen::Quaterniond(pit->second.rot);
+                t = pit->second.trans;
+                return true;
+            }
+            return false;
+        };
+        Eigen::Quaterniond q_f, q_t;
+        Eigen::Vector3d t_f, t_t;
+        if (!pose_of(c.from_kf, t_f, q_f) || !pose_of(c.to_kf, t_t, q_t)) {
             kept.push_back(c);   // 缺帧的约束不在这里判断
             continue;
         }
-        const size_t fi = from_it->second;
-        const size_t ti = to_it->second;
-
-        Eigen::Quaterniond q_f(rot[fi][0], rot[fi][1], rot[fi][2], rot[fi][3]);
-        Eigen::Quaterniond q_t(rot[ti][0], rot[ti][1], rot[ti][2], rot[ti][3]);
         q_f.normalize();
         q_t.normalize();
-        const Eigen::Vector3d t_f(trans[fi][0], trans[fi][1], trans[fi][2]);
-        const Eigen::Vector3d t_t(trans[ti][0], trans[ti][1], trans[ti][2]);
 
         if (c.w_xx > 0.0) {
-            // 部分可观测回环: 只在可观测 (tight) 方向和可观测的 yaw 上检查残差
+            // 部分可观测回环: 在所有被约束的方向 (W 的两个特征轴) 上检查残差,
+            // 不能只看主特征轴 —— 两轴都强可观测时 W 接近各向同性, 主方向任意,
+            // 正交方向的大误差会被漏掉.
             const Eigen::Matrix3d R_f = q_f.toRotationMatrix();
             const Eigen::Matrix3d R_t = q_t.toRotationMatrix();
             const double psi_f = std::atan2(R_f(1, 0), R_f(0, 0));
@@ -509,18 +564,37 @@ size_t CeresBackend::dropInconsistentLoops(
             const double cpsi = std::cos(psi_f), spsi = std::sin(psi_f);
             const Eigen::Vector2d e(cpsi * d.x() + spsi * d.y() - c.m2d_x,
                                     -spsi * d.x() + cpsi * d.y() - c.m2d_y);
-            // 信息矩阵主特征向量 = 可观测方向
+            const double tr = c.w_xx + c.w_yy;
+            const double det = c.w_xx * c.w_yy - c.w_xy * c.w_xy;
+            const double disc = std::sqrt(std::max(0.0, tr * tr - 4.0 * det));
+            const double lam1 = 0.5 * (tr + disc);
+            const double lam2 = 0.5 * (tr - disc);
             const double theta = 0.5 * std::atan2(2.0 * c.w_xy, c.w_xx - c.w_yy);
-            const double e_tight = std::fabs(e.x() * std::cos(theta) + e.y() * std::sin(theta));
+            const double u1x = std::cos(theta), u1y = std::sin(theta);
+            const double u2x = -u1y, u2y = u1x;
+            const double e1 = e.x() * u1x + e.y() * u1y;
+            const double e2 = e.x() * u2x + e.y() * u2y;
+            // lambda = 1/sigma: 约束轴上限取 max(绝对门限, 5 sigma), 符合 Cauchy 5 sigma 尺度
+            auto axis_exceeds = [&](double proj, double lam) {
+                if (lam <= 1e-9) return false;
+                const double limit = std::max(loop_residual_trans_m_, 5.0 / lam);
+                return std::fabs(proj) > limit;
+            };
+            const bool trans_bad = axis_exceeds(e1, lam1) || axis_exceeds(e2, lam2);
             double dyaw = psi_t - psi_f - c.m2d_yaw;
             while (dyaw > M_PI) dyaw -= 2.0 * M_PI;
             while (dyaw < -M_PI) dyaw += 2.0 * M_PI;
             const double dyaw_deg = std::fabs(dyaw) * 180.0 / M_PI;
-            const bool yaw_tight = c.w_yaw > 1.0 / (10.0 * M_PI / 180.0);
-            if (e_tight > loop_residual_trans_m_ || (yaw_tight && dyaw_deg > loop_residual_rot_deg_)) {
+            const bool yaw_constrained = c.w_yaw > 1.0 / (10.0 * M_PI / 180.0);
+            const double yaw_limit = yaw_constrained
+                ? std::max(loop_residual_rot_deg_, 5.0 / c.w_yaw * 180.0 / M_PI)
+                : 0.0;
+            if (trans_bad || (yaw_constrained && dyaw_deg > yaw_limit)) {
                 ++dropped;
                 std::cout << "[CeresBackend] drop inconsistent 2D loop " << c.from_kf << " -> " << c.to_kf
-                          << " (tight residual " << e_tight << "m / " << dyaw_deg << "deg, limits "
+                          << " (weighted residual e=" << std::sqrt(e.x() * e.x() + e.y() * e.y())
+                          << "m, axes=" << e1 << "/" << e2
+                          << "m yaw=" << dyaw_deg << "deg, limits "
                           << loop_residual_trans_m_ << "m/" << loop_residual_rot_deg_ << "deg)" << std::endl;
                 continue;
             }
@@ -708,25 +782,31 @@ void CeresBackend::addOdom2dConstraints(ceres::Problem& problem, std::vector<dou
     }
 }
 
-void CeresBackend::addLoopConstraints(ceres::Problem& problem, std::vector<double*>& param_blocks) {
+void CeresBackend::addLoopConstraints(
+        ceres::Problem& problem, std::vector<double*>& param_blocks,
+        const std::unordered_map<std::string, std::pair<double*, double*>>& prior_blocks) {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    auto blocks_of = [&](const std::string& id) -> std::pair<double*, double*> {
+        const auto it = kf_index_.find(id);
+        if (it != kf_index_.end()) {
+            const size_t i = it->second * 2;
+            return {param_blocks[i], param_blocks[i + 1]};
+        }
+        const auto pit = prior_blocks.find(id);
+        if (pit != prior_blocks.end()) return pit->second;
+        return {nullptr, nullptr};
+    };
     for (const auto& c : constraints_) {
-        auto from_it = kf_index_.find(c.from_kf);
-        auto to_it = kf_index_.find(c.to_kf);
-        if (from_it == kf_index_.end() || to_it == kf_index_.end()) continue;
-
-        size_t from_idx = from_it->second;
-        size_t to_idx = to_it->second;
-
-        if (from_idx == to_idx) continue;
+        const auto from_blocks = blocks_of(c.from_kf);
+        const auto to_blocks = blocks_of(c.to_kf);
+        if (!from_blocks.first || !to_blocks.first) continue;
+        if (from_blocks == to_blocks) continue;
 
         Eigen::Vector3d t_rel(c.relative_pose.trans.x(),
                               c.relative_pose.trans.y(),
                               c.relative_pose.trans.z());
         Eigen::Quaterniond q_rel(c.relative_pose.rot);
 
-        size_t from_i = from_idx * 2;
-        size_t to_i = to_idx * 2;
         if (c.w_xx > 0.0) {
             // 部分可观测回环: 残差已按 sigma 归一化, Cauchy 尺度取 5 sigma
             // 2026-12-18: 原来写的是 25.0 (25 sigma), 对坏回环几乎不降权; 改为 5.0
@@ -736,8 +816,8 @@ void CeresBackend::addLoopConstraints(ceres::Problem& problem, std::vector<doubl
             // final_pass 也保留 Cauchy 核: 否则冲突回环在最后一次优化里会被硬拉,
             // 实测把轨迹拉偏 27m.
             problem.AddResidualBlock(cost2d, new ceres::CauchyLoss(5.0),
-                                     param_blocks[from_i], param_blocks[from_i + 1],
-                                     param_blocks[to_i], param_blocks[to_i + 1]);
+                                     from_blocks.first, from_blocks.second,
+                                     to_blocks.first, to_blocks.second);
             continue;
         }
         auto* cost_fn = new ceres::AutoDiffCostFunction<RelativePoseError, 6, 3, 4, 3, 4>(
@@ -751,8 +831,8 @@ void CeresBackend::addLoopConstraints(ceres::Problem& problem, std::vector<doubl
             new ceres::CauchyLoss(loop_loss_scale_), weight, ceres::TAKE_OWNERSHIP);
 
         problem.AddResidualBlock(cost_fn, loss,
-                                  param_blocks[from_i], param_blocks[from_i + 1],
-                                  param_blocks[to_i], param_blocks[to_i + 1]);
+                                  from_blocks.first, from_blocks.second,
+                                  to_blocks.first, to_blocks.second);
     }
 }
 

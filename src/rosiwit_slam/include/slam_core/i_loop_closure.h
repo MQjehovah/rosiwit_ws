@@ -8,6 +8,9 @@ public:
     virtual ~ILoopClosure() = default;
     virtual bool init(const std::string& config_path) = 0;
     virtual void addKeyFrame(const KeyFrame& kf) = 0;
+    /// 扩展建图: 把旧图关键帧 (位姿已转换到当前会话系) 加入回环库, 用于跨会话闭环.
+    /// 这些帧只作为回环候选, 不应出现在 getKeyframes/saveDatabase 的本会话结果里.
+    virtual void addPriorKeyFrames(const std::vector<KeyFrame>& /*kfs*/) {}
     virtual bool detect(PoseStamped& relative_pose, double& cov,
                         std::string& matched_kf_id) = 0;
     /// 一次检测可返回多个互相一致的回环约束 (同一回访的不同候选). 默认不支持 (返回空),

@@ -536,7 +536,17 @@ bool Ros1SlamInterface::doStopMap(
         }
     }
 
-    // 扩展建图: 先把本会话并入旧图 (点云/观测/关键帧)。之后的栅格质量门限、
+    // 建图结束: 存图前先对**本会话**做一次批量回环精化 (全部关键帧两两匹配 + 鲁棒位姿图,
+    // 见 batch_loop_refine.h). 在线回环凑不够证据的大修正 (同一面墙被几趟画成几条线)
+    // 在这里补上; 扩展建图也要做, 且必须在并入旧图之前完成, 这样合并用的是精化后的会话图.
+    {
+        const bool refined = engine_.refineLoopsBeforeSave();
+        std::cout << "[ros1_slam] /stop_map_operation: batch loop refine "
+                  << (refined ? "applied" : "not applied (unsupported / no consistent loops / failed)")
+                  << std::endl;
+    }
+
+    // 扩展建图: 把精化后的本会话并入旧图 (点云/观测/关键帧)。之后的栅格质量门限、
     // xzmap 导出、pgm 生成看到的都是合并图; finalize 幂等, 重复存图不会二次合并。
     if (engine_.isExtending()) {
         rosiwit_slam::MapMergeStats st;
@@ -552,15 +562,6 @@ bool Ros1SlamInterface::doStopMap(
                   << (st.dropped_kf ? " (丢弃无点云 " + std::to_string(st.dropped_kf) + ")"
                                     : std::string())
                   << std::endl;
-    }
-
-    if (!engine_.isExtending()) {
-        // 建图结束: 存图前做一次批量回环精化 (全部关键帧两两匹配 + 鲁棒位姿图, 见
-        // batch_loop_refine.h). 在线回环凑不够证据的大修正 (同一面墙被几趟画成几条线) 在这里补上.
-        // 之后的质量统计 / xzmap / pgm 看到的都是精化后的图. 扩展建图不参与.
-        const bool refined = engine_.refineLoopsBeforeSave();
-        std::cout << "[ros1_slam] /stop_map_operation: batch loop refine "
-                  << (refined ? "applied" : "not applied (unsupported / no consistent loops / failed)") << std::endl;
     }
 
     // ---- 保存前质量门限 ----
@@ -935,11 +936,17 @@ bool Ros1SlamInterface::doExpandMap(
     {
         const auto& q = init_pose.pose.pose.orientation;
         const double qn = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
-        if (qn < 0.5) {
-            // App 没给有效位姿: 用最近一次定位态位姿 (也是 base 系)
+        const bool app_valid = qn >= 0.5;
+        bool used_cached = false;
+        // 2026-12-23 修复: App 给的 yaw/位姿可能是旧的或未经核实 (历史实测偏 90°),
+        // 只要当前处于定位模式且有新鲜定位结果, 优先用核心定位位姿做 map<-session 标定.
+        // 之前这里只在 App 位姿为空时才回退, 与注释相反; 配合跨会话回环仍未建立时,
+        // 会整段会话旋转/偏移后并入旧图 -> 叠图.
+        {
             std::lock_guard<std::mutex> lk(last_loc_mu_);
             const double age = ros::WallTime::now().toSec() - last_loc_time_.load();
-            if (last_loc_time_.load() > 0.0 && age < 120.0) {
+            const bool fresh = last_loc_time_.load() > 0.0 && age < 120.0;
+            if (fresh && slam_mode_ == SlamMode::LOCALIZATION) {
                 eff_init.pose.pose.position.x = last_loc_pose_.trans.x();
                 eff_init.pose.pose.position.y = last_loc_pose_.trans.y();
                 eff_init.pose.pose.position.z = last_loc_pose_.trans.z();
@@ -948,15 +955,33 @@ bool Ros1SlamInterface::doExpandMap(
                 eff_init.pose.pose.orientation.y = qq.y();
                 eff_init.pose.pose.orientation.z = qq.z();
                 eff_init.pose.pose.orientation.w = qq.w();
+                used_cached = true;
+                std::cout << "[ros1_slam] extend: prefer last localized pose (age "
+                          << age << " s; app "
+                          << (app_valid ? "pose ignored" : "pose empty") << ")" << std::endl;
+            } else if (!app_valid && fresh) {
+                eff_init.pose.pose.position.x = last_loc_pose_.trans.x();
+                eff_init.pose.pose.position.y = last_loc_pose_.trans.y();
+                eff_init.pose.pose.position.z = last_loc_pose_.trans.z();
+                const Eigen::Quaterniond qq(last_loc_pose_.rot);
+                eff_init.pose.pose.orientation.x = qq.x();
+                eff_init.pose.pose.orientation.y = qq.y();
+                eff_init.pose.pose.orientation.z = qq.z();
+                eff_init.pose.pose.orientation.w = qq.w();
+                used_cached = true;
                 std::cout << "[ros1_slam] extend: app pose empty -> use last localized pose (age "
                           << age << " s)" << std::endl;
-            } else {
-                std::cout << "[ros1_slam] extend: app pose empty and no cached pose -> identity" << std::endl;
             }
-        } else {
-            std::cout << "[ros1_slam] extend: use app initial_pose ("
-                      << init_pose.pose.pose.position.x << ", "
-                      << init_pose.pose.pose.position.y << ")" << std::endl;
+        }
+        if (!used_cached) {
+            if (app_valid) {
+                std::cout << "[ros1_slam] extend: use app initial_pose ("
+                          << init_pose.pose.pose.position.x << ", "
+                          << init_pose.pose.pose.position.y << ")" << std::endl;
+            } else {
+                std::cout << "[ros1_slam] extend: app pose empty and no cached pose -> identity"
+                          << std::endl;
+            }
         }
     }
     if (!engine_.setCorePipelineMode("idle", /*wait_ms=*/3000)) {

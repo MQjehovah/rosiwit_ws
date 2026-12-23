@@ -449,6 +449,49 @@ TEST(PcdMapManagerTest, RootMapDirectoryIsNotRead) {
     std::remove(cfg.c_str());
 }
 
+// 长时间建图超过 max_submap_points 时不能再丢弃旧关键帧: 一旦丢弃会永久拒绝后端重建,
+// 后续回环修正全部被回滚, 地图只能继续漂移/叠图.
+TEST(PcdMapManagerTest, KeepsAllSubmapsForBackendRebuildBeyondPointCap) {
+    const std::string dir = "/tmp/rosiwit_test_pcd_submap_cap";
+    ASSERT_EQ(system(("rm -rf '" + dir + "' && mkdir -p '" + dir + "'").c_str()), 0);
+    const std::string cfg = dir + "/cfg.yaml";
+    {
+        std::ofstream f(cfg);
+        f << "mapping:\n  map_manager:\n    max_submap_points: 1\n";
+    }
+    PcdMapManager mgr;
+    ASSERT_TRUE(mgr.init(cfg));
+
+    KeyFrame kf1;
+    kf1.pose.time = 1.0;
+    kf1.pose.trans = V3D(0.0, 0.0, 0.0);
+    kf1.pose.rot = M3D::Identity();
+    kf1.cloud.reset(new CloudType());
+    kf1.cloud->push_back(mkPt(0.0f, 0.0f, 0.0f));
+    kf1.cloud->push_back(mkPt(0.0f, 1.0f, 0.0f));
+    ASSERT_TRUE(mgr.addSubMap(kf1));
+
+    KeyFrame kf2;
+    kf2.pose.time = 2.0;
+    kf2.pose.trans = V3D(1.0, 0.0, 0.0);
+    kf2.pose.rot = M3D::Identity();
+    kf2.cloud.reset(new CloudType());
+    kf2.cloud->push_back(mkPt(1.0f, 0.0f, 0.0f));
+    kf2.cloud->push_back(mkPt(1.0f, 1.0f, 0.0f));
+    ASSERT_TRUE(mgr.addSubMap(kf2));
+
+    std::vector<PoseStamped> corrected(2);
+    corrected[0].time = 1.0;
+    corrected[0].trans = V3D(0.2, 0.0, 0.0);
+    corrected[0].rot = M3D::Identity();
+    corrected[1].time = 2.0;
+    corrected[1].trans = V3D(1.2, 0.0, 0.0);
+    corrected[1].rot = M3D::Identity();
+    EXPECT_TRUE(mgr.onBackendOptimized(corrected))
+        << "submap cap must not disable loop-closure rebuild";
+    std::remove(cfg.c_str());
+}
+
 // catkin_add_gtest 只链 GTEST_LIBRARIES (不含 gtest_main)
 int main(int argc, char** argv) {
     testing::InitGoogleTest(&argc, argv);

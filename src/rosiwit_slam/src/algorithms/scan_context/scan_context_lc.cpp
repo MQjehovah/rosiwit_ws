@@ -177,12 +177,22 @@ bool ScanContextLoopClosure::init(const std::string& config_path) {
 
 void ScanContextLoopClosure::addKeyFrame(const KeyFrame& kf) {
     std::lock_guard<std::mutex> lock(m_mutex);
+    addKeyFrameLocked(kf, false);
+}
+
+void ScanContextLoopClosure::addPriorKeyFrames(const std::vector<KeyFrame>& kfs) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (const auto& kf : kfs) addKeyFrameLocked(kf, true);
+}
+
+void ScanContextLoopClosure::addKeyFrameLocked(const KeyFrame& kf, bool is_prior) {
     if (!kf.cloud || kf.cloud->empty()) return;
 
     KeyFrameRecord rec;
     rec.id = kf.id;
     rec.pose = kf.pose;
     rec.cloud = kf.cloud;
+    rec.is_prior = is_prior;
     // ScanContext 的极坐标和列偏移旋转搜索都假设点云在水平/重力对齐系里.
     // 本车雷达俯装 ~42°, 原始 kf.cloud 在倾斜机体系中: 直接做描述子会把地面
     // 高度混进 z、把绕竖直轴的 yaw 当成绕倾斜 body z 轴旋转, 导致长走廊描述子失真.
@@ -238,6 +248,9 @@ void ScanContextLoopClosure::buildSubmap2D(size_t center_idx, int half_window,
     const double cc = std::cos(c.yaw), sc = std::sin(c.yaw);
     for (size_t i = lo; i <= hi; ++i) {
         const auto& r = m_keyframes[i];
+        // 扩展建图的旧图先验帧与本会话帧只在同一类内部拼子图; 跨会话候选靠 2D 匹配对齐,
+        // 不能把两套坐标系的扫描混进同一个子图.
+        if (r.is_prior != c.is_prior) continue;
         if (r.pts_fine.x.empty()) continue;
         const double dx = r.pose.trans.x() - c.pose.trans.x();
         const double dy = r.pose.trans.y() - c.pose.trans.y();
@@ -343,16 +356,26 @@ std::vector<Constraint> ScanContextLoopClosure::detectConstraintsBatch() {
     std::vector<Constraint> out;
     if (!m_batch_enabled || m_keyframes.size() < static_cast<size_t>(m_batch.gap) + 1) return out;
     const auto t0 = std::chrono::steady_clock::now();
-    std::vector<BatchLoopKeyframe> kfs(m_keyframes.size());
+    // 批量精化只处理本会话关键帧: 旧图先验是固定锚点, 不能让位姿图把它一起拉动,
+    // 输出约束时再用 idx_map 映射回回环库的全局下标.
+    std::vector<BatchLoopKeyframe> kfs;
+    std::vector<size_t> idx_map;
+    kfs.reserve(m_keyframes.size());
+    idx_map.reserve(m_keyframes.size());
     for (size_t k = 0; k < m_keyframes.size(); ++k) {
         const KeyFrameRecord& r = m_keyframes[k];
-        kfs[k].x = r.pose.trans.x();
-        kfs[k].y = r.pose.trans.y();
-        kfs[k].yaw = r.yaw;
-        kfs[k].fine = r.pts_fine;
-        kfs[k].coarse = r.pts_coarse;
-        kfs[k].far = r.pts_far;
+        if (r.is_prior) continue;
+        BatchLoopKeyframe b;
+        b.x = r.pose.trans.x();
+        b.y = r.pose.trans.y();
+        b.yaw = r.yaw;
+        b.fine = r.pts_fine;
+        b.coarse = r.pts_coarse;
+        b.far = r.pts_far;
+        kfs.push_back(std::move(b));
+        idx_map.push_back(k);
     }
+    if (kfs.size() < static_cast<size_t>(m_batch.gap) + 1) return out;
     std::vector<BatchMatchRecord> recs;
     BatchLoopRefine::match(kfs, m_batch, recs);
     const double t_match = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -410,7 +433,8 @@ std::vector<Constraint> ScanContextLoopClosure::detectConstraintsBatch() {
     for (const BatchLoop& l : loops) {
         if (!l.active) continue;
         // 与在线 makeConstraint 相同的协方差口径 (日志/残留检查的量级参考)
-        out.push_back(assembleConstraint(m_keyframes[l.j], m_keyframes[l.i], l.tx, l.ty, l.tyaw,
+        out.push_back(assembleConstraint(m_keyframes[idx_map[l.j]], m_keyframes[idx_map[l.i]],
+                                         l.tx, l.ty, l.tyaw,
                                          l.w_xx, l.w_xy, l.w_yy, l.w_yaw, l.m));
     }
     std::cout << "[ScanContextLC] batch refine: " << out.size() << " consistent loops (of "
@@ -487,11 +511,11 @@ std::vector<Constraint> ScanContextLoopClosure::detectConstraints(bool& any) {
               << " (spatial=" << n_spatial << ", appearance=" << (selected.size() - n_spatial) << ")" << std::endl;
 
     const auto& L = m_keyframes[latest_idx];
+    auto loop_key = [](size_t cand, size_t latest) -> uint64_t {
+        return (static_cast<uint64_t>(cand) << 32) | static_cast<uint32_t>(latest);
+    };
     for (const auto& s : selected) {
-        bool already = false;
-        for (const auto& lp : m_detected_loops)
-            if (lp.first == s.idx && lp.second == latest_idx) { already = true; break; }
-        if (already) continue;
+        if (m_detected_loop_keys.count(loop_key(s.idx, latest_idx))) continue;
         const auto& C = m_keyframes[s.idx];
         if (m_odom_gate_m > 0.0 && s.pose_dist > m_odom_gate_m) { ++m_gate_skipped; continue; }
         double desc_d = 0.0;
@@ -708,6 +732,7 @@ std::vector<Constraint> ScanContextLoopClosure::detectConstraints(bool& any) {
     const auto& Lr = m_keyframes[latest_idx];
     for (const size_t j : chosen) {
         const auto& r = results[j];
+        if (m_used_loop_candidates.count(r.idx)) continue;   // 同一旧帧只建一次回环, 避免重复约束
         const auto& C = m_keyframes[r.idx];
         const double consist_ratio = std::max(
             r.corr_t / std::max(1e-6, m_max_consistency_trans_m),
@@ -737,7 +762,8 @@ std::vector<Constraint> ScanContextLoopClosure::detectConstraints(bool& any) {
         const int ev_l = agree_l ? n_loose[best_i] + pending_ev : 0;
         Constraint c = makeConstraint(C, Lr, r, consist_ratio, ev_t, ev_l, agree_yaw);
         out.push_back(c);
-        m_detected_loops.emplace_back(r.idx, latest_idx);
+        m_detected_loop_keys.insert(loop_key(r.idx, latest_idx));
+        m_used_loop_candidates.insert(r.idx);
         std::cout << "[ScanContextLC] Loop detected: kf_" << r.idx << " <-> kf_" << latest_idx
                   << " (inlier=" << r.m.inlier_fwd << "/" << r.m.inlier_rev
                   << ", rmse=" << r.m.rmse << ", obs=" << r.m.yaw_sharp << "/"
@@ -768,7 +794,7 @@ bool ScanContextLoopClosure::saveDatabase(const std::string& path) {
     std::vector<ScanContextDatabaseEntry> db;
     db.reserve(m_keyframes.size());
     for (const auto& rec : m_keyframes) {
-        if (!rec.has_descriptor) continue;
+        if (!rec.has_descriptor || rec.is_prior) continue;
         ScanContextDatabaseEntry e;
         e.id = rec.id;
         e.rot = rec.pose.rot;
@@ -803,6 +829,7 @@ void ScanContextLoopClosure::updatePoses(const std::vector<PoseStamped>& correct
         if (c.time <= 1e-6) continue;
         any_valid_time = true;
         for (auto& rec : m_keyframes) {
+            if (rec.is_prior) continue;
             if (std::fabs(rec.pose.time - c.time) < 1e-3) {
                 rec.pose = c;
                 rec.yaw = planarYaw(c.rot);
@@ -855,6 +882,7 @@ bool ScanContextLoopClosure::getKeyframes(std::vector<KeyFrame>& out) {
     out.clear();
     out.reserve(m_keyframes.size());
     for (const auto& rec : m_keyframes) {
+        if (rec.is_prior) continue;   // 旧图先验只用于回环, 不作为本会话关键帧导出
         KeyFrame kf;
         kf.id = rec.id;
         kf.pose = rec.pose;

@@ -20,6 +20,7 @@
 
 #include "slam_core/point_xyzirgb.h"
 #include "slam_core/voxel_downsample.h"
+#include "slam_core/map_merge.h"
 
 namespace rosiwit_slam {
 
@@ -1651,6 +1652,32 @@ bool SlamPipeline::beginExtendMapping(const MapData& prior, const GridInfo& prio
         m_extend_stats = MapMergeStats();
         m_extending.store(true);   // 最后置位: 读者看到 true 时其余字段已就绪
     }
+    // 扩展建图跨会话回环: 旧图关键帧变换到本会话坐标系后, 作为固定锚点加入后端,
+    // 同时加入回环库作为候选。否则新会话只能靠一次性初始位姿标定和旧图对齐,
+    // 重访旧区域时漂移无法被旧图拉回 (重叠区域出现双层墙/叠图)。
+    if (m_loop && m_backend) {
+        const PoseStamped inv_init = poseInv(init_pose);
+        std::vector<KeyFrame> prior_seed;
+        prior_seed.reserve(prior.keyframes.size());
+        size_t prior_seq = 0;
+        for (const auto& kf : prior.keyframes) {
+            ++prior_seq;
+            if (!kf.cloud || kf.cloud->empty()) continue;
+            KeyFrame pk = kf;
+            pk.id = "prior:" + (kf.id.empty() ? std::to_string(prior_seq) : kf.id);
+            pk.pose = poseMul(inv_init, kf.pose);
+            m_backend->addPriorPose(pk.id, pk.pose);
+            prior_seed.push_back(std::move(pk));
+        }
+        if (!prior_seed.empty()) {
+            m_loop->addPriorKeyFrames(prior_seed);
+            std::cout << "[SlamPipeline] extend mapping: seeded " << prior_seed.size()
+                      << " prior keyframes into loop closure\n";
+        } else {
+            std::cout << "[SlamPipeline] extend mapping: prior map has no keyframe clouds; "
+                         "cross-session loop closure unavailable\n";
+        }
+    }
     // 进入建图 (setPipelineMode 会丢掉重建期间攒下的同步缓存)
     if (!setPipelineMode("mapping")) {
         clearExtendState();
@@ -1803,7 +1830,24 @@ bool SlamPipeline::buildExtendedPreviewCloud(CloudType::Ptr& out) {
     CloudType::Ptr world(new CloudType());
     pcl::transformPointCloud(*session, *world, T);
 
-    out.reset(new CloudType(*prior));
+    // 本次会话关键帧覆盖的区域用新图替换旧图; 预览也遵循与最终合并相同的规则,
+    // 否则重访区域一直叠加旧点云, 现场看到的就是"叠图".
+    CoverageGrid cover;
+    std::vector<KeyFrame> session_kfs;
+    if (m_loop && m_loop->getKeyframes(session_kfs)) {
+        cover.cells.reserve(session_kfs.size() * 2 + 16);
+        for (const auto& kf : session_kfs) {
+            const Eigen::Vector3d p = init.rot * kf.pose.trans + init.trans;
+            addCoverage(cover, p.x(), p.y(), 1.0);
+        }
+    }
+    out.reset(new CloudType());
+    out->reserve(prior->size() + world->size());
+    for (const auto& p : prior->points) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+        if (isCovered(cover, p.x, p.y)) continue;
+        out->push_back(p);
+    }
     *out += *world;
     out->width = static_cast<uint32_t>(out->size());
     out->height = 1;

@@ -177,4 +177,82 @@ TEST(CeresBackendTest, UpdateExistingKeyframe) {
     EXPECT_NEAR(poses[1].trans.x(), 6.0, 1e-6);
 }
 
+// 2D 部分可观测回环: 两个轴都强可观测时, 正交方向的大误差也必须被一致性守卫剔除;
+// 旧实现只检查信息矩阵主特征轴, 各向同性时主方向任意, 另一个轴错了也不会被剔除.
+TEST(CeresBackendTest, Drops2DLoopWithLargeOrthogonalResidual) {
+    CeresBackend backend;
+    backend.init("nonexistent.yaml");
+
+    for (int i = 0; i < 3; ++i) {
+        KeyFrame kf;
+        kf.id = std::to_string(i);
+        kf.pose.trans = Eigen::Vector3d(static_cast<double>(i), 0.0, 0.0);
+        kf.pose.rot = Eigen::Matrix3d::Identity();
+        backend.addKeyFrame(kf);
+    }
+
+    Constraint loop;
+    loop.from_kf = "0";
+    loop.to_kf = "2";
+    loop.m2d_x = 2.0;
+    loop.m2d_y = 3.0;   // 坏回环: 正交方向偏 3m
+    loop.m2d_yaw = 0.0;
+    loop.relative_pose.trans = Eigen::Vector3d(2.0, 3.0, 0.0);
+    loop.relative_pose.rot = Eigen::Matrix3d::Identity();
+    loop.cov = 0.1;
+    loop.w_xx = 1.0 / 0.06;
+    loop.w_xy = 0.0;
+    loop.w_yy = 1.0 / 0.06;
+    loop.w_yaw = 1.0 / (0.5 * M_PI / 180.0);
+    backend.addConstraints({loop});
+
+    ASSERT_TRUE(backend.optimize());
+    std::vector<PoseStamped> poses;
+    ASSERT_TRUE(backend.getUpdatedPoses(poses));
+    ASSERT_EQ(poses.size(), 3u);
+    EXPECT_NEAR(poses[2].trans.x(), 2.0, 0.05);
+    EXPECT_LT(std::fabs(poses[2].trans.y()), 0.05)
+        << "bad 2D loop with 3m orthogonal error must be dropped; y=" << poses[2].trans.y();
+}
+
+// 扩展建图: 旧图关键帧作为固定锚点, 新会话与旧图的 2D 回环应能把会话轨迹拉回锚点.
+TEST(CeresBackendTest, PriorAnchorConstrainsSessionTrajectory) {
+    CeresBackend backend;
+    backend.init("nonexistent.yaml");
+    PoseStamped prior;
+    prior.trans = Eigen::Vector3d(0.0, 0.0, 0.0);
+    prior.rot = Eigen::Matrix3d::Identity();
+    backend.addPriorPose("prior:0", prior);
+
+    for (int i = 1; i <= 2; ++i) {
+        KeyFrame kf;
+        kf.id = std::to_string(i);
+        kf.pose.trans = Eigen::Vector3d(0.5 * i, 0.0, 0.0);
+        kf.pose.rot = Eigen::Matrix3d::Identity();
+        backend.addKeyFrame(kf);
+    }
+
+    Constraint loop;
+    loop.from_kf = "prior:0";
+    loop.to_kf = "2";
+    loop.m2d_x = 2.0;   // 旧图锚点看到的新会话位置应为 (2,0)
+    loop.m2d_y = 0.0;
+    loop.m2d_yaw = 0.0;
+    loop.relative_pose.trans = Eigen::Vector3d(2.0, 0.0, 0.0);
+    loop.relative_pose.rot = Eigen::Matrix3d::Identity();
+    loop.cov = 0.1;
+    loop.w_xx = 1.0 / 0.06;
+    loop.w_xy = 0.0;
+    loop.w_yy = 1.0 / 0.06;
+    loop.w_yaw = 1.0 / (0.5 * M_PI / 180.0);
+    backend.addConstraints({loop});
+
+    ASSERT_TRUE(backend.optimize());
+    std::vector<PoseStamped> poses;
+    ASSERT_TRUE(backend.getUpdatedPoses(poses));
+    ASSERT_EQ(poses.size(), 2u);
+    EXPECT_NEAR(poses[1].trans.x(), 2.0, 0.15);
+    EXPECT_NEAR(poses[1].trans.y(), 0.0, 0.05);
+}
+
 // namespace
