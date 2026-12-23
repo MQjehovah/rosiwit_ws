@@ -260,6 +260,7 @@ Ros1SlamInterface::MapSwitchContext Ros1SlamInterface::beginMapSwitch(
     extend_prior_unknown_frac_ = -1.0;
     extend_prior_grid_ = rosiwit_slam::GridInfo();
     setCurrentMapPath(req.map_dir);
+    publishCurrentMapDir(std::string());   // 换图开始: 先让旧图反光贴失效
     setMapName(req.map_name);
     setWarningSuppression(true);
     publishZeroPoseInfo();   // 只发一次，之后由核心输出接管
@@ -349,6 +350,7 @@ bool Ros1SlamInterface::runMapLoadInline(
     }
     applyInitPose(eff, true);
     map_switch_busy_.store(false);
+    publishCurrentMapDir(currentMapPath());   // 新地图就绪: 反光贴节点按此目录加载
     std::cout << "[ros1_slam] /switch_map: localization map ready: " << ctx.base
               << std::endl;
     return true;
@@ -400,6 +402,7 @@ bool Ros1SlamInterface::handleSwitchMap(
                 //   /slam/info 的 map_name 停留在上一次(可能错的)名称 (2026-11-26 实机:
                 //   手动切图错传 uuid 后, 再传正确名称 "1楼" 被快路径忽略)。
                 setMapName(cmd.map_name);
+                publishCurrentMapDir(currentMapPath());
                 // 同一张图也补一次 nav 载图: nav 可能比 SLAM 晚重启, 不能只靠首次切图。
                 notifyNavSwitchMap(xzMapBase(cmd.map_dir), cmd);
                 return true;
@@ -986,6 +989,7 @@ bool Ros1SlamInterface::doExpandMap(
     // 4) 本层状态与"进建图"一致
     extending_.store(true);
     setCurrentMapPath(map_dir);   // 与 /switch_map 存同一份路径语义 (同一张图的快路径判断)
+    publishCurrentMapDir(map_dir);
     callSetDetectMode(1);
     setWarningSuppression(true);
     if (!setModeFromConfig(SlamMode::MAPPING, /*wait_ms=*/2000)) {

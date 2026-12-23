@@ -12,7 +12,7 @@
 
 | 文件 | 说明 |
 |---|---|
-| `rosiwit-slam-ros1_<版本>_arm64.deb` | 约 2 MB，29 个文件，装到 `/opt/ros/melodic/` |
+| `rosiwit-slam-ros1_<版本>_arm64.deb` | 约 2 MB，30 个文件，装到 `/opt/ros/melodic/` |
 | `deb_meta/<版本>/manifest_<版本>.txt` | 版本、提交、源码 sha256、deb md5/sha256、文件数、镜像、构建名、时间 |
 | `deb_meta/<版本>/SHA256SUMS` | `sha256sum -c` 用 |
 | `deb_meta/<版本>/deb_files.txt` | 包内文件清单（29 行） |
@@ -77,7 +77,7 @@ bash scripts/deb/build_deb.sh "$DEB_VERSION" "$CI_COMMIT_SHA" "$BUILD_NAME" 16 "
 
 ## 验证与冒烟包含什么（摘要）
 
-- 全新 arm64 容器 `dpkg -i --force-depends`（镜像里没有厂商包）；`rospack find`、`package.xml`、文件数（29）、
+- 全新 arm64 容器 `dpkg -i --force-depends`（镜像里没有厂商包）；`rospack find`、`package.xml`、文件数（30）、
   `launch/reflector_pair.launch` 不在包内（归插件包 `xzrobot-reflector-pair`）；
 - 全部原生产物 `AArch64`；`ldd` 无缺失、没有库从 deb/镜像之外解析；打印 NEEDED 数与 RPATH；
 - 不再依赖外部 `libfast_gicp.so`；外部系统库闭包相对上一个 deb（`BASE_0123`）只允许 `ALLOWED_NEW` 里登记的
@@ -92,7 +92,7 @@ bash scripts/deb/build_deb.sh "$DEB_VERSION" "$CI_COMMIT_SHA" "$BUILD_NAME" 16 "
 - 导出固定 5 个目录：`src/rosiwit_slam`、`src/rosiwit_common`、`ros1_ws/src/rosiwit_slam_ros1`、
   `ros1_ws/src/xzrobot_ros_dependency`、`vendor/fast_gicp`（`export_build_src.sh` 与 `build_arm64_deb.sh` 的 `SRC_DIRS`）；
   仓库布局变了要同步改这两个文件和 `build_arm64_deb.sh` 里 `pack.sh` / `verify.sh` 的清单。
-- 包内 29 个文件是 `build_arm64_deb.sh` 的 `pack.sh` 写死的，对照清单是 `verify.sh` 的 `EXP_BIN` / `OWNED_BY_OTHERS`；
+- 包内 30 个文件是 `build_arm64_deb.sh` 的 `pack.sh` 写死的，对照清单是 `verify.sh` 的 `EXP_BIN` / `OWNED_BY_OTHERS`；
   `share/rosiwit_slam_ros1/` 下归别的包所有的文件不能进本包。
 - 新链的系统库加进 `Depends` + 验证的 `ALLOWED_NEW`（先在设备上 `dpkg -s` 核过）；Python 节点新 `import` 的第三方模块同理。
 - 包里的 `default.yaml` 是出厂默认；装机后要重套现场参数。本链路不装设备、不上传 OSS、不推送。

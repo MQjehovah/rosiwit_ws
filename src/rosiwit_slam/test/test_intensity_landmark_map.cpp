@@ -33,6 +33,49 @@ TEST(IntensityLandmarkMap, TransformsBodyPointsByPose) {
     EXPECT_NEAR(3.0, m.points()[0].y, 1e-4);
 }
 
+TEST(IntensityLandmarkMap, ConfirmsLandmarksOnlyAcrossMultipleFrames) {
+    IntensityLandmarkMap m(0.30, 100);
+    PoseStamped pose;
+    pose.time = 1.0;
+    pose.rot = Eigen::Matrix3d::Identity();
+    // 同一帧里同一块反光贴的多个高强点只能算 1 次观测.
+    std::vector<IntensityLandmarkPoint> body = {
+        {0.90f, 0.00f, 0.5f, 900.0f},
+        {1.00f, 0.05f, 0.5f, 950.0f},
+        {1.10f, -0.05f, 0.5f, 1000.0f},
+    };
+    EXPECT_EQ(1u, m.addBodyScan(body, pose));
+    EXPECT_EQ(1u, m.size());
+    EXPECT_EQ(0u, m.confirmedCount(2)) << "同一帧多束回波不能重复累计成确认";
+    EXPECT_EQ(0u, m.confirmedCount(3));
+
+    body = {{1.00f, 0.02f, 0.5f, 1000.0f},
+            {1.05f, 0.00f, 0.5f, 1000.0f}};
+    m.addBodyScan(body, pose);
+    EXPECT_EQ(0u, m.confirmedCount(3));
+    m.addBodyScan(body, pose);
+    EXPECT_EQ(1u, m.confirmedCount(3));
+    const auto cp = m.confirmedPoints(3);
+    ASSERT_EQ(1u, cp.size());
+    EXPECT_NEAR(cp[0].x, 1.0, 0.06);
+    EXPECT_NEAR(cp[0].y, 0.0, 0.06);
+}
+
+TEST(IntensityLandmark, OffsetConsistencyRequiresConsecutiveAgreement) {
+    LandmarkAxisConfig cfg;
+    cfg.confirm_frames = 2;
+    cfg.confirm_timeout_s = 0.8;
+    cfg.confirm_consistency_m = 0.25;
+    LandmarkOffsetConsistency c;
+    EXPECT_FALSE(c.update(1.0, 0.30, 0.1, cfg));
+    EXPECT_FALSE(c.update(1.1, -0.30, 0.1, cfg)) << "符号翻转必须打断确认";
+    EXPECT_FALSE(c.update(1.2, 0.30, 0.1, cfg));
+    EXPECT_TRUE(c.update(1.3, 0.34, 0.1, cfg));
+    c.reset();
+    EXPECT_FALSE(c.update(2.0, 0.20, 0.1, cfg));
+    EXPECT_FALSE(c.update(3.0, 0.20, 0.1, cfg)) << "超时必须重新确认";
+}
+
 TEST(IntensityLandmarkMap, RejectsInvalidAndCapsSize) {
     IntensityLandmarkMap m(0.2, 2);
     m.addWorldPoint(IntensityLandmarkPoint{0.0f, 0.0f, 0.0f, 0.0f});
@@ -217,6 +260,26 @@ TEST(IntensityLandmark, SparseTrackerJointVotesDenseReflectors) {
     ASSERT_TRUE(obs.valid) << obs.reason;
     EXPECT_NEAR(obs.offset, 0.3, 0.05);
     EXPECT_NEAR(obs.score, 2.0, 1e-6);
+}
+
+TEST(IntensityLandmark, SparseTrackerRejectsCompetingConsistentHypotheses) {
+    // 4 个观测簇分别支持两个同样有 2 票的沿轴偏移 (+0.3 / -0.5);
+    // 旧实现只找票数最多的唯一候选簇组, 平票时会任选一个接受 -> 误修正.
+    LandmarkAxisConfig cfg = sparseCfg();
+    cfg.min_match_landmarks = 2;
+    LandmarkAxisTracker tracker(cfg);
+    std::vector<IntensityLandmarkPoint> map = {
+        {0.3f, 0.8f, 0.0f, 1000.0f},  {5.3f, 0.8f, 0.0f, 1000.0f},
+        {19.5f, 0.8f, 0.0f, 1000.0f}, {24.5f, 0.8f, 0.0f, 1000.0f},
+    };
+    std::vector<IntensityLandmarkPoint> body = {
+        {0.0f, 0.8f, 0.0f, 1000.0f},  {5.0f, 0.8f, 0.0f, 1000.0f},
+        {20.0f, 0.8f, 0.0f, 1000.0f}, {25.0f, 0.8f, 0.0f, 1000.0f},
+    };
+    const AxisObservation obs = tracker.observeSparse(
+        body, identityPose(), map, Eigen::Vector3d::UnitX());
+    EXPECT_FALSE(obs.valid) << "两个同等支持的假设不能任选一个";
+    EXPECT_STREQ("no_unique_match", obs.reason);
 }
 
 TEST(IntensityLandmark, SparseTrackerNeedsConsistentInliers) {

@@ -104,7 +104,7 @@ wsl -d Ubuntu-22.04 -- bash /mnt/e/rosiwit_ws/scripts/deb/build_deb.sh \
 | `server_build_<版本>.log` | `container exited rc=0`、`core built with the vendored fast_gicp`、`faster_lio: using system glog` |
 | `server_repack_<版本>.log`（做过 `--repack` 时） | 结尾 `] DONE` + manifest（本机脚本在整个文件里找 `] DONE`） |
 | `build_<版本>.log` | 编了 `vendor/fast_gicp/src/fast_gicp.cpp.o`（0.1.24 起核心直接编进 `librosiwit_slam.so`，不再有 `fast_gicp: found` 这行） |
-| `pack_<版本>.log` | 文件清单 29 行（见 §6），`Depends` 含 `libgoogle-glog0v5` 和 `python-opencv` |
+| `pack_<版本>.log` | 文件清单 30 行（见 §6），`Depends` 含 `libgoogle-glog0v5` 和 `python-opencv` |
 | `verify_<版本>.log` | 每项 `[ OK ]`，`VERIFY_RESULT fail=0`；"external library closure" 一步相对 0.1.23 新增的系统库只有 `libglog.so.0` 且已被 `Depends` 覆盖 |
 | `smoke_<版本>.log` | `/rosiwit_slam`、`/reflector_absolute`、`/vo_ground` 都 `registered`，日志无崩溃，`SMOKE_RESULT fail=0` |
 | 本机 6/6 | `deb md5` 与 manifest 一致、`sha256sum -c` 通过 |
@@ -113,13 +113,13 @@ wsl -d Ubuntu-22.04 -- bash /mnt/e/rosiwit_ws/scripts/deb/build_deb.sh \
 sha256 `c333339ee1942fbc1cde7a34d96a5678f6cda5655411a096cefca52596a53f76`，提交 `3d6b42f3`，
 源码归档 sha256 `bd3d85de3a942216d25cc74bb67f2a30ab9e0e7d827c90bfd71882f0156fd51d`，镜像 `ac1ec85b1813`，编译 29 分钟。
 
-## 6. deb 里有什么（29 个文件，前缀 `/opt/ros/melodic/`）
+## 6. deb 里有什么（30 个文件，前缀 `/opt/ros/melodic/`）
 
 | 路径 | 说明 |
 |---|---|
 | `lib/librosiwit_slam.so`、`lib/librosiwit_common.so`、`lib/librosiwit_slam_ros1_lib.so` | 三个一起换。`fast_gicp` 自 2026-12-12 起由核心 CMake 直接编进 `librosiwit_slam.so`，**不再有** `lib/libfast_gicp.so`（打包时 `devel/lib/` 里若出现它反而报错） |
 | `lib/rosiwit_slam_ros1/{rosiwit_slam_ros1_node, repair_map_grid, map_cleanup, map_convert, bag_stitch_map, vo_rgbd_node}` | 6 个原生可执行 |
-| `lib/rosiwit_slam_ros1/{load_saved_map.py, reflector_absolute_node.py, planar_vo.py, vo_ground_node.py, synthetic_publisher.py}` | 5 个 Python（装真实源文件，不是 devel 里的转发脚本）；`planar_vo.py` 是 `vo_ground_node.py` 导入的模块 |
+| `lib/rosiwit_slam_ros1/{load_saved_map.py, reflector_absolute_node.py, reflector_map_config.py, planar_vo.py, vo_ground_node.py, synthetic_publisher.py}` | 6 个 Python（装真实源文件，不是 devel 里的转发脚本）；`planar_vo.py` 是 `vo_ground_node.py` 导入的模块，`reflector_map_config.py` 是反光贴按地图加载的公共模块 |
 | `share/rosiwit_slam_ros1/package.xml` | 漏了 `xzrobot_start.py` 会报 `ResourceNotFound`，SLAM 起不来 |
 | `share/rosiwit_slam_ros1/launch/*`（8 个） | `legacy_dev`、`reflector`、`reflector_calib`、`reflector_observe`、`rosiwit_slam`、`slam_simulation`、`vo_ground`、`xz_3d_slam`。**不带 `reflector_pair.launch`**——它归 `xzrobot-reflector-pair` 插件包，两个包都带的话后装的 `dpkg -i` 报 `trying to overwrite` |
 | `share/rosiwit_slam_ros1/config/*`（6 个） | `default.yaml`、`reflector.yaml`、`reflector_observe.yaml`、`reflector_pair_14004361.yaml`、`simulation.yaml`、`warning_code.json` |
@@ -137,7 +137,7 @@ libgomp1, libgoogle-glog0v5, libc6, ros-melodic-xz-3d-slam, ros-melodic-xzrobot-
 | 检查 | 防的是 |
 |---|---|
 | 全新 arm64 容器 `dpkg -i --force-depends` | 包本身装不上（镜像里没有厂商包，所以强制依赖；设备上 `dpkg -i` 才做真实依赖检查） |
-| `rospack find`、`package.xml`、文件数（share 15 = 1 + 8 + 6；bin 11 = 6 原生 + 5 Python）、`reflector_pair.launch` 没带 | 漏文件、带上归别的包所有的文件 |
+| `rospack find`、`package.xml`、文件数（share 15 = 1 + 8 + 6；bin 12 = 6 原生 + 6 Python）、`reflector_pair.launch` 没带 | 漏文件、带上归别的包所有的文件 |
 | 每个原生文件 `readelf` 为 `AArch64` | 混进 x86 产物 |
 | `ldd` 无 `not found`、没有库从 deb/镜像之外解析；打印 NEEDED 数与 RPATH/RUNPATH | 漏打自带的库、借了构建工作区的库 |
 | 不再 NEEDED 外部 `libfast_gicp.so` | 核心编进了 vendored fast_gicp |

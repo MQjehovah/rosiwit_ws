@@ -20,6 +20,11 @@ pose_topic: /curr_localization_pose  # map 系 base_footprint 位姿 (定位节�
 frame: map                       # 发布位姿的参考系
 absolute_topic: /absolute_pose   # 与 localization.absolute.topic 一致
 
+# ---- 多地图/多楼层 ----
+# 订阅 SLAM 发布的当前地图路径, 加载 <map_dir>/reflectors.yaml; 换图时自动切换.
+map_dir_topic: /slam/current_map_dir
+current_map_dir: ''              # 可选: 启动时先加载这张图 (不等话题)
+
 intensity_min: 100.0             # 反光板强度阈值 (现场按实测调; 普通表面通常 < 60)
 cluster_link_dist: 0.20          # 3D 邻接聚类连接距离 (m)
 cluster_min_pts: 3               # 一个簇最少点数 (去噪)

@@ -38,7 +38,12 @@ pair_max_range: 12.0             # 再远簇会并合, 间距不可信
 observation_log: ~/.ros/reflector_observations.jsonl   # 置空关闭
 observation_topic: /reflector_observations
 observation_min_interval: 0.2    # 同一个板对最小记录间隔 (s)
-session: ''                      # 建图会话名, 后处理按它分组
+session: ''                      # 建图会话名, 后处理按它分组; 运行时会被当前 map_id 覆盖
+
+# ---- 多地图/多楼层 ----
+# 订阅 SLAM 发布的当前地图路径, 加载 <map_dir>/reflectors.yaml; 换图时自动切换.
+map_dir_topic: /slam/current_map_dir
+current_map_dir: ''              # 可选: 启动时先加载这张图 (不等话题)
 
 # ---- 绝对位姿 (可选) ----
 publish_absolute: false          # true 才解算, 发到独立话题, 不占 /absolute_pose

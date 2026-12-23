@@ -3,6 +3,9 @@
 
 #include <Eigen/Eigen>
 
+#include <algorithm>
+#include <cmath>
+
 #include "algorithms/localization/landmark/intensity_landmark_map.h"
 #include "algorithms/localization/landmark/longitudinal_signature.h"
 #include "slam_core/localization_stage_types.h"
@@ -27,8 +30,14 @@ struct LandmarkAxisConfig {
     double scan3d_intensity_min = 150.0;    // 3D 高强阈值 (普通面 p99.5~106, 反光贴 253/254)
     double learn_min_fitness = 0.70;        // 只在这以上且 accepted 时把高强点写入 landmark map
     double learn_voxel_m = 0.35;            // 2D 反光贴聚类合并半径 (同一贴多帧/多束)
+    int    learn_min_hits = 3;              // 至少被独立帧观测多少次才算确认 landmark
+    double learn_conflict_m = 0.30;         // 现有地图观测与位姿冲突超过此值时不继续学习
     int    max_landmark_points = 20000;
     int    min_landmark_points = 8;         // landmark map 至少这么多点才开始匹配
+    // 时序一致性: 连续 confirm_frames 帧观测偏移一致才应用, 防止单帧歧义导致来回跳.
+    int    confirm_frames = 2;
+    double confirm_timeout_s = 0.8;
+    double confirm_consistency_m = 0.25;
     // 稀疏 landmark 沿弱轴关联 (2026-12-21): 1D 占用直方图在自学习稀疏反光贴上
     // 会因“单帧只看见车旁一小段 ±0.5m、地图覆盖整段走廊”而 ZNCC 退化 -> 改为
     // 对每个当前 landmark 簇在地图上做 (沿轴 ±search_radius, 横向 ±lateral_tol)
@@ -79,6 +88,46 @@ public:
 
 private:
     LandmarkAxisConfig m_cfg;
+};
+
+/// 自学习 landmark 沿轴观测的时序一致性确认:
+/// 连续 confirm_frames 帧偏移符号/幅值一致才放行; 翻转/大幅跳变/超时都重新计数。
+class LandmarkOffsetConsistency {
+public:
+    void reset() {
+        m_valid = false;
+        m_streak = 0;
+        m_t = 0.0;
+        m_prev = 0.0;
+    }
+
+    bool update(double t, double offset, double /*sigma*/,
+                const LandmarkAxisConfig& cfg, int* streak_out = nullptr) {
+        if (streak_out) *streak_out = 0;
+        if (!std::isfinite(t) || !std::isfinite(offset)) {
+            reset();
+            return false;
+        }
+        const int need = std::max(1, cfg.confirm_frames);
+        const double tol = std::max(0.01, cfg.confirm_consistency_m);
+        const double timeout = std::max(0.05, cfg.confirm_timeout_s);
+        bool consistent = false;
+        if (m_valid && t >= m_t && (t - m_t) <= timeout) {
+            if (std::fabs(offset - m_prev) <= tol) consistent = true;
+        }
+        m_streak = consistent ? (m_streak + 1) : 1;
+        m_valid = true;
+        m_t = t;
+        m_prev = offset;
+        if (streak_out) *streak_out = m_streak;
+        return m_streak >= need;
+    }
+
+private:
+    bool m_valid = false;
+    int m_streak = 0;
+    double m_t = 0.0;
+    double m_prev = 0.0;
 };
 
 }  // namespace rosiwit_slam

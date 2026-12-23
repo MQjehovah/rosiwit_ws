@@ -12,11 +12,14 @@ import math
 import os
 import struct
 import sys
+import tempfile
 import types
 import unittest
 
 NODE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..',
                          'scripts', 'reflector_absolute_node.py')
+SCRIPTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scripts')
+sys.path.insert(0, SCRIPTS)
 
 # The two fixed high-intensity clusters seen every frame on 14004361's
 # Vanjee 722: ~0.12 m from the lidar origin, 7 and 11 points.
@@ -69,6 +72,11 @@ class _PoseWithCovarianceStamped(object):
     def __init__(self):
         self.header = _Header()
         self.pose = types.SimpleNamespace(pose=_Pose(), covariance=[0.0] * 36)
+
+
+class _String(object):
+    def __init__(self, data=''):
+        self.data = data
 
 
 class _PointCloud2(object):
@@ -127,6 +135,7 @@ class _FakeRospy(types.ModuleType):
         self.params = {}
         self.published = []
         self.logs = []
+        self.subscribers = {}
 
     def get_param(self, name, default=None):
         return self.params if name == '~' else self.params.get(name, default)
@@ -134,7 +143,9 @@ class _FakeRospy(types.ModuleType):
     def Publisher(self, topic, type, queue_size):
         return _Publisher(self.published)
 
-    def Subscriber(self, *args, **kwargs):
+    def Subscriber(self, topic, type, cb=None, queue_size=None, **kwargs):
+        if cb is not None:
+            self.subscribers[topic] = cb
         return None
 
     def on_shutdown(self, cb):
@@ -184,12 +195,17 @@ def load_node_with_stubs():
     geometry_msgs.msg = types.ModuleType('geometry_msgs.msg')
     geometry_msgs.msg.PoseWithCovarianceStamped = _PoseWithCovarianceStamped
     geometry_msgs.msg.PoseStamped = _PoseStamped
+    std_msgs = types.ModuleType('std_msgs')
+    std_msgs.msg = types.ModuleType('std_msgs.msg')
+    std_msgs.msg.String = _String
     stubs = {'rospy': fake_rospy,
              'sensor_msgs': sensor_msgs,
              'sensor_msgs.msg': sensor_msgs.msg,
              'sensor_msgs.point_cloud2': sensor_msgs.point_cloud2,
              'geometry_msgs': geometry_msgs,
-             'geometry_msgs.msg': geometry_msgs.msg}
+             'geometry_msgs.msg': geometry_msgs.msg,
+             'std_msgs': std_msgs,
+             'std_msgs.msg': std_msgs.msg}
     saved = dict((k, sys.modules.get(k)) for k in stubs)
     sys.modules.update(stubs)
     try:
@@ -231,6 +247,40 @@ class ReflectorNodeTest(unittest.TestCase):
 
     def pose_msg(self, x=0.0, y=0.0, yaw=0.0, t=100.0):
         return self.module.PoseStamped(x, y, yaw, t)
+
+    # ---- 多地图/多楼层: 反光贴按当前地图目录隔离 ----
+    def test_map_dir_loads_only_that_maps_reflectors(self):
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, 'reflectors.yaml'), 'w') as f:
+            f.write('reflectors:\n  - {x: 10.0, y: 20.0}\n')
+        node = self.make_node(reflectors=reflectors((1.0, 2.0)))
+        # 收到当前地图目录前, 仍可使用启动参数里的全局反光贴 (兼容旧配置).
+        self.assertEqual([(1.0, 2.0)], node.known)
+        node.map_dir_cb(self.module.String(d))
+        self.assertEqual([(10.0, 20.0)], node.known)
+        # 换图过程中 SLAM 先发空路径: 旧图反光贴必须立即失效.
+        node.map_dir_cb(self.module.String(''))
+        self.assertEqual([], node.known)
+
+    def test_map_dir_accepts_map_file_path_and_missing_config(self):
+        d = tempfile.mkdtemp()
+        node = self.make_node(reflectors=reflectors((1.0, 2.0)))
+        node.map_dir_cb(self.module.String(os.path.join(d, 'map.yaml')))
+        self.assertEqual([], node.known)     # 该地图没有反光贴文件 -> 禁止跨图沿用
+        self.assertEqual(d, node.map_dir)
+
+    def test_calibrate_writes_into_current_map_dir(self):
+        d = tempfile.mkdtemp()
+        node = self.make_node(mode='calibrate', current_map_dir=d)
+        node.save_calib()
+        self.assertTrue(os.path.isfile(os.path.join(d, 'reflectors.yaml')))
+
+    def test_no_absolute_fix_during_map_switch(self):
+        node = self.make_node(reflectors=reflectors((1.0, 2.0)))
+        node.map_dir_cb(self.module.String(''))
+        node.pose_cb(self.module.PoseStamped(0.0, 0.0, 0.0, t=1.0))
+        node.handle_detections([(1.0, 2.0), (3.0, 4.0)], _Stamp(1.0))
+        self.assertEqual([], self.rospy.published)
 
     # ---- detect ----
     def test_detect_ignores_returns_closer_than_min_range(self):

@@ -1303,8 +1303,13 @@ localization:
       scan3d_intensity_min: 150.0    # 3D reflector threshold (normal wall p99.5~106, reflectors 253/254)   # 3D 扫描高强阈值 (现场普通面 p95~90)
       learn_min_fitness: 0.70        # 只在这以上且 accepted 时学习 landmark
       learn_voxel_m: 0.35            # landmark 去重体素 (m)
+      learn_min_hits: 3              # 至少被独立帧观测多少次才确认可用 (防单帧噪点)
+      learn_conflict_m: 0.30         # 现有地图观测与位姿冲突超过此值时不继续学习
       max_landmark_points: 20000
       min_landmark_points: 8
+      confirm_frames: 2              # 沿轴 landmark 观测需连续一致帧数才应用
+      confirm_timeout_s: 0.8         # 观测间隔超过此值重新确认
+      confirm_consistency_m: 0.25    # 相邻帧偏移一致容差 (m)
       min_match_landmarks: 2         # at least N consistent landmark clusters to accept
       match_lateral_tol_m: 0.5       # lateral tolerance perpendicular to weak axis
       match_cluster_m: 0.25          # cluster radius for current-frame landmark points

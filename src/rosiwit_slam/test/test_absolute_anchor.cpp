@@ -136,7 +136,8 @@ CloudType::Ptr roomScanAtCenter() {
 // 实际拿不到目标 —— 扫描匹配恒失败. 需要"匹配被接受"的测试用 radius_submap.
 std::string writeFiles(const std::string& tag, const CloudType::Ptr& map, const std::string& extra,
                        const std::string& local_map = "global",
-                       const std::string& matcher = "pp_icp") {
+                       const std::string& matcher = "pp_icp",
+                       double min_coverage = 0.4) {
     const std::string base = "/tmp/rosiwit_test_absolute_anchor_" + tag;
     const std::string pcd = base + ".pcd";
     const std::string cfg = base + ".yaml";
@@ -158,7 +159,7 @@ std::string writeFiles(const std::string& tag, const CloudType::Ptr& map, const 
          "    degeneracy_gate: false\n"
          "  accept:\n"
          "    mode: 0\n"
-         "    min_coverage: 0.4\n"
+         "    min_coverage: " << min_coverage << "\n"
          "  monitor:\n"
          "    credible_fitness: 0.6\n"
          "    lost_fitness: 0.4\n"
@@ -209,6 +210,19 @@ CloudType::Ptr corridorScan() {
             c->push_back(mkPoint(static_cast<float>(dx), -1.5f, static_cast<float>(z)));
             c->push_back(mkPoint(static_cast<float>(dx), 1.5f, static_cast<float>(z)));
         }
+    return c;
+}
+
+// 沿走廊两侧墙在若干 x 处放高强反光贴 (只改 intensity, 几何不变);
+// body_shift 模拟反光贴在车体系里整体错位 (估计位姿沿廊偏差).
+CloudType::Ptr corridorScanWithReflectors(float body_shift) {
+    CloudType::Ptr c = corridorScan();
+    const float targets[] = {-4.0f, 0.0f, 4.0f};
+    for (auto& p : c->points) {
+        for (float t : targets) {
+            if (std::fabs(p.x - (t + body_shift)) < 1e-3f) p.intensity = 1000.0f;
+        }
+    }
     return c;
 }
 
@@ -271,6 +285,132 @@ TEST(AbsoluteAnchorTest, FarUntrustedWeakAxisAbsoluteDoesNotJumpCorridorPose) {
     }
     ASSERT_TRUE(lp.getPose(e));
     EXPECT_LT(std::fabs(e.trans.x() - 5.0), 1.0) << "后续正常帧不应被远偏绝对观测留下偏移";
+}
+
+// 弱轴注入必须始终走 ESKF 协方差限幅更新 —— 即使本帧 3D 匹配被拒 (accepted=false).
+// 实机 140045E5: 走廊里大量匹配帧被 mahalanobis 拒收; 旧 else 分支直接 out_pose += d2_use,
+// 把 0.55~1.4m 的整段沿轴修正一帧加到输出位姿 (OutLim 6~8m/s, 前后跳).
+TEST(AbsoluteAnchorTest, WeakAxisInjectionOnRejectedMatchDoesNotJumpPose) {
+    const CloudType::Ptr map = makeCorridor();
+    const std::string extra =
+        "    corridor_weak_confirm_frames: 1\n"
+        "    corridor_weak_gain_max: 0.10\n"
+        "    corridor_weak_robust_scale: 0.05\n"
+        "  local_map:\n    radius: 20.0\n"
+        "  pose_fusion: eskf\n"
+        "  fusion:\n    trans_update_mode: 1\n";
+    // min_coverage=1.5 保证走廊匹配（fitness<1）全部被拒收, 但仍收敛并给出沿 x 的弱轴.
+    const std::string cfg = writeFiles("weak_rejected", map, extra, "radius_submap", "gicp", 1.5);
+    ASSERT_FALSE(cfg.empty());
+    LocalizationPipeline lp;
+    ASSERT_TRUE(lp.init(cfg));
+    lp.setMap("/tmp/rosiwit_test_absolute_anchor_weak_rejected.pcd");
+    lp.setInitPose(makePose(5.0, 1.5, 0.0, 0.0));
+
+    for (int i = 0; i < 4; ++i) {
+        LidarFrame f;
+        f.cloud = corridorScan();
+        f.start_time = i * 0.1;
+        f.end_time = i * 0.1 + 0.1;
+        lp.onLidar(f);
+    }
+    PoseStamped before;
+    ASSERT_TRUE(lp.getPose(before));
+    EXPECT_NEAR(before.trans.x(), 5.0, 0.05);
+
+    // 沿廊弱轴 2D 观测偏 +0.8m (弱轴 sigma 0.3m, 垂直 sigma 2m -> 非强锚 -> kWeakAxisOnly).
+    Eigen::Matrix<double, 6, 6> C = trustedAbsCov();
+    C(3, 3) = 0.30 * 0.30;
+    C(4, 4) = 2.0 * 2.0;
+    LidarFrame f;
+    f.cloud = corridorScan();
+    f.start_time = 0.4;
+    f.end_time = 0.5;
+    PoseStamped a = makePose(5.8, 1.5, 0.0, 0.0);
+    a.time = f.start_time;
+    lp.onAbsolute(a, C, /*trusted=*/true);
+    lp.onLidar(f);
+
+    PoseStamped after;
+    ASSERT_TRUE(lp.getPose(after));
+    const double step = std::fabs(after.trans.x() - before.trans.x());
+    EXPECT_LT(step, 0.05) << "accepted=false 的弱轴注入不能整段跳到输出位姿, step=" << step;
+    EXPECT_NEAR(after.trans.y(), 1.5, 0.03);
+}
+
+// 自学习强度 landmark: 仅确认后的 landmark 参与匹配; 确认后的沿轴观测需要连续帧一致,
+// 能把模拟的沿廊偏差渐进拉回, 且单帧修正受 max_step_m 约束不跳.
+TEST(AbsoluteAnchorTest, SelfLearnedLandmarksConfirmAndAnchorLongitudinalDrift) {
+    const CloudType::Ptr map = makeCorridor();
+    const std::string extra =
+        "  experimental:\n"
+        "    corridor_landmark:\n"
+        "      enabled: true\n"
+        "      shadow: false\n"
+        "      use_intensity_landmarks: true\n"
+        "      learn_min_fitness: 0.5\n"
+        "      learn_min_hits: 2\n"
+        "      learn_conflict_m: 0.30\n"
+        "      learn_voxel_m: 0.35\n"
+        "      min_landmark_points: 1\n"
+        "      min_match_landmarks: 2\n"
+        "      confirm_frames: 2\n"
+        "      confirm_timeout_s: 1.0\n"
+        "      confirm_consistency_m: 0.25\n"
+        "      match_lateral_tol_m: 0.5\n"
+        "      match_cluster_m: 0.25\n"
+        "      match_inlier_m: 0.30\n"
+        "      joint_vote_tol_m: 0.10\n"
+        "      joint_min_votes: 2\n"
+        "      joint_min_margin: 1\n"
+        "      max_offset_m: 0.8\n"
+        "      scan2d_intensity_min: 200.0\n"
+        "      scan3d_intensity_min: 150.0\n"
+        "  local_map:\n    radius: 20.0\n"
+        "  pose_fusion: eskf\n"
+        "  fusion:\n    trans_update_mode: 1\n"
+        "  global:\n    relocation_fitness: 0.80\n"
+        "  corridor:\n"
+        "    ratio_enter: 2.0\n"
+        "    suspect_frames: 1\n"
+        "    enter_travel_m: 0.0\n"
+        "    relock_enabled: false\n";
+    const std::string cfg = writeFiles("lm_confirm", map, extra, "radius_submap", "gicp");
+    ASSERT_FALSE(cfg.empty());
+    LocalizationPipeline lp;
+    ASSERT_TRUE(lp.init(cfg));
+    lp.setMap("/tmp/rosiwit_test_absolute_anchor_lm_confirm.pcd");
+    lp.setInitPose(makePose(5.0, 1.5, 0.0, 0.0));
+
+    // 足够多帧让贴纸累计确认 (learn_min_hits=2) 并进入走廊弱轴模式.
+    for (int i = 0; i < 8; ++i) {
+        LidarFrame f;
+        f.cloud = corridorScanWithReflectors(0.0f);
+        f.start_time = i * 0.1;
+        f.end_time = i * 0.1 + 0.1;
+        lp.onLidar(f);
+    }
+    PoseStamped before;
+    ASSERT_TRUE(lp.getPose(before));
+    EXPECT_NEAR(before.trans.x(), 5.0, 0.05);
+
+    // 反光贴在车体系整体 +0.4m -> 估计位姿沿廊偏 +0.4, 应被拉回约 4.6.
+    double prev_x = before.trans.x();
+    double max_step = 0.0;
+    for (int i = 0; i < 20; ++i) {
+        LidarFrame f;
+        f.cloud = corridorScanWithReflectors(0.4f);
+        f.start_time = 0.8 + i * 0.1;
+        f.end_time = 0.9 + i * 0.1;
+        lp.onLidar(f);
+        PoseStamped e;
+        ASSERT_TRUE(lp.getPose(e));
+        max_step = std::max(max_step, std::fabs(e.trans.x() - prev_x));
+        prev_x = e.trans.x();
+    }
+    EXPECT_LE(max_step, 0.18) << "确认后的 landmark 单帧修正也不能跳";
+    EXPECT_LT(prev_x, 4.85) << "确认后的 landmark 应把沿廊偏差拉回";
+    EXPECT_GT(prev_x, 4.35);
 }
 
 // 静止状态下的 bounded recovery 不应接受 180° 翻转的对称别名.

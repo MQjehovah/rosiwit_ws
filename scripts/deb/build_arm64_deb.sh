@@ -61,7 +61,7 @@ done
 # Python executables: the real sources, laid out like an install space (devel only holds relays into the source tree).
 # reflector_pairs.py / reflector_observe_node.py have install rules too, but ship in their own deb
 # (xzrobot-reflector-pair, scripts/deb/reflector_pair/build_deb.sh).
-for f in load_saved_map.py reflector_absolute_node.py planar_vo.py vo_ground_node.py; do install -m 755 "$S/scripts/$f" "$R$BIN/$f"; done
+for f in load_saved_map.py reflector_absolute_node.py reflector_map_config.py planar_vo.py vo_ground_node.py; do install -m 755 "$S/scripts/$f" "$R$BIN/$f"; done
 install -m 755 "$S/test/synthetic_publisher.py" "$R$BIN/synthetic_publisher.py"
 # share: package.xml (without it xzrobot_start.py dies with ResourceNotFound), launch, config.
 # launch/reflector_pair.launch belongs to xzrobot-reflector-pair (it installs the same path): not shipped
@@ -118,9 +118,9 @@ ok() { echo "  [ OK ] $*"; }; bad() { echo "  [FAIL] $*"; fail=1; }
 step() { echo; echo "== $*"; }
 LIBS="/opt/ros/melodic/lib/librosiwit_slam.so /opt/ros/melodic/lib/librosiwit_common.so /opt/ros/melodic/lib/librosiwit_slam_ros1_lib.so"
 BIN=/opt/ros/melodic/lib/rosiwit_slam_ros1; SHR=/opt/ros/melodic/share/rosiwit_slam_ros1; SRC=/src
-# Files this deb must ship under lib/rosiwit_slam_ros1 (6 native + 5 python executables) and must NOT ship:
+# Files this deb must ship under lib/rosiwit_slam_ros1 (6 native + 6 python executables) and must NOT ship:
 # launch/reflector_pair.launch belongs to xzrobot-reflector-pair (same path in that deb).
-EXP_BIN="rosiwit_slam_ros1_node repair_map_grid map_cleanup map_convert bag_stitch_map vo_rgbd_node load_saved_map.py reflector_absolute_node.py synthetic_publisher.py planar_vo.py vo_ground_node.py"
+EXP_BIN="rosiwit_slam_ros1_node repair_map_grid map_cleanup map_convert bag_stitch_map vo_rgbd_node load_saved_map.py reflector_absolute_node.py reflector_map_config.py synthetic_publisher.py planar_vo.py vo_ground_node.py"
 OWNED_BY_OTHERS="launch/reflector_pair.launch"
 
 step "dpkg -i (dependencies forced: the vendor packages named in Depends are not in this image)"
@@ -136,14 +136,14 @@ for f in $LIBS; do [ -s "$f" ] || bad "not installed: $f"; done
 for f in $EXP_BIN; do [ -s "$BIN/$f" ] || bad "not installed: $BIN/$f"; done
 n_shr=$(find "$SHR" -type f 2>/dev/null | wc -l); n_bin=$(find "$BIN" -type f 2>/dev/null | wc -l)
 # share: package.xml + every file of the source launch/ (minus the ones another package owns) and config/;
-# bin: 6 native + 5 python executables
+# bin: 6 native + 6 python executables
 exp_shr=$(( 1 + $(ls "$SRC/launch" | grep -v -x reflector_pair.launch | wc -l) + $(ls "$SRC/config" | wc -l) ))
 [ "$n_shr" = "$exp_shr" ] && ok "$n_shr files under share/ (= package.xml + launch/ + config/ of the sources)" || bad "$n_shr files under share/ (expected $exp_shr): $(find "$SHR" -type f 2>/dev/null | tr '\n' ' ')"
 for f in $OWNED_BY_OTHERS; do
   [ -e "$SHR/$f" ] && bad "$SHR/$f is shipped, but xzrobot-reflector-pair owns that path (dpkg -i of the second package fails with 'trying to overwrite')" || ok "$f not shipped (owned by xzrobot-reflector-pair)"
 done
 exp_bin=$(echo $EXP_BIN | wc -w)
-[ "$n_bin" = "$exp_bin" ] && ok "$n_bin files under lib/rosiwit_slam_ros1/ (6 native + 5 python executables)" || bad "$n_bin files under lib/rosiwit_slam_ros1/ (expected $exp_bin): $(find "$BIN" -type f 2>/dev/null | tr '\n' ' ')"
+[ "$n_bin" = "$exp_bin" ] && ok "$n_bin files under lib/rosiwit_slam_ros1/ (6 native + 6 python executables)" || bad "$n_bin files under lib/rosiwit_slam_ros1/ (expected $exp_bin): $(find "$BIN" -type f 2>/dev/null | tr '\n' ' ')"
 
 step "ELF machine of every native file"
 for f in $LIBS "$BIN"/*; do
@@ -407,8 +407,8 @@ for d in $SRC_DIRS; do
   [ -d "$W/$d" ] || { echo "source archive lacks $d" >&2; exit 2; }
 done
 # Fail now (not after 30+ minutes of qemu compiling) when the package no longer has a file pack.sh ships.
-for f in scripts/load_saved_map.py scripts/reflector_absolute_node.py scripts/planar_vo.py \
-         scripts/vo_ground_node.py test/synthetic_publisher.py package.xml; do
+for f in scripts/load_saved_map.py scripts/reflector_absolute_node.py scripts/reflector_map_config.py \
+         scripts/planar_vo.py scripts/vo_ground_node.py test/synthetic_publisher.py package.xml; do
   [ -s "$W/ros1_ws/src/rosiwit_slam_ros1/$f" ] || { echo "rosiwit_slam_ros1/$f is missing at this commit -- pack.sh / verify.sh lists are stale" >&2; exit 2; }
 done
 cp -r "$SOPHUS_SRC" "$W/sophus"

@@ -219,19 +219,34 @@ AxisObservation LandmarkAxisTracker::observeSparse(
     }
     const int need = std::max(1, m_cfg.min_match_landmarks);
     out.score = static_cast<double>(uniq_inliers);
+    // 竞争偏移也达到 need 票: 说明存在同等可信的另一个沿轴解, 不能任选一个接受.
+    bool competing_tie = false;
     if (uniq_inliers >= need && std::fabs(uniq_off) <= m_cfg.max_offset_m &&
         std::fabs(uniq_off) <= search_r) {
-        const double base = uniq_inliers >= 2
-                                ? 0.10 / std::sqrt(static_cast<double>(uniq_inliers))
-                                : 0.25;
-        const double sigma =
-            std::max(0.05, (base + uniq_spread) * std::max(0.1, m_cfg.sigma_scale));
-        out.valid = true;
-        out.axis = axis;
-        out.offset = uniq_off;
-        out.sigma = std::min(0.8, sigma);
-        out.reason = "ok";
-        return out;
+        int competing_inliers = 0;
+        for (double d0 : deltas) {
+            if (std::fabs(d0 - uniq_off) <= 2.0 * inlier_m) continue;
+            int cnt = 0;
+            for (double d : deltas)
+                if (std::fabs(d - d0) <= inlier_m) ++cnt;
+            competing_inliers = std::max(competing_inliers, cnt);
+        }
+        if (competing_inliers >= need) {
+            competing_tie = true;
+        } else {
+            const double base = uniq_inliers >= 2
+                                    ? 0.10 / std::sqrt(static_cast<double>(uniq_inliers))
+                                    : 0.25;
+            const double amb_penalty = 1.0 + 0.35 * std::max(0, ambiguous);
+            const double sigma = std::max(
+                0.05, (base + uniq_spread) * amb_penalty * std::max(0.1, m_cfg.sigma_scale));
+            out.valid = true;
+            out.axis = axis;
+            out.offset = uniq_off;
+            out.sigma = std::min(0.8, sigma);
+            out.reason = "ok";
+            return out;
+        }
     }
 
     // 3b) 密集反光贴: 每个簇可能同时命中多个 map 锚点; 用联合投票匹配多簇的相对位置
@@ -285,7 +300,10 @@ AxisObservation LandmarkAxisTracker::observeSparse(
                 }
                 second_votes = std::max(second_votes, votes);
             }
-            if (best_votes >= jmin &&
+            if (second_votes >= need && best_votes >= need) {
+                competing_tie = true;   // 另一个偏移同样达到最少票数
+            }
+            if (!competing_tie && best_votes >= jmin &&
                 best_votes - second_votes >= m_cfg.joint_min_margin) {
                 double sum = 0.0;
                 for (double d : best_chosen) sum += d;
@@ -305,8 +323,10 @@ AxisObservation LandmarkAxisTracker::observeSparse(
                     std::fabs(off) <= search_r) {
                     const double base =
                         0.10 / std::sqrt(static_cast<double>(best_votes));
+                    const double amb_penalty = 1.0 + 0.35 * std::max(0, second_votes);
                     const double sigma = std::max(
-                        0.05, (base + spread) * std::max(0.1, m_cfg.sigma_scale));
+                        0.05,
+                        (base + spread) * amb_penalty * std::max(0.1, m_cfg.sigma_scale));
                     out.valid = true;
                     out.axis = axis;
                     out.offset = off;
@@ -323,12 +343,12 @@ AxisObservation LandmarkAxisTracker::observeSparse(
         }
     }
 
-    if (uniq_inliers > 0) {
-        out.reason = "few_matches";
+    if (competing_tie || ambiguous > 0) {
+        out.reason = "no_unique_match";
         return out;
     }
-    if (ambiguous > 0) {
-        out.reason = "no_unique_match";
+    if (uniq_inliers > 0) {
+        out.reason = "few_matches";
         return out;
     }
     out.reason = "no_match";
