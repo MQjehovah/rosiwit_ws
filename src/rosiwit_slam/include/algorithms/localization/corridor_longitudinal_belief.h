@@ -35,6 +35,18 @@ inline const char* corridorLongitudinalModeName(CorridorLongitudinalMode m) {
     return m == CorridorLongitudinalMode::MultiHypothesis ? "multi_hypothesis" : "legacy";
 }
 
+/// 走廊纵向坐标 (平移不变的局部坐标): s = (p - origin)·axis.
+///
+/// 不能直接用世界坐标投影 p·axis: 走廊轴由弱 Hessian 方向估计, 相邻帧即使只抖动
+/// 0.5°, 地图坐标偏置 (~55m) 也会让 s 跳 0.5m, 造成 prior jump/reset 和错误注入。
+/// 用局部参考点 origin (激活时的位姿) 后, 相同轴抖动只影响相对位移 (米级),
+/// 误差是 cm 级; 坐标表示与地图绝对原点无关, 轴更新也不会引起 s 的平移跳变。
+inline double corridorLocalProjection(double px, double py,
+                                      double origin_x, double origin_y,
+                                      double ax, double ay) {
+    return (px - origin_x) * ax + (py - origin_y) * ay;
+}
+
 struct CorridorLongitudinalBeliefConfig {
     double range_m = 6.0;              // 相对预测中心的纵向网格半幅 (m)
     double step_m = 0.1;               // 网格分辨率 (m)
@@ -50,7 +62,6 @@ struct CorridorLongitudinalBeliefConfig {
     // ---- 管线集成用参数 (算法类本身不直接消费, 由 LocalizationPipeline 读取) ----
     double max_step_m = 0.25;          // 单帧沿轴注入 ESKF 的步长上限 (m)
     double max_predict_step_m = 1.0;   // 单帧运动预测位移上限, 超过视为跳变/重锚 (m)
-    double weak_trans_ratio = 0.08;    // 低于此 trans_ratio 才用匹配弱方向更新走廊轴
     double observable_trans_ratio = 0.15;  // 3D 认为纵向可观的 trans_ratio 线
     double discrim_trans_m = 0.8;      // 3D 纵向修正超过此值要求残差显著改善 (证据门)
     double discrim_residual_ratio = 0.8;   // 残差需 < 先验残差 * 此值

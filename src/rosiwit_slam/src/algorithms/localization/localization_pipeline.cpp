@@ -3490,6 +3490,8 @@ void LocalizationPipeline::resetCorridorBelief() {
     m_corridor_belief.reset();
     m_corridor_belief_have_guess = false;
     m_corridor_belief_last_guess_s = 0.0;
+    m_corridor_belief_origin_x = 0.0;
+    m_corridor_belief_origin_y = 0.0;
     m_corridor_belief_release_streak = 0;
 }
 
@@ -3530,7 +3532,10 @@ void LocalizationPipeline::predictCorridorBelief(const PoseStamped& guess, doubl
         if (!(n > 0.2) || !std::isfinite(n)) return;
         ax /= n;
         ay /= n;
-        const double s_guess = guess.trans.x() * ax + guess.trans.y() * ay;
+        // 局部坐标: origin = 激活时位姿, s=0; 之后 s 只表示相对激活点的沿廊位移.
+        m_corridor_belief_origin_x = guess.trans.x();
+        m_corridor_belief_origin_y = guess.trans.y();
+        const double s_guess = 0.0;
         m_corridor_belief.activate(s_guess, ax, ay);
         m_corridor_belief_have_guess = true;
         m_corridor_belief_last_guess_s = s_guess;
@@ -3543,7 +3548,9 @@ void LocalizationPipeline::predictCorridorBelief(const PoseStamped& guess, doubl
     }
     const double ax = m_corridor_belief.axisX();
     const double ay = m_corridor_belief.axisY();
-    const double s_guess = guess.trans.x() * ax + guess.trans.y() * ay;
+    const double s_guess = corridorLocalProjection(
+        guess.trans.x(), guess.trans.y(),
+        m_corridor_belief_origin_x, m_corridor_belief_origin_y, ax, ay);
     if (!m_corridor_belief_have_guess) {
         m_corridor_belief_have_guess = true;
         m_corridor_belief_last_guess_s = s_guess;
@@ -3553,7 +3560,7 @@ void LocalizationPipeline::predictCorridorBelief(const PoseStamped& guess, doubl
     if (!std::isfinite(ds) ||
         (m_corridor_belief_cfg.max_predict_step_m > 0.0 &&
          std::fabs(ds) > m_corridor_belief_cfg.max_predict_step_m)) {
-        // 先验跳变/重锚: 旧后验不再适用, 以当前预测重新起算 (保留轴).
+        // 先验跳变/重锚: 旧后验不再适用, 以当前预测重新起算 (保留轴与局部原点).
         m_corridor_belief.activate(s_guess, ax, ay);
         m_corridor_belief_release_streak = 0;
         diag::log('I', "LocPipeline",
@@ -3572,25 +3579,9 @@ void LocalizationPipeline::updateCorridorBeliefAfterMatch(const MatchResult& res
     (void)accepted;
     if (m_corridor_estimator_mode != CorridorLongitudinalMode::MultiHypothesis) return;
     if (!m_corridor_belief.active() || !res.converged) return;
-    // 只有真正退化帧的弱方向才用于更新走廊轴; 掉头/出口 trans_ratio 恢复后的特征方向
-    // 可能漂到别处, 不能用它改掉 belief 正在管理的走廊轴.
-    if (res.trans_ratio >= 0.0 && res.trans_ratio <= m_corridor_belief_cfg.weak_trans_ratio) {
-        const double wx = res.trans_weak_dir.x();
-        const double wy = res.trans_weak_dir.y();
-        if (std::hypot(wx, wy) > 0.2 && !m_corridor_belief.updateAxis(wx, wy, 0.98)) {
-            const double ax = wx / std::hypot(wx, wy);
-            const double ay = wy / std::hypot(wx, wy);
-            const double s = guess.trans.x() * ax + guess.trans.y() * ay;
-            m_corridor_belief.activate(s, ax, ay);
-            m_corridor_belief_have_guess = true;
-            m_corridor_belief_last_guess_s = s;
-            m_corridor_belief_release_streak = 0;
-            diag::log('I', "LocPipeline",
-                      "corridor belief reset (axis changed): axis=(" + std::to_string(ax) +
-                          "," + std::to_string(ay) + ") s=" + std::to_string(s));
-            return;
-        }
-    }
+    // 走廊坐标系在本次走廊 episode 内固定 (轴 + 局部原点): Hessian 弱方向逐帧抖动
+    // 只反映局部配准噪声, 不是走廊几何变化。坐标用局部投影 (p-origin)·axis,
+    // 与地图绝对坐标无关; 新走廊/新分支在 belief release 后重新激活新的局部坐标系。
     if (!std::isfinite(res.trans_ratio) ||
         res.trans_ratio < m_corridor_belief_cfg.observable_trans_ratio) {
         m_corridor_belief_release_streak = 0;
@@ -3598,8 +3589,12 @@ void LocalizationPipeline::updateCorridorBeliefAfterMatch(const MatchResult& res
     }
     const double ax = m_corridor_belief.axisX();
     const double ay = m_corridor_belief.axisY();
-    const double s3 = res.pose.trans.x() * ax + res.pose.trans.y() * ay;
-    const double s_guess = guess.trans.x() * ax + guess.trans.y() * ay;
+    const double s3 = corridorLocalProjection(
+        res.pose.trans.x(), res.pose.trans.y(),
+        m_corridor_belief_origin_x, m_corridor_belief_origin_y, ax, ay);
+    const double s_guess = corridorLocalProjection(
+        guess.trans.x(), guess.trans.y(),
+        m_corridor_belief_origin_x, m_corridor_belief_origin_y, ax, ay);
     if (!std::isfinite(s3) || !std::isfinite(s_guess)) return;
 
     // 大纵向修正必须有"显著优于先验"的残差证据; 否则只是另一个稳定局部解,
@@ -5329,7 +5324,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                         if (n > 0.2 && std::isfinite(n)) {
                             ax /= n;
                             ay /= n;
-                            const double s0 = out_pose.trans.x() * ax + out_pose.trans.y() * ay;
+                            m_corridor_belief_origin_x = out_pose.trans.x();
+                            m_corridor_belief_origin_y = out_pose.trans.y();
+                            const double s0 = 0.0;
                             m_corridor_belief.activate(s0, ax, ay);
                             m_corridor_belief_have_guess = true;
                             m_corridor_belief_last_guess_s = s0;
@@ -5347,9 +5344,13 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                                           2.0 * ax * ay * C2(0, 1) +
                                           ay * ay * C2(1, 1);
                         if (!std::isfinite(var_axis) || var_axis < 0.0) var_axis = 0.0;
+                        // 观测自身的协方差直接作为似然尺度 (不额外猜测时间滞后).
                         const double sigma = std::max(m_corridor_belief_cfg.min_meas_sigma_m,
                                                       std::sqrt(var_axis));
-                        double s_obs = m_abs_pose.trans.x() * ax + m_abs_pose.trans.y() * ay;
+                        // 局部投影: 2D 测量与局部原点之差, 与地图绝对坐标无关.
+                        double s_obs = corridorLocalProjection(
+                            m_abs_pose.trans.x(), m_abs_pose.trans.y(),
+                            m_corridor_belief_origin_x, m_corridor_belief_origin_y, ax, ay);
                         // 2D 观测时间 m_abs_time 与当前帧对齐: 加两时刻间融合预测的沿轴位移.
                         if (m_fusion && m_fusion->name() != "direct" &&
                             m_abs_time > 0.0 && f.end_time > m_abs_time) {
