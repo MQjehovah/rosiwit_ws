@@ -1028,6 +1028,15 @@ bool SlamPipeline::handleMapping(const SyncPackage& pkg, SlamOutput& out) {
     PoseStamped odom;
     if (!m_frontend->getOdometry(odom)) return false;
     noteMappingOdometry(odom);
+    // 扩展建图: 首帧标定 map<-会话 并注入旧图关键帧, 必须早于本会话关键帧入回环/后端
+    if (m_extending.load()) {
+        PoseStamped session_pose_world = odom;
+        if (m_anchor) {
+            std::lock_guard<std::mutex> lk(m_anchor->mu);
+            if (m_anchor->have) session_pose_world = poseMul(m_anchor->anchor, odom);
+        }
+        seedExtendPriorKeyFrames(session_pose_world);
+    }
 
     KeyFrame kf;
     if (m_frontend->getKeyFrame(kf)) {
@@ -1597,10 +1606,60 @@ void SlamPipeline::clearExtendState() {
     m_extend_init = PoseStamped();
     m_extend_corr = PoseStamped();
     m_extend_have_corr = false;
+    m_extend_prior_seeded = false;
     m_extend_prior = MapData();
     m_extend_prior_cloud.reset();
     m_extend_merged_kfs.clear();
     m_extend_stats = MapMergeStats();
+}
+
+void SlamPipeline::seedExtendPriorKeyFrames(const PoseStamped& session_pose_world) {
+    PoseStamped corr;
+    std::vector<KeyFrame> prior_kfs;
+    bool do_seed = false;
+    {
+        std::lock_guard<std::mutex> lk(m_extend_mu);
+        if (!m_extending.load()) return;
+        if (!m_extend_have_corr) {
+            m_extend_corr = poseMul(m_extend_init, poseInv(session_pose_world));
+            m_extend_have_corr = true;
+            std::cout << "[SlamPipeline] extend mapping: session->map calibrated: init=("
+                      << m_extend_init.trans.x() << ", " << m_extend_init.trans.y()
+                      << ") first=(" << session_pose_world.trans.x() << ", "
+                      << session_pose_world.trans.y() << ", "
+                      << std::atan2(session_pose_world.rot(1, 0), session_pose_world.rot(0, 0))
+                      << " rad)" << std::endl;
+        }
+        if (!m_extend_prior_seeded) {
+            m_extend_prior_seeded = true;
+            do_seed = true;
+            corr = m_extend_corr;
+            prior_kfs = m_extend_prior.keyframes;
+        }
+    }
+    if (!do_seed) return;
+    if (!m_loop || !m_backend) return;
+    const PoseStamped inv_corr = poseInv(corr);   // map -> session world
+    std::vector<KeyFrame> prior_seed;
+    prior_seed.reserve(prior_kfs.size());
+    size_t prior_seq = 0;
+    for (const auto& kf : prior_kfs) {
+        ++prior_seq;
+        if (!kf.cloud || kf.cloud->empty()) continue;
+        KeyFrame pk = kf;
+        pk.id = "prior:" + (kf.id.empty() ? std::to_string(prior_seq) : kf.id);
+        pk.pose = poseMul(inv_corr, kf.pose);
+        m_backend->addPriorPose(pk.id, pk.pose);
+        prior_seed.push_back(std::move(pk));
+    }
+    if (!prior_seed.empty()) {
+        m_loop->addPriorKeyFrames(prior_seed);
+        std::cout << "[SlamPipeline] extend mapping: seeded " << prior_seed.size()
+                  << " prior keyframes into loop closure (session frame calibrated)\n";
+    } else {
+        std::cout << "[SlamPipeline] extend mapping: prior map has no keyframe clouds; "
+                     "cross-session loop closure unavailable\n";
+    }
 }
 
 bool SlamPipeline::beginExtendMapping(const MapData& prior, const GridInfo& prior_grid,
@@ -1646,38 +1705,20 @@ bool SlamPipeline::beginExtendMapping(const MapData& prior, const GridInfo& prio
         m_extend_init = init_pose;
         m_extend_corr = PoseStamped();
         m_extend_have_corr = false;
+        m_extend_prior_seeded = false;
         m_extend_prior_cloud = prior_cloud;
         m_extend_finalized = false;
         m_extend_merged_kfs.clear();
         m_extend_stats = MapMergeStats();
         m_extending.store(true);   // 最后置位: 读者看到 true 时其余字段已就绪
     }
-    // 扩展建图跨会话回环: 旧图关键帧变换到本会话坐标系后, 作为固定锚点加入后端,
-    // 同时加入回环库作为候选。否则新会话只能靠一次性初始位姿标定和旧图对齐,
-    // 重访旧区域时漂移无法被旧图拉回 (重叠区域出现双层墙/叠图)。
-    if (m_loop && m_backend) {
-        const PoseStamped inv_init = poseInv(init_pose);
-        std::vector<KeyFrame> prior_seed;
-        prior_seed.reserve(prior.keyframes.size());
-        size_t prior_seq = 0;
-        for (const auto& kf : prior.keyframes) {
-            ++prior_seq;
-            if (!kf.cloud || kf.cloud->empty()) continue;
-            KeyFrame pk = kf;
-            pk.id = "prior:" + (kf.id.empty() ? std::to_string(prior_seq) : kf.id);
-            pk.pose = poseMul(inv_init, kf.pose);
-            m_backend->addPriorPose(pk.id, pk.pose);
-            prior_seed.push_back(std::move(pk));
-        }
-        if (!prior_seed.empty()) {
-            m_loop->addPriorKeyFrames(prior_seed);
-            std::cout << "[SlamPipeline] extend mapping: seeded " << prior_seed.size()
-                      << " prior keyframes into loop closure\n";
-        } else {
-            std::cout << "[SlamPipeline] extend mapping: prior map has no keyframe clouds; "
-                         "cross-session loop closure unavailable\n";
-        }
-    }
+    // 扩展建图跨会话回环: 旧图关键帧不能直接用 inv(init_pose) 变换 ——
+    // 会话核心世界系第一帧位姿 W0 未必是单位阵 (前端重力对齐/安装姿态带来 roll/pitch/yaw),
+    // 真正的 map<-会话世界系 变换是 m_extend_corr = init_pose * inv(W0), 要等首帧到达才标定。
+    // 因此这里只登记旧图, 等 handleMapping 第一帧标定完 m_extend_corr 后再注入回环/后端
+    // (见 seedExtendPriorKeyFrames), 且注入先于任何本会话关键帧入回环库。
+    std::cout << "[SlamPipeline] extend mapping: " << prior.keyframes.size()
+              << " prior keyframes pending session calibration\n";
     // 进入建图 (setPipelineMode 会丢掉重建期间攒下的同步缓存)
     if (!setPipelineMode("mapping")) {
         clearExtendState();
@@ -1743,17 +1784,10 @@ bool SlamPipeline::finalizeExtendMapping(MapMergeStats& out) {
     }
     std::vector<KeyFrame> session_kfs;
     if (m_loop) m_loop->getKeyframes(session_kfs);
-    // 2026-12-02 审计 B-I5: 回环模块记录的是原始位姿; 一旦本会话接受了回环, map_manager 里的点云
-    //   已按 frontier anchor 摆正, 两者不同系。把 anchor 叠到会话关键帧位姿上。
-    if (m_anchor) {
-        std::lock_guard<std::mutex> lock(m_anchor->mu);
-        if (m_anchor->have) {
-            for (auto& kf : session_kfs) {
-                kf.pose.trans = m_anchor->anchor.rot * kf.pose.trans + m_anchor->anchor.trans;
-                kf.pose.rot = m_anchor->anchor.rot * kf.pose.rot;
-            }
-        }
-    }
+    // 回环库/后端里的本会话关键帧位姿已经是修正后的会话世界系 (BackendWorker 入队时叠加
+    // frontier anchor, 后端优化后 updatePoses 回写), 与 map_manager 重建点云同一坐标系。
+    // 这里不能再叠加 m_anchor, 否则批量精化/在线回环后会被二次变换, xzmap 关键帧与
+    // 点云/栅格错位, 重访区域叠图。
     {   // 关键帧轨迹物理上走不出来 (时间窗内平均速度超限 / 非有限): 只留记录, 不拒绝合并
         // (2026-12-07 用户口径: 发散后报警即可, 不阻挡落盘; 告警由 ROS 层报 20003013)。
         std::vector<PoseStamped> traj;
@@ -1843,9 +1877,20 @@ bool SlamPipeline::buildExtendedPreviewCloud(CloudType::Ptr& out) {
     }
     out.reset(new CloudType());
     out->reserve(prior->size() + world->size());
+    // 点云覆盖区: 不能只看关键帧位置附近 1.5m 条带, 否则重访走廊两侧/远处墙面
+    // 的旧点不会被替换, 新旧墙同时保留仍会叠图。这里把本会话已观测到的点也加入覆盖网格,
+    // 旧图点若落在新会话观测点邻近网格内则用新点替换 (旧图未观测区仍保留)。
+    CoverageGrid point_cover;
+    if (world && !world->empty()) {
+        point_cover.cells.reserve(world->size() / 8 + 16);
+        for (const auto& p : world->points) {
+            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+            addCoverage(point_cover, p.x, p.y, 1.0);
+        }
+    }
     for (const auto& p : prior->points) {
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
-        if (isCovered(cover, p.x, p.y)) continue;
+        if (isCovered(cover, p.x, p.y) || isCovered(point_cover, p.x, p.y)) continue;
         out->push_back(p);
     }
     *out += *world;

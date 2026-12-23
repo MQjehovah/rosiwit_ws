@@ -304,7 +304,10 @@ private:
     PoseStamped m_extend_corr;
     bool m_extend_have_corr = false;
     MapData m_extend_prior;                   // 旧图 (点云/关键帧/观测)
+    bool m_extend_prior_seeded = false;       // 旧图关键帧是否已按会话世界系注入回环/后端
     CloudType::Ptr m_extend_prior_cloud;      // 旧图点云缓存 (避免每次发布都 exportCloud)
+    /// 首帧到达、会话->地图变换标定完成后, 把旧图关键帧变换到会话世界系注入回环/后端
+    void seedExtendPriorKeyFrames(const PoseStamped& session_pose_world);
     std::vector<KeyFrame> m_extend_merged_kfs;  // finalize 后的导出关键帧
     MapMergeStats m_extend_stats;
     /// 旧图点云 + 变换到旧图坐标系的会话点云 (实时预览用; 未 finalize 时)。
