@@ -280,6 +280,8 @@ private:
     CorridorLongitudinalBeliefConfig m_corridor_belief_cfg;
     CorridorLongitudinalBelief    m_corridor_belief;
     double m_corridor_belief_last_guess_s = 0.0;
+    double m_corridor_belief_origin_x = 0.0;      // 走廊局部坐标参考点 (激活时的位姿)
+    double m_corridor_belief_origin_y = 0.0;
     bool   m_corridor_belief_have_guess = false;
     int    m_corridor_belief_release_streak = 0;
     double m_corridor_belief_log_s = -1.0e9;

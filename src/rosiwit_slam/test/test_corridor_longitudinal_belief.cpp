@@ -43,6 +43,28 @@ TEST(CorridorLongitudinalBelief, ParsesModeAndDefaultsToLegacy) {
                  "multi_hypothesis");
 }
 
+TEST(CorridorLongitudinalBelief, LocalProjectionIsTranslationAndJitterRobust) {
+    // 地图坐标偏置 ~(-23,-55); 局部原点取激活位姿, 测量点只在前方 1.5m 处.
+    // 轴抖动 0.6°: 世界投影 p·axis 会平移 ~0.6m, 但局部投影 (p-origin)·axis
+    // 只变化 ~1.5m * 0.0105 = 0.016m —— 坐标表示与地图绝对原点无关.
+    const double ox = -23.0, oy = -55.0;
+    const double ax0 = -0.998333, ay0 = -0.057712;
+    // 与 ax0/ay0 夹角 ~0.6° 的轴
+    const double th = 0.0105;
+    const double ax1 = ax0 * std::cos(th) - ay0 * std::sin(th);
+    const double ay1 = ax0 * std::sin(th) + ay0 * std::cos(th);
+    const double px = ox + ax0 * 1.5;
+    const double py = oy + ay0 * 1.5;
+    const double s0 = corridorLocalProjection(px, py, ox, oy, ax0, ay0);
+    const double s1 = corridorLocalProjection(px, py, ox, oy, ax1, ay1);
+    EXPECT_NEAR(s0, 1.5, 1e-6);
+    EXPECT_NEAR(s1, s0, 0.03);
+    // 对照: 世界坐标投影受原点偏置放大, 同一轴抖动会跳变 ~0.6m.
+    const double w0 = px * ax0 + py * ay0;
+    const double w1 = px * ax1 + py * ay1;
+    EXPECT_GT(std::fabs(w1 - w0), 0.4);
+}
+
 TEST(CorridorLongitudinalBelief, ActivateIsUncertainUntilMeasurementsConverge) {
     CorridorLongitudinalBelief b;
     b.configure(smallCfg());
