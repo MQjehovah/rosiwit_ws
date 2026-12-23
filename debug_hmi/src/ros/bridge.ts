@@ -476,12 +476,19 @@ export class BridgeClient {
 
   /** 任意类型话题单帧请求：点云/栅格/激光/路径/多边形/图像都走这里。
    *  手动频率（rate=0）的显示项用它抓一帧。 */
-  requestAny(stream: string, timeout = 120000, refresh = false): Promise<void> {
+  requestAny(
+    stream: string,
+    timeout = 120000,
+    refresh = false,
+    opts: { voxel?: number; max?: number } = {},
+  ): Promise<void> {
     const bucket = this.anyWaiters.get(stream) ?? []
     this.anyWaiters.set(stream, bucket)
     return this.request(bucket, timeout, {
       action: ACTION_REQUEST,
       stream,
+      voxel: opts.voxel ?? 0,
+      max_points: opts.max ?? 0,
       refresh,
     })
   }
@@ -1037,7 +1044,9 @@ export class BridgeClient {
           for (const fn of this.gridListeners) fn(stream, grid)
         }
       } catch (e) {
-        this.failWaiter(this.gridWaiters.get(msg.grid.stream) ?? [], new Error((e as Error).message))
+        const err = new Error((e as Error).message)
+        this.failWaiter(this.gridWaiters.get(msg.grid.stream) ?? [], err)
+        this.failWaiter(this.anyWaiters.get(msg.grid.stream) ?? [], err)
       }
       return
     }
@@ -1060,7 +1069,9 @@ export class BridgeClient {
           for (const fn of this.cloudListeners) fn(stream, cloud)
         }
       } catch (e) {
-        this.failWaiter(this.cloudWaiters.get(msg.cloud.stream) ?? [], new Error((e as Error).message))
+        const err = new Error((e as Error).message)
+        this.failWaiter(this.cloudWaiters.get(msg.cloud.stream) ?? [], err)
+        this.failWaiter(this.anyWaiters.get(msg.cloud.stream) ?? [], err)
       }
     }
   }
@@ -1142,7 +1153,12 @@ export class BridgeClient {
       return
     }
     const grids = this.gridWaiters.get(stream)
-    if (grids?.length) this.failWaiter(grids, err)
+    if (grids?.length) {
+      this.failWaiter(grids, err)
+      return
+    }
+    const any = this.anyWaiters.get(stream)
+    if (any?.length) this.failWaiter(any, err)
   }
 
   private resolveAny(stream: string): void {

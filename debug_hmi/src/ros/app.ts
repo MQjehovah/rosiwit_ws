@@ -456,7 +456,7 @@ function displayDefaults(topic: string, type: string, index: number): DisplayIte
     renderer,
     enabled: true,
     rate: renderer === 'points' ? 2 : renderer === 'laser' ? 5 : renderer === 'grid' ? 1 : renderer === 'image' ? 1 : 2,
-    voxel: renderer === 'points' ? 0.05 : 0,
+    voxel: renderer === 'points' ? (topic === '/slam/debug/overlay_map' ? 0.3 : 0.05) : 0,
     max: renderer === 'points' ? 1000000 : 0,
     pointSize: renderer === 'laser' ? 0.12 : 0.07,
     color: PALETTE[index % PALETTE.length],
@@ -828,7 +828,7 @@ export async function grabTopic(id: string): Promise<void> {
   state.displayError = ''
   pushLog('info', `抓取 ${d.topic} 单帧…`)
   try {
-    await bridge.requestAny(d.topic, 120000, false)
+    await bridge.requestAny(d.topic, 120000, false, { voxel: d.voxel, max: d.max })
     pushLog('info', `${d.topic} 单帧已接收`)
   } catch (e) {
     state.displayError = (e as Error).message
