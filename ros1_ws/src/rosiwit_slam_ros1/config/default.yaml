@@ -1081,15 +1081,18 @@ localization:
     # 不再单帧硬重锚跳变; <=0 关闭限幅.
     trusted_max_step: 0.35        # m / 帧
     trusted_max_yaw_deg: 2.0      # deg / 帧
-    # ---- 长走廊弱轴 2D 绝对观测: 多帧一致性 + 按协方差注入 (2026-12-22) ----
-    # 多帧一致确认保留; 确认后按 2D 协方差注入 ESKF (无 reset_trans 硬拒绝/固定步长限幅),
-    # 新息过大按 Cauchy 平滑放大 R, 增益由 P/(P+R_eff) 自然决定. 独立开关见
-    # localization.corridor.use_2d_assist.
+    # ---- 长走廊纵向弱轴融合 (2026-12-23 重做) ----
+    # 2D 绝对观测按观测时间与 3D 估计对齐, 并检查 2D/3D 同期沿轴位移是否一致
+    # (拒收冻结/滞后的 2D 源); 连续一致确认后经 ESKF onAxisObservation 协方差更新,
+    # 单拍步长由 corridor_weak_max_step_m 硬限幅. 独立开关见 localization.corridor.use_2d_assist.
     corridor_weak_confirm_frames: 2   # 同方向/一致修正连续帧数
     corridor_weak_timeout_s: 2.5      # 超过该间隔重新计数
     corridor_weak_consistency_m: 0.5  # 相邻两次原始沿轴修正差异上限 (m)
-    corridor_weak_robust_scale: 0.25  # Cauchy 新息尺度 (m); <=0 关闭方差放大
-    corridor_weak_gain_max: 0.10      # 弱轴 2D 注入单步最大增益 (按 P_along 反推协方差下限)
+    corridor_weak_robust_scale: 0.25  # 已废弃: 新流程由时序/运动/offset 门限负责 (保留键名)
+    corridor_weak_gain_max: 0.10      # direct 回退单次最大增益; ESKF 走协方差/max_step
+    corridor_weak_max_offset_m: 2.0   # 沿轴残差超过此值按坏观测拒收 (m)
+    corridor_weak_min_sigma_m: 0.15   # 弱轴观测 sigma 下限 (m)
+    corridor_weak_max_step_m: 0.25    # 单次确认更新的沿轴步长上限 (m)
 
   # ---- 电梯 (elevator): 电梯期间的 2D 定位 (2026-12-05) ----
   # mode: none          = 关闭, 不做 2D 定位, 定位全程只靠 3D.

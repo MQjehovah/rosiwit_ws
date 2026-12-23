@@ -136,28 +136,94 @@ TEST(LocalizationConsensus, EvidenceGateUsesObservableComponentInCorridor) {
     EXPECT_NEAR(consensusTranslationInnovation(-1.8, 0.9, wx, wy, true), 0.9, 1e-9);
 }
 
-TEST(WeakAxisAbsConsistency, NeedsConsecutiveSameDirectionAndResets) {
-    WeakAxisAbsConsistency c;
-    WeakAxisAbsConsistencyConfig cfg;
+TEST(WeakAxisLongitudinal, ConfirmsConsistentOffsetAndBoundsStepSigma) {
+    WeakAxisLongitudinalFilter f;
+    WeakAxisLongitudinalConfig cfg;
     cfg.confirm_frames = 2;
     cfg.confirm_timeout_s = 2.5;
     cfg.consistency_m = 0.5;
-    int streak = 0;
-    double along = 0.0;
-    EXPECT_FALSE(c.update(0.0, 2.0, 0.0, 1.0, 0.0, cfg, &streak, &along));
-    EXPECT_EQ(1, streak);
-    EXPECT_TRUE(c.update(1.0, 1.85, 0.0, 1.0, 0.0, cfg, &streak, &along));
-    EXPECT_EQ(2, streak);
-    // 同方向但跳变超过 consistency_m -> 重新计数
-    EXPECT_FALSE(c.update(2.0, -2.0, 0.0, 1.0, 0.0, cfg, &streak, &along));
-    EXPECT_EQ(1, streak);
-    EXPECT_TRUE(c.update(3.0, -2.0, 0.0, 1.0, 0.0, cfg, &streak, &along));
+    cfg.max_offset_m = 2.0;
+    cfg.min_sigma_m = 0.15;
+    cfg.max_step_m = 0.25;
+    auto r1 = f.update(0.0, 5.80, 1.5, 5.0, 1.5, 1.0, 0.0, 0.04, cfg);
+    EXPECT_FALSE(r1.update);
+    EXPECT_EQ(1, r1.streak);
+    auto r2 = f.update(1.0, 5.75, 1.5, 5.0, 1.5, 1.0, 0.0, 0.04, cfg);
+    EXPECT_TRUE(r2.update);
+    EXPECT_EQ(2, r2.streak);
+    EXPECT_NEAR(r2.along, 0.75, 1e-9);
+    EXPECT_NEAR(r2.max_step, 0.25, 1e-9);
+    // 时序确认后的观测不再被 Cauchy 方差放大压没: sigma 由观测协方差/下限决定.
+    EXPECT_NEAR(r2.sigma, 0.20, 1e-9);
+}
+
+TEST(WeakAxisLongitudinal, RejectsAlternatingSignNoise) {
+    WeakAxisLongitudinalFilter f;
+    WeakAxisLongitudinalConfig cfg;
+    cfg.confirm_frames = 2;
+    cfg.consistency_m = 0.5;
+    double t = 0.0;
+    for (int i = 0; i < 10; ++i, t += 1.0) {
+        const double along = (i % 2 == 0) ? 0.8 : -0.8;
+        auto r = f.update(t, 5.0 + along, 1.5, 5.0, 1.5, 1.0, 0.0, 0.04, cfg);
+        EXPECT_FALSE(r.update) << "交替符号噪声不能确认注入 i=" << i;
+    }
+}
+
+TEST(WeakAxisLongitudinal, RejectsGrossOffsetOutlier) {
+    WeakAxisLongitudinalFilter f;
+    WeakAxisLongitudinalConfig cfg;
+    cfg.confirm_frames = 2;
+    cfg.max_offset_m = 2.0;
+    auto r1 = f.update(0.0, 8.0, 1.5, 5.0, 1.5, 1.0, 0.0, 0.04, cfg);  // +3m 匹配失败/2D 漂
+    EXPECT_FALSE(r1.update);
+    EXPECT_TRUE(r1.offset_reject);
+    auto r2 = f.update(1.0, 8.0, 1.5, 5.0, 1.5, 1.0, 0.0, 0.04, cfg);
+    EXPECT_FALSE(r2.update);
+    EXPECT_TRUE(r2.offset_reject);
+}
+
+TEST(WeakAxisLongitudinal, RejectsStaleAbsoluteWhileMoving) {
+    WeakAxisLongitudinalFilter f;
+    WeakAxisLongitudinalConfig cfg;
+    cfg.confirm_frames = 2;
+    cfg.consistency_m = 0.5;
+    cfg.motion_slack_m = 0.35;
+    cfg.motion_ratio = 0.25;
+    // 2D 绝对位置在 t=0 和 t=1 基本不动 (冻结/迟滞), 而 3D 估计前进了 0.8m -> 拒收.
+    auto r0 = f.update(0.0, 0.0, 1.5, 0.0, 1.5, 1.0, 0.0, 0.04, cfg);
+    EXPECT_FALSE(r0.update);
+    auto r1 = f.update(1.0, 0.1, 1.5, 0.8, 1.5, 1.0, 0.0, 0.04, cfg);
+    EXPECT_FALSE(r1.update);
+    EXPECT_TRUE(r1.motion_reject);
+    EXPECT_EQ(0, r1.streak);
+    // 2D 追上来的一帧位移突变先作为新基准 (仍拒收), 之后 2D 与 3D 同步移动的两帧才允许确认.
+    auto r2 = f.update(2.0, 1.7, 1.5, 1.6, 1.5, 1.0, 0.0, 0.04, cfg);
+    EXPECT_FALSE(r2.update);
+    EXPECT_TRUE(r2.motion_reject);
+    auto r3 = f.update(3.0, 2.5, 1.5, 2.4, 1.5, 1.0, 0.0, 0.04, cfg);
+    EXPECT_FALSE(r3.update);
+    EXPECT_EQ(1, r3.streak);
+    auto r4 = f.update(4.0, 3.3, 1.5, 3.2, 1.5, 1.0, 0.0, 0.04, cfg);
+    EXPECT_TRUE(r4.update);
+    EXPECT_NEAR(r4.along, 0.1, 1e-9);
+}
+
+TEST(WeakAxisLongitudinal, ResetsOnWeakAxisDirectionChangeOrTimeout) {
+    WeakAxisLongitudinalFilter f;
+    WeakAxisLongitudinalConfig cfg;
+    cfg.confirm_frames = 2;
+    cfg.confirm_timeout_s = 2.5;
+    cfg.consistency_m = 0.5;
+    EXPECT_FALSE(f.update(0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.04, cfg).update);
+    // 弱轴改到 y 方向: 旧 streak 清掉
+    auto ry = f.update(1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.04, cfg);
+    EXPECT_FALSE(ry.update);
+    EXPECT_EQ(1, ry.streak);
     // 间隔超过 timeout -> 重新计数
-    EXPECT_FALSE(c.update(10.0, -2.0, 0.0, 1.0, 0.0, cfg, &streak, &along));
-    EXPECT_EQ(1, streak);
-    // 横向分量不参与弱轴冲突判断
-    EXPECT_TRUE(c.update(11.0, -2.0, 0.5, 1.0, 0.0, cfg, &streak, &along));
-    EXPECT_NEAR(along, -2.0, 1e-9);
+    auto rt = f.update(5.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.04, cfg);
+    EXPECT_FALSE(rt.update);
+    EXPECT_EQ(1, rt.streak);
 }
 
 TEST(RobustAbsCov, CovarianceFloorLimitsWeakAxisGain) {
