@@ -133,7 +133,7 @@
           <label
             v-if="d.source === 'topic'"
             class="cache-toggle"
-            title="开启后停订/断开也保留桥端最后一条消息缓存"
+            title="开启后前端保存最后一帧到本机 IndexedDB，桥端同时保留最后一条消息；重启 HMI 可直接恢复"
           >
             <input
               type="checkbox"
@@ -452,6 +452,7 @@
             <button class="btn small" @click="refreshCacheInfo">刷新占用</button>
             <button class="btn small" @click="doClearGridCache">清栅格缓存</button>
             <button class="btn small" @click="doClearMapCache">清本地地图缓存</button>
+            <button class="btn small" @click="doClearFrameCache">清显示项缓存</button>
           </div>
         </div>
       </details>
@@ -495,6 +496,7 @@ import {
 } from '../ros/app'
 import { clearAllDisplayMapCache } from '../ros/mapCache'
 import { clearGridCache } from '../ros/gridCache'
+import { clearAllDisplayFrameCache } from '../ros/topicCache'
 import PluginCard from './plugins/PluginCard.vue'
 
 const tab = ref<'topics' | 'plugins' | 'tools'>('topics')
@@ -775,7 +777,9 @@ function onControlTabEvent(e: Event): void {
 const selectedMapUuid = ref('')
 const selectedMap = computed(() => state.maps.find((m) => m.uuid === selectedMapUuid.value) || null)
 const cacheMeta = ref('')
-const cacheText = ref('显示项缓存默认关闭；开启“缓存”后桥端保留该话题最后一条消息。')
+const cacheText = ref(
+  '显示项缓存默认关闭；开启“缓存”后前端在本机 IndexedDB 保存最后一帧，桥端也保留最后一条消息，重启 HMI 可直接恢复。',
+)
 
 async function doRefreshMaps(): Promise<void> {
   await refreshMaps()
@@ -829,6 +833,17 @@ async function doClearGridCache(): Promise<void> {
     await refreshCacheInfo()
   } catch (e) {
     pushLog('warn', `清理栅格缓存失败：${(e as Error).message}`)
+  }
+}
+
+async function doClearFrameCache(): Promise<void> {
+  if (!window.confirm('清理前端显示项缓存（IndexedDB 中保存的最后一帧点云/栅格）？')) return
+  try {
+    await clearAllDisplayFrameCache()
+    pushLog('info', '已清理前端显示项缓存')
+    await refreshCacheInfo()
+  } catch (e) {
+    pushLog('warn', `清理显示项缓存失败：${(e as Error).message}`)
   }
 }
 

@@ -141,6 +141,12 @@ import {
   type MeasurePoint,
 } from '../ros/app'
 import { loadGridCache, saveGridCache } from '../ros/gridCache'
+import {
+  loadDisplayCloudCache,
+  loadDisplayGridCache,
+  saveDisplayCloudCache,
+  saveDisplayGridCache,
+} from '../ros/topicCache'
 import { laserToCloud, type CloudData, type GridData } from '../ros/decode'
 import { quatToRpy } from '../ros/tf'
 import { transformPoint } from '../ros/coords'
@@ -178,6 +184,97 @@ const dynamicLayers = new Map<string, DynamicLayer>()
 const lastGrid = new Map<string, GridData>()
 /** 最近一帧话题点云：切着色模式 / 手动抓取后没有新帧时也能立即重上色 */
 const lastTopicCloud = new Map<string, CloudData>()
+
+// 前端最后一帧缓存（IndexedDB）：显示项勾选“缓存”时保存，重启后先恢复本机缓存
+type PendingCacheSave =
+  | { kind: 'cloud'; cloud: CloudData }
+  | { kind: 'grid'; grid: GridData }
+const cacheSaveTimers = new Map<string, number>()
+const pendingCacheSaves = new Map<string, PendingCacheSave>()
+let cacheRestoreStarted = false
+
+function scheduleDisplayCacheSave(id: string, payload: PendingCacheSave): void {
+  const d = state.displays.find((x) => x.id === id)
+  if (!d || !d.cacheLast) return
+  pendingCacheSaves.set(id, payload)
+  if (cacheSaveTimers.has(id)) return
+  const timer = window.setTimeout(() => {
+    cacheSaveTimers.delete(id)
+    const data = pendingCacheSaves.get(id)
+    pendingCacheSaves.delete(id)
+    const cur = state.displays.find((x) => x.id === id)
+    if (!data || !cur || !cur.cacheLast) return
+    if (data.kind === 'cloud') void saveDisplayCloudCache(id, data.cloud)
+    else void saveDisplayGridCache(id, data.grid)
+  }, 800)
+  cacheSaveTimers.set(id, timer)
+}
+
+function cacheCloudForTopic(topic: string, cloud: CloudData): void {
+  for (const d of state.displays) {
+    if (d.topic !== topic || d.source !== 'topic' || !d.cacheLast) continue
+    if (d.renderer === 'points' || d.renderer === 'laser') {
+      scheduleDisplayCacheSave(d.id, { kind: 'cloud', cloud })
+    }
+  }
+}
+
+function cacheGridForTopic(topic: string, grid: GridData): void {
+  for (const d of state.displays) {
+    if (d.topic !== topic || d.source !== 'topic' || !d.cacheLast || d.renderer !== 'grid') continue
+    scheduleDisplayCacheSave(d.id, { kind: 'grid', grid })
+  }
+}
+
+/** 刚勾选缓存时，把当前内存里的最后一帧立即写入本机缓存 */
+function syncCachedDisplays(): void {
+  for (const d of state.displays) {
+    if (d.source !== 'topic' || !d.cacheLast) continue
+    if (d.renderer === 'points' || d.renderer === 'laser') {
+      const cloud = lastTopicCloud.get(d.topic)
+      if (cloud) scheduleDisplayCacheSave(d.id, { kind: 'cloud', cloud })
+    } else if (d.renderer === 'grid') {
+      const grid = lastGrid.get(d.topic)
+      if (grid) scheduleDisplayCacheSave(d.id, { kind: 'grid', grid })
+    }
+  }
+}
+
+async function restoreDisplayCaches(): Promise<void> {
+  if (cacheRestoreStarted || !scene || !state.displays.length) return
+  cacheRestoreStarted = true
+  let restored = 0
+  const targets = state.displays.filter((d) => d.source === 'topic' && d.cacheLast)
+  for (const d of targets) {
+    if (d.renderer === 'points' || d.renderer === 'laser') {
+      const cloud = await loadDisplayCloudCache(d.id)
+      if (!cloud) continue
+      lastTopicCloud.set(d.topic, cloud)
+      state.pointCounts[d.topic] = cloud.count
+      if (d.enabled) renderTopicCloud(d, cloud)
+      restored++
+    } else if (d.renderer === 'grid') {
+      const grid = await loadDisplayGridCache(d.id)
+      if (!grid) continue
+      lastGrid.set(d.topic, grid)
+      state.pointCounts[d.topic] = grid.width * grid.height
+      if (d.enabled) {
+        const entry = ensureDynamic(d.topic, 'grid')
+        if (entry && entry.layer instanceof GridMapLayer) {
+          entry.layer.update(grid)
+          entry.layer.setVisible(true)
+        }
+        if (d.topic === '/map') {
+          state.gridCells = grid.width * grid.height
+          state.gridTime = Date.now()
+          state.gridFromCache = true
+        }
+      }
+      restored++
+    }
+  }
+  if (restored) pushLog('info', `已从前端缓存恢复 ${restored} 个显示项`)
+}
 /** 已经上传到 GPU 的 (positions, colorMode)，避免拖点大小/改颜色时重复上传几十万点 */
 const appliedClouds = new Map<string, { positions: Float32Array; mode: string; color: string }>()
 const warnedIntensity = new Set<string>()
@@ -575,6 +672,7 @@ function applyTopicCloud(topic: string, cloud: CloudData): void {
   if (!d || !d.enabled || d.renderer !== 'points') return
   lastTopicCloud.set(topic, cloud)
   renderTopicCloud(d, cloud)
+  cacheCloudForTopic(topic, cloud)
 }
 
 function applyTopicGrid(topic: string, grid: GridData): void {
@@ -586,6 +684,7 @@ function applyTopicGrid(topic: string, grid: GridData): void {
   entry.layer.setVisible(true)
   lastGrid.set(topic, grid)
   state.pointCounts[topic] = grid.width * grid.height
+  cacheGridForTopic(topic, grid)
   if (topic === '/map') {
     state.gridCells = grid.width * grid.height
     state.gridTime = Date.now()
@@ -613,6 +712,7 @@ function applyTopicLaser(l: {
   if (!cloud) return
   lastTopicCloud.set(l.stream, cloud)
   renderTopicCloud(d, cloud)
+  cacheCloudForTopic(l.stream, cloud)
 }
 
 function applyTopicPath(p: { stream: string; frame: string; poses: Array<{ x: number; y: number; z: number }> }): void {
@@ -1212,8 +1312,13 @@ watch(
       d.pointSize,
       d.color,
       d.colorMode,
+      d.cacheLast,
     ]),
-  () => syncDisplayLayers(),
+  () => {
+    syncDisplayLayers()
+    syncCachedDisplays()
+    void restoreDisplayCaches()
+  },
   { deep: true },
 )
 
@@ -1257,6 +1362,7 @@ onMounted(() => {
   setupScene()
   bindTopics()
   animate()
+  window.setTimeout(() => void restoreDisplayCaches(), 100)
 
   void robotLayer
     .loadModel(`${import.meta.env.BASE_URL}models/robot.glb`)
@@ -1292,6 +1398,9 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   cancelAnimationFrame(raf)
+  for (const timer of cacheSaveTimers.values()) window.clearTimeout(timer)
+  cacheSaveTimers.clear()
+  pendingCacheSaves.clear()
   resizeObserver?.disconnect()
   for (const unsub of unsubs) unsub()
   window.removeEventListener('keydown', onKeyDown)
