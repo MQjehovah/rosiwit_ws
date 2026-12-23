@@ -739,21 +739,29 @@ def get_grid():
         return GRID["data"]
 
 
-def clear_all_caches():
-    """释放所有桥端缓存，避免长时间运行后大点云/历史数据占用内存。"""
+def clear_all_caches(preserve_pinned=False):
+    """释放桥端缓存；preserve_pinned=True 时保留用户显式勾选缓存的话题。"""
+    with KEEP_CACHE_LOCK:
+        pinned = set(KEEP_CACHE) if preserve_pinned else set()
     CACHE.clear()
     with STORE_LOCK:
-        TOPIC_DATA.clear()
+        if preserve_pinned:
+            for topic in list(TOPIC_DATA.keys()):
+                if topic not in pinned:
+                    TOPIC_DATA.pop(topic, None)
+        else:
+            TOPIC_DATA.clear()
         CLOUDS.clear()
         GRID["data"] = None
     with ENCODE_CACHE_LOCK:
         ENCODE_CACHE.clear()
-    with KEEP_CACHE_LOCK:
-        KEEP_CACHE.clear()
+    if not preserve_pinned:
+        with KEEP_CACHE_LOCK:
+            KEEP_CACHE.clear()
 
 
 def release_all_resources(duration=0.0):
-    """无客户端空闲超时：取消所有 ROS 订阅并清空缓存。"""
+    """无客户端空闲超时：取消所有 ROS 订阅并清空临时缓存（保留用户 pin 的缓存）。"""
     released = 0
     src = globals().get("SOURCE")
     if src is not None and hasattr(src, "release_all"):
@@ -761,9 +769,12 @@ def release_all_resources(duration=0.0):
             released = src.release_all() or 0
         except Exception as e:
             log("idle release subscriptions: %s" % e)
-    clear_all_caches()
+    with KEEP_CACHE_LOCK:
+        kept = len(KEEP_CACHE)
+    clear_all_caches(preserve_pinned=True)
     gc.collect()
-    log("idle %.1fs: released %d subscriptions and all caches" % (duration, released))
+    log("idle %.1fs: released %d subscriptions, cleared temporary caches, kept %d pinned topics"
+        % (duration, released, kept))
 
 
 def maybe_release_idle(t0=None):
