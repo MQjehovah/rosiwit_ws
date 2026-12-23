@@ -1,3 +1,4 @@
+import { fileURLToPath, URL } from 'node:url'
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 
@@ -6,6 +7,12 @@ import vue from '@vitejs/plugin-vue'
 export default defineConfig({
   base: './',
   plugins: [vue()],
+  resolve: {
+    alias: {
+      // protobufjs 的 Node 分支 require("fs")，浏览器构建用空模块避免 Vite externalize 警告
+      fs: fileURLToPath(new URL('./src/shims/fs.ts', import.meta.url)),
+    },
+  },
   server: {
     host: '0.0.0.0',
     port: 5173,
