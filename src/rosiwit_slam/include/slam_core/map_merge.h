@@ -163,12 +163,25 @@ inline MapMergeStats mergeExtendedMap(CloudType::Ptr& merged_cloud,
     // (写全限定名: localization_stage_types.h 里也有一个同名 poseToMatrix (返回 Matrix4d),
     //  两个头一起包含时, 只靠上面的 using-directive 会歧义)
     const Eigen::Matrix4f T = map_merge_detail::poseToMatrix(init_pose);
+    // 点覆盖网格: 关键帧位置覆盖只是机器人走过的 1.5m 条带, 重访时走廊两侧/远处墙面
+    // (5~25m) 的旧点不在条带内, 旧墙不会被替换 -> 仍出现双墙。把本会话已观测点也加入
+    // 覆盖网格, 旧图点贴近任何新会话观测点时按覆盖处理; 未被本次观测到的旧区域照常保留。
+    CoverageGrid point_cover;
+    if (new_cloud) {
+        point_cover.cells.reserve(new_cloud->size() / 8 + 16);
+        for (const auto& p : new_cloud->points) {
+            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+            const Eigen::Vector4f w = T * Eigen::Vector4f(p.x, p.y, p.z, 1.0f);
+            addCoverage(point_cover, w.x(), w.y(), cover_cell);
+        }
+    }
     if (prior_cloud) {
         const float inv = 1.0f / v;
         const int64_t mask = 0x1FFFFF;
         for (const auto& p : prior_cloud->points) {
             if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
-            if (covered(Eigen::Vector3d(p.x, p.y, p.z))) {
+            if (covered(Eigen::Vector3d(p.x, p.y, p.z)) ||
+                isCovered(point_cover, p.x, p.y)) {
                 ++st.dropped_prior_pts;
                 continue;
             }

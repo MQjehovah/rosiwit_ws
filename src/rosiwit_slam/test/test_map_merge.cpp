@@ -188,3 +188,29 @@ TEST(MapMerge, ReplacesPriorPointsCoveredBySession) {
     EXPECT_TRUE(has_new) << "fresh session point must be kept";
     EXPECT_TRUE(has_far) << "uncovered prior point must be kept";
 }
+
+// 重访时远处墙面 (离关键帧轨迹 > 1.5m) 的旧点也必须由新会话观测点替换,
+// 否则仅按关键帧位置 3x3 覆盖只能清掉机器人脚下的条带, 两侧墙面新旧共存仍会叠图。
+TEST(MapMerge, ReplacesPriorWallPointsFarFromSessionKeyframes) {
+    const auto prior_cloud = makeCloud({{5.0f, 0.0f, 0}, {20.0f, 0.0f, 0}});
+    const auto session_cloud = makeCloud({{5.2f, 0.0f, 0}});
+    KeyFrame kf_new;
+    kf_new.pose = makePose(0.0f, 0.0f, 0);   // 关键帧在原点, 离 (5,0) 的墙 5m
+    kf_new.cloud = makeCloud({{0, 0, 0}});
+
+    CloudType::Ptr merged;
+    std::vector<KeyFrame> kfs;
+    std::vector<Observation> obs;
+    const auto st = mergeExtendedMap(merged, kfs, obs, prior_cloud, {}, {},
+                                     session_cloud, {kf_new}, {}, makePose(0, 0, 0), 0.10f);
+    ASSERT_TRUE(st.ok);
+    bool has_old_wall = false, has_new_wall = false, has_unobserved = false;
+    for (const auto& p : merged->points) {
+        if (std::fabs(p.x - 5.0f) < 1e-3) has_old_wall = true;
+        if (std::fabs(p.x - 5.2f) < 1e-3) has_new_wall = true;
+        if (std::fabs(p.x - 20.0f) < 1e-3) has_unobserved = true;
+    }
+    EXPECT_FALSE(has_old_wall) << "prior wall replaced by session observation";
+    EXPECT_TRUE(has_new_wall);
+    EXPECT_TRUE(has_unobserved) << "old point far from session observation must be kept";
+}
