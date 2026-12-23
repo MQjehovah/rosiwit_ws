@@ -30,6 +30,7 @@ from __future__ import print_function
 
 import argparse
 import collections
+import gc
 import json
 import math
 import os
@@ -60,6 +61,8 @@ MAX_BUFFERED_BYTES = int(os.environ.get("DEBUG_BRIDGE_MAX_BUFFERED_BYTES", "2621
 # 2026-12-02: 单帧尺寸上限. TCP 是顺序的, 一个几 MB 的抓帧会把后面所有流堵住,
 # 超限的点云逐级降采样重编 (encode_within_budget); 仍超限的帧直接丢弃.
 MAX_FRAME_BYTES = int(os.environ.get("DEBUG_BRIDGE_MAX_FRAME_BYTES", "393216"))
+# 没有 HMI 客户端连接超过该时长后，释放 ROS 订阅与所有缓存（秒；<=0 关闭）
+IDLE_RELEASE_S = float(os.environ.get("DEBUG_BRIDGE_IDLE_RELEASE_S", "30"))
 
 ENV_HELLO = 1
 ENV_GRID = 2
@@ -655,6 +658,19 @@ class Cache(object):
             src = self.tf_static if is_static else self.tf_dynamic
             return list(src.values())
 
+    def clear(self):
+        """空闲释放：清空 TF/SLAM/日志/统计等内存缓存。"""
+        with self.lock:
+            self.tf_dynamic.clear()
+            self.tf_static.clear()
+            self.slam = None
+            self.logs.clear()
+            self.log_seq = 0
+            self.laser = None
+            self.paths = {"global_path": None, "local_path": None}
+            self.footprint = None
+            self.stats.clear()
+
 
 CACHE = Cache()
 STORE_LOCK = threading.Lock()
@@ -668,6 +684,8 @@ KEEP_CACHE = set()
 # 多客户端共享的编码缓存: (stream, recv, voxel, max) -> (frame, used_voxel, ts)
 ENCODE_CACHE_LOCK = threading.Lock()
 ENCODE_CACHE = {}
+# 最后一个客户端断开的时间；0 表示当前有客户端或已经释放过
+IDLE_SINCE = 0.0
 
 
 def set_cache_pin(topic, enabled):
@@ -719,6 +737,51 @@ def set_grid(g):
 def get_grid():
     with STORE_LOCK:
         return GRID["data"]
+
+
+def clear_all_caches():
+    """释放所有桥端缓存，避免长时间运行后大点云/历史数据占用内存。"""
+    CACHE.clear()
+    with STORE_LOCK:
+        TOPIC_DATA.clear()
+        CLOUDS.clear()
+        GRID["data"] = None
+    with ENCODE_CACHE_LOCK:
+        ENCODE_CACHE.clear()
+    with KEEP_CACHE_LOCK:
+        KEEP_CACHE.clear()
+
+
+def release_all_resources(duration=0.0):
+    """无客户端空闲超时：取消所有 ROS 订阅并清空缓存。"""
+    released = 0
+    src = globals().get("SOURCE")
+    if src is not None and hasattr(src, "release_all"):
+        try:
+            released = src.release_all() or 0
+        except Exception as e:
+            log("idle release subscriptions: %s" % e)
+    clear_all_caches()
+    gc.collect()
+    log("idle %.1fs: released %d subscriptions and all caches" % (duration, released))
+
+
+def maybe_release_idle(t0=None):
+    """在 publisher_loop 中调用；无客户端超过 IDLE_RELEASE_S 后释放资源。"""
+    global IDLE_SINCE
+    t = now() if t0 is None else t0
+    with CLIENTS_LOCK:
+        if CLIENTS:
+            IDLE_SINCE = 0.0
+            return False
+        if IDLE_RELEASE_S <= 0 or IDLE_SINCE <= 0:
+            return False
+        if t - IDLE_SINCE < IDLE_RELEASE_S:
+            return False
+        duration = t - IDLE_SINCE
+        IDLE_SINCE = 0.0
+        release_all_resources(duration)
+        return True
 
 
 # --------------------------------------------------------------------------- ROS
@@ -1250,6 +1313,28 @@ class RosSource(object):
             except Exception as e:
                 log("watchdog: %s" % e)
 
+    def release_all(self):
+        """空闲释放：取消当前所有 ROS 订阅（含内置 tf/status/logs 与 REQUEST 话题）。"""
+        with self.lock:
+            subs = list(self.subs.values())
+            self.subs.clear()
+            self.sub_specs.clear()
+            self.topic_types = {}
+            self.types_at = 0.0
+            pub = self.twist_pub
+            self.twist_pub = None
+        for sub in subs:
+            try:
+                sub.unregister()
+            except Exception:
+                pass
+        if pub is not None:
+            try:
+                pub.unregister()
+            except Exception:
+                pass
+        return len(subs)
+
     def release_topic(self, topic):
         """没有客户端再需要这个普通话题时，取消 ROS 订阅并丢掉缓存。
         否则点过一次 /global_map 就会永久占着 600 万点缓存 + 持续归一化。"""
@@ -1672,6 +1757,9 @@ class DemoSource(object):
     def ensure_topic(self, topic):
         pass
 
+    def release_all(self):
+        return 0
+
     def topic_data(self, topic):
         return get_topic_data(topic)
 
@@ -2019,9 +2107,11 @@ class BridgeWS(websocket.WebSocketHandler):
         return True
 
     def open(self):
+        global IDLE_SINCE
         self.client = Client(self)
         with CLIENTS_LOCK:
             CLIENTS.append(self.client)
+            IDLE_SINCE = 0.0
         self.client.send(encode_hello(hello_streams()))
         self.client.send(encode_status("bridge", True, "connected"))
         wake_publisher()
@@ -2266,6 +2356,7 @@ class BridgeWS(websocket.WebSocketHandler):
         client.send(encode_status(topic, True, "raw subscribed"))
 
     def on_close(self):
+        global IDLE_SINCE
         self.client.closed = True
         if self.client.twist_active:
             try:
@@ -2277,6 +2368,8 @@ class BridgeWS(websocket.WebSocketHandler):
         with CLIENTS_LOCK:
             if self.client in CLIENTS:
                 CLIENTS.remove(self.client)
+            if not CLIENTS:
+                IDLE_SINCE = now()
         for topic in streams:
             try:
                 SOURCE.release_topic(topic)
@@ -2288,6 +2381,7 @@ class BridgeWS(websocket.WebSocketHandler):
 def publisher_loop():
     while not STOP.is_set():
         t0 = now()
+        maybe_release_idle(t0)
         with CLIENTS_LOCK:
             clients = list(CLIENTS)
         for client in clients:
@@ -2353,6 +2447,13 @@ def publisher_loop():
         delay = 0.5
         with CLIENTS_LOCK:
             next_clients = list(CLIENTS)
+            idle_since = IDLE_SINCE
+        if not next_clients:
+            # 无客户端时降低唤醒频率；有 idle 计时则睡到释放时刻，新连接会 wake_publisher
+            if IDLE_RELEASE_S > 0 and idle_since > 0:
+                delay = max(0.05, idle_since + IDLE_RELEASE_S - tnow)
+            else:
+                delay = 5.0
         for c in next_clients:
             if c.closed:
                 continue
