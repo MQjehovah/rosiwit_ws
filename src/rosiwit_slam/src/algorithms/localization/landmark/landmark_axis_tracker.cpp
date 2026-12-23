@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <unordered_map>
 #include <vector>
 
@@ -96,7 +97,7 @@ AxisObservation LandmarkAxisTracker::observeSparse(
     axis.normalize();
     const Eigen::Vector3d perp(-axis.y(), axis.x(), 0.0);
 
-    // 1) 当前帧高强点 -> world, 按 XY 半径聚类 (同一反光贴多束/多点只算一个).
+    // 1) 当前帧高强点 -> world，按 XY 半径聚类（同一反光贴多束/多点只算一个簇）
     struct Cluster {
         double sx = 0.0, sy = 0.0, sz = 0.0;
         double ax = 0.0, ay = 0.0;   // anchor (首个点, 做网格索引)
@@ -149,209 +150,188 @@ AxisObservation LandmarkAxisTracker::observeSparse(
     }
     if (clusters.empty()) { out.reason = "few_points"; return out; }
 
-    // 2) 每个观测簇在 map landmark 里找 (横向 ±tol, 沿轴 ±assoc_r) 候选;
-    //    沿轴只在 max_offset_m 内找 (反光贴密贴时 3m 搜索窗会同时命中前后两个锚点,
-    //    把本来唯一可用的匹配误判成模糊).
-    const double assoc_lim =
-        std::max(0.05, std::min(m_cfg.max_offset_m, m_cfg.signature.search_radius_m));
-    const double search_r = std::max(0.1, assoc_lim);
-    const double lat_tol = std::max(0.05, m_cfg.match_lateral_tol_m);
-    const double inlier_m = std::max(0.02, m_cfg.match_inlier_m);
-    std::vector<double> deltas;
-    std::vector<std::vector<double>> all_cands;
-    all_cands.reserve(clusters.size());
-    int ambiguous = 0;
+    // 2) 观测簇的 (s, l) 坐标（沿弱轴 / 横向）
+    std::vector<double> cs, cl;
+    cs.reserve(clusters.size());
+    cl.reserve(clusters.size());
+    double min_s = std::numeric_limits<double>::max();
+    double max_s = -std::numeric_limits<double>::max();
+    double min_l = std::numeric_limits<double>::max();
+    double max_l = -std::numeric_limits<double>::max();
     for (const auto& c : clusters) {
         const double ox = c.sx / static_cast<double>(c.n);
         const double oy = c.sy / static_cast<double>(c.n);
-        const Eigen::Vector3d ow(ox, oy, c.sz / static_cast<double>(c.n));
-        const double so = ow.dot(axis);
-        const double lo = ow.dot(perp);
-        std::vector<double> cand;
-        for (const auto& mp : map_pts) {
-            if (!std::isfinite(mp.x) || !std::isfinite(mp.y)) continue;
-            const Eigen::Vector3d mw(mp.x, mp.y, mp.z);
-            const double lm = mw.dot(perp);
-            if (std::fabs(lm - lo) > lat_tol) continue;
-            const double sm = mw.dot(axis);
-            const double d = sm - so;
-            if (std::fabs(d) > search_r) continue;
-            cand.push_back(d);
-        }
-        if (cand.size() == 1) {
-            deltas.push_back(cand[0]);
-        } else if (cand.size() > 1) {
-            ++ambiguous;
-        }
-        all_cands.push_back(std::move(cand));
+        const double s = ox * axis.x() + oy * axis.y();
+        const double l = ox * perp.x() + oy * perp.y();
+        cs.push_back(s);
+        cl.push_back(l);
+        min_s = std::min(min_s, s); max_s = std::max(max_s, s);
+        min_l = std::min(min_l, l); max_l = std::max(max_l, l);
     }
-    out.second = static_cast<double>(ambiguous);
-    out.overlap = clusters.empty()
-                      ? 0.0
-                      : static_cast<double>(deltas.size()) /
-                            static_cast<double>(clusters.size());
 
-    // 3a) 唯一候选簇的偏移一致性 (原有逻辑): 找 inlier_m 邻域内票数最多的候选.
-    double uniq_off = 0.0;
-    int uniq_inliers = 0;
-    double uniq_spread = 0.0;
-    for (double d0 : deltas) {
+    const double search_range = std::max(0.1, m_cfg.signature.search_radius_m);
+    const double lat_tol = std::max(0.05, m_cfg.match_lateral_tol_m);
+    const double vote_tol = std::max(0.01, m_cfg.joint_vote_tol_m);
+    const double peak_sep =
+        std::max(std::max(0.02, m_cfg.match_inlier_m), 2.0 * vote_tol);
+    const double min_offset_gate = m_cfg.max_offset_m > 0.0 ? m_cfg.max_offset_m : 0.0;
+
+    // 3) map landmark -> (s, l)，按观测簇的包围盒预筛
+    struct MapSL { double s, l; };
+    std::vector<MapSL> mpts;
+    mpts.reserve(map_pts.size());
+    for (const auto& mp : map_pts) {
+        if (!std::isfinite(mp.x) || !std::isfinite(mp.y)) continue;
+        const double s = mp.x * axis.x() + mp.y * axis.y();
+        const double l = mp.x * perp.x() + mp.y * perp.y();
+        if (s < min_s - search_range - 1e-6 || s > max_s + search_range + 1e-6) continue;
+        if (l < min_l - lat_tol - 1e-6 || l > max_l + lat_tol + 1e-6) continue;
+        mpts.push_back({s, l});
+    }
+    if (mpts.empty()) { out.reason = "no_match"; return out; }
+
+    // 4) 每个观测簇在搜索窗内、横向容差内的候选沿轴偏移 (map_s - obs_s)
+    struct Cand { double d; int mi; };
+    std::vector<std::vector<Cand>> cands(clusters.size());
+    std::vector<double> all_d;
+    for (size_t i = 0; i < clusters.size(); ++i) {
+        for (size_t j = 0; j < mpts.size(); ++j) {
+            if (std::fabs(mpts[j].l - cl[i]) > lat_tol) continue;
+            const double d = mpts[j].s - cs[i];
+            if (std::fabs(d) > search_range) continue;
+            cands[i].push_back({d, static_cast<int>(j)});
+            all_d.push_back(d);
+        }
+        std::sort(cands[i].begin(), cands[i].end(),
+                  [](const Cand& a, const Cand& b) { return a.d < b.d; });
+    }
+    if (all_d.empty()) { out.reason = "no_match"; return out; }
+
+    // 5) 候选偏移聚类为假设（近距离假设合并，避免逐值重复评估）
+    std::vector<double> hyps;
+    {
+        std::sort(all_d.begin(), all_d.end());
+        const double htol = 0.25 * vote_tol;
+        size_t i = 0;
+        while (i < all_d.size()) {
+            size_t j = i + 1;
+            double sum = all_d[i];
+            int cnt = 1;
+            while (j < all_d.size() && all_d[j] - all_d[j - 1] <= htol) {
+                sum += all_d[j];
+                ++j;
+                ++cnt;
+            }
+            hyps.push_back(sum / static_cast<double>(cnt));
+            i = j;
+        }
+    }
+
+    // 6) 联合投票：每个观测簇在 vote_tol 内投给最近的候选偏移；map landmark 一对一。
+    struct Vote { int votes = 0; double h = 0.0; double offset = 0.0; double spread = 0.0; };
+    auto eval = [&](double h) -> Vote {
+        struct Pick { double ad; double d; int mi; };
+        std::vector<Pick> picks;
+        picks.reserve(clusters.size());
+        for (size_t i = 0; i < cands.size(); ++i) {
+            if (cands[i].empty()) continue;
+            auto it = std::lower_bound(
+                cands[i].begin(), cands[i].end(), h,
+                [](const Cand& c, double v) { return c.d < v; });
+            const Cand* best_c = nullptr;
+            double best_ad = std::numeric_limits<double>::max();
+            if (it != cands[i].end()) {
+                best_c = &(*it);
+                best_ad = std::fabs(it->d - h);
+            }
+            if (it != cands[i].begin()) {
+                const auto prev = it - 1;
+                const double ad = std::fabs(prev->d - h);
+                if (ad < best_ad) { best_ad = ad; best_c = &(*prev); }
+            }
+            if (best_c && best_ad <= vote_tol) {
+                picks.push_back({best_ad, best_c->d, best_c->mi});
+            }
+        }
+        std::sort(picks.begin(), picks.end(), [](const Pick& a, const Pick& b) {
+            if (std::fabs(a.ad - b.ad) > 1e-12) return a.ad < b.ad;
+            return a.d < b.d;
+        });
+        std::vector<char> used_map(mpts.size(), 0);
         double sum = 0.0;
+        double sum2 = 0.0;
         int cnt = 0;
-        for (double d : deltas) {
-            if (std::fabs(d - d0) <= inlier_m) { sum += d; ++cnt; }
+        for (const auto& p : picks) {
+            if (used_map[static_cast<size_t>(p.mi)]) continue;
+            used_map[static_cast<size_t>(p.mi)] = 1;
+            sum += p.d;
+            sum2 += p.d * p.d;
+            ++cnt;
         }
-        if (cnt < uniq_inliers) continue;
-        const double mean = sum / static_cast<double>(cnt);
-        double sq = 0.0;
-        for (double d : deltas) {
-            if (std::fabs(d - d0) <= inlier_m) {
-                const double e = d - mean;
-                sq += e * e;
-            }
+        Vote v;
+        v.votes = cnt;
+        v.h = h;
+        if (cnt > 0) {
+            const double mean = sum / static_cast<double>(cnt);
+            const double var = std::max(0.0, sum2 / static_cast<double>(cnt) - mean * mean);
+            v.offset = mean;
+            v.spread = std::sqrt(var);
         }
-        const double spread = std::sqrt(sq / static_cast<double>(cnt));
-        if (cnt > uniq_inliers || (cnt == uniq_inliers && spread < uniq_spread)) {
-            uniq_inliers = cnt;
-            uniq_off = mean;
-            uniq_spread = spread;
+        return v;
+    };
+
+    Vote best;
+    for (double h : hyps) {
+        const Vote v = eval(h);
+        if (v.votes > best.votes ||
+            (v.votes == best.votes && v.votes > 0 && v.spread < best.spread - 1e-12)) {
+            best = v;
         }
     }
+    if (best.votes <= 0) { out.reason = "no_match"; return out; }
+    // 用后验均值再评估一次，吸收簇内残余抖动
+    {
+        const Vote refined = eval(best.offset);
+        if (refined.votes >= best.votes) best = refined;
+    }
+
+    // 7) 次高峰：与主峰中心分离超过 peak_sep 的其他假设中的最高票数
+    int second = 0;
+    for (double h : hyps) {
+        if (std::fabs(h - best.h) <= peak_sep ||
+            std::fabs(h - best.offset) <= peak_sep) {
+            continue;
+        }
+        const Vote v = eval(h);
+        if (v.votes > second) second = v.votes;
+    }
+
+    out.score = static_cast<double>(best.votes);
+    out.second = static_cast<double>(second);
+    out.overlap = static_cast<double>(best.votes) /
+                  static_cast<double>(std::max<size_t>(1, clusters.size()));
+
     const int need = std::max(1, m_cfg.min_match_landmarks);
-    out.score = static_cast<double>(uniq_inliers);
-    // 竞争偏移也达到 need 票: 说明存在同等可信的另一个沿轴解, 不能任选一个接受.
-    bool competing_tie = false;
-    if (uniq_inliers >= need && std::fabs(uniq_off) <= m_cfg.max_offset_m &&
-        std::fabs(uniq_off) <= search_r) {
-        int competing_inliers = 0;
-        for (double d0 : deltas) {
-            if (std::fabs(d0 - uniq_off) <= 2.0 * inlier_m) continue;
-            int cnt = 0;
-            for (double d : deltas)
-                if (std::fabs(d - d0) <= inlier_m) ++cnt;
-            competing_inliers = std::max(competing_inliers, cnt);
-        }
-        if (competing_inliers >= need) {
-            competing_tie = true;
-        } else {
-            const double base = uniq_inliers >= 2
-                                    ? 0.10 / std::sqrt(static_cast<double>(uniq_inliers))
-                                    : 0.25;
-            const double amb_penalty = 1.0 + 0.35 * std::max(0, ambiguous);
-            const double sigma = std::max(
-                0.05, (base + uniq_spread) * amb_penalty * std::max(0.1, m_cfg.sigma_scale));
-            out.valid = true;
-            out.axis = axis;
-            out.offset = uniq_off;
-            out.sigma = std::min(0.8, sigma);
-            out.reason = "ok";
-            return out;
-        }
-    }
-
-    // 3b) 密集反光贴: 每个簇可能同时命中多个 map 锚点; 用联合投票匹配多簇的相对位置
-    //     模式 (每个簇对候选偏移投票, 取票数最多且领先次峰足够多的偏移).
-    if (clusters.size() >= 2) {
-        std::vector<double> hyps;
-        for (const auto& cand : all_cands) {
-            hyps.insert(hyps.end(), cand.begin(), cand.end());
-        }
-        std::sort(hyps.begin(), hyps.end());
-        hyps.erase(std::unique(hyps.begin(), hyps.end()), hyps.end());
-        const double vote_tol = std::max(0.01, m_cfg.joint_vote_tol_m);
-        if (!hyps.empty()) {
-            const int jmin = std::max(2, m_cfg.joint_min_votes);
-            int best_votes = 0;
-            double best_h = 0.0;
-            std::vector<double> best_chosen;
-            for (double h : hyps) {
-                int votes = 0;
-                std::vector<double> chosen;
-                for (const auto& cand : all_cands) {
-                    if (cand.empty()) continue;
-                    double near = cand[0];
-                    double best_abs = std::fabs(cand[0] - h);
-                    for (size_t k = 1; k < cand.size(); ++k) {
-                        const double a = std::fabs(cand[k] - h);
-                        if (a < best_abs) { best_abs = a; near = cand[k]; }
-                    }
-                    if (best_abs <= vote_tol) {
-                        ++votes;
-                        chosen.push_back(near);
-                    }
-                }
-                if (votes > best_votes) {
-                    best_votes = votes;
-                    best_h = h;
-                    best_chosen = std::move(chosen);
-                }
-            }
-            int second_votes = 0;
-            for (double h : hyps) {
-                if (std::fabs(h - best_h) <= 2.0 * vote_tol) continue;
-                int votes = 0;
-                for (const auto& cand : all_cands) {
-                    if (cand.empty()) continue;
-                    double best_abs = std::fabs(cand[0] - h);
-                    for (size_t k = 1; k < cand.size(); ++k) {
-                        best_abs = std::min(best_abs, std::fabs(cand[k] - h));
-                    }
-                    if (best_abs <= vote_tol) ++votes;
-                }
-                second_votes = std::max(second_votes, votes);
-            }
-            if (second_votes >= need && best_votes >= need) {
-                competing_tie = true;   // 另一个偏移同样达到最少票数
-            }
-            if (!competing_tie && best_votes >= jmin &&
-                best_votes - second_votes >= m_cfg.joint_min_margin) {
-                double sum = 0.0;
-                for (double d : best_chosen) sum += d;
-                const double off = best_chosen.empty()
-                                       ? 0.0
-                                       : sum / static_cast<double>(best_chosen.size());
-                double sq = 0.0;
-                for (double d : best_chosen) {
-                    const double e = d - off;
-                    sq += e * e;
-                }
-                const double spread =
-                    best_chosen.empty()
-                        ? 0.0
-                        : std::sqrt(sq / static_cast<double>(best_chosen.size()));
-                if (std::fabs(off) <= m_cfg.max_offset_m &&
-                    std::fabs(off) <= search_r) {
-                    const double base =
-                        0.10 / std::sqrt(static_cast<double>(best_votes));
-                    const double amb_penalty = 1.0 + 0.35 * std::max(0, second_votes);
-                    const double sigma = std::max(
-                        0.05,
-                        (base + spread) * amb_penalty * std::max(0.1, m_cfg.sigma_scale));
-                    out.valid = true;
-                    out.axis = axis;
-                    out.offset = off;
-                    out.sigma = std::min(0.8, sigma);
-                    out.score = static_cast<double>(best_votes);
-                    out.second = static_cast<double>(second_votes);
-                    out.overlap =
-                        static_cast<double>(best_votes) /
-                        static_cast<double>(std::max<size_t>(1, clusters.size()));
-                    out.reason = "ok";
-                    return out;
-                }
-            }
-        }
-    }
-
-    if (competing_tie || ambiguous > 0) {
+    if (best.votes < need) { out.reason = "few_matches"; return out; }
+    const int margin = std::max(0, m_cfg.joint_min_margin);
+    if (second >= best.votes || (best.votes - second) < margin) {
         out.reason = "no_unique_match";
         return out;
     }
-    if (uniq_inliers > 0) {
-        out.reason = "few_matches";
+    if (min_offset_gate > 0.0 && std::fabs(best.offset) > min_offset_gate) {
+        out.reason = "offset";
         return out;
     }
-    out.reason = "no_match";
+    const double base =
+        best.votes >= 2 ? 0.10 / std::sqrt(static_cast<double>(best.votes)) : 0.25;
+    const double amb_pen = 1.0 + 0.35 * std::max(0, second);
+    const double sigma = std::max(
+        0.05, (base + best.spread) * amb_pen * std::max(0.1, m_cfg.sigma_scale));
+    out.valid = true;
+    out.axis = axis;
+    out.offset = best.offset;
+    out.sigma = std::min(0.8, sigma);
+    out.reason = "ok";
     return out;
 }
 

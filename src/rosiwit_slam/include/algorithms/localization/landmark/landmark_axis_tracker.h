@@ -17,7 +17,7 @@ struct LandmarkAxisConfig {
     bool   shadow = true;            // 只统计不应用
     double gain = 0.35;              // 每帧只走观测误差的一部分 (连续跟踪)
     double max_step_m = 0.15;        // 单帧沿轴修正上限 (m)
-    double max_offset_m = 2.5;       // 观测偏移超过此值不采用 (那是重定位的活)
+    double max_offset_m = 2.5;       // 最终安全门: 观测偏移超过此值不采用 (不限制关联搜索窗)
     double sigma_scale = 1.0;        // 不确定度缩放 (>1 更保守)
     int    min_input_points = 5;     // 输入点下限 (强度 landmark 点数少: 3D/2D 高强回波)
     int    min_sig_points = 5;       // 窗口内有效点下限
@@ -27,32 +27,43 @@ struct LandmarkAxisConfig {
     bool   use_scan2d = true;               // ROS1 透传的 2D /scan 高强回波
     double scan2d_intensity_min = 200.0;    // 2D 反光贴阈值 (现场饱和 1000, 普通面 ~150)
     bool   use_scan3d = true;               // 3D 扫描高强回波
-    double scan3d_intensity_min = 150.0;    // 3D 高强阈值 (普通面 p99.5~106, 反光贴 253/254)
+    double scan3d_intensity_min = 200.0;    // 3D 高强阈值 (普通面 <=135, 150~163 非反光贴, 反光贴 254)
     double learn_min_fitness = 0.70;        // 只在这以上且 accepted 时把高强点写入 landmark map
     double learn_voxel_m = 0.35;            // 2D 反光贴聚类合并半径 (同一贴多帧/多束)
     int    learn_min_hits = 3;              // 至少被独立帧观测多少次才算确认 landmark
     double learn_conflict_m = 0.30;         // 现有地图观测与位姿冲突超过此值时不继续学习
+    double learn_max_axis_sigma_m = 0.35;   // 纵轴位姿不确定度超过此值时不把观测写入地图（防把漂移烙进地图）
     int    max_landmark_points = 20000;
     int    min_landmark_points = 8;         // landmark map 至少这么多点才开始匹配
     // 时序一致性: 连续 confirm_frames 帧观测偏移一致才应用, 防止单帧歧义导致来回跳.
     int    confirm_frames = 2;
     double confirm_timeout_s = 0.8;
     double confirm_consistency_m = 0.25;
-    // 稀疏 landmark 沿弱轴关联 (2026-12-21): 1D 占用直方图在自学习稀疏反光贴上
-    // 会因“单帧只看见车旁一小段 ±0.5m、地图覆盖整段走廊”而 ZNCC 退化 -> 改为
-    // 对每个当前 landmark 簇在地图上做 (沿轴 ±search_radius, 横向 ±lateral_tol)
-    // 最近邻关联, 取唯一候选的沿轴偏移, 多簇一致时用中位数稳健估计。
-    int    min_match_landmarks = 2;         // 至少多少簇唯一匹配一致才输出 (1=冒风险保连续)
+    // 稀疏 landmark 沿弱轴联合配准: 在 ±search_radius_m 的搜索窗内, 每个当前
+    // landmark 簇对横向容差内的候选沿轴偏移投票 (map landmark 一对一), 取票数最多
+    // 且领先次峰 >= joint_min_margin 的偏移作为沿轴观测.
+    int    min_match_landmarks = 2;         // 接受偏移所需的最少一致簇数
     double match_lateral_tol_m = 0.5;       // 垂直于弱轴的横向容差 (同一面墙/位置)
     double match_cluster_m = 0.25;          // 当前帧 landmark 点聚类半径 (m)
-    double match_inlier_m = 0.30;           // 多簇偏移一致容差 (m)
-    // 密集反光贴 (同一面墙连续多个锚点, 单簇多候选) 联合投票: 每个簇对候选偏移投票,
-    // 取票数最多且领先次峰 >= joint_min_margin 的偏移作为沿轴观测。
+    double match_inlier_m = 0.30;           // 主峰/次峰分离判据 (m)
+    // 联合投票: 每个簇对候选偏移投票, 取票数最多且领先次峰 >= joint_min_margin 的偏移.
     double joint_vote_tol_m = 0.10;         // 投票容差 (m)
-    int    joint_min_votes = 2;             // 联合投票最少簇数
-    int    joint_min_margin = 1;            // 最高票 - 次高票 (与主峰 > 2*vote_tol)
+    int    joint_min_margin = 1;            // 最高票 - 次高票 (主峰与次峰分离 > match_inlier_m)
     LongitudinalSignatureConfig signature;
 };
+
+/// 学习位姿的纵向置信门:
+/// - 非弱轴走廊（3D 几何可观测）直接可信;
+/// - 走廊弱轴下需要独立纵向锚: 2D 绝对弱轴已注入 / landmark 时序匹配已确认 /
+///   当前匹配器给出的弱轴位置 sigma 足够小.
+inline bool landmarkLearningPoseConfident(bool weak_corridor, bool abs_anchor,
+                                          bool landmark_anchor, double axis_sigma_m,
+                                          double max_axis_sigma_m) {
+    if (!weak_corridor) return true;
+    if (abs_anchor || landmark_anchor) return true;
+    return axis_sigma_m >= 0.0 && max_axis_sigma_m > 0.0 &&
+           axis_sigma_m <= max_axis_sigma_m;
+}
 
 struct AxisObservation {
     bool   valid = false;

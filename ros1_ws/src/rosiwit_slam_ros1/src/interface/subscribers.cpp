@@ -116,6 +116,11 @@ void Ros1SlamInterface::laserScanCB(const sensor_msgs::LaserScan::ConstPtr& msg)
                                         tf_l.transform.translation.z);
             std::vector<rosiwit_slam::IntensityLandmarkPoint> pts;
             const float th = static_cast<float>(corridor_landmark_scan2d_intensity_min_);
+            const double base_stamp = msg->header.stamp.toSec();
+            const double tinc =
+                (std::isfinite(msg->time_increment) && msg->time_increment > 0.0f)
+                    ? static_cast<double>(msg->time_increment)
+                    : 0.0;
             for (size_t i = 0; i < msg->ranges.size(); ++i) {
                 const float r = msg->ranges[i];
                 const float it = msg->intensities[i];
@@ -129,10 +134,11 @@ void Ros1SlamInterface::laserScanCB(const sensor_msgs::LaserScan::ConstPtr& msg)
                 up.y = static_cast<float>(p.y());
                 up.z = static_cast<float>(p.z());
                 up.intensity = it;
+                up.stamp = base_stamp + static_cast<double>(i) * tinc;
                 pts.push_back(up);
             }
             if (!pts.empty()) {
-                engine_.onIntensityLandmarks(pts, msg->header.stamp.toSec());
+                engine_.onIntensityLandmarks(pts, base_stamp);
             }
         }
     }

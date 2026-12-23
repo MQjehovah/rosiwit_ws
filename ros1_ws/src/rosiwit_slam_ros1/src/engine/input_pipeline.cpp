@@ -173,6 +173,17 @@ void SlamAlgorithm::processImuLocked(const sensor_msgs::Imu::ConstPtr& msg) {
 }
 
 // 调用方 (frontendLoop) 已持 core_mu_
+void SlamAlgorithm::flushIntensityLandmarksLocked() {
+    if (!algo_) return;
+    std::deque<IntLmScan> q;
+    {
+        std::lock_guard<std::mutex> lk(lm2d_mu_);
+        q.swap(lm2d_q_);
+    }
+    for (const auto& s : q) algo_->onIntensityLandmarks(s.pts, s.stamp);
+}
+
+// 调用方 (frontendLoop) 已持 core_mu_
 void SlamAlgorithm::processLidarLocked(const sensor_msgs::PointCloud2::ConstPtr& msg) {
     if (!algo_) return;
 
@@ -192,6 +203,7 @@ void SlamAlgorithm::processLidarLocked(const sensor_msgs::PointCloud2::ConstPtr&
     f.start_time = getSec(msg->header.stamp);
     f.end_time = f.start_time + cfg_.scan_period_ms / 1000.0;
     if (input_seen_hook_) input_seen_hook_(true);
+    flushIntensityLandmarksLocked();
     algo_->onLidar(f);
 }
 

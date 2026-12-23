@@ -732,6 +732,8 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
                 getv<int>(lm, "learn_min_hits", m_landmark_cfg.learn_min_hits);
             m_landmark_cfg.learn_conflict_m =
                 getv<double>(lm, "learn_conflict_m", m_landmark_cfg.learn_conflict_m);
+            m_landmark_cfg.learn_max_axis_sigma_m =
+                getv<double>(lm, "learn_max_axis_sigma_m", m_landmark_cfg.learn_max_axis_sigma_m);
             m_landmark_cfg.max_landmark_points =
                 getv<int>(lm, "max_landmark_points", m_landmark_cfg.max_landmark_points);
             m_landmark_cfg.min_landmark_points =
@@ -752,8 +754,6 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
                 getv<double>(lm, "match_inlier_m", m_landmark_cfg.match_inlier_m);
             m_landmark_cfg.joint_vote_tol_m =
                 getv<double>(lm, "joint_vote_tol_m", m_landmark_cfg.joint_vote_tol_m);
-            m_landmark_cfg.joint_min_votes =
-                getv<int>(lm, "joint_min_votes", m_landmark_cfg.joint_min_votes);
             m_landmark_cfg.joint_min_margin =
                 getv<int>(lm, "joint_min_margin", m_landmark_cfg.joint_min_margin);
         }
@@ -3658,8 +3658,7 @@ void LocalizationPipeline::resetIntensityLandmarks() {
     if (m_intensity_landmarks) m_intensity_landmarks->clear();
     m_landmark_consistency.reset();
     std::lock_guard<std::mutex> lk(m_ext_landmark_mu);
-    m_ext_landmark_pts.clear();
-    m_ext_landmark_stamp = -1.0;
+    m_ext_landmark_scans.clear();
 }
 
 void LocalizationPipeline::adoptPoseRelock(const PoseStamped& pose, const char* tag) {
@@ -5723,6 +5722,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     //         只取唯一候选/多簇一致偏移 -> 沿弱轴 AxisObservation; shadow 只记日志。
     AxisObservation landmark_obs;
     bool have_landmark = false;
+    std::vector<IntensityLandmarkPoint> landmark_learn_pts;
+    bool landmark_learn_allowed = false;
     if (m_landmark_tracker) {
         std::vector<IntensityLandmarkPoint> body_pts;
         const float ith3 = static_cast<float>(m_landmark_cfg.scan3d_intensity_min);
@@ -5737,21 +5738,69 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 body_pts.push_back(lp);
             }
         }
+        // 2D 高强点: 取最近一帧不晚于 3D 帧末的扫描; 每条光束按自己的测量时间戳
+        // (header.stamp + i*time_increment) 找对应时刻位姿, 先投到 map 系再换到本帧
+        // 帧末体坐标系, 与去畸变后的 3D 点在同一时间基准下聚类/匹配/学习.
+        std::vector<IntensityLandmarkPoint> scan2d_pts;
+        double scan2d_stamp = -1.0;
         {
             std::lock_guard<std::mutex> lk(m_ext_landmark_mu);
-            if (m_landmark_cfg.use_scan2d && !m_ext_landmark_pts.empty() &&
-                m_ext_landmark_stamp > 0.0 &&
-                std::fabs(f.end_time - m_ext_landmark_stamp) <= 0.35) {
-                const float ith2 = static_cast<float>(m_landmark_cfg.scan2d_intensity_min);
-                for (const auto& p : m_ext_landmark_pts) {
-                    if (std::isfinite(p.intensity) && p.intensity >= ith2) {
-                        body_pts.push_back(p);
-                    }
+            for (auto it = m_ext_landmark_scans.begin(); it != m_ext_landmark_scans.end();) {
+                if (it->stamp < f.end_time - 0.35) {
+                    it = m_ext_landmark_scans.erase(it);
+                } else {
+                    ++it;
                 }
             }
-            // 每帧消费一次, 避免同一帧 2D 激光被后续 3D 帧重复投影到不同位姿上.
-            m_ext_landmark_pts.clear();
-            m_ext_landmark_stamp = -1.0;
+            int best_idx = -1;
+            double best_stamp = -1.0;
+            for (size_t i = 0; i < m_ext_landmark_scans.size(); ++i) {
+                const auto& s = m_ext_landmark_scans[i];
+                if (s.stamp > f.end_time + 1e-6) continue;   // 未来帧留给下一帧
+                if (best_stamp < 0.0 || s.stamp > best_stamp) {
+                    best_stamp = s.stamp;
+                    best_idx = static_cast<int>(i);
+                }
+            }
+            if (best_idx >= 0) {
+                scan2d_stamp = m_ext_landmark_scans[static_cast<size_t>(best_idx)].stamp;
+                scan2d_pts = m_ext_landmark_scans[static_cast<size_t>(best_idx)].pts;
+                m_ext_landmark_scans.erase(
+                    m_ext_landmark_scans.begin(),
+                    m_ext_landmark_scans.begin() + best_idx + 1);
+            }
+        }
+        if (m_landmark_cfg.use_scan2d && !scan2d_pts.empty() && scan2d_stamp > 0.0) {
+            const float ith2 = static_cast<float>(m_landmark_cfg.scan2d_intensity_min);
+            for (const auto& p : scan2d_pts) {
+                if (!std::isfinite(p.intensity) || p.intensity < ith2) continue;
+                double tp = (p.stamp > 1e-6) ? p.stamp : scan2d_stamp;
+                if (!std::isfinite(tp)) tp = scan2d_stamp;
+                if (tp > out_pose.time) tp = out_pose.time;
+                PoseStamped pose_tp = out_pose;
+                bool have_tp_pose = false;
+                if (m_fusion && m_fusion->name() != "direct") {
+                    std::lock_guard<std::mutex> fk(m_fusion_mu);
+                    const PoseStamped pp = m_fusion->predict(tp);
+                    if (pp.time > 0.0 && pp.trans.allFinite() && pp.rot.allFinite()) {
+                        pose_tp = pp;
+                        have_tp_pose = true;
+                    }
+                }
+                if (!have_tp_pose && m_prior) {
+                    std::lock_guard<std::mutex> prior_lk(m_prior_mu);
+                    const PoseStamped pp = m_prior->predict(tp);
+                    if (pp.trans.allFinite() && pp.rot.allFinite()) {
+                        pose_tp = pp;
+                        have_tp_pose = true;
+                    }
+                }
+                IntensityLandmarkPoint q = p;
+                if (have_tp_pose) {
+                    q = reprojectLandmarkPoint(p, pose_tp, out_pose);
+                }
+                body_pts.push_back(q);
+            }
         }
         Eigen::Vector3d axis(res.trans_weak_dir.x(), res.trans_weak_dir.y(), 0.0);
         const bool weak_mode = (m_corridor.state() != CorridorState::Normal);
@@ -5842,10 +5891,25 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         }
         // 先匹配后学习: 只用既有 map 做观测, 再把当前高强点并入 map.
         // 可靠性门: 判丢/不一致帧不学; 与已有地图明显冲突不学; 已经在歧义中的区域不继续加稠.
+        // 纵向位姿置信门: 走廊弱轴无法由 3D 观测约束时，只有 2D 绝对弱轴/landmark 锚定
+        // 或匹配器给出小纵向 sigma 才允许学习，避免把当前漂移烙进 landmark 地图.
+        const int lm_min_hits = std::max(1, m_landmark_cfg.learn_min_hits);
+        const size_t lm_confirmed =
+            m_intensity_landmarks ? m_intensity_landmarks->confirmedCount(lm_min_hits) : 0;
+        // 地图还没有足够 landmark 时处于 bootstrap 阶段: 没有可匹配锚点, 必须允许从
+        // 当前定位置信帧开始建图; 地图成型后再用纵向置信门防止把弱轴漂移烙进地图.
+        const bool lm_bootstrap =
+            lm_confirmed < static_cast<size_t>(std::max(1, m_landmark_cfg.min_landmark_points));
+        const bool pose_along_confident =
+            lm_bootstrap ||
+            landmarkLearningPoseConfident(weak_mode, m_abs_strong, have_landmark,
+                                          res.trans_sigma_axis,
+                                          m_landmark_cfg.learn_max_axis_sigma_m);
         bool allow_learn = m_intensity_landmarks && m_status == LOCALIZED && accepted &&
                            res.fitness >= m_landmark_cfg.learn_min_fitness &&
                            !body_pts.empty() && m_inconsistent_streak == 0 &&
                            m_unhealthy_streak == 0 &&
+                           pose_along_confident &&
                            !(m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
                              m_corridor_belief.active());
         if (allow_learn && landmark_obs_attempted) {
@@ -5857,7 +5921,11 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 if (r == "no_unique_match" || r == "few_matches") allow_learn = false;
             }
         }
-        if (allow_learn) m_intensity_landmarks->addBodyScan(body_pts, out_pose);
+        if (allow_learn) {
+            // 延迟到融合/位姿修正完成后再用最终位姿写入地图.
+            landmark_learn_pts = body_pts;
+            landmark_learn_allowed = true;
+        }
     }
     if (accepted) {
         const bool belief_active_fusion =
@@ -6062,6 +6130,11 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             std::lock_guard<std::mutex> prior_lk(m_prior_mu);
             if (m_prior) m_prior->onAnchor(out_pose);
         }
+    }
+    // 学习用最终融合/锚定后的位姿写入 map（不再用融合前原始匹配位姿），
+    // 避免弱轴方向上的漂移被烘进自学习 landmark 地图.
+    if (landmark_learn_allowed && m_intensity_landmarks && !landmark_learn_pts.empty()) {
+        m_intensity_landmarks->addBodyScan(landmark_learn_pts, out_pose);
     }
     m_frame_perf->mark(1);     // post 子阶段: 子图探测 / 位姿融合 / 先验更新 之后
     // ground_plane 作用在**最终输出**位姿上 (融合/绝对观测之后), 保证发布出去的就是
@@ -7306,9 +7379,13 @@ std::string LocalizationPipeline::poseFusionDiagnostics() const {
 void LocalizationPipeline::onIntensityLandmarks(
         const std::vector<IntensityLandmarkPoint>& pts, double stamp) {
     if (!m_landmark_cfg.enabled) return;
+    if (pts.empty() || !std::isfinite(stamp)) return;
     std::lock_guard<std::mutex> lk(m_ext_landmark_mu);
-    m_ext_landmark_pts = pts;
-    m_ext_landmark_stamp = stamp;
+    ExtIntensityScan scan;
+    scan.stamp = stamp;
+    scan.pts = pts;
+    m_ext_landmark_scans.push_back(std::move(scan));
+    while (m_ext_landmark_scans.size() > 16) m_ext_landmark_scans.pop_front();
 }
 
 void LocalizationPipeline::onAbsolute(const PoseStamped& pose,

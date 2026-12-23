@@ -219,22 +219,71 @@ TEST(IntensityLandmark, SparseTrackerRejectsAmbiguousAndOutOfRange) {
     body = {{1.0f, 0.8f, 0.0f, 1000.0f}};
     obs = tracker.observeSparse(body, pose, map1, Eigen::Vector3d::UnitX());
     EXPECT_FALSE(obs.valid);
-    EXPECT_STREQ("no_match", obs.reason);
+    EXPECT_STREQ("offset", obs.reason);
 }
 
-TEST(IntensityLandmark, SparseTrackerIgnoresFarCandidatesOutsideMaxOffset) {
-    // 密集反光贴走廊: 3m 搜索窗内还有 2.5m 外的下一个锚点, 但超出 max_offset_m=0.8,
-    // 不能把它算成候选造成“模糊”, 近处唯一候选应正常给出沿轴偏移.
-    LandmarkAxisTracker tracker(sparseCfg());
+TEST(IntensityLandmark, SparseTrackerWideSearchRejectsSingleClusterAmbiguity) {
+    // 关联搜索窗由 search_radius_m 决定: 窗内两个候选对单簇是同等可信的假设, 必须拒绝.
+    LandmarkAxisConfig cfg = sparseCfg();
+    cfg.max_offset_m = 3.0;
+    cfg.signature.search_radius_m = 3.0;
+    LandmarkAxisTracker tracker(cfg);
     std::vector<IntensityLandmarkPoint> map = {
         {0.2f, 0.8f, 0.0f, 1000.0f}, {2.5f, 0.8f, 0.0f, 1000.0f},
     };
     std::vector<IntensityLandmarkPoint> body = {{0.0f, 0.8f, 0.0f, 1000.0f}};
-    const AxisObservation obs = tracker.observeSparse(
+    AxisObservation obs = tracker.observeSparse(
         body, identityPose(), map, Eigen::Vector3d::UnitX());
+    EXPECT_FALSE(obs.valid);
+    EXPECT_STREQ("no_unique_match", obs.reason);
+
+    // 窗外候选 (3.5m > search_radius 3.0m) 不参与关联, 近处唯一候选恢复.
+    map = {{0.2f, 0.8f, 0.0f, 1000.0f}, {3.5f, 0.8f, 0.0f, 1000.0f}};
+    obs = tracker.observeSparse(body, identityPose(), map, Eigen::Vector3d::UnitX());
     ASSERT_TRUE(obs.valid) << obs.reason;
     EXPECT_NEAR(obs.offset, 0.2, 0.05);
     EXPECT_NEAR(obs.score, 1.0, 1e-6);
+}
+
+TEST(IntensityLandmark, SparseTrackerRecoversDriftBeyondOldCap) {
+    // 多簇联合配准应能恢复 >0.8m 的沿轴漂移, 不再被 max_offset_m 限制搜索窗.
+    LandmarkAxisConfig cfg = sparseCfg();
+    cfg.max_offset_m = 3.0;
+    cfg.signature.search_radius_m = 3.0;
+    cfg.min_match_landmarks = 2;
+    LandmarkAxisTracker tracker(cfg);
+    std::vector<IntensityLandmarkPoint> map = {
+        {-8.0f, 0.8f, 0.0f, 1000.0f}, {-4.0f, -0.8f, 0.0f, 1000.0f},
+        {0.0f, 0.8f, 0.0f, 1000.0f},  {4.0f, -0.8f, 0.0f, 1000.0f},
+        {8.0f, 0.8f, 0.0f, 1000.0f},
+    };
+    std::vector<IntensityLandmarkPoint> body = map;
+    for (auto& p : body) p.x -= 2.0f;
+    const AxisObservation obs = tracker.observeSparse(
+        body, identityPose(), map, Eigen::Vector3d::UnitX());
+    ASSERT_TRUE(obs.valid) << obs.reason;
+    EXPECT_NEAR(obs.offset, 2.0, 0.05);
+    EXPECT_GE(obs.score, 2.0);
+}
+
+TEST(IntensityLandmark, SparseTrackerSearchWindowIndependentOfMaxOffset) {
+    // max_offset_m 只做最终安全门: 应能在 3m 搜索窗内找到 2m 偏移, 但被 0.8m 安全门拒绝,
+    // 原因必须是 offset (找到了但超限), 而不是 no_match (没找到).
+    LandmarkAxisConfig cfg = sparseCfg();
+    cfg.max_offset_m = 0.8;
+    cfg.signature.search_radius_m = 3.0;
+    cfg.min_match_landmarks = 2;
+    LandmarkAxisTracker tracker(cfg);
+    std::vector<IntensityLandmarkPoint> map = {
+        {-6.0f, 0.8f, 0.0f, 1000.0f}, {0.0f, -0.8f, 0.0f, 1000.0f},
+        {6.0f, 0.8f, 0.0f, 1000.0f},
+    };
+    std::vector<IntensityLandmarkPoint> body = map;
+    for (auto& p : body) p.x -= 2.0f;
+    const AxisObservation obs = tracker.observeSparse(
+        body, identityPose(), map, Eigen::Vector3d::UnitX());
+    EXPECT_FALSE(obs.valid);
+    EXPECT_STREQ("offset", obs.reason);
 }
 
 TEST(IntensityLandmark, SparseTrackerJointVotesDenseReflectors) {
@@ -243,7 +292,6 @@ TEST(IntensityLandmark, SparseTrackerJointVotesDenseReflectors) {
     LandmarkAxisConfig cfg = sparseCfg();
     cfg.min_match_landmarks = 2;
     cfg.joint_vote_tol_m = 0.10;
-    cfg.joint_min_votes = 2;
     cfg.joint_min_margin = 1;
     LandmarkAxisTracker tracker(cfg);
     std::vector<IntensityLandmarkPoint> map = {
@@ -303,4 +351,56 @@ TEST(IntensityLandmark, SparseTrackerNeedsConsistentInliers) {
     obs = tracker.observeSparse(two, identityPose(), map, Eigen::Vector3d::UnitX());
     ASSERT_TRUE(obs.valid) << obs.reason;
     EXPECT_NEAR(obs.offset, 0.3, 0.05);
+}
+
+TEST(IntensityLandmarkMap, AddWorldScanClustersPerFrameAndDedupsAcrossFrames) {
+    IntensityLandmarkMap m(0.30, 100);
+    std::vector<IntensityLandmarkPoint> scan = {
+        {1.00f, 2.00f, 0.5f, 1000.0f}, {1.08f, 2.02f, 0.5f, 1000.0f},
+        {1.04f, 1.98f, 0.5f, 1000.0f}, {9.00f, 2.00f, 0.5f, 254.0f},
+    };
+    EXPECT_EQ(2u, m.addWorldScan(scan)) << "同一帧同一反光贴多个点只算一个 landmark";
+    EXPECT_EQ(2u, m.size());
+    EXPECT_EQ(0u, m.confirmedCount(2));
+    // 第二帧带轻微漂移抖动，仍应合并到原 landmark，而不是产生重复锚点。
+    scan = {{1.12f, 2.03f, 0.5f, 1000.0f}, {9.04f, 1.99f, 0.5f, 254.0f}};
+    m.addWorldScan(scan);
+    m.addWorldScan(scan);
+    EXPECT_EQ(2u, m.size());
+    EXPECT_EQ(2u, m.confirmedCount(3));
+    EXPECT_NEAR(1.08, m.confirmedPoints(3)[0].x, 0.15);
+}
+
+TEST(IntensityLandmarkMap, SpreadAwareTrackAbsorbsDriftWithoutDuplicating) {
+    IntensityLandmarkMap m(0.30, 100);
+    m.addWorldScan({{0.00f, 2.0f, 0.0f, 1000.0f}});
+    m.addWorldScan({{0.25f, 2.0f, 0.0f, 1000.0f}});
+    // 轨迹已有观测散布 spread≈0.18m 后，关联合并半径随散布增长，0.55m 处仍吸收进同一锚点.
+    EXPECT_EQ(0u, m.addWorldScan({{0.55f, 2.0f, 0.0f, 1000.0f}}));
+    EXPECT_EQ(1u, m.size());
+    EXPECT_EQ(1u, m.confirmedCount(3));
+}
+
+TEST(IntensityLandmark, LearningPoseConfidenceRequiresLongitudinalAnchor) {
+    // 走廊弱轴下没有 2D/landmark 锚点、且匹配器给不出小纵向 sigma 时，不允许把观测写进地图.
+    EXPECT_FALSE(landmarkLearningPoseConfident(true, false, false, -1.0, 0.35));
+    EXPECT_FALSE(landmarkLearningPoseConfident(true, false, false, 0.50, 0.35));
+    EXPECT_TRUE(landmarkLearningPoseConfident(true, false, false, 0.20, 0.35));
+    EXPECT_TRUE(landmarkLearningPoseConfident(true, true, false, -1.0, 0.35));
+    EXPECT_TRUE(landmarkLearningPoseConfident(true, false, true, -1.0, 0.35));
+    EXPECT_TRUE(landmarkLearningPoseConfident(false, false, false, -1.0, 0.35));
+}
+
+TEST(IntensityLandmark, ReprojectPointCompensatesMeasurementTimePose) {
+    // 点在时刻 t0 的体坐标系量到 (1,0)；到时刻 t1 车身沿 x 前进 1m，
+    // 转换到 t1 体坐标系后应为 (0,0)，而不是被误当成 t1 的观测落到 (2,0).
+    PoseStamped p0, p1;
+    p0.time = 1.0; p0.rot = Eigen::Matrix3d::Identity(); p0.trans = Eigen::Vector3d::Zero();
+    p1.time = 2.0; p1.rot = Eigen::Matrix3d::Identity(); p1.trans = Eigen::Vector3d(1.0, 0.0, 0.0);
+    IntensityLandmarkPoint pt;
+    pt.x = 1.0f; pt.y = 0.0f; pt.z = 0.0f; pt.intensity = 1000.0f; pt.stamp = 1.0;
+    const IntensityLandmarkPoint rel = reprojectLandmarkPoint(pt, p0, p1);
+    EXPECT_NEAR(rel.x, 0.0, 1e-5);
+    EXPECT_NEAR(rel.y, 0.0, 1e-5);
+    EXPECT_DOUBLE_EQ(rel.stamp, 1.0);
 }
