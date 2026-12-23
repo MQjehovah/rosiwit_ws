@@ -224,6 +224,34 @@ TEST(EkfFusionDirectional, AxisHoldDoesNotDragStationaryPose) {
         << "没有 hold 时弱方向增益会把位姿拉向匹配";
 }
 
+// 显式指定保持轴: 纵向 belief 管理走廊轴时, 即使匹配协方差的弱特征方向不同,
+// 也必须沿 belief 轴保持; 不能让 3D 匹配沿该轴的错位解落进位姿。
+TEST(EkfFusionDirectional, ExplicitAxisHoldOverridesCovWeakDir) {
+    Eigen::Vector3d weak, strong;
+    const auto cov = makeRotatedCovVar(0.30, &weak, &strong);   // weak=(1,1)/sqrt2
+    EkfPoseFusion f;
+    auto cfg = makeCfg(1);
+    cfg.degenerate_trans_ratio = 0.06;
+    f.configure(cfg);
+    f.reset(makePose(0, 0, 0, 0));
+    f.setAlongAxisHold(true);
+    f.setAlongAxisHoldAxis(Eigen::Vector3d(1.0, 0.0, 0.0));
+
+    MatchResult res;
+    res.converged = true;
+    res.trans_ratio = 0.30;   // 匹配自报良好态, 但 belief 仍要求沿 x 保持
+    res.fitness = 0.9;
+    for (int k = 1; k <= 60; ++k) {
+        f.onMatch(makePose(1.5, 0.0, 0.0, 0.1 * k), cov, res);
+    }
+    const PoseStamped out = f.predict(6.0);
+    EXPECT_LT(std::fabs(out.trans.x()), 0.05) << "显式 hold 轴 x 不应跟随匹配";
+    // 清掉显式轴后恢复按匹配协方差弱方向 hold 的行为
+    f.setAlongAxisHoldAxis(Eigen::Vector3d::Zero());
+    f.setAlongAxisHold(false);
+    EXPECT_TRUE(std::isfinite(out.trans.x()));
+}
+
 // 逐帧退化 (trans_ratio < 阈值) 也要 hold, 不依赖走廊状态。
 TEST(EkfFusionDirectional, DegenerateFrameHoldsAxis) {
     Eigen::Vector3d weak, strong;

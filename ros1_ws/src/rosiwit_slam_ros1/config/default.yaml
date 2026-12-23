@@ -834,6 +834,29 @@ localization:
   # 沿轴搜索在后台 worker (Step 3), 不在跟踪线程。
   corridor:
     enabled: true
+    # 长走廊纵向估计模式:
+    #   legacy           = 现状方案 (走廊状态机 + 2D 弱轴点观测 confirm/streak + Escape)
+    #   multi_hypothesis = 纵向一维多假设贝叶斯滤波: 走廊弱轴由 belief 管理, 3D 匹配只取
+    #                      可观测(横向/航向)分量; 纵向融合运动先验、2D 鲁棒似然和通过
+    #                      残差证据门的可区分 3D 观测, 仅后验单峰置信时才限幅注入 ESKF。
+    #                      掉头/出口 trans_ratio 恢复后仍保持, 直到 3D 纵向既可观又一致。
+    # 回退: 改回 mode: legacy 即可 (其余 belief_* 键仅在新模式使用)。
+    mode: legacy
+    belief_range_m: 6.0             # 纵向网格半幅 (m)
+    belief_step_m: 0.1              # 纵向网格分辨率 (m)
+    belief_init_sigma_m: 0.5        # 激活/重置先验 sigma (m)
+    belief_process_sigma_m: 0.06    # 每帧过程噪声下限 (m)
+    belief_process_ratio: 0.05      # 过程噪声 = sigma + ratio*|预测沿轴位移|
+    belief_min_sigma_m: 0.15        # 观测 sigma 下限 (m)
+    belief_student_nu: 3.0          # Student-t 自由度 (厚尾抗离群)
+    belief_outlier_prob: 0.03       # 观测似然均匀底噪声
+    belief_birth_prob: 0.03         # 新假设出生概率 (多峰保留)
+    belief_mode_radius_m: 0.4       # 单峰置信窗口半宽 (m)
+    belief_min_mode_mass: 0.70      # 窗口内后验质量阈值
+    belief_max_step_m: 0.25         # 单帧沿轴注入 ESKF 上限 (m)
+    belief_max_predict_step_m: 1.0  # 单帧运动预测位移上限, 超过视为跳变重置 (m)
+    belief_consistency_m: 0.8       # 3D 纵向观测与后验一致性窗口 (m)
+    belief_release_frames: 10       # 连续可观且一致的 3D 帧数 -> 释放保持
     use_2d_assist: true      # 长走廊独立开关: false = 走廊退化态不接入 2D(AMCL/NDT) 绝对观测
     ratio_enter: 0.06        # trans_ratio (λmin/λmax, 平移块) 低于此判退化
     suspect_frames: 10       # 连续退化帧数 -> Suspect
