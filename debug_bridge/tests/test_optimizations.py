@@ -102,6 +102,22 @@ class OptimizationsTest(unittest.TestCase):
         self.assertFalse(db.is_cache_pinned("/scan"))
         self.assertEqual(db.ENCODE_CACHE, {})
 
+    def test_clear_all_caches_preserves_pinned_on_idle(self):
+        db.set_topic_data("/pinned", {"kind": "cloud", "stamp": 1.0})
+        db.set_topic_data("/temp", {"kind": "cloud", "stamp": 1.0})
+        db.set_cache_pin("/pinned", True)
+        db.set_cache_pin("/temp", False)
+        db.CACHE.add_log(2, "/demo", "hello", 1.0)
+        db.clear_all_caches(preserve_pinned=True)
+        self.assertIsNotNone(db.get_topic_data("/pinned"))
+        self.assertIsNone(db.get_topic_data("/temp"))
+        self.assertTrue(db.is_cache_pinned("/pinned"))
+        self.assertEqual(db.CACHE.max_log_seq(), 0)
+        # 清理测试状态
+        db.clear_all_caches(preserve_pinned=False)
+        self.assertIsNone(db.get_topic_data("/pinned"))
+        self.assertFalse(db.is_cache_pinned("/pinned"))
+
     def test_ros_release_all_unregisters_builtin_and_request_subs(self):
         class FakeSub(object):
             def __init__(self):
