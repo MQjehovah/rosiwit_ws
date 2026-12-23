@@ -7,6 +7,7 @@
 #include "algorithms/scan_context/batch_loop_refine.h"
 #include <deque>
 #include <unordered_map>
+#include <unordered_set>
 #include <mutex>
 
 namespace rosiwit_slam {
@@ -29,6 +30,7 @@ public:
 
     bool init(const std::string& config_path) override;
     void addKeyFrame(const KeyFrame& kf) override;
+    void addPriorKeyFrames(const std::vector<KeyFrame>& kfs) override;
     bool detect(PoseStamped& relative_pose, double& cov,
                 std::string& matched_kf_id) override;
     bool saveDatabase(const std::string& path) override;
@@ -52,7 +54,10 @@ private:
         // 远距 2D 点 (6~30 m, 高度带 0.35~2.5 m, 0.3 m 抽稀): 只给批量精化用 (大厅/开阔区域里的远距回环)
         ScanMatcher2D::Points pts_far;
         double yaw = 0.0;                   // pose.rot 的平面 yaw (rad)
+        bool is_prior = false;              // 扩展建图旧图关键帧 (只作回环锚点, 不导出为本会话帧)
     };
+
+    void addKeyFrameLocked(const KeyFrame& kf, bool is_prior);
 
     struct CandidateMatch {
         size_t idx = 0;
@@ -172,7 +177,10 @@ private:
     int m_pending_max_age = 300;   // 跨检测证据的有效期 (关键帧数)
     mutable int m_gate_skipped = 0;
 
-    std::vector<std::pair<size_t, size_t>> m_detected_loops;
+    // 已生成过约束的 (cand, latest) 对与已用过的旧候选帧: 防止同一段回访连续
+    // 生成大量高度重复的约束把后端过度加权; 用哈希集合避免线性扫描和无限增长.
+    std::unordered_set<uint64_t> m_detected_loop_keys;
+    std::unordered_set<size_t> m_used_loop_candidates;
     std::vector<PendingCorr> m_pending;
 };
 

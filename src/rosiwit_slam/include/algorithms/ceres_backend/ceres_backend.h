@@ -44,6 +44,7 @@ public:
 
     bool init(const std::string& config_path) override;
     void addKeyFrame(const KeyFrame& kf) override;
+    void addPriorPose(const std::string& id, const PoseStamped& pose) override;
     void addConstraints(const std::vector<Constraint>& constraints) override;
     bool optimize() override;
     /// 建图结束时的最后一次优化 (批量回环精化): 保留 Huber/Cauchy 鲁棒核, 同样做单次修正幅度事务检查
@@ -57,7 +58,8 @@ public:
 
 private:
     void addOdometryConstraints(ceres::Problem& problem, std::vector<double*>& param_blocks);
-    void addLoopConstraints(ceres::Problem& problem, std::vector<double*>& param_blocks);
+    void addLoopConstraints(ceres::Problem& problem, std::vector<double*>& param_blocks,
+                            const std::unordered_map<std::string, std::pair<double*, double*>>& prior_blocks);
     void addWheelConstraints(ceres::Problem& problem, std::vector<double*>& param_blocks);
     void addOdom2dConstraints(ceres::Problem& problem, std::vector<double*>& param_blocks);
     void ensureOdom2dAlign();
@@ -66,6 +68,8 @@ private:
     std::vector<KeyFrameNode> keyframes_;
     std::vector<RelPoseConstraint> constraints_;
     std::unordered_map<std::string, size_t> kf_index_;
+    // 扩展建图的旧图关键帧 (固定锚点): 只在优化问题里作为常量参数块出现, 不进入 keyframes_
+    std::unordered_map<std::string, PoseStamped> prior_poses_;
     std::recursive_mutex m_mutex;
 
     // 最近一次成功 optimize() 的回滚点 (供地图管理器拒绝修正时 rollbackLastOptimize 使用)

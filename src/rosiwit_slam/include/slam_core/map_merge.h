@@ -35,7 +35,37 @@ struct MapMergeStats {
     size_t new_kf = 0;
     size_t dropped_kf = 0;   // 缺少点云/位姿异常被丢掉的关键帧
     size_t dropped_obs = 0;  // 2026-12-03: 本次会话已覆盖而被去重掉的 prior 观测
+    size_t dropped_prior_pts = 0; // 本次会话已覆盖而被新点云替换的 prior 点
 };
+
+/// 新会话覆盖区域 (按关键帧平面位置落 1m 网格, 查询取 3x3 邻域).
+/// mergeExtendedMap 与扩展建图预览共用, 避免旧图覆盖区残留两套点/双墙.
+struct CoverageGrid {
+    double cell = 1.0;
+    std::unordered_set<int64_t> cells;
+};
+
+inline int64_t coverKey(int64_t cx, int64_t cy) {
+    const uint64_t ux = static_cast<uint64_t>(static_cast<uint32_t>(cx));
+    const uint64_t uy = static_cast<uint64_t>(static_cast<uint32_t>(cy));
+    return static_cast<int64_t>((ux << 32) | uy);
+}
+
+inline void addCoverage(CoverageGrid& grid, double x, double y, double cell = 1.0) {
+    grid.cell = cell > 1e-6 ? cell : 1.0;
+    grid.cells.insert(coverKey(static_cast<int64_t>(std::floor(x / grid.cell)),
+                               static_cast<int64_t>(std::floor(y / grid.cell))));
+}
+
+inline bool isCovered(const CoverageGrid& grid, double x, double y) {
+    if (grid.cells.empty()) return false;
+    const int64_t cx = static_cast<int64_t>(std::floor(x / grid.cell));
+    const int64_t cy = static_cast<int64_t>(std::floor(y / grid.cell));
+    for (int dx = -1; dx <= 1; ++dx)
+        for (int dy = -1; dy <= 1; ++dy)
+            if (grid.cells.count(coverKey(cx + dx, cy + dy))) return true;
+    return false;
+}
 
 namespace map_merge_detail {
 
@@ -112,11 +142,40 @@ inline MapMergeStats mergeExtendedMap(CloudType::Ptr& merged_cloud,
     seen.reserve((prior_cloud ? prior_cloud->size() : 0) +
                  (new_cloud ? new_cloud->size() : 0) + 16);
 
-    // 旧图先入 (重复体素保留旧图的点)
+    // 2026-12-03: observation dedupe. This session re-covers an area -> keep the session
+    // observations and drop the prior ones there; otherwise the same wall is rasterized
+    // twice from two sets (few-cm registration offset) -> double lines / thick blocks.
+    // Coverage: prior origin inside 1.5m of any session keyframe (1m grid, 3x3).
+    const double cover_cell = 1.0;
+    CoverageGrid cover;
+    cover.cells.reserve(new_kfs.size() * 2 + 16);
+    for (const auto& kf : new_kfs) {
+        if (!kf.cloud || kf.cloud->empty()) continue;
+        const Eigen::Vector3d p = init_pose.rot * kf.pose.trans + init_pose.trans;
+        addCoverage(cover, p.x(), p.y(), cover_cell);
+    }
+    auto covered = [&](const Eigen::Vector3d& p) {
+        return isCovered(cover, p.x(), p.y());
+    };
+
+    // 旧图先入; 但已覆盖区域的旧点不再保留 —— 用本次会话的新点替换它们,
+    // 否则两次建图偏移 > 体素时旧墙/新墙同时留在 PCD 里 (叠图).
     // (写全限定名: localization_stage_types.h 里也有一个同名 poseToMatrix (返回 Matrix4d),
     //  两个头一起包含时, 只靠上面的 using-directive 会歧义)
     const Eigen::Matrix4f T = map_merge_detail::poseToMatrix(init_pose);
-    appendCloud(merged_cloud, prior_cloud, nullptr, v, &seen);
+    if (prior_cloud) {
+        const float inv = 1.0f / v;
+        const int64_t mask = 0x1FFFFF;
+        for (const auto& p : prior_cloud->points) {
+            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+            if (covered(Eigen::Vector3d(p.x, p.y, p.z))) {
+                ++st.dropped_prior_pts;
+                continue;
+            }
+            if (!seen.insert(map_merge_detail::voxelKey(p, inv, mask)).second) continue;
+            merged_cloud->push_back(p);
+        }
+    }
     st.prior_pts = merged_cloud->size();
     appendCloud(merged_cloud, new_cloud, &T, v, &seen);
     st.new_pts = merged_cloud->size() - st.prior_pts;
@@ -126,31 +185,6 @@ inline MapMergeStats mergeExtendedMap(CloudType::Ptr& merged_cloud,
     // ★ 2026-12-02 审计 C2: KeyFrame.cloud 是**机体系**扫描 (fast_lio2_frontend:464,
     //   所有消费者都按 world = pose ∘ cloud 用)。只需换 pose, 点云不动;
     //   之前把点云也乘 init 是二次变换 -> 存出的 xzmap 新区域几何错误。
-    // 2026-12-03: observation dedupe. This session re-covers an area -> keep the session
-    // observations and drop the prior ones there; otherwise the same wall is rasterized
-    // twice from two sets (few-cm registration offset) -> double lines / thick blocks.
-    // Coverage: prior origin inside 1.5m of any session keyframe (1m grid, 3x3).
-    const double cover_cell = 1.0;
-    std::unordered_set<int64_t> cover;
-    cover.reserve(new_kfs.size() * 2 + 16);
-    auto cover_key = [](int64_t cx, int64_t cy) {
-        return (cx << 32) ^ (cy & 0xffffffff);
-    };
-    for (const auto& kf : new_kfs) {
-        if (!kf.cloud || kf.cloud->empty()) continue;
-        const Eigen::Vector3d p = init_pose.rot * kf.pose.trans + init_pose.trans;
-        cover.insert(cover_key(static_cast<int64_t>(std::floor(p.x() / cover_cell)),
-                               static_cast<int64_t>(std::floor(p.y() / cover_cell))));
-    }
-    auto covered = [&](const Eigen::Vector3d& p) {
-        if (cover.empty()) return false;
-        const int64_t cx = static_cast<int64_t>(std::floor(p.x() / cover_cell));
-        const int64_t cy = static_cast<int64_t>(std::floor(p.y() / cover_cell));
-        for (int dx = -1; dx <= 1; ++dx)
-            for (int dy = -1; dy <= 1; ++dy)
-                if (cover.count(cover_key(cx + dx, cy + dy))) return true;
-        return false;
-    };
 
     merged_kfs.reserve(prior_kfs.size() + new_kfs.size());
     for (const auto& kf : prior_kfs) {

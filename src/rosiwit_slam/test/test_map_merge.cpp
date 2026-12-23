@@ -162,3 +162,29 @@ TEST(MapMerge, DropsPriorDataCoveredBySession) {
     EXPECT_EQ(kfs.size(), 2u);       // prior_b + new
     EXPECT_EQ(obs.size(), 2u);       // ob + on
 }
+
+// 已覆盖区域内的旧点必须由本次会话点云替换, 不能只做 0.1m 体素去重保留旧点
+// (两次建图相差 > 体素时旧墙和新墙都会留下 -> 叠图/双墙).
+TEST(MapMerge, ReplacesPriorPointsCoveredBySession) {
+    const auto prior_cloud = makeCloud({{0.60f, 0.60f, 0}, {10, 0, 0}});
+    const auto session_cloud = makeCloud({{0.70f, 0.70f, 0}});
+    KeyFrame kf_new;
+    kf_new.pose = makePose(0.0f, 0.0f, 0);
+    kf_new.cloud = makeCloud({{0, 0, 0}});
+
+    CloudType::Ptr merged;
+    std::vector<KeyFrame> kfs;
+    std::vector<Observation> obs;
+    const auto st = mergeExtendedMap(merged, kfs, obs, prior_cloud, {}, {},
+                                     session_cloud, {kf_new}, {}, makePose(0, 0, 0), 0.10f);
+    ASSERT_TRUE(st.ok);
+    bool has_old = false, has_new = false, has_far = false;
+    for (const auto& p : merged->points) {
+        if (std::fabs(p.x - 0.60f) < 1e-3 && std::fabs(p.y - 0.60f) < 1e-3) has_old = true;
+        if (std::fabs(p.x - 0.70f) < 1e-3 && std::fabs(p.y - 0.70f) < 1e-3) has_new = true;
+        if (std::fabs(p.x - 10.0f) < 1e-3 && std::fabs(p.y) < 1e-3) has_far = true;
+    }
+    EXPECT_FALSE(has_old) << "covered prior point must be dropped";
+    EXPECT_TRUE(has_new) << "fresh session point must be kept";
+    EXPECT_TRUE(has_far) << "uncovered prior point must be kept";
+}
