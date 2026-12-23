@@ -573,7 +573,16 @@ def voxelize(points, voxel, max_points):
         try:
             inv = 1.0 / voxel
             keys = _np.floor(points[:, :3] * inv).astype(_np.int64)
-            _, idx = _np.unique(keys, axis=0, return_index=True)
+            # 1D 打包 key 比 unique(axis=0) 快很多（百万点在 ARM 上也能秒级完成）。
+            # 20 bit/轴 -> 每轴可覆盖 1,048,575 个体素；超出时回退结构化 unique。
+            mn = keys.min(axis=0)
+            shifted = keys - mn
+            max_v = int(shifted.max()) if shifted.size else 0
+            if max_v < (1 << 20):
+                flat = (shifted[:, 0] << 40) | (shifted[:, 1] << 20) | shifted[:, 2]
+                _, idx = _np.unique(flat, return_index=True)
+            else:
+                _, idx = _np.unique(keys, axis=0, return_index=True)
             idx.sort()              # 保持原始点序，取每个体素第一次出现的点
             out = points[idx]
             if max_points and out.shape[0] > max_points:
@@ -2024,8 +2033,21 @@ def encode_within_budget(stream, data, voxel, max_points, max_bytes):
         return frame, voxel      # 栅格/图像不能靠 voxel 降采样
     v = voxel if voxel > 0 else 0.05
     mp = max_points or MAX_CLOUD_POINTS
-    for _ in range(6):
-        v = min(1.0, max(0.1, v * 1.7))
+    # 先加粗体素；体素 >=1m 仍超预算时按当前帧大小等比例收缩点数上限，
+    # 保证请求总能返回而不是卡到超时（overlay_map 等大图很容易超过 384KB）。
+    for _ in range(16):
+        prev_v = v
+        v = min(2.0, max(0.1, v * 1.7))
+        over = len(frame) if frame is not None else 0
+        if v >= 1.0 and mp > 1000:
+            if over > max_bytes and max_bytes > 0:
+                ratio = float(max_bytes) * 0.8 / over
+                shrink = min(0.5, max(0.05, ratio))
+            else:
+                shrink = 0.5
+            mp = max(1000, int(mp * shrink))
+        elif v == prev_v and mp > 1000:
+            mp = max(1000, int(mp * 0.5))
         frame = encode_topic_frame(stream, data, {"voxel": v, "max": mp})
         if frame is None or len(frame) <= max_bytes:
             return frame, v
