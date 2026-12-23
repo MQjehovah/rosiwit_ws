@@ -32,6 +32,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from reflector_pairs import (BoardMatcher, ObservationLog, PairDetector,
                              PairMatcher, cluster_centroids, make_observation,
                              pair_to_body, rotate, scan_to_xyz)
+from reflector_map_config import (load_map_reflector_config, map_dir_from_path,
+                                  map_id_from_dir)
 
 
 def rpy_to_R(roll, pitch, yaw):
@@ -70,6 +72,11 @@ class ReflectorObserveNode(object):
         self.use_2d = as_bool(p.get('use_2d', False))
         self.pose_topic = p.get('pose_topic', '/curr_localization_pose')
         self.frame = p.get('frame', 'map')
+        # ---- 多地图/多楼层: 反光贴坐标按当前地图目录隔离 ----
+        self.map_dir_topic = p.get('map_dir_topic', '/slam/current_map_dir')
+        self.current_map_dir = str(p.get('current_map_dir', ''))
+        self.map_dir = ''
+        self.map_aware = False
         self.rate = float(p.get('rate', 5.0))
         self.pose_timeout = float(p.get('pose_timeout', 1.0))
 
@@ -130,21 +137,21 @@ class ReflectorObserveNode(object):
 
         self.sigma_xy = float(p.get('sigma_xy', 0.05))
         self.sigma_range = float(p.get('sigma_range', 0.15))
-        self.landmarks = {}
-        for lm in (p.get('pair_landmarks', []) or []):
-            try:
-                self.landmarks[str(lm['name'])] = (float(lm['x']), float(lm['y']))
-            except (KeyError, TypeError, ValueError):
-                pass
-        self.matcher = PairMatcher(p.get('pair_landmarks', []) or [],
-                                   max_range=float(p.get('max_match_range', 20.0)),
-                                   max_correction=float(p.get('max_correction', 10.0)),
-                                   max_correction_deg=float(p.get('max_correction_deg', 20.0)),
-                                   sigma_xy=self.sigma_xy,
-                                   sigma_yaw_min=float(p.get('sigma_yaw_min', 0.02)))
-        # 新贴反光贴的单块/多块板地标关联 (不依赖间距编码).
-        board_landmarks = p.get('board_landmarks', []) or []
-        self.use_boards = as_bool(p.get('use_boards', bool(board_landmarks)))
+        self._pair_match_kw = dict(
+            max_range=float(p.get('max_match_range', 20.0)),
+            max_correction=float(p.get('max_correction', 10.0)),
+            max_correction_deg=float(p.get('max_correction_deg', 20.0)),
+            sigma_xy=self.sigma_xy,
+            sigma_yaw_min=float(p.get('sigma_yaw_min', 0.02)))
+        self._board_match_kw = dict(
+            assoc_gate=float(p.get('board_assoc_gate', 3.0)),
+            max_correction=float(p.get('board_max_correction', 3.0)),
+            max_correction_deg=float(p.get('board_max_correction_deg', 10.0)),
+            sigma_xy=float(p.get('board_sigma_xy', 0.08)),
+            sigma_yaw_min=float(p.get('sigma_yaw_min', 0.02)))
+        self._base_pair_landmarks = p.get('pair_landmarks', []) or []
+        self._base_board_landmarks = p.get('board_landmarks', []) or []
+        self._base_use_boards = as_bool(p.get('use_boards', bool(self._base_board_landmarks)))
         self.board_min_range = float(p.get('board_min_range', 1.2))
         self.board_max_range = float(p.get('board_max_range', 25.0))
         # 2D 镜面正反射: 光束垂直于光面时高强簇落在正横方向 (激光系 x≈0),
@@ -156,15 +163,13 @@ class ReflectorObserveNode(object):
         # 多板联立解算残差上限: 车辆急转/扫描畸变时板对间距会短暂变形 (回放 623s 残差 0.6m),
         # 这类帧直接丢弃, 不用错误几何去拉位姿.
         self.board_max_rms = float(p.get('board_max_rms', 0.0))
+        self.landmarks = {}
+        self.matcher = None
         self.board_matcher = None
-        if self.use_boards and board_landmarks:
-            self.board_matcher = BoardMatcher(
-                board_landmarks,
-                assoc_gate=float(p.get('board_assoc_gate', 3.0)),
-                max_correction=float(p.get('board_max_correction', 3.0)),
-                max_correction_deg=float(p.get('board_max_correction_deg', 10.0)),
-                sigma_xy=float(p.get('board_sigma_xy', 0.08)),
-                sigma_yaw_min=float(p.get('sigma_yaw_min', 0.02)))
+        self.use_boards = False
+        self._apply_landmarks(self._base_pair_landmarks,
+                              self._base_board_landmarks,
+                              use_boards=self._base_use_boards)
         # 离雷达太近的高强簇是车体自反射 (回放实测 3D pair ~0.5m, 2D ~0.55m), 不是墙面反光贴.
         self.min_pair_range = float(p.get('min_pair_range', 0.8))
 
@@ -198,7 +203,10 @@ class ReflectorObserveNode(object):
             rospy.Subscriber(self.scan_topic, LaserScan,
                              self.scan_cb, queue_size=2)
         rospy.Subscriber(self.pose_topic, PoseStamped, self.pose_cb, queue_size=2)
+        rospy.Subscriber(self.map_dir_topic, String, self.map_dir_cb, queue_size=2)
         rospy.on_shutdown(self.shutdown)
+        if self.current_map_dir:
+            self.reload_map_config(self.current_map_dir)
         rospy.loginfo('[reflector_pair] codes=%s log=%s abs=%s src=%s%s',
                       ', '.join('%s=%.2fm' % (n, c) for (c, n) in codes),
                       self.log.path or '(off)',
@@ -211,6 +219,47 @@ class ReflectorObserveNode(object):
         q = msg.pose.orientation
         self.pose = (msg.pose.position.x, msg.pose.position.y, yaw_of(q),
                      msg.header.stamp.to_sec())
+
+    def map_dir_cb(self, msg):
+        self.reload_map_config(getattr(msg, 'data', ''))
+
+    def _apply_landmarks(self, pair_landmarks, board_landmarks, use_boards=None):
+        self.pair_landmarks = list(pair_landmarks or [])
+        self.board_landmarks = list(board_landmarks or [])
+        self.landmarks = {}
+        for lm in self.pair_landmarks:
+            try:
+                self.landmarks[str(lm['name'])] = (float(lm['x']), float(lm['y']))
+            except (KeyError, TypeError, ValueError):
+                pass
+        self.matcher = PairMatcher(self.pair_landmarks, **self._pair_match_kw)
+        self.use_boards = bool(self.board_landmarks) if use_boards is None else use_boards
+        self.board_matcher = None
+        if self.use_boards and self.board_landmarks:
+            self.board_matcher = BoardMatcher(self.board_landmarks,
+                                              **self._board_match_kw)
+
+    def reload_map_config(self, path):
+        """按当前地图目录重载反光贴; 空路径=换图中, 立即停用上一层的反光贴."""
+        d = map_dir_from_path(path)
+        self.map_aware = True
+        self.map_dir = d
+        if not d:
+            self._apply_landmarks([], [])
+            self.session = ''
+            rospy.logwarn('[reflector_pair] map switch: landmarks disabled until map ready')
+            return
+        cfg = load_map_reflector_config(d)
+        self._apply_landmarks(cfg['pair_landmarks'], cfg['board_landmarks'])
+        self.session = cfg['map_id'] or map_id_from_dir(d)
+        if self.landmarks or self.board_matcher:
+            rospy.loginfo('[reflector_pair] map=%s landmarks=%d boards=%d from %s',
+                          self.session, len(self.landmarks),
+                          len(self.board_landmarks), cfg['config_path'])
+        else:
+            rospy.logwarn('[reflector_pair] map=%s has no landmarks config (%s); '
+                          'absolute fixes disabled', self.session,
+                          cfg['config_path'] or os.path.join(d, 'reflectors.yaml'))
 
     def parse_cloud(self, msg):
         """PointCloud2 -> (xyz (N,3), intensity (N,)) ; 缺字段返回 (None, None)。"""
@@ -248,6 +297,8 @@ class ReflectorObserveNode(object):
     def _process_detections(self, xyz, it, R_lb, t_lb, detector,
                             link_dist, min_pts, max_pts, intensity_min,
                             min_range, t, stamp, source, max_extent=None):
+        if self.map_aware and not self.map_dir:
+            return                      # 换图中: 不记录/不发布上一层的反光贴观测
         clusters = cluster_centroids(
             xyz, it, intensity_min=intensity_min, min_range=min_range,
             link_dist=link_dist, min_pts=min_pts, max_pts=max_pts,
@@ -319,6 +370,10 @@ class ReflectorObserveNode(object):
     def _process_board_fix(self, clusters, R_lb, t_lb, t, stamp):
         """2D 高强窄簇 -> map 系反光贴地标就近关联 -> 绝对位姿修正."""
         if not clusters:
+            return
+        if self.map_aware and not self.map_dir:
+            return
+        if self.board_matcher is None:
             return
         if self.pose is None or t - self.pose[3] > self.pose_timeout:
             rospy.loginfo_throttle(

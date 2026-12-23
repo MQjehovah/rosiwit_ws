@@ -44,6 +44,20 @@
 | `test_landmark_observations.py` | 坐标往返、位姿变化后坐标跟随、离群抑制、按 key 分组 |
 | `test_optimize_landmarks.py` | 无噪声复原、回环修漂移、只有 landmark 压不干净、Huber 抑制离群 |
 
+## 多楼层/多地图
+
+反光贴坐标是相对某一张地图的，多楼层必须按 `map_id` 分开：
+
+```bash
+# 每层单独跑；--map-dir 会把结果写到该层地图目录
+python3 build_from_obs.py <outdir> --map-dir /opt/xzrobot/maps/<map_id>
+# -> /opt/xzrobot/maps/<map_id>/reflectors.yaml
+```
+
+运行时 ROS1 会发布 `/slam/current_map_dir`；`reflector_absolute_node.py` 和
+`reflector_observe_node.py` 会据此加载 `<map_dir>/reflectors.yaml`，换图时旧图
+反光贴立即失效。标定观测的 `session` 也应使用该层的 `map_id`，不要跨层混用。
+
 ## 实测（14004361，`remap_20261205.bag`）
 
 ```bash

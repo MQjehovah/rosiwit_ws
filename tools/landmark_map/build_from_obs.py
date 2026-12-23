@@ -23,6 +23,8 @@ def main():
     ap.add_argument("outdir")
     ap.add_argument("--shift", default="0,0")
     ap.add_argument("--min-obs", type=int, default=3)
+    ap.add_argument("--map-dir", default="",
+                    help="可选: 同时写 <map_dir>/reflectors.yaml, 供运行时按地图加载")
     args = ap.parse_args()
     dx, dy = [float(x) for x in args.shift.split(",")]
 
@@ -37,6 +39,23 @@ def main():
     out = os.path.join(args.outdir, "landmarks.yaml")
     dump_landmarks(lms, out)
     print("landmarks", len(lms), "->", out)
+    if args.map_dir:
+        # 多楼层: 反光贴坐标只属于这张地图, 必须跟地图目录走.
+        map_dir = args.map_dir.rstrip("/")
+        if not os.path.isdir(map_dir):
+            raise SystemExit("map-dir does not exist: %s" % map_dir)
+        map_out = os.path.join(map_dir, "reflectors.yaml")
+        try:
+            import yaml
+            with open(map_out, "w", encoding="utf-8") as f:
+                yaml.safe_dump({"map_id": os.path.basename(map_dir),
+                                "landmarks": lms}, f,
+                               allow_unicode=True, sort_keys=False)
+        except Exception:
+            import shutil
+            shutil.copyfile(out, map_out)
+        print("map reflectors -> %s (map_id=%s)" %
+              (map_out, os.path.basename(map_dir)))
     for lm in lms:
         print("  %-16s x=%9.3f y=%9.3f n=%3d spread=%.3f ok=%s"
               % (lm["key"], lm["x"], lm["y"], lm["n"], lm["sigma_xy"], lm["spread_ok"]))

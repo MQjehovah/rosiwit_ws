@@ -288,6 +288,7 @@ private:
     // 不标定强度 landmark: 定位置信时把 2D/3D 高强回波按当前位姿累积到 map 系,
     // 退化走廊里与当前高强扫描做沿弱轴 1D 签名相关; 无人工标定/不写缓存文件。
     std::unique_ptr<IntensityLandmarkMap> m_intensity_landmarks;
+    LandmarkOffsetConsistency m_landmark_consistency;
     mutable std::mutex m_ext_landmark_mu;
     std::vector<IntensityLandmarkPoint> m_ext_landmark_pts;
     double m_ext_landmark_stamp = -1.0;
@@ -298,6 +299,8 @@ private:
     void maybeSubmitCorridorRelock(const CloudType::Ptr& scan, double now);
     /// 重置走廊状态机 + relock 提交节流 (换图 / 位姿注入 / 绝对重锚时调用)。
     void resetCorridorState();
+    /// 清空自学习强度 landmark (换图/重定位/大重锚/判丢后旧 landmark 不再可信)。
+    void resetIntensityLandmarks();
     /// 重锚到给定位姿 (走廊重锁 / 大绝对修正共用): 重置先验/融合/子图/平滑器/
     /// 多假设。走廊状态不由这里改: 沿轴重锁调用 onAnchor() 保留走廊, 绝对重锚
     /// 调用 resetCorridorState() 完整重置。tag 用于日志。

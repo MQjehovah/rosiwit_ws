@@ -314,9 +314,17 @@ void Ros1SlamInterface::initPub() {
     pose_puber_ = nh_.advertise<geometry_msgs::PoseStamped>("curr_localization_pose", 10);
     path_puber_ = nh_.advertise<nav_msgs::Path>("mapping_path", 10);
     slam_info_puber_ = nh_.advertise<xzrobot_ros_dependency::SlamInfo>("slam/info", 10);
+    current_map_dir_puber_ = nh_.advertise<std_msgs::String>("/slam/current_map_dir", 1, true);
+    publishCurrentMapDir(currentMapPath());
     // 注: 不发布 /location_info —— 厂商节点不发它, App 只订 /slam/info。
     // [偏离 legacy] latched: 瞬时故障码不会因订阅端晚到而漏掉
     warning_code_puber_ = nh_.advertise<std_msgs::String>("slam_warning_code", 1, true);
+}
+
+void Ros1SlamInterface::publishCurrentMapDir(const std::string& dir) {
+    std_msgs::String msg;
+    msg.data = dir;
+    current_map_dir_puber_.publish(msg);
 }
 
 void Ros1SlamInterface::initTimerPub() {

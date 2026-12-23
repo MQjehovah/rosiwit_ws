@@ -693,10 +693,20 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
                 getv<double>(lm, "learn_min_fitness", m_landmark_cfg.learn_min_fitness);
             m_landmark_cfg.learn_voxel_m =
                 getv<double>(lm, "learn_voxel_m", m_landmark_cfg.learn_voxel_m);
+            m_landmark_cfg.learn_min_hits =
+                getv<int>(lm, "learn_min_hits", m_landmark_cfg.learn_min_hits);
+            m_landmark_cfg.learn_conflict_m =
+                getv<double>(lm, "learn_conflict_m", m_landmark_cfg.learn_conflict_m);
             m_landmark_cfg.max_landmark_points =
                 getv<int>(lm, "max_landmark_points", m_landmark_cfg.max_landmark_points);
             m_landmark_cfg.min_landmark_points =
                 getv<int>(lm, "min_landmark_points", m_landmark_cfg.min_landmark_points);
+            m_landmark_cfg.confirm_frames =
+                getv<int>(lm, "confirm_frames", m_landmark_cfg.confirm_frames);
+            m_landmark_cfg.confirm_timeout_s =
+                getv<double>(lm, "confirm_timeout_s", m_landmark_cfg.confirm_timeout_s);
+            m_landmark_cfg.confirm_consistency_m =
+                getv<double>(lm, "confirm_consistency_m", m_landmark_cfg.confirm_consistency_m);
             m_landmark_cfg.min_match_landmarks =
                 getv<int>(lm, "min_match_landmarks", m_landmark_cfg.min_match_landmarks);
             m_landmark_cfg.match_lateral_tol_m =
@@ -2219,12 +2229,7 @@ void LocalizationPipeline::setMapData(const MapData& data) {
         m_snapshot_valid = false;
     }
     m_has_cached_target = false;
-    if (m_intensity_landmarks) m_intensity_landmarks->clear();
-    {
-        std::lock_guard<std::mutex> lk(m_ext_landmark_mu);
-        m_ext_landmark_pts.clear();
-        m_ext_landmark_stamp = -1.0;
-    }
+    resetIntensityLandmarks();
     resetSessionMap();
     resetCorridorState();                  // 换图: 走廊累计量/状态/重锁节流清零
     m_map_path = data.meta.map_id;
@@ -3364,6 +3369,7 @@ bool LocalizationPipeline::tryBoundedRecovery(const CloudType::Ptr& scan) {
     m_out_lim_bypass = true;
     m_pose = best;
     m_pose.time = best.time;
+    resetIntensityLandmarks();
     {
         std::lock_guard<std::mutex> prior_lk(m_prior_mu);
         m_prior->resetPose(m_pose);   // 保留零偏: 重定位不应清零传感器标定
@@ -3436,13 +3442,25 @@ void LocalizationPipeline::resetCorridorState() {
     m_last_corridor_submit_travel = 0.0;
     m_match_consensus.reset();
     m_weak_abs_consistency.reset();
+    m_landmark_consistency.reset();
     m_strong_anchor_frames = 0;
+}
+
+void LocalizationPipeline::resetIntensityLandmarks() {
+    if (m_intensity_landmarks) m_intensity_landmarks->clear();
+    m_landmark_consistency.reset();
+    std::lock_guard<std::mutex> lk(m_ext_landmark_mu);
+    m_ext_landmark_pts.clear();
+    m_ext_landmark_stamp = -1.0;
 }
 
 void LocalizationPipeline::adoptPoseRelock(const PoseStamped& pose, const char* tag) {
     // 重锚公共路径 (走廊沿轴重锁 / 大绝对修正): 位姿与它依赖的所有状态一起换掉。
     m_out_lim_bypass = true;
     m_match_consensus.reset();
+    // 重锚改变了位姿参考; 旧的自学习 landmark 是基于旧位姿投出来的, 继续用会把错位
+    // 地图当成锚, 立即拉回重锚前的位置. 清空后按新位姿重新确认/学习.
+    resetIntensityLandmarks();
     m_pose = pose;
     m_last_accepted = pose;
     m_have_last_accepted = true;
@@ -4042,6 +4060,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             if (!(pending_pose.time > 0.0) || pending_pose.time > f.end_time + 0.5)
                 pending_pose.time = f.end_time;
             m_pose = pending_pose;
+            resetIntensityLandmarks();
             // 关键: 外部注入新位姿 (重定位 / 2D 约束) 后, 旧的"最近被接受位姿"
             // 锚点已经无效. 不清掉它会导致位姿被硬拉回去:
             //   1) 逸出保护在局部目标为空时 m_pose = m_last_accepted;
@@ -5143,30 +5162,49 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                     np.rot = out_pose.rot * Eigen::AngleAxisd(dyaw, up_abs).toRotationMatrix();
                     adoptPoseRelock(np, "absolute");
                     out_pose = m_pose;
-                } else if (accepted && m_fusion && m_fusion->name() != "direct") {
-                    std::lock_guard<std::mutex> fk(m_fusion_mu);
-                    // 始终把"当前位姿 + 方向门控后的修正量 d2_use"交给融合层:
-                    // 弱轴模式下原始 m_abs_pose 带着整份 2D/3D 坐标系偏差 (例: AMCL 偏 274m),
-                    // 若直接透传, onAbsolute 会把垂直分量丢掉后仍沿弱轴灌入上百米误差.
-                    PoseStamped abs_use = m_abs_pose;
-                    abs_use.trans = out_pose.trans;
-                    abs_use.trans.head<2>() += d2_use;
-                    if (weak_only) abs_use.rot = out_pose.rot;
-                    if (smooth_trusted) {
-                        // 给融合器一个"朝观测走一步"的目标, 避免 ESKF 按原始观测一次拉满.
-                        if (yaw_sigma <= m_abs_cfg.yaw_sigma_max) {
-                            const double yaw_step = limitedYawStep(m_abs_cfg.alpha * dyaw);
-                            abs_use.rot = (Eigen::Quaterniond(out_pose.rot) *
-                                           Eigen::Quaterniond(Eigen::AngleAxisd(yaw_step, up_abs)))
-                                              .normalized()
-                                              .toRotationMatrix();
-                        } else {
-                            abs_use.rot = out_pose.rot;
+                } else if ((accepted || weak_only) && m_fusion &&
+                           m_fusion->name() != "direct") {
+                    {
+                        std::lock_guard<std::mutex> fk(m_fusion_mu);
+                        // 始终把"当前位姿 + 方向门控后的修正量 d2_use"交给融合层:
+                        // 弱轴模式下原始 m_abs_pose 带着整份 2D/3D 坐标系偏差 (例: AMCL 偏 274m),
+                        // 若直接透传, onAbsolute 会把垂直分量丢掉后仍沿弱轴灌入上百米误差.
+                        PoseStamped abs_use = m_abs_pose;
+                        abs_use.trans = out_pose.trans;
+                        abs_use.trans.head<2>() += d2_use;
+                        if (weak_only) abs_use.rot = out_pose.rot;
+                        if (smooth_trusted) {
+                            // 给融合器一个"朝观测走一步"的目标, 避免 ESKF 按原始观测一次拉满.
+                            if (yaw_sigma <= m_abs_cfg.yaw_sigma_max) {
+                                const double yaw_step = limitedYawStep(m_abs_cfg.alpha * dyaw);
+                                abs_use.rot = (Eigen::Quaterniond(out_pose.rot) *
+                                               Eigen::Quaterniond(Eigen::AngleAxisd(yaw_step, up_abs)))
+                                                  .normalized()
+                                                  .toRotationMatrix();
+                            } else {
+                                abs_use.rot = out_pose.rot;
+                            }
+                        }
+                        m_fusion->onAbsolute(abs_use, abs_cov_use);
+                        // 匹配被拒帧没有后面的 onMatch/predict 输出路径; 弱轴注入仍必须
+                        // 经 ESKF 协方差限幅后体现在本帧输出上, 不能退化成整段 out_pose += d2_use.
+                        if (weak_only && !accepted) {
+                            out_pose = m_fusion->predict(out_pose.time);
                         }
                     }
-                    m_fusion->onAbsolute(abs_use, abs_cov_use);
+                    if (weak_only && !accepted) {
+                        std::lock_guard<std::mutex> prior_lk(m_prior_mu);
+                        if (m_prior) m_prior->onAnchor(out_pose);
+                    }
                 } else {
-                    out_pose.trans.head<2>() += d2_use;
+                    // direct/无融合回退: 弱轴注入同样只能用受限增益, 不能把 d2_use 整段灌进输出.
+                    if (weak_only) {
+                        const double weak_gain = std::max(
+                            0.0, std::min(1.0, m_abs_cfg.corridor_weak_gain_max));
+                        out_pose.trans.head<2>() += weak_gain * d2_use;
+                    } else {
+                        out_pose.trans.head<2>() += d2_use;
+                    }
                     if (!weak_only && yaw_sigma <= m_abs_cfg.yaw_sigma_max) {
                         const double yaw_step = limitedYawStep(m_abs_cfg.alpha * dyaw);
                         out_pose.rot = (Eigen::Quaterniond(out_pose.rot) *
@@ -5375,63 +5413,102 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             m_ext_landmark_stamp = -1.0;
         }
         Eigen::Vector3d axis(res.trans_weak_dir.x(), res.trans_weak_dir.y(), 0.0);
-        if (accepted && m_corridor.state() == CorridorState::Corridor &&
-            axis.norm() > 0.2) {
+        const bool weak_mode = (m_corridor.state() != CorridorState::Normal);
+        if (weak_mode && (!axis.allFinite() || axis.norm() <= 0.2)) {
+            axis = Eigen::Vector3d(m_corridor_out.dir_x, m_corridor_out.dir_y, 0.0);
+        }
+        bool landmark_obs_attempted = false;
+        bool landmark_raw_valid = false;
+        if (weak_mode && axis.allFinite() && axis.norm() > 0.2) {
             axis.normalize();
             if (m_landmark_cfg.use_intensity_landmarks && m_intensity_landmarks) {
-                if (m_intensity_landmarks->size() >=
-                    static_cast<size_t>(std::max(1, m_landmark_cfg.min_landmark_points))) {
+                const int min_hits = std::max(1, m_landmark_cfg.learn_min_hits);
+                const size_t confirmed_n = m_intensity_landmarks->confirmedCount(min_hits);
+                if (confirmed_n >= static_cast<size_t>(
+                                      std::max(1, m_landmark_cfg.min_landmark_points))) {
+                    const std::vector<IntensityLandmarkPoint> confirmed_map =
+                        m_intensity_landmarks->confirmedPoints(min_hits);
                     landmark_obs = m_landmark_tracker->observeSparse(
-                        body_pts, out_pose, m_intensity_landmarks->points(), axis);
+                        body_pts, out_pose, confirmed_map, axis);
+                    landmark_obs_attempted = true;
                 } else {
                     landmark_obs.reason = "no_landmark_map";
                     landmark_obs.scan_points = static_cast<int>(body_pts.size());
-                    landmark_obs.map_points = static_cast<int>(m_intensity_landmarks->size());
+                    landmark_obs.map_points = static_cast<int>(confirmed_n);
                 }
             } else if (!m_landmark_cfg.use_intensity_landmarks && m_cached_target &&
                        !m_cached_target->empty()) {
                 landmark_obs = m_landmark_tracker->observe(match_scan, out_pose,
                                                            m_cached_target, axis);
+                landmark_obs_attempted = true;
             }
-            have_landmark = landmark_obs.valid;
-            if (have_landmark) {
-                const double now = out_pose.time;
-                if (now - m_landmark_last_log_s >= 1.0) {
-                    m_landmark_last_log_s = now;
-                    std::ostringstream os;
+            landmark_raw_valid = landmark_obs.valid;
+            int lm_streak = 0;
+            if (landmark_raw_valid) {
+                // 匹配被拒帧也要能输出沿轴锚点: 不仅看 accepted, 看走廊弱轴是否仍存在.
+                have_landmark = m_landmark_consistency.update(
+                    out_pose.time, landmark_obs.offset, landmark_obs.sigma,
+                    m_landmark_cfg, &lm_streak);
+            } else {
+                m_landmark_consistency.reset();
+            }
+            const double now = out_pose.time;
+            if (now - m_landmark_last_log_s >= 1.0) {
+                m_landmark_last_log_s = now;
+                std::ostringstream os;
+                if (landmark_raw_valid) {
                     os << "[landmark] off=" << landmark_obs.offset
                        << " sigma=" << landmark_obs.sigma
                        << " matches=" << landmark_obs.score
                        << " amb=" << landmark_obs.second
                        << " ov=" << landmark_obs.overlap
-                       << " map=" << (m_intensity_landmarks ? m_intensity_landmarks->size() : 0)
+                       << " streak=" << lm_streak << "/"
+                       << std::max(1, m_landmark_cfg.confirm_frames)
+                       << " applied=" << (have_landmark ? 1 : 0)
+                       << " map=" << (m_intensity_landmarks
+                                          ? m_intensity_landmarks->confirmedCount(
+                                                m_landmark_cfg.learn_min_hits)
+                                          : 0)
+                       << "/" << (m_intensity_landmarks ? m_intensity_landmarks->size() : 0)
                        << " scan=" << body_pts.size()
                        << (m_landmark_cfg.shadow ? " shadow=1" : " shadow=0");
-                    diag::log('I', "LocPipeline", os.str());
-                }
-            } else {
-                const double now = out_pose.time;
-                if (now - m_landmark_last_log_s >= 1.0) {
-                    m_landmark_last_log_s = now;
-                    std::ostringstream os;
+                } else {
                     os << "[landmark] INVALID reason=" << landmark_obs.reason
                        << " score=" << landmark_obs.score
                        << " second=" << landmark_obs.second
                        << " ov=" << landmark_obs.overlap
                        << " off=" << landmark_obs.offset
                        << " map_pts=" << landmark_obs.map_points
+                       << " map=" << (m_intensity_landmarks
+                                          ? m_intensity_landmarks->confirmedCount(
+                                                m_landmark_cfg.learn_min_hits)
+                                          : 0)
+                       << "/" << (m_intensity_landmarks ? m_intensity_landmarks->size() : 0)
                        << " scan_pts=" << landmark_obs.scan_points
                        << " min_score=" << m_landmark_cfg.signature.min_score
                        << " min_margin=" << m_landmark_cfg.signature.min_margin;
-                    diag::log('I', "LocPipeline", os.str());
                 }
+                diag::log('I', "LocPipeline", os.str());
             }
+        } else {
+            m_landmark_consistency.reset();
         }
         // 先匹配后学习: 只用既有 map 做观测, 再把当前高强点并入 map.
-        if (m_intensity_landmarks && m_status == LOCALIZED && accepted &&
-            res.fitness >= m_landmark_cfg.learn_min_fitness && !body_pts.empty()) {
-            m_intensity_landmarks->addBodyScan(body_pts, out_pose);
+        // 可靠性门: 判丢/不一致帧不学; 与已有地图明显冲突不学; 已经在歧义中的区域不继续加稠.
+        bool allow_learn = m_intensity_landmarks && m_status == LOCALIZED && accepted &&
+                           res.fitness >= m_landmark_cfg.learn_min_fitness &&
+                           !body_pts.empty() && m_inconsistent_streak == 0 &&
+                           m_unhealthy_streak == 0;
+        if (allow_learn && landmark_obs_attempted) {
+            if (landmark_raw_valid) {
+                if (std::fabs(landmark_obs.offset) > m_landmark_cfg.learn_conflict_m)
+                    allow_learn = false;
+            } else {
+                const std::string r = landmark_obs.reason ? landmark_obs.reason : "";
+                if (r == "no_unique_match" || r == "few_matches") allow_learn = false;
+            }
         }
+        if (allow_learn) m_intensity_landmarks->addBodyScan(body_pts, out_pose);
     }
     if (accepted) {
         // ★顺序 (2026-11-26 根因): 先融合, 再让先验锚定**融合输出** (见下方)。
@@ -5532,6 +5609,28 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         }
         m_last_accepted = out_pose;      // 逸出保护用的回退锚点
         m_have_last_accepted = true;
+    }
+    // 匹配被拒帧没有上面 accepted 段的融合输出; 时序确认后的沿轴 landmark 观测
+    // 仍必须经融合限幅后体现在本帧输出位姿, 不能只更新内部状态.
+    if (!accepted && have_landmark && !m_landmark_cfg.shadow) {
+        if (!m_fusion || m_fusion->name() == "direct") {
+            const double step = std::max(
+                -m_landmark_cfg.max_step_m,
+                std::min(m_landmark_cfg.max_step_m,
+                         m_landmark_cfg.gain * landmark_obs.offset));
+            out_pose.trans += landmark_obs.axis * step;
+            std::lock_guard<std::mutex> prior_lk(m_prior_mu);
+            if (m_prior) m_prior->onAnchor(out_pose);
+        } else {
+            {
+                std::lock_guard<std::mutex> fk(m_fusion_mu);
+                m_fusion->onAxisObservation(landmark_obs.axis, landmark_obs.offset,
+                                            landmark_obs.sigma, m_landmark_cfg.max_step_m);
+                out_pose = m_fusion->predict(out_pose.time);
+            }
+            std::lock_guard<std::mutex> prior_lk(m_prior_mu);
+            if (m_prior) m_prior->onAnchor(out_pose);
+        }
     }
     m_frame_perf->mark(1);     // post 子阶段: 子图探测 / 位姿融合 / 先验更新 之后
     // ground_plane 作用在**最终输出**位姿上 (融合/绝对观测之后), 保证发布出去的就是
@@ -6036,6 +6135,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             // 一次丢定位会在 /tmp/slam_flight 生成上千个 100KB+ 文件并拖慢系统.
             if (!was_lost) {
                 resetSessionMap();   // 判丢后清掉临时子图, 避免下次桥接直接锁死
+                resetIntensityLandmarks();   // 判丢后旧位姿学的 landmark 不可信
                 std::ostringstream os;
                 os << "unhealthy frames=" << m_unhealthy_streak
                    << " >= " << m_monitor_cfg.lost_patience
@@ -6543,6 +6643,25 @@ std::string LocalizationPipeline::debugStatsJson() {
     w.str("target_source", m_on_submap ? "joint" : "working_map");
     w.integer("target_points", static_cast<long long>(tgt_pts));
     w.integer("session_map_points", static_cast<long long>(sm_size));
+    w.num("residual", lm.residual);
+    w.num("rmse", lm.rmse);
+    w.integer("iterations", lm.iterations);
+    w.num("solver_ms", lm.ms_solver);
+    w.num("eval_ms", lm.ms_eval);
+    w.boolean("time_limited", lm.time_limited);
+    w.num("smallest_eig_ratio", lm.smallest_eig_ratio);
+    w.beginObject("covariance");                             // 6x6, order [rot(3), trans(3)]
+    w.beginArray("matrix");
+    for (int r = 0; r < 6; ++r)
+        for (int c = 0; c < 6; ++c) w.value(lm.cov(r, c), 6);
+    w.endArray();
+    w.beginArray("diag");
+    for (int i = 0; i < 6; ++i) w.value(lm.cov(i, i), 6);
+    w.endArray();
+    w.beginArray("sigma");
+    for (int i = 0; i < 6; ++i) w.value(std::sqrt(std::max(0.0, lm.cov(i, i))), 6);
+    w.endArray();
+    w.endObject();
     w.endObject();
 
     w.beginObject("corridor");

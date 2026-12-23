@@ -20,11 +20,17 @@
 import math
 import itertools
 import os
+import sys
 import rospy
 import numpy as np
 from sensor_msgs.msg import PointCloud2, LaserScan
 import sensor_msgs.point_cloud2 as pc2
 from geometry_msgs.msg import PoseWithCovarianceStamped, PoseStamped
+from std_msgs.msg import String
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from reflector_map_config import (load_map_reflector_config, map_dir_from_path,
+                                  map_id_from_dir)
 
 
 def rpy_to_R(roll, pitch, yaw):
@@ -61,6 +67,13 @@ class ReflectorNode(object):
         self.pose_topic = p.get('pose_topic', '/curr_localization_pose')
         self.frame = p.get('frame', 'map')
         self.absolute_topic = p.get('absolute_topic', '/absolute_pose')
+        # ---- 多地图/多楼层: 反光贴坐标按当前地图目录隔离 ----
+        # SLAM 切图成功后发布当前地图路径 (map.yaml / map.pcd / 目录均可);
+        # 本节点据此加载 <map_dir>/reflectors.yaml, 换图时旧图反光贴立即失效.
+        self.map_dir_topic = p.get('map_dir_topic', '/slam/current_map_dir')
+        self.current_map_dir = str(p.get('current_map_dir', ''))
+        self.map_dir = ''
+        self.map_aware = False
 
         # ---- 检测参数 (现场标定) ----
         self.intensity_min = float(p.get('intensity_min', 100.0))
@@ -121,11 +134,14 @@ class ReflectorNode(object):
         self.pose = None            # (x, y, yaw, stamp)
         self.pub = rospy.Publisher(self.absolute_topic, PoseWithCovarianceStamped, queue_size=2)
         rospy.Subscriber(self.pose_topic, PoseStamped, self.pose_cb, queue_size=2)
+        rospy.Subscriber(self.map_dir_topic, String, self.map_dir_cb, queue_size=2)
         if self.source == 'scan':
             rospy.Subscriber(self.scan_topic, LaserScan, self.scan_cb, queue_size=2)
         else:
             rospy.Subscriber(self.cloud_topic, PointCloud2, self.cloud_cb, queue_size=2)
         rospy.on_shutdown(self.save_calib)
+        if self.current_map_dir:
+            self.set_map_dir(self.current_map_dir)
         if self.source == 'scan':
             rospy.loginfo('[reflector] mode=%s source=scan known=%d intensity>=%.0f scan=%s pose=%s',
                           self.mode, len(self.known), self.scan_intensity_min,
@@ -139,6 +155,28 @@ class ReflectorNode(object):
     def pose_cb(self, msg):
         q = msg.pose.orientation
         self.pose = (msg.pose.position.x, msg.pose.position.y, yaw_of(q), msg.header.stamp.to_sec())
+
+    def map_dir_cb(self, msg):
+        self.set_map_dir(getattr(msg, 'data', ''))
+
+    def set_map_dir(self, path):
+        """切换当前地图: 只加载该地图目录自己的反光贴; 空路径 = 换图中, 禁止发布."""
+        d = map_dir_from_path(path)
+        self.map_aware = True
+        self.map_dir = d
+        if not d:
+            self.known = []
+            rospy.logwarn('[reflector] map switch: reflectors disabled until map ready')
+            return
+        cfg = load_map_reflector_config(d)
+        self.known = cfg['reflectors']
+        if self.known:
+            rospy.loginfo('[reflector] map=%s loaded %d reflectors from %s',
+                          cfg['map_id'], len(self.known), cfg['config_path'])
+        else:
+            rospy.logwarn('[reflector] map=%s has no reflectors config (%s); '
+                          'absolute fixes disabled', cfg['map_id'],
+                          cfg['config_path'] or os.path.join(d, 'reflectors.yaml'))
 
     def detect(self, msg):
         """强度阈值 + 3D 邻接聚类 -> lidar 系质心列表 (numpy + 网格并查集)"""
@@ -442,6 +480,8 @@ class ReflectorNode(object):
 
     # ---------- 主回调 ----------
     def handle_detections(self, det, stamp):
+        if self.map_aware and not self.map_dir:
+            return                  # 换图中: 旧图反光贴不能继续发布
         t = stamp.to_sec()
         det_map = [self.to_map(p) for p in det]
         if self.calibrate:
@@ -570,7 +610,10 @@ class ReflectorNode(object):
         if not self.calibrate:
             return
         pts = self.stable()
-        path = os.path.expanduser(self.output_yaml)
+        if self.map_aware and self.map_dir:
+            path = os.path.join(self.map_dir, 'reflectors.yaml')
+        else:
+            path = os.path.expanduser(self.output_yaml)
         d = os.path.dirname(path)
         if d and not os.path.isdir(d):
             try:
@@ -580,6 +623,8 @@ class ReflectorNode(object):
         try:
             with open(path, 'w') as f:
                 f.write('# 自动标定结果 (reflector mode=calibrate)\n')
+                if self.map_aware and self.map_dir:
+                    f.write('# map_id: %s\n' % map_id_from_dir(self.map_dir))
                 f.write('# 用法: 复制 reflectors 到 config/reflector.yaml, 然后 mode=locate 启动\n')
                 if not pts:
                     f.write('# 没有稳定簇 (obs>=%d, std<%.2f)\n' % (self.calib_min_obs, self.calib_max_std))

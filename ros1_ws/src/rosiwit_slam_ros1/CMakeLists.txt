@@ -443,6 +443,9 @@ catkin_install_python(PROGRAMS scripts/reflector_absolute_node.py
 # reflector_pairs.py 必须与节点装在同一目录, 节点用 __file__ 同目录 import。
 catkin_install_python(PROGRAMS scripts/reflector_pairs.py
     DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
+# 反光贴按地图加载的公共配置解析 (节点同目录 import).
+catkin_install_python(PROGRAMS scripts/reflector_map_config.py
+    DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 catkin_install_python(PROGRAMS scripts/reflector_observe_node.py
     DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 # 下视地面平面 3DoF VO (独立节点 + 纯逻辑库): 只观测发布, 不耦合核心。

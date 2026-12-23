@@ -192,6 +192,9 @@ private:
     PoseTickResult publishLocalizationPose(const rosiwit_slam::SlamOutput& out, bool have_out);
     void publishMappingPose(const rosiwit_slam::SlamOutput& out, bool have_out);
     void publishSlamInfoThrottled();
+    /// 发布当前地图路径 (map.yaml/map.pcd/目录均可), 供反光贴节点按地图加载标定.
+    /// 换图开始时发空串, 让旧图反光贴立即失效.
+    void publishCurrentMapDir(const std::string& dir);
     void publishCoreStatusIfChanged();
     void publishHighRateLocalizationPose(bool info_published);
     void publishLocationInfo();      // legacy.cpp:1823-1897
@@ -417,6 +420,7 @@ private:
     ros::Publisher pose_puber_;               // curr_localization_pose PoseStamped 10
     ros::Publisher path_puber_;               // mapping_path      Path         10
     ros::Publisher slam_info_puber_;
+    ros::Publisher current_map_dir_puber_;   // /slam/current_map_dir String latched
     double loc_sigma_xy_ = 0.05;               // 兜底位姿不确定度 (无 2D 匹配时)
     double loc_sigma_yaw_ = 0.03;
     float loc_degrade_matching_ = 0.65f;       // 低于此匹配度进入 DEGRADED

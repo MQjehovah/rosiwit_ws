@@ -14,6 +14,8 @@ import tempfile
 import types
 import unittest
 
+import yaml
+
 NODE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..',
                          'scripts', 'reflector_observe_node.py')
 SCRIPTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scripts')
@@ -111,6 +113,7 @@ class _FakeRospy(types.ModuleType):
         self.params = {}
         self.published = []
         self.logs = []
+        self.subscribers = {}
 
     def get_param(self, name, default=None):
         return self.params if name == '~' else self.params.get(name, default)
@@ -118,7 +121,9 @@ class _FakeRospy(types.ModuleType):
     def Publisher(self, topic, type, queue_size):
         return _Publisher(topic, self.published)
 
-    def Subscriber(self, *args, **kwargs):
+    def Subscriber(self, topic, type, cb=None, queue_size=None, **kwargs):
+        if cb is not None:
+            self.subscribers[topic] = cb
         return None
 
     def on_shutdown(self, cb):
@@ -208,6 +213,48 @@ class ObserveNodeTest(unittest.TestCase):
 
     def cloud(self, points, t=10.0):
         return self.module.PointCloud2(points, t)
+
+    # ---- 多地图/多楼层: 反光贴按当前地图目录隔离 ----
+    def test_map_dir_loads_pair_landmarks_and_session(self):
+        d = os.path.join(self.tmp, 'floor3')
+        os.makedirs(d)
+        with open(os.path.join(d, 'reflectors.yaml'), 'w') as f:
+            yaml.safe_dump({'map_id': 'floor3',
+                            'pair_landmarks': [{'name': 'A-1', 'x': 10.0, 'y': 20.0}],
+                            'board_landmarks': [{'name': 'L1', 'x': 1.0, 'y': 2.0}]}, f)
+        node = self.make_node(
+            reflector_pairs=[{'code': 0.20, 'name': 'A-1'}],
+            pair_landmarks=[{'name': 'A-1', 'x': 99.0, 'y': 99.0}],
+            publish_absolute=True)
+        self.assertEqual(99.0, node.landmarks['A-1'][0])
+        node.map_dir_cb(self.module.String(d))
+        self.assertEqual((10.0, 20.0), node.landmarks['A-1'])
+        self.assertEqual('floor3', node.session)
+        self.assertIsNotNone(node.board_matcher)
+        # 换图开始: 空路径立即清空上一层的反光贴.
+        node.map_dir_cb(self.module.String(''))
+        self.assertEqual({}, node.landmarks)
+        self.assertEqual('', node.session)
+        self.assertIsNone(node.board_matcher)
+
+    def test_map_dir_without_config_does_not_reuse_global_landmarks(self):
+        d = os.path.join(self.tmp, 'floor_without_reflectors')
+        os.makedirs(d)
+        node = self.make_node(
+            pair_landmarks=[{'name': 'A-1', 'x': 99.0, 'y': 99.0}])
+        node.map_dir_cb(self.module.String(os.path.join(d, 'map.yaml')))
+        self.assertEqual({}, node.landmarks)
+        self.assertEqual('floor_without_reflectors', node.session)
+
+    def test_no_observations_during_map_switch(self):
+        log = os.path.join(self.tmp, 'obs_switch.jsonl')
+        node = self.make_node(
+            observation_log=log,
+            reflector_pairs=[{'code': 0.20, 'name': 'A-1'}])
+        node.map_dir_cb(self.module.String(''))
+        node.cloud_cb(self.cloud([(3.0, 0.0, 0.0, 200.0)] * 5 +
+                                 [(3.0, 0.20, 0.0, 200.0)] * 5, 10.0))
+        self.assertEqual([], read_jsonl(log))
 
     def test_records_pair_in_body_frame_and_publishes_no_pose_by_default(self):
         log = os.path.join(self.tmp, 'obs.jsonl')
