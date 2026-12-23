@@ -1314,13 +1314,13 @@ localization:
       shadow: true            # 只统计不应用
       gain: 0.35              # direct 模式每帧走误差比例; eskf 由协方差/σ 决定
       max_step_m: 0.15        # 单帧沿轴修正上限
-      max_offset_m: 2.5       # 观测偏移超此值不采用 (那是重定位的活)
+      max_offset_m: 2.5       # 最终安全门: 观测偏移超过此值不采用 (不再限制关联搜索窗)
       sigma_scale: 1.0
       bin_m: 0.10             # 1D 签名 bin
       window_m: 25.0          # 以当前位姿为中心的窗口 (单侧)
       use_intensity: true     # 地图没有反射率时自动退回占用通道
       intensity_weight: 0.55  # 高强 landmark 用反射率权重（越高越只看反光贴尖峰）
-      search_radius_m: 3.0    # 沿轴搜索半径
+      search_radius_m: 3.0    # 沿轴联合配准搜索半径 (与 max_offset_m 解耦)
       min_score: 0.45         # 最低 ZNCC
       min_margin: 0.12        # 主峰 - 次峰 (排除 ±0.5m)
       min_overlap: 0.35
@@ -1328,11 +1328,12 @@ localization:
       min_sig_points: 5
       use_intensity_landmarks: true  # 用实时高强回波自学习 map 系 landmark 云
       use_scan3d: true               # 3D lidar high-intensity returns as landmarks
-      scan3d_intensity_min: 150.0    # 3D reflector threshold (normal wall p99.5~106, reflectors 253/254)   # 3D 扫描高强阈值 (现场普通面 p95~90)
+      scan3d_intensity_min: 200.0    # 3D reflector threshold (normal wall <=135, reflectors 254; 150~163 is non-reflector)
       learn_min_fitness: 0.70        # 只在这以上且 accepted 时学习 landmark
       learn_voxel_m: 0.35            # landmark 去重体素 (m)
       learn_min_hits: 3              # 至少被独立帧观测多少次才确认可用 (防单帧噪点)
       learn_conflict_m: 0.30         # 现有地图观测与位姿冲突超过此值时不继续学习
+      learn_max_axis_sigma_m: 0.35   # 纵向位姿不确定度超过此值时不写地图 (防把弱轴漂移烙进 map)
       max_landmark_points: 20000
       min_landmark_points: 8
       confirm_frames: 2              # 沿轴 landmark 观测需连续一致帧数才应用
@@ -1343,8 +1344,7 @@ localization:
       match_cluster_m: 0.25          # cluster radius for current-frame landmark points
       match_inlier_m: 0.30           # consensus tolerance between matched cluster offsets
       joint_vote_tol_m: 0.10         # joint multi-anchor voting tolerance (dense reflectors)
-      joint_min_votes: 2             # min landmark clusters agreeing in joint voting
-      joint_min_margin: 1            # best votes minus second-best distinct offset votes         # landmark 数达标后才开始沿轴匹配
+      joint_min_margin: 1            # best votes minus second-best distinct offset votes
       use_scan2d: true               # ROS1 层透传 2D 激光 /scan 高强回波
       scan2d_intensity_min: 200.0    # 2D 激光反光贴阈值 (现场反光贴饱和 1000)
 

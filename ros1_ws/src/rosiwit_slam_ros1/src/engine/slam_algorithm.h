@@ -81,10 +81,17 @@ public:
         if (algo_) algo_->onRelative(pose, cov);
     }
     /// 2D 激光高强回波点透传 (长走廊不标定强度 landmark)
+    /// io 回调不能等 core_mu_ (跟踪帧可能整帧持锁), 先入小队列, 下一帧 lidar
+    /// 处理前在 core_mu_ 内 flush 给核心, 避免扫描被拖旧/丢失.
     void onIntensityLandmarks(const std::vector<rosiwit_slam::IntensityLandmarkPoint>& pts,
                               double stamp) {
-        std::lock_guard<std::mutex> lk(core_mu_);
-        if (algo_) algo_->onIntensityLandmarks(pts, stamp);
+        if (pts.empty() || !(stamp == stamp) || stamp <= 0.0) return;
+        IntLmScan scan;
+        scan.stamp = stamp;
+        scan.pts = pts;
+        std::lock_guard<std::mutex> lk(lm2d_mu_);
+        lm2d_q_.push_back(std::move(scan));
+        while (lm2d_q_.size() > 16) lm2d_q_.pop_front();
     }
     rosiwit_slam::SlamBase* base() const { return base_; }
 
@@ -369,6 +376,7 @@ private:
     unsigned long gyro_spike_dropped_ = 0;   // 陀螺尖峰丢弃计数
     unsigned long imu_acc_dropped_ = 0;      // 加速度异常 (尖峰/掉零) 丢弃计数
     void processLidarLocked(const sensor_msgs::PointCloud2::ConstPtr& msg);
+    void flushIntensityLandmarksLocked();
     void processOdomLocked(const nav_msgs::Odometry::ConstPtr& msg);
     /// 跟踪线程: 唯一消费帧的线程 (激光-惯性里程计在这里跑)。整机过载时它必须排在后台线程前面。
     void frontendLoop(rosiwit_common::CancelToken token);
@@ -427,6 +435,12 @@ private:
     rosiwit_common::IExecutor* executor_ = nullptr;
 
     mutable std::mutex core_mu_;         // 输入热路径 + 指针读取 (与 FE 串行)
+    struct IntLmScan {
+        double stamp = -1.0;
+        std::vector<rosiwit_slam::IntensityLandmarkPoint> pts;
+    };
+    std::mutex lm2d_mu_;
+    std::deque<IntLmScan> lm2d_q_;
     std::timed_mutex core_excl_mu_;      // 结构操作 (重建/装载/改模式/导出), 可等有超时
     std::atomic<uint64_t> core_generation_{0};   // 每次 resetCore 成功 +1
     rosiwit_common::Channel<InputItem> input_{kInputCapacity,

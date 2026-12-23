@@ -307,8 +307,11 @@ private:
     std::unique_ptr<IntensityLandmarkMap> m_intensity_landmarks;
     LandmarkOffsetConsistency m_landmark_consistency;
     mutable std::mutex m_ext_landmark_mu;
-    std::vector<IntensityLandmarkPoint> m_ext_landmark_pts;
-    double m_ext_landmark_stamp = -1.0;
+    struct ExtIntensityScan {
+        double stamp = -1.0;
+        std::vector<IntensityLandmarkPoint> pts;
+    };
+    std::deque<ExtIntensityScan> m_ext_landmark_scans;
     double m_landmark_last_log_s = 0.0;
     double m_last_corridor_submit_t = -1.0e9;
     double m_last_corridor_submit_travel = 0.0;
