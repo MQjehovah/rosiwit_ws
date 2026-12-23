@@ -76,6 +76,17 @@ export interface DisplayStats {
   age: number
 }
 
+/** 最近一帧点云由桥端实际生效的压缩/裁剪参数 */
+export interface CloudMeta {
+  count: number
+  total: number
+  voxel: number
+  maxPoints: number
+  sourceCount: number
+  rangeRadius: number
+  center: { x: number; y: number } | null
+}
+
 export interface DisplayItem {
   id: string
   topic: string
@@ -88,6 +99,8 @@ export interface DisplayItem {
   rate: number
   voxel: number
   max: number
+  /** >0: 以机器人当前位置为圆心的点云裁剪半径 (m), 0=返回全部 */
+  rangeRadius: number
   pointSize: number
   color: string
   colorMode: 'flat' | 'height' | 'intensity'
@@ -213,6 +226,8 @@ export const state = reactive({
   /** 本地地图显示项的点数 / 版本（用于触发重绘） */
   pcdCounts: {} as Record<string, number>,
   pcdVersion: 0,
+  /** 各话题最近一帧点云实际生效的体素/范围元数据 */
+  cloudMeta: {} as Record<string, CloudMeta>,
   /** 图像话题最新帧（Blob URL） */
   images: {} as Record<string, { url: string; width: number; height: number; stamp: number; encoding: string }>,
   previewImage: '',
@@ -458,6 +473,7 @@ function displayDefaults(topic: string, type: string, index: number): DisplayIte
     rate: renderer === 'points' ? 2 : renderer === 'laser' ? 5 : renderer === 'grid' ? 1 : renderer === 'image' ? 1 : 2,
     voxel: renderer === 'points' ? (topic === '/slam/debug/overlay_map' ? 0.3 : 0.05) : 0,
     max: renderer === 'points' ? 1000000 : 0,
+    rangeRadius: 0,
     pointSize: renderer === 'laser' ? 0.12 : 0.07,
     color: PALETTE[index % PALETTE.length],
     colorMode:
@@ -488,6 +504,7 @@ function subscribeDisplay(d: DisplayItem): void {
     rate,
     voxel: d.voxel,
     max: d.max,
+    rangeRadius: d.rangeRadius,
   })
 }
 
@@ -527,6 +544,7 @@ export function removeDisplay(id: string): void {
   void deleteDisplayMapCache(id).catch(() => {
     /* 缓存删除失败不影响移除 */
   })
+  if (!state.displays.some((d) => d.topic === item.topic)) delete state.cloudMeta[item.topic]
   saveDisplays()
 }
 
@@ -828,7 +846,11 @@ export async function grabTopic(id: string): Promise<void> {
   state.displayError = ''
   pushLog('info', `抓取 ${d.topic} 单帧…`)
   try {
-    await bridge.requestAny(d.topic, 120000, false, { voxel: d.voxel, max: d.max })
+    await bridge.requestAny(d.topic, 120000, false, {
+      voxel: d.voxel,
+      max: d.max,
+      rangeRadius: d.rangeRadius,
+    })
     pushLog('info', `${d.topic} 单帧已接收`)
   } catch (e) {
     state.displayError = (e as Error).message
@@ -940,8 +962,21 @@ export function onTopicGrid(handler: TopicGridHandler): () => void {
   return () => topicGridHandlers.delete(handler)
 }
 
-export function emitTopicCloud(topic: string, cloud: CloudData): void {
+export function recordCloudMeta(topic: string, cloud: CloudData): void {
   state.pointCounts[topic] = cloud.count
+  state.cloudMeta[topic] = {
+    count: cloud.count,
+    total: cloud.total,
+    voxel: cloud.voxel ?? 0,
+    maxPoints: cloud.maxPoints ?? 0,
+    sourceCount: cloud.sourceCount ?? cloud.count,
+    rangeRadius: cloud.rangeRadius ?? 0,
+    center: cloud.center ?? null,
+  }
+}
+
+export function emitTopicCloud(topic: string, cloud: CloudData): void {
+  recordCloudMeta(topic, cloud)
   for (const fn of topicCloudHandlers) fn(topic, cloud)
 }
 

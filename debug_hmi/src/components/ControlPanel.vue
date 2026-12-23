@@ -96,7 +96,7 @@
               class="input tiny-input"
               type="number"
               min="0"
-              max="1"
+              max="2"
               step="0.01"
               :value="numberFieldValue(d, 'voxel')"
               @input="onNumberFieldInput(d, 'voxel', $event)"
@@ -113,6 +113,22 @@
               :value="numberFieldValue(d, 'max')"
               @input="onNumberFieldInput(d, 'max', $event)"
               @change="onNumberFieldChange(d, 'max', $event)"
+            />
+          </label>
+          <label
+            v-if="d.renderer === 'points' && d.source === 'topic'"
+            title="0=不限；>0 时只返回以机器人当前位置为圆心、该半径(m)内的点云（map 帧，先裁剪再体素化）"
+          >
+            范围m
+            <input
+              class="input tiny-input"
+              type="number"
+              min="0"
+              max="500"
+              step="1"
+              :value="numberFieldValue(d, 'rangeRadius')"
+              @input="onNumberFieldInput(d, 'rangeRadius', $event)"
+              @change="onNumberFieldChange(d, 'rangeRadius', $event)"
             />
           </label>
           <label v-if="d.source === 'topic'">
@@ -170,6 +186,24 @@
           <span v-if="d.renderer !== 'image' && state.pointCounts[d.topic]">
             {{ state.pointCounts[d.topic].toLocaleString() }} 点/格
           </span>
+          <template v-if="d.renderer === 'points' && state.cloudMeta[d.topic]">
+            <span
+              class="actual-voxel"
+              :title="`桥端实际参数：体素 ${formatVoxel(state.cloudMeta[d.topic]!.voxel)}，上限 ${state.cloudMeta[d.topic]!.maxPoints.toLocaleString()}，裁剪前 ${state.cloudMeta[d.topic]!.sourceCount.toLocaleString()} 点`"
+            >
+              实际体素 {{ formatVoxel(state.cloudMeta[d.topic]!.voxel) }}
+            </span>
+            <span v-if="state.cloudMeta[d.topic]!.rangeRadius > 0" class="range-active">
+              范围 {{ formatRadius(state.cloudMeta[d.topic]!.rangeRadius) }}m
+            </span>
+            <span
+              v-else-if="d.rangeRadius > 0"
+              class="warn-text"
+              title="机器人位姿不可用、话题不是 map 帧或桥端版本过旧，已回退全局点云"
+            >
+              范围未生效
+            </span>
+          </template>
           <span v-if="state.stats[d.topic]?.encodeMs">
             编码 {{ state.stats[d.topic].encodeMs!.toFixed(1) }}ms
           </span>
@@ -519,26 +553,29 @@ function doAddDisplay(): void {
 // 编辑中的数字输入保留原始字符串，避免 500ms 状态刷新触发重渲染时把输入值改回旧值
 const editingNumbers = reactive<Record<string, string>>({})
 
-function numberFieldKey(id: string, field: 'voxel' | 'max'): string {
+type NumberField = 'voxel' | 'max' | 'rangeRadius'
+
+function numberFieldKey(id: string, field: NumberField): string {
   return `${id}:${field}`
 }
 
-function numberFieldValue(d: DisplayItem, field: 'voxel' | 'max'): string | number {
+function numberFieldValue(d: DisplayItem, field: NumberField): string | number {
   const key = numberFieldKey(d.id, field)
   return key in editingNumbers ? editingNumbers[key] : d[field]
 }
 
-function onNumberFieldInput(d: DisplayItem, field: 'voxel' | 'max', event: Event): void {
+function onNumberFieldInput(d: DisplayItem, field: NumberField, event: Event): void {
   const raw = (event.target as HTMLInputElement).value
   editingNumbers[numberFieldKey(d.id, field)] = raw
   if (raw === '') return
   const n = Number(raw)
   if (!Number.isFinite(n)) return
-  if (field === 'voxel') updateDisplay(d.id, { voxel: Math.max(0, Math.min(1, n)) })
+  if (field === 'voxel') updateDisplay(d.id, { voxel: Math.max(0, Math.min(2, n)) })
+  else if (field === 'rangeRadius') updateDisplay(d.id, { rangeRadius: Math.max(0, Math.min(500, n)) })
   else updateDisplay(d.id, { max: Math.max(0, Math.round(n)) })
 }
 
-function onNumberFieldChange(d: DisplayItem, field: 'voxel' | 'max', event: Event): void {
+function onNumberFieldChange(d: DisplayItem, field: NumberField, event: Event): void {
   onNumberFieldInput(d, field, event)
   delete editingNumbers[numberFieldKey(d.id, field)]
 }
@@ -653,6 +690,14 @@ function formatBytes(n: number): string {
   if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(2)} MB`
   if (n >= 1024) return `${(n / 1024).toFixed(2)} KB`
   return `${n} B`
+}
+
+function formatVoxel(v: number): string {
+  return v > 0 ? `${v.toFixed(2)}m` : '无压缩'
+}
+
+function formatRadius(v: number): string {
+  return Number.isInteger(v) ? String(v) : v.toFixed(1)
 }
 
 const busy = computed(() => state.servicePending || state.status !== 'open')
@@ -1194,6 +1239,14 @@ onBeforeUnmount(() => {
 
 .manual-tag {
   color: #fbbf24;
+}
+
+.actual-voxel {
+  color: #7dd3fc;
+}
+
+.range-active {
+  color: #34d399;
 }
 
 .topic-thumb {

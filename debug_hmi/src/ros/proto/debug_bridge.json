@@ -480,6 +480,26 @@
             "origin_z": {
               "type": "double",
               "id": 13
+            },
+            "max_points": {
+              "type": "uint32",
+              "id": 14
+            },
+            "source_count": {
+              "type": "uint32",
+              "id": 15
+            },
+            "range_radius": {
+              "type": "float",
+              "id": 16
+            },
+            "center_x": {
+              "type": "double",
+              "id": 17
+            },
+            "center_y": {
+              "type": "double",
+              "id": 18
             }
           }
         },
@@ -617,6 +637,10 @@
             "keep_cache": {
               "type": "bool",
               "id": 18
+            },
+            "range_radius": {
+              "type": "float",
+              "id": 19
             }
           },
           "nested": {

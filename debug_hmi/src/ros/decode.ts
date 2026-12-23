@@ -18,6 +18,16 @@ export interface CloudData {
   frame: string
   bbox: Vec3Box | null
   stamp?: number
+  /** 桥端实际生效的压缩体素 (m); 0 = 未做体素压缩/旧桥端 */
+  voxel?: number
+  /** 桥端实际生效的点数上限 (裁剪+体素去重后) */
+  maxPoints?: number
+  /** 裁剪/体素前的原始点数 */
+  sourceCount?: number
+  /** 桥端实际生效的机器人半径裁剪 (m); 0 = 未裁剪 */
+  rangeRadius?: number
+  /** 半径裁剪中心 (map 帧, 当前机器人位置) */
+  center?: { x: number; y: number } | null
 }
 
 export interface GridData {

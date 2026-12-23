@@ -25,6 +25,11 @@ interface CachedCloudRecord {
   intensity: Float32Array | null
   bbox: CloudData['bbox']
   stamp?: number
+  voxel?: number
+  maxPoints?: number
+  sourceCount?: number
+  rangeRadius?: number
+  center?: CloudData['center']
 }
 
 interface CachedGridRecord {
@@ -129,6 +134,11 @@ export function saveDisplayCloudCache(id: string, cloud: CloudData): Promise<voi
     intensity: cloud.intensity ?? null,
     bbox: cloud.bbox,
     stamp: cloud.stamp,
+    voxel: cloud.voxel,
+    maxPoints: cloud.maxPoints,
+    sourceCount: cloud.sourceCount,
+    rangeRadius: cloud.rangeRadius,
+    center: cloud.center,
   }
   return enqueueWrite(id, () => putRecord(id, record)).catch(() => {
     /* 配额不足/浏览器禁用时不影响实时显示 */
@@ -173,6 +183,11 @@ export async function loadDisplayCloudCache(id: string): Promise<CloudData | nul
       frame: rec.frame || 'map',
       bbox: rec.bbox ?? null,
       stamp: rec.stamp,
+      voxel: rec.voxel,
+      maxPoints: rec.maxPoints,
+      sourceCount: rec.sourceCount,
+      rangeRadius: rec.rangeRadius,
+      center: rec.center ?? null,
     }
   } catch {
     return null

@@ -120,8 +120,9 @@ export class DebugRosClient {
     })
     this.bridge.onStatus((status) => {
       const text = String(status.message || '')
-      if (/(waiting|capturing|encoding|map\.pcd|global_map)/i.test(text)) {
-        this.emitLog('info', `${status.stream}: ${text}`)
+      if (/(waiting|capturing|encoding|downsampled|map\.pcd|global_map|range|robot pose|frame too big)/i.test(text)) {
+        const warn = /(unavailable|ignored|too big)/i.test(text)
+        this.emitLog(warn ? 'warn' : 'info', `${status.stream}: ${text}`)
       }
     })
     this.bridge.onTf((update) => {
