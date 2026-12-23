@@ -129,6 +129,7 @@ import {
   onTopicCloud,
   onTopicGrid,
   pushLog,
+  recordCloudMeta,
   ros,
   setMeasureMode,
   setMeasurePoint,
@@ -250,7 +251,7 @@ async function restoreDisplayCaches(): Promise<void> {
       const cloud = await loadDisplayCloudCache(d.id)
       if (!cloud) continue
       lastTopicCloud.set(d.topic, cloud)
-      state.pointCounts[d.topic] = cloud.count
+      recordCloudMeta(d.topic, cloud)
       if (d.enabled) renderTopicCloud(d, cloud)
       restored++
     } else if (d.renderer === 'grid') {
@@ -664,7 +665,7 @@ function renderTopicCloud(
   entry.layer.setSize(d.pointSize)
   entry.layer.setVisible(true)
   placeInMap(entry.layer.object, cloud.frame || 'map')
-  state.pointCounts[d.topic] = cloud.count
+  recordCloudMeta(d.topic, cloud)
 }
 
 function applyTopicCloud(topic: string, cloud: CloudData): void {

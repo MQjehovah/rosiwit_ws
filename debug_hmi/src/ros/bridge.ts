@@ -164,11 +164,14 @@ export interface SubscribeOptions {
   /** 体素边长（m） */
   voxel?: number
   max?: number
+  /** >0: 以机器人当前位置为圆心只返回该半径(m)内的点云（map 帧） */
+  rangeRadius?: number
 }
 
 export interface RequestOptions {
   voxel?: number
   max?: number
+  rangeRadius?: number
   refresh?: boolean
   timeout?: number
 }
@@ -446,6 +449,7 @@ export class BridgeClient {
       rate_hz: opts.rate,
       voxel: opts.voxel ?? 0,
       max_points: opts.max ?? 0,
+      range_radius: opts.rangeRadius ?? 0,
       manual: opts.rate <= 0,
     })
   }
@@ -470,6 +474,7 @@ export class BridgeClient {
       stream,
       voxel: opts.voxel ?? 0,
       max_points: opts.max ?? 0,
+      range_radius: opts.rangeRadius ?? 0,
       refresh: !!opts.refresh,
     })
   }
@@ -480,7 +485,7 @@ export class BridgeClient {
     stream: string,
     timeout = 120000,
     refresh = false,
-    opts: { voxel?: number; max?: number } = {},
+    opts: { voxel?: number; max?: number; rangeRadius?: number } = {},
   ): Promise<void> {
     const bucket = this.anyWaiters.get(stream) ?? []
     this.anyWaiters.set(stream, bucket)
@@ -489,6 +494,7 @@ export class BridgeClient {
       stream,
       voxel: opts.voxel ?? 0,
       max_points: opts.max ?? 0,
+      range_radius: opts.rangeRadius ?? 0,
       refresh,
     })
   }

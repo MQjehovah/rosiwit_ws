@@ -75,14 +75,25 @@ export async function decodeCloud(frame: any): Promise<CloudData> {
       for (let i = 0; i < count; i++) intensity[i] = rawI[i]
     }
   }
+  const rangeRadius = Number(frame.range_radius) || 0
+  const maxPoints = Number(frame.max_points) || 0
+  const sourceCount = Number(frame.source_count) || 0
   return {
     positions,
     colors,
     intensity,
     count,
-    total: count,
+    total: sourceCount || count,
     frame: frame.header?.frame_id || 'map',
     bbox: count ? { min: [minX, minY, minZ], max: [maxX, maxY, maxZ] } : null,
     stamp: Number(frame.header?.stamp) || 0,
+    voxel: Number(frame.voxel) || 0,
+    maxPoints: maxPoints || undefined,
+    sourceCount: sourceCount || undefined,
+    rangeRadius,
+    center:
+      rangeRadius > 0
+        ? { x: Number(frame.center_x) || 0, y: Number(frame.center_y) || 0 }
+        : null,
   }
 }
