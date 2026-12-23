@@ -25,6 +25,7 @@ import { quatToRpy, TfTree } from './tf'
 import { TopicRateTracker, computeTopicTtl, isTopicActive } from './topicStats'
 import { mergeRobotShadow } from './robotShadow'
 import { polygonAreaPerimeter } from './coords'
+import { deleteDisplayFrameCache } from './topicCache'
 
 const LAN_URL = 'ws://192.168.1.100:9100'
 /** 远程隧道地址（来自 .env.local，通常带 token，不写进源码） */
@@ -519,6 +520,7 @@ export function removeDisplay(id: string): void {
   const [item] = state.displays.splice(i, 1)
   unsubscribeDisplay(item)
   if (item.source === 'topic' && item.topic.startsWith('/')) bridge.setTopicCache(item.topic, false)
+  void deleteDisplayFrameCache(id)
   PCD_CLOUDS.delete(id)
   delete state.pcdCounts[id]
   state.pcdVersion++
@@ -610,7 +612,9 @@ export function changeDisplaySource(id: string, source: 'topic' | 'pcd'): void {
 export function updateDisplay(id: string, patch: Partial<DisplayItem>): void {
   const d = state.displays.find((x) => x.id === id)
   if (!d) return
+  const rendererChanged = patch.renderer !== undefined && patch.renderer !== d.renderer
   Object.assign(d, patch)
+  if (rendererChanged) void deleteDisplayFrameCache(id)
   saveDisplays()
   if (d.enabled && d.source === 'topic') subscribeDisplay(d)
   else unsubscribeDisplay(d)
@@ -641,9 +645,13 @@ export function setDisplayCache(id: string, enabled: boolean): void {
   const d = state.displays.find((x) => x.id === id)
   if (!d) return
   d.cacheLast = enabled
+  if (!enabled) void deleteDisplayFrameCache(id)
   applyTopicCache(d)
   saveDisplays()
-  pushLog('info', `${d.topic} 消息缓存已${enabled ? '开启（保留最后一次）' : '关闭'}`)
+  pushLog(
+    'info',
+    `${d.topic} 缓存${enabled ? '开启（前端保存最后一帧 + 桥端保留最后一条）' : '关闭'}`,
+  )
 }
 
 // -------------------------------------------------------------- plugins
