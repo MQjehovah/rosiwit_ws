@@ -379,6 +379,11 @@ std::vector<Constraint> ScanContextLoopClosure::detectConstraintsBatch() {
     std::vector<BatchMatchRecord> recs;
     BatchLoopRefine::match(kfs, m_batch, recs);
     const double t_match = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    size_t n_done = 0;
+    for (const BatchMatchRecord& r : recs) {
+        if (r.i >= 0 && (r.near_done || r.has_far)) ++n_done;
+    }
+    const bool budget_hit = m_batch.time_budget_s > 0.0 && t_match >= m_batch.time_budget_s;
     if (!m_batch.dump_dir.empty()) {
         // 精化前的关键帧 (位姿 + 近距 2D 点), 供离线评估/复算; 写失败只记日志
         try {
@@ -401,10 +406,13 @@ std::vector<Constraint> ScanContextLoopClosure::detectConstraintsBatch() {
     std::vector<BatchLoop> loops;
     size_t stats[4], demoted = 0, n_far = 0;
     BatchLoopRefine::buildLoops(kfs, m_batch, recs, loops, stats, &demoted, &n_far);
-    std::cout << "[ScanContextLC] batch refine: " << kfs.size() << " keyframes, " << recs.size()
-              << " pairs matched in " << t_match << " s; loops " << loops.size() << " (near " << loops.size() - n_far
-              << ": match failed " << stats[0] << ", inlier " << stats[1] << ", ambiguous " << stats[2] << ", unobservable "
-              << stats[3] << "; longitudinal demoted " << demoted << "; far " << n_far << ")" << std::endl;    if (loops.empty()) return out;
+    std::cout << "[ScanContextLC] batch refine: " << kfs.size() << " keyframes, " << n_done << "/"
+              << recs.size() << " pairs matched in " << t_match << " s"
+              << (budget_hit ? " (time budget hit)" : "") << "; loops " << loops.size() << " (near "
+              << loops.size() - n_far << ": match failed " << stats[0] << ", inlier " << stats[1]
+              << ", ambiguous " << stats[2] << ", unobservable " << stats[3]
+              << "; longitudinal demoted " << demoted << "; far " << n_far << ")" << std::endl;
+    if (loops.empty()) return out;
     std::vector<double> poses;
     bool sane = true;
     const std::string log = BatchLoopRefine::solve(kfs, m_batch, loops, poses, &sane);

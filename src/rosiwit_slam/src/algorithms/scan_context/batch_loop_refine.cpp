@@ -4,6 +4,7 @@
 #include <ceres/ceres.h>
 #include <yaml-cpp/yaml.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <fstream>
 #include <sstream>
@@ -109,15 +110,20 @@ void BatchLoopRefine::match(const std::vector<BatchLoopKeyframe>& kfs, const Bat
             if (d <= radius) pairs.emplace_back(i, j);
         }
     }
+    const auto t_start = std::chrono::steady_clock::now();
     std::vector<ScanMatcher2D::Points> sub_fine(n), sub_coarse(n);
+#pragma omp parallel for schedule(dynamic, 4)
     for (int i = 0; i < n; ++i) buildSubmap(kfs, i, p.submap_half, p.submap_voxel, sub_fine[i], sub_coarse[i]);
     const bool have_far = want_far;
     std::vector<ScanMatcher2D::Points> far_fine, far_coarse;
     if (have_far) {
         far_fine.resize(n); far_coarse.resize(n);
+#pragma omp parallel for schedule(dynamic, 4)
         for (int i = 0; i < n; ++i) buildFarSubmap(kfs, i, p.far_half, far_fine[i], far_coarse[i]);
     }
-    out.resize(pairs.size());
+    // 初始化为无效记录 (-1): 时间预算耗尽后未匹配的配对在 buildLoops/alignedPairCount 里被跳过
+    out.assign(pairs.size(), BatchMatchRecord{});
+    for (auto& r : out) { r.i = -1; r.j = -1; }
     MatcherConfig2D mc;
     mc.t_max = p.t_max;
     mc.yaw_max_deg = p.yaw_max_deg;
@@ -142,6 +148,11 @@ void BatchLoopRefine::match(const std::vector<BatchLoopKeyframe>& kfs, const Bat
 #endif
 #pragma omp parallel for schedule(dynamic, 4)
     for (int q = 0; q < (int)pairs.size(); ++q) {
+        if (p.time_budget_s > 0.0) {
+            const double elapsed = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - t_start).count();
+            if (elapsed > p.time_budget_s) continue;
+        }
         const int i = pairs[q].first, j = pairs[q].second;
         BatchMatchRecord& rec = out[q];
         rec.i = i; rec.j = j;
@@ -375,11 +386,13 @@ size_t BatchLoopRefine::alignedPairCount(const std::vector<BatchLoopKeyframe>& k
                                          const std::vector<BatchMatchRecord>& recs, const std::vector<double>& poses) {
     const int n = (int)kfs.size();
     std::vector<ScanMatcher2D::Points> sub_fine(n), sub_coarse(n);
+#pragma omp parallel for schedule(dynamic, 4)
     for (int i = 0; i < n; ++i) buildSubmap(kfs, i, p.submap_half, p.submap_voxel, sub_fine[i], sub_coarse[i]);
     const double inl = 0.10;
     size_t cnt = 0;
     for (const BatchMatchRecord& r : recs) {
         if (r.i < 0 || r.j < 0 || r.i >= n || r.j >= n) continue;
+        if (!r.near_done && !r.has_far) continue;   // 时间预算跳过/未匹配的配对不参与统计
         if (sub_fine[r.i].size() < 30 || sub_fine[r.j].size() < 30) continue;
         const double yaw = wrapPi(poses[3 * r.i + 2] - poses[3 * r.j + 2]);
         const double c = std::cos(poses[3 * r.j + 2]), s = std::sin(poses[3 * r.j + 2]);
@@ -410,6 +423,7 @@ void BatchLoopRefine::loadParams(const YAML::Node& b, BatchLoopParams& p) {
     if (b["radius"]) p.radius = b["radius"].as<double>();
     if (b["gap"]) p.gap = b["gap"].as<int>();
     if (b["stride"]) p.stride = b["stride"].as<int>();
+    if (b["time_budget_s"]) p.time_budget_s = b["time_budget_s"].as<double>();
     if (b["t_max"]) p.t_max = b["t_max"].as<double>();
     if (b["yaw_max_deg"]) p.yaw_max_deg = b["yaw_max_deg"].as<double>();
     if (b["submap_half"]) p.submap_half = b["submap_half"].as<int>();
