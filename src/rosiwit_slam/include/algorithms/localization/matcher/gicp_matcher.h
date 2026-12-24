@@ -36,6 +36,7 @@ public:
     bool match(const CloudType::Ptr& scan, const PoseStamped& guess,
                MatchResult& out) override;
     double evaluateResidual(const CloudType::Ptr& scan, const PoseStamped& pose) override;
+    double evaluatePoseCoverage(const CloudType::Ptr& scan, const PoseStamped& pose) override;
 
 protected:
     void setTargetImpl(const CloudType::Ptr& target, bool voxelized,

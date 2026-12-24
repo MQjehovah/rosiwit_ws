@@ -9,7 +9,7 @@
 // 漂移无法摊平; (2) 掠射 free 证据按帧计数, 静止时误删真实几何。
 //
 // v2 (ROLL 式):
-//   * 桥接期的扫描按【关键帧】注册 (每 kf_min_dist 米一个),
+//   * 桥接期的扫描按【关键帧】注册 (每 kf_min_dist 米或原地转向约 15° 一个),
 //     每个关键帧带着自己注册时的估计位姿 —— 保留来源信息
 //   * 段结束时 (重锚成功), 用可靠匹配位姿作为末端约束, 把整段的漂移按关键帧
 //     序号线性摊平 (ROLL Fig.3 两全局因子位姿图的简化闭式解) —— 段级修正
@@ -65,6 +65,13 @@ public:
   ///   现在与 pointsWorld() 同源: 脏了就先构建, 不脏直接返回缓存。
   size_t size() const { return pointsWorld()->size(); }
   size_t keyframes() const { return m_kfs.size(); }
+  /// 最新关键帧的注册位姿 (无关键帧时返回 false). 供段级修正把"末端可靠位姿"
+  /// 换算到该关键帧时刻, 避免把关键帧之后的运动误当成漂移摊进子图.
+  bool lastKeyframePose(PoseStamped& out) const {
+    if (m_kfs.empty()) return false;
+    out = m_kfs.back().pose;
+    return true;
+  }
   /// 不触发重建的点数 (上次建成视图时的值)。
   /// 2026-12-02 审计 I3: size() 会重建视图并写 view_, 不能在 m_session_map_mu 外调;
   ///   诊断/门控用这个缓存值。
@@ -101,6 +108,11 @@ public:
   /// 关闭并清空 (重新看到高可信几何时调用)
   void deactivate();
 
+  /// 修正前状态快照: 用于重锚/大修正失败时回滚 (点云共享只读, 修正路径会新分配点云;
+  /// update 写入空关键帧前也会换新指针, 因此快照不会被后续修改污染).
+  struct Snapshot;
+  Snapshot snapshot() const;
+  void restore(const Snapshot& s);
 
   /// 段内关键帧 (注册位姿 + 世界系点云)。走出覆盖时整体交给 w 账本融合。
   struct EpKf {
@@ -133,6 +145,34 @@ private:
   /// 该体素是否只被过少的关键帧看到 (动态瞬态)。缺记录时按"支持"处理 (不误删)。
   bool voxelTransient(int64_t vk) const;
 
+  // 体素表 (2026-12-02 优化, 代替原 体素命中表 与"全帧重建视图"):
+  //   每个体素记 代表点 (第一个看到它的关键帧的点) + 出现过它的关键帧数 + 最后一个含它的关键帧序号。
+  //   关键帧存点时增量维护 (O(帧点数)), 视图 = 遍历这张表的线性扫描 (O(体素数), 不再每帧把所有关键帧的点
+  //   重新哈希去重 —— 桥接期间每秒几十万次哈希插入是跟踪线程持 m_session_map_mu 等的大头)。
+  //   关键帧离开/裁剪时计数减回 (表随关键帧生灭, 不再需要按距离裁表)。
+  struct VoxRep {
+    float x = 0.f, y = 0.f, z = 0.f;   // 代表点
+    uint8_t n = 0;                     // 含此体素的关键帧数 (cap 255)
+    uint32_t last_kf = 0;              // 最后一个含它的关键帧序号
+  };
+
+public:
+  struct Snapshot {
+    Config cfg;
+    bool active = false;
+    PoseStamped anchor;
+    double created_s = 0.0;
+    Eigen::Vector3d robot_trans = Eigen::Vector3d::Zero();
+    Eigen::Matrix3d robot_rot = Eigen::Matrix3d::Identity();
+    bool have_robot = false;
+    std::vector<EpKf> kfs;
+    Eigen::Vector3d last_kf_pos = Eigen::Vector3d::Zero();
+    std::unordered_map<int64_t, VoxRep> vox_rep;
+    uint32_t kf_seq = 0;
+    uint32_t frame = 0;
+  };
+
+private:
   Config cfg_;
   bool active_ = false;
   PoseStamped anchor_;               // 兼容字段 (= 开图位姿)
@@ -144,16 +184,6 @@ private:
   std::vector<EpKf> m_kfs;           // 段内关键帧
   Eigen::Vector3d m_last_kf_pos_ = Eigen::Vector3d::Zero();
 
-  // 体素表 (2026-12-02 优化, 代替原 体素命中表 与"全帧重建视图"):
-  //   每个体素记 代表点 (第一个看到它的关键帧的点) + 出现过它的关键帧数 + 最后一个含它的关键帧序号。
-  //   关键帧存点时增量维护 (O(帧点数)), 视图 = 遍历这张表的线性扫描 (O(体素数), 不再每帧把所有关键帧的点
-  //   重新哈希去重 —— 桥接期间每秒几十万次哈希插入是跟踪线程持 m_session_map_mu 等的大头)。
-  //   关键帧离开/裁剪时计数减回 (表随关键帧生灭, 不再需要按距离裁表)。
-  struct VoxRep {
-    float x = 0.f, y = 0.f, z = 0.f;   // 代表点
-    uint8_t n = 0;                     // 含此体素的关键帧数 (cap 255)
-    uint32_t last_kf = 0;              // 最后一个含它的关键帧序号
-  };
   std::unordered_map<int64_t, VoxRep> vox_rep_;
   uint32_t m_kf_seq = 0;
   uint32_t m_frame = 0;

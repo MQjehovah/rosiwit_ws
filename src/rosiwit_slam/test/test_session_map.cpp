@@ -322,6 +322,24 @@ TEST(SessionMap, StationaryUpdatesDoNotGrowKeyframes) {
   EXPECT_EQ(sm.size(), 3u);
 }
 
+// 原地转向也必须产出新关键帧: 否则新看到的视角永远不进入子图.
+TEST(SessionMap, InPlaceYawUpdateCreatesNewKeyframe) {
+  SessionMap sm;
+  SessionMap::Config c;
+  c.radius = 35.0;
+  c.voxel = 0.15;
+  c.max_points = 100000;
+  c.kf_min_dist = 1.0;
+  c.min_kf_hits = 1;
+  sm.configure(c);
+  sm.reset(makePose(0.0, 0.0, 0.0), 0.0);
+  auto cloud = makeCloud({{1.0, 0.0, 0.0}});
+  sm.update(*cloud, makePose(0.0, 0.0, 0.0));
+  ASSERT_EQ(sm.keyframes(), 1u);
+  sm.update(*cloud, makePose(0.0, 0.0, 30.0 * M_PI / 180.0));
+  EXPECT_GE(sm.keyframes(), 2u);
+}
+
 // 原地来回开 (永不出 radius) 时, 仅靠距离规则仍会无限长 -> 必须有硬上限 (FIFO 丢最老)
 TEST(SessionMap, KeyframeCountIsCappedInsideRadius) {
   SessionMap sm;
@@ -446,6 +464,74 @@ TEST(SessionMap, ExitCorrectionKeepsPointsRigidWithKeyframePose) {
     const PointType& got = kfs[2].world->points[j];
     EXPECT_LT((Eigen::Vector3d(got.x, got.y, got.z) - want).norm(), 1e-5) << "point " << j;
   }
+}
+
+TEST(SessionMap, SnapshotRestoresBeforeExitCorrection) {
+  SessionMap sm;
+  sm.configure(cfgExit());
+  const double roll = 40.0;
+  sm.reset(mountedPose(0.0, 0.30, roll), 10.0);
+  for (int k = 0; k < 3; ++k)
+    sm.update(*makeCloud(exitScan()), mountedPose(2.0 * k, 0.30 + 0.10 * k, roll));
+
+  const auto before = sm.popAllKfs(false);
+  // 重新构建同样状态用于快照测试.
+  SessionMap sm2;
+  sm2.configure(cfgExit());
+  sm2.reset(mountedPose(0.0, 0.30, roll), 10.0);
+  for (int k = 0; k < 3; ++k)
+    sm2.update(*makeCloud(exitScan()), mountedPose(2.0 * k, 0.30 + 0.10 * k, roll));
+  const SessionMap::Snapshot snap = sm2.snapshot();
+  PoseStamped reliable = mountedPose(4.0, 0.50, roll);
+  reliable.trans += Eigen::Vector3d(1.5, -0.8, 0.2);
+  reliable.rot = Eigen::AngleAxisd(20.0 * M_PI / 180.0, Eigen::Vector3d::UnitZ()).toRotationMatrix() *
+                 reliable.rot;
+  ASSERT_EQ(sm2.applyExitCorrection(reliable), 3u);
+  sm2.restore(snap);
+
+  const auto after = sm2.popAllKfs(false);
+  ASSERT_EQ(before.size(), after.size());
+  for (size_t i = 0; i < before.size(); ++i) {
+    EXPECT_LT((before[i].pose.trans - after[i].pose.trans).norm(), 1e-9);
+    EXPECT_LT((before[i].pose.rot - after[i].pose.rot).norm(), 1e-9);
+    ASSERT_EQ(before[i].world->size(), after[i].world->size());
+    for (size_t j = 0; j < before[i].world->size(); ++j) {
+      EXPECT_FLOAT_EQ(before[i].world->points[j].x, after[i].world->points[j].x);
+      EXPECT_FLOAT_EQ(before[i].world->points[j].y, after[i].world->points[j].y);
+      EXPECT_FLOAT_EQ(before[i].world->points[j].z, after[i].world->points[j].z);
+    }
+  }
+}
+
+TEST(SessionMap, SnapshotIsolatedFromResetAndNewUpdates) {
+  SessionMap sm;
+  sm.configure(cfgExit());
+  sm.reset(makePose(0.0), 1.0);
+  sm.update(*makeCloud({{1.0, 0.0, 0.0}}), makePose(0.0));
+  auto before = sm.pointsWorld();
+  ASSERT_EQ(before->size(), 1u);
+  const float old_x = before->points[0].x;
+  const SessionMap::Snapshot snap = sm.snapshot();
+
+  sm.reset(makePose(10.0), 2.0);
+  sm.update(*makeCloud({{2.0, 0.0, 0.0}}), makePose(10.0));
+  sm.restore(snap);
+  auto after = sm.pointsWorld();
+  ASSERT_EQ(after->size(), 1u);
+  EXPECT_NEAR(after->points[0].x, old_x, 1e-6);
+}
+
+TEST(SessionMap, LastKeyframePoseTracksNewestKeyframe) {
+  SessionMap sm;
+  sm.configure(cfgKfEveryUpdate(50.0, 0.05, 1000));
+  sm.reset(makePose(0.0), 1.0);
+  PoseStamped p = makePose(0.0);
+  EXPECT_TRUE(sm.lastKeyframePose(p));
+  EXPECT_DOUBLE_EQ(p.trans.x(), 0.0);
+  sm.update(*makeCloud(exitScan()), makePose(0.0));
+  sm.update(*makeCloud(exitScan()), makePose(2.0));
+  ASSERT_TRUE(sm.lastKeyframePose(p));
+  EXPECT_DOUBLE_EQ(p.trans.x(), 2.0);
 }
 
 int main(int argc, char** argv) {

@@ -199,7 +199,7 @@ bool GicpMatcher::match(const CloudType::Ptr& scan, const PoseStamped& guess,
         if (c2.allFinite() && c2(0, 0) > 0.0 && c2(1, 1) > 0.0) out.tilt_cov = c2;
     }
     const auto t2 = std::chrono::steady_clock::now();
-    const CoverageStats cs = evaluateCoverage(m_kdtree, *src, T, m_cfg.inlier_dist, 3000,
+    const CoverageStats cs = ::rosiwit_slam::evaluateCoverage(m_kdtree, *src, T, m_cfg.inlier_dist, 3000,
                                               m_target_w.empty() ? nullptr : &m_target_w);
     ms_eval = ms_since(t2);
     out.ms_eval = ms_eval;
@@ -226,32 +226,32 @@ bool GicpMatcher::match(const CloudType::Ptr& scan, const PoseStamped& guess,
                     Eigen::AngleAxisd(dy * M_PI / 180.0, Eigen::Vector3d::UnitZ()).toRotationMatrix()
                     * T.block<3,3>(0,0);
                 std::cout << " yaw" << dy << "="
-                          << evaluateCoverage(m_kdtree, *src, Tp, m_cfg.inlier_dist).coverage;
+                          << ::rosiwit_slam::evaluateCoverage(m_kdtree, *src, Tp, m_cfg.inlier_dist).coverage;
             }
             for (double dx : {-0.5, -0.25, 0.25, 0.5}) {
                 Eigen::Matrix4d Tp = T;
                 Tp(0,3) += dx;
                 std::cout << " x" << dx << "="
-                          << evaluateCoverage(m_kdtree, *src, Tp, m_cfg.inlier_dist).coverage;
+                          << ::rosiwit_slam::evaluateCoverage(m_kdtree, *src, Tp, m_cfg.inlier_dist).coverage;
             }
             for (double dy : {-0.5, -0.25, 0.25, 0.5}) {
                 Eigen::Matrix4d Tp = T;
                 Tp(1,3) += dy;
                 std::cout << " y" << dy << "="
-                          << evaluateCoverage(m_kdtree, *src, Tp, m_cfg.inlier_dist).coverage;
+                          << ::rosiwit_slam::evaluateCoverage(m_kdtree, *src, Tp, m_cfg.inlier_dist).coverage;
             }
             for (double dz : {-0.2, 0.2}) {
                 Eigen::Matrix4d Tp = T;
                 Tp(2,3) += dz;
                 std::cout << " z" << dz << "="
-                          << evaluateCoverage(m_kdtree, *src, Tp, m_cfg.inlier_dist).coverage;
+                          << ::rosiwit_slam::evaluateCoverage(m_kdtree, *src, Tp, m_cfg.inlier_dist).coverage;
             }
             std::cout << std::endl;
         }
     }
     // 诚实覆盖率: 同一阈值, 但分母是未做动态剔除的全部降采样点
     if (src_all && src_all != src)
-        out.fitness_all = evaluateCoverage(m_kdtree, *src_all, T, m_cfg.inlier_dist).coverage;
+        out.fitness_all = ::rosiwit_slam::evaluateCoverage(m_kdtree, *src_all, T, m_cfg.inlier_dist).coverage;
     else
         out.fitness_all = cs.coverage;
     out.rmse = cs.mean_dist;
@@ -388,6 +388,51 @@ double GicpMatcher::evaluateResidual(const CloudType::Ptr& scan, const PoseStamp
     CloudType::Ptr src = downsampleCloud(scan, m_cfg.voxel_resolution);
     return evaluatePoint2PlaneResidual(m_kdtree, *src, poseToMatrix(pose),
                                        m_cfg.max_correspondence_dist);
+}
+
+double GicpMatcher::evaluatePoseCoverage(const CloudType::Ptr& scan, const PoseStamped& pose) {
+    // 与 match() 完全同口径: 同一降采样体素 / 高度带裁剪 / 动态滤波 / inlier_dist /
+    // 点数打折. 区别只是不跑 GICP 求解, 直接在给定位姿上评分.
+    if (!m_target || m_target->empty() || !scan || scan->empty()) return -1.0;
+    CloudType::Ptr src = downsampleCloud(scan, m_cfg.scanVoxel());
+    if (!src || src->empty()) return -1.0;
+    const Eigen::Matrix4d T = poseToMatrix(pose);
+    if (m_cfg.match_z_filter && m_cfg.match_z_max > m_cfg.match_z_min) {
+        CloudType::Ptr kept(new CloudType());
+        kept->reserve(src->size());
+        if (m_cfg.crop_r_valid) {
+            const Eigen::Matrix3d& R = m_cfg.crop_r;
+            const double z_off = m_cfg.crop_t.z();
+            for (const auto& p : src->points) {
+                const double zf = R(2, 0) * p.x + R(2, 1) * p.y + R(2, 2) * p.z + z_off;
+                if (zf > m_cfg.match_z_min && zf < m_cfg.match_z_max) kept->push_back(p);
+            }
+        } else {
+            const Eigen::Matrix3d Rz = T.block<3, 3>(0, 0);
+            const double tz = T(2, 3);
+            for (const auto& p : src->points) {
+                const double wz = Rz(2, 0) * p.x + Rz(2, 1) * p.y + Rz(2, 2) * p.z + tz;
+                if (wz > m_cfg.match_z_min && wz < m_cfg.match_z_max) kept->push_back(p);
+            }
+        }
+        src = kept;
+    }
+    if (m_cfg.dynamic_filter && m_cfg.dynamic_dist > 0) {
+        src = filterByMapProximity(src, m_kdtree, T, m_cfg.dynamic_dist);
+        if (!src || src->empty()) return -1.0;
+    }
+    if (src->size() < static_cast<size_t>(std::max(1, m_cfg.min_match_points))) return -1.0;
+    const CoverageStats cs =
+        ::rosiwit_slam::evaluateCoverage(m_kdtree, *src, T, m_cfg.inlier_dist, 3000,
+                                         m_target_w.empty() ? nullptr : &m_target_w);
+    double fitness = cs.coverage;
+    if (m_cfg.min_coverage_points > 0 &&
+        src->size() < static_cast<size_t>(m_cfg.min_coverage_points) &&
+        cs.inliers < m_cfg.min_inliers_full_score) {
+        fitness = cs.coverage * static_cast<double>(src->size()) /
+                  static_cast<double>(m_cfg.min_coverage_points);
+    }
+    return fitness;
 }
 
 } // namespace rosiwit_slam

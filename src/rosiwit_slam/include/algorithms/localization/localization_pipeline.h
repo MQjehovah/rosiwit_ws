@@ -29,6 +29,8 @@
 #include "algorithms/localization/elevator_2d_gate.h"   // localization.elevator.mode 解析 (纯函数)
 #include "algorithms/localization/localization_health.h"
 #include "algorithms/localization/localization_consensus.h"
+#include "algorithms/localization/base_reanchor_arbiter.h"
+#include "algorithms/localization/submap_step_policy.h"
 #include "algorithms/localization/dynamic/voxel_visibility_filter.h"
 #include "algorithms/localization/landmark/landmark_axis_tracker.h"
 #include "algorithms/localization/landmark/intensity_landmark_map.h"
@@ -185,6 +187,12 @@ private:
     bool m_target_building = false;
     PoseStamped m_target_req_center;
     uint64_t m_target_req_rev = 0;
+    // 子图代: 每次子图被重锚/搬移/丢弃时 +1. 联合目标必须带上建成时的代,
+    // 帧边界只接受与当前代一致的目标, 防止旧联合目标把位姿/子图拉回修正前.
+    uint64_t m_submap_epoch = 0;
+    uint64_t m_target_req_epoch = 0;
+    uint64_t m_spare_epoch = 0;
+    uint64_t m_cached_epoch = 0;
     bool m_spare_valid = false;
     bool m_spare_joint = false;           // spare 是桥接联合目标 (底图∪子图)
     CloudType::Ptr m_spare_target;
@@ -201,6 +209,8 @@ private:
     double m_last_joint_target_req = -1.0e9;   // 上一次联合目标请求的帧时间
     void targetBuildWorker();
     void requestTargetBuild(const PoseStamped& center, bool joint);
+    /// 子图内容/位姿被修正后调用: 推进代并请求尽快重建联合目标.
+    void bumpSubmapEpoch();
     CloudType::Ptr buildJointTarget(const PoseStamped& pose);   // 底图(剔判死点) ∪ 子图
     // 工作图 provider 访问锁: 后台建目标线程 (getLocalMap) 与地图更新线程的提交钩子
     // (addWorldPoint 往同一关键帧点云 push_back) 并发 -> 串行化。
@@ -409,10 +419,11 @@ private:
     // 锚质量判据 (行业标准): JtJ 最小特征值比 (Zhang, ICRA 2016) + 内点数 + w 支撑
     int    m_anchor_min_inliers = 50;     // 绝对下限(防 3 个点也当锚)
     double m_anchor_min_eig_ratio = 1e-3;
-    // 桥接状态机 (2026-11-29 最终版):
+    // 桥接状态机 (2026-12-24 重锚仲裁版):
     //   进入 = 对底图支撑 (fitness) < monitor.degraded_fitness 连续 m_anchor_patience 个 1Hz tick
-    //   退出 = 后台探测重锚提案: 对底图目标 GICP 后的 fitness_base >= monitor.credible_fitness
-    //          (relocation_fitness <= fitness_base < credible 只做一次段级漂移修正, 保持桥接)
+    //   纠正 = 后台纯底图 GICP: base_after 相对 base_before 有收益 + 多帧一致 + 非退化/姿态合理;
+    //          小修正对齐子图, 大修正丢弃重建; 不确定 Hold; 可重复纠正并有回滚快照.
+    //   退出 = 纠正后 base_after >= monitor.credible_fitness (否则保留桥接并继续用对齐后的子图)
     //   anchorOk 只用于写图门槛, 不再决定桥接。
     int    m_anchor_patience = 5;
     bool   m_ever_localized = false;      // 至少成功定位过一次 (之后才允许开会话地图/锚定)
@@ -452,13 +463,37 @@ private:
     Eigen::Vector3d m_probe_target_center = Eigen::Vector3d::Zero();
     double m_probe_target_built_s = -1.0;
     std::atomic<double> m_fitness_base{-1.0};        // 后台写, 跟踪线程读 (<0 = 未算)
+    std::atomic<double> m_fitness_base_after{-1.0};  // 纯底图 GICP 优化后得分 (诊断对比)
     std::mutex m_reanchor_mu;                        // 重锚提案 (后台写/帧边界采纳)
     MatchResult m_reanchor_result;                   // 探测的配准结果 (fitness/协方差)
     PoseStamped m_reanchor_input;                    // 探测的输入位姿 (算世界系修正量)
+    double m_reanchor_base_before = -1.0;            // 当前位姿在纯底图上的基线分
+    double m_reanchor_base_after = -1.0;             // 优化后位姿在纯底图上的得分
     uint64_t m_reanchor_gen = 0;
     bool m_reanchor_valid = false;
     bool m_reanchor_exit = false;        // true = 达到 credible, 采纳后退出桥接
-    std::atomic<bool> m_bridge_correction_done{false};  // 本次桥接已做过一次段级修正
+    BaseReanchorArbiter m_reanchor_arbiter;          // 多帧确认/门控/小修正或丢弃决策
+    int m_base_credible_streak = 0;                  // 当前位姿纯底图支撑连续可信的探测次数
+    // 修正前回退快照 (修正后下一轮探测若证明更差则回滚位姿与子图).
+    struct ReanchorRollback {
+        bool valid = false;
+        PoseStamped pose_before;
+        SessionMap::Snapshot submap;
+        Eigen::Matrix4d applied_correction = Eigen::Matrix4d::Identity();
+        double base_before = -1.0;
+        double base_after = -1.0;
+        double time = 0.0;
+        bool was_on_submap = false;
+        bool was_drop = false;      // 丢弃重建的修正不恢复旧子图, 只允许重新丢弃/重定位
+        int good_probes = 0;
+        int bad_probes = 0;
+    };
+    ReanchorRollback m_reanchor_rollback;
+    std::atomic<bool> m_reanchor_rollback_active{false};
+    void clearReanchorRollback() {
+        m_reanchor_rollback = ReanchorRollback();
+        m_reanchor_rollback_active.store(false);
+    }
     double m_last_status_log = -1.0;      // 1Hz 状态/log 块的上一次帧时间 (按实例, 不跨实例)
     // 锚定状态只有 m_on_submap 一个 (m_anchor_on_base 已合并, 见下)
     int    m_consistency_tick = 0;        // 子图↔先验一致性观测的节拍 (机器人侧新增)
@@ -555,7 +590,9 @@ private:
         m_session_map.deactivate();
         m_have_submap_anchor = false;   // 换图/重置后子图窗口锚必须重来
         m_on_submap = false;
-        m_bridge_correction_done = false;
+        m_reanchor_arbiter.reset();
+        m_base_credible_streak = 0;
+        clearReanchorRollback();
         m_escape_cnt = 0;               // 换图后逃逸候选作废
         m_escape_prev_valid = false;
     }

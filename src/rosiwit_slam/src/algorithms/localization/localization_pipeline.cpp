@@ -1282,8 +1282,24 @@ void LocalizationPipeline::runBaseProbeJob(const BaseProbeJob& job) {
         const double inlier = m_matcher_cfg.inlier_dist > 0.0 ? m_matcher_cfg.inlier_dist : 0.3;
         const CoverageStats cs = evaluateCoverage(kdtree, *ds, T, inlier, 1 << 30);
         if (job.generation != m_global_generation.load()) return;
-        m_fitness_base.store(cs.total > 0 ? cs.coverage : -1.0);
+        const double cov = cs.total > 0 ? cs.coverage : -1.0;
+        m_fitness_base.store(cov);
+        m_fitness_base_after.store(-1.0);
         m_fitness_base_t.store(std::chrono::steady_clock::now().time_since_epoch().count());
+        // 已退出桥接但仍在重锚回滚观察窗内: 发布当前位姿的纯底图覆盖率,
+        // 让下一轮确认及时发现"修正后其实更差"并回滚 (不跑 GICP, 不触发新修正).
+        if (m_reanchor_rollback_active.load()) {
+            std::lock_guard<std::mutex> lk(m_reanchor_mu);
+            m_reanchor_result = MatchResult();
+            m_reanchor_result.converged = true;
+            m_reanchor_result.pose = job.pose;
+            m_reanchor_input = job.pose;
+            m_reanchor_base_before = cov;
+            m_reanchor_base_after = cov;
+            m_reanchor_exit = false;
+            m_reanchor_gen = job.generation;
+            m_reanchor_valid = true;
+        }
         return;
     }
 
@@ -1309,6 +1325,7 @@ void LocalizationPipeline::runBaseProbeJob(const BaseProbeJob& job) {
         if (!base_crop || base_crop->size() < 100) {
             m_probe_target_valid = false;
             m_fitness_base.store(-1.0);
+            m_fitness_base_after.store(-1.0);
             return;
         }
         m_probe_matcher->setTarget(base_crop);
@@ -1317,20 +1334,50 @@ void LocalizationPipeline::runBaseProbeJob(const BaseProbeJob& job) {
         m_probe_target_center = job.pose.trans;
         m_probe_target_built_s = now_s;
     }
+    // ★同口径基线 (2026-12-24): 在跑 GICP 之前, 用**同一目标/同一扫描/同一评分口径**
+    //   评估当前联合位姿在纯底图上的得分 base_before; GICP 优化后的得分是 base_after.
+    //   只有 base_after 相对 base_before 有明确收益才值得重锚; 不能拿 base_after 直接
+    //   对相对固定阈值, 也不能拿桥接态联合 fitness 当底图支撑.
+    const double base_before_meas = m_probe_matcher->evaluatePoseCoverage(job.scan, job.pose);
+    const double ts = std::chrono::steady_clock::now().time_since_epoch().count();
     MatchResult pr;
     if (!m_probe_matcher->match(job.scan, job.pose, pr)) {
-        m_fitness_base.store(-1.0);   // 没收敛: 本秒未知, 不用 0 误触发 LOST
+        if (job.generation != m_global_generation.load()) return;
+        m_fitness_base.store(base_before_meas >= 0.0 ? base_before_meas : -1.0);
+        m_fitness_base_after.store(-1.0);
+        if (base_before_meas >= 0.0) m_fitness_base_t.store(ts);
+        // 发布无效观测: 跟踪线程据此清掉未确认的多帧累计 (不确定时保持不动).
+        std::lock_guard<std::mutex> lk(m_reanchor_mu);
+        m_reanchor_result = MatchResult();
+        m_reanchor_result.converged = false;
+        m_reanchor_input = job.pose;
+        m_reanchor_base_before = base_before_meas;
+        m_reanchor_base_after = -1.0;
+        m_reanchor_exit = false;
+        m_reanchor_gen = job.generation;
+        m_reanchor_valid = true;
         return;
     }
     if (job.generation != m_global_generation.load()) return;
-    // 诚实指标: 永远只对底图评分 (工作图, 不含子图 / 不自证)。
-    m_fitness_base.store(pr.fitness);
-    // 底图能给出重定位级支撑才算"可采纳的重锚提案"; 达标线以下只更新指标, 不动位姿。
-    if (pr.fitness < m_global_cfg.relocation_fitness) return;
+    // 非支持 evaluatePoseCoverage 的匹配器 (ndt2d/p2p 等) 回退到旧行为:
+    // base_before = base_after = pr.fitness, 由"连续 credible"无修正退出桥接.
+    const double base_before =
+        (base_before_meas >= 0.0) ? base_before_meas : pr.fitness;
+    // 诚实指标: 永远只对底图评分 (工作图, 不含子图 / 不自证). fitness_base 表示
+    // **当前位姿**在底图上的支撑; 优化后得分单独存 m_fitness_base_after.
+    m_fitness_base.store(base_before);
+    m_fitness_base_after.store(pr.fitness);
+    if (base_before >= 0.0) m_fitness_base_t.store(ts);
+    // 无论得分是否达到旧绝对线, 都把观测交给跟踪线程的多帧仲裁:
+    //   - 收益不足/退化/异常 -> Hold (并清空未确认状态)
+    //   - 连续确认有小修正 -> 对齐子图; 大修正 -> 丢弃重建
+    //   - base_after 仍低于 credible 时保留桥接, 不强行退出.
     {
         std::lock_guard<std::mutex> lk(m_reanchor_mu);
         m_reanchor_result = pr;
         m_reanchor_input = job.pose;
+        m_reanchor_base_before = base_before;
+        m_reanchor_base_after = pr.fitness;
         m_reanchor_exit = (pr.fitness >= m_monitor_cfg.credible_fitness);
         m_reanchor_gen = job.generation;
         m_reanchor_valid = true;
@@ -1774,6 +1821,7 @@ void LocalizationPipeline::targetBuildWorker() {
         m_target_req = false;
         const PoseStamped center = m_target_req_center;
         const uint64_t rev = m_target_req_rev;
+        const uint64_t req_epoch = m_target_req_epoch;
         const bool joint = m_target_req_joint;
         lk.unlock();
 
@@ -1813,6 +1861,7 @@ void LocalizationPipeline::targetBuildWorker() {
         m_spare_rev = m_maintainer ? m_maintainer->targetRevision() : 0;
         m_spare_valid = valid;
         m_spare_joint = joint;
+        m_spare_epoch = req_epoch;
         m_target_ready = true;
         m_target_building = false;
         lk.unlock();
@@ -1844,9 +1893,15 @@ void LocalizationPipeline::requestTargetBuild(const PoseStamped& center, bool jo
     m_target_req_center = center;
     m_target_req_rev = m_maintainer ? m_maintainer->targetRevision() : 0;
     m_target_req_joint = joint;
+    m_target_req_epoch = m_submap_epoch;
     m_target_req = true;
     m_target_building = true;
     m_target_cv.notify_all();
+}
+
+void LocalizationPipeline::bumpSubmapEpoch() {
+    ++m_submap_epoch;
+    m_last_joint_target_req = -1.0e9;   // 下一帧尽快请求新联合目标
 }
 
 std::string LocalizationPipeline::describe() const {
@@ -3716,6 +3771,9 @@ void LocalizationPipeline::adoptPoseRelock(const PoseStamped& pose, const char* 
             m_session_map.deactivate();
         }
     }
+    m_reanchor_arbiter.reset();
+    m_base_credible_streak = 0;
+    clearReanchorRollback();
     m_smoother.reset(m_pose);
     m_hyp.reset(m_pose);
     m_hyp_ambiguous_prev = false;
@@ -4218,6 +4276,9 @@ size_t LocalizationPipeline::settleSubmap(SettleReason why, const PoseStamped& a
     m_settle_kfs[idx] += n;
     m_flush_kfs_n += n;
     if (n > 0) {
+        // 已有证据离开子图进入 w 账本: 回滚旧快照会把同一批证据再次结算, 必须作废.
+        clearReanchorRollback();
+        bumpSubmapEpoch();
         static const char* kNames[] = {"leaving", "anchored", "session_end", "map_switch", "manual"};
         std::cout << "[session_map] settle(" << kNames[idx] << ") " << n
                   << " kfs -> w ledger (total=" << m_flush_kfs_n.load() << ")" << std::endl;
@@ -4343,6 +4404,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                     m_session_map.deactivate();
                 }
             }
+            m_reanchor_arbiter.reset();
+            m_base_credible_streak = 0;
+            clearReanchorRollback();
             // 注入位姿后的门限放行 (见 acceptMatch): 让被 reset 掉的先验偏置重新学回来.
             m_maha_bypass_frames = 5;
             m_strong_anchor_frames = 0;
@@ -4675,7 +4739,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         const bool base_only = corridorBaseOnlyActive();
         if (m_target_ready) {
             std::lock_guard<std::mutex> lk(m_target_mu);
-            if (m_spare_joint == m_on_submap && !(base_only && m_spare_joint)) {
+            const bool epoch_ok = !m_spare_joint || m_spare_epoch == m_submap_epoch;
+            if (m_spare_joint == m_on_submap && epoch_ok &&
+                !(base_only && m_spare_joint)) {
                 m_matcher.swap(m_matcher_spare);
                 m_cached_target = m_spare_target;
                 m_cached_target_w = std::move(m_spare_target_w);
@@ -4683,6 +4749,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 m_cached_target_rev = m_spare_rev;
                 m_has_cached_target = m_spare_valid;
                 m_cached_target_joint = m_spare_joint;
+                m_cached_epoch = m_spare_epoch;
             }
             m_target_ready = false;
         }
@@ -4765,6 +4832,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             m_has_cached_target = true;
             m_cached_target_joint =
                 base_only ? false : (m_on_submap && m_status.load() == LOCALIZED);
+            m_cached_epoch = m_submap_epoch;
             applyTargetToMatcher(*m_matcher, target, m_cached_target_w);
         }
         {
@@ -5638,74 +5706,257 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         if (m_smoother.getPose(sp)) out_pose = sp;
     }
     m_frame_perf->mark(0);     // post 子阶段: 接受判定 / 逸出 / 种子 / 固定滞后平滑 之后
-    // ---- 桥接: 采纳后台探测重锚提案 (2026-11-29) ----
-    // 后台每 1s 对底图目标做一次 GICP, fitness >= relocation_fitness 才发布提案:
-    //   >= credible_fitness(0.85) -> 段级修正 + 退出桥接
-    //   [relocation, credible)    -> 只做一次段级漂移修正, 保持桥接
-    // 提案里的位姿是 1s 前探测时的结果, 不能直接覆盖当前位姿 —— 取世界系修正量
-    // C = T_probe_out * T_probe_in^-1 作用到**当前** out_pose, 抵消后台耗时内的运动。
-    if (m_on_submap) {
+    // ---- 桥接: 纯底图周期 GICP 重锚 (2026-12-24 改为 base_before/base_after 仲裁) ----
+    // 后台每 1s 对纯底图做一次 GICP:
+    //   base_before = 当前联合位姿在纯底图上的得分
+    //   base_after  = 优化后位姿在纯底图上的得分
+    // 只有收益明确、多帧一致、非退化/roll-pitch 合理时才真正改位姿/子图:
+    //   - 小修正: 修正位姿 + applyExitCorrection 对齐整段子图;
+    //   - 大修正/异常但已确认: 丢弃子图, 重锚底图并重建;
+    //   - 不确定: Hold, 不拉偏子图; 取消一次性限制, 后续再漂可再次纠正.
+    // 修正前保存位姿+子图快照, 下一轮探测证明更差则回滚.
+    bool reanchor_applied_this_frame = false;
+    if (m_on_submap || m_reanchor_rollback.valid) {
         MatchResult prop;
         PoseStamped in_pose;
+        double prop_before = -1.0;
+        double prop_after = -1.0;
         bool have = false;
-        bool exit_now = false;
         {
             std::lock_guard<std::mutex> lk(m_reanchor_mu);
             if (m_reanchor_valid &&
                 m_reanchor_gen == m_global_generation.load()) {
                 prop = m_reanchor_result;
                 in_pose = m_reanchor_input;
-                exit_now = m_reanchor_exit;
+                prop_before = m_reanchor_base_before;
+                prop_after = m_reanchor_base_after;
                 have = true;
                 m_reanchor_valid = false;
             }
         }
-        // 本次桥接第一次修正, 或已到可信线 (要退桥接) 才搬位姿: 位姿和市场景
-        // (子图关键帧) 必须一起修正, 否则联合目标会错位。中间的后续提案只更新指标。
-        const bool apply = have && prop.converged &&
-                           (exit_now || !m_bridge_correction_done);
-        if (apply) {
-            Eigen::Matrix4d Tin = Eigen::Matrix4d::Identity();
-            Tin.block<3, 3>(0, 0) = in_pose.rot;
-            Tin.block<3, 1>(0, 3) = in_pose.trans;
-            Eigen::Matrix4d Tout = Eigen::Matrix4d::Identity();
-            Tout.block<3, 3>(0, 0) = prop.pose.rot;
-            Tout.block<3, 1>(0, 3) = prop.pose.trans;
-            const Eigen::Matrix4d C = Tout * Tin.inverse();
-            Eigen::Matrix4d Tcur = Eigen::Matrix4d::Identity();
-            Tcur.block<3, 3>(0, 0) = out_pose.rot;
-            Tcur.block<3, 1>(0, 3) = out_pose.trans;
-            const Eigen::Matrix4d Tnew = C * Tcur;
-            out_pose.rot = Tnew.block<3, 3>(0, 0);
-            out_pose.trans = Tnew.block<3, 1>(0, 3);
-            prop.pose = out_pose;   // 结果位姿同步成当前时刻 (下游写图/健康判定用)
-            res = prop;
-            accepted = true;
-            // ★段级出口修正 (SessionMap v2, ROLL Fig.3 简化闭式解): 用可靠
-            // 匹配位姿作末端约束, 把整段关键帧的漂移按序号线性摊平 ——
-            // 替代 v1 的单点 zip-up 刚性搬移 (漂移大时会撕裂子图内部)。
-            {
-                std::lock_guard<std::mutex> lk(m_session_map_mu);
-                m_session_map.applyExitCorrection(out_pose);
+        if (have) {
+            ReanchorGateCfg gate;
+            gate.gain_margin = std::max(0.02, m_accept_cfg.residual_margin);
+            gate.min_base_after = std::max(0.0, m_accept_cfg.min_coverage);
+            gate.confirm_frames = std::max(1, m_accept_cfg.consistent_frames);
+            gate.consist_trans_m = m_accept_cfg.escape_consist_trans;
+            gate.consist_rot_deg = m_accept_cfg.escape_consist_rot_deg;
+            gate.small_trans_m = m_sm_write_corr_m;
+            gate.small_rot_deg = m_sm_write_corr_deg;
+            gate.max_trans_m = m_accept_cfg.escape_max_jump > 0.0 ? m_accept_cfg.escape_max_jump : 8.0;
+            gate.max_rot_deg = 180.0;
+            gate.min_trans_ratio = m_accept_cfg.degenerate_trans_ratio;
+            gate.drop_min_after = m_global_cfg.relocation_fitness;
+
+            ReanchorObservation ob;
+            ob.valid = true;
+            ob.converged = prop.converged;
+            ob.degenerate = prop.degenerate;
+            ob.time_limited = prop.time_limited;
+            ob.base_before = prop_before;
+            ob.base_after = prop_after;
+            ob.trans_ratio = prop.trans_ratio;
+            ob.inliers = prop.inliers;
+            if (prop.converged) {
+                const Eigen::Matrix3d R_raw = prop.pose.rot * in_pose.rot.transpose();
+                ob.robot_disp =
+                    (prop.pose.trans.head<2>() - in_pose.trans.head<2>()).norm();
+                ob.yaw_deg = detail::reanchorYawDeg(R_raw);
+                ob.tilt_deg = detail::reanchorTiltAngleDeg(R_raw);
+                // 只保留 yaw + 平移: solver tilt 不能进入子图 (否则 applyExitCorrection
+                // 会把整段子图转斜). 目标位置仍精确落在纯底图探测解上.
+                ob.correction = planarReanchorCorrection(in_pose, prop.pose);
+                // 地面机器人 z 由平面约束/电梯锁决定, 不让纯底图 GICP 的 z 修正
+                // 在 planar.apply 之前进入子图, 否则旧关键帧会留下竖直偏移.
+                if (m_elevator_lock.load(std::memory_order_relaxed) ||
+                    m_elevator_2d_primary.load(std::memory_order_relaxed) ||
+                    m_fix_planar) {
+                    ob.correction(2, 3) = 0.0;
+                }
             }
-            m_bridge_correction_done = true;
-            m_maha_bypass_frames = 5;
-            if (exit_now) {
+
+            // 旧联合目标仍在缓存时, 位姿可能被它拉回修正前; 这段时间不做回滚/新纠正,
+            // 等与当前子图代一致的目标切换后再判断.
+            const bool target_fresh =
+                !m_cached_target_joint || m_cached_epoch == m_submap_epoch;
+
+            bool rolled_back = false;
+            bool rollback_pending = false;
+            if (m_reanchor_rollback.valid && target_fresh) {
+                if (prop.converged && ob.base_before >= 0.0) {
+                    const bool worse_than_before =
+                        ob.base_before < m_reanchor_rollback.base_before &&
+                        ob.base_before + gate.gain_margin < m_reanchor_rollback.base_after;
+                    if (worse_than_before) {
+                        ++m_reanchor_rollback.bad_probes;
+                        if (m_reanchor_rollback.bad_probes < gate.confirm_frames) {
+                            rollback_pending = true;   // 单次覆盖率先不回滚, 等多帧矛盾
+                        } else if (m_reanchor_rollback.was_drop) {
+                            // 丢弃重建是破坏性修正: 失败时不再恢复旧子图,
+                            // 保留重锚后的位姿, 交给健康判定/重定位处理.
+                            clearReanchorRollback();
+                            rolled_back = true;
+                        } else {
+                            Eigen::Matrix4d Tcur = Eigen::Matrix4d::Identity();
+                            Tcur.block<3, 3>(0, 0) = out_pose.rot;
+                            Tcur.block<3, 1>(0, 3) = out_pose.trans;
+                            const Eigen::Matrix4d Tundo =
+                                m_reanchor_rollback.applied_correction.inverse() * Tcur;
+                            out_pose.rot = Tundo.block<3, 3>(0, 0);
+                            out_pose.trans = Tundo.block<3, 1>(0, 3);
+                            const double pre_b = m_reanchor_rollback.base_before;
+                            const double exp_a = m_reanchor_rollback.base_after;
+                            {
+                                std::lock_guard<std::mutex> lk(m_session_map_mu);
+                                m_session_map.restore(m_reanchor_rollback.submap);
+                            }
+                            m_on_submap = m_reanchor_rollback.was_on_submap;
+                            m_have_submap_anchor = false;
+                            m_last_joint_target_req = -1.0e9;
+                            ++m_submap_epoch;   // 旧联合目标作废
+                            m_reanchor_arbiter.reset();
+                            clearReanchorRollback();
+                            reanchor_applied_this_frame = true;
+                            rolled_back = true;
+                            std::cout << "[submap_state] BRIDGING rollback cause=probe_contradict base_before="
+                                      << ob.base_before << " pre=" << pre_b << " expected_after=" << exp_a
+                                      << std::endl;
+                        }
+                    } else if (ob.base_before + gate.gain_margin >= m_reanchor_rollback.base_after) {
+                        m_reanchor_rollback.bad_probes = 0;
+                        if (++m_reanchor_rollback.good_probes >= gate.confirm_frames) {
+                            clearReanchorRollback();   // 连续探测确认修正有效: 提交, 释放旧快照
+                        }
+                    } else {
+                        m_reanchor_rollback.bad_probes = 0;
+                    }
+                }
+            }
+            if (m_reanchor_rollback.valid &&
+                f.end_time - m_reanchor_rollback.time > 15.0) {
+                clearReanchorRollback();   // 超过观察窗仍稳定/无矛盾: 视为提交
+            }
+
+            // ★无修正退出 (2026-12-24): 当前位姿本身已被纯底图连续支撑时, 不需要
+            //   先制造一次"修正"才能退出桥接. 否则位姿已经正确但收益不足的机器人
+            //   会永远留在 BRIDGING, 写图门一直关闭.
+            const bool credible_now =
+                baseSupportCredible(ob, m_monitor_cfg.credible_fitness);
+            if (credible_now) {
+                ++m_base_credible_streak;
+            } else {
+                m_base_credible_streak = 0;
+            }
+            if (!rolled_back && !rollback_pending && m_on_submap &&
+                m_base_credible_streak >= gate.confirm_frames) {
                 m_on_submap = false;
                 m_have_submap_anchor = false;
-                m_bridge_correction_done = false;
-                // 目标切回纯底图: 后台建, 帧边界再换 (旧联合目标继续用, 但写图门由
-                // m_cached_target_joint 互锁 -> 这段窗口不会拿自证 fitness 写图)。
+                m_base_credible_streak = 0;
+                m_reanchor_arbiter.reset();
                 requestTargetBuild(out_pose, false);
-                std::cout << "[submap_state] BRIDGING->OPEN cause=probe_reanchor fitness_base="
-                          << prop.fitness << std::endl;
-                diag::log('I', "LocPipeline",
-                          "re-anchored to base (segment exit-correction applied)");
-            } else {
-                // 位姿/子图被修正过: 强制下一帧重建联合目标, 避免继续用修正前的子图部分。
-                m_last_joint_target_req = -1.0e9;
-                std::cout << "[submap_state] BRIDGING hold cause=probe_correction fitness_base="
-                          << prop.fitness << " (< credible)" << std::endl;
+                std::cout << "[submap_state] BRIDGING->OPEN cause=base_credible_streak base_before="
+                          << ob.base_before << " base_after=" << ob.base_after << std::endl;
+            } else if (!rolled_back && !rollback_pending && m_on_submap && target_fresh) {
+                const ReanchorDecision dec = m_reanchor_arbiter.observe(ob, gate);
+                if (dec.confirmed()) {
+                    // 新修正确认前, 显式提交上一轮仍挂起的回滚 (旧快照不再对应新状态).
+                    if (m_reanchor_rollback.valid) clearReanchorRollback();
+                    // 修正前保留位姿+子图回退能力.
+                    ReanchorRollback rb;
+                    rb.valid = true;
+                    rb.pose_before = out_pose;
+                    rb.applied_correction = dec.correction;
+                    rb.base_before = ob.base_before;
+                    rb.base_after = ob.base_after;
+                    rb.time = f.end_time;
+                    rb.was_on_submap = true;
+                    rb.was_drop = (dec.action == ReanchorAction::kDropSubmap);
+                    {
+                        std::lock_guard<std::mutex> lk(m_session_map_mu);
+                        rb.submap = m_session_map.snapshot();
+                    }
+                    m_reanchor_rollback = rb;
+                    m_reanchor_rollback_active.store(true);
+
+                    Eigen::Matrix4d Tcur = Eigen::Matrix4d::Identity();
+                    Tcur.block<3, 3>(0, 0) = out_pose.rot;
+                    Tcur.block<3, 1>(0, 3) = out_pose.trans;
+                    const Eigen::Matrix4d Tnew = dec.correction * Tcur;
+                    out_pose.rot = Tnew.block<3, 3>(0, 0);
+                    out_pose.trans = Tnew.block<3, 1>(0, 3);
+                    prop.pose = out_pose;   // 结果位姿同步成当前时刻 (下游写图/健康判定用)
+                    res = prop;
+                    accepted = true;
+                    // 修正已落地: 诚实指标立即反映修正后的底图支撑, 避免下一轮探测前
+                    // 仍按旧的低 base_before 计入不健康.
+                    m_fitness_base.store(ob.base_after);
+                    m_fitness_base_after.store(ob.base_after);
+                    m_fitness_base_t.store(std::chrono::steady_clock::now().time_since_epoch().count());
+                    const double now_s = (res.pose.time > 0.0) ? res.pose.time : f.end_time;
+                    if (dec.action == ReanchorAction::kAlignSubmap) {
+                        // 小修正: 段级出口修正把整段关键帧漂移按序号线性摊平.
+                        // ★末端约束必须落在**最后一个关键帧时刻**: 直接用当前 out_pose
+                        //   会把关键帧之后的运动 (最多 1m/15°) 也当成漂移摊进子图,
+                        //   每次重复纠正都会叠加. 这里把 C 作用到末关键帧位姿作为末端.
+                        std::lock_guard<std::mutex> lk(m_session_map_mu);
+                        PoseStamped last_kf;
+                        if (m_session_map.lastKeyframePose(last_kf)) {
+                            Eigen::Matrix4d Tlast = Eigen::Matrix4d::Identity();
+                            Tlast.block<3, 3>(0, 0) = last_kf.rot;
+                            Tlast.block<3, 1>(0, 3) = last_kf.trans;
+                            const Eigen::Matrix4d Tend = dec.correction * Tlast;
+                            PoseStamped end = last_kf;
+                            end.rot = Tend.block<3, 3>(0, 0);
+                            end.trans = Tend.block<3, 1>(0, 3);
+                            m_session_map.applyExitCorrection(end);
+                        } else {
+                            m_session_map.applyExitCorrection(out_pose);
+                        }
+                    } else {
+                        // 大修正/异常但确认充分: 旧子图不可信, 丢弃后在新位姿重建.
+                        std::lock_guard<std::mutex> lk(m_session_map_mu);
+                        m_session_map.reset(out_pose, now_s);
+                    }
+                    m_maha_bypass_frames = 5;
+                    reanchor_applied_this_frame = true;
+                    bumpSubmapEpoch();   // 旧联合目标不能再把位姿/子图拉回修正前
+
+                    const bool exit_now = (ob.base_after >= m_monitor_cfg.credible_fitness);
+                    if (exit_now) {
+                        m_on_submap = false;
+                        m_have_submap_anchor = false;
+                        m_reanchor_arbiter.reset();
+                        requestTargetBuild(out_pose, false);
+                        std::cout << "[submap_state] BRIDGING->OPEN cause=probe_reanchor base_before="
+                                  << ob.base_before << " base_after=" << ob.base_after
+                                  << " action="
+                                  << (dec.action == ReanchorAction::kAlignSubmap ? "align" : "drop_rebuild")
+                                  << std::endl;
+                        diag::log('I', "LocPipeline",
+                                  "re-anchored to base (base-before/after arbiter)");
+                    } else {
+                        // 底图支撑仍低: 保留桥接并使用已对齐/重建后的子图.
+                        m_last_joint_target_req = -1.0e9;
+                        std::cout << "[submap_state] BRIDGING hold cause="
+                                  << (dec.action == ReanchorAction::kAlignSubmap
+                                          ? "probe_correction" : "probe_drop_rebuild")
+                                  << " base_before=" << ob.base_before
+                                  << " base_after=" << ob.base_after << " (< credible)"
+                                  << std::endl;
+                    }
+                } else if (ob.converged) {
+                    static double last_log = -1.0e9;
+                    static std::string last_reason;
+                    const std::string rs = dec.reason ? dec.reason : "";
+                    if (rs != last_reason || f.end_time - last_log >= 5.0) {
+                        last_log = f.end_time;
+                        last_reason = rs;
+                        std::cout << "[reanchor_probe] hold reason=" << rs
+                                  << " base_before=" << ob.base_before
+                                  << " base_after=" << ob.base_after
+                                  << " streak=" << dec.confirm_streak << std::endl;
+                    }
+                }
             }
         }
     }
@@ -6375,31 +6626,74 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     }
     prev_insert = out_pose;
     have_prev_insert = true;
-    // 大修正(>0.3m / >5°)后, 之前写进会话子图的点在世界系里就"错位"了: 不清掉的话,
-    // 目标和调试云里都会出现新旧两层墙(实车"叠图"). 子图是临时补丁, 重建代价很低。
-    // 大修正后子图的处理 (2026-11-25 修订: 只在桥接态搬移):
-    //   桥接态: 位姿由子图自证, 修正后必须把子图一起搬 (T_GS' = Delta o T_GS),
-    //           否则位姿和补丁脱钩, 下帧目标就错 (搬移在这里是必须的)。
-    //   锚定态: 位姿由**底图**校正, 世界没动, 子图点本来就写在世界系里 ——
-    //           把局部修正抹到整个 35m 补丁上, 是把噪声固化进补丁 (实测: 每次搬移后
-    //           [submap-prior] 残差台阶式变大, 累计 ~0.75m 后 fitness 掉到 0.57 判丢)。
-    //           修正只影响"之后写入的点", 老点不动。
-    if (m_on_submap && m_session_map.active() &&
-        (corr_m > 0.15 || corr_deg > 1.5)) {
-        // 不管当前是锚定还是桥接, 一律"刚性搬移": 清空子图在任何状态下都可能把
-        // 唯一的跟踪源丢掉; 而点不动、只改 anchor 变换(T_GS' = Δ∘T_GS)是等价且无损的。
-        // Δ = res ∘ guess⁻¹ (作用在世界系)。
-        const M3D dR = res.pose.rot * guess.rot.transpose();
-        const V3D dT = res.pose.trans - dR * guess.trans;
-        {
-            std::lock_guard<std::mutex> lk(m_session_map_mu);
-            m_session_map.applyWorldCorrection(dR, dT);
+    // 桥接态单帧修正对子图的处理 (2026-12-24 修复大角度坏子图根因):
+    //   旧实现用**原始匹配解** res.pose/guess 做刚性搬移 —— 匹配解里 solver 的
+    //   roll/pitch 可能很大 (之后才被平面约束投影掉), 单帧错误大角度就会把整张
+    //   子图旋转成飞点 (现场 Z 范围暴涨). 而且未接受/未收敛的帧也会搬移.
+    //   现在:
+    //     - 只用最终输出位姿 out_pose (已过平面约束) vs guess 的修正;
+    //     - 未接受/未收敛不碰子图;
+    //     - 正常小修正 + 姿态合理 -> 刚性对齐;
+    //     - 大修正/倾斜异常 -> 丢弃子图重建, 不把错图拖偏;
+    //     - 本帧刚做过 base probe 重锚/回滚的不再重复搬移.
+    if (m_on_submap && m_session_map.active() && !reanchor_applied_this_frame &&
+        m_cached_target_joint && m_cached_epoch == m_submap_epoch) {
+        // 只用最终平面化输出位姿的 yaw+平移修正子图: solver 的 roll/pitch 不进入
+        // 子图 (这是大角度坏子图的根因), 所以不需要再按倾斜角卡帧.
+        Eigen::Matrix4d Cstep = planarReanchorCorrection(guess, out_pose);
+        if (m_elevator_lock.load(std::memory_order_relaxed) ||
+            m_elevator_2d_primary.load(std::memory_order_relaxed) || m_fix_planar) {
+            Cstep(2, 3) = 0.0;
         }
-        static int reanchor_log = 0;
-        if (++reanchor_log % 20 == 1) {
-            std::cout << "[session_map] re-anchor by correction corr_m=" << corr_m
-                      << " corr_deg=" << corr_deg << " pts=" << m_session_map.size()
-                      << std::endl;
+        const double step_yaw_deg =
+            detail::reanchorRotAngleDeg(Cstep.block<3, 3>(0, 0));
+        SubmapStepCfg scfg;
+        scfg.trigger_m = 0.15;
+        scfg.trigger_deg = 1.5;
+        scfg.small_m = m_sm_write_corr_m;
+        scfg.small_deg = m_sm_write_corr_deg;
+        const SubmapStepAction step = classifySubmapStep(
+            accepted, res.converged, corr_m, step_yaw_deg, scfg);
+        if (step == SubmapStepAction::kRigidSmall) {
+            {
+                std::lock_guard<std::mutex> lk(m_session_map_mu);
+                m_session_map.applyCorrection(Cstep);
+            }
+            // 子图已被本帧修正, 之前的重锚回滚快照不再对应同一子图状态.
+            clearReanchorRollback();
+            bumpSubmapEpoch();
+            static int reanchor_log = 0;
+            if (++reanchor_log % 20 == 1) {
+                std::cout << "[session_map] re-anchor by correction corr_m=" << corr_m
+                          << " corr_deg=" << corr_deg << " pts=" << m_session_map.size()
+                          << std::endl;
+            }
+        } else if (step == SubmapStepAction::kDropRebuild) {
+            // 丢弃子图是破坏性操作: 纯底图必须能撑住跟踪 (至少达到降级线),
+            // 否则在弱底图区会把唯一的跟踪源丢掉.
+            const bool base_can_carry =
+                std::max(m_fitness_base.load(), m_fitness_base_after.load()) >=
+                m_monitor_cfg.degraded_fitness;
+            if (base_can_carry) {
+                {
+                    std::lock_guard<std::mutex> lk(m_session_map_mu);
+                    m_session_map.reset(out_pose, f.end_time);
+                }
+                m_have_submap_anchor = false;
+                m_last_joint_target_req = -1.0e9;
+                // 子图已被丢弃重建, 旧快照/未确认提案全部作废.
+                m_reanchor_arbiter.reset();
+                clearReanchorRollback();
+                bumpSubmapEpoch();
+                std::cout << "[submap_state] BRIDGING drop_submap cause=large_correction"
+                          << " corr_m=" << corr_m << " corr_deg=" << corr_deg
+                          << " accepted=" << (accepted ? 1 : 0)
+                          << std::endl;
+            } else {
+                std::cout << "[submap_state] BRIDGING hold_drop cause=weak_base"
+                          << " base=" << m_fitness_base.load()
+                          << " base_after=" << m_fitness_base_after.load() << std::endl;
+            }
         }
     }
     if (kLocProbe && (++insert_probe_n % 10 == 0) && (corr_deg > 1.0 || match_deg > 0.5)) {
@@ -6646,9 +6940,13 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     //   桥接中对工作图本体的覆盖率低于 lost_fitness 同样算不健康 ->
     //   lost_patience 帧后 LOST -> 退出桥接 -> 网格恢复 (只对工作图)。
     const double fitness_base_now = m_fitness_base.load();
+    const double fitness_base_after = m_fitness_base_after.load();
+    // 当前位姿支撑低, 但纯底图优化后能恢复 (base_after >= lost) 时不算不健康:
+    // 多帧确认/修正需要时间, 不能在修正落地前就按 LOST 处理.
     const bool base_unhealthy =
         m_on_submap && fitness_base_now >= 0.0 &&
-        fitness_base_now < m_monitor_cfg.lost_fitness;
+        fitness_base_now < m_monitor_cfg.lost_fitness &&
+        (fitness_base_after < 0.0 || fitness_base_after < m_monitor_cfg.lost_fitness);
 
     if (m_status == LOCALIZED) {
         // 跟踪阶段：覆盖率低但被接收判据认可 (weakButUsable) 也继续运行, 不要求
@@ -6808,7 +7106,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 if (m_status.load() == LOST && m_on_submap) {
                     m_on_submap = false;
                     m_have_submap_anchor = false;
-                    m_bridge_correction_done = false;
+                    m_reanchor_arbiter.reset();
+                    m_base_credible_streak = 0;
+                    clearReanchorRollback();
                     // 后台切回纯底图目标 (LOST 时 buildTarget 本来就只给底图)。
                     requestTargetBuild(out_pose, false);
                     {
@@ -6870,7 +7170,10 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                         m_status.load() != LOST) {
                         m_on_submap = true;
                         m_fitness_base.store(-1.0);   // 2026-12-02 C-I4: 进桥接时作废旧口径的探测值
-                        m_bridge_correction_done = false;
+                        m_fitness_base_after.store(-1.0);
+                        m_reanchor_arbiter.reset();
+                        m_base_credible_streak = 0;
+                        clearReanchorRollback();
                         m_last_joint_target_req = -1.0e9;   // 下一帧立刻请求联合目标
                         {
                             std::lock_guard<std::mutex> lk(m_reanchor_mu);
@@ -6899,6 +7202,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                     if (!m_ever_localized) {
                         if (m_session_map.active()) {
                             m_session_map.deactivate();
+                            m_reanchor_arbiter.reset();
+                            m_base_credible_streak = 0;
+                            clearReanchorRollback();
                             std::cout << "[submap_state] ->CLOSED cause=never_localized"
                                       << std::endl;
                         }

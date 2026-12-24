@@ -50,6 +50,12 @@ public:
     virtual double evaluateResidual(const CloudType::Ptr& /*scan*/,
                                     const PoseStamped& /*pose*/) { return -1.0; }
 
+    /// 在给定位姿下评估与 match() 同口径的覆盖率/得分; 不适用返回 -1.
+    /// 用于后台纯底图探测: 在跑 GICP 前先算当前位姿在纯底图上的基线分 (base_before),
+    /// 与优化后的 base_after 比较, 避免把自证的高 fitness 当成底图支撑.
+    virtual double evaluatePoseCoverage(const CloudType::Ptr& /*scan*/,
+                                        const PoseStamped& /*pose*/) { return -1.0; }
+
     /// 直接注入配置 (离线评估/测试用), 默认无操作
     virtual void configure(const ScanMatcherConfig& /*cfg*/) {}
 };
