@@ -272,6 +272,8 @@ private:
     // Step 2 阶段只观察/记录并禁止退化帧写图; 沿轴搜索 (Step 3) 在后台 worker.
     CorridorMonitor     m_corridor;
     CorridorOutput      m_corridor_out;
+    double              m_corridor_lost_patience_scale = 3.0;
+    bool                m_unhealthy_corridor_coast = false;
     bool                m_corridor_block_write = true;
     bool                m_corridor_base_only = true;   // 走廊内匹配目标排除会话子图
     bool                m_corridor_2d_enabled = true;  // 长走廊是否接入 2D(AMCL/NDT) 弱轴绝对观测
@@ -312,6 +314,7 @@ private:
         std::vector<IntensityLandmarkPoint> pts;
     };
     std::deque<ExtIntensityScan> m_ext_landmark_scans;
+    bool m_landmark_static_loaded = false;
     double m_landmark_last_log_s = 0.0;
     double m_last_corridor_submit_t = -1.0e9;
     double m_last_corridor_submit_travel = 0.0;

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <string>
 
 #include "algorithms/localization/landmark/intensity_landmark_map.h"
 #include "algorithms/localization/landmark/longitudinal_signature.h"
@@ -63,6 +64,22 @@ inline bool landmarkLearningPoseConfident(bool weak_corridor, bool abs_anchor,
     if (abs_anchor || landmark_anchor) return true;
     return axis_sigma_m >= 0.0 && max_axis_sigma_m > 0.0 &&
            axis_sigma_m <= max_axis_sigma_m;
+}
+
+/// 自学习写入门: 与已有地图冲突/歧义/超安全门偏移时禁止把当前帧并入地图,
+/// 防止位姿漂移时把新锚点学在漂移后的位置, 形成正反馈漂移.
+inline bool landmarkLearningGate(bool pose_along_confident, bool landmark_attempted,
+                                 bool landmark_raw_valid, double landmark_offset,
+                                 double learn_conflict_m, const char* invalid_reason) {
+    if (!pose_along_confident) return false;
+    if (!landmark_attempted) return true;
+    if (landmark_raw_valid) {
+        return std::fabs(landmark_offset) <= learn_conflict_m;
+    }
+    // few_matches = 当前帧证据不足而非与地图冲突; 允许学习, 否则稀疏区地图长不出来.
+    // no_unique_match / offset 已明确冲突/歧义, 禁止写入.
+    const std::string r = invalid_reason ? invalid_reason : "";
+    return r != "no_unique_match" && r != "offset";
 }
 
 struct AxisObservation {

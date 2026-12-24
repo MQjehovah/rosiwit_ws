@@ -18,6 +18,7 @@
 // mode=0 时 accepted 只在 fitness >= min_coverage 时为真, 因此该判据与旧行为等价.
 #pragma once
 #include <algorithm>
+#include <cmath>
 
 namespace rosiwit_slam {
 
@@ -39,6 +40,21 @@ inline bool frameHardUnhealthy(const FrameHealthInput& h, double lost_fitness) {
     if (h.seed_failed || !h.converged) return true;
     if (h.fitness >= lost_fitness) return false;
     return !weakButUsable(h);
+}
+
+/// 长走廊低覆盖率段的丢失耐心倍数: 走廊弱轴退化且匹配仍收敛/无长期分歧时,
+/// 3D 覆盖率低大多来自底图稀疏/场景缺失而非位姿错; 给更长的 coast 窗口,
+/// 避免在短暂低覆盖率(如 3~4s)末尾触发 LOST -> 有界恢复跳到走廊自相似别名.
+inline int effectiveLostPatience(int lost_patience, bool corridor_coasting,
+                                 double corridor_scale) {
+    const int base = std::max(1, lost_patience);
+    if (!corridor_coasting || !(corridor_scale > 1.0) || !std::isfinite(corridor_scale)) {
+        return base;
+    }
+    const double scaled = static_cast<double>(base) * corridor_scale;
+    if (!(scaled > static_cast<double>(base))) return base;
+    if (scaled >= 1e6) return static_cast<int>(1e6);
+    return std::max(base, static_cast<int>(std::lround(scaled)));
 }
 
 // ==================== 初始化 (捕获) 阶段的锁定判定 ====================
