@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <cstdio>
 #include <vector>
 
 #include "algorithms/localization/landmark/intensity_landmark_map.h"
@@ -389,6 +390,37 @@ TEST(IntensityLandmark, LearningPoseConfidenceRequiresLongitudinalAnchor) {
     EXPECT_TRUE(landmarkLearningPoseConfident(true, true, false, -1.0, 0.35));
     EXPECT_TRUE(landmarkLearningPoseConfident(true, false, true, -1.0, 0.35));
     EXPECT_TRUE(landmarkLearningPoseConfident(false, false, false, -1.0, 0.35));
+}
+
+TEST(IntensityLandmark, LearningGateRejectsLandmarkConflictAndAmbiguity) {
+    EXPECT_TRUE(landmarkLearningGate(true, false, false, 0.0, 0.30, "no_landmark_map"));
+    EXPECT_TRUE(landmarkLearningGate(true, true, true, 0.20, 0.30, "ok"));
+    EXPECT_FALSE(landmarkLearningGate(true, true, true, 0.50, 0.30, "ok"));
+    EXPECT_FALSE(landmarkLearningGate(true, true, false, 0.0, 0.30, "no_unique_match"));
+    // few_matches 只是当前帧证据不足(不是冲突), 不能因此停止学习, 否则地图稀疏区永远长不出来.
+    EXPECT_TRUE(landmarkLearningGate(true, true, false, 0.0, 0.30, "few_matches"));
+    EXPECT_FALSE(landmarkLearningGate(true, true, false, 0.0, 0.30, "offset"));
+    EXPECT_TRUE(landmarkLearningGate(true, true, false, 0.0, 0.30, "no_match"));
+    EXPECT_FALSE(landmarkLearningGate(false, true, false, 0.0, 0.30, "no_match"));
+}
+
+TEST(IntensityLandmarkMap, SaveAndLoadRoundTrip) {
+    IntensityLandmarkMap m(0.30, 100);
+    for (int i = 0; i < 3; ++i) {
+        m.addWorldScan({{1.50f, 2.50f, 0.2f, 1000.0f}, {10.0f, 4.0f, 0.0f, 254.0f}});
+    }
+    const std::string path = "/tmp/rosiwit_test_landmarks.txt";
+    ASSERT_TRUE(m.saveFile(path));
+    IntensityLandmarkMap m2(0.30, 100);
+    ASSERT_TRUE(m2.loadFile(path));
+    EXPECT_EQ(2u, m2.size());
+    EXPECT_EQ(2u, m2.confirmedCount(3));
+    ASSERT_EQ(2u, m2.confirmedPoints(3).size());
+    EXPECT_NEAR(1.50, m2.confirmedPoints(3)[0].x, 1e-3);
+    // 已加载地图应可继续合并近邻观测, 而不是生成重复锚点.
+    EXPECT_EQ(0u, m2.addWorldScan({{1.55f, 2.45f, 0.2f, 1000.0f}}));
+    EXPECT_EQ(2u, m2.size());
+    std::remove(path.c_str());
 }
 
 TEST(IntensityLandmark, ReprojectPointCompensatesMeasurementTimePose) {

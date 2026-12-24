@@ -470,6 +470,8 @@ bool LocalizationPipeline::init(const std::string& config_path) {
                 ccfg.exit_frames      = getv<int>(cc, "exit_frames", ccfg.exit_frames);
                 ccfg.max_step_m       = getv<double>(cc, "max_step_m", ccfg.max_step_m);
                 ccfg.sigma_axis_enter = getv<double>(cc, "sigma_axis_enter", ccfg.sigma_axis_enter);
+                m_corridor_lost_patience_scale =
+                    getv<double>(cc, "lost_patience_scale", m_corridor_lost_patience_scale);
                 m_corridor_block_write = getv<bool>(cc, "block_map_write", m_corridor_block_write);
                 m_corridor_base_only = getv<bool>(cc, "base_only_target", m_corridor_base_only);
                 m_corridor_2d_enabled = getv<bool>(cc, "use_2d_assist", m_corridor_2d_enabled);
@@ -2119,6 +2121,7 @@ void LocalizationPipeline::setMapImpl(const std::string& map_name) {
     resetSessionMap();
     resetCorridorState();                  // 2026-12-02 C-M2: setMapImpl 之前没清走廊状态
     m_map_path = map_name;
+    resetIntensityLandmarks();
     ++m_global_generation;
     // ---- 工作图 = map.overlay.pcd (底图 0.3 + overlay, points + meta[w/flags]) ----
     //   首次载入: 把 map.pcd 降采样到 0.3 + 赋 w 初值 -> 生成工作图;
@@ -2285,6 +2288,7 @@ void LocalizationPipeline::setMapData(const MapData& data) {
     resetSessionMap();
     resetCorridorState();                  // 换图: 走廊累计量/状态/重锁节流清零
     m_map_path = data.meta.map_id;
+    resetIntensityLandmarks();
     ++m_global_generation;
     {
         std::lock_guard<std::mutex> lk(m_global_mu);
@@ -3506,6 +3510,7 @@ void LocalizationPipeline::resetCorridorState() {
     if (m_corridor_worker) { CorridorRelockResult stale; m_corridor_worker->take(stale); }   // 换图/绝对重锚: 清掉未消费的重锁结果
     m_corridor.reset();
     m_corridor_out = CorridorOutput{};
+    m_unhealthy_corridor_coast = false;
     m_last_corridor_submit_t = -1.0e9;
     m_last_corridor_submit_travel = 0.0;
     m_match_consensus.reset();
@@ -3655,7 +3660,23 @@ void LocalizationPipeline::updateCorridorBeliefAfterMatch(const MatchResult& res
 }
 
 void LocalizationPipeline::resetIntensityLandmarks() {
-    if (m_intensity_landmarks) m_intensity_landmarks->clear();
+    m_landmark_static_loaded = false;
+    if (m_intensity_landmarks) {
+        m_intensity_landmarks->clear();
+        if (!m_map_path.empty()) {
+            const std::string lm_path = landmarkMapPath(m_map_path);
+            if (m_intensity_landmarks->loadFile(lm_path)) {
+                m_landmark_static_loaded = true;
+                diag::log('I', "LocPipeline",
+                          std::string("loaded static landmark map ") + lm_path +
+                              " (pts=" + std::to_string(m_intensity_landmarks->size()) +
+                              ", confirmed=" +
+                              std::to_string(m_intensity_landmarks->confirmedCount(
+                                  std::max(1, m_landmark_cfg.learn_min_hits))) +
+                              ")");
+            }
+        }
+    }
     m_landmark_consistency.reset();
     std::lock_guard<std::mutex> lk(m_ext_landmark_mu);
     m_ext_landmark_scans.clear();
@@ -5221,6 +5242,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
 
     out_pose.time = f.end_time;
     m_abs_strong = false;
+    bool abs_weak_conflict = false;
     // 长走廊 multi_hypothesis: 在 2D/融合之前，把 3D 匹配的纵向分量按"可观+有区分度"证据
     // 更新进 belief (不直接改位姿; 位置修正在融合块用 onAxisObservation 有界注入).
     updateCorridorBeliefAfterMatch(res, guess, match_scan, accepted, f.end_time);
@@ -5422,6 +5444,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                             wx, wy, var_w, ccfg);
                         if (!wres.update) {
                             apply_abs = false;
+                            if (wres.offset_reject || wres.motion_reject) abs_weak_conflict = true;
                             if (out_pose.time - m_weak_abs_log_s >= 1.0) {
                                 m_weak_abs_log_s = out_pose.time;
                                 const char* why = wres.motion_reject ? "motion_mismatch"
@@ -5839,9 +5862,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 have_landmark = m_landmark_consistency.update(
                     out_pose.time, landmark_obs.offset, landmark_obs.sigma,
                     m_landmark_cfg, &lm_streak);
-            } else {
-                m_landmark_consistency.reset();
             }
+            // 单帧歧义/漏检不立即清空确认状态: 由 confirm_timeout_s 超时自然重置,
+            // 否则密贴/稀疏环境下有效帧被偶发 no_unique_match 打断, 连续性确认永远攒不够.
             // multi_hypothesis: 纵向由 belief 统一管理, intensity landmark 只保留观测/日志,
             // 不再重复注入沿轴 (避免两个纵向滤波器相互拉扯; 掉头错峰时也不按错位姿学习新 landmark).
             if (m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
@@ -5905,21 +5928,18 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             landmarkLearningPoseConfident(weak_mode, m_abs_strong, have_landmark,
                                           res.trans_sigma_axis,
                                           m_landmark_cfg.learn_max_axis_sigma_m);
-        bool allow_learn = m_intensity_landmarks && m_status == LOCALIZED && accepted &&
+        bool allow_learn = m_intensity_landmarks && !m_landmark_static_loaded &&
+                           m_status == LOCALIZED && accepted &&
                            res.fitness >= m_landmark_cfg.learn_min_fitness &&
                            !body_pts.empty() && m_inconsistent_streak == 0 &&
                            m_unhealthy_streak == 0 &&
-                           pose_along_confident &&
+                           !abs_weak_conflict &&
                            !(m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
                              m_corridor_belief.active());
-        if (allow_learn && landmark_obs_attempted) {
-            if (landmark_raw_valid) {
-                if (std::fabs(landmark_obs.offset) > m_landmark_cfg.learn_conflict_m)
-                    allow_learn = false;
-            } else {
-                const std::string r = landmark_obs.reason ? landmark_obs.reason : "";
-                if (r == "no_unique_match" || r == "few_matches") allow_learn = false;
-            }
+        if (allow_learn) {
+            allow_learn = landmarkLearningGate(
+                pose_along_confident, landmark_obs_attempted, landmark_raw_valid,
+                landmark_obs.offset, m_landmark_cfg.learn_conflict_m, landmark_obs.reason);
         }
         if (allow_learn) {
             // 延迟到融合/位姿修正完成后再用最终位姿写入地图.
@@ -5942,12 +5962,17 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             const double yaw_pf = std::atan2(out_pose.rot(1, 0), out_pose.rot(0, 0)) * 57.2957795;
             double yaw_pf_2 = yaw_pf;
             if (m_fusion) {
-                // 走廊态: 沿弱轴不修 (degeneracy-aware), 让 P 随过程噪声增长;
-                // 出走廊/特征恢复后正常增益把累计漂移锚回来。
+                // legacy: 沿轴是否保持交给融合层按当前帧协方差/退化比自适应判定
+                // (res.trans_ratio < fusion.degenerate_trans_ratio 才全 hold). 不能把
+                // "走廊态" 整个当成不可观: 现场 ratio_enter=0.25/ratio_exit=0.40 比融合
+                // 退化门 0.06 宽得多, 整段走廊长期 hold 会让里程计速度尺度偏差无处修正,
+                // 沿廊静默漂移直到低覆盖率/LOST.
                 // multi_hypothesis: belief 激活时显式沿走廊轴保持 (即使 trans_ratio 恢复),
                 // 3D 只更新横向/航向, 纵向由 belief 后验注入.
-                m_fusion->setAlongAxisHold(m_corridor_out.state != CorridorState::Normal ||
-                                           belief_active_fusion);
+                const bool multihyp_axis_hold =
+                    m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
+                    (m_corridor_out.state != CorridorState::Normal || belief_active_fusion);
+                m_fusion->setAlongAxisHold(multihyp_axis_hold);
                 if (belief_active_fusion) {
                     m_fusion->setAlongAxisHoldAxis(
                         Eigen::Vector3d(m_corridor_belief.axisX(), m_corridor_belief.axisY(), 0.0));
@@ -6633,12 +6658,24 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         // 的帧计入丢失计数, lost_patience 帧后照常判丢 (不会无限 coast)。
         // (2026-12-05) 绝对强锚帧 (位姿由各方向可信的绝对观测支撑) 不计丢失: 轿厢里 3D 匹配
         // fitness ~0.13, 但 2D 激光 AMCL 的绝对位姿是准的, 这类帧不能被 3D 匹配判丢。
+        // 长走廊退化段: 匹配仍收敛且没有持续分歧时, 底图低覆盖率不应在 3s 内直接判丢;
+        // 放慢 LOST 耐心 (默认 3x), 让短时稀疏段靠 odom/预测 coast 通过, 避免误触发
+        // 有界恢复在自相似走廊里跳到错误别名.
+        const bool corridor_coasting_now =
+            (m_corridor_out.state != CorridorState::Normal || m_corridor_out.exited) &&
+            res.converged && !inconsistent;
         if (!m_abs_strong && (hard_unhealthy || base_unhealthy || consensus_unhealthy)) {
             ++m_unhealthy_streak;
+            if (corridor_coasting_now) m_unhealthy_corridor_coast = true;
         } else {
             m_unhealthy_streak = 0;
+            m_unhealthy_corridor_coast = false;
         }
-        if (m_unhealthy_streak >= std::max(1, m_monitor_cfg.lost_patience)) {
+        const bool corridor_coasting = m_unhealthy_corridor_coast &&
+                                       res.converged && !inconsistent;
+        const int lost_patience = effectiveLostPatience(
+            m_monitor_cfg.lost_patience, corridor_coasting, m_corridor_lost_patience_scale);
+        if (m_unhealthy_streak >= lost_patience) {
             const bool was_lost = (m_status == LOST);
             m_status = LOST;
             m_scrutiny_frames = 0;
@@ -6654,7 +6691,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 resetIntensityLandmarks();   // 判丢后旧位姿学的 landmark 不可信
                 std::ostringstream os;
                 os << "unhealthy frames=" << m_unhealthy_streak
-                   << " >= " << m_monitor_cfg.lost_patience
+                   << " >= " << lost_patience
                    << " (consensus=" << (consensus_unhealthy ? 1 : 0)
                    << " innov_t=" << innov_trans << "m innov_yaw="
                    << innov_yaw_deg << "deg fitness=" << res.fitness << ") -> LOST";
@@ -6704,6 +6741,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 ++m_unhealthy_streak;
             } else {
                 m_unhealthy_streak = 0;
+                m_unhealthy_corridor_coast = false;
             }
             if (m_unhealthy_streak >= std::max(1, m_monitor_cfg.lost_patience)) {
                 const bool was_lost = (m_status == LOST);

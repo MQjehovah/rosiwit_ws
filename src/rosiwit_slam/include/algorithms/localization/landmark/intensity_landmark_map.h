@@ -13,6 +13,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <fstream>
+#include <iomanip>
+#include <limits>
+#include <sstream>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -171,6 +176,51 @@ public:
             if (upsert(q)) ++added;
         }
         return added;
+    }
+
+    /// 持久化/载入静态 landmark 地图 (文本: x y z intensity hits spread2)。
+    bool saveFile(const std::string& path) const {
+        std::ofstream f(path.c_str());
+        if (!f) return false;
+        f << "# rosiwit landmark v1\n";
+        f << std::setprecision(9);
+        for (size_t i = 0; i < m_pts.size(); ++i) {
+            const auto& p = m_pts[i];
+            const double sp = i < m_spread2.size() ? m_spread2[i] : 0.0;
+            f << p.x << ' ' << p.y << ' ' << p.z << ' ' << p.intensity << ' '
+              << (i < m_hits.size() ? m_hits[i] : 1) << ' ' << sp << '\n';
+        }
+        return f.good();
+    }
+
+    bool loadFile(const std::string& path) {
+        std::ifstream f(path.c_str());
+        if (!f) return false;
+        clear();
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            std::istringstream ss(line);
+            double x = 0.0, y = 0.0, z = 0.0, it = 0.0, sp = 0.0;
+            int hits = 1;
+            if (!(ss >> x >> y >> z >> it >> hits >> sp)) continue;
+            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+                !std::isfinite(it) || !std::isfinite(sp) || it <= 0.0) {
+                continue;
+            }
+            IntensityLandmarkPoint q;
+            q.x = static_cast<float>(x);
+            q.y = static_cast<float>(y);
+            q.z = static_cast<float>(z);
+            q.intensity = static_cast<float>(it);
+            const uint64_t key = pack(cell(q.x), cell(q.y));
+            m_index[key].push_back(m_pts.size());
+            m_pts.push_back(q);
+            m_hits.push_back(std::max(1, hits));
+            m_spread2.push_back(std::max(0.0, sp));
+            if (m_pts.size() >= m_max_points) break;
+        }
+        return !m_pts.empty();
     }
 
     /// 导出为核心点云 (给 LandmarkAxisTracker 的 map_world 参数)。

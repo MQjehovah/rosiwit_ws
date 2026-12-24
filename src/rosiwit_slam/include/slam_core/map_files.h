@@ -29,6 +29,20 @@ inline std::string workingMapPath(const std::string& map_path) {
     return map_path + work_suffix;
 }
 
+/// 静态强度 landmark 地图路径: 与底图同目录同 <base>, 后缀 .landmarks。
+inline std::string landmarkMapPath(const std::string& map_path) {
+    std::string base = map_path;
+    const std::string suffixes[] = {".overlay.pcd", ".pcd", ".xzmap", ".yaml"};
+    for (const auto& s : suffixes) {
+        if (base.size() > s.size() &&
+            base.compare(base.size() - s.size(), s.size(), s) == 0) {
+            base.erase(base.size() - s.size());
+            break;
+        }
+    }
+    return base + ".landmarks";
+}
+
 /// 工作图是否"不比底图旧" (加载时用工作图的判据)。
 ///
 /// 2026-12-02 现场修复: 原来拿 map_id (= <base>, 无后缀) 去 stat —— 磁盘上只有

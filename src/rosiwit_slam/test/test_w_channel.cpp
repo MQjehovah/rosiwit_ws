@@ -211,6 +211,18 @@ TEST(WChannel, WeakCoverageAcceptedIsNotLost) {
     EXPECT_TRUE(frameHardUnhealthy(h, 0.60));
 }
 
+// 长走廊退化段: 匹配仍收敛/无分歧时, 低覆盖率 coast 耐心按倍数放大 (默认 3x).
+// 防止底图稀疏段连续 30 帧低覆盖率在末尾误判 LOST, 触发有界恢复跳到 8~12m 别名.
+TEST(WChannel, CorridorCoastExtendsLostPatience) {
+    EXPECT_EQ(30, effectiveLostPatience(30, false, 3.0));
+    EXPECT_EQ(90, effectiveLostPatience(30, true, 3.0));
+    EXPECT_EQ(30, effectiveLostPatience(30, true, 1.0));
+    EXPECT_EQ(30, effectiveLostPatience(30, true, 0.0));
+    EXPECT_EQ(30, effectiveLostPatience(30, true, std::nan("")));
+    EXPECT_EQ(1, effectiveLostPatience(0, false, 3.0));
+    EXPECT_EQ(3, effectiveLostPatience(0, true, 3.0));
+}
+
 int main(int argc, char** argv) {
     testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

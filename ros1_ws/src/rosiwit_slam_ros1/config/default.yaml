@@ -865,6 +865,10 @@ localization:
     enter_travel_m: 2.0      # 退化期间沿弱轴累计位移 (m) -> Corridor
     ratio_exit: 0.15         # 高于此算恢复可观
     exit_frames: 10          # 连续恢复帧数 -> Normal
+    # 长走廊弱轴退化且匹配仍收敛、无持续分歧时, 低覆盖率帧的 LOST 耐心倍数
+    # (effective_patience = lost_patience * scale). 底图稀疏段短时低覆盖率不应
+    # 在 3s 内判丢触发有界恢复跳到走廊自相似别名; 1.0 = 关闭.
+    lost_patience_scale: 3.0
     max_step_m: 3.0          # 单帧位移上限: 超过按跳变/换图处理, 不累计
     # 弱方向绝对不确定度 (m) 下限: >0 时, 除 ratio 低之外还要求沿轴确实不确定
     # (matcher 的 sigma_axis 大) 才判退化, 避免墙密的小房间误入走廊。0=只看 ratio。
