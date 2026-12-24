@@ -1830,7 +1830,8 @@ void LocalizationPipeline::targetBuildWorker() {
         double t_crop = 0.0, t_new = 0.0, t_set = 0.0;
         // 桥接联合目标 (底图∪子图) 也在这里建, 跟踪线程只做帧边界切换 (2026-11-29)。
         std::vector<float> target_w;
-        CloudType::Ptr target = joint ? buildJointTarget(center)
+        uint64_t joint_epoch = req_epoch;
+        CloudType::Ptr target = joint ? buildJointTarget(center, &joint_epoch)
                                       : buildAnchoredTarget(center, &target_w);
         t_crop = el();
         std::unique_ptr<IScanMatcher> fresh;
@@ -1861,7 +1862,7 @@ void LocalizationPipeline::targetBuildWorker() {
         m_spare_rev = m_maintainer ? m_maintainer->targetRevision() : 0;
         m_spare_valid = valid;
         m_spare_joint = joint;
-        m_spare_epoch = req_epoch;
+        m_spare_epoch = joint ? joint_epoch : req_epoch;
         m_target_ready = true;
         m_target_building = false;
         lk.unlock();
@@ -1882,6 +1883,10 @@ void LocalizationPipeline::targetBuildWorker() {
             acc_n = 0;
         }
         lk.lock();
+        if (m_target_retry) {
+            m_target_retry = false;
+            m_target_req = true;   // 建完立刻按最新请求再建一次
+        }
     }
 }
 
@@ -1889,11 +1894,21 @@ void LocalizationPipeline::targetBuildWorker() {
 // 直接跳过; 绝不在调用线程上建 (跟踪线程只做帧边界 swap)。
 void LocalizationPipeline::requestTargetBuild(const PoseStamped& center, bool joint) {
     std::lock_guard<std::mutex> lk(m_target_mu);
-    if (m_target_building || m_target_ready) return;
+    if (m_target_building) {
+        // 正在建: 记下最新请求, worker 完成当前这份后立刻再建,
+        // 不让旧联合目标在修正后继续拖位姿/子图.
+        m_target_retry = true;
+        m_target_req_center = center;
+        m_target_req_joint = joint;
+        m_target_req_epoch = m_submap_epoch.load();
+        m_target_req_rev = m_maintainer ? m_maintainer->targetRevision() : 0;
+        return;
+    }
+    if (m_target_ready) m_target_ready = false;   // 旧 spare 作废, 直接按最新请求重建
     m_target_req_center = center;
     m_target_req_rev = m_maintainer ? m_maintainer->targetRevision() : 0;
     m_target_req_joint = joint;
-    m_target_req_epoch = m_submap_epoch;
+    m_target_req_epoch = m_submap_epoch.load();
     m_target_req = true;
     m_target_building = true;
     m_target_cv.notify_all();
@@ -3128,6 +3143,11 @@ void LocalizationPipeline::checkSubmapPriorConsistency(const PoseStamped& pose) 
 }
 
 CloudType::Ptr LocalizationPipeline::buildJointTarget(const PoseStamped& pose) {
+    return buildJointTarget(pose, nullptr);
+}
+
+CloudType::Ptr LocalizationPipeline::buildJointTarget(const PoseStamped& pose,
+                                                      uint64_t* submap_epoch) {
     // ---- 子图桥接模式: 目标 = 工作图 crop + 子图【联合】 (ROLL 式联合匹配) ----
     // ★2026-11-26: 旧实现桥接时目标切成纯子图 —— 子图只含"走过的地方"(写入还
     // 停在 fitness 门后, 滞后于机器人), 行驶进入薄弱区时纯子图撑不住, fitness
@@ -3158,11 +3178,14 @@ CloudType::Ptr LocalizationPipeline::buildJointTarget(const PoseStamped& pose) {
         }
         if (base_crop && !base_crop->empty()) *out += *base_crop;
     }
+    const uint64_t epoch_before = m_submap_epoch.load();
     {
         std::lock_guard<std::mutex> lk(m_session_map_mu);   // 与 reset/update 互斥
         CloudType::Ptr sub = m_session_map.pointsWorld();
         if (sub && !sub->empty()) *out += *sub;
     }
+    // 子图在构建期间被修正: 记录旧代, 帧边界会拒绝这份目标并立即重建.
+    if (submap_epoch) *submap_epoch = epoch_before;
     if (!out->empty()) out = downsampleCloud(out, 0.3);   // 并集去重
     return out;
 }
@@ -4739,7 +4762,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         const bool base_only = corridorBaseOnlyActive();
         if (m_target_ready) {
             std::lock_guard<std::mutex> lk(m_target_mu);
-            const bool epoch_ok = !m_spare_joint || m_spare_epoch == m_submap_epoch;
+            const bool epoch_ok = !m_spare_joint || m_spare_epoch == m_submap_epoch.load();
             if (m_spare_joint == m_on_submap && epoch_ok &&
                 !(base_only && m_spare_joint)) {
                 m_matcher.swap(m_matcher_spare);
@@ -4832,7 +4855,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             m_has_cached_target = true;
             m_cached_target_joint =
                 base_only ? false : (m_on_submap && m_status.load() == LOCALIZED);
-            m_cached_epoch = m_submap_epoch;
+            m_cached_epoch = m_submap_epoch.load();
             applyTargetToMatcher(*m_matcher, target, m_cached_target_w);
         }
         {
@@ -5761,6 +5784,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 const Eigen::Matrix3d R_raw = prop.pose.rot * in_pose.rot.transpose();
                 ob.robot_disp =
                     (prop.pose.trans.head<2>() - in_pose.trans.head<2>()).norm();
+                ob.robot_dxy = prop.pose.trans.head<2>() - in_pose.trans.head<2>();
+                ob.has_robot_dxy = true;
                 ob.yaw_deg = detail::reanchorYawDeg(R_raw);
                 ob.tilt_deg = detail::reanchorTiltAngleDeg(R_raw);
                 // 只保留 yaw + 平移: solver tilt 不能进入子图 (否则 applyExitCorrection
@@ -5778,7 +5803,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             // 旧联合目标仍在缓存时, 位姿可能被它拉回修正前; 这段时间不做回滚/新纠正,
             // 等与当前子图代一致的目标切换后再判断.
             const bool target_fresh =
-                !m_cached_target_joint || m_cached_epoch == m_submap_epoch;
+                !m_cached_target_joint || m_cached_epoch == m_submap_epoch.load();
 
             bool rolled_back = false;
             bool rollback_pending = false;
@@ -6637,7 +6662,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     //     - 大修正/倾斜异常 -> 丢弃子图重建, 不把错图拖偏;
     //     - 本帧刚做过 base probe 重锚/回滚的不再重复搬移.
     if (m_on_submap && m_session_map.active() && !reanchor_applied_this_frame &&
-        m_cached_target_joint && m_cached_epoch == m_submap_epoch) {
+        m_cached_target_joint && m_cached_epoch == m_submap_epoch.load()) {
         // 只用最终平面化输出位姿的 yaw+平移修正子图: solver 的 roll/pitch 不进入
         // 子图 (这是大角度坏子图的根因), 所以不需要再按倾斜角卡帧.
         Eigen::Matrix4d Cstep = planarReanchorCorrection(guess, out_pose);
@@ -7237,12 +7262,18 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                         // 变化区里残差本来就大, 套上就永远写不进去。
                         const bool pose_stable_sm =
                             (corr_m <= m_sm_write_corr_m && corr_deg <= m_sm_write_corr_deg);
+                        // 旧联合目标还含修正前子图时, 位姿可能被它拉回; 这段时间
+                        // 不能把扫描写进刚对齐/重建的子图, 否则会重新锚回旧坐标.
+                        const bool submap_write_fresh =
+                            !m_on_submap || !m_cached_target_joint ||
+                            m_cached_epoch == m_submap_epoch.load();
                         // 2026-11-26: 回退异常学习模式 —— 桥接时无条件注册会让
                         // 错位姿的扫描污染子图, 联合目标随即自证错位姿 (高 fitness
                         // 锁死在错误位置)。恢复 accepted+fitness 门; 重新引入需
                         // 改用 LIO 位姿注册 + 可靠性判据 (ROLL 原设计)。
                         settleSubmap(SettleReason::LeavingCoverage, out_pose);   // 2026-12-02 C4: 先交出离开覆盖的帧
                         if (accepted && res.converged && pose_stable_sm && corridor_write_ok &&
+                            submap_write_fresh &&
                             res.fitness >= write_bar && scan_map && !scan_map->empty()) {
                             m_session_map.update(*scan_map, out_pose);
                         }

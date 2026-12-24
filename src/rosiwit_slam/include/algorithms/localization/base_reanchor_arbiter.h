@@ -60,6 +60,9 @@ struct ReanchorObservation {
     double robot_disp = -1.0;
     double yaw_deg = -1.0;
     double tilt_deg = -1.0;
+    // 有符号的机器人平面位移, 用于多帧一致性 (只比较模长会放过 +d/-d 翻转).
+    Eigen::Vector2d robot_dxy = Eigen::Vector2d::Zero();
+    bool has_robot_dxy = false;
     Eigen::Matrix4d correction = Eigen::Matrix4d::Identity();  // world: T_after * T_before^-1
 };
 
@@ -131,6 +134,8 @@ public:
         m_pending = Eigen::Matrix4d::Identity();
         m_pending_disp = -1.0;
         m_pending_yaw = -1.0;
+        m_pending_dxy.setZero();
+        m_pending_has_dxy = false;
     }
 
     int streak() const { return m_streak; }
@@ -175,10 +180,13 @@ public:
         const Eigen::Matrix3d R = obs.correction.block<3, 3>(0, 0);
         const Eigen::Vector3d t = obs.correction.block<3, 1>(0, 3);
         const double trans = (obs.robot_disp >= 0.0) ? obs.robot_disp : t.norm();
-        const double yaw_deg =
+        const double yaw_signed =
             (obs.yaw_deg >= -180.0 && obs.yaw_deg <= 180.0 && obs.yaw_deg != -1.0)
-                ? std::fabs(obs.yaw_deg)
-                : std::fabs(detail::reanchorYawDeg(R));
+                ? obs.yaw_deg
+                : detail::reanchorYawDeg(R);
+        const double yaw_deg = std::fabs(yaw_signed);
+        const Eigen::Vector2d dxy =
+            obs.has_robot_dxy ? obs.robot_dxy : t.head<2>();
         // tilt 不作为门控: 修正应用时由 planarReanchorCorrection 只取 yaw+平移,
         // solver tilt 不会进入子图; 真正需要拒绝的是位置/yaw 跳变.
         if (trans > cfg.max_trans_m || yaw_deg > cfg.max_rot_deg) {
@@ -188,15 +196,15 @@ public:
         }
 
         if (m_streak > 0) {
-            const double disp_prev = m_pending_disp;
-            const double yaw_prev = m_pending_yaw;
-            const double dt = std::fabs(trans - disp_prev);
-            const double dr = std::fabs(detail::wrapDeg180(yaw_deg - yaw_prev));
+            const double dt = (dxy - m_pending_dxy).norm();
+            const double dr = std::fabs(detail::wrapDeg180(yaw_signed - m_pending_yaw));
             if (dt > cfg.consist_trans_m || dr > cfg.consist_rot_deg) {
                 // 修正量跳变: 不确认, 以当前观测重新起算.
                 m_pending = obs.correction;
                 m_pending_disp = trans;
-                m_pending_yaw = yaw_deg;
+                m_pending_yaw = yaw_signed;
+                m_pending_dxy = dxy;
+                m_pending_has_dxy = obs.has_robot_dxy;
                 m_streak = 1;
                 hold.confirm_streak = m_streak;
                 hold.reason = "inconsistent";
@@ -204,12 +212,16 @@ public:
             }
             m_pending = obs.correction;
             m_pending_disp = trans;
-            m_pending_yaw = yaw_deg;
+            m_pending_yaw = yaw_signed;
+            m_pending_dxy = dxy;
+            m_pending_has_dxy = obs.has_robot_dxy;
             ++m_streak;
         } else {
             m_pending = obs.correction;
             m_pending_disp = trans;
-            m_pending_yaw = yaw_deg;
+            m_pending_yaw = yaw_signed;
+            m_pending_dxy = dxy;
+            m_pending_has_dxy = obs.has_robot_dxy;
             m_streak = 1;
             hold.confirm_streak = m_streak;
             hold.reason = "pending";
@@ -249,6 +261,8 @@ private:
     Eigen::Matrix4d m_pending = Eigen::Matrix4d::Identity();
     double m_pending_disp = -1.0;
     double m_pending_yaw = -1.0;
+    Eigen::Vector2d m_pending_dxy = Eigen::Vector2d::Zero();
+    bool m_pending_has_dxy = false;
 };
 
 }  // namespace rosiwit_slam
