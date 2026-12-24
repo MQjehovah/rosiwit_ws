@@ -191,8 +191,16 @@ void SlamAlgorithm::applySiteConfig() {
         factory_config_path_ = config_path_;
     }
     // 现场配置: 机器自带的覆盖文件 (默认 config.yaml), 随机器走、不随版本刷掉。
-    // 位置默认 /opt/xzrobot/configs/rosiwit_slam/config.yaml; 参数 ~site_config 可以指到别的文件或目录 (设为空串 = 不用)。
-    pnh_.param<std::string>("site_config", site_config_location_, kDefaultSiteConfigPath);
+    // 位置优先取 ROS 参数 ~external_config (兼容旧参数 ~site_config; 空串 = 不用);
+    // 否则取出厂默认 global.external_config, 缺省回落到 kDefaultSiteConfigPath。
+    if (pnh_.hasParam("external_config")) {
+        pnh_.param<std::string>("external_config", site_config_location_, "");
+    } else if (pnh_.hasParam("site_config")) {
+        pnh_.param<std::string>("site_config", site_config_location_, "");
+    } else {
+        site_config_location_ = externalConfigPathFromFactory(factory_config_path_,
+                                                              kDefaultSiteConfigPath);
+    }
 
     std::string error;
     // 合并结果放内存盘 (tmpfs): 核心每次重建都会重读这个路径

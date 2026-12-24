@@ -98,6 +98,9 @@
 
 global:
   startup_mode: idle # 启动模式 mapping|localization|idle (idle = 不自建图也不定位, 等 App 切模式)
+  # 外部配置覆写文件路径 (随版本更新本文件生效)
+  # ROS 参数 ~external_config 显式设置时优先 (兼容旧参数 ~site_config); 设为空串可禁用现场覆盖
+  external_config: "/opt/xzrobot/configs/rosiwit_slam/config.yaml"
   is_debug: false # 调试日志开关
   debug_publish: true # 发布调试话题 (world_cloud/body_cloud 等)
   modules:
