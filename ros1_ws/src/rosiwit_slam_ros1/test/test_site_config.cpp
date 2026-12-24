@@ -2,7 +2,7 @@
 //
 // 背景 (2026-12-06): default.yaml 是出厂默认, 随版本覆盖; 现场调参 (14004361 有 16 处) 以前只能
 // 直接改安装目录里的 default.yaml, 每次升级都要人工做三方合并, 合错就丢调参。
-// 改成: 机器自己的配置放 /opt/xzrobot/config/rosiwit_slam/config.{yaml,yml,json}, 启动时叠在默认上。
+// 改成: 机器自己的配置放 /opt/xzrobot/configs/rosiwit_slam/config.yaml, 启动时叠在默认上。
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -83,6 +83,10 @@ Loaded load(const Fixture& fx, const std::string& site) {
 }
 
 }  // namespace
+
+TEST(SiteConfig, DefaultLocationPointsToExternalConfigPath) {
+    EXPECT_STREQ(kDefaultSiteConfigPath, "/opt/xzrobot/configs/rosiwit_slam/config.yaml");
+}
 
 TEST(SiteConfig, NoSiteFileUsesFactoryDefaults) {
     Fixture fx;
