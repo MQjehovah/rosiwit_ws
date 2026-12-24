@@ -4,6 +4,7 @@
 #include "algorithms/localization/local_map/session_map.h"
 #include <pcl/common/transforms.h>
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 
@@ -25,6 +26,7 @@ static int64_t signExtend21(int64_t v) {
 void SessionMap::reset(const PoseStamped& robot, double now_s) {
     anchor_ = robot;               // 兼容字段: 开图位姿
     robot_trans_ = robot.trans;    // 兼容旧成员语义
+    robot_rot_ = robot.rot;        // 最近机器人姿态 (开图即更新)
     created_s_ = now_s;
     active_ = true;
     have_robot_ = true;
@@ -50,6 +52,42 @@ void SessionMap::deactivate() {
     vox_rep_.clear();
     view_.reset();
     view_dirty_ = true;
+}
+
+SessionMap::Snapshot SessionMap::snapshot() const {
+    Snapshot s;
+    s.cfg = cfg_;
+    s.active = active_;
+    s.anchor = anchor_;
+    s.created_s = created_s_;
+    s.robot_trans = robot_trans_;
+    s.robot_rot = robot_rot_;
+    s.have_robot = have_robot_;
+    s.kfs = m_kfs;
+    s.last_kf_pos = m_last_kf_pos_;
+    s.vox_rep = vox_rep_;
+    s.kf_seq = m_kf_seq;
+    s.frame = m_frame;
+    return s;
+}
+
+void SessionMap::restore(const Snapshot& s) {
+    cfg_ = s.cfg;
+    active_ = s.active;
+    anchor_ = s.anchor;
+    created_s_ = s.created_s;
+    robot_trans_ = s.robot_trans;
+    robot_rot_ = s.robot_rot;
+    have_robot_ = s.have_robot;
+    m_kfs = s.kfs;
+    m_last_kf_pos_ = s.last_kf_pos;
+    vox_rep_ = s.vox_rep;
+    m_kf_seq = s.kf_seq;
+    m_frame = s.frame;
+    view_.reset();
+    view_dirty_ = true;
+    capacity_warned_ = false;
+    m_cached_size.store(0);
 }
 
 void SessionMap::pruneKfs() {
@@ -87,19 +125,30 @@ void SessionMap::pruneKfs() {
 
 void SessionMap::update(const CloudType& scan_body, const PoseStamped& pose_world) {
     if (!active_ || scan_body.empty()) return;
-    robot_trans_ = pose_world.trans;
-    robot_rot_ = pose_world.rot;
-    have_robot_ = true;
-    ++m_frame;
+    if (!pose_world.trans.allFinite() || !pose_world.rot.allFinite()) return;
 
     // 最新关键帧还没有点 (刚 reset/flush 后) -> 本帧就写进去
     // 最新关键帧还没有点 (reset 刚建的空帧 / flush 后) -> 本帧直接写进它, 不新建
     const bool back_empty = m_kfs.empty() || !m_kfs.back().world || m_kfs.back().world->empty();
     bool new_kf = m_kfs.empty();
+    // 原地转向也要产出新关键帧 (2026-12-24): 只按平移建帧时, 原地旋转看到的新
+    // 视角永远进不了子图. 旋转门限取固定 15° (非配置参数; 只用于建帧, 不控制定位).
+    constexpr double kKfMinYawDeg = 15.0;
     if (!m_kfs.empty() && !back_empty) {
         const Eigen::Vector3d dp = pose_world.trans - m_kfs.back().pose.trans;
-        new_kf = (dp.norm() >= cfg_.kf_min_dist);
+        const Eigen::Matrix3d Rrel = pose_world.rot * m_kfs.back().pose.rot.transpose();
+        const double dyaw = std::atan2(Rrel(1, 0), Rrel(0, 0));
+        const bool moved = (dp.norm() >= cfg_.kf_min_dist);
+        const bool turned = (std::fabs(dyaw) * 57.29577951308232 >= kKfMinYawDeg);
+        new_kf = (m_kfs.empty() || moved || turned);
     }
+    // 注: 子图大角度倾斜的根因在写入位姿/修正变换 (旧代码把 solver 的 roll/pitch
+    // 带进 applyWorldCorrection), 已在上游用 yaw-only 修正修复; 这里不再用倾斜
+    // 门槛拒绝帧, 避免把正常坡道/转向帧卡在子图外.
+    robot_trans_ = pose_world.trans;
+    robot_rot_ = pose_world.rot;
+    have_robot_ = true;
+    ++m_frame;
     // 2026-12-02 现场修复: 关键帧只由"移动"驱动 (原 kf_min_frames 帧数分支是死代码, I1 激活后
     //   静止时每 N 帧存一整帧扫描, 而裁剪只按半径 -> 5.5h 涨 6GB)。静止时子图不为空由
     //   back_empty 就地填入保证 (I1 的真正修复)。
@@ -128,6 +177,8 @@ void SessionMap::update(const CloudType& scan_body, const PoseStamped& pose_worl
     //   子图 = 少量关键帧扫描的并集, 每个关键帧内部自洽 (无跨帧位姿抖动)。
     if (store_scan) {
         EpKf& kf = m_kfs.back();
+        // 空关键帧就地填充前换新点云指针: 防止与修正前 Snapshot 共享并在原地追加.
+        if (back_empty) kf.world.reset(new CloudType());
         Eigen::Vector3d acc = Eigen::Vector3d::Zero();
         size_t npts = 0;
         // 动态点剔除: 统计每个体素在多少个**关键帧**里出现过 (同一关键帧内先按体素去重,
