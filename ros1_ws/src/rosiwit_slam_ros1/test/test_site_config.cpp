@@ -88,6 +88,42 @@ TEST(SiteConfig, DefaultLocationPointsToExternalConfigPath) {
     EXPECT_STREQ(kDefaultSiteConfigPath, "/opt/xzrobot/configs/rosiwit_slam/config.yaml");
 }
 
+TEST(SiteConfig, FactoryDefaultDeclaresExternalConfigPath) {
+    const std::string factory = std::string(ROSIWIT_ROS1_CONFIG_DIR) + "/default.yaml";
+    const YAML::Node fac = YAML::LoadFile(factory);
+    ASSERT_TRUE(fac["global"] && fac["global"]["external_config"]);
+    EXPECT_EQ(fac["global"]["external_config"].as<std::string>(),
+              "/opt/xzrobot/configs/rosiwit_slam/config.yaml");
+    EXPECT_EQ(externalConfigPathFromFactory(factory, "fallback"),
+              "/opt/xzrobot/configs/rosiwit_slam/config.yaml");
+}
+
+TEST(SiteConfig, FactoryExternalConfigKeyOverridesDefaultLocation) {
+    Fixture fx;
+    writeFile(fx.factory,
+        "global:\n"
+        "  external_config: \"/custom/external.yaml\"\n"
+        "  debug_publish: true\n");
+    EXPECT_EQ(externalConfigPathFromFactory(fx.factory, "fallback"), "/custom/external.yaml");
+}
+
+TEST(SiteConfig, FactoryExternalConfigMissingKeyUsesFallback) {
+    Fixture fx;
+    EXPECT_EQ(externalConfigPathFromFactory(fx.factory, "fallback"), "fallback");
+}
+
+TEST(SiteConfig, FactoryExternalConfigEmptyKeyDisablesSiteConfig) {
+    Fixture fx;
+    writeFile(fx.factory, "global:\n  external_config: \"\"\n");
+    EXPECT_EQ(externalConfigPathFromFactory(fx.factory, "fallback"), "");
+}
+
+TEST(SiteConfig, FactoryExternalConfigInvalidYamlUsesFallback) {
+    Fixture fx;
+    writeFile(fx.factory, "global: [not a map\n");
+    EXPECT_EQ(externalConfigPathFromFactory(fx.factory, "fallback"), "fallback");
+}
+
 TEST(SiteConfig, NoSiteFileUsesFactoryDefaults) {
     Fixture fx;
     const Loaded l = load(fx, fx.dir + "/nope");            // 不存在的路径

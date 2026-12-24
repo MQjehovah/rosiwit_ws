@@ -269,6 +269,22 @@ constexpr const char* kSiteConfigFallbackDir = "/tmp/rosiwit_slam";
 /// 现场配置的默认位置 (外部平台约定的配置文件路径)
 constexpr const char* kDefaultSiteConfigPath = "/opt/xzrobot/configs/rosiwit_slam/config.yaml";
 
+/// 从出厂默认 YAML 的 global.external_config 读取外部配置位置 (允许随版本调整路径)。
+/// 未配置或读取失败时返回 fallback; 显式空串表示禁用现场覆盖。
+inline std::string externalConfigPathFromFactory(const std::string& factoryPath,
+                                                 const std::string& fallback = kDefaultSiteConfigPath) {
+    try {
+        const YAML::Node root = YAML::LoadFile(factoryPath);
+        const YAML::Node global = root["global"];
+        if (global && global.IsMap()) {
+            const YAML::Node external = global["external_config"];
+            if (external && external.IsScalar()) return external.as<std::string>();
+        }
+    } catch (const std::exception&) {
+    }
+    return fallback;
+}
+
 namespace site_config_detail {
 
 /// 生效配置的落盘位置: <writableDir>/config.effective.<pid>.yaml (目录建不出来退回 kSiteConfigFallbackDir)。
