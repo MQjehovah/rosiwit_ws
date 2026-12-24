@@ -21,12 +21,16 @@ int main(int argc, char** argv) {
     // (实时栅格/后处理/点云/消息) 在多个线程里分配释放。glibc 默认的动态 mmap 阈值会
     // 把这些大块留在各线程的 arena 里不还给 OS —— 实测 28 分钟 RSS 1.6 -> 3.7 GB,
     // smaps 里 25 个匿名映射 (arena) 占 2 GB, 主堆只有 19 MB; 会话结束后仍多占 1.1 GB。
-    // 固定策略: >=1 MB 走 mmap (free 即归还), 堆顶回落阈值 1 MB, arena 最多 2 个。
+    // 固定策略: >=256 KB 走 mmap (free 即归还), 堆顶回落阈值 1 MB, arena 最多 2 个。
+    // 2026-12-24 14004B04: 12k 点关键帧云 ≈ 580 KB (<1 MB) 全落进 arena; 后端每次
+    // 回环优化重建 observations_ (几百~上千个 580 KB 云) 反复 alloc/free, arena 碎片化
+    // 涨到 5.4 GB RSS + 1.6 GB swap, 整机 swap 抖动下前端卡 5s+ 丢 IMU。
+    // 把阈值降到 256 KB, 让关键帧/观测云走 mmap, 释放即还 OS。
 #ifdef M_ARENA_MAX
     mallopt(M_ARENA_MAX, 2);
 #endif
 #ifdef M_MMAP_THRESHOLD
-    mallopt(M_MMAP_THRESHOLD, 1 << 20);
+    mallopt(M_MMAP_THRESHOLD, 256 << 10);
 #endif
 #ifdef M_TRIM_THRESHOLD
     mallopt(M_TRIM_THRESHOLD, 1 << 20);

@@ -60,6 +60,7 @@ void SlamAlgorithm::logInputStats() {
     // "imu+20373/s" 误导过判断), 改为与其他字段一致的增量。
     // 只在跟踪线程 (frontendLoop) 上调用。
     const auto now = std::chrono::steady_clock::now();
+    const bool first_log = (fe_last_log_.time_since_epoch().count() == 0);
     if (std::chrono::duration_cast<std::chrono::milliseconds>(now - fe_last_log_).count() < 1000) {
         return;
     }
@@ -83,13 +84,20 @@ void SlamAlgorithm::logInputStats() {
     // 切模式时主动 clear 掉的帧不算。恢复后打一行 INFO。
     const TrackingWindow w = fe_meter_.take(input_.size(), d_oldest + d_newest, d_cleared);
     const bool overloaded = trackingOverloaded(w, kInputCapacity);
+    // 跟踪线程整段卡住 (窗口 >1.5s): 即使还没丢帧也要告警. 以前这种窗口会被
+    // logInputStats 的 1s 节流吞掉 (下一次 take 才看到), 现场 5s 卡顿变成"无告警".
+    const bool stalled = !first_log && w.window_ms >= 1500.0;
     const bool first = !fe_overloaded_;
     const bool due = std::chrono::duration_cast<std::chrono::seconds>(now - fe_last_alarm_).count() >= 5;
     if (overloaded && (first || due)) {
         fe_last_alarm_ = now;
         ROS_WARN_STREAM("[slam_algo] TRACKING OVERLOADED (跟踪线程被打爆): "
                         << describeTracking(w, kInputCapacity));
-    } else if (!overloaded && fe_overloaded_) {
+    } else if (stalled && due) {
+        fe_last_alarm_ = now;
+        ROS_WARN_STREAM("[slam_algo] TRACKING STALL (跟踪线程卡顿): "
+                        << describeTracking(w, kInputCapacity));
+    } else if (!overloaded && !stalled && fe_overloaded_) {
         ROS_INFO_STREAM("[slam_algo] tracking recovered: " << describeTracking(w, kInputCapacity));
     }
     fe_overloaded_ = overloaded;

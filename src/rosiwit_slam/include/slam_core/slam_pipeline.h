@@ -19,6 +19,7 @@
 #include "slam_core/i_map_manager.h"
 #include "slam_core/i_localization.h"
 #include "slam_core/mapping_sanity.h"
+#include "slam_core/voxel_downsample.h"
 #include "algorithms/visual/visual_constraint_source.h"
 
 namespace rosiwit_slam {
@@ -274,21 +275,20 @@ private:
     std::unique_ptr<VisualConstraintSource> m_visual;   // 视觉松耦合因子源
     VisualConstraintConfig m_visual_cfg;
 
-    // 彩色地图累积 (LIVO) ----
-    // 前端每帧给出"带色世界点云" (rgb_world_cloud)，这里按帧累加，供
-    // saveMap 写彩色 PCD、供节点发布 /cloud_map_rgb。点在 anchor 修正之后
-    // 写入，才能和 odom/tf/cloud_map 保持同一坐标系。
-    // rgb 为空时 (纯 LIO 前端 / 该帧没走到 VIO) 用 world_cloud 补灰度点,
-    // 否则彩色地图会稀稀拉拉只有几十帧.
-    void accumulateRgbMap(const pcl::PointCloud<pcl::PointXYZRGB>::Ptr& rgb,
-                          const CloudType::Ptr& world);
+    // 彩色地图累积 (只有真正带色的前端, 如 LIVO, 才需要) ----
+    // 前端给出带色世界点云 (rgb_world_cloud) 时按帧增量并入 0.2m 彩色体素表,
+    // 只占体素表内存, 不再在跟踪线程里对整张累积图做 voxelDownsampleRGB。
+    // 纯 LIO 前端没有颜色: 以前这里会把 world_cloud 全部当灰度点攒到 6M~12M,
+    // 再在持 core_mu_ 的跟踪线程里做数秒的全图体素降采样 (22~28 分钟必卡 5s,
+    // 输入队列打满丢 600+ 帧 IMU -> 建图发散)。灰度只在 saveMap 时按需合成.
+    void accumulateRgbMap(const pcl::PointCloud<pcl::PointXYZRGB>::Ptr& rgb);
+    void resetRgbMap();
     std::mutex m_rgb_map_mu;
-    pcl::PointCloud<pcl::PointXYZRGB>::Ptr m_rgb_map{
-        new pcl::PointCloud<pcl::PointXYZRGB>()};
+    std::unique_ptr<VoxelAccumulatorRGB> m_rgb_acc;
+    std::atomic<bool> m_rgb_gray_fallback{false};
     size_t m_rgb_map_raw = 0;        // 已累积的原始点数 (日志)
     size_t m_rgb_map_frames = 0;     // 有彩色输出的帧数
-    static constexpr size_t kRgbMapDownsampleAbove = 6000000;  // 超过就现场降采样
-    static constexpr double kRgbMapLeaf = 0.1;                 // 存盘/发布体素尺寸
+    static constexpr double kRgbMapLeaf = 0.2;   // 与 saveMap 颜色查表体素一致
     std::atomic<PipelineMode> m_mode{PipelineMode::IDLE};
     std::atomic<bool> m_localization_map_loaded{false};
 
