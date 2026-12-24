@@ -193,6 +193,12 @@ if(ROSIWIT_SLAM_STANDALONE)
             get_filename_component(tname ${ts} NAME_WE)
             add_executable(${tname} ${ts})
             target_link_libraries(${tname} PRIVATE rosiwit_slam GTest::gtest GTest::gtest_main)
+            # 与 ROS1 包同名测试保持一致: 需要出厂 default.yaml 的测试从仓库内
+            # ros1_ws/src/rosiwit_slam_ros1/config 取, 不依赖运行目录 (2026-12-24).
+            if(tname STREQUAL "test_localization_debug_state")
+                target_compile_definitions(${tname} PRIVATE
+                    ROSIWIT_ROS1_CONFIG_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../ros1_ws/src/rosiwit_slam_ros1/config")
+            endif()
             add_test(NAME ${tname} COMMAND ${tname})
         endforeach()
         message(STATUS "rosiwit_slam standalone: ${ROSIWIT_SLAM_STANDALONE}, tests enabled")
