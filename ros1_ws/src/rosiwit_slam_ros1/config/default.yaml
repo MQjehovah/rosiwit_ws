@@ -4,7 +4,7 @@
 # ★★ 配置分层 (2026-12-07 起, 现场差异一律走现场配置文件) ★★
 #   本文件 = **出厂默认值**, 随 deb 安装/升级会被整体覆盖 —— 不要在设备上改安装目录里的它。
 #   现场调参写机器自带的现场配置 (随机器走、不随版本刷掉):
-#       /opt/xzrobot/config/rosiwit_slam/config.json
+#       /opt/xzrobot/configs/rosiwit_slam/config.yaml
 #       键路径与本文件相同 (如 "localization.matcher.inlier_dist"); 仓库样例 dist/site_config_<sn>.json
 #       启动日志 [slam_algo] config: 会打印 site=... applied=N unknown=N rejected=N
 #   只有用户**明确说"在仓库调整"**时才改这里。
@@ -198,7 +198,7 @@ mapping:
   #            有 /odom 的轮式底盘用这个. 收不到 /odom 时等同于 none, 手持建图仪误配成 fuse 也安全.
   #   factor = 只给后端 pose graph 加轮速因子, 前端不用.
   #   none   = 前端不用轮速 (手持建图仪这类没有里程计的设备).
-  # 现场调参写 /opt/xzrobot/config/rosiwit_slam/config.json 的 mapping.odom_mode, 不要改本文件.
+  # 现场调参写 /opt/xzrobot/configs/rosiwit_slam/config.yaml 的 mapping.odom_mode, 不要改本文件.
   odom_mode: fuse
   frontend:
     gravity_align: true # 是否用重力方向初始化姿态 (fast_lio2/point_lio 直接读; faster_lio 前端在适配层用它做世界系重力对齐, 见设计文档 §15.9)

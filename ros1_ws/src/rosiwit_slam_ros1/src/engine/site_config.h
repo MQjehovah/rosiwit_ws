@@ -3,7 +3,7 @@
 //
 // 背景 (2026-12-06): 包里的 default.yaml 是出厂默认, 随版本覆盖。现场调参以前只能直接改
 // 安装目录里的 default.yaml, 每次升级都要人工做三方合并, 合错就丢调参 (14004361 有 16 处)。
-// 改成: 机器自己的配置放 /opt/xzrobot/config/rosiwit_slam/config.{yaml,yml,json}, 启动时
+// 改成: 机器自己的配置放 /opt/xzrobot/configs/rosiwit_slam/config.yaml, 启动时
 // 叠在默认上, 生成一份"实际生效"的 YAML 给核心和接口层读 (它们只认一个文件路径)。
 //
 // 规则:
@@ -266,8 +266,8 @@ inline bool makeDir(const std::string& dir) {
 /// 现场配置的落盘目录建不出来时的退路
 constexpr const char* kSiteConfigFallbackDir = "/tmp/rosiwit_slam";
 
-/// 现场配置的默认位置 (目录): 里面的 config.yaml / config.yml / config.json 任选一个
-constexpr const char* kDefaultSiteConfigDir = "/opt/xzrobot/config/rosiwit_slam";
+/// 现场配置的默认位置 (外部平台约定的配置文件路径)
+constexpr const char* kDefaultSiteConfigPath = "/opt/xzrobot/configs/rosiwit_slam/config.yaml";
 
 namespace site_config_detail {
 
