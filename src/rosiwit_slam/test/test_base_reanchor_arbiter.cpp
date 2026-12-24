@@ -321,6 +321,30 @@ TEST(BaseReanchorArbiter, BaseSupportCredibleRequiresValidProbe) {
   EXPECT_FALSE(baseSupportCredible(o, 0.85));
 }
 
+TEST(BaseReanchorArbiter, SignFlipIsNotConsistent) {
+  BaseReanchorArbiter a;
+  const auto cfg = testCfg();
+  const Eigen::Matrix4d cp = transCorrection(0.0, 0.0, 3.0);
+  const Eigen::Matrix4d cm = transCorrection(0.0, 0.0, -3.0);
+  ReanchorObservation op = obs(0.40, 0.80, cp);
+  op.robot_disp = 0.0;
+  op.yaw_deg = 3.0;
+  op.robot_dxy.setZero();
+  op.has_robot_dxy = true;
+  ReanchorObservation om = obs(0.40, 0.80, cm);
+  om.robot_disp = 0.0;
+  om.yaw_deg = -3.0;
+  om.robot_dxy.setZero();
+  om.has_robot_dxy = true;
+
+  EXPECT_EQ(a.observe(op, cfg).action, ReanchorAction::kHold);
+  ReanchorDecision d2 = a.observe(om, cfg);
+  EXPECT_EQ(d2.action, ReanchorAction::kHold);
+  EXPECT_EQ(d2.confirm_streak, 1);
+  // 第三帧与第二帧同号: 才允许确认.
+  EXPECT_EQ(a.observe(om, cfg).action, ReanchorAction::kAlignSubmap);
+}
+
 int main(int argc, char** argv) {
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

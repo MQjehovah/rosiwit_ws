@@ -189,10 +189,11 @@ private:
     uint64_t m_target_req_rev = 0;
     // 子图代: 每次子图被重锚/搬移/丢弃时 +1. 联合目标必须带上建成时的代,
     // 帧边界只接受与当前代一致的目标, 防止旧联合目标把位姿/子图拉回修正前.
-    uint64_t m_submap_epoch = 0;
+    std::atomic<uint64_t> m_submap_epoch{0};
     uint64_t m_target_req_epoch = 0;
     uint64_t m_spare_epoch = 0;
     uint64_t m_cached_epoch = 0;
+    bool m_target_retry = false;   // 建目标期间又请求: 建完后立刻再建一次
     bool m_spare_valid = false;
     bool m_spare_joint = false;           // spare 是桥接联合目标 (底图∪子图)
     CloudType::Ptr m_spare_target;
@@ -211,7 +212,8 @@ private:
     void requestTargetBuild(const PoseStamped& center, bool joint);
     /// 子图内容/位姿被修正后调用: 推进代并请求尽快重建联合目标.
     void bumpSubmapEpoch();
-    CloudType::Ptr buildJointTarget(const PoseStamped& pose);   // 底图(剔判死点) ∪ 子图
+    CloudType::Ptr buildJointTarget(const PoseStamped& pose);
+    CloudType::Ptr buildJointTarget(const PoseStamped& pose, uint64_t* submap_epoch);   // 底图(剔判死点) ∪ 子图
     // 工作图 provider 访问锁: 后台建目标线程 (getLocalMap) 与地图更新线程的提交钩子
     // (addWorldPoint 往同一关键帧点云 push_back) 并发 -> 串行化。
     std::mutex m_local_map_mu;
