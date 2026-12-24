@@ -307,6 +307,27 @@ void PcdMapManager::trimSubmaps()
 }
 
 
+void PcdMapManager::buildObservationsFromSubmaps(const std::vector<Submap>& submaps,
+                                                 std::vector<Observation>& out) const {
+    out.clear();
+    out.reserve(submaps.size());
+    for (const auto& sm : submaps) {
+        if (!sm.cloud || sm.cloud->empty()) continue;
+        Observation ob;
+        ob.origin = sm.world_pose.trans;
+        CloudType::Ptr c(new CloudType());
+        Eigen::Matrix4f T = Eigen::Matrix4f::Identity();
+        T.block<3, 3>(0, 0) = sm.world_pose.rot.cast<float>();
+        T.block<3, 1>(0, 3) = sm.world_pose.trans.cast<float>();
+        pcl::transformPointCloud(*sm.cloud, *c, T);
+        c->width = static_cast<uint32_t>(c->size());
+        c->height = 1;
+        c->is_dense = false;
+        ob.cloud = c;
+        out.push_back(std::move(ob));
+    }
+}
+
 void PcdMapManager::trimObservations()
 {
     if (max_observation_points_ == 0 || observations_.empty()) return;
@@ -566,11 +587,12 @@ bool PcdMapManager::addSubMap(const KeyFrame& kf) {
     std::lock_guard<std::mutex> lock(m_mutex_);
     Submap sm;
     sm.pose = kf.pose;
+    sm.world_pose = poseMul(m_frontier_anchor_, kf.pose);
     sm.cloud = kf.cloud;
     submaps_.push_back(sm);
 
     // 若后端已发生过回环修正, 新关键帧也要平移到修正坐标系下, 保证与重建后的地图连续
-    const PoseStamped eff_pose = poseMul(m_frontier_anchor_, kf.pose);
+    const PoseStamped eff_pose = sm.world_pose;
 
     CloudType::Ptr transformed(new CloudType());
     Eigen::Matrix4f T = Eigen::Matrix4f::Identity();
@@ -695,6 +717,11 @@ bool PcdMapManager::onBackendOptimized(const std::vector<PoseStamped>& corrected
         return false;
     }
     m_frontier_anchor_ = anchor_new;
+    // 记录每个关键帧在当前修正坐标系下的位姿: 观测截断时最终栅格用完整 submaps_ 重建
+    for (size_t j = 0; j < submaps_.size(); ++j) {
+        submaps_[j].world_pose = (j < used.size()) ? used[j]
+                                                   : poseMul(anchor_new, submaps_[j].pose);
+    }
 
     // 旧 observations_ 马上会被重建结果整体替换; 先释放, 降低长图全量重建的峰值内存.
     observations_.clear();
@@ -842,6 +869,8 @@ bool PcdMapManager::generateGridMap(double resolution) {
     std::string gen_name;
     double save_voxel = 0.3;
     uint64_t build_revision = 0;
+    std::vector<Submap> submaps_snap;
+    bool obs_truncated = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex_);
         // 同一地图 revision + 同分辨率直接复用缓存, 避免保存/查询重复跑
@@ -853,6 +882,8 @@ bool PcdMapManager::generateGridMap(double resolution) {
         build_revision = m_revision_;
         if (!global_map_ || global_map_->empty()) return false;
         observations = observations_;
+        obs_truncated = observations_truncated_;
+        if (obs_truncated) submaps_snap = submaps_;
         global_map = global_map_;
         if (observations.empty() && global_map) {
             global_map.reset(new CloudType(*global_map));
@@ -861,6 +892,11 @@ bool PcdMapManager::generateGridMap(double resolution) {
         post = grid_realtime_post_cfg_;   // 实时分辨率不能用最终 0.05 的骨架/大去噪
         gen_name = grid_gen_name_;
         save_voxel = save_voxel_;
+    }
+    // 观测被截断 (丢最旧帧) 时不能只用最近的残片重建栅格, 否则存出的 pgm 只含最近一段轨迹;
+    // 用完整 submaps_ (当前修正位姿) 重建全量逐帧观测。
+    if (obs_truncated && !submaps_snap.empty()) {
+        buildObservationsFromSubmaps(submaps_snap, observations);
     }
 
     auto gen = GridMapFactory::create(gen_name);
@@ -913,10 +949,14 @@ bool PcdMapManager::saveGridMap(const std::string& pgm_path, const std::string& 
     GridPostConfig post;
     std::string gen_name;
     double save_voxel = 0.3;
+    std::vector<Submap> submaps_snap;
+    bool obs_truncated = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex_);
         if (!global_map_ || global_map_->empty()) return false;
         observations = observations_;
+        obs_truncated = observations_truncated_;
+        if (obs_truncated) submaps_snap = submaps_;
         global_map = global_map_;
         if (observations.empty() && global_map) {
             // 锁外使用: 不能和写入方共享同一份点云
@@ -926,6 +966,10 @@ bool PcdMapManager::saveGridMap(const std::string& pgm_path, const std::string& 
         post = grid_post_cfg_;
         gen_name = grid_gen_name_;
         save_voxel = save_voxel_;
+    }
+    // 观测被截断时用完整 submaps_ 重建全量逐帧观测, 保证落盘 PGM 覆盖完整轨迹
+    if (obs_truncated && !submaps_snap.empty()) {
+        buildObservationsFromSubmaps(submaps_snap, observations);
     }
 
     auto gen = GridMapFactory::create(gen_name);
@@ -1069,17 +1113,24 @@ bool PcdMapManager::buildFinalGridLike(double resolution, GridInfo& out) {
     double save_voxel = 0.3;
     std::shared_ptr<const GridInfo> prior;
     bool has_prior = false;
+    std::vector<Submap> submaps_snap;
+    bool obs_truncated = false;
     {
         // 地图锁只在这里短暂持有 (拷观测列表 = 一堆 shared_ptr; 旧图栅格是共享快照, 不拷贝)
         std::lock_guard<std::mutex> lock(m_mutex_);
         if (!global_map_ || global_map_->empty()) return false;
         observations = observations_;
+        obs_truncated = observations_truncated_;
+        if (obs_truncated) submaps_snap = submaps_;
         cfg = grid_cfg_;
         post = grid_post_cfg_;
         gen_name = grid_gen_name_;
         save_voxel = save_voxel_;
         has_prior = m_has_prior_grid_;
         prior = m_prior_grid_;
+    }
+    if (obs_truncated && !submaps_snap.empty()) {
+        buildObservationsFromSubmaps(submaps_snap, observations);
     }
     const Eigen::Affine3d T = gridTransform();
     cfg.resolution = resolution;

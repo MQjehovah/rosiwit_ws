@@ -78,8 +78,12 @@ public:
 private:
     struct Submap {
         PoseStamped pose;          // 前端原始位姿(与交付后端顺序一致)
+        PoseStamped world_pose;    // 当前修正坐标系下的位姿 (onBackendOptimized 更新)
         CloudType::Ptr cloud;      // 关键帧点云(保持原始引用, 不被外部修改)
     };
+    /// 观测被 max_observation_points 截断时, 用完整 submaps_ 重建逐帧观测供最终栅格使用
+    void buildObservationsFromSubmaps(const std::vector<Submap>& submaps,
+                                      std::vector<Observation>& out) const;
 
     CloudType::Ptr global_map_;
     std::string map_dir_;
