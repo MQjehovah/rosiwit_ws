@@ -91,6 +91,73 @@ inline void voxelDownsampleRGB(const pcl::PointCloud<pcl::PointXYZRGB> & in,
   out.is_dense = false;
 }
 
+/// 流式彩色体素累加器: 逐帧 add(), 不再保存原始彩色点云, 也不需要在运行期对整张图
+/// 反复做 voxelDownsampleRGB (那会在 ARM 上对 6M~12M 点做一次数秒的 hash 重建,
+/// 而且调用点在跟踪线程持 core_mu_ 期间 -> 输入队列打满丢 IMU 发散).
+/// 每个体素只保留下标与累加均值, 内存随实际占据体素数有界增长.
+class VoxelAccumulatorRGB {
+ public:
+  struct Acc {
+    float x = 0, y = 0, z = 0;
+    float r = 0, g = 0, b = 0;
+    uint32_t n = 0;
+  };
+
+  explicit VoxelAccumulatorRGB(double leaf) : leaf_(leaf > 0.0 ? leaf : 0.1) {}
+
+  inline void addPoint(float px, float py, float pz, uint8_t pr, uint8_t pg, uint8_t pb) {
+    if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz)) {return;}
+    const double inv_leaf = 1.0 / leaf_;
+    const int64_t ix = static_cast<int64_t>(std::floor(px * inv_leaf));
+    const int64_t iy = static_cast<int64_t>(std::floor(py * inv_leaf));
+    const int64_t iz = static_cast<int64_t>(std::floor(pz * inv_leaf));
+    if (ix < -kLimit || ix > kLimit || iy < -kLimit || iy > kLimit || iz < -kLimit || iz > kLimit) {
+      return;
+    }
+    Acc & a = voxels_[voxel_detail::voxelKey(ix, iy, iz)];
+    a.x += px;
+    a.y += py;
+    a.z += pz;
+    a.r += pr;
+    a.g += pg;
+    a.b += pb;
+    ++a.n;
+  }
+
+  void add(const pcl::PointCloud<pcl::PointXYZRGB> & cloud) {
+    for (const auto & p : cloud.points) addPoint(p.x, p.y, p.z, p.r, p.g, p.b);
+  }
+
+  void emit(pcl::PointCloud<pcl::PointXYZRGB> & out) const {
+    out.clear();
+    out.reserve(voxels_.size());
+    for (const auto & kv : voxels_) {
+      const Acc & a = kv.second;
+      if (a.n == 0) {continue;}
+      pcl::PointXYZRGB p;
+      p.x = a.x / static_cast<float>(a.n);
+      p.y = a.y / static_cast<float>(a.n);
+      p.z = a.z / static_cast<float>(a.n);
+      p.r = static_cast<uint8_t>(a.r / static_cast<float>(a.n));
+      p.g = static_cast<uint8_t>(a.g / static_cast<float>(a.n));
+      p.b = static_cast<uint8_t>(a.b / static_cast<float>(a.n));
+      out.push_back(p);
+    }
+    out.width = static_cast<uint32_t>(out.size());
+    out.height = 1;
+    out.is_dense = false;
+  }
+
+  bool empty() const { return voxels_.empty(); }
+  size_t size() const { return voxels_.size(); }
+  void clear() { voxels_.clear(); }
+
+ private:
+  static constexpr int64_t kLimit = (1LL << 20) - 1;
+  double leaf_;
+  std::unordered_map<int64_t, Acc> voxels_;
+};
+
 
 /// 流式体素累加器 (与 voxelDownsampleXYZI 同一结果): 多片点云可以逐片加入, 不必先拼成
 /// 一整张点云. 全量地图重建时省掉那份 35M 点 (~1.7GB) 的临时拼接点云, 降低峰值内存.

@@ -1182,66 +1182,46 @@ bool SlamPipeline::handleMapping(const SyncPackage& pkg, SlamOutput& out) {
             out.rgb_world_cloud = rgb;
         }
     }
-    accumulateRgbMap(out.rgb_world_cloud, out.world_cloud);
+    // 只有真正带色的前端 (LIVO) 才累积彩色图; 纯 LIO 前端没有颜色,
+    // 不能在运行期把每帧 world_cloud 都当灰度点攒起来 (见 accumulateRgbMap 注释).
+    if (out.rgb_world_cloud && !out.rgb_world_cloud->empty()) {
+        accumulateRgbMap(out.rgb_world_cloud);
+    } else if (m_rgb_enabled) {
+        m_rgb_gray_fallback.store(true);
+    }
     return true;
 }
 
-void SlamPipeline::accumulateRgbMap(const pcl::PointCloud<pcl::PointXYZRGB>::Ptr & rgb,
-                                    const CloudType::Ptr & world) {
-    if (!m_rgb_enabled) return;
-    constexpr float kMaxAbs = 1000.0f;   // 丢弃明显跑飞的点 (发散早期)
-    // 彩色图只用于 /world_cloud_rgb 和 PCD 上色, 不是位姿/地图主链路.
-    // 不能每帧累积并对整图做 VoxelGrid: 长航时 RGB 图到几千万点后,
-    // 每帧一次全图降采样会把前端工作线程拖死 (实测 6.5GB, pkgs 停在 7065).
-    // 这里限频到 2Hz, 超过 12M 点直接停止累积; 降采样最多每 10s 一次.
-    static int rgb_call = 0;
-    if (++rgb_call % 20 != 0) return;   // 0.5Hz
+void SlamPipeline::resetRgbMap() {
     std::lock_guard<std::mutex> lock(m_rgb_map_mu);
-    if (m_rgb_map && m_rgb_map->size() >= 2 * kRgbMapDownsampleAbove) return;
-    if (!m_rgb_map) {
-        m_rgb_map = pcl::PointCloud<pcl::PointXYZRGB>::Ptr(
-            new pcl::PointCloud<pcl::PointXYZRGB>());
-    }
+    m_rgb_acc.reset();
+    m_rgb_map_raw = 0;
+    m_rgb_map_frames = 0;
+    m_rgb_gray_fallback.store(false);
+}
 
+void SlamPipeline::accumulateRgbMap(const pcl::PointCloud<pcl::PointXYZRGB>::Ptr & rgb) {
+    if (!m_rgb_enabled || !rgb || rgb->empty()) return;
+    constexpr float kMaxAbs = 1000.0f;   // 丢弃明显跑飞的点 (发散早期)
+    // 增量并入彩色体素表: 每帧只 O(本帧点数), 不再保留原始点云/全图降采样.
+    // 之前每 0.5Hz 追加 world_cloud (12k 点), 攒到 6M~12M 后在跟踪线程持 core_mu_
+    // 做整图 hash 重建, ARM 上 4~6s -> 队列丢 600+ 帧 IMU -> 建图发散.
+    static int rgb_call = 0;
+    if (++rgb_call % 20 != 0) return;   // 0.5Hz, 与旧累积节奏一致
+    std::lock_guard<std::mutex> lock(m_rgb_map_mu);
+    if (!m_rgb_acc) m_rgb_acc.reset(new VoxelAccumulatorRGB(kRgbMapLeaf));
     size_t added = 0;
-    if (rgb && !rgb->empty()) {
-        for (const auto & p : rgb->points) {
-            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {continue;}
-            if (std::fabs(p.x) > kMaxAbs || std::fabs(p.y) > kMaxAbs || std::fabs(p.z) > kMaxAbs) {
-                continue;
-            }
-            m_rgb_map->push_back(p);
-            ++added;
+    for (const auto & p : rgb->points) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {continue;}
+        if (std::fabs(p.x) > kMaxAbs || std::fabs(p.y) > kMaxAbs || std::fabs(p.z) > kMaxAbs) {
+            continue;
         }
-    } else if (world && !world->empty()) {
-        // 没有彩色就用灰度补齐: 单目相机/纯 LIO 前端也能出完整地图
-        for (const auto & p : world->points) {
-            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {continue;}
-            if (std::fabs(p.x) > kMaxAbs || std::fabs(p.y) > kMaxAbs || std::fabs(p.z) > kMaxAbs) {
-                continue;
-            }
-            pcl::PointXYZRGB c;
-            c.x = p.x; c.y = p.y; c.z = p.z;
-            c.r = c.g = c.b = 190;
-            m_rgb_map->push_back(c);
-            ++added;
-        }
+        m_rgb_acc->addPoint(p.x, p.y, p.z, p.r, p.g, p.b);
+        ++added;
     }
-    if (added == 0) {return;}
+    if (added == 0) return;
     m_rgb_map_raw += added;
     ++m_rgb_map_frames;
-    m_rgb_map->width = static_cast<uint32_t>(m_rgb_map->size());
-    m_rgb_map->height = 1;
-    m_rgb_map->is_dense = false;
-    // 长序列上稠密累积会到几千万点; 降采样限频, 且失败时保留硬上限.
-    if (m_rgb_map->size() > kRgbMapDownsampleAbove) {
-        static int rgb_ds = 0;
-        if (++rgb_ds % 20 == 0) {
-            pcl::PointCloud<pcl::PointXYZRGB> dense;
-            voxelDownsampleRGB(*m_rgb_map, kRgbMapLeaf, dense);
-            if (!dense.empty()) m_rgb_map->swap(dense);
-        }
-    }
 }
 
 // 2026-12-01 修复: w 轻量云一直没有转发到定位管线 (基类默认返回 false),
@@ -1443,15 +1423,18 @@ bool SlamPipeline::saveMap(const std::string& path) {
     pcl::PointCloud<pcl::PointXYZRGB>::Ptr rgb_map;
     size_t frames = 0;
     size_t raw = 0;
+    bool gray_fallback = false;
     {
         std::lock_guard<std::mutex> lock(m_rgb_map_mu);
-        if (m_rgb_map && !m_rgb_map->empty()) {
-            rgb_map = m_rgb_map;
-            frames = m_rgb_map_frames;
-            raw = m_rgb_map_raw;
+        frames = m_rgb_map_frames;
+        raw = m_rgb_map_raw;
+        if (m_rgb_acc && !m_rgb_acc->empty()) {
+            rgb_map.reset(new pcl::PointCloud<pcl::PointXYZRGB>());
+            m_rgb_acc->emit(*rgb_map);
         }
+        gray_fallback = m_rgb_gray_fallback.load();
     }
-    if (!rgb_map) {
+    if ((!rgb_map || rgb_map->empty()) && !gray_fallback) {
         std::cerr << "[SlamPipeline] map saved (xyz+intensity): " << path << std::endl;
         return true;
     }
@@ -1465,16 +1448,18 @@ bool SlamPipeline::saveMap(const std::string& path) {
     constexpr double kColorLeaf = 0.20;   // 颜色查表体素: 与 save_voxel 同量级
     const double inv = 1.0 / kColorLeaf;
     std::unordered_map<int64_t, uint32_t> color_of;
-    color_of.reserve(rgb_map->size() * 2 + 1);
-    for (const auto& p : rgb_map->points) {
-        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
-        const int64_t ix = static_cast<int64_t>(std::floor(p.x * inv));
-        const int64_t iy = static_cast<int64_t>(std::floor(p.y * inv));
-        const int64_t iz = static_cast<int64_t>(std::floor(p.z * inv));
-        const uint32_t packed = (static_cast<uint32_t>(p.r) << 16) |
-                                (static_cast<uint32_t>(p.g) << 8) |
-                                static_cast<uint32_t>(p.b);
-        color_of.emplace(voxel_detail::voxelKey(ix, iy, iz), packed);
+    if (rgb_map && !rgb_map->empty()) {
+        color_of.reserve(rgb_map->size() * 2 + 1);
+        for (const auto& p : rgb_map->points) {
+            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+            const int64_t ix = static_cast<int64_t>(std::floor(p.x * inv));
+            const int64_t iy = static_cast<int64_t>(std::floor(p.y * inv));
+            const int64_t iz = static_cast<int64_t>(std::floor(p.z * inv));
+            const uint32_t packed = (static_cast<uint32_t>(p.r) << 16) |
+                                    (static_cast<uint32_t>(p.g) << 8) |
+                                    static_cast<uint32_t>(p.b);
+            color_of.emplace(voxel_detail::voxelKey(ix, iy, iz), packed);
+        }
     }
 
     pcl::PointCloud<PointXYZIRGB> merged;
@@ -1511,7 +1496,8 @@ bool SlamPipeline::saveMap(const std::string& path) {
     const int ret = pcl::io::savePCDFileBinary(path, merged);
     std::cerr << "[SlamPipeline] map saved (xyz+intensity+rgb): " << path
               << " points=" << merged.size() << " colored=" << colored << "/" << merged.size()
-              << " (rgb frames=" << frames << ", raw=" << raw << ")"
+              << " (rgb frames=" << frames << ", raw=" << raw
+              << (gray_fallback ? ", gray_fallback" : "") << ")"
               << (ret == 0 ? "" : " FAILED") << std::endl;
     return ret == 0;
 }
@@ -1565,6 +1551,7 @@ bool SlamPipeline::resetForNewMapping(const std::string& config_path) {
     m_kf_skip_log = 0;
     m_mapping_latch.reset();   // 发散锁存是按会话算的
     m_batch_refined = false;   // 结束时的批量回环精化每轮建图做一次
+    resetRgbMap();             // 彩色图/灰度标记按会话清空, 不能跨会话累积 (旧代码没清, 会话叠加更快撞 6M 卡 5s)
     //
     // 1) 停后端 worker: stopAsync() 只置停止并 detach, 不 join (后端可能正卡在 optimize).
     //    worker 只持有自己的 shared_ptr<IBackend/IMapManager/AnchorState>, 不会访问本对象,

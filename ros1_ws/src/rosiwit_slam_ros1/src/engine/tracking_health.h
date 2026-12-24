@@ -62,6 +62,7 @@ inline std::string describeTracking(const TrackingWindow& w, size_t capacity) {
        << w.wait_ms_max << "/" << w.wait_ms_sum
        << " busy_ms=" << w.busy_ms_max << "/" << w.busy_ms_sum
        << " cpu_ms=" << w.cpu_ms
+       << " window_ms=" << w.window_ms
        << " | imu+" << w.imu << " lidar+" << w.lidar;
     return os.str();
 }

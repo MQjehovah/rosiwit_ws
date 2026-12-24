@@ -119,13 +119,14 @@ TEST(TrackingHealth, AlarmLineCarriesTheFacts) {
     w.busy_ms_max = 18.0;
     w.busy_ms_sum = 220.0;
     w.cpu_ms = 95.5;
+    w.window_ms = 6492.0;
     w.imu = 28;
     w.lidar = 1;
     const std::string s = describeTracking(w, 512);
     const char* parts[] = {
         "dropped=12", "pending=512/512", "peak=512",
         "core_lock_wait_ms=610.5/802.3", "busy_ms=18.0/220.0", "cpu_ms=95.5",
-        "imu+28", "lidar+1",
+        "window_ms=6492.0", "imu+28", "lidar+1",
     };
     for (const char* p : parts) {
         EXPECT_NE(s.find(p), std::string::npos) << "告警行缺: " << p << "\n实际: " << s;
