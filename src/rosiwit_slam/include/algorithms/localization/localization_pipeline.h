@@ -27,6 +27,7 @@
 #include "algorithms/localization/corridor_relock.h"
 #include "algorithms/localization/corridor_longitudinal_belief.h"
 #include "algorithms/localization/elevator_2d_gate.h"   // localization.elevator.mode 解析 (纯函数)
+#include "algorithms/localization/elevator_handover.h"   // 出梯交接判定 / 诊断 (纯函数)
 #include "algorithms/localization/localization_health.h"
 #include "algorithms/localization/localization_consensus.h"
 #include "algorithms/localization/base_reanchor_arbiter.h"
@@ -68,7 +69,10 @@ public:
                            const Eigen::Vector3d& t_il,
                            const Eigen::Vector3d& t_base_lidar) override;
     /// 电梯状态: 进梯时记下当前 z, 期间把车体 z/roll/pitch 锁住 (2D 位姿只解 x/y/yaw).
+    /// on=false 只是"请求退出": 交接 (等 3D 接管确认 / 超时) 由流水线自己推进, 见 elevatorPhase().
     void setElevatorActive(bool on) override;
+    int elevatorPhase() const override;
+    ElevatorDiag elevatorDiag() const override;
     /// 地面机器人约束: 位姿 = x/y/yaw + 固定安装姿态 (R=Rz(yaw)*R_mount, z=安装高度).
     /// 竖直墙 + 无地面地图下, z/roll/pitch 是弱观测, 漂了会让远处墙点全部错开.
     void planarizePose(PoseStamped& p) const;
@@ -362,11 +366,27 @@ private:
     double m_planar_z = 0.0;                                   // planar.z: body(车底) 目标高度
     bool   m_fix_planar = true;                               // 地面约束开关
     // 电梯锁 (2026-12-09): 应用层 lift_type=1 期间, 2D 位姿只解 x/y/yaw.
-    // 进梯时把当前雷达 z 记进 m_elevator_z, 期间 planarizePose() 把 z/roll/pitch 锁死;
-    // 退出 (lift_type=0/-1) 立即解除. 三个量都可能被 ROS 回调线程写, 用 atomic.
+    // 进梯时把当前雷达 z 记进 m_elevator_z, 期间 planarizePose() 把 z/roll/pitch 锁死.
+    // 退出: 应用层报关闭后进入 ExitPending, 等 3D 接管确认或超时才解除 (2026-12-25 E01).
+    // 三个量都可能被 ROS 回调线程写, 用 atomic.
     std::atomic<bool>   m_elevator_active{false};
     std::atomic<bool>   m_elevator_lock{false};
     std::atomic<double> m_elevator_z{0.0};
+    // 电梯交接相位 (2026-12-25 E01/E10): 由核心统一拥有, ROS 侧只读.
+    //   Active        应用层 lift_type=1
+    //   ExitPending   应用层已报退出, 等 3D 接管确认 (2D 仍按电梯窗口完整采纳)
+    //   ExitTimedOut  等待超过 handover_timeout: 非主模式直接 Off; 2D 主模式仍输出 2D (显式降级)
+    //   Off           不在电梯流程 (已接管 / 超时退出 / 2D 断流退出)
+    std::atomic<int>    m_elevator_phase{static_cast<int>(ElevatorHandoverPhase::Off)};
+    std::atomic<bool>   m_elevator_exit_requested{false};
+    std::atomic<int>    m_handover_result{0};        // 0 未完成 / 1 已接管 / 2 超时
+    double m_elevator_exit_t = -1.0;                 // 进入 ExitPending 那一帧的帧时间 (worker)
+    ElevatorHandoverConfig m_elevator_handover_cfg;  // handover_timeout 读 elevator.handover_timeout
+    // 绝对观测计数 (诊断: 发送/接收/门控/实际作用). 接收与丢弃在 onAbsolute (持状态锁),
+    // 门控与作用在 onLidar; ROS 层从别的线程读, 用 atomic.
+    std::atomic<std::uint32_t> m_abs_recv_n{0}, m_abs_gate_n{0}, m_abs_apply_n{0}, m_abs_stale_n{0};
+    double m_abs_map_t0 = -1.0;                      // 换图后第一帧的帧时间; 早于它的观测属于旧图 (E03)
+    AbsBigCorrectionTracker m_abs_big_tracker;       // 不可信 2D 大修正的连续确认 (E05)
     // 电梯/换层: 2D 主模式 (方案 B). 在车里/出梯等待 3D 时, 输出由 2D 位姿决定,
     // 3D 只跑影子; 3D 连续稳定后才接管. 不用 2D 压 3D, 也不用锁 z.
     std::atomic<bool>   m_elevator_2d_primary{false};
@@ -382,6 +402,17 @@ private:
     std::atomic<int> m_handover_good{0};         // 3D 接管连续稳定帧数 (worker)
     /// 把 2D base 位姿换成核心的 lidar 位姿; z 用当前地图地面 + 安装高. false=无 2D.
     bool elevator2dLidarPose(double frame_time, PoseStamped& out) const;
+    /// 每帧推进电梯相位 (worker, 持状态锁): 处理"请求退出 -> ExitPending", 电梯锁的捕获/释放.
+    void updateElevatorPhaseOnFrame(double frame_time);
+    /// 非主模式的交接评估 (ExitPending 期间每帧): 3D 连续稳定且与 2D 一致才算接管, 否则超时降级.
+    void evaluateHandoverNonPrimary(const MatchResult& res, bool accepted, const PoseStamped& two_d,
+                                    bool have_2d, double frame_time);
+    /// 2D 主模式退出 (2D 断流超时): 相位 Off、主输出关闭, 先验/融合从最后输出位姿重新起算, 走 3D 捕获.
+    void exitElevatorPrimary(const char* reason, double frame_time);
+    /// 配置是否要求 2D 主输出 (amcl_primary 且 absolute.enabled).
+    bool elevatorPrimaryCfg() const {
+        return elevator2dIsPrimary(m_elevator_mode) && m_abs_cfg.enabled;
+    }
     // 进梯瞬间的 lidar->map 姿态: 期间 roll/pitch 保持它 (不依赖标称安装角), yaw 跟 2D.
     mutable std::mutex m_elevator_mu;
     M3D m_elevator_rot = M3D::Identity();
