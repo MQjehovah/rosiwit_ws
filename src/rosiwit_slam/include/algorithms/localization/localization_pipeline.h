@@ -389,8 +389,10 @@ private:
     AbsBigCorrectionTracker m_abs_big_tracker;       // 不可信 2D 大修正的连续确认 (E05)
     // 电梯/换层: 2D 主模式 (方案 B). 在车里/出梯等待 3D 时, 输出由 2D 位姿决定,
     // 3D 只跑影子; 3D 连续稳定后才接管. 不用 2D 压 3D, 也不用锁 z.
+    // 2026-12-25 (E10): 只有在**首个新鲜 2D 位姿到达**后才置 true (2D 就绪再切主输出);
+    // 2D 断流超过 handover_timeout 则退出 (见 onLidar 的 2D 主模式块).
     std::atomic<bool>   m_elevator_2d_primary{false};
-    std::atomic<bool>   m_elevator_wait3d{false};
+    double m_elevator_2d_last_t = -1.0;         // 最近一次新鲜 2D 的帧时间 (worker)
     // localization.elevator.mode (开机读一次, 改配置后重启生效):
     //   none / amcl  = 之前的行为 (AMCL 只经绝对约束, 3D 主导 + 进梯锁 z)
     //   amcl_primary = 电梯期间 2D 主输出 (方案 B). 只有这个值才切 m_elevator_2d_primary.

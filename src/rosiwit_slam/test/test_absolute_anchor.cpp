@@ -789,16 +789,19 @@ CloudType::Ptr sceneScanAt(double x, double y) {
 }
 
 // 第 i 帧 (0.1s 一帧): 垃圾扫描 (3D 弱) 或真实场景扫描 (3D 好), 带一个不可信的强 2D 观测
-// (NDT/AMCL 经绝对约束通路进来的样子), 时间 = 帧起始.
-void feedElevatorFrame(LocalizationPipeline& lp, double t0, const PoseStamped& abs, bool good_3d) {
+// (NDT/AMCL 经绝对约束通路进来的样子), 时间 = 帧起始. with_2d=false 只喂扫描 (2D 断流).
+void feedElevatorFrame(LocalizationPipeline& lp, double t0, const PoseStamped& abs, bool good_3d,
+                       bool with_2d = true) {
     LidarFrame f;
     f.cloud = good_3d ? sceneScanAt(abs.trans.x(), abs.trans.y())
                       : makeGarbageScan(1500, 7u + static_cast<unsigned>(t0 * 10.0));
     f.start_time = t0;
     f.end_time = t0 + 0.1;
-    PoseStamped a = abs;
-    a.time = t0;
-    lp.onAbsolute(a, trustedAbsCov(), /*trusted=*/false);
+    if (with_2d) {
+        PoseStamped a = abs;
+        a.time = t0;
+        lp.onAbsolute(a, trustedAbsCov(), /*trusted=*/false);
+    }
     lp.onLidar(f);
 }
 
@@ -897,6 +900,137 @@ TEST(ElevatorHandoverPipeline, MapSwitchResetsHandoverCounters) {
     lp->setInitPose(makePose(3.0, 3.0, 0.0, 0.0));
     EXPECT_EQ(lp->elevatorDiag().handover_good, 0);
     EXPECT_EQ(lp->elevatorPhase(), static_cast<int>(ElevatorHandoverPhase::ExitPending));
+}
+
+// ---- 2D 主模式 (amcl_primary) 的启动 / 退出等待环 (2026-12-25 E10) ----
+std::unique_ptr<LocalizationPipeline> makePrimary(const std::string& tag) {
+    const std::string extra =
+        "  elevator:\n    mode: amcl_primary\n"
+        "  local_map:\n    radius: 20.0\n";
+    const std::string cfg = writeFiles(tag, makeScene(), extra, "radius_submap", "gicp", 0.9);
+    std::unique_ptr<LocalizationPipeline> lp(new LocalizationPipeline());
+    if (cfg.empty() || !lp->init(cfg)) return nullptr;
+    // 2D base 位姿 -> 核心 lidar 位姿的换算需要 base<-lidar 外参 (这里单位外参).
+    lp->setMountExtrinsic(M3D::Identity(), M3D::Identity(), V3D::Zero(), V3D::Zero());
+    lp->setMap("/tmp/rosiwit_test_absolute_anchor_" + tag + ".pcd");
+    lp->setInitPose(makePose(3.3, 2.8, 0.0, 0.0));
+    return lp;
+}
+
+// 进梯 -> 2D 就绪并成为主输出 -> 20 帧稳定在 (3,3) -> 应用层报退出.
+std::unique_ptr<LocalizationPipeline> makePrimaryExitPending(const std::string& tag) {
+    std::unique_ptr<LocalizationPipeline> lp = makePrimary(tag);
+    if (!lp) return nullptr;
+    lp->setElevatorActive(true);
+    const PoseStamped at3 = makePose(3.0, 3.0, 0.0, 0.0);
+    for (int i = 0; i < 20; ++i) feedElevatorFrame(*lp, i * 0.1, at3, false);
+    lp->setElevatorActive(false);
+    return lp;
+}
+
+// 启动: 2D 就绪 (首个新鲜 2D 位姿) 之前不切主输出, 核心照常跑 3D ——
+// 旧实现一打开就切主输出并回 INIT, 而 ROS 播种又要等"开门后发布的位姿", 双方互相等.
+TEST(ElevatorPrimaryPipeline, WaitsFor2dReadyBeforeSwitchingPrimary) {
+    std::unique_ptr<LocalizationPipeline> lp = makePrimary("elev_primary_ready");
+    ASSERT_NE(lp, nullptr);
+    lp->setElevatorActive(true);
+    const PoseStamped at3 = makePose(3.0, 3.0, 0.0, 0.0);
+    for (int i = 0; i < 10; ++i) feedElevatorFrame(*lp, i * 0.1, at3, false, /*with_2d=*/false);
+    EXPECT_EQ(lp->elevatorPhase(), static_cast<int>(ElevatorHandoverPhase::Active));
+    EXPECT_FALSE(lp->elevatorDiag().primary) << "2D 未就绪就切了主输出";
+    PoseStamped e;
+    EXPECT_TRUE(lp->getPose(e)) << "2D 就绪前核心照常输出 (非主模式快照有效)";
+    EXPECT_NE(lp->getStatus(), ILocalization::LOST);
+
+    feedElevatorFrame(*lp, 1.0, at3, false);
+    EXPECT_TRUE(lp->elevatorDiag().primary) << "首个新鲜 2D 到达后应切为主输出";
+    EXPECT_EQ(lp->getStatus(), ILocalization::LOCALIZED);
+    ASSERT_TRUE(lp->getPose(e));
+    EXPECT_LT(std::hypot(e.trans.x() - 3.0, e.trans.y() - 3.0), 0.05);
+}
+
+// 退出: 3D 恢复得比 handover_timeout 晚. 超时不是"接管成功", 但 2D 仍是唯一依据: 继续输出 2D
+// (状态 INIT, 相位 ExitTimedOut), 等 3D 连续稳定后才真正接管.
+TEST(ElevatorPrimaryPipeline, HandoverTimeoutKeeps2dOutputThen3dTakesOver) {
+    std::unique_ptr<LocalizationPipeline> lp = makePrimaryExitPending("elev_primary_timeout");
+    ASSERT_NE(lp, nullptr);
+    ASSERT_EQ(lp->elevatorPhase(), static_cast<int>(ElevatorHandoverPhase::ExitPending));
+    const PoseStamped moved = makePose(3.1, 3.0, 0.0, 0.0);
+    for (int i = 0; i < 40; ++i) {
+        feedElevatorFrame(*lp, 2.0 + i * 0.1, moved, false);
+        if (i < 30) {
+            ASSERT_EQ(lp->elevatorPhase(), static_cast<int>(ElevatorHandoverPhase::ExitPending)) << i;
+        }
+    }
+    EXPECT_EQ(lp->elevatorPhase(), static_cast<int>(ElevatorHandoverPhase::ExitTimedOut));
+    EXPECT_EQ(lp->elevatorDiag().handover_result, static_cast<int>(ElevatorHandoverOutcome::kTimedOut));
+    EXPECT_EQ(lp->getStatus(), ILocalization::INIT) << "交接没确认, 不能报 LOCALIZED";
+    EXPECT_TRUE(lp->elevatorDiag().primary) << "超时后 2D 仍是主输出";
+    PoseStamped e;
+    ASSERT_TRUE(lp->getPose(e));
+    EXPECT_NEAR(e.trans.x(), 3.1, 0.05) << "位姿仍跟 2D";
+
+    for (int i = 0; i < 15; ++i) {
+        feedElevatorFrame(*lp, 6.0 + i * 0.1, moved, /*good_3d=*/true);
+    }
+    EXPECT_EQ(lp->elevatorPhase(), static_cast<int>(ElevatorHandoverPhase::Off));
+    EXPECT_EQ(lp->elevatorDiag().handover_result, static_cast<int>(ElevatorHandoverOutcome::kTakenOver));
+    EXPECT_FALSE(lp->elevatorDiag().primary);
+    EXPECT_EQ(lp->getStatus(), ILocalization::LOCALIZED);
+}
+
+// 2D 途中断流: 旧实现每帧清计数并回 INIT, 永远等不到接管. 断流超过 handover_timeout 后退出主模式,
+// 之后 3D 恢复要能靠常规捕获重新 LOCALIZED (独立的 3D 重新捕获路径).
+TEST(ElevatorPrimaryPipeline, SecondFloor2dDropoutExitsTo3dRecapture) {
+    std::unique_ptr<LocalizationPipeline> lp = makePrimaryExitPending("elev_primary_dropout");
+    ASSERT_NE(lp, nullptr);
+    const PoseStamped at3 = makePose(3.0, 3.0, 0.0, 0.0);
+    for (int i = 0; i < 10; ++i) feedElevatorFrame(*lp, 2.0 + i * 0.1, at3, false);
+    for (int i = 10; i < 45; ++i) {
+        feedElevatorFrame(*lp, 2.0 + i * 0.1, at3, false, /*with_2d=*/false);
+        if (lp->elevatorPhase() == static_cast<int>(ElevatorHandoverPhase::Off)) break;
+    }
+    EXPECT_EQ(lp->elevatorPhase(), static_cast<int>(ElevatorHandoverPhase::Off)) << "2D 断流超时后应退出主模式";
+    EXPECT_FALSE(lp->elevatorDiag().primary);
+    EXPECT_EQ(lp->getStatus(), ILocalization::INIT);
+    for (int i = 0; i < 6; ++i) {
+        feedElevatorFrame(*lp, 7.0 + i * 0.1, at3, /*good_3d=*/true, /*with_2d=*/false);
+    }
+    EXPECT_EQ(lp->getStatus(), ILocalization::LOCALIZED) << "3D 恢复后应靠常规捕获重新定位";
+    PoseStamped e;
+    ASSERT_TRUE(lp->getPose(e));
+    EXPECT_LT(std::hypot(e.trans.x() - 3.0, e.trans.y() - 3.0), 0.10);
+}
+
+// 交接期间应用层又发 lift_type=1 (退了一半又进梯): 回到 Active, 位姿不重置.
+TEST(ElevatorPrimaryPipeline, ReopenDuringExitPendingReturnsToActive) {
+    std::unique_ptr<LocalizationPipeline> lp = makePrimaryExitPending("elev_primary_reopen");
+    ASSERT_NE(lp, nullptr);
+    const PoseStamped at3 = makePose(3.0, 3.0, 0.0, 0.0);
+    feedElevatorFrame(*lp, 2.0, at3, false);
+    feedElevatorFrame(*lp, 2.1, at3, false);
+    PoseStamped before;
+    ASSERT_TRUE(lp->getPose(before));
+    lp->setElevatorActive(true);
+    EXPECT_EQ(lp->elevatorPhase(), static_cast<int>(ElevatorHandoverPhase::Active));
+    EXPECT_TRUE(lp->elevatorDiag().primary) << "主输出不中断";
+    feedElevatorFrame(*lp, 2.2, at3, false);
+    PoseStamped after;
+    ASSERT_TRUE(lp->getPose(after));
+    EXPECT_LT((after.trans - before.trans).norm(), 0.01);
+    EXPECT_EQ(lp->getStatus(), ILocalization::LOCALIZED);
+}
+
+// 2D 从未就绪就收到关闭: 没有东西可以交接, 不进入交接等待.
+TEST(ElevatorPrimaryPipeline, CloseBefore2dReadyGoesOff) {
+    std::unique_ptr<LocalizationPipeline> lp = makePrimary("elev_primary_close");
+    ASSERT_NE(lp, nullptr);
+    lp->setElevatorActive(true);
+    const PoseStamped at3 = makePose(3.0, 3.0, 0.0, 0.0);
+    for (int i = 0; i < 5; ++i) feedElevatorFrame(*lp, i * 0.1, at3, false, /*with_2d=*/false);
+    lp->setElevatorActive(false);
+    EXPECT_EQ(lp->elevatorPhase(), static_cast<int>(ElevatorHandoverPhase::Off));
+    EXPECT_FALSE(lp->elevatorDiag().primary);
 }
 
 int main(int argc, char** argv) {
