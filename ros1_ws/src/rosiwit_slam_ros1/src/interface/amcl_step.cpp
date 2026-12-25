@@ -368,14 +368,22 @@ void Ros1SlamInterface::amclStep() {
     {
         double ox = 0.0, oy = 0.0, oyaw = 0.0;
         bool have_odom = false;
+        bool odom_fallback = false;
         {
             std::lock_guard<std::mutex> lk(amcl_odom_mu_);
             have_odom = amcl_odom_valid_ &&
                         amcl_odom_hist_.at(amcl_scan_stamp_.toSec(), 0.5, 0.05, ox, oy, oyaw);
+            if (!have_odom && amcl_odom_valid_ && amcl_odom_hist_.latest(ox, oy, oyaw)) {
+                // 插值不到 (里程计延迟大 / 断档 / 时间戳不同时钟域): 回退到最新样本继续推进.
+                // 否则滤波器每帧都拿"零运动"先验, 行驶中被逐帧拒绝, 而且没有任何日志.
+                have_odom = true;
+                odom_fallback = true;
+            }
         }
         if (have_odom) {
             if (use_ndt) ndt_.setOdometry(ox, oy, oyaw);
             else amcl_.setOdometry(ox, oy, oyaw);
+            if (odom_fallback) ++amcl_odom_fallback_n_;
         }
     }
 
@@ -537,6 +545,7 @@ void Ros1SlamInterface::amclStep() {
            << " abs(sent/recv/gate/applied/stale)=" << amcl_feed_sent_.load() << "/"
            << ediag.abs_recv << "/" << ediag.abs_gate << "/" << ediag.abs_applied << "/"
            << ediag.abs_stale_dropped
+           << " odom_fallback=" << amcl_odom_fallback_n_
            << " updates=" << amcl_updates_;   // 带时间戳: 回放分析按这一行对齐
         ROS_INFO_STREAM(os.str());
         if (!use_ndt && debug_publish_ && amcl_particles_puber_.getNumSubscribers() > 0) {

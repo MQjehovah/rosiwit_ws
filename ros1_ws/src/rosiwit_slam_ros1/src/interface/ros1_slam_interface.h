@@ -286,10 +286,9 @@ private:
     /// (legacy.cpp 里只有换图那条路有; /relocation 没有)。两条路都 **z 强制 0**。
     /// count_as_jump=false 供内部 2D 平面约束纠偏使用 (位姿连续, 不算跳变)
     /// App \u4f4d\u59ff\u4e0d\u5408\u6cd5\u65f6\u7528\u6700\u8fd1\u4e00\u6b21\u5b9e\u9645\u4f4d\u59ff\u515c\u5e95 (2026-12-02 B-M2)
-    /// allow_last_pose_fallback=false (跨层切换): 不用"最近一次位姿"兜底 —— 那是上一层的坐标 (E03).
+    /// App 初值不合法时用"最近一次实际位姿"兜底 —— 仅用于同图重设初值; 跨层切换不走这里 (E03).
     geometry_msgs::PoseWithCovarianceStamped effectiveInitPose(
-        const geometry_msgs::PoseWithCovarianceStamped& init_pose,
-        bool allow_last_pose_fallback = true);
+        const geometry_msgs::PoseWithCovarianceStamped& init_pose);
     void applyInitPose(const geometry_msgs::PoseWithCovarianceStamped& in,
                        bool zero_if_insane, bool count_as_jump = true);
 
@@ -538,6 +537,7 @@ private:
     std::mutex amcl_odom_mu_;
     bool amcl_odom_valid_ = false;          // 收到过轮速里程计
     rosiwit_slam::TimedOdomHistory amcl_odom_hist_;   // 带时间戳的里程计 (E06): 2D 定位取扫描时刻的插值, 不用处理时刻的最新值
+    int amcl_odom_fallback_n_ = 0;           // 里程计插值不到、回退到最新样本的次数 (诊断; 只在 amclStep 读写)
     // 开关 (应用层 lift_type): io 线程写, 池线程读/改
     std::mutex amcl_gate_mu_;
     rosiwit_slam::Elevator2dGate amcl_gate_;
