@@ -45,7 +45,8 @@ cp .env.example .env.local
 ```
 
 远程隧道的 `?token=...` 从 terminal 页面「设备隧道」复制（默认 30 分钟有效）；
-过期后重新复制即可，连接失败时可以据此判断是否 token 失效。
+debug_hmi 会在过期前自动调用 `/api/tunnel-ticket/refresh` 续期并保守更新重连地址；
+如果长时间离线导致 token 彻底过期，连接失败时重新复制即可。
 
 ## 显示模型（RViz 风格）
 
