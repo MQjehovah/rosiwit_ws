@@ -47,6 +47,8 @@
 #include "localization/amcl/amcl_localizer.h"
 #include "algorithms/localization/ndt2d/ndt2d_localizer.h"
 #include "algorithms/localization/elevator_2d_gate.h"
+#include "algorithms/localization/elevator_handover.h"
+#include "algorithms/localization/timed_odom_history.h"
 #include "xzrobot_ros_dependency/CommonBoolService.h"
 #include "xzrobot_ros_dependency/CommonIntRequestService.h"
 #include "xzrobot_ros_dependency/Relocation.h"
@@ -352,6 +354,12 @@ private:
         std::lock_guard<std::mutex> lk(static_map_mu_);
         return static_grid_msg_;
     }
+    /// 快照 + 它对应的加载代号 (一次加锁同时取; E03: 代号不一致 = 换了图, 消费方必须丢弃旧状态).
+    GridMsgPtr staticMapSnapshot(std::uint64_t& gen) const {
+        std::lock_guard<std::mutex> lk(static_map_mu_);
+        gen = static_grid_gen_;
+        return static_grid_msg_;
+    }
     bool hasStaticMap() const {
         std::lock_guard<std::mutex> lk(static_map_mu_);
         return static_grid_msg_ && !static_grid_msg_->data.empty();
@@ -359,10 +367,12 @@ private:
     void setStaticMap(GridMsgPtr msg) {
         std::lock_guard<std::mutex> lk(static_map_mu_);
         static_grid_msg_ = std::move(msg);
+        static_grid_gen_ = switch_gen_.load();
     }
     void clearStaticMap() {
         std::lock_guard<std::mutex> lk(static_map_mu_);
         static_grid_msg_.reset();
+        static_grid_gen_ = 0;
     }
 
     // 地图名: 服务线程写 (switch_map), tick 线程读 (slam/info、planar)
@@ -467,12 +477,13 @@ private:
     //         amcl = 本仓库自实现的粒子滤波 (默认): 位姿走核心的绝对约束通路.
     //         ndt  = 压扁的 3D 点云 + 2D NDT 配准 (试验): 同上通路, 扫描来自 3D 雷达不是 /scan.
     //   打开/关闭的时机由应用层控制 (elevator_2d_gate.h): lift_type=1 (电梯前准备点) 打开, 0/-1 关闭;
-    //   关闭后若 3D 还没恢复健康, 2D 位姿最多再提供 handover_timeout 秒等 3D 接管.
+    //   关闭只是"请求退出": 2D 位姿是否继续提供由核心的交接相位决定 (engine_.elevatorPhase(), 2026-12-25 E01),
+    //   3D 连续稳定被核心确认接管后才停.
     bool use_2d_assist_ = true;                 // 总开关 localization.use_2d_assist (缺省 true 兼容旧配置; false = 关闭所有 2D 定位辅助)
     std::string elevator_mode_;                 // 配置里的原文 (没配 = amcl)
     bool amcl_enabled_ = false;                 // 总开关打开且 mode != none (派生): 2D 定位步骤是否运行
     double amcl_roi_radius_ = 50.0;             // AMCL 定位栅格 ROI 半径 (m): 大图只构建附近局部距离场; <=0 = 整图
-    double amcl_handover_timeout_ = 3.0;        // 应用层关闭后, 等 3D 接管的最多时间 (s)
+    double amcl_handover_timeout_ = 3.0;        // 应用层关闭后等 3D 接管的参考时长 (s); 核心读同一个键判定交接超时, 这里只用于日志
     double amcl_init_sigma_xy_ = 0.3;        // 播种位置 sigma (m): 切图初值的位置精度
     double amcl_init_sigma_yaw_deg_ = 10.0;  // 播种航向 sigma (deg): 航向由上层给, 先验可信
     int amcl_min_updates_ = 5;               // 播种后至少更新这么多帧才向核心提供位姿
@@ -495,6 +506,10 @@ private:
     rosiwit_slam::AmclLocalizer amcl_;
     rosiwit_slam::AmclConfig amcl_cfg_;       // 建似然场时按配置生成, 交给 amcl_
     GridMsgPtr amcl_grid_msg_;               // 建似然场时的静态图快照: 指针变了 = 切图
+    std::uint64_t amcl_grid_gen_ = 0;        // 该静态图的加载代号 (E03): 与当前代号不一致 = 换了图, 必须重建/重新播种
+    std::uint64_t amcl_map_gen_ = 0;         // 定位器当前地图对应的加载代号 (g_amcl_api_mu 保护): initialpose 回滚保护只允许作用于当前图
+    std::uint64_t amcl_missing_grid_gen_ = ~static_cast<std::uint64_t>(0);  // 已提示过"目标层栅格缺失"的加载代号 (每个代号只提示一次; 初值永不匹配)
+    std::atomic<std::uint64_t> amcl_feed_sent_{0};   // 已投递给核心的 2D 位姿数 (诊断: 发送/接收/门控/实际作用)
     bool amcl_cfg_loaded_ = false;           // amcl_cfg_ / amcl_.configure 已初始化
     bool amcl_roi_valid_ = false;            // 当前 AMCL 距离场是否已按 ROI 构建
     bool amcl_roi_cropped_ = false;          // 当前距离场是否来自裁剪 ROI (false = 整图)
@@ -513,8 +528,8 @@ private:
     std::atomic<bool> amcl_job_busy_{false};
     std::atomic<double> amcl_pose_pub_wall_{0.0};   // tick 写: 最近一次发布定位位姿的墙钟时刻
     std::mutex amcl_odom_mu_;
-    bool amcl_odom_valid_ = false;
-    double amcl_odom_x_ = 0.0, amcl_odom_y_ = 0.0, amcl_odom_yaw_ = 0.0;
+    bool amcl_odom_valid_ = false;          // 收到过轮速里程计
+    rosiwit_slam::TimedOdomHistory amcl_odom_hist_;   // 带时间戳的里程计 (E06): 2D 定位取扫描时刻的插值, 不用处理时刻的最新值
     // 开关 (应用层 lift_type): io 线程写, 池线程读/改
     std::mutex amcl_gate_mu_;
     rosiwit_slam::Elevator2dGate amcl_gate_;
@@ -522,10 +537,12 @@ private:
     std::atomic<double> amcl_want_seed_wall_{0.0};
     // /switch_map 的目标位姿 (base 系): 换层后 AMCL 用它播种, 不能用换图前的核心位姿.
     // 服务线程写, amcl 池线程读; 用完即清, 避免下一次乘梯误用旧图坐标.
+    // switch_seed_gen_ 记录这份种子对应的加载代号 (E03): 上一次切换留下的种子不能播种到另一张图上.
     std::mutex switch_seed_mu_;
     bool switch_seed_valid_ = false;
     double switch_seed_x_ = 0.0, switch_seed_y_ = 0.0, switch_seed_yaw_ = 0.0;
     double switch_seed_wall_ = 0.0;
+    std::uint64_t switch_seed_gen_ = 0;
     // ---- 长走廊不标定强度 landmark 的 2D 激光输入 (experimental.corridor_landmark) ----
     bool corridor_landmark_enabled_ = false;
     bool corridor_landmark_scan2d_ = false;
@@ -586,6 +603,7 @@ private:
     // 旧 /map 的那张"实时栅格"对象 (legacy.cpp 的 realtime_grid_map_):
     // 它是**常驻**的 —— 没有新数据时也照发上一张 (legacy.cpp:909 无条件 publish)
     GridMsgPtr static_grid_msg_;    // 不可变快照 (shared_ptr 交换, 零拷贝)
+    std::uint64_t static_grid_gen_ = 0;   // 该栅格对应的加载代号 (switch_gen_; 0 = 无栅格). 受 static_map_mu_ 保护 (E03)
 
     // ---- [T6] 额外订阅 (引擎已覆盖 imu/lidar/initialpose, 这里补 legacy 剩下的 4 个) ----
     ros::Subscriber scan_sub_, chassis_odom_sub_, lift_state_sub_, lift_type_sub_;
@@ -650,6 +668,9 @@ private:
     // 不再自己 std::async —— 线程由组装根持有。
     // 在途计数用于析构等待: 任务体捕获了 this, 绝不能析构后还在跑。
     std::atomic<bool> map_switch_busy_{false};
+    // 加载代号 (2026-12-25 E03): 每次 /switch_map 切图 +1. 静态栅格、切图初值、定位器状态和
+    // 在途的 2D 任务都带它 —— 栅格/初值/估计/异步任务只在同一个代号内有效, 旧楼层的数据进不来.
+    std::atomic<std::uint64_t> switch_gen_{0};
     // 单线程服务队列访问；控制线程闭包持有请求，覆盖排队及超时后的装载期。
     std::weak_ptr<const xzrobot_ros_dependency::SwitchMap::Request> pending_switch_;
     /// 扩展建图会话中 (App 的 update_map_operation 之后, 直到切走模式/存图完成)。
