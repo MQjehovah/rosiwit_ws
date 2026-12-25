@@ -269,16 +269,17 @@ void Ros1SlamInterface::chassisOdomCB(const nav_msgs::Odometry::ConstPtr& msg) {
     last_odom_x_ = msg->pose.pose.position.x;
     last_odom_y_ = msg->pose.pose.position.y;
     last_odom_t_ = msg->header.stamp.toSec();
-    // AMCL 的运动模型输入: 里程计累计位姿 (任意固定坐标系, 滤波器只取增量)
+    // AMCL 的运动模型输入: 带时间戳的里程计队列 (滤波器只取增量).
+    // 2026-12-25 (E06): 以前只留最新一帧, 2D 定位任务取到的是"处理时刻"的轮速位姿, 而扫描是几十~几百
+    // 毫秒前采的 —— 车在动时先验带着 v x 延迟 的误差. 现在按时间存, 由 2D 任务插值到扫描时刻.
     if (amcl_enabled_) {
         const auto& q = msg->pose.pose.orientation;
         const double yaw = std::atan2(2.0 * (q.w * q.z + q.x * q.y),
                                       1.0 - 2.0 * (q.y * q.y + q.z * q.z));
         std::lock_guard<std::mutex> lk(amcl_odom_mu_);
-        amcl_odom_x_ = msg->pose.pose.position.x;
-        amcl_odom_y_ = msg->pose.pose.position.y;
-        amcl_odom_yaw_ = yaw;
-        amcl_odom_valid_ = std::isfinite(yaw);
+        amcl_odom_hist_.push(msg->header.stamp.toSec(), msg->pose.pose.position.x,
+                             msg->pose.pose.position.y, yaw);
+        amcl_odom_valid_ = true;
     }
 }
 
@@ -368,7 +369,7 @@ void Ros1SlamInterface::liftTypeCB(const std_msgs::String::ConstPtr& msg) {
     }
     std::cout << "[ros1_slam] lift_type = " << msg->data << " (area_type " << area_type << ")"
               << (changed ? (opened ? " -> 2D localization ON (elevator)"
-                                     : " -> 2D localization OFF, waiting for 3D")
+                                     : " -> 2D exit requested (core confirms 3D handover)")
                           : "")
               << std::endl;
 }

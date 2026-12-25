@@ -285,6 +285,16 @@ public:
     /// 不可信绝对观测 (2D AMCL 直接注入): 普通区域被门控忽略, 只在走廊弱轴/电梯模式生效.
     void onAbsoluteUntrustedMsg(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg)
     { absoluteCB(msg, false); }
+    /// 电梯流程相位 (ElevatorHandoverPhase 整数值; 0 = 不在电梯流程): 交接由核心确认, ROS 侧据此决定 2D 是否继续提供.
+    int elevatorPhase() const {
+        std::lock_guard<std::mutex> core_lk(core_mu_);
+        return algo_raw_ ? algo_raw_->elevatorPhase() : 0;
+    }
+    /// 电梯交接 / 绝对观测诊断计数 (接收/门控/实际作用/丢弃).
+    rosiwit_slam::ElevatorDiag elevatorDiag() const {
+        std::lock_guard<std::mutex> core_lk(core_mu_);
+        return algo_raw_ ? algo_raw_->elevatorDiag() : rosiwit_slam::ElevatorDiag{};
+    }
 
     /// 把任务投到注入的执行器 (lane 由使用方声明, 例如 "disk_read").
     /// 返回 false = 被拒绝 (池满/已关停/无执行器)。

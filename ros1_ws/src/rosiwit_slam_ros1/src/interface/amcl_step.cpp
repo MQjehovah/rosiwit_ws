@@ -16,8 +16,9 @@
 //   播种位姿 currentPoseSnapshot() (tick 写) + engine_.poseJumpSeq() (服务线程写, atomic)
 //
 // 开关 (elevator_2d_gate.h, 应用层 lift_type): 1 (电梯前准备点) 打开, 0/-1 关闭. 关着时整个步骤
-//   不做任何计算. 打开时从当前位姿重新播种. 关闭时若 3D 还没恢复健康, 2D 位姿最多再提供
-//   amcl_handover_timeout_ 秒, 期间一旦 3D 健康就停 —— 退梯完成后 3D 接管.
+//   不做任何计算. 打开时从当前位姿重新播种. 关闭 = "请求退出": 2D 位姿是否继续提供由**核心**的
+//   交接相位决定 (engine_.elevatorPhase(), 2026-12-25 E01) —— 核心确认 3D 连续稳定才接管;
+//   以前这里"一次 3D 健康"或固定 handover_timeout 到期就停发, 而核心一收到关闭就不再完整采纳 2D.
 // 播种: 切图 / 重定位 / 初始位姿都走 SlamAlgorithm::applyInitPose -> poseJumpSeq()+1. 发现序号
 //   变化 (或静态图快照换了) 就记一笔, 等这之后**发布出来的**位姿 (即核心已经吃到新初值的位姿)
 //   再播种 —— 不在服务线程里挂钩子, 也不拿旧图的位姿播种.
@@ -141,6 +142,10 @@ void Ros1SlamInterface::amclStep() {
     if (slam_mode_ != SlamMode::LOCALIZATION) return;
     if (map_switch_busy_.load()) return;
     std::lock_guard<std::mutex> api_lk(g_amcl_api_mu);
+    // 本任务开始时的加载代号 (E03): 切图期间/之后, 带着旧图结果的晚返回任务不能再投递.
+    const std::uint64_t job_gen = switch_gen_.load();
+    // 电梯交接 / 绝对观测计数 (核心侧, 只读)
+    const rosiwit_slam::ElevatorDiag ediag = engine_.elevatorDiag();
     // 电梯 2D 定位的两种来源 (同一套播种/门控/喂入逻辑, 只换扫描来源与匹配器):
     //   use_ndt=false: /scan (2D 激光) + AMCL 粒子滤波 (amcl / amcl_primary)
     //   use_ndt=true : 压扁的 3D 点云 + 2D NDT 配准 (ndt 试验模式, 2026-12-21)
@@ -173,7 +178,9 @@ void Ros1SlamInterface::amclStep() {
     Elevator2dPhase phase = Elevator2dPhase::Off;
     {
         std::lock_guard<std::mutex> lk(amcl_gate_mu_);
-        feed_ok = amcl_gate_.feedAllowed(healthy3d, wall);   // 交接期间 3D 一恢复健康 -> 关闭
+        // 交接是否完成由核心确认 (2026-12-25 E01): 核心还在电梯流程里 (等 3D 接管 / 超时仍输出 2D)
+        // 就继续提供; 核心退出 (确认接管或超时降级) 才关. 不再用这里的"一次 3D 健康"或固定超时.
+        feed_ok = amcl_gate_.feedAllowed(rosiwit_slam::elevatorCorePending(ediag.phase), wall);
         phase = amcl_gate_.phase;
         amcl_area_type_ = amcl_gate_.area_type;
     }
@@ -221,13 +228,39 @@ void Ros1SlamInterface::amclStep() {
 
     // ---- 2. 静态栅格: 快照换了 (切图) 就重建似然场并回到"未播种";
     //         同一张图里: 大图只构建/维护车附近的 ROI 窗口 (避免 6700 万格全图 EDT 占内存/CPU).
-    const GridMsgPtr snap = staticMapSnapshot();   // 共享快照, 不拷贝
-    if (!snap || snap->data.empty() || snap->info.width <= 0 || snap->info.height <= 0) return;
+    std::uint64_t grid_gen = 0;
+    const GridMsgPtr snap = staticMapSnapshot(grid_gen);   // 共享快照 + 加载代号 (一次加锁)
+    if (!snap || snap->data.empty() || snap->info.width <= 0 || snap->info.height <= 0) {
+        // 目标层栅格缺失 (2026-12-25 E03): 切图时 PGM 没读出来/读锁超时. 定位器不能继续拿着上一层的
+        // 距离场和估计 (否则 initialpose 回滚保护、ROI 中心都在用旧楼层的数据): 显式清空, 该层的
+        // 2D 定位不可用, 核心只靠 3D / 重定位. 上报一次.
+        if (amcl_seeded_ || amcl_roi_valid_ || amcl_grid_msg_) {
+            const rosiwit_slam::PlanarGrid empty;
+            if (use_ndt) ndt_.setMap(empty);
+            else amcl_.setMap(empty);
+            amcl_seeded_ = false;
+            amcl_seed_need_ = true;
+            amcl_roi_valid_ = false;
+            amcl_roi_cropped_ = false;
+            amcl_grid_msg_.reset();
+            amcl_map_gen_ = 0;
+            g_amcl_api_have_scan = false;
+        }
+        if (amcl_missing_grid_gen_ != grid_gen) {
+            amcl_missing_grid_gen_ = grid_gen;
+            ROS_ERROR("[ros1_slam] %s static grid missing (map load gen %llu): 2D localization"
+                      " unavailable on this floor until the grid is loaded",
+                     tag, static_cast<unsigned long long>(grid_gen));
+        }
+        return;
+    }
 
     auto roiCenter = [&](double& cx, double& cy) -> bool {
         {
             std::lock_guard<std::mutex> lk(switch_seed_mu_);
-            if (switch_seed_valid_ && wall - switch_seed_wall_ < 60.0) {
+            // 种子只属于它那次切换的地图 (E03): 代号不一致 = 上一次切换留下的, 不能当本图的 ROI 中心.
+            if (switch_seed_valid_ && wall - switch_seed_wall_ < 60.0 &&
+                switch_seed_gen_ == switch_gen_.load()) {
                 cx = switch_seed_x_;
                 cy = switch_seed_y_;
                 return true;
@@ -248,7 +281,8 @@ void Ros1SlamInterface::amclStep() {
         return false;
     };
 
-    const bool source_changed = (snap != amcl_grid_msg_);
+    // 换图判定 = 快照指针变了 **或** 加载代号变了 (E03): 指针相同也不能保证是同一张图.
+    const bool source_changed = (snap != amcl_grid_msg_) || (grid_gen != amcl_grid_gen_);
     double roi_cx = 0.0, roi_cy = 0.0;
     const bool have_roi_center = roiCenter(roi_cx, roi_cy);
     bool need_build = source_changed || !amcl_roi_valid_ || !(use_ndt ? ndt_.ready() : amcl_.ready());
@@ -309,6 +343,8 @@ void Ros1SlamInterface::amclStep() {
             g_amcl_seed_is_jump = false;
         }
         amcl_grid_msg_ = snap;
+        amcl_grid_gen_ = grid_gen;     // 定位器现在用的是这个代号的图 (E03)
+        amcl_map_gen_ = grid_gen;
         amcl_roi_valid_ = true;
         amcl_roi_cropped_ = cropped;
         if (have_roi_center) {
@@ -326,11 +362,20 @@ void Ros1SlamInterface::amclStep() {
     }
 
     // ---- 3. 里程计 (只取增量; 先于播种设置, 播种时参考点会复位到最新里程计) ----
+    // 取**扫描时刻**的插值 (2026-12-25 E06): 以前直接用处理时刻的最新轮速位姿, 而扫描是几十~几百毫秒前
+    // 采的 —— 车在动时先验带着 v x 延迟 的误差, 既浪费单帧修正额度, 也污染"相对里程计预测的修正量"
+    // 这类收敛判据. 插值不到 (断档/时间戳来自未来) 时本帧不推进, 滤波器沿用上一次的参考.
     {
-        std::lock_guard<std::mutex> lk(amcl_odom_mu_);
-        if (amcl_odom_valid_) {
-            if (use_ndt) ndt_.setOdometry(amcl_odom_x_, amcl_odom_y_, amcl_odom_yaw_);
-            else amcl_.setOdometry(amcl_odom_x_, amcl_odom_y_, amcl_odom_yaw_);
+        double ox = 0.0, oy = 0.0, oyaw = 0.0;
+        bool have_odom = false;
+        {
+            std::lock_guard<std::mutex> lk(amcl_odom_mu_);
+            have_odom = amcl_odom_valid_ &&
+                        amcl_odom_hist_.at(amcl_scan_stamp_.toSec(), 0.5, 0.05, ox, oy, oyaw);
+        }
+        if (have_odom) {
+            if (use_ndt) ndt_.setOdometry(ox, oy, oyaw);
+            else amcl_.setOdometry(ox, oy, oyaw);
         }
     }
 
@@ -350,7 +395,9 @@ void Ros1SlamInterface::amclStep() {
         double sx = 0.0, sy = 0.0, syaw = 0.0;
         {
             std::lock_guard<std::mutex> lk(switch_seed_mu_);
-            if (switch_seed_valid_ && wall - switch_seed_wall_ < 60.0) {
+            // 种子只属于它那次切换的地图 (E03): 上一次切换留下的、没被消费的种子不能播种到另一张图.
+            if (switch_seed_valid_ && wall - switch_seed_wall_ < 60.0 &&
+                switch_seed_gen_ == switch_gen_.load()) {
                 use_switch = true;
                 sx = switch_seed_x_;
                 sy = switch_seed_y_;
@@ -363,13 +410,17 @@ void Ros1SlamInterface::amclStep() {
         if (!use_switch) {
             // 无换图位姿时: 等这次跳变**之后**发布的位姿, 且核心在新图上 LOCALIZED,
             // 避免拿旧图坐标播种 (现场: 换层后 AMCL 被播到旧图 y=-53, expl≈0.02 -> LOST).
-            if (amcl_pose_pub_wall_.load() < amcl_seed_wall_) return;
-            const bool settled = (wall - amcl_seed_wall_ >= 0.5);
-            if (!settled) return;
-            loc_ready = (st == rosiwit_slam::ILocalization::LOCALIZED &&
-                         engine_.getMatchingDegree() >= 0.75);
+            // 超时判断放在最前 (2026-12-25 E10 启动等待环): 旧实现先要求"开门后发布过位姿", 而 2D
+            // 主模式一打开核心就不再发布位姿, 5s 超时永远轮不到 —— ROS 等核心发布, 核心等 2D 就绪.
             seed_timeout = (wall - amcl_seed_wall_ >= 5.0);
-            if (!loc_ready && !seed_timeout) return;
+            if (!seed_timeout) {
+                if (amcl_pose_pub_wall_.load() < amcl_seed_wall_) return;
+                const bool settled = (wall - amcl_seed_wall_ >= 0.5);
+                if (!settled) return;
+                loc_ready = (st == rosiwit_slam::ILocalization::LOCALIZED &&
+                             engine_.getMatchingDegree() >= 0.75);
+                if (!loc_ready) return;
+            }
         }
         Xz3dPose cp;
         if (use_switch) {
@@ -454,7 +505,11 @@ void Ros1SlamInterface::amclStep() {
 
     // ---- 5. 滤波器更新 ----
     amcl_last_update_wall_ = wall;
-    if (!(use_ndt ? ndt_.update(pts, sensor_x, sensor_y) : amcl_.update(pts, sensor_x, sensor_y))) return;
+    // NDT 带上扫描时间戳 (E08): 重定位态的稳定计数按相邻更新的真实间隔清零.
+    if (use_ndt ? !ndt_.update(pts, sensor_x, sensor_y, amcl_scan_stamp_.toSec())
+                : !amcl_.update(pts, sensor_x, sensor_y)) {
+        return;
+    }
     ++amcl_updates_;
     const rosiwit_slam::AmclEstimate e = use_ndt ? ndt_.estimate() : amcl_.estimate();
     if (!e.valid) return;
@@ -478,6 +533,10 @@ void Ros1SlamInterface::amclStep() {
            << " inject=" << (use_ndt ? 0.0 : amcl_.recoveryFraction())
            << " vs_core=(" << dxy << "m, " << dyaw * 180.0 / M_PI
            << "deg) 3d=" << (healthy3d ? "healthy" : "weak")
+           << " core_phase=" << ediag.phase
+           << " abs(sent/recv/gate/applied/stale)=" << amcl_feed_sent_.load() << "/"
+           << ediag.abs_recv << "/" << ediag.abs_gate << "/" << ediag.abs_applied << "/"
+           << ediag.abs_stale_dropped
            << " updates=" << amcl_updates_;   // 带时间戳: 回放分析按这一行对齐
         ROS_INFO_STREAM(os.str());
         if (!use_ndt && debug_publish_ && amcl_particles_puber_.getNumSubscribers() > 0) {
@@ -560,6 +619,26 @@ void Ros1SlamInterface::amclStep() {
         }
     }
 
+    // 投递前再校验加载代号 (E03 "旧任务晚返回"): 本任务计算期间发生了切图, 带着旧图结果的位姿不能进新图.
+    if (switch_gen_.load() != job_gen || map_switch_busy_.load()) return;
+
+    // 观测质量分级 (2026-12-25 E09): "可用于局部跟踪" vs "可用于楼层重锚". 核心只凭协方差判强锚, 而轿厢
+    // 里的局部解很尖锐 (协方差小); 近方形轿厢旋转 90°/180° 的别名、低解释度 (门外地图缺墙/遮挡)、
+    // 还没收敛 (重定位态) 都说明它只能跟踪. 非锚点级观测的协方差放大到强锚门限之上
+    // (inflateToTrackingGrade): 仍 <= sigma_max 可用于修正, 但不再豁免判丢/锁定, 也不参与大修正确认.
+    const bool anchor_grade =
+        e.explained >= amcl_min_explained_ &&
+        (use_ndt ? (e.peak_margin >= amcl_min_cluster_weight_ && !ndt_.relocalizing())
+                 : e.cluster_weight >= amcl_min_cluster_weight_);
+    rosiwit_slam::PlanarCov2 cov2;
+    cov2.xx = std::max(0.0, e.cov_xx);
+    cov2.xy = e.cov_xy;
+    cov2.yy = std::max(0.0, e.cov_yy);
+    cov2.yaw = std::max(0.0, e.cov_yaw);
+    if (!anchor_grade) {
+        cov2 = rosiwit_slam::inflateToTrackingGrade(cov2, amcl_strong_sigma_, amcl_strong_yaw_sigma_);
+    }
+
     // 位姿是 base 系 (扫描点已换到 base_link); 协方差 (ROS 顺序 x,y,z,rx,ry,rz):
     // 平面与航向来自粒子云 (含不可观方向的大 sigma), z/roll/pitch 2D 雷达观测不到 -> 不可信.
     // 核心按方向采纳: 不可信的方向不会被它拉走; 各方向都可信 = 强锚.
@@ -571,16 +650,17 @@ void Ros1SlamInterface::amclStep() {
     m.pose.pose.position.z = cp.z;
     m.pose.pose.orientation.z = std::sin(0.5 * e.yaw);
     m.pose.pose.orientation.w = std::cos(0.5 * e.yaw);
-    m.pose.covariance[0] = std::max(0.0, e.cov_xx);
-    m.pose.covariance[1] = e.cov_xy;
-    m.pose.covariance[6] = e.cov_xy;
-    m.pose.covariance[7] = std::max(0.0, e.cov_yy);
+    m.pose.covariance[0] = cov2.xx;
+    m.pose.covariance[1] = cov2.xy;
+    m.pose.covariance[6] = cov2.xy;
+    m.pose.covariance[7] = cov2.yy;
     m.pose.covariance[14] = kUntrustedVarTrans;
     m.pose.covariance[21] = kUntrustedVarRot;
     m.pose.covariance[28] = kUntrustedVarRot;
-    m.pose.covariance[35] = std::max(0.0, e.cov_yaw);
+    m.pose.covariance[35] = cov2.yaw;
     engine_.onAbsoluteUntrustedMsg(
         boost::make_shared<geometry_msgs::PoseWithCovarianceStamped>(m));
+    ++amcl_feed_sent_;
     amcl_last_feed_wall_ = wall;
 }
 
@@ -607,7 +687,10 @@ void Ros1SlamInterface::onInitialPoseMsg(const geometry_msgs::PoseWithCovariance
         gate_phase = amcl_gate_.phase;
     }
     const bool gate_active = (gate_phase != Elevator2dPhase::Off);
-    if (g_amcl_api_have_scan && wall - g_amcl_api_scan_wall < 1.5 &&
+    // 回滚保护只对当前这张图生效 (E03): 刚切图、2D 任务还没在新图上重建时, 定位器里仍是上一层的
+    // 距离场和估计, 不能拿它否决新楼层上的 initialpose.
+    const bool map_current = (amcl_map_gen_ == switch_gen_.load());
+    if (g_amcl_api_have_scan && map_current && wall - g_amcl_api_scan_wall < 1.5 &&
         gate_active && loc_ready && prev.valid &&
         std::isfinite(pos.x) && std::isfinite(pos.y) && std::isfinite(qn) && qn >= 0.5) {
         const double cand_expl = use_ndt
