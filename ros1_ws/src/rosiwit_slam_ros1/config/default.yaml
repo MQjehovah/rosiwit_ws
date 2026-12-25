@@ -424,19 +424,21 @@ mapping:
     generator: ray_casting # 2D栅格生成策略 (统一射线方案, 0.05m)
     resolution: 0.05 # 最终 2D 栅格/PGM 分辨率(m)
     realtime_resolution: 0.05 # 实时 /map 分辨率(m); 必须与最终图一致, 否则建图中导航只能看到粗栅格
-    min_height: 0.35 # 地面以上障碍最低高度(m); 0.25 仍有地面残留, 0.35 更干净
+    min_height: 0.15 # 地面以上障碍最低高度(m) (2026-12-25 按现场要求 0.15~2.0 投影)
     max_height: 2.0 # 地面以上障碍最高高度(m)
     occupied_thresh: 1 # 每格最少点数判占据
     dilate_radius: 0 # 障碍膨胀半径(格); 0=不膨胀. 原 1 会让每个障碍每侧长 1 格(5cm),
                      # 0.78m 门洞的自由宽度因此只剩 ~0.68m (< 车宽+10cm), 窄通道会被规划器拒.
                      # 需要余量时优先用规划器/costmap 的膨胀, 不要写进静态地图.
     close_radius: 1 # 形态学闭运算半径(格)
-    min_component_cells: 30 # 最终 0.05m 图去噪最小连通域格数 (0.075m²)
+    min_component_cells: 3 # 最终 0.05m 图去噪最小连通域格数; 30 会把立柱/短障碍(<0.075m²)整块删掉
     max_range: 40.0 # 射线有效距离(m),0=不限 (限制远处扇形/稀疏点)
     ground_method: ransac # 地面提取方法 ransac|percentile
     ransac_dist_thr: 0.10 # RANSAC地面距离阈值(m)
     min_hits: 1                 # 占用格最少命中帧数 (ray_casting/occupancy_logodds). 壁后鬼影改由 occlusion_filter 处理, 这里保持 1 不剔墙
     occlusion_filter: true     # 2026-12-03 同帧遮挡截断: 射线经过本帧更近的命中格就丢弃点 (不锈钢/玻璃墙后的多径鬼影)
+    dynamic_clear: false       # 2026-12-25 关闭动态擦除: 3D 高处/地面点的 2D 射线会穿过矮障碍把静态障碍误清光;
+                               # false = z 在 [min_height,max_height] 的点全部累积投影为占据 (仍保留 free/unknown 射线)
     min_misses: 2 # occupancy_logodds自由未命中次数
     mark_radius: 0 # 栅格标记半径(格)
     post_pipeline: unknown_free,denoise,close # 最终 PGM: 清小块 unknown 噪点 + 去噪 + 闭运算
@@ -446,7 +448,7 @@ mapping:
     unknown_free_max_cells: 30 # 被 free 包围的 <=30 格 unknown 连通块清成 free (0=关闭)
     skeleton_width: 0 # 骨架化关闭; 旧值 3 在 0.3m 实时图上等于 0.9m 粗线
     realtime_post_pipeline: unknown_free,denoise,close # 实时 /map 后处理
-    realtime_min_component_cells: 30 # 0.05m 实时图与最终图同分辨率, 去噪阈值也用 30 格
+    realtime_min_component_cells: 3 # 0.05m 实时图与最终图同分辨率, 去噪阈值与最终图一致
     realtime_close_radius: 1 # 实时闭运算半径(格)
     realtime_skeleton_width: 0 # 实时图不做骨架化
     realtime_window_m: 15.0     # 2026-12-03 实时 /map 局部窗口半径 (m): 每秒只重推机器人周围 R+2m 内的
