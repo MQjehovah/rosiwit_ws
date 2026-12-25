@@ -805,10 +805,9 @@ void feedElevatorFrame(LocalizationPipeline& lp, double t0, const PoseStamped& a
     lp.onLidar(f);
 }
 
-// 进梯 -> 20 帧 2D 强观测支撑 (LOCALIZED, 位姿在 (3,3)) -> 应用层报"出梯完成".
-// 返回处于 ExitPending 的流水线. min_coverage=0.9: 垃圾扫描 (fitness≈0.5) 被拒 = "3D 弱",
-// 而真实场景扫描 (fitness=1.0) 被接收 = "3D 好".
-std::unique_ptr<LocalizationPipeline> makeExitPending(const std::string& tag) {
+// 进梯 -> 20 帧 2D 强观测支撑 (LOCALIZED, 位姿在 (3,3)), 仍在 Active.
+// min_coverage=0.9: 垃圾扫描 (fitness≈0.5) 被拒 = "3D 弱", 真实场景扫描 (fitness=1.0) 被接收 = "3D 好".
+std::unique_ptr<LocalizationPipeline> makeElevatorActive(const std::string& tag) {
     const std::string extra = "  local_map:\n    radius: 20.0\n";
     const std::string cfg = writeFiles(tag, makeScene(), extra, "radius_submap", "gicp", 0.9);
     std::unique_ptr<LocalizationPipeline> lp(new LocalizationPipeline());
@@ -818,8 +817,33 @@ std::unique_ptr<LocalizationPipeline> makeExitPending(const std::string& tag) {
     lp->setElevatorActive(true);
     const PoseStamped at3 = makePose(3.0, 3.0, 0.0, 0.0);
     for (int i = 0; i < 20; ++i) feedElevatorFrame(*lp, i * 0.1, at3, false);
+    return lp;
+}
+
+// 进梯 -> 2D 支撑 -> 应用层报"出梯完成". 相位只在下一帧开头 (worker) 才变成 ExitPending:
+// setElevatorActive() 跑在 ROS 回调线程, 只留请求, 不写相位.
+std::unique_ptr<LocalizationPipeline> makeExitPending(const std::string& tag) {
+    std::unique_ptr<LocalizationPipeline> lp = makeElevatorActive(tag);
+    if (!lp) return nullptr;
     lp->setElevatorActive(false);
     return lp;
+}
+
+// 相位只由 worker 在帧边界推进. ROS 回调线程的 setElevatorActive 只留下请求 —— 否则关闭落在
+// 一帧中间 (匹配进行到一半) 时, worker 读到 ExitPending 却还拿着上一次的计时起点 (或初值 -1),
+// 立刻判"超时降级"并释放电梯锁: 假的交接超时 + 出舱门那一截姿态失去保护, 正是 E01 要防的.
+TEST(ElevatorHandoverPipeline, CloseRequestIsAppliedOnWorkerFrameBoundary) {
+    std::unique_ptr<LocalizationPipeline> lp = makeElevatorActive("elev_close_boundary");
+    ASSERT_NE(lp, nullptr);
+    ASSERT_EQ(lp->elevatorPhase(), static_cast<int>(ElevatorHandoverPhase::Active));
+    lp->setElevatorActive(false);
+    EXPECT_EQ(lp->elevatorPhase(), static_cast<int>(ElevatorHandoverPhase::Active))
+            << "ROS 线程不写相位: 关闭请求到下一帧开头才生效";
+    // 之后的第一帧 (3D 弱): 才进入 ExitPending, 计时起点就是这一帧, 不能立刻判超时
+    feedElevatorFrame(*lp, 2.0, makePose(3.0, 3.0, 0.0, 0.0), false);
+    EXPECT_EQ(lp->elevatorPhase(), static_cast<int>(ElevatorHandoverPhase::ExitPending));
+    EXPECT_EQ(lp->elevatorDiag().handover_result, 0) << "刚请求退出的第一帧不能判超时";
+    EXPECT_EQ(lp->getStatus(), ILocalization::LOCALIZED);
 }
 
 // 应用层报退出后 3D 仍弱: 2D 观测必须继续被核心**完整采纳** (不是发了被忽略), 直到核心确认 3D 接管.
@@ -830,7 +854,8 @@ TEST(ElevatorHandoverPipeline, ExitKeepsUntrusted2dUntil3dTakesOver) {
     PoseStamped e;
     ASSERT_TRUE(lp->getPose(e));
     EXPECT_LT(std::hypot(e.trans.x() - 3.0, e.trans.y() - 3.0), 0.05);
-    EXPECT_EQ(lp->elevatorPhase(), static_cast<int>(ElevatorHandoverPhase::ExitPending));
+    // 请求已发出, 但相位由 worker 在下一帧开头推进
+    EXPECT_EQ(lp->elevatorPhase(), static_cast<int>(ElevatorHandoverPhase::Active));
 
     // 退出后 2D 说车挪到了 (3.1, 3.0): 位姿要跟着走
     const PoseStamped moved = makePose(3.1, 3.0, 0.0, 0.0);
@@ -954,7 +979,8 @@ TEST(ElevatorPrimaryPipeline, WaitsFor2dReadyBeforeSwitchingPrimary) {
 TEST(ElevatorPrimaryPipeline, HandoverTimeoutKeeps2dOutputThen3dTakesOver) {
     std::unique_ptr<LocalizationPipeline> lp = makePrimaryExitPending("elev_primary_timeout");
     ASSERT_NE(lp, nullptr);
-    ASSERT_EQ(lp->elevatorPhase(), static_cast<int>(ElevatorHandoverPhase::ExitPending));
+    // 关闭请求已发出; 相位在下一帧开头由 worker 推进成 ExitPending
+    ASSERT_EQ(lp->elevatorPhase(), static_cast<int>(ElevatorHandoverPhase::Active));
     const PoseStamped moved = makePose(3.1, 3.0, 0.0, 0.0);
     for (int i = 0; i < 40; ++i) {
         feedElevatorFrame(*lp, 2.0 + i * 0.1, moved, false);
@@ -1012,9 +1038,11 @@ TEST(ElevatorPrimaryPipeline, ReopenDuringExitPendingReturnsToActive) {
     PoseStamped before;
     ASSERT_TRUE(lp->getPose(before));
     lp->setElevatorActive(true);
+    EXPECT_EQ(lp->elevatorPhase(), static_cast<int>(ElevatorHandoverPhase::ExitPending))
+            << "重新打开的请求到下一帧开头才生效 (worker 单写者)";
+    feedElevatorFrame(*lp, 2.2, at3, false);
     EXPECT_EQ(lp->elevatorPhase(), static_cast<int>(ElevatorHandoverPhase::Active));
     EXPECT_TRUE(lp->elevatorDiag().primary) << "主输出不中断";
-    feedElevatorFrame(*lp, 2.2, at3, false);
     PoseStamped after;
     ASSERT_TRUE(lp->getPose(after));
     EXPECT_LT((after.trans - before.trans).norm(), 0.01);
@@ -1029,7 +1057,10 @@ TEST(ElevatorPrimaryPipeline, CloseBefore2dReadyGoesOff) {
     const PoseStamped at3 = makePose(3.0, 3.0, 0.0, 0.0);
     for (int i = 0; i < 5; ++i) feedElevatorFrame(*lp, i * 0.1, at3, false, /*with_2d=*/false);
     lp->setElevatorActive(false);
-    EXPECT_EQ(lp->elevatorPhase(), static_cast<int>(ElevatorHandoverPhase::Off));
+    EXPECT_EQ(lp->elevatorPhase(), static_cast<int>(ElevatorHandoverPhase::Active)) << "请求先挂在下一帧";
+    feedElevatorFrame(*lp, 0.5, at3, false, /*with_2d=*/false);
+    EXPECT_EQ(lp->elevatorPhase(), static_cast<int>(ElevatorHandoverPhase::Off))
+            << "2D 从未就绪: 没有可交接的主输出, 直接 Off";
     EXPECT_FALSE(lp->elevatorDiag().primary);
 }
 
@@ -1315,6 +1346,29 @@ TEST(EmptyTargetTest, HighRatePoseStaysFiniteUnderElevatorLock) {
     EXPECT_DOUBLE_EQ(pred.trans.z(), e.trans.z());
     const auto yaw_of = [](const PoseStamped& p) { return std::atan2(p.rot(1, 0), p.rot(0, 0)); };
     EXPECT_DOUBLE_EQ(yaw_of(pred), yaw_of(e));
+}
+
+// 传感器时间倒退 (use_sim_time 时钟重置 / 回放循环): 换图时间基准要跟着重置, 否则之后所有绝对
+// 观测的时间戳都小于基准, 全被当成"换图前的旧观测"丢弃, 2D 辅助定位从此失效.
+TEST(AbsoluteApply, ObservationAcceptedAfterTimeJumpBackwards) {
+    const std::string cfg = writeFiles("abs_timejump", makeScene(), "");
+    ASSERT_FALSE(cfg.empty());
+    LocalizationPipeline lp;
+    ASSERT_TRUE(lp.init(cfg));
+    lp.setMap("/tmp/rosiwit_test_absolute_anchor_abs_timejump.pcd");
+    lp.setInitPose(makePose(3.0, 3.0, 0.0, 0.0));
+    for (int i = 0; i < 5; ++i) {
+        feedAbsFrame(lp, 100.0 + i * 0.1, makePose(3.0, 3.0, 0.0, 0.0), trustedAbsCov(), true);
+    }
+    ASSERT_EQ(lp.getStatus(), ILocalization::LOCALIZED);
+    ASSERT_EQ(lp.elevatorDiag().abs_stale_dropped, 0u);
+    for (int i = 0; i < 6; ++i) {
+        feedAbsFrame(lp, 5.0 + i * 0.1, makePose(3.2, 3.0, 0.0, 0.0), trustedAbsCov(), true);
+    }
+    EXPECT_EQ(lp.elevatorDiag().abs_stale_dropped, 0u) << "时间倒退后观测不能被当成换图前的旧观测";
+    PoseStamped e;
+    ASSERT_TRUE(lp.getPose(e));
+    EXPECT_GT(e.trans.x(), 3.05) << "观测应被消费";
 }
 
 int main(int argc, char** argv) {

@@ -2027,58 +2027,24 @@ void LocalizationPipeline::planarizePose(PoseStamped& p) const {
 }
 
 void LocalizationPipeline::setElevatorActive(bool on) {
-    if (on) {
-        // 方案开关 (localization.elevator.mode, 开机读一次):
-        //   amcl / none  -> 之前的行为: 3D 主导, 进梯锁 z/roll/pitch, AMCL 只作为绝对约束.
-        //   amcl_primary -> 2D 主模式 (方案 B): 电梯期间 2D 主输出, 3D 只跑影子; 不锁 z.
-        // 2D 位姿来源是 AMCL 经 /absolute_pose 进来; absolute.enabled=false 时没有源,
-        // 退回之前的行为 (否则会一直停在 INIT).
-        if (elevator2dIsPrimary(m_elevator_mode) && !m_abs_cfg.enabled) {
-            std::cerr << "[LocPipeline] elevator.mode=amcl_primary but localization.absolute.enabled=false:"
-                         " no 2D poses; falling back to amcl (previous behavior)" << std::endl;
-        }
-        const int phase_before = m_elevator_phase.load();
-        const bool fresh_session = phase_before == static_cast<int>(ElevatorHandoverPhase::Off);
-        if (fresh_session) {
-            // 新的一轮乘梯: 2D 主输出要等 2D 就绪 (E10 启动等待环: 旧实现一打开就切主输出并回
-            // INIT, 而 ROS 播种又要等开门后发布的位姿, 双方互相等). 交接中重新发 1 则不中断.
-            m_elevator_2d_primary.store(false);
-            m_elevator_2d_last_t = -1.0;
-        }
-        std::cout << "[elevator] set active=1 mode="
-                  << elevator2dModeName(elevatorPrimaryCfg() ? Elevator2dMode::AmclPrimary
-                                                             : m_elevator_mode)
-                  << (fresh_session ? "" : " (resume)") << std::endl;
-        m_handover_good = 0;
-        m_handover_result = 0;
-        m_elevator_exit_requested.store(false);
-        m_abs_big_tracker.reset();
-        m_elevator_active.store(true);
-        m_elevator_phase.store(static_cast<int>(ElevatorHandoverPhase::Active));
-        return;
+    // 方案开关 (localization.elevator.mode, 开机读一次):
+    //   amcl / none  -> 之前的行为: 3D 主导, 进梯锁 z/roll/pitch, AMCL 只作为绝对约束.
+    //   amcl_primary -> 2D 主模式 (方案 B): 电梯期间 2D 主输出, 3D 只跑影子; 不锁 z.
+    // 2D 位姿来源是 AMCL 经 /absolute_pose 进来; absolute.enabled=false 时没有源,
+    // 退回之前的行为 (否则会一直停在 INIT).
+    if (on && elevator2dIsPrimary(m_elevator_mode) && !m_abs_cfg.enabled) {
+        std::cerr << "[LocPipeline] elevator.mode=amcl_primary but localization.absolute.enabled=false:"
+                     " no 2D poses; falling back to amcl (previous behavior)" << std::endl;
     }
-    std::cout << "[elevator] set active=0" << std::endl;
-    const bool was_active = m_elevator_active.exchange(false);
-    if (!was_active || m_elevator_phase.load() != static_cast<int>(ElevatorHandoverPhase::Active)) {
-        return;
-    }
-    if (elevatorPrimaryCfg() && !m_elevator_2d_primary.load()) {
-        // 2D 从未就绪就收到关闭: 没有主输出可以交接, 直接结束电梯流程.
-        m_elevator_phase.store(static_cast<int>(ElevatorHandoverPhase::Off));
-        m_handover_good = 0;
-        m_handover_result = 0;
-        std::cout << "[elevator] close before 2D ready -> off" << std::endl;
-        return;
-    }
-    // 请求退出 (2026-12-25 E01): 不在这里结束电梯流程. 相位立即变为 ExitPending (对外可读),
-    // 接管确认 / 超时由后续帧推进 (见 updateElevatorPhaseOnFrame / evaluateHandover*).
-    m_elevator_phase.store(static_cast<int>(ElevatorHandoverPhase::ExitPending));
-    m_handover_good = 0;
-    m_handover_result = 0;
-    m_elevator_exit_requested.store(true);
-    if (m_elevator_2d_primary.load()) {
-        std::cout << "[elevator] 2D primary -> wait 3D" << std::endl;
-    }
+    // 这个函数跑在 ROS 回调线程, 不持 m_state_mu. 2026-12-26 (评审 I-1/I-2): 它只登记"最近一次
+    // 请求", 相位 / 计时起点 / 大修正确认器全部由 worker 在帧边界推进 (单写者).
+    // 以前在这里直接写 ExitPending: 关闭落在一帧中间 (匹配进行到一半) 时, worker 读到 ExitPending
+    // 却还拿着上一次的计时起点 (或初值 -1), 立刻判"超时降级"并释放电梯锁 —— 假的交接超时,
+    // 出舱门那一截 z/roll/pitch 失去保护, 正是 E01 要防的; 确认器也在这个线程 reset(), 与 worker
+    // 的 update() 数据竞争. 请求最多晚一帧 (<=100ms) 生效, ROS 侧这段时间仍按 Active 提供 2D.
+    m_elevator_req_open.store(on);
+    m_elevator_req_pending.store(true);
+    m_elevator_active.store(on);   // 诊断: 应用层最新状态
 }
 
 int LocalizationPipeline::elevatorPhase() const {
@@ -2098,16 +2064,52 @@ ElevatorDiag LocalizationPipeline::elevatorDiag() const {
     return d;
 }
 
-void LocalizationPipeline::updateElevatorPhaseOnFrame(double frame_time) {
-    if (m_elevator_exit_requested.exchange(false)) {
-        // 请求退出后的第一帧: 记下等待起点 (帧时间域; 与墙钟无关), 计数从零开始.
-        m_elevator_phase.store(static_cast<int>(ElevatorHandoverPhase::ExitPending));
-        m_elevator_exit_t = frame_time;
+void LocalizationPipeline::applyElevatorRequestOnFrame(double frame_time) {
+    if (!m_elevator_req_pending.exchange(false)) return;
+    const int phase = m_elevator_phase.load();
+    if (m_elevator_req_open.load()) {
+        const bool fresh_session = phase == static_cast<int>(ElevatorHandoverPhase::Off);
+        if (fresh_session) {
+            // 新的一轮乘梯: 2D 主输出要等 2D 就绪 (E10 启动等待环: 旧实现一打开就切主输出并回
+            // INIT, 而 ROS 播种又要等开门后发布的位姿, 双方互相等). 交接中重新发 1 则不中断.
+            m_elevator_2d_primary.store(false);
+            m_elevator_2d_last_t = -1.0;
+        }
+        std::cout << "[elevator] set active=1 mode="
+                  << elevator2dModeName(elevatorPrimaryCfg() ? Elevator2dMode::AmclPrimary
+                                                             : m_elevator_mode)
+                  << (fresh_session ? "" : " (resume)") << std::endl;
         m_handover_good = 0;
         m_handover_result = 0;
-        std::cout << "[elevator] exit requested -> wait 3D handover (timeout "
-                  << m_elevator_handover_cfg.handover_timeout << "s)" << std::endl;
+        m_abs_big_tracker.reset();   // 只在 worker 线程复位 (与 update() 同线程)
+        m_elevator_phase.store(static_cast<int>(ElevatorHandoverPhase::Active));
+        return;
     }
+    std::cout << "[elevator] set active=0" << std::endl;
+    if (phase != static_cast<int>(ElevatorHandoverPhase::Active)) {
+        return;   // 没有进行中的电梯流程 (或已在交接): 无事可做
+    }
+    if (elevatorPrimaryCfg() && !m_elevator_2d_primary.load()) {
+        // 2D 从未就绪就收到关闭: 没有主输出可以交接, 直接结束电梯流程.
+        m_elevator_phase.store(static_cast<int>(ElevatorHandoverPhase::Off));
+        m_handover_good = 0;
+        m_handover_result = 0;
+        std::cout << "[elevator] close before 2D ready -> off" << std::endl;
+        return;
+    }
+    // 请求退出 (2026-12-25 E01): 不结束电梯流程, 进入 ExitPending 等核心确认 3D 接管; 计时起点
+    // 就是这一帧 (帧时间域, 与墙钟无关), 接管确认 / 超时由后续帧推进 (见 evaluateHandover*).
+    m_elevator_phase.store(static_cast<int>(ElevatorHandoverPhase::ExitPending));
+    m_elevator_exit_t = frame_time;
+    m_handover_good = 0;
+    m_handover_result = 0;
+    std::cout << "[elevator] exit requested -> wait 3D handover (timeout "
+              << m_elevator_handover_cfg.handover_timeout << "s"
+              << (m_elevator_2d_primary.load() ? ", 2D primary" : "") << ")" << std::endl;
+}
+
+void LocalizationPipeline::updateElevatorPhaseOnFrame(double frame_time) {
+    applyElevatorRequestOnFrame(frame_time);
     const int phase = m_elevator_phase.load();
     const bool in_flow = phase == static_cast<int>(ElevatorHandoverPhase::Active) ||
                          phase == static_cast<int>(ElevatorHandoverPhase::ExitPending);
@@ -4541,7 +4543,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     // 进梯捕获 z/roll/pitch 锁, 交接结束 (确认接管 / 超时) 才释放.
     updateElevatorPhaseOnFrame(f.end_time);
     // 换图后的第一帧: 记下时间基准 (帧起始), 早于它的绝对观测属于旧图 (E03).
-    if (m_abs_map_t0 < 0.0) {
+    // 传感器时间倒退 (use_sim_time 时钟重置 / 回放循环) 时基准跟着重置: 否则之后所有观测的时间戳
+    // 都小于旧基准, 全被当成"换图前的旧观测"丢弃.
+    if (m_abs_map_t0 < 0.0 || f.end_time < m_abs_map_t0) {
         m_abs_map_t0 = (f.start_time >= 0.0 && f.start_time <= f.end_time) ? f.start_time : f.end_time;
     }
     // 快照守卫：任何 return（包括长时间全局重定位）都会把最后状态发布给 ROS 层，
