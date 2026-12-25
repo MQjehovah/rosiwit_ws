@@ -4969,8 +4969,10 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         //   旧实现每移动 cache_move(0.5m) 同步重建 -> 跟踪线程周期性卡死 (预测过期/
         //   大新息), 被迫抽稀目标压延迟, 又把覆盖率评分从 0.93 拉到 0.84。
         //   重建触发 = 距当前目标中心 >= cache_move (现在是"重建半径", 15m) 或地图版本变。
-        //   目标 = 工作图完整裁剪 (不抽稀)。首次/失效时同步建一次 (逸出保护在此)。
+        //   目标 = 工作图完整裁剪 (不抽稀)。首次/失效时同步建一次 (目标为空 = 本帧无 3D 证据, 见下 E07)。
         bool rebuild_target = false;
+        // 3D 局部目标为空 (2026-12-25 E07): 本帧按"无 3D 证据"处理, 跳过匹配.
+        bool target_empty = false;
         if (!m_has_cached_target) m_cached_target_joint = false;
         const PoseStamped& target_center =
             (m_local_map_cfg.anchor_hold && m_have_submap_anchor) ? m_submap_anchor : guess;
@@ -5043,42 +5045,32 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             // 位姿越漂越远(实机漂到 -96m), 从此永远匹配不上, 界面上角标彻底冻结。
             // 这里回退到最近一次被接受的位姿并复位运动先验, 让下一次仍有匹配机会。
             if (!target || target->empty()) {
-                if (m_have_last_accepted) {
-                    // 逸出回退同样"只拉 base 位置, 保留当前积分姿态": 转弯中把姿态
-                    // 重置回锚点 = yaw 冻结, 之后永远追不上 (与 coast 重锚同源).
-                    if (m_motion_cfg.lever_valid) {
-                        const V3D base_la =
-                            m_last_accepted.trans - m_last_accepted.rot * m_motion_cfg.lever_arm;
-                        m_pose.trans = base_la + m_pose.rot * m_motion_cfg.lever_arm;
-                    } else {
-                        m_out_lim_bypass = true;
-                        m_pose = m_last_accepted;
-                    }
-                    {
-                        std::lock_guard<std::mutex> prior_lk(m_prior_mu);
-                        if (m_prior) m_prior->reset(m_pose);
-                    }
-                    {
-                        std::lock_guard<std::mutex> fk(m_fusion_mu);
-                        if (m_fusion) m_fusion->reset(m_pose);
-                    }
-                    out_pose = m_pose;
-                } else {
-                    out_pose = guess;
-                }
-                out_pose.time = f.end_time;
-                return;      // 本次判定为未定位, 让上层报"丢失"而不是静默
+                // 局部地图为空 => 猜测位姿在图外 (或该处没有关键帧).
+                // 旧实现 ("逸出保护") 在这里回退到最近一次被接受的位姿、复位先验/融合器并提前 return:
+                // 位姿冻在旧位姿上、状态不变; 更糟的是 2D 主输出和 NDT 绝对观测都没机会执行 ——
+                // 轿厢在楼层图里缺关键帧时, 即使 2D 定位有效也被一起截断, 永远停在 INIT (E07).
+                // 现在当作"本帧无 3D 证据": 沿用运动预测, 继续执行 2D / 绝对观测和健康判定;
+                // 没有任何证据时由健康判定如实降级 (连续 lost_patience 帧不健康 -> LOST -> 重定位).
+                target_empty = true;
+                m_has_cached_target = false;
+            } else {
+                m_cached_target = target;
+                m_cached_target_w = std::move(target_w);
+                m_cached_target_pose = target_center;
+                m_cached_target_rev = m_maintainer ? m_maintainer->targetRevision() : 0;
+                m_has_cached_target = true;
+                m_cached_target_joint =
+                    base_only ? false : (m_on_submap && m_status.load() == LOCALIZED);
+                m_cached_epoch = m_submap_epoch.load();
+                applyTargetToMatcher(*m_matcher, target, m_cached_target_w);
             }
-            m_cached_target = target;
-            m_cached_target_w = std::move(target_w);
-            m_cached_target_pose = target_center;
-            m_cached_target_rev = m_maintainer ? m_maintainer->targetRevision() : 0;
-            m_has_cached_target = true;
-            m_cached_target_joint =
-                base_only ? false : (m_on_submap && m_status.load() == LOCALIZED);
-            m_cached_epoch = m_submap_epoch.load();
-            applyTargetToMatcher(*m_matcher, target, m_cached_target_w);
         }
+        if (target_empty) {
+            res = MatchResult{};            // 未收敛: 不参与接受判定 / 不写图
+            accepted = false;
+            reject_reason = "empty_target";
+            out_pose = guess;
+        } else {
         {
             bool bg_build = false;
             {
@@ -5408,6 +5400,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 }
             }
         }
+    }
     }
 
     // 初始位姿(seed)首帧校验：seed 错误时局部 GICP 可能在相似结构上得到
@@ -8069,10 +8062,13 @@ bool LocalizationPipeline::predictAt(double t, PoseStamped& out) {
     if (m_fusion && m_fusion->name() != "direct") {
         std::lock_guard<std::mutex> fk(m_fusion_mu);
         out = m_fusion->predict(t);
-        return true;
+    } else {
+        std::lock_guard<std::mutex> prior_lk(m_prior_mu);
+        out = m_prior->predict(t);   // 运动先验(IMU)从最后校正位姿传播
     }
-    std::lock_guard<std::mutex> prior_lk(m_prior_mu);
-    out = m_prior->predict(t);   // 运动先验(IMU)从最后校正位姿传播
+    // 电梯姿态锁 (2026-12-25 E04): 帧输出端 planarizePose 把 z/roll/pitch 锁在进梯值, 高频预测
+    // 执行同一条约束 —— 否则两路输出的 z/姿态可以各走各的.
+    if (m_elevator_lock.load(std::memory_order_relaxed)) planarizePose(out);
     return true;
 }
 
