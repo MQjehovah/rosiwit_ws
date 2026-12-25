@@ -25,6 +25,11 @@
 namespace rosiwit_slam {
 
 namespace {
+bool validLocalizationPose(const PoseStamped& pose) {
+    return std::isfinite(pose.time) && pose.time >= 0.0 &&
+           pose.trans.allFinite() && pose.rot.allFinite();
+}
+
 // SE3 组合/求逆: poseMul(a,b) = 先 b 后 a
 PoseStamped poseMul(const PoseStamped& a, const PoseStamped& b) {
     PoseStamped c;
@@ -404,8 +409,7 @@ bool SlamPipeline::init(const std::string& config_path) {
         return cfg[key];
     };
     m_pipeline_name = g("pipeline").as<std::string>("custom_pipeline");
-    // [开关] IMU 空洞丢帧: 官方 FAST-LIO2 等 IMU, 不丢帧; 默认 false.
-    // 旧行为 (丢覆盖不足的帧) 需要显式配置 drop_on_imu_gap: true.
+    // 默认由前端处理缺口标记；开启时由同步器提前丢弃缺口或覆盖不足的帧。
     setDropOnImuGap(g("drop_on_imu_gap").as<bool>(false));
     {
         const YAML::Node mapcfg = (glob && glob["map"]) ? glob["map"] : cfg["map"];
@@ -599,7 +603,7 @@ bool SlamPipeline::init(const std::string& config_path) {
                 init.trans.y() = p["y"].as<double>(0.0);
                 init.trans.z() = p["z"].as<double>(0.0);
             }
-            loadMapForLocalization(map_name, init);
+            if (!loadMapForLocalization(map_name, init)) return false;
         }
     }
     if (!m_loc_worker) {
@@ -685,12 +689,14 @@ void SlamPipeline::onRelative(const PoseStamped& pose,
 
 bool SlamPipeline::getHighRatePose(double t, PoseStamped& out) {
     if (m_mode.load() != PipelineMode::LOCALIZATION || !m_localization) return false;
-    return m_localization->predictAt(t, out);
+    return m_localization_map_loaded.load() && m_localization->predictAt(t, out) &&
+           validLocalizationPose(out);
 }
 
 bool SlamPipeline::getPoseCov(PoseStamped& out, Eigen::Matrix<double, 6, 6>& cov) {
     if (m_mode.load() != PipelineMode::LOCALIZATION || !m_localization) return false;
-    return m_localization->getPoseWithCov(out, cov);
+    return m_localization_map_loaded.load() && m_localization->getPoseWithCov(out, cov) &&
+           validLocalizationPose(out);
 }
 
 void SlamPipeline::onAbsolute(const PoseStamped& pose, const Eigen::Matrix<double, 6, 6>& cov,
@@ -715,6 +721,8 @@ void SlamPipeline::onVisualLoop(const std::string& from_id, const std::string& t
 }
 
 bool SlamPipeline::loadMapForLocalization(const std::string& path, const PoseStamped& init_pose) {
+    // 文件检查和地图管理器也可能提前失败，不能沿用上一张图的就绪状态。
+    m_localization_map_loaded = false;
     if (!m_localization) return false;
     // 核心只接受 PCD/中立地图数据；xzmap 由 ROS1 适配层转成 MapData 后注入。
     std::ifstream pcd_probe(path);
@@ -726,8 +734,7 @@ bool SlamPipeline::loadMapForLocalization(const std::string& path, const PoseSta
         std::cout << "[SlamPipeline] PCD load failed: " << path << std::endl;
         return false;
     }
-    m_localization->setMap(path);
-    m_localization_map_loaded = true;
+    if (!m_localization->setMap(path)) return false;
     // init_pose.time < 0 = "无初始位姿": 不 setInitPose, 走冷启动全局重定位。
     // (2026-10-17 实测: 这里曾无条件用伪造的 identity 位姿初始化 -> /switch_map
     //  不带 initpose 时从原点僵尸跟踪, fitness 0.74 既不判丢也不恢复)
@@ -737,6 +744,7 @@ bool SlamPipeline::loadMapForLocalization(const std::string& path, const PoseSta
         std::cout << "[SlamPipeline] no init pose given: cold-start global relocalization"
                   << std::endl;
     }
+    m_localization_map_loaded = true;
     return true;
 }
 
@@ -830,7 +838,8 @@ void SlamPipeline::localizationWorker(rosiwit_common::CancelToken token) {
             if (m_mode.load() != PipelineMode::LOCALIZATION) m_loc_buf.clear();
             continue;
         }
-        if (m_mode.load() != PipelineMode::LOCALIZATION || !m_localization) continue;
+        if (m_mode.load() != PipelineMode::LOCALIZATION || !m_localization ||
+            !m_localization_map_loaded.load()) continue;
         // 重定位/GICP 在 worker 线程执行，ROS spinner 仍能处理服务、TF、slam/info。
         handleLocalization(*f);
         // 跟踪线程创建的 OpenMP 工作线程**保持**继承来的实时优先级 (2026-11-27 修订): 它们是求解器
@@ -929,15 +938,16 @@ void SlamPipeline::handleLocalization(const LocFrame& lf) {
         }
     }
 
+    if (!m_localization_map_loaded.load()) return;
     const ILocalization::Status st = m_localization->getStatus();
     const bool pose_usable = (st == ILocalization::LOCALIZED ||
                               st == ILocalization::INIT);
 
-    // INIT 仍然有可用的末位姿，按 RUNNING 输出；是否可信由核心
+    // INIT 只有在已经取得有效快照时才输出；是否可信由核心
     // localizationStatus() 单独给出，ROS 层不再根据 state 二次猜健康状态。
     if (pose_usable) {
         SlamOutput out;
-        m_localization->getPose(out.pose);
+        if (!m_localization->getPose(out.pose) || !validLocalizationPose(out.pose)) return;
         out.state = SlamState::RUNNING;
         out.has_new_pose = true;
         if (f.cloud && !f.cloud->empty()) {
@@ -960,7 +970,7 @@ void SlamPipeline::handleLocalization(const LocFrame& lf) {
 
     // INIT/LOST: 仍输出最后有效位姿用于界面保持位置，避免“完全没数据”。
     SlamOutput loose;
-    if (m_localization->getPose(loose.pose)) {
+    if (m_localization->getPose(loose.pose) && validLocalizationPose(loose.pose)) {
         loose.state = SlamState::LOST;
         loose.has_new_pose = true;
         if (f.cloud && !f.cloud->empty()) {
@@ -1359,8 +1369,9 @@ SlamState SlamPipeline::state() const {
 }
 
 bool SlamPipeline::loadLocalizationMapData(const MapData& data) {
+    m_localization_map_loaded = false;
     if (!m_localization) return false;
-    m_localization->setMapData(data);
+    if (!m_localization->setMapData(data)) return false;
     m_localization_map_loaded = true;
     std::cout << "[SlamPipeline] localization MapData loaded: "
               << data.meta.map_id << " kfs=" << data.keyframes.size() << std::endl;
@@ -1999,7 +2010,7 @@ std::string SlamPipeline::getPipelineMode() const {
 }
 
 ILocalization::Status SlamPipeline::localizationStatus() const {
-    if (!m_localization) return ILocalization::LOST;
+    if (!m_localization || !m_localization_map_loaded.load()) return ILocalization::LOST;
     return m_localization->getStatus();
 }
 

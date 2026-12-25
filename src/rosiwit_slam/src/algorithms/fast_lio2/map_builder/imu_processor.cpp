@@ -1,8 +1,18 @@
+#include "slam_core/imu_timing.h"
 #include "imu_processor.h"
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 
+namespace {
+// 同步器保留 >= 帧末的第一个样本给下一包。这里保留区间左端，下一帧可接着积分。
+const IMUData& lastSampleAtOrBefore(const Vec<IMUData>& samples, double end) {
+    auto it = samples.rbegin();
+    while (it + 1 != samples.rend() && it->time > end) ++it;
+    return *it;
+}
+}
 
 IMUProcessor::IMUProcessor(Config &config, std::shared_ptr<IESKF> kf) : m_config(config), m_kf(kf)
 {
@@ -134,7 +144,7 @@ bool IMUProcessor::initialize(SyncPackage &package)
     // IMU 有空洞, 初始化姿态存在不确定性, 放大初始姿态协方差让 lidar 校正
     m_kf->P().block<3, 3>(0, 0) = M3D::Identity() * m_config.init_rot_cov;
 
-    m_last_imu = m_imu_cache.back();
+    m_last_imu = lastSampleAtOrBefore(m_imu_cache, package.cloud_end_time);
     m_last_propagate_end_time = package.cloud_end_time;
     return true;
 }
@@ -152,28 +162,21 @@ void IMUProcessor::undistort(SyncPackage &package)
     const double cloud_time_begin = package.cloud_start_time;
     const double propagate_time_end = package.cloud_end_time;
 
-    // 退化处理: IMU 空洞(丢帧)跨越了传播基准点。
-    // 空洞期间运动未知, 用陈旧状态跨空洞外推会污染位姿。
-    // 处理: 重置传播基准到空洞后的 IMU，速度/零偏全部清零、增大状态协方差，
-    // 让后续 lidar scan-to-map 匹配主导收敛，而不是继承空洞前的速度/姿态误差。
-    // 阈值 0.12s: 200Hz IMU 下超过 ~24 个样本缺失就不可信；此前 0.3s 太松，
-    // 100~300ms 空洞仍会把 v/ba/bg 一路放大。
-    if (m_imu_cache.size() > 1 && m_last_propagate_end_time > 0) {
-        const double first_new_imu = m_imu_cache[1].time;   // [0]=m_last_imu, [1]=本帧首个IMU
-        const double gap = first_new_imu - m_last_propagate_end_time;
+    // 丢帧时上一包的前瞻样本可能已过期。找出最后一个缺口，
+    // 从恢复后的真实样本继续传播，不跨越缺口积分。
+    for (size_t i = 1; i < m_imu_cache.size(); ++i) {
+        const double t = m_imu_cache[i].time;
+        const double gap = t - m_imu_cache[i - 1].time;
+        if (m_imu_cache[i - 1].time >= propagate_time_end) break;
+        if (gap <= rosiwit_slam::kImuGapSeconds || t <= m_last_propagate_end_time) continue;
+        m_last_propagate_end_time = std::min(t, propagate_time_end);
+        m_last_acc.setZero();
+        m_last_gyro.setZero();
         if (m_config.imu_gap_reset && gap > 0.3) {
-            m_last_propagate_end_time = first_new_imu;
             m_kf->x().v.setZero();
-            // 增大位置/速度/姿态协方差, 让 lidar 观测重新主导
             m_kf->P().block<3, 3>(0, 0)  = M3D::Identity() * 0.01;
             m_kf->P().block<3, 3>(3, 3)  = M3D::Identity() * 1.0;
             m_kf->P().block<3, 3>(12,12) = M3D::Identity() * 1.0;
-            static int gap_reset_log = 0;
-            if (++gap_reset_log <= 10 || gap_reset_log % 50 == 0) {
-                std::cout << "[FLIO2] IMU gap " << gap
-                          << "s: reset v/ba/bg, inflate P (total="
-                          << gap_reset_log << ")" << std::endl;
-            }
         }
     }
 
@@ -201,10 +204,15 @@ void IMUProcessor::undistort(SyncPackage &package)
     {
         IMUData &head = *it_imu;
         IMUData &tail = *(it_imu + 1);
-        if (tail.time < m_last_propagate_end_time)
-            continue;
-        gyro_val = 0.5 * (head.gyro + tail.gyro);
-        acc_val = 0.5 * (head.acc + tail.acc) * m_acc_scale;   // legacy 等价: 尺度归一
+        // 前瞻样本只用于插值，滤波器和去畸变轨迹均止于本帧结束时间。
+        const double start = std::max(head.time, m_last_propagate_end_time);
+        const double end = std::min(tail.time, propagate_time_end);
+        const double interval = tail.time - head.time;
+        if (end <= start || interval > rosiwit_slam::kImuGapSeconds) continue;
+        dt = end - start;
+        const double alpha = ((start - head.time) + 0.5 * dt) / interval;
+        gyro_val = head.gyro + alpha * (tail.gyro - head.gyro);
+        acc_val = (head.acc + alpha * (tail.acc - head.acc)) * m_acc_scale;
 
         // 传感器级兜底: NaN/冲击尖峰不进入积分。节点层已过滤 20m/s²,
         // 这里再限制到 15m/s²(本车实际远小于此), 防止漏网样本把 v 推飞。
@@ -219,11 +227,6 @@ void IMUProcessor::undistort(SyncPackage &package)
             else gyro_val.setZero();
         }
 
-        if (head.time < m_last_propagate_end_time)
-            dt = tail.time - m_last_propagate_end_time;
-        else
-            dt = tail.time - head.time;
-
         // 大间隔(丢帧): 用最后有效 IMU 补偿, 限制 dt 防止发散 (legacy 行为)。
         if (dt > max_prop_dt) dt = max_prop_dt;
 
@@ -234,15 +237,15 @@ void IMUProcessor::undistort(SyncPackage &package)
 
         m_last_gyro = gyro_val - m_kf->x().bg;
         m_last_acc = m_kf->x().r_wi * (acc_val - m_kf->x().ba) + m_kf->x().g;
-        double offset = tail.time - cloud_time_begin;
+        double offset = end - cloud_time_begin;
         m_poses_cache.emplace_back(offset, m_last_acc, m_last_gyro, m_kf->x().v, m_kf->x().t_wi, m_kf->x().r_wi);
     }
 
-    dt = propagate_time_end - imu_time_end;
-    if (dt > max_prop_dt) dt = 0.0;
+    dt = propagate_time_end - std::max(imu_time_end, m_last_propagate_end_time);
+    if (dt > std::min(max_prop_dt, rosiwit_slam::kImuGapSeconds)) dt = 0.0;
     if (dt > 0.0) m_kf->predict(inp, dt, m_Q);
     m_kf->x().clampPhysical();
-    m_last_imu = m_imu_cache.back();
+    m_last_imu = lastSampleAtOrBefore(m_imu_cache, propagate_time_end);
     m_last_propagate_end_time = propagate_time_end;
 
     // 去畸变开关: 仿真雷达(如 Gazebo GPU ray)一帧是瞬时快照且没有逐点时间,

@@ -50,8 +50,9 @@ public:
   }
 
   /// 在控制线程执行并等它结束; 返回 false = 超时 (任务可能已排队/仍在跑)。
-  bool postAndWait(std::function<void()> fn, int timeout_ms)
+  bool postAndWait(std::function<void()> fn, int timeout_ms, bool* submitted = nullptr)
   {
+    if (submitted) *submitted = false;
     auto p = std::make_shared<std::promise<void>>();
     auto fut = p->get_future();
     if (!post([fn, p] {
@@ -60,6 +61,7 @@ public:
         })) {
       return false;
     }
+    if (submitted) *submitted = true;
     return fut.wait_for(std::chrono::milliseconds(timeout_ms)) ==
            std::future_status::ready;
   }

@@ -2,6 +2,7 @@
 #include "slam_core/slam_base.h"
 #include <algorithm>
 #include <iomanip>
+#include "slam_core/imu_timing.h"
 
 namespace rosiwit_slam {
 
@@ -9,6 +10,7 @@ void SlamBase::clearBuffers()
 {
     std::lock_guard<std::mutex> lk(m_buf_mutex);
     m_imu_buf.clear();
+    m_consumed_imu_time = m_last_imu_time = m_last_lidar_end = -1.0;
     m_lidar_buf.clear();
     m_pending = SyncPackage();
     m_lidar_pushed = false;
@@ -17,34 +19,34 @@ void SlamBase::clearBuffers()
 void SlamBase::onImu(const IMUSample& s) {
     m_imu_rx.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(m_buf_mutex);
-    if (s.time >= 0) m_last_imu_time = std::max(m_last_imu_time, s.time);
-    if (s.time >= 0 && !m_imu_buf.empty() && s.time < m_imu_buf.back().time) {
+    if (!std::isfinite(s.time) || s.time < 0 || s.time < m_consumed_imu_time) return;
+    m_last_imu_time = std::max(m_last_imu_time, s.time);
+    if (!m_imu_buf.empty() && s.time < m_imu_buf.back().time) {
         // 乱序样本: 不能清空整段历史, 否则后续雷达帧会因 IMU 覆盖不足被整批丢弃.
         // 太旧的直接忽略, 否则按时间插入到有序位置.
         if (s.time <= m_imu_buf.front().time) return;
         auto it = std::upper_bound(m_imu_buf.begin(), m_imu_buf.end(), s.time,
             [](double t, const IMUSample& a) { return t < a.time; });
         m_imu_buf.insert(it, s);
-        return;
-    }
-    // IMU 丢帧插值: 相邻样本间隔 >30ms(录包丢帧)时, 线性插值填满到 ~5ms,
-    // 让 EKF 传播连续。长空洞插值不精确但保持姿态连续, 避免位姿跳变。
-    if (!m_imu_buf.empty()) {
-        const IMUSample& last = m_imu_buf.back();
-        double gap = s.time - last.time;
-        if (gap > 0.03 && gap < 0.8) {
-            int n = std::max(1, static_cast<int>(gap / 0.005));
-            for (int k = 1; k < n; ++k) {
-                double a = static_cast<double>(k) / n;
-                IMUSample mid;
-                mid.time = last.time + a * gap;
-                mid.acc  = last.acc  * (1.0 - a) + s.acc  * a;
-                mid.gyro = last.gyro * (1.0 - a) + s.gyro * a;
-                m_imu_buf.push_back(mid);
+    } else {
+        // 只补短缺口。保留长缺口的真实边界，供同步器和前端识别。
+        if (!m_imu_buf.empty()) {
+            const IMUSample last = m_imu_buf.back();
+            const double gap = s.time - last.time;
+            if (gap > 0.03 && gap <= kImuGapSeconds) {
+                const int n = static_cast<int>(gap / 0.005);
+                for (int k = 1; k < n; ++k) {
+                    const double a = static_cast<double>(k) / n;
+                    IMUSample mid;
+                    mid.time = last.time + a * gap;
+                    mid.acc  = last.acc  * (1.0 - a) + s.acc  * a;
+                    mid.gyro = last.gyro * (1.0 - a) + s.gyro * a;
+                    m_imu_buf.push_back(mid);
+                }
             }
         }
+        m_imu_buf.push_back(s);
     }
-    m_imu_buf.push_back(s);
     // 传感器停止/处理严重滞后时不能让队列无限增长; 保留最近一段历史,
     // 超出部分丢弃最旧样本 (定位/建图都不应无限消费历史 IMU).
     constexpr size_t kMaxImuBuf = 20000;
@@ -95,6 +97,7 @@ void SlamBase::onLidar(const LidarFrame& f) {
                       << overflow_logs << ", buf=" << m_lidar_buf.size() << ")"
                       << std::endl;
         m_lidar_buf.pop_front();
+        m_lidar_pushed = false;
     }
     // fix(b): 不在此触发同步,避免持锁递归 lock 同一 m_buf_mutex 导致死锁
 }
@@ -107,77 +110,43 @@ bool SlamBase::popSyncedPackage(SyncPackage& out) {
         // 按点时间排序(沿用现状对 curvature 的排序语义由上层 Node 完成)
         m_lidar_pushed = true;
     }
-    if (m_imu_buf.back().time < m_pending.frame.end_time) return false;
-
-    // 退化处理: IMU 空洞(丢帧)时, 帧窗口内没有足够的 IMU 覆盖。
-    // 短空洞已被 onImu 插值补全; 这里兜底处理插值未覆盖的大空洞帧:
-    // 跳过 IMU 覆盖不足的 lidar 帧, 避免用陈旧 IMU 强行传播污染状态。
-    // 注意: 判定时【不消费 IMU】, 丢弃帧时 IMU 保留在 buffer 中, 避免 IMU/lidar 失同步。
-    int dropped = 0;
-    while (m_drop_on_imu_gap) {
-        const double frame_begin = m_pending.frame.start_time;
-        const double frame_end   = m_pending.frame.end_time;
-        const double window = frame_end - frame_begin;
-        bool bad = false;
-        if (window > 0.05) {
-            double first_in = -1.0, last_in = -1.0, prev_time = -1.0;
-            int n_in = 0;
-            for (const auto& imu : m_imu_buf) {
-                if (imu.time < frame_begin) { prev_time = imu.time; continue; }
-                if (imu.time >= frame_end) break;
-                if (first_in < 0) first_in = imu.time;
-                last_in = imu.time;
-                n_in++;
-            }
-            double coverage = (n_in > 0 && last_in > first_in) ? (last_in - first_in) : 0.0;
-            if (n_in < 2 || coverage < 0.7 * window) bad = true;
-            // 帧起始前有超大空洞: 传播基准不可靠
-            if (!bad && prev_time > 0 && (frame_begin - prev_time) > 0.2) bad = true;
-        }
-        if (!bad) break;
-
-        dropped++;
-        m_lidar_buf.pop_front();
-        m_lidar_pushed = false;
-        if (m_lidar_buf.empty()) return false;
-        m_pending.frame = m_lidar_buf.front();
-        m_lidar_pushed = true;
-    }
-    if (dropped > 0) {
-        m_drop_gap.fetch_add(static_cast<uint64_t>(dropped), std::memory_order_relaxed);
-        std::cerr << "[sync] dropped " << dropped << " lidar frame(s) due to IMU gap" << std::endl;
-    }
-
-    // 标记本帧 IMU 窗内的最大空洞。覆盖度检查只看"窗内有没有样本",
-    // 但 100~200ms 的空洞仍可能让速度/零偏在传播时被放大；前端看到
-    // imu_gap 后直接跳过该帧，并清空 IMU 缓存，绝不在空洞上积分。
-    m_pending.frame.imu_gap = false;
-    {
-        const double frame_begin = m_pending.frame.start_time;
-        const double frame_end   = m_pending.frame.end_time;
-        double prev = -1.0;
-        double max_gap = 0.0;
-        double last_before = -1.0;
+    for (;;) {
+        const double begin = m_pending.frame.start_time;
+        const double end = m_pending.frame.end_time;
+        // 丢掉前一帧后也要等新帧的前瞻样本，不能提前消费部分 IMU。
+        if (m_imu_buf.back().time < end) return false;
+        double prev = m_consumed_imu_time;
+        double first = -1.0, last = -1.0;
+        bool gap = false;
         for (const auto& imu : m_imu_buf) {
-            if (imu.time > frame_end) break;
-            if (imu.time < frame_begin) {
-                last_before = imu.time;
-                prev = imu.time;
-                continue;
+            // 跨帧缺口和窗尾到前瞻样本的缺口都必须检查。
+            if (prev >= 0 && prev < end && imu.time > begin &&
+                imu.time - prev > kImuGapSeconds) gap = true;
+            if (imu.time >= end) break;
+            if (imu.time >= begin) {
+                if (first < 0) first = imu.time;
+                last = imu.time;
             }
-            if (prev > 0.0) max_gap = std::max(max_gap, imu.time - prev);
             prev = imu.time;
         }
-        const double pre_gap = (last_before > 0.0 && frame_begin > last_before)
-                                   ? (frame_begin - last_before) : 0.0;
-        constexpr double kGapMark = 0.12;   // 120ms: 超过即视为不可靠传播
-        m_pending.frame.imu_gap = (max_gap > kGapMark || pre_gap > kGapMark);
+        const bool sparse = end - begin > 0.05 &&
+                            (first < 0 || last - first < 0.7 * (end - begin));
+        if (!m_drop_on_imu_gap || (!gap && !sparse)) {
+            m_pending.frame.imu_gap = m_pending.frame.imu_gap || gap;
+            break;
+        }
+        m_drop_gap.fetch_add(1, std::memory_order_relaxed);
+        m_lidar_buf.pop_front();
+        m_lidar_pushed = !m_lidar_buf.empty();
+        if (!m_lidar_pushed) return false;
+        m_pending.frame = m_lidar_buf.front();
     }
 
     m_pending.imus.clear();
     while (!m_imu_buf.empty() && m_imu_buf.front().time < m_pending.frame.end_time) {
+        m_consumed_imu_time = m_imu_buf.front().time;
         m_pending.imus.push_back(std::move(m_imu_buf.front()));
-        m_imu_buf.erase(m_imu_buf.begin());
+        m_imu_buf.pop_front();
     }
     // 前瞻一个样本 (不弹出): FAST-LIVO2/LIO 的 IMU 预积分要求"最新 IMU 时刻 >= 雷达帧
     // 结束时刻"(否则整帧被跳过, 前端永远等 IMU, 表现为 [ LIO ]: No point!!! 之后不再出位姿)。

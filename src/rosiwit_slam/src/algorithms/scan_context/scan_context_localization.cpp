@@ -76,7 +76,7 @@ bool ScanContextLocalization::init(const std::string& config_path) {
     return true;
 }
 
-void ScanContextLocalization::setMap(const std::string& map_name) {
+bool ScanContextLocalization::setMap(const std::string& map_name) {
     m_has_db = false;
     m_status = INIT;
     m_db.clear();
@@ -87,21 +87,23 @@ void ScanContextLocalization::setMap(const std::string& map_name) {
     std::string db_path = map_name + ".scdb";
     if (!loadScanContextDatabase(db_path, m_db) || m_db.empty()) {
         std::cerr << "[SCLocalization] Failed to load SC database: " << db_path << std::endl;
-        return;
+        return false;
     }
 
     // 2. 加载全局点云地图用于 GICP 精配准
     m_map_cloud.reset(new CloudType());
-    if (pcl::io::loadPCDFile(map_name, *m_map_cloud) == -1) {
+    if (pcl::io::loadPCDFile(map_name, *m_map_cloud) == -1 || m_map_cloud->empty()) {
         std::cerr << "[SCLocalization] Failed to load map: " << map_name << std::endl;
         m_db.clear();
-        return;
+        return false;
     }
     m_downsampled_map = downsampleCloud(m_map_cloud, m_voxel_res);
 
+    if (!m_downsampled_map || m_downsampled_map->empty()) return false;
     m_has_db = true;
     std::cout << "[SCLocalization] Loaded SC DB: " << m_db.size()
               << " keyframes, map: " << m_map_cloud->size() << " pts" << std::endl;
+    return true;
 }
 
 void ScanContextLocalization::setInitPose(const PoseStamped& pose) {

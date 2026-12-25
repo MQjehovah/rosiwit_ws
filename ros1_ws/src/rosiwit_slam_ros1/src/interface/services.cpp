@@ -213,6 +213,7 @@ Ros1SlamInterface::MapSwitchContext Ros1SlamInterface::beginMapSwitch(
     ctx.core_idle_ok = engine_.setCorePipelineMode("idle", /*wait_ms=*/2000);
     if (!ctx.core_idle_ok) {
         ROS_ERROR_STREAM("[ros1_slam] /switch_map: core busy, cannot enter idle -> abort switch");
+        return ctx;
     }
     engine_.clearLatestOutput();
 
@@ -364,19 +365,27 @@ bool Ros1SlamInterface::handleSwitchMap(
         return true;
     }
 
-    // 上一次装载还在跑: 直接回"已受理", 不排进队列 —— 否则 App 的重试会让控制线程
-    // 把同一张大图解析两遍 (25s x2)。
-    if (map_switch_busy_.load()) {
-        ROS_WARN_STREAM("[ros1_slam] /switch_map: previous load still running, "
-                        "accepted without reload: " << req.map_dir);
-        res.success = true;
+    // 服务超时后控制线程仍在装载。只合并相同目标的重试，其他请求明确返回忙。
+    if (auto pending = pending_switch_.lock()) {
+        res.success = sameSwitchTarget(*pending, req);
+        if (!res.success) {
+            ROS_WARN_STREAM("[ros1_slam] /switch_map: busy loading " << pending->map_dir
+                            << ", retry later: " << req.map_dir);
+        }
         return true;
     }
 
-    const auto cmd = req;   // 值拷贝: 超时后闭包仍在队列里, 不能引用栈对象
+    auto request = std::make_shared<const xzrobot_ros_dependency::SwitchMap::Request>(req);
+    pending_switch_ = request;
     auto ok = std::make_shared<std::atomic<bool>>(false);
+    bool submitted = false;
     const bool done = control_.postAndWait(
-        [this, cmd, ok] {
+        [this, request, ok] {
+            const auto& cmd = *request;
+            struct ClearBusy {
+                std::atomic<bool>& flag;
+                ~ClearBusy() { flag.store(false); }
+            } clear_busy{map_switch_busy_};
             auto applySameMap = [this, &cmd]() {
                 // 同一张图 + 核心确实在定位 + 文件没更新: 只重设初始位姿
                 const bool core_is_localization = (engine_.pipelineMode() == "localization");
@@ -434,7 +443,12 @@ bool Ros1SlamInterface::handleSwitchMap(
                 ROS_ERROR_STREAM("[ros1_slam] /switch_map: load FAILED: " << ctx.base);
             }
         },
-        /*timeout_ms=*/12000);
+        /*timeout_ms=*/12000, &submitted);
+    if (!submitted) {
+        res.success = false;
+        return true;
+    }
+    if (done) pending_switch_.reset();
     if (!done) {
         // 大图解析可到 25s: 超过 12s 按"已受理"返回, 装载仍在控制线程继续
         ROS_WARN_STREAM("[ros1_slam] /switch_map: still loading after 12s, "

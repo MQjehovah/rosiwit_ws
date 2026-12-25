@@ -31,6 +31,8 @@ void SessionMap::reset(const PoseStamped& robot, double now_s) {
     active_ = true;
     have_robot_ = true;
     capacity_warned_ = false;
+    confirmed_ = newest_only_ = 0;
+    publishSize();
     m_kfs.clear();
     m_frame = 0;
     vox_rep_.clear();
@@ -47,6 +49,8 @@ void SessionMap::reset(const PoseStamped& robot, double now_s) {
 
 void SessionMap::deactivate() {
     active_ = false;
+    confirmed_ = newest_only_ = 0;
+    publishSize();
     m_kfs.clear();
     m_frame = 0;
     vox_rep_.clear();
@@ -87,7 +91,12 @@ void SessionMap::restore(const Snapshot& s) {
     view_.reset();
     view_dirty_ = true;
     capacity_warned_ = false;
-    m_cached_size.store(0);
+    confirmed_ = newest_only_ = 0;
+    for (const auto& kv : vox_rep_) {
+        if (kv.second.n >= static_cast<uint32_t>(std::max(1, cfg_.min_kf_hits))) ++confirmed_;
+        else if (!m_kfs.empty() && kv.second.last_kf == m_kfs.back().seq) ++newest_only_;
+    }
+    publishSize();
 }
 
 void SessionMap::pruneKfs() {
@@ -119,7 +128,9 @@ void SessionMap::pruneKfs() {
         if ((c - ref).squaredNorm() > r2) { forgetKfVoxels(k); continue; }   // 裁掉的帧把体素计数减回去
         nk.push_back(std::move(k));
     }
+    const bool removed_newest = nk.empty() || nk.back().seq != m_kfs.back().seq;
     m_kfs.swap(nk);
+    if (removed_newest) rebuildKfHits();
     view_dirty_ = true;
 }
 
@@ -157,7 +168,7 @@ void SessionMap::update(const CloudType& scan_body, const PoseStamped& pose_worl
         EpKf k;
         k.pose = pose_world;
         k.world.reset(new CloudType());
-        k.seq = ++m_kf_seq;
+        newest_only_ = 0;
         m_kfs.push_back(std::move(k));
         // 硬上限: 半径内原地来回开时 pruneKfs (按距离) 永不删除, 必须 FIFO 丢最老。
         //   丢帧同步减回体素计数 (vox_rep_), 否则视图会留下只被丢弃帧支撑的体素。
@@ -179,31 +190,25 @@ void SessionMap::update(const CloudType& scan_body, const PoseStamped& pose_worl
         EpKf& kf = m_kfs.back();
         // 空关键帧就地填充前换新点云指针: 防止与修正前 Snapshot 共享并在原地追加.
         if (back_empty) kf.world.reset(new CloudType());
+        kf.pose = pose_world;
+        kf.seq = ++m_kf_seq;
+        kf.world->reserve(scan_body.size());
         Eigen::Vector3d acc = Eigen::Vector3d::Zero();
         size_t npts = 0;
         // 动态点剔除: 统计每个体素在多少个**关键帧**里出现过 (同一关键帧内先按体素去重,
         // 否则一帧里同一个行人几十个点就把票数堆满了)。缺失/少于阈值 => 瞬态, 不进视图。
         // 体素表增量维护: 同一关键帧内同体素只算一次 (与原 vox_rep_ 计票规则一致)。
         // 总是维护 (min_kf_hits<=1 时也维护): 视图现在直接从这张表扫描出来。
-        std::unordered_set<int64_t> seen;
-        seen.reserve(scan_body.size() * 2 + 1);
         for (const auto& p : scan_body.points) {
             if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
             const Eigen::Vector3d w =
                 pose_world.rot * Eigen::Vector3d(p.x, p.y, p.z) + pose_world.trans;
-            {
-                const int64_t vk = vkey(w.x(), w.y(), w.z(), cfg_.voxel);
-                if (seen.insert(vk).second) {
-                    VoxRep& e = vox_rep_[vk];
-                    if (e.n == 0) { e.x = static_cast<float>(w.x()); e.y = static_cast<float>(w.y()); e.z = static_cast<float>(w.z()); }
-                    if (e.n < 255) ++e.n;
-                    e.last_kf = kf.seq;
-                }
-            }
-            PointType q;
+            PointType q = p;
             q.x = static_cast<float>(w.x());
             q.y = static_cast<float>(w.y());
             q.z = static_cast<float>(w.z());
+            // 以最终存储的 float 坐标为准，避免跨体素边界后无法撤回原票。
+            recordVoxel(q, kf.seq);
             kf.world->push_back(q);
             acc += w;
             ++npts;
@@ -214,6 +219,7 @@ void SessionMap::update(const CloudType& scan_body, const PoseStamped& pose_worl
 
     // 关键帧级裁剪: 质心超出 radius×1.2 的关键帧整体丢弃
     pruneKfs();
+    publishSize();
 }
 
 std::vector<SessionMap::EpKf> SessionMap::popAllKfs(bool keep_newest, size_t keep_n) {
@@ -228,31 +234,31 @@ std::vector<SessionMap::EpKf> SessionMap::popAllKfs(bool keep_newest, size_t kee
   for (size_t i = 0; i < pop_n; ++i) out.push_back(std::move(m_kfs[i]));
   m_kfs.erase(m_kfs.begin(),
               m_kfs.begin() + static_cast<std::vector<EpKf>::difference_type>(pop_n));
-  // 2026-12-02 审计 A-4: 送出的帧也要过瞬态过滤 (与 popLeavingKfs 同一段),
-  //   否则 AnchoredIdle/SessionEnd 把 min_kf_hits 整个跳过。
-  if (cfg_.min_kf_hits > 1) filterTransientInPlace(out, cfg_.voxel, cfg_.min_kf_hits);
-  for (const auto& k : out) forgetKfVoxels(k);   // 交出去的帧不再占体素计数
-  view_.reset();
-  view_dirty_ = true;
+  settleKfs(out, m_kfs.empty());
   return out;
 }
 
-void SessionMap::filterTransientInPlace(std::vector<EpKf>& kfs, double voxel, int min_kf_hits) {
-    size_t dropped = 0;
-    for (auto& k : kfs) {
-        if (!k.world || k.world->empty()) continue;
-        CloudType::Ptr kept(new CloudType());
-        kept->reserve(k.world->size());
-        for (const auto& p : k.world->points) {
-            if (voxelTransient(vkey(p.x, p.y, p.z, voxel))) { ++dropped; continue; }
-            kept->push_back(p);
+void SessionMap::settleKfs(std::vector<EpKf>& kfs, bool removed_newest) {
+    // 整批按退出前的票数过滤，撤票必须使用原始点云 (包括被滤掉的瞬态点)。
+    std::vector<CloudType::Ptr> filtered;
+    if (cfg_.min_kf_hits > 1) {
+        filtered.reserve(kfs.size());
+        for (const auto& k : kfs) {
+            CloudType::Ptr kept(new CloudType());
+            if (k.world) {
+                kept->reserve(k.world->size());
+                for (const auto& p : k.world->points)
+                    if (!voxelTransient(vkey(p.x, p.y, p.z, cfg_.voxel))) kept->push_back(p);
+            }
+            filtered.push_back(std::move(kept));
         }
-        kept->width = static_cast<uint32_t>(kept->size());
-        kept->height = 1;
-        k.world.swap(kept);
     }
-    if (dropped)
-        std::cout << "[submap] drop " << dropped << " transient pts before merge" << std::endl;
+    if (removed_newest) rebuildKfHits();
+    else for (const auto& k : kfs) forgetKfVoxels(k);
+    for (size_t i = 0; i < filtered.size(); ++i) kfs[i].world.swap(filtered[i]);
+    view_.reset();
+    view_dirty_ = true;
+    publishSize();
 }
 
 namespace {
@@ -273,23 +279,32 @@ void transformKfCloud(SessionMap::EpKf& k, const Eigen::Matrix3d& R, const Eigen
 }
 }  // namespace
 
+void SessionMap::publishSize() {
+    const size_t n = confirmed_ + newest_only_;
+    m_cached_size.store(cfg_.max_points ? std::min(n, cfg_.max_points) : n);
+}
+
+void SessionMap::recordVoxel(const PointType& p, uint32_t seq) {
+    auto& v = vox_rep_[vkey(p.x, p.y, p.z, cfg_.voxel)];
+    // 同一关键帧连续处理，序号即可去重，无需每帧另建哈希集合。
+    if (v.n && v.last_kf == seq) return;
+    if (!v.n) { v.x = p.x; v.y = p.y; v.z = p.z; }
+    v.last_kf = seq;
+    ++v.n;
+    const auto min_hits = static_cast<uint32_t>(std::max(1, cfg_.min_kf_hits));
+    if (v.n == min_hits) ++confirmed_;
+    else if (v.n < min_hits) ++newest_only_;
+}
+
 void SessionMap::rebuildKfHits() {
     vox_rep_.clear();
-    vox_rep_.reserve(m_kfs.size() * 256 + 16);
+    confirmed_ = newest_only_ = 0;
     for (const auto& k : m_kfs) {
+        newest_only_ = 0;
         if (!k.world) continue;
-        std::unordered_set<int64_t> seen;
-        seen.reserve(k.world->size() * 2 + 1);
-        for (const auto& p : k.world->points) {
-            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
-            const int64_t vk = vkey(p.x, p.y, p.z, cfg_.voxel);
-            if (!seen.insert(vk).second) continue;
-            VoxRep& e = vox_rep_[vk];
-            if (e.n == 0) { e.x = p.x; e.y = p.y; e.z = p.z; }
-            if (e.n < 255) ++e.n;
-            e.last_kf = k.seq;
-        }
+        for (const auto& p : k.world->points) recordVoxel(p, k.seq);
     }
+    publishSize();
 }
 
 void SessionMap::forgetKfVoxels(const EpKf& kf) {
@@ -302,7 +317,11 @@ void SessionMap::forgetKfVoxels(const EpKf& kf) {
         if (!seen.insert(vk).second) continue;
         auto it = vox_rep_.find(vk);
         if (it == vox_rep_.end()) continue;
-        if (it->second.n > 0) --it->second.n;
+        if (it->second.n == static_cast<uint32_t>(std::max(1, cfg_.min_kf_hits))) {
+            --confirmed_;
+            if (it->second.n > 1 && it->second.last_kf == m_kfs.back().seq) ++newest_only_;
+        }
+        --it->second.n;
         if (it->second.n == 0) vox_rep_.erase(it);
     }
 }
@@ -377,33 +396,40 @@ std::vector<SessionMap::EpKf> SessionMap::popLeavingKfs(const Eigen::Vector3d& c
         if ((c.head<2>() - cur_xy.head<2>()).squaredNorm() > r2) out.push_back(std::move(k));
         else keep.push_back(std::move(k));
     }
+    const bool removed_newest = keep.empty() || keep.back().seq != m_kfs.back().seq;
     m_kfs.swap(keep);
-    view_dirty_ = true;
-    if (cfg_.min_kf_hits > 1) filterTransientInPlace(out, cfg_.voxel, cfg_.min_kf_hits);
-    for (const auto& k : out) forgetKfVoxels(k);   // 交出去的帧不再占体素计数 (先过滤再减)
+    settleKfs(out, removed_newest);
     std::cout << "[submap] leaving chunk: " << out.size() << " kfs merged out (remained "
               << m_kfs.size() << ")" << std::endl;
     return out;
 }
 
 CloudType::Ptr SessionMap::pointsWorld() const {
+    if (view_ && !view_dirty_) return view_;
     CloudType::Ptr out(new CloudType());
     if (!active_ || m_kfs.empty()) return out;
-    if (view_ && !view_dirty_) {
-        m_cached_size.store(view_->size());
-        return view_;
-    }
     // 视图 = 体素表的线性扫描 (一个体素一个代表点):
     //   过滤: 关键帧数 >= min_kf_hits (静态结构) 或是最新关键帧的点 (免过滤, 保证子图刚开/刚移动时视图不为空)。
     //   2026-12-02: 原来每次重建把所有关键帧的点逐个哈希去重 (每秒几十万次插入), 现在只扫一遍表。
     //   顺便修了 M6: 旧帧的瞬态点先占住体素导致最新帧同体素的点被去重掉、什么都不发。
     const bool filter_transient = (cfg_.min_kf_hits > 1);
     const uint32_t newest_seq = m_kfs.back().seq;
-    out->reserve(vox_rep_.size() + 16);
+    const size_t total = confirmed_ + newest_only_;
+    const size_t limit = sizeCached();
+    out->reserve(limit);
+    size_t sample = 0;
+    if (limit < total && !capacity_warned_) {
+        std::cout << "[submap] view cap reached (" << limit << ")" << std::endl;
+        capacity_warned_ = true;
+    }
     for (const auto& kv : vox_rep_) {
         const VoxRep& e = kv.second;
         if (e.n == 0) continue;
-        if (filter_transient && e.n < cfg_.min_kf_hits && e.last_kf != newest_seq) continue;
+        if (filter_transient && e.n < static_cast<uint32_t>(cfg_.min_kf_hits) && e.last_kf != newest_seq) continue;
+        // 等距抽取恰好 limit 个点，不分配超上限的中间点云。
+        sample += limit;
+        if (sample < total) continue;
+        sample -= total;
         PointType q;
         q.x = e.x; q.y = e.y; q.z = e.z;
         q.intensity = 0.0f;
@@ -412,20 +438,6 @@ CloudType::Ptr SessionMap::pointsWorld() const {
     out->width = static_cast<uint32_t>(out->size());
     out->height = 1;
     out->is_dense = false;
-    m_cached_size.store(out->size());
-    if (out->size() > cfg_.max_points) {
-        if (!capacity_warned_) {
-            std::cout << "[submap] view cap reached (" << cfg_.max_points
-                      << "), keep newest" << std::endl;
-            capacity_warned_ = true;
-        }
-        CloudType::Ptr keep(new CloudType());
-        const size_t total = out->size();
-        const size_t st = std::max<size_t>(1, total / cfg_.max_points);
-        for (size_t i = 0; i < total; i += st) keep->push_back(out->points[i]);
-        out = keep;
-        m_cached_size.store(out->size());
-    }
     view_ = out;
     view_dirty_ = false;
     return view_;
@@ -449,7 +461,7 @@ bool SessionMap::voxelTransient(int64_t vk) const {
     if (cfg_.min_kf_hits <= 1) return false;
     auto it = vox_rep_.find(vk);
     // 缺记录 = 没有证据/未见过 -> 按支持处理 (不误删)
-    return it != vox_rep_.end() && it->second.n < cfg_.min_kf_hits;
+    return it != vox_rep_.end() && it->second.n < static_cast<uint32_t>(cfg_.min_kf_hits);
 }
 
 

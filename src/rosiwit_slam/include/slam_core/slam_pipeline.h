@@ -223,6 +223,7 @@ public:
     ~SlamPipeline() override;
 
 private:
+    friend struct LocalizationTestAccess;
     void pushBackendTask(BackendTask task, const KeyFrame& kf = KeyFrame{});
 
     // 定位模式重处理队列: sensor callback 只入队, 独立 worker 消费.

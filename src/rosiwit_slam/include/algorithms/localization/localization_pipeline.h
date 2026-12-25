@@ -47,10 +47,10 @@ public:
     ~LocalizationPipeline() override;
 
     bool init(const std::string& config_path) override;
-    void setMap(const std::string& map_name) override;
+    bool setMap(const std::string& map_name) override;
     /// 注入线程池: 重定位建库 / 全局搜索改投池; 不注入则保持自带线程
     void setExecutor(rosiwit_common::IExecutor* ex) override { m_executor = ex; }
-    void setMapData(const MapData& data) override;
+    bool setMapData(const MapData& data) override;
     /// 先验地图快照 (定位模式下 /global_map 的数据源)
     bool getMapCloud(PointVec& out) override;
     bool getMapCloud(CloudType& out) override;
@@ -111,7 +111,8 @@ public:
     FusionDiag fusionDiag() const;
     std::string poseFusionDiagnostics() const override;
 private:
-    void setMapImpl(const std::string& map_name);
+    friend struct LocalizationTestAccess;
+    void resetMapTrackingState();
     /// @param keep_prior [out] 为 true 表示 "预测位姿本身就是证据" (ICP 无力再改善且扫描在预测
     ///        位姿上已被地图解释, 见 localization_accept.h): 本帧算被接收, 但不采纳 ICP 修正,
     ///        调用方让 out_pose 取 guess. 不需要时传 nullptr.
@@ -183,8 +184,8 @@ private:
     bool m_target_stop = false;
     bool m_target_req = false;            // 有建目标请求
     bool m_target_req_joint = false;      // 本次请求的目标是否含子图 (桥接联合)
-    bool m_target_ready = false;          // spare 已就绪, 待跟踪线程切换
-    bool m_target_building = false;
+    std::atomic<bool> m_target_ready{false};  // 在锁外只做快速检查
+    std::atomic<bool> m_target_building{false};
     PoseStamped m_target_req_center;
     uint64_t m_target_req_rev = 0;
     // 子图代: 每次子图被重锚/搬移/丢弃时 +1. 联合目标必须带上建成时的代,
@@ -224,7 +225,7 @@ private:
     //   历史: 原实现把整个快照构建同步放在跟踪线程帧尾 (一帧 ~4s -> 帧流中断 -> LOST);
     //   之后改为跟踪线程每帧推进 ~2ms —— 那是因为账本只有跟踪线程写。2026-11-27 账本写入
     //   移到地图更新线程后, 标注跟着走: 跟踪线程彻底不碰账本。
-    //   换图 (setMapImpl/setMapData, 持 m_state_mu —— 与 onLidar 互斥) 先置 m_save_abort,
+    //   换图 (setMap/setMapData, 持 m_state_mu —— 与 onLidar 互斥) 先置 m_save_abort,
     //   再 flush 地图更新线程 (手里的一片做完, 之后不再进入标注), 最后等落盘线程离开。
     //   可 join 的成员线程 (不是 detach): 析构时先停再收。
     enum class SaveStage { Idle, Downsample, Annotate, Write };
@@ -237,7 +238,10 @@ private:
     bool m_save_abort = false;        // 换图 / 析构: 放弃在途落盘 (不写盘)
     SaveStage m_save_stage = SaveStage::Idle;
     std::atomic<bool> m_save_annotating{false};   // 快路径: 地图更新线程是否要推进分片 (无任务时零开销)
-    MapModelPtr m_save_req_model;     // 请求时刻的底图指针 (定位期间内容不变)
+    bool requestWorkingMapSave(std::chrono::steady_clock::time_point now);
+    std::chrono::steady_clock::time_point m_next_save{};
+    MapVersion m_saved_version{};
+    MapVersion m_save_req_version{};
     std::string m_save_req_path;      // 请求时刻的工作图路径
     double m_save_req_vox = 0.3;
     MapModelPtr m_save_snap;          // 底图快照: Annotate 阶段归地图更新线程, Write 阶段归落盘线程
@@ -369,14 +373,12 @@ private:
     //   amcl_primary = 电梯期间 2D 主输出 (方案 B). 只有这个值才切 m_elevator_2d_primary.
     Elevator2dMode m_elevator_mode = Elevator2dMode::Amcl;
     std::atomic<bool>   m_2d_valid{false};
-    std::atomic<double> m_2d_time{-1.0};
-    std::atomic<double> m_2d_conf{0.0};
     mutable std::mutex  m_2d_mu;
     PoseStamped m_2d_pose;           // 最近一次 2D 绝对位姿 (base 系; z 忽略)
     V3D m_mount_t = V3D::Zero();     // 雷达在 base 系的安装平移 (t_base_lidar)
-    int m_handover_good = 0;         // 3D 接管连续稳定帧数 (worker)
+    std::atomic<int> m_handover_good{0};         // 3D 接管连续稳定帧数 (worker)
     /// 把 2D base 位姿换成核心的 lidar 位姿; z 用当前地图地面 + 安装高. false=无 2D.
-    bool elevator2dLidarPose(PoseStamped& out) const;
+    bool elevator2dLidarPose(double frame_time, PoseStamped& out) const;
     // 进梯瞬间的 lidar->map 姿态: 期间 roll/pitch 保持它 (不依赖标称安装角), yaw 跟 2D.
     mutable std::mutex m_elevator_mu;
     M3D m_elevator_rot = M3D::Identity();
@@ -590,6 +592,9 @@ private:
         }
         std::lock_guard<std::mutex> lk(m_session_map_mu);
         m_session_map.deactivate();
+        m_anchor_since_s = -1.0;
+        m_anchor_weak_streak = m_anchor_ok_streak = 0;
+        bumpSubmapEpoch();
         m_have_submap_anchor = false;   // 换图/重置后子图窗口锚必须重来
         m_on_submap = false;
         m_reanchor_arbiter.reset();
@@ -619,7 +624,7 @@ private:
     mutable std::mutex m_state_mu;
     mutable std::mutex m_prior_mu;
     mutable std::mutex m_snapshot_mu;
-    mutable std::mutex m_cmd_mu;
+    // 命令和全局候选统一由 m_global_mu 保护，校验与提交不可分开。
     PoseStamped m_pending_init;
     bool m_pending_init_valid = false;
     bool m_pending_init_manual = true;   // true=手动/服务 (可瞬移), false=全局重定位自动候选 (走限速)
@@ -628,6 +633,9 @@ private:
     Eigen::Matrix<double, 6, 6> m_snapshot_cov = Eigen::Matrix<double, 6, 6>::Identity();
     MatchResult m_snapshot_match;
     bool m_snapshot_valid = false;
+    bool m_snapshot_from_2d = false;
+    double m_snapshot_abs_time = -1.0;
+    bool m_snapshot_2d_fresh = false;   // 本帧是否实际采用有效的 2D 观测 (m_state_mu)
     double m_snapshot_confidence = 0.0;
     CloudType::Ptr m_map;             // 别名 = m_model->points (运行期消费者用它)
     MapModelPtr m_model;              // 权威地图: points + 下标对齐 meta (w/flags)
@@ -698,6 +706,9 @@ private:
     std::mutex m_global_mu;
     std::condition_variable m_global_cv;
     CloudType::Ptr m_global_scan;
+    // 由 m_global_mu 保护，区别同一张图上的不同定位请求。
+    uint64_t m_reloc_epoch = 0;
+    uint64_t m_global_scan_epoch = 0;
     uint64_t m_global_scan_generation = 0;
     bool m_global_scan_valid = false;
     bool m_global_request = false;
@@ -732,7 +743,8 @@ private:
     // lifelong: 用叠加层刷新全局重定位器。计数在跟踪线程 (每 refresh_frames 帧投递一个任务),
     // 刷新本身在地图更新线程 (要拿账本快照) —— m_last_overlay_size 只在地图更新线程上读写。
     int m_refresh_counter = 0;
-    size_t m_last_overlay_size = 0;
+    // 叠加层几何版本: 点数相同但内容替换/清空时也必须刷新重定位环境 (2026-12-25 问题 15)。
+    uint64_t m_last_overlay_rev = 0;
     // 地图更新线程 -> 跟踪线程: 存储底座增量 (地图存储没有内部锁, 只能跟踪线程写)
     CloudType::Ptr m_store_delta;
     std::mutex m_store_delta_mu;

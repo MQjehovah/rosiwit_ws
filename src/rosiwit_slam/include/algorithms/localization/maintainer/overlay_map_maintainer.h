@@ -163,6 +163,7 @@ public:
     void popOverlayDeltaLocked(CloudType::Ptr& out);
     CloudType::Ptr filterDeadBaseLocked(const CloudType::Ptr& cloud) const;
     void mergeChunkLocked(const PoseStamped& pose, const CloudType::Ptr& world);
+    void beginObservationLocked(const PoseStamped& pose, bool confident);
     CloudType::Ptr getOverlayLocked(const PoseStamped& pose);
 
 private:
@@ -376,9 +377,10 @@ private:
     double   m_session_start_s = -1.0;
     CloudType::Ptr m_last_world;   // 最近一次可信帧的扫描点(世界系, 按体素去重, 供 persistencyCoverage)
     std::unordered_map<int64_t, CloudType::Ptr> m_cells;  // 粗分块索引
-    /// 已删除体素(voxel key)的待回收清单: w 降到 0 的体素, 其点仍在 m_cells 里。
-    /// 立即回收要扫整格点云(千点级) x 每帧数千次删除 -> 太贵; 攒到阈值批量压缩。
-    std::unordered_set<int64_t> m_pending_remove;
+    /// 已删除点 (voxel key -> 该体素内被删的点) 的待回收清单: w 降到 0 时登记,
+    /// 由 reclaim() 从 m_cells 里精确删除。不能只记 voxel key —— 同体素在回收前
+    /// 长出新点时, 按体素删会把新点一起删掉 (2026-12-25 问题 14)。
+    std::unordered_map<int64_t, std::vector<PointType>> m_pending_remove;
     void compactCells();
     Eigen::Vector3d m_last_add = Eigen::Vector3d::Zero();
     bool m_have_last = false;

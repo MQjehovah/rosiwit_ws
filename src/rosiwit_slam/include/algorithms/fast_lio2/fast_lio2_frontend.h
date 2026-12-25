@@ -29,9 +29,9 @@ private:
     bool m_inited = false;
     bool m_first_after_mapping = false;
 
-    std::vector<IMUSample, Eigen::aligned_allocator<IMUSample>> m_imu_buffer;
+    std::deque<IMUSample, Eigen::aligned_allocator<IMUSample>> m_imu_buffer;
     // [修复] onImu 在 ROS sensor 回调线程, onLidar 在 work 线程: 两个线程同时
-    // push_back/erase 同一个 vector 会造成数据竞争 (丢样本/堆损坏/同包两次结果分叉).
+    // 读写同一队列时用 m_imu_mu 保证互斥。
     std::mutex m_imu_mu;
     std::mutex m_odom_mu;
     std::vector<PoseStamped, Eigen::aligned_allocator<PoseStamped>> m_odom_buffer;   // 轮式 odom (后端轮速因子用: 关键帧时刻插值出 wheel_pose)

@@ -40,7 +40,7 @@ public:
   struct Config {
     double radius = 25.0;        // 机器人周围保留半径 (m); 超出的关键帧整体裁剪
     double voxel = 0.15;         // 视图合并时的体素去重 (m)
-    size_t max_points = 400000;  // 视图点数上限 (超过后停止插入并告警)
+    size_t max_points = 400000;  // 视图点数上限 (0 不限)
     double kf_min_dist = 1.0;    // 关键帧最小间距 (m)
     // 2026-12-02 现场: 关键帧只由"移动"驱动 (帧数触发会让静止时每 N 帧存一整帧扫描,
     //   而裁剪只按半径 -> 5.5h 涨 6GB)。max_keyframes: 半径内原地来回开时的硬上限,
@@ -59,11 +59,8 @@ public:
   bool active() const { return active_; }
   const PoseStamped& anchor() const { return anchor_; }
   double ageS(double now_s) const { return active_ ? (now_s - created_s_) : 0.0; }
-  /// 会话点图当前点数 (体素合并后的视图)。
-  /// ★2026-11-30: 之前只读 view_, 而视图是惰性构建的 —— update() 之后若还没人调
-  ///   pointsWorld(), size() 恒返回 0 (loc_stats 的 session_map_size 一直是 0)。
-  ///   现在与 pointsWorld() 同源: 脏了就先构建, 不脏直接返回缓存。
-  size_t size() const { return pointsWorld()->size(); }
+  /// 匹配视图点数，按关键帧增减维护，桥接门控不依赖调试话题是否发云。
+  size_t size() const { return sizeCached(); }
   size_t keyframes() const { return m_kfs.size(); }
   /// 最新关键帧的注册位姿 (无关键帧时返回 false). 供段级修正把"末端可靠位姿"
   /// 换算到该关键帧时刻, 避免把关键帧之后的运动误当成漂移摊进子图.
@@ -72,10 +69,6 @@ public:
     out = m_kfs.back().pose;
     return true;
   }
-  /// 不触发重建的点数 (上次建成视图时的值)。
-  /// 2026-12-02 审计 I3: size() 会重建视图并写 view_, 不能在 m_session_map_mu 外调;
-  ///   诊断/门控用这个缓存值。
-  mutable std::atomic<size_t> m_cached_size{0};
   size_t sizeCached() const { return m_cached_size.load(); }
 
   /// 桥接注册: 一帧机体系点云 + 当时的估计位姿。
@@ -134,14 +127,17 @@ public:
   std::vector<EpKf> popAllKfs(bool keep_newest = true, size_t keep_n = 1);
 
 private:
-  void rebuildView() const;
+  void recordVoxel(const PointType& p, uint32_t seq);
+  void publishSize();
+  std::atomic<size_t> m_cached_size{0};
+  size_t confirmed_ = 0;    // 达到 min_kf_hits 的体素数
+  size_t newest_only_ = 0;  // 最新帧中尚未达到门槛的体素数
   void pruneKfs();
   /// 修正后重建体素表 (按世界体素键, 刚体变换后键全变)
   void rebuildKfHits();   // = 重建 vox_rep_
   /// 一个关键帧离开子图时, 把它贡献的体素计数减回去
   void forgetKfVoxels(const EpKf& kf);
-  /// popLeavingKfs 的瞬态过滤段 (两条结算路径共用)
-  void filterTransientInPlace(std::vector<EpKf>& kfs, double voxel, int min_kf_hits);
+  void settleKfs(std::vector<EpKf>& kfs, bool removed_newest);
   /// 该体素是否只被过少的关键帧看到 (动态瞬态)。缺记录时按"支持"处理 (不误删)。
   bool voxelTransient(int64_t vk) const;
 
@@ -152,7 +148,7 @@ private:
   //   关键帧离开/裁剪时计数减回 (表随关键帧生灭, 不再需要按距离裁表)。
   struct VoxRep {
     float x = 0.f, y = 0.f, z = 0.f;   // 代表点
-    uint8_t n = 0;                     // 含此体素的关键帧数 (cap 255)
+    uint32_t n = 0;                    // 默认窗口可容纳 400 帧，不能在 255 饱和
     uint32_t last_kf = 0;              // 最后一个含它的关键帧序号
   };
 

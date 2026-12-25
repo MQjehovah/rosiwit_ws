@@ -51,8 +51,7 @@ public:
     SyncStats syncStats() const;
 
     /// IMU 覆盖不足时是否丢弃该雷达帧.
-    /// [开关] 默认 false = 官方 FAST-LIO2 语义 (等 IMU, 不丢帧);
-    /// true = rosiwit 旧行为 (用陈旧 IMU 强行传播有风险, 由外部保护).
+    /// 关闭时保留缺口标志供前端处理；开启时由同步器丢弃缺口和覆盖不足的帧。
     void setDropOnImuGap(bool v) { m_drop_on_imu_gap = v; }
 
 protected:
@@ -64,7 +63,8 @@ protected:
 private:
     bool popSyncedPackage(SyncPackage& out);
 
-    std::vector<IMUSample, Eigen::aligned_allocator<IMUSample>> m_imu_buf;
+    std::deque<IMUSample, Eigen::aligned_allocator<IMUSample>> m_imu_buf;
+    double m_consumed_imu_time = -1.0;
     std::deque<LidarFrame> m_lidar_buf;
     mutable std::mutex     m_buf_mutex;
     bool   m_lidar_pushed = false;

@@ -13,6 +13,17 @@ constexpr const char* kMapFrame = "map";
 // /scan_f_map 的高度带已改为 footprint 系 + yaml 可配 (scan_f_map.z_min/z_max,
 // 2026-11-28); 旧的 map 系常量 kLocZMax/kMapZMax/kScanZMin 已删除。
 
+// 服务重试会刷新消息时间戳，地图参数、目标位姿或虚拟障碍变化均视为新请求。
+inline bool sameSwitchTarget(const xzrobot_ros_dependency::SwitchMap::Request& a,
+                             const xzrobot_ros_dependency::SwitchMap::Request& b) {
+    return a.map_dir == b.map_dir && a.map_name == b.map_name &&
+           a.map_resolution == b.map_resolution && a.map_origin == b.map_origin &&
+           a.map_negate == b.map_negate && a.map_occupied_thresh == b.map_occupied_thresh &&
+           a.map_free_thresh == b.map_free_thresh && a.vir_obs == b.vir_obs &&
+           a.initial_pose.header.frame_id == b.initial_pose.header.frame_id &&
+           a.initial_pose.pose == b.initial_pose.pose;
+}
+
 inline const char* modeName(SlamMode m) {
     switch (m) {
         case SlamMode::FREE:         return "FREE";

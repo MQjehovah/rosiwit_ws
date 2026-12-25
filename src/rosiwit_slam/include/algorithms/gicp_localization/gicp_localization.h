@@ -21,7 +21,7 @@ public:
     ~GicpLocalization() override = default;
 
     bool init(const std::string& config_path) override;
-    void setMap(const std::string& map_name) override;
+    bool setMap(const std::string& map_name) override;
     void setInitPose(const PoseStamped& pose) override;
     void onImu(const IMUSample& s) override;
     void onLidar(const LidarFrame& f) override;
