@@ -80,7 +80,12 @@ void Ros1SlamInterface::publishCurrPose() {
     updateModeFromCore();
 
     // 切图期间核心已 idle、旧输出快照已清空；这里再兜底，任何残留的旧图输出都不发布。
-    if (slam_mode_ == SlamMode::LOCALIZATION && map_switch_busy_.load()) return;
+    // 旧图坐标不发, 但状态消息和 TF 占位不能断流 (2026-12-25 E02: 大图装载可达 25s, 以前整个发布
+    // 循环直接 return, 20ms 心跳/状态消息全停, 上层只能靠猜)。
+    if (slam_mode_ == SlamMode::LOCALIZATION && map_switch_busy_.load()) {
+        publishMapSwitchPending();
+        return;
+    }
 
     // 核心状态变化不一定伴随新位姿（例如 seed 首帧被拒 -> LOST），
     // 因此状态变化必须独立于 pose 输出立即上报。
@@ -385,6 +390,20 @@ void Ros1SlamInterface::publishZeroPoseInfo() {
     }
     // 节流戳与 planar 状态归 slam_pub 线程写: 这里只置复位掩码
     requestPublishReset(kPubResetInfoThrottle | kPubResetPlanar);
+    slam_info_puber_.publish(
+        buildSlamInfo(/*slam_state=*/1, /*location_status=*/1, mapName(),
+                      0.0, 0.0, 0.0,
+                      static_cast<float>(realtime_grid_map_area_), 0.0f));
+}
+
+void Ros1SlamInterface::publishMapSwitchPending() {
+    // TF: 没有有效校正时只发占位 (map->odom 单位变换, 保证 TF 树完整), 不代表楼层定位有效.
+    broadcastMapOdom();
+    // 状态消息: INIT + 零位姿 (与切图开始时的 publishZeroPoseInfo 同一份), 5Hz 节流.
+    // 不在这里查询核心状态: 切图期间核心正在换对象图.
+    const ros::Time now = ros::Time::now();
+    if (!map_switch_info_pub_.isZero() && (now - map_switch_info_pub_).toSec() < 0.2) return;
+    map_switch_info_pub_ = now;
     slam_info_puber_.publish(
         buildSlamInfo(/*slam_state=*/1, /*location_status=*/1, mapName(),
                       0.0, 0.0, 0.0,
