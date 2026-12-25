@@ -105,6 +105,9 @@ struct MatchResult {
     // trans_ratio=1 表示各向同性/未计算; 越小越退化。
     Eigen::Vector3d trans_weak_dir = Eigen::Vector3d::UnitX();
     double trans_ratio = 1.0;
+    // 平移可观测性是否真的算过: 默认 false, 避免未填写时把默认 ratio=1 当成"已恢复".
+    // GICP 在成功计算平移块信息矩阵后置 true; 消费方 (走廊状态机/重锁) 必须先看它.
+    bool trans_observability_valid = false;
     // 沿弱轴的绝对不确定度 (m): sqrt(弱方向方差)。<0 = 未计算。
     // ratio 是无量纲比值, 墙很密时 λmin 也不小; 判"还知不知道自己在哪"必须看这个。
     double trans_sigma_axis = -1.0;

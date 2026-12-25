@@ -334,6 +334,9 @@ private:
     double m_landmark_last_log_s = 0.0;
     double m_last_corridor_submit_t = -1.0e9;
     double m_last_corridor_submit_travel = 0.0;
+    // 走廊段/位姿参考版本: 退出走廊、人工设位、其它重锚后, 在途重锁结果作废 (L03).
+    uint64_t m_corridor_epoch = 0;
+    uint64_t m_corridor_pose_version = 0;
     void tryApplyCorridorRelock(double now);
     void maybeSubmitCorridorRelock(const CloudType::Ptr& scan, double now);
     /// 重置走廊状态机 + relock 提交节流 (换图 / 位姿注入 / 绝对重锚时调用)。

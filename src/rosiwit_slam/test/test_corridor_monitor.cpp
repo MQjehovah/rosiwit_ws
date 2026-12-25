@@ -11,6 +11,7 @@ CorridorInput makeIn(double ratio, double x, double y = 0.0, double t = 0.0) {
     CorridorInput in;
     in.converged = true;
     in.trans_ratio = ratio;
+    in.trans_valid = true;
     in.time = t;
     in.pos = Eigen::Vector3d(x, y, 0.0);
     in.weak_dir = Eigen::Vector3d(1.0, 0.0, 0.0);
@@ -218,4 +219,89 @@ TEST(CorridorMonitor, OnAnchorKeepsCorridorState) {
     out = m.update(makeIn(0.02, 1.0, 0.0, 1.0));
     EXPECT_EQ(out.state, CorridorState::Corridor);
     EXPECT_NEAR(out.axis_travel, 0.0, 1e-12);
+}
+
+// 未测得平移可观测性 (trans_valid=false) 不能把默认 ratio=1 当成恢复.
+TEST(CorridorMonitor, UnknownTransObservabilityDoesNotExit) {
+    CorridorMonitor m;
+    m.configure(makeCfg());
+    m.reset();
+    m.update(makeIn(0.02, 0.0, 0.0, 0.0));
+    CorridorOutput out;
+    for (int i = 1; i <= 5; ++i) out = m.update(makeIn(0.02, 0.2 * i, 0.0, 0.1 * i));
+    ASSERT_EQ(out.state, CorridorState::Corridor);
+
+    for (int i = 0; i < 20; ++i) {
+        auto in = makeIn(1.0, 1.0, 0.0, 1.0 + 0.1 * i);
+        in.trans_valid = false;
+        out = m.update(in);
+    }
+    EXPECT_EQ(out.state, CorridorState::Corridor);
+    EXPECT_EQ(out.degenerate_frames, 0);
+}
+
+TEST(CorridorMonitor, ValidIsotropicFramesExit) {
+    CorridorMonitor m;
+    m.configure(makeCfg());
+    m.reset();
+    m.update(makeIn(0.02, 0.0, 0.0, 0.0));
+    CorridorOutput out;
+    for (int i = 1; i <= 5; ++i) out = m.update(makeIn(0.02, 0.2 * i, 0.0, 0.1 * i));
+    ASSERT_EQ(out.state, CorridorState::Corridor);
+    for (int i = 0; i < 3; ++i)
+        out = m.update(makeIn(0.50, 1.0 + 0.1 * i, 0.0, 1.0 + 0.1 * i));
+    EXPECT_EQ(out.state, CorridorState::Normal);
+    EXPECT_TRUE(out.exited);
+}
+
+TEST(CorridorMonitor, NormalRecoveryClearsPreviousTravel) {
+    CorridorMonitor m;
+    m.configure(makeCfg());
+    m.reset();
+    m.update(makeIn(0.02, 0.0, 0.0, 0.0));
+    CorridorOutput out;
+    for (int i = 1; i <= 5; ++i) out = m.update(makeIn(0.02, 0.2 * i, 0.0, 0.1 * i));
+    ASSERT_EQ(out.state, CorridorState::Corridor);
+    for (int i = 0; i < 3; ++i)
+        out = m.update(makeIn(0.50, 1.0 + 0.1 * i, 0.0, 1.0 + 0.1 * i));
+    ASSERT_EQ(out.state, CorridorState::Normal);
+    EXPECT_NEAR(out.axis_travel, 0.0, 1e-12);
+    for (int i = 0; i < 11; ++i)
+        out = m.update(makeIn(0.02, 1.3, 0.0, 2.0 + 0.1 * i));
+    EXPECT_EQ(out.state, CorridorState::Suspect);
+    EXPECT_LT(out.axis_travel, 0.2) << "旧段 1m 里程不能跨正常路段保留";
+}
+
+TEST(CorridorMonitor, UnconvergedBreaksRecoveryStreak) {
+    auto c = makeCfg();
+    c.exit_frames = 10;   // 确保坏帧前还没退出
+    CorridorMonitor m;
+    m.configure(c);
+    m.reset();
+    m.update(makeIn(0.02, 0.0, 0.0, 0.0));
+    CorridorOutput out;
+    for (int i = 1; i <= 5; ++i) out = m.update(makeIn(0.02, 0.2 * i, 0.0, 0.1 * i));
+    ASSERT_EQ(out.state, CorridorState::Corridor);
+    for (int i = 0; i < 9; ++i)
+        out = m.update(makeIn(0.50, 1.0 + 0.1 * i, 0.0, 1.0 + 0.1 * i));
+    ASSERT_EQ(out.state, CorridorState::Corridor);
+    auto bad = makeIn(0.50, 2.0, 0.0, 2.0);
+    bad.converged = false;
+    out = m.update(bad);
+    out = m.update(makeIn(0.50, 2.1, 0.0, 2.1));
+    EXPECT_EQ(out.state, CorridorState::Corridor) << "未收敛帧应打断恢复计数";
+}
+
+TEST(CorridorMonitor, SuspectNeedsCurrentDegenerateFrameToEnter) {
+    auto c = makeCfg();
+    c.enter_travel_m = 10.0;
+    CorridorMonitor m;
+    m.configure(c);
+    m.reset();
+    m.update(makeIn(0.02, 0.0, 0.0, 0.0));
+    CorridorOutput out;
+    for (int i = 1; i <= 5; ++i) out = m.update(makeIn(0.02, 0.2 * i, 0.0, 0.1 * i));
+    ASSERT_EQ(out.state, CorridorState::Suspect);
+    out = m.update(makeIn(0.50, 1.0, 0.0, 1.0));
+    EXPECT_EQ(out.state, CorridorState::Suspect);
 }

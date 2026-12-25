@@ -47,6 +47,13 @@ inline double corridorLocalProjection(double px, double py,
     return (px - origin_x) * ax + (py - origin_y) * ay;
 }
 
+/// belief 后验均值与当前预测位姿的纵向残差 (统一局部投影, M01).
+inline double corridorBeliefInjectionOffset(double mean, double px, double py,
+                                             double origin_x, double origin_y,
+                                             double ax, double ay) {
+    return mean - corridorLocalProjection(px, py, origin_x, origin_y, ax, ay);
+}
+
 struct CorridorLongitudinalBeliefConfig {
     double range_m = 6.0;              // 相对预测中心的纵向网格半幅 (m)
     double step_m = 0.1;               // 网格分辨率 (m)
@@ -68,6 +75,28 @@ struct CorridorLongitudinalBeliefConfig {
     double consistency_m = 0.8;        // 3D 纵向观测与后验一致性窗口 (m)
     int    release_frames = 10;        // 连续可观且一致的 3D 帧数 -> 退出 belief 保持
 };
+
+/// 大纵向修正的证据门: 两份残差都必须有效, 且候选残差显著优于先验.
+inline bool corridorBeliefResidualEvidenceOk(double corr, double r_guess, double r_res,
+                                              const CorridorLongitudinalBeliefConfig& cfg) {
+    if (cfg.discrim_trans_m <= 0.0 || corr <= cfg.discrim_trans_m) return true;
+    if (!std::isfinite(r_guess) || r_guess <= 1e-12) return false;
+    if (!std::isfinite(r_res) || r_res < 0.0) return false;
+    return r_res < r_guess * cfg.discrim_residual_ratio;
+}
+
+inline bool corridorBeliefAxisVarianceValid(double var_axis) {
+    return std::isfinite(var_axis) && var_axis >= 0.0;
+}
+
+/// 纵向保护释放资格: 3D 帧必须被接受、收敛、与后验一致且后验单峰可信,
+/// 监控器已回 Normal, 并连续满足 release_frames.
+inline bool corridorBeliefReleaseReady(bool accepted, bool converged, bool consistent,
+                                       bool confident, bool monitor_normal,
+                                       int streak, int release_frames) {
+    return accepted && converged && consistent && confident && monitor_normal &&
+           streak >= std::max(1, release_frames);
+}
 
 class CorridorLongitudinalBelief {
 public:

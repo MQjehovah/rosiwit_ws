@@ -20,8 +20,48 @@ inline double normAngle(double a) {
 }
 
 inline int64_t cellKey(int32_t ix, int32_t iy) {
-    return (static_cast<int64_t>(ix) << 32) | static_cast<uint32_t>(iy);
+    return corridorRelockCellKey(ix, iy);
 }
+
+}  // namespace
+
+CorridorRelockGeometry decomposeCorridorRelock(const PoseStamped& guess,
+                                               const PoseStamped& refined,
+                                               const Eigen::Vector3d& weak_dir) {
+    CorridorRelockGeometry g;
+    Eigen::Vector3d weak = weak_dir;
+    if (!weak.allFinite() || weak.head<2>().norm() < 1e-6) weak = Eigen::Vector3d::UnitX();
+    weak.normalize();
+    const Eigen::Vector3d dp = refined.trans - guess.trans;
+    g.along = dp.dot(weak);
+    const Eigen::Vector3d perp = dp - g.along * weak;
+    g.lateral = perp.head<2>().norm();
+    g.vertical = std::fabs(dp.z());
+    const Eigen::Matrix3d R = refined.rot * guess.rot.transpose();
+    g.yaw_deg = std::atan2(R(1, 0), R(0, 0)) * 180.0 / M_PI;
+    const Eigen::Matrix3d Rz =
+        Eigen::AngleAxisd(g.yaw_deg * M_PI / 180.0, Eigen::Vector3d::UnitZ())
+            .toRotationMatrix();
+    const double c = std::max(-1.0, std::min(1.0, ((Rz.transpose() * R).trace() - 1.0) * 0.5));
+    g.tilt_deg = std::acos(c) * 180.0 / M_PI;
+    g.valid = std::isfinite(g.along) && std::isfinite(g.lateral) &&
+              std::isfinite(g.vertical) && std::isfinite(g.yaw_deg) &&
+              std::isfinite(g.tilt_deg);
+    return g;
+}
+
+bool corridorRelockGeometryOk(const CorridorRelockGeometry& g,
+                              const CorridorRelockConfig& cfg) {
+    if (!g.valid) return false;
+    if (std::fabs(g.along) > cfg.radius_m + 0.5) return false;
+    if (std::fabs(g.yaw_deg) > cfg.max_yaw_deg) return false;
+    if (g.lateral > cfg.max_lateral_m) return false;
+    if (g.vertical > cfg.max_vertical_m) return false;
+    if (g.tilt_deg > cfg.max_tilt_deg) return false;
+    return true;
+}
+
+namespace {
 
 /// 猜测位姿附近的工作图 2D 占据栅格 (高度带内, 每格至少一个点)。
 class OccupancyGrid {
@@ -110,6 +150,12 @@ bool CorridorRelockWorker::take(CorridorRelockResult& out) {
     return true;
 }
 
+void CorridorRelockWorker::cancel() {
+    std::lock_guard<std::mutex> lk(m_mu);
+    m_have_pending = false;
+    m_have_result = false;
+}
+
 bool CorridorRelockWorker::busy() const {
     std::lock_guard<std::mutex> lk(m_mu);
     return m_have_pending || m_processing;
@@ -142,6 +188,9 @@ CorridorRelockResult CorridorRelockWorker::process(const CorridorRelockJob& job)
     out.fitness_now = job.fitness_now;
     out.stamp = job.stamp;
     out.generation = job.generation;
+    out.corridor_epoch = job.corridor_epoch;
+    out.pose_version = job.pose_version;
+    out.weak_dir = job.weak_dir;
     if (!m_matcher || !job.scan || job.scan->empty() || !job.target || job.target->empty()) {
         return out;
     }
@@ -223,8 +272,14 @@ CorridorRelockResult CorridorRelockWorker::process(const CorridorRelockJob& job)
     out.fitness_refined = best.fitness;
     out.R_corr = best.pose.rot * job.guess.rot.transpose();
     out.t_corr = best.pose.trans - out.R_corr * job.guess.trans;
-    out.offset_along = (best.pose.trans - job.guess.trans).dot(weak3);
-    out.yaw_deg = normAngle(std::atan2(out.R_corr(1, 0), out.R_corr(0, 0))) * 180.0 / M_PI;
+    const CorridorRelockGeometry geom =
+        decomposeCorridorRelock(job.guess, best.pose, weak3);
+    out.offset_along = geom.along;
+    out.offset_lateral = geom.lateral;
+    out.offset_vertical = geom.vertical;
+    out.tilt_deg = geom.tilt_deg;
+    out.yaw_deg = geom.yaw_deg;
+    out.weak_dir = weak3;
     return out;
 }
 

@@ -3567,10 +3567,11 @@ void LocalizationPipeline::tryApplyCorridorRelock(double now) {
     if (!m_initialized.load() || m_status.load() != LOCALIZED) return;
     CorridorRelockResult r;
     if (!m_corridor_worker->take(r)) return;
-    if (r.generation != m_global_generation.load()) return;   // 旧图的重锁结果
-    if (!r.ok || !r.peak_ok) return;   // 平坦/双峰: 不猜
-    const double age = now - r.stamp;
-    if (!(age >= 0.0) || age > m_corridor_relock_cfg.max_age_s) return;
+    if (!corridorRelockResultCurrent(r, m_corridor_epoch, m_corridor_pose_version,
+                                     m_global_generation.load(), now,
+                                     m_corridor_relock_cfg.max_age_s)) {
+        return;   // 旧图/旧走廊段/旧位姿参考/超时: 不改位姿
+    }
     const double bar =
         std::max(m_global_cfg.relocation_fitness, r.fitness_now + m_corridor_relock_cfg.gain);
     if (r.fitness_refined < bar) {
@@ -3579,20 +3580,34 @@ void LocalizationPipeline::tryApplyCorridorRelock(double now) {
                       " < bar=" + std::to_string(bar));
         return;
     }
-    // 合理性: 只接受"沿轴小修正", 不接受大跳/大转角 (那是重定位的活)。
-    if (std::fabs(r.offset_along) > m_corridor_relock_cfg.radius_m + 0.5 ||
-        std::fabs(r.yaw_deg) > 10.0 ||
-        r.t_corr.norm() > m_corridor_relock_cfg.radius_m + 1.0) {
+    // 合理性: 用机器人自身位移分解 (纵向/横向/高度/倾斜), 不用含地图原点杠杆臂的 t_corr.
+    CorridorRelockGeometry g;
+    g.valid = true;
+    g.along = r.offset_along;
+    g.lateral = r.offset_lateral;
+    g.vertical = r.offset_vertical;
+    g.yaw_deg = r.yaw_deg;
+    g.tilt_deg = r.tilt_deg;
+    if (!corridorRelockGeometryOk(g, m_corridor_relock_cfg)) {
         diag::log('I', "LocPipeline",
-                  "corridor relock rejected: offset=" + std::to_string(r.offset_along) +
-                      " yaw=" + std::to_string(r.yaw_deg));
+                  "corridor relock rejected: along=" + std::to_string(g.along) +
+                      " lat=" + std::to_string(g.lateral) +
+                      " vert=" + std::to_string(g.vertical) +
+                      " yaw=" + std::to_string(g.yaw_deg) +
+                      " tilt=" + std::to_string(g.tilt_deg));
         return;
     }
-    // 修正量作用到**当前位姿** (结果提交后车还在动, 不能用它覆盖绝对位姿)。
+    // 只应用纵向平移 + 绕当前车体位置的 yaw: 整体平移地图后采纳结论不变 (L01).
     PoseStamped np;
     np.time = now;
-    np.trans = r.R_corr * m_pose.trans + r.t_corr;
-    np.rot = Eigen::Quaterniond(r.R_corr * m_pose.rot).normalized().toRotationMatrix();
+    Eigen::Vector3d weak = r.weak_dir;
+    if (!weak.allFinite() || weak.head<2>().norm() < 1e-6) weak = Eigen::Vector3d::UnitX();
+    weak.normalize();
+    np.trans = m_pose.trans + weak * r.offset_along;
+    const Eigen::Matrix3d Rz =
+        Eigen::AngleAxisd(r.yaw_deg * M_PI / 180.0, Eigen::Vector3d::UnitZ())
+            .toRotationMatrix();
+    np.rot = Rz * m_pose.rot;
     adoptPoseRelock(np, "corridor-relock");
     // 重锁算一次锚, 但机器大概率仍在走廊里: 保留 Corridor 状态, 只清累计量。
     // 若像绝对重锚那样整体 reset 成 Normal, 随后 ~10 帧 + 2m 的退化段会重新
@@ -3601,7 +3616,7 @@ void LocalizationPipeline::tryApplyCorridorRelock(double now) {
     m_last_corridor_submit_t = now;
     m_last_corridor_submit_travel = 0.0;
     diag::log('I', "LocPipeline",
-              "corridor relock applied: offset=" + std::to_string(r.offset_along) +
+              "corridor relock applied: along=" + std::to_string(r.offset_along) +
                   " yaw=" + std::to_string(r.yaw_deg) +
                   " fit=" + std::to_string(r.fitness_refined));
 }
@@ -3623,7 +3638,9 @@ bool LocalizationPipeline::corridorBaseOnlyActive() const {
 }
 
 void LocalizationPipeline::resetCorridorState() {
-    if (m_corridor_worker) { CorridorRelockResult stale; m_corridor_worker->take(stale); }   // 换图/绝对重锚: 清掉未消费的重锁结果
+    if (m_corridor_worker) m_corridor_worker->cancel();   // 换图/绝对重锚: 在途旧结果作废
+    ++m_corridor_epoch;
+    ++m_corridor_pose_version;
     m_corridor.reset();
     m_corridor_out = CorridorOutput{};
     m_unhealthy_corridor_coast = false;
@@ -3697,9 +3714,13 @@ void LocalizationPipeline::updateCorridorBeliefAfterMatch(const MatchResult& res
                                                            const PoseStamped& guess,
                                                            const CloudType::Ptr& scan,
                                                            bool accepted, double now) {
-    (void)accepted;
     if (m_corridor_estimator_mode != CorridorLongitudinalMode::MultiHypothesis) return;
-    if (!m_corridor_belief.active() || !res.converged) return;
+    // 3D 主路径拒绝/未收敛/未测得可观测性的解不能推动后验或解除纵向保护 (M03/L04).
+    if (!m_corridor_belief.active()) return;
+    if (!accepted || !res.converged || !res.trans_observability_valid) {
+        m_corridor_belief_release_streak = 0;
+        return;
+    }
     // 走廊坐标系在本次走廊 episode 内固定 (轴 + 局部原点): Hessian 弱方向逐帧抖动
     // 只反映局部配准噪声, 不是走廊几何变化。坐标用局部投影 (p-origin)·axis,
     // 与地图绝对坐标无关; 新走廊/新分支在 belief release 后重新激活新的局部坐标系。
@@ -3723,12 +3744,11 @@ void LocalizationPipeline::updateCorridorBeliefAfterMatch(const MatchResult& res
     bool discriminating = true;
     const double corr = std::fabs(s3 - s_guess);
     if (m_corridor_belief_cfg.discrim_trans_m > 0.0 &&
-        corr > m_corridor_belief_cfg.discrim_trans_m && m_matcher && scan && !scan->empty()) {
-        const double r_guess = m_matcher->evaluateResidual(scan, guess);
-        if (r_guess > 1e-12 &&
-            res.residual > r_guess * m_corridor_belief_cfg.discrim_residual_ratio) {
-            discriminating = false;
-        }
+        corr > m_corridor_belief_cfg.discrim_trans_m) {
+        const double r_guess = (m_matcher && scan && !scan->empty())
+                                   ? m_matcher->evaluateResidual(scan, guess) : -1.0;
+        discriminating = corridorBeliefResidualEvidenceOk(corr, r_guess, res.residual,
+                                                           m_corridor_belief_cfg);
     }
     if (!discriminating) {
         m_corridor_belief_release_streak = 0;
@@ -3744,13 +3764,19 @@ void LocalizationPipeline::updateCorridorBeliefAfterMatch(const MatchResult& res
     Eigen::Matrix2d C2;
     C2 << res.cov(3, 3), res.cov(3, 4), res.cov(4, 3), res.cov(4, 4);
     double var_axis = ax * ax * C2(0, 0) + 2.0 * ax * ay * C2(0, 1) + ay * ay * C2(1, 1);
-    if (!std::isfinite(var_axis) || var_axis < 0.0) var_axis = 0.0;
+    if (!corridorBeliefAxisVarianceValid(var_axis)) {
+        // 轴向方差非法: 跳过本次观测并断开释放计数 (M02).
+        m_corridor_belief_release_streak = 0;
+        return;
+    }
     const double sigma_3d = std::max(m_corridor_belief_cfg.min_meas_sigma_m,
                                      std::sqrt(var_axis));
+    const double prior_mean = m_corridor_belief.mean();
     m_corridor_belief.updateGaussian(s3, sigma_3d);
     const double post_mean = m_corridor_belief.mean();
+    // 一致性用更新前的预测均值判断, 不能让本次观测先把后验拉过去再自证一致 (M03).
     const bool consistent =
-        std::fabs(s3 - post_mean) <= m_corridor_belief_cfg.consistency_m;
+        std::fabs(s3 - prior_mean) <= m_corridor_belief_cfg.consistency_m;
     if (consistent && m_corridor_belief.confident()) {
         ++m_corridor_belief_release_streak;
     } else {
@@ -3766,9 +3792,11 @@ void LocalizationPipeline::updateCorridorBeliefAfterMatch(const MatchResult& res
                       " conf=" + std::to_string(m_corridor_belief.confident() ? 1 : 0) +
                       " release=" + std::to_string(m_corridor_belief_release_streak));
     }
-    if (m_corridor_belief_release_streak >=
-            std::max(1, m_corridor_belief_cfg.release_frames) &&
-        m_corridor_out.state == CorridorState::Normal) {
+    if (corridorBeliefReleaseReady(accepted, res.converged, consistent,
+                                   m_corridor_belief.confident(),
+                                   m_corridor_out.state == CorridorState::Normal,
+                                   m_corridor_belief_release_streak,
+                                   m_corridor_belief_cfg.release_frames)) {
         diag::log('I', "LocPipeline",
                   "corridor belief release (3D observable & consistent)");
         resetCorridorBelief();
@@ -3800,6 +3828,7 @@ void LocalizationPipeline::resetIntensityLandmarks() {
 
 void LocalizationPipeline::adoptPoseRelock(const PoseStamped& pose, const char* tag) {
     // 重锚公共路径 (走廊沿轴重锁 / 大绝对修正): 位姿与它依赖的所有状态一起换掉。
+    ++m_corridor_pose_version;   // 旧重锁任务的结果不能再作用于新位姿参考
     m_out_lim_bypass = true;
     m_match_consensus.reset();
     // 重锚改变了位姿参考; 旧的自学习 landmark 是基于旧位姿投出来的, 继续用会把错位
@@ -3860,11 +3889,14 @@ void LocalizationPipeline::maybeSubmitCorridorRelock(const CloudType::Ptr& scan,
     // 旧的 joint 目标 —— 不挡的话第一次重锁会拿"自己刚写过的子图"打分 (自证)。
     if (!m_has_cached_target || m_cached_target_joint) return;
     if (!m_cached_target || m_cached_target->empty()) return;
+    // 未测得平移可观测性时不能用占位弱轴发起重锁 (L04).
+    if (!m_last_match.trans_observability_valid) return;
+    if (m_last_match.trans_weak_dir.head<2>().norm() < 0.2) return;
     if (m_corridor_worker->busy()) return;
-    if (now - m_last_corridor_submit_t < m_corridor_relock_cfg.period_s) return;
-    if (m_last_corridor_submit_t > 0.0 &&
-        m_corridor_out.axis_travel - m_last_corridor_submit_travel <
-            m_corridor_relock_cfg.min_travel_m) {
+    if (!corridorRelockSubmitDue(now, m_corridor_out.axis_travel,
+                                 m_last_corridor_submit_t,
+                                 m_last_corridor_submit_travel,
+                                 m_corridor_relock_cfg)) {
         return;
     }
     CorridorRelockJob job;
@@ -3876,6 +3908,8 @@ void LocalizationPipeline::maybeSubmitCorridorRelock(const CloudType::Ptr& scan,
     job.fitness_now = m_last_match.fitness;
     job.stamp = now;
     job.generation = m_global_generation.load();   // 换图后旧结果作废 (2026-12-02 C-M2)
+    job.corridor_epoch = m_corridor_epoch;
+    job.pose_version = m_corridor_pose_version;
     if (m_corridor_worker->submit(std::move(job))) {
         m_last_corridor_submit_t = now;
         m_last_corridor_submit_travel = m_corridor_out.axis_travel;
@@ -5608,8 +5642,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                             weak_along = wres.along;
                             weak_sigma = wres.sigma;
                             weak_max_step = wres.max_step;
-                            weak_wx = wx;
-                            weak_wy = wy;
+                            weak_wx = wres.axis_x;
+                            weak_wy = wres.axis_y;
                             if (out_pose.time - m_weak_abs_log_s >= 1.0) {
                                 m_weak_abs_log_s = out_pose.time;
                                 diag::log('I', "LocPipeline",
@@ -5628,7 +5662,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 }   // end legacy weak-axis path
             }
             if (apply_abs) {
-                m_abs_strong = abs_strong;
+                // 只有完整观测的强锚才豁免整帧判丢; 弱轴注入只约束纵向.
+                m_abs_strong = absoluteStrongAnchorApplies(abs_strong, abs_gate);
                 if (weak_only) {
                     // 弱轴纵向观测: 走 ESKF 标量轴观测 (协方差更新 + 单拍 max_step 限幅).
                     if (m_fusion && m_fusion->name() != "direct") {
@@ -6319,7 +6354,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                     const double ay = m_corridor_belief.axisY();
                     const PoseStamped fp = m_fusion->predict(out_pose.time);
                     if (fp.trans.allFinite()) {
-                        const double est_s = fp.trans.x() * ax + fp.trans.y() * ay;
+                        const double est_s = corridorLocalProjection(
+                            fp.trans.x(), fp.trans.y(),
+                            m_corridor_belief_origin_x, m_corridor_belief_origin_y, ax, ay);
                         const double off = m_corridor_belief.mean() - est_s;
                         const double sig = std::max(m_corridor_belief_cfg.min_meas_sigma_m,
                                                     m_corridor_belief.sigma());
@@ -6399,7 +6436,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             m_corridor_belief.confident()) {
             const double ax = m_corridor_belief.axisX();
             const double ay = m_corridor_belief.axisY();
-            const double est_s = out_pose.trans.x() * ax + out_pose.trans.y() * ay;
+            const double est_s = corridorLocalProjection(
+                out_pose.trans.x(), out_pose.trans.y(),
+                m_corridor_belief_origin_x, m_corridor_belief_origin_y, ax, ay);
             double step = m_corridor_belief.mean() - est_s;
             if (m_corridor_belief_cfg.max_step_m > 0.0) {
                 step = std::max(-m_corridor_belief_cfg.max_step_m,
@@ -6457,7 +6496,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         const double ax = m_corridor_belief.axisX();
         const double ay = m_corridor_belief.axisY();
         if (!m_fusion || m_fusion->name() == "direct") {
-            const double est_s = out_pose.trans.x() * ax + out_pose.trans.y() * ay;
+            const double est_s = corridorLocalProjection(
+                out_pose.trans.x(), out_pose.trans.y(),
+                m_corridor_belief_origin_x, m_corridor_belief_origin_y, ax, ay);
             double step = m_corridor_belief.mean() - est_s;
             if (m_corridor_belief_cfg.max_step_m > 0.0) {
                 step = std::max(-m_corridor_belief_cfg.max_step_m,
@@ -6474,7 +6515,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 std::lock_guard<std::mutex> fk(m_fusion_mu);
                 const PoseStamped fp = m_fusion->predict(out_pose.time);
                 if (fp.trans.allFinite()) {
-                    const double est_s = fp.trans.x() * ax + fp.trans.y() * ay;
+                    const double est_s = corridorLocalProjection(
+                        fp.trans.x(), fp.trans.y(),
+                        m_corridor_belief_origin_x, m_corridor_belief_origin_y, ax, ay);
                     const double off = m_corridor_belief.mean() - est_s;
                     const double sig = std::max(m_corridor_belief_cfg.min_meas_sigma_m,
                                                 m_corridor_belief.sigma());
@@ -6560,6 +6603,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         CorridorInput ci;
         ci.converged = res.converged;
         ci.trans_ratio = res.trans_ratio;
+        ci.trans_valid = res.trans_observability_valid;
         ci.weak_dir = res.trans_weak_dir;
         ci.time = f.end_time;
         ci.pos = out_pose.trans;
@@ -6569,6 +6613,14 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         ci.abs_anchor = false;
         m_corridor_out = m_corridor.update(ci);
         if (m_corridor_out.entered || m_corridor_out.exited) {
+            // 新走廊段 / 离开走廊: 旧段在途重锁结果作废 (L03).
+            ++m_corridor_epoch;
+            if (m_corridor_worker) m_corridor_worker->cancel();
+            if (m_corridor_out.exited) {
+                // 普通退出后进入下一段: 提交时间/里程重新计, 不能被上一段的 28m 阻塞 (L02).
+                m_last_corridor_submit_t = -1.0e9;
+                m_last_corridor_submit_travel = 0.0;
+            }
             // multi_hypothesis: belief 保持期间 base_only 目标模式不变 (走廊退出但纵向
             // 仍由 belief 管理), 不强制重建目标, 避免换目标引起 3D 匹配局部峰漂移.
             const bool keep_target =
@@ -6577,6 +6629,10 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 m_corridor_belief.active();
             if (!keep_target) m_has_cached_target = false;   // 目标模式变了: 下一帧按新模式重建
             m_weak_abs_filter.reset();
+        }
+        // 单帧跳变/锚把 axis_travel 清零时, 旧提交里程基准也必须清 (L02).
+        if (m_corridor_out.axis_travel < m_last_corridor_submit_travel) {
+            m_last_corridor_submit_travel = 0.0;
         }
         // multi_hypothesis: 走廊模式退出不复位 belief —— 纵向后验继续持有, 直到 3D
         // 纵向观测既可观又通过证据门并与后验一致时由 updateCorridorBeliefAfterMatch 释放.

@@ -248,6 +248,44 @@ TEST(RobustAbsCov, CovarianceGrowsWithInnovationInsteadOfHardGate) {
     EXPECT_NEAR(robustAbsCovScale(10.0, 0.0), 1.0, 1e-12);
 }
 
+TEST(WeakAxisLongitudinal, AxisSignFlipDoesNotRestartConfirmation) {
+    WeakAxisLongitudinalFilter f;
+    WeakAxisLongitudinalConfig cfg;
+    cfg.confirm_frames = 2;
+    cfg.consistency_m = 0.5;
+    // 世界系残差固定 +0.4m; 第二帧弱轴特征向量反号.
+    auto r1 = f.update(0.0, 0.4, 0.0, 0.0, 0.0, 1.0, 0.0, 0.04, cfg);
+    EXPECT_FALSE(r1.update);
+    EXPECT_EQ(1, r1.streak);
+    auto r2 = f.update(1.0, 0.4, 0.0, 0.0, 0.0, -1.0, 0.0, 0.04, cfg);
+    EXPECT_TRUE(r2.update) << "反号弱轴不应清空确认历史";
+    EXPECT_NEAR(r2.along, 0.4, 1e-9);
+    EXPECT_NEAR(r2.axis_x, 1.0, 1e-9) << "注入必须使用对齐后的轴";
+}
+
+TEST(WeakAxisLongitudinal, DuplicateTimestampDoesNotCountTwice) {
+    WeakAxisLongitudinalFilter f;
+    WeakAxisLongitudinalConfig cfg;
+    cfg.confirm_frames = 2;
+    cfg.consistency_m = 0.5;
+    auto r1 = f.update(1.0, 0.4, 0.0, 0.0, 0.0, 1.0, 0.0, 0.04, cfg);
+    EXPECT_FALSE(r1.update);
+    auto dup = f.update(1.0, 0.4, 0.0, 0.0, 0.0, 1.0, 0.0, 0.04, cfg);
+    EXPECT_FALSE(dup.update);
+    EXPECT_TRUE(dup.duplicate_or_stale);
+    // 下一条真实新观测应能确认 (streak 从 1 到 2).
+    auto r2 = f.update(2.0, 0.4, 0.0, 0.0, 0.0, 1.0, 0.0, 0.04, cfg);
+    EXPECT_TRUE(r2.update);
+    EXPECT_EQ(2, r2.streak);
+}
+
+TEST(AbsoluteStrongAnchor, WeakAxisOnlyDoesNotCountAsStrongAnchor) {
+    EXPECT_FALSE(absoluteStrongAnchorApplies(false, AbsoluteGateMode::kWeakAxisOnly));
+    EXPECT_FALSE(absoluteStrongAnchorApplies(true, AbsoluteGateMode::kWeakAxisOnly));
+    EXPECT_TRUE(absoluteStrongAnchorApplies(true, AbsoluteGateMode::kFull));
+    EXPECT_FALSE(absoluteStrongAnchorApplies(false, AbsoluteGateMode::kFull));
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
