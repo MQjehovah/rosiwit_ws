@@ -146,6 +146,20 @@ TEST(TimedOdomHistory, TooOldStampFails) {
     EXPECT_FALSE(h.at(9.9, kGap, kFuture, x, y, yaw));
 }
 
+// 插值不到时的回退 (ROS 层): 里程计延迟大/断档/时间戳来自未来时, 用最新样本继续推进滤波器,
+// 而不是让 2D 定位静默失去运动模型. 空队列返回 false.
+TEST(TimedOdomHistory, LatestReturnsNewestSample) {
+    TimedOdomHistory h;
+    double x = 0.0, y = 0.0, yaw = 0.0;
+    EXPECT_FALSE(h.latest(x, y, yaw));
+    h.push(1.0, 0.40, 0.0, 0.0);
+    h.push(1.1, 0.44, 0.0, 0.1);
+    ASSERT_TRUE(h.latest(x, y, yaw));
+    EXPECT_NEAR(x, 0.44, 1e-12);
+    EXPECT_DOUBLE_EQ(y, 0.0);
+    EXPECT_DOUBLE_EQ(yaw, 0.1);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

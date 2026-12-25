@@ -355,6 +355,34 @@ TEST(AbsBigCorrection, ConsistentMotionPassesMotionGate) {
     EXPECT_EQ(2, tr.streak());
 }
 
+// 真实故障形态 (评审 I-4): 10 Hz 观测, 车以 1 m/s 走, 2D 源卡在原地. 容差必须按观测间隔归一
+// (motion_slack_m 是走廊 1 Hz 场景标定的"每秒"容差): 旧的固定 0.35m 在相隔 0.1s 的两份观测之间
+// 形同虚设 —— 车要在一帧里挪 0.35m 以上才会被拒.
+TEST(AbsBigCorrection, FrozenSourceAtOneMeterPerSecondIsRejected) {
+    AbsBigCorrectionTracker tr;
+    WeakAxisLongitudinalConfig cfg;
+    AbsBigCorrectionInput a;
+    a.valid = a.strong = true;
+    a.t = 0.0; a.x = 4.0; a.y = 3.0; a.est_x = 3.0; a.est_y = 3.0;
+    EXPECT_FALSE(tr.update(a, cfg));
+    a.t = 0.1; a.est_x = 3.1;   // 估计走了 0.1m (1 m/s), 观测没动
+    EXPECT_FALSE(tr.update(a, cfg)) << "冻结的 2D 源在 1 m/s 下必须被运动门拦住";
+    EXPECT_EQ(1, tr.streak());
+}
+
+// 正常同步: 观测与估计一起走 0.035m/帧 (0.35 m/s 进梯), 两份即确认.
+TEST(AbsBigCorrection, ConsistentMotionAtElevatorSpeedIsConfirmed) {
+    AbsBigCorrectionTracker tr;
+    WeakAxisLongitudinalConfig cfg;
+    AbsBigCorrectionInput a;
+    a.valid = a.strong = true;
+    a.t = 0.0; a.x = 4.0; a.y = 3.0; a.est_x = 3.0; a.est_y = 3.0;
+    EXPECT_FALSE(tr.update(a, cfg));
+    a.t = 0.1; a.x = 4.035; a.est_x = 3.035;
+    EXPECT_TRUE(tr.update(a, cfg));
+    EXPECT_EQ(2, tr.streak());
+}
+
 TEST(AbsBigCorrection, DuplicateTimestampDoesNotCount) {
     AbsBigCorrectionTracker tr;
     WeakAxisLongitudinalConfig cfg;

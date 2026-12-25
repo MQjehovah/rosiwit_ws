@@ -84,6 +84,17 @@ public:
         return true;
     }
 
+    /// 插值不到时的回退: 最新一份样本 (空队列返回 false). 里程计延迟大 / 断档 / 时间戳来自未来时,
+    /// 调用方用它继续推进, 而不是静默失去运动模型.
+    bool latest(double& x, double& y, double& yaw) const {
+        if (m_q.empty()) return false;
+        const TimedPlanarOdom& b = m_q.back();
+        x = b.x;
+        y = b.y;
+        yaw = b.yaw;
+        return true;
+    }
+
 private:
     static constexpr double kTwoPi = 6.28318530717958647692;
     std::deque<TimedPlanarOdom> m_q;

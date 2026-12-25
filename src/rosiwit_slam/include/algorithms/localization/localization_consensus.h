@@ -441,7 +441,10 @@ public:
             const double d_est_x = in.est_x - m_prev_ex, d_est_y = in.est_y - m_prev_ey;
             const double d_motion = std::hypot(d_obs_x - d_est_x, d_obs_y - d_est_y);
             const double d_est = std::hypot(d_est_x, d_est_y);
-            const double tol = std::max(0.05, cfg.motion_slack_m) +
+            // 运动容差按观测间隔归一 (评审 I-4): motion_slack_m 是走廊 1 Hz 场景标定的"每秒"容差.
+            // 固定 0.35m 在相隔 0.1s 的两份观测之间形同虚设 —— 2D 源冻结时车要在一帧里挪 0.35m
+            // 以上才会被拒. 0.05m 的下限吸收低速/静止时的里程计与匹配噪声.
+            const double tol = std::max(0.05, cfg.motion_slack_m * dt) +
                                std::max(0.0, cfg.motion_ratio) * d_est;
             const bool fresh = dt > 1e-6 && dt <= cfg.confirm_timeout_s;
             const bool consistent = d_res <= cfg.consistency_m && d_motion <= tol;

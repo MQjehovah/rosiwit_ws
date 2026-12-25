@@ -70,6 +70,7 @@ public:
                            const Eigen::Vector3d& t_base_lidar) override;
     /// 电梯状态: 进梯时记下当前 z, 期间把车体 z/roll/pitch 锁住 (2D 位姿只解 x/y/yaw).
     /// on=false 只是"请求退出": 交接 (等 3D 接管确认 / 超时) 由流水线自己推进, 见 elevatorPhase().
+    /// 跑在 ROS 回调线程: 只登记请求, 不改任何估计状态; 最多晚一帧 (worker 帧边界) 生效.
     void setElevatorActive(bool on) override;
     int elevatorPhase() const override;
     ElevatorDiag elevatorDiag() const override;
@@ -378,10 +379,16 @@ private:
     //   ExitTimedOut  等待超过 handover_timeout: 非主模式直接 Off; 2D 主模式仍输出 2D (显式降级)
     //   Off           不在电梯流程 (已接管 / 超时退出 / 2D 断流退出)
     std::atomic<int>    m_elevator_phase{static_cast<int>(ElevatorHandoverPhase::Off)};
-    std::atomic<bool>   m_elevator_exit_requested{false};
+    // 应用层请求槽 (ROS 回调线程写, worker 在帧边界消费): setElevatorActive() 只往这里放"最近一次请求",
+    // 相位/计时起点/确认器全部由 worker 推进 (单写者). 以前 ROS 线程直接写 ExitPending: 关闭落在
+    // 一帧中间时 worker 读到 ExitPending 却还拿着上一次的计时起点, 立刻判"超时"并释放电梯锁.
+    std::atomic<bool>   m_elevator_req_pending{false};
+    std::atomic<bool>   m_elevator_req_open{false};
     std::atomic<int>    m_handover_result{0};        // 0 未完成 / 1 已接管 / 2 超时
     double m_elevator_exit_t = -1.0;                 // 进入 ExitPending 那一帧的帧时间 (worker)
     ElevatorHandoverConfig m_elevator_handover_cfg;  // handover_timeout 读 elevator.handover_timeout
+    /// worker: 消费应用层的最近一次请求 (进入 Active / 请求退出 -> ExitPending), 每帧开头调用.
+    void applyElevatorRequestOnFrame(double frame_time);
     // 绝对观测计数 (诊断: 发送/接收/门控/实际作用). 接收与丢弃在 onAbsolute (持状态锁),
     // 门控与作用在 onLidar; ROS 层从别的线程读, 用 atomic.
     std::atomic<std::uint32_t> m_abs_recv_n{0}, m_abs_gate_n{0}, m_abs_apply_n{0}, m_abs_stale_n{0};
