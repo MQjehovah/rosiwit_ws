@@ -820,6 +820,9 @@ private:
     // 本帧消费的绝对观测是否为 "强锚" (各方向可信, 位姿由它支撑; 见 localization_health.h).
     // 只在 onLidar 的跟踪线程里读写.
     bool m_abs_strong = false;
+    // 本帧有电梯窗口内的 2D 辅助观测实际作用到位姿/估计器 (但不强): 已锁定时不计丢失 (E09),
+    // 不能当锁定证据.
+    bool m_abs_tracking = false;
     bool m_abs_trusted = true;
     double m_weak_abs_log_s = -1.0e9;        // 弱轴 2D 融合日志节流
     WeakAxisLongitudinalFilter m_weak_abs_filter;   // 长走廊纵向弱轴融合 (时序+运动一致性+限幅)

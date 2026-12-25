@@ -1033,6 +1033,216 @@ TEST(ElevatorPrimaryPipeline, CloseBefore2dReadyGoesOff) {
     EXPECT_FALSE(lp->elevatorDiag().primary);
 }
 
+// ---- 绝对观测的应用规则 (2026-12-25 E03/E04/E05/E06/E09) ----
+// 一帧垃圾扫描 (3D 被拒) + 一个绝对观测 (时间 = 帧起始).
+void feedAbsFrame(LocalizationPipeline& lp, double t0, const PoseStamped& abs,
+                  const Eigen::Matrix<double, 6, 6>& cov, bool trusted) {
+    LidarFrame f;
+    f.cloud = makeGarbageScan(1500, 7u + static_cast<unsigned>(t0 * 10.0));
+    f.start_time = t0;
+    f.end_time = t0 + 0.1;
+    PoseStamped a = abs;
+    a.time = t0;
+    lp.onAbsolute(a, cov, trusted);
+    lp.onLidar(f);
+}
+
+// E04: 3D 被拒的帧, 2D 修正只改了帧输出 (out_pose) 没进 ESKF; 高频输出读 ESKF -> 两路相差一个修正量,
+// 静止时每帧在"修正后/未修正"之间来回跳. 修正必须进同一个估计器.
+TEST(AbsoluteApply, Rejected3dFeedsSameEstimatorAsHighRate) {
+    const std::string cfg = writeFiles("abs_e04", makeScene(), "  pose_fusion: eskf\n");
+    ASSERT_FALSE(cfg.empty());
+    LocalizationPipeline lp;
+    ASSERT_TRUE(lp.init(cfg));
+    lp.setMap("/tmp/rosiwit_test_absolute_anchor_abs_e04.pcd");
+    lp.setInitPose(makePose(3.0, 3.0, 0.0, 0.0));
+    const PoseStamped target = makePose(3.2, 3.0, 0.0, 0.0);
+    for (int i = 0; i < 20; ++i) {
+        const double t0 = i * 0.1;
+        feedAbsFrame(lp, t0, target, trustedAbsCov(), /*trusted=*/true);
+        if (i < 4) continue;
+        PoseStamped e, pred;
+        ASSERT_TRUE(lp.getPose(e));
+        ASSERT_TRUE(lp.predictAt(t0 + 0.1, pred));
+        EXPECT_LT(std::fabs(e.trans.x() - pred.trans.x()), 0.01) << "frame " << i;
+        EXPECT_LT(std::fabs(e.trans.y() - pred.trans.y()), 0.01) << "frame " << i;
+    }
+    PoseStamped e;
+    ASSERT_TRUE(lp.getPose(e));
+    EXPECT_NEAR(e.trans.x(), 3.2, 0.03);
+    EXPECT_NEAR(e.trans.y(), 3.0, 0.01);
+}
+
+// E05 数值反例: 平面协方差 X/Y sigma 0.05/0.8m, 残差 (1.2, 2.0). 方向门控只留 X (0.5625m, 触发重锚),
+// 旧实现重锚时把**原始** XY 和完整航向差写回 -> Y 被拉走 2m, 不可信航向也被整份采纳.
+TEST(AbsoluteApply, BigUntrustedCorrectionKeepsUntrustedAxes) {
+    const std::string cfg = writeFiles("abs_e05a", makeScene(), "");
+    ASSERT_FALSE(cfg.empty());
+    LocalizationPipeline lp;
+    ASSERT_TRUE(lp.init(cfg));
+    lp.setMap("/tmp/rosiwit_test_absolute_anchor_abs_e05a.pcd");
+    lp.setInitPose(makePose(3.0, 3.0, 0.0, 0.0));
+    lp.setElevatorActive(true);
+    Eigen::Matrix<double, 6, 6> C = Eigen::Matrix<double, 6, 6>::Identity();
+    C(0, 0) = C(1, 1) = 0.25;          // roll/pitch 不可信
+    C(2, 2) = 0.3 * 0.3;               // 航向 sigma 0.3rad (> yaw_sigma_max 0.10): 不可信
+    C(3, 3) = 0.05 * 0.05;             // x 可信
+    C(4, 4) = 0.8 * 0.8;               // y 不可信
+    C(5, 5) = 1.0;
+    const PoseStamped obs = makePose(4.2, 5.0, 0.0, 10.0);   // +1.2m / +2.0m / +10deg
+    for (int i = 0; i < 3; ++i) feedAbsFrame(lp, i * 0.1, obs, C, /*trusted=*/false);
+    PoseStamped e;
+    ASSERT_TRUE(lp.getPose(e));
+    EXPECT_NEAR(e.trans.y(), 3.0, 0.01) << "Y 方向不可信 (sigma 0.8m), 不能被拉走";
+    const double yaw_deg = std::atan2(e.rot(1, 0), e.rot(0, 0)) * 180.0 / M_PI;
+    EXPECT_NEAR(yaw_deg, 0.0, 0.5) << "航向不可信 (sigma 0.3rad), 不能被改写";
+}
+
+// 电梯 NDT 的大创新: 协方差再小也要连续独立观测 + 运动一致确认后才重锚, 且不跳变 (输出限速仍有效).
+TEST(AbsoluteApply, BigUntrustedCorrectionNeedsConfirmation) {
+    const std::string cfg = writeFiles("abs_e05b", makeScene(), "");
+    ASSERT_FALSE(cfg.empty());
+    LocalizationPipeline lp;
+    ASSERT_TRUE(lp.init(cfg));
+    lp.setMap("/tmp/rosiwit_test_absolute_anchor_abs_e05b.pcd");
+    lp.setInitPose(makePose(3.0, 3.0, 0.0, 0.0));
+    lp.setElevatorActive(true);
+    const PoseStamped obs = makePose(4.2, 3.0, 0.0, 0.0);   // +1.2m: 各方向可信但不可信来源
+    feedAbsFrame(lp, 0.0, obs, trustedAbsCov(), /*trusted=*/false);
+    PoseStamped e;
+    ASSERT_TRUE(lp.getPose(e));
+    EXPECT_LT(std::fabs(e.trans.x() - 3.0), 0.02) << "第一份观测不能直接触发重锚";
+
+    feedAbsFrame(lp, 0.1, obs, trustedAbsCov(), /*trusted=*/false);
+    ASSERT_TRUE(lp.getPose(e));
+    EXPECT_GT(e.trans.x(), 3.0) << "连续两份一致观测后应开始重锚";
+    EXPECT_LT(e.trans.x(), 4.2);
+    EXPECT_LE(e.trans.x() - 3.0, 0.21) << "输出限速 2m/s x 0.1s: 单帧最多 0.2m, x=" << e.trans.x();
+
+    for (int i = 2; i < 17; ++i) feedAbsFrame(lp, i * 0.1, obs, trustedAbsCov(), /*trusted=*/false);
+    ASSERT_TRUE(lp.getPose(e));
+    EXPECT_NEAR(e.trans.x(), 4.2, 0.05);
+    EXPECT_NEAR(e.trans.y(), 3.0, 0.02);
+}
+
+// E06: 修正量用当前帧位姿算、却打上观测的旧时间戳交给融合器 -> 新息里混进 v·延迟 的虚假项.
+// 车以 1m/s 直线走, 可信观测打在**帧起始**时刻的真值上; 残差必须相对观测时刻的估计计算.
+TEST(AbsoluteApply, ResidualUsesEstimateAtObservationTime) {
+    const auto run = [](const char* tag, bool with_abs) -> double {
+        const std::string extra =
+            "  local_map:\n    radius: 20.0\n"
+            "  pose_fusion: eskf\n"
+            "  fusion:\n    gain_trans: 0.98\n";   // 融合器基本跟准 (滞后 ~2mm): "两个估计都准确"
+        const std::string cfg = writeFiles(tag, makeScene(), extra, "radius_submap", "gicp");
+        LocalizationPipeline lp;
+        if (cfg.empty() || !lp.init(cfg)) return 1e9;
+        lp.setMap(std::string("/tmp/rosiwit_test_absolute_anchor_") + tag + ".pcd");
+        lp.setInitPose(makePose(2.0, 4.0, 0.0, 0.0));
+        double x_end = 2.0;
+        for (int i = 0; i < 40; ++i) {
+            const double t0 = i * 0.1;
+            x_end = 2.0 + 1.0 * (t0 + 0.1);
+            if (with_abs) {
+                // 观测时刻 (帧起始) 的真值; 两个估计都准确时残差只应反映真实滞后
+                PoseStamped a = makePose(2.0 + 1.0 * t0, 4.0, 0.0, 0.0);
+                a.time = t0;
+                lp.onAbsolute(a, trustedAbsCov());
+            }
+            LidarFrame f;
+            f.cloud = sceneScanAt(x_end, 4.0);   // 帧末时刻的扫描 (四面墙 + 两根柱子: x/yaw 都可观)
+            f.start_time = t0;
+            f.end_time = t0 + 0.1;
+            lp.onLidar(f);
+        }
+        PoseStamped e;
+        if (!lp.getPose(e)) return 1e9;
+        return std::fabs(x_end - e.trans.x());
+    };
+    const double lag_with = run("abs_e06a", true);
+    const double lag_without = run("abs_e06b", false);
+    EXPECT_LT(lag_with, 1e8) << "有观测运行失败";
+    EXPECT_LT(lag_without, 1e8) << "无观测运行失败";
+    // 两个估计都跟得住时, 打在帧起始真值上的观测不应带 v x 延迟 的虚假回拉项.
+    // 实测 (本夹具, ESKF 无 IMU 传播): 旧实现 (残差相对当前帧位姿) 末帧滞后 0.13m, 按观测时刻的
+    // 估计计算后 0.08m; 没有观测时跟踪直接掉队 (>2m).
+    EXPECT_LE(lag_with, 0.5 * lag_without)
+            << "按观测时刻对齐后, 观测应把滞后拉回: lag_with=" << lag_with
+            << " lag_without=" << lag_without;
+    EXPECT_LT(lag_with, 0.10) << "不应有系统性回拉: lag_with=" << lag_with;
+}
+
+// E09: 跟踪级 2D 观测 (平面 sigma 0.25m, 不构成强锚) 在电梯窗口内仍可用于跟踪:
+// 已锁定时不能因为它不强就判丢 (保留相对传播并带不确定度), 但也不能拿它当锁定证据.
+TEST(AbsoluteApply, TrackingGrade2dExemptsLostButNotAcquisition) {
+    const std::string cfg = writeFiles("abs_e09", makeScene(), "");
+    ASSERT_FALSE(cfg.empty());
+    Eigen::Matrix<double, 6, 6> track = trustedAbsCov();
+    track(3, 3) = track(4, 4) = 0.25 * 0.25;   // 平面 sigma 0.25m: > strong_sigma (0.15), <= sigma_max
+
+    // A) 先靠强观测锁定, 再换成跟踪级观测: 不判丢, 位姿仍跟着走
+    {
+        LocalizationPipeline lp;
+        ASSERT_TRUE(lp.init(cfg));
+        lp.setMap("/tmp/rosiwit_test_absolute_anchor_abs_e09.pcd");
+        lp.setInitPose(makePose(3.0, 3.0, 0.0, 0.0));
+        lp.setElevatorActive(true);
+        for (int i = 0; i < 5; ++i) {
+            feedAbsFrame(lp, i * 0.1, makePose(3.0, 3.0, 0.0, 0.0), trustedAbsCov(), false);
+        }
+        ASSERT_EQ(lp.getStatus(), ILocalization::LOCALIZED);
+        for (int i = 5; i < 45; ++i) {
+            feedAbsFrame(lp, i * 0.1, makePose(3.1, 3.0, 0.0, 0.0), track, false);
+        }
+        EXPECT_EQ(lp.getStatus(), ILocalization::LOCALIZED)
+                << "跟踪级 2D 仍被作用: 不能因 3D 弱判丢 (> lost_patience 帧)";
+        PoseStamped e;
+        ASSERT_TRUE(lp.getPose(e));
+        EXPECT_NEAR(e.trans.x(), 3.1, 0.05);
+    }
+    // B) 只有跟踪级观测: 不能当锁定证据
+    {
+        LocalizationPipeline lp;
+        ASSERT_TRUE(lp.init(cfg));
+        lp.setMap("/tmp/rosiwit_test_absolute_anchor_abs_e09.pcd");
+        lp.setInitPose(makePose(3.0, 3.0, 0.0, 0.0));
+        lp.setElevatorActive(true);
+        for (int i = 0; i < 45; ++i) {
+            feedAbsFrame(lp, i * 0.1, makePose(3.0, 3.0, 0.0, 0.0), track, false);
+        }
+        EXPECT_NE(lp.getStatus(), ILocalization::LOCALIZED) << "跟踪级观测不是锁定证据";
+    }
+}
+
+// E03 (消费校验): 换图后, 早于新图第一帧采样的观测属于旧图, 核心必须丢弃.
+TEST(AbsoluteApply, ObservationOlderThanMapLoadIsDropped) {
+    const std::string cfg = writeFiles("abs_e03", makeScene(), "");
+    ASSERT_FALSE(cfg.empty());
+    LocalizationPipeline lp;
+    ASSERT_TRUE(lp.init(cfg));
+    lp.setMap("/tmp/rosiwit_test_absolute_anchor_abs_e03.pcd");
+    lp.setInitPose(makePose(3.0, 3.0, 0.0, 0.0));
+    for (int i = 0; i < 5; ++i) {
+        feedAbsFrame(lp, i * 0.1, makePose(3.0, 3.0, 0.0, 0.0), trustedAbsCov(), true);
+    }
+    ASSERT_EQ(lp.getStatus(), ILocalization::LOCALIZED);
+    // 换图 (同一张图重新加载); 一个"晚返回的旧任务"带着换图前的时间戳送到
+    lp.setMap("/tmp/rosiwit_test_absolute_anchor_abs_e03.pcd");
+    lp.setInitPose(makePose(3.0, 3.0, 0.0, 0.0));
+    PoseStamped stale = makePose(5.0, 3.0, 0.0, 0.0);
+    stale.time = 9.95;
+    lp.onAbsolute(stale, trustedAbsCov(), true);
+    LidarFrame f;
+    f.cloud = makeGarbageScan(1500, 99u);
+    f.start_time = 10.0;
+    f.end_time = 10.1;
+    lp.onLidar(f);
+    EXPECT_EQ(lp.elevatorDiag().abs_stale_dropped, 1u);
+    PoseStamped e;
+    ASSERT_TRUE(lp.getPose(e));
+    EXPECT_NEAR(e.trans.x(), 3.0, 0.05) << "换图前的观测不能作用到新图";
+    EXPECT_NEAR(e.trans.y(), 3.0, 0.05);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
