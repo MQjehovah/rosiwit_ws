@@ -4540,6 +4540,10 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     // 电梯相位与姿态锁 (2026-12-09 / 2026-12-25 E01): 每帧推进"请求退出 -> ExitPending",
     // 进梯捕获 z/roll/pitch 锁, 交接结束 (确认接管 / 超时) 才释放.
     updateElevatorPhaseOnFrame(f.end_time);
+    // 换图后的第一帧: 记下时间基准 (帧起始), 早于它的绝对观测属于旧图 (E03).
+    if (m_abs_map_t0 < 0.0) {
+        m_abs_map_t0 = (f.start_time >= 0.0 && f.start_time <= f.end_time) ? f.start_time : f.end_time;
+    }
     // 快照守卫：任何 return（包括长时间全局重定位）都会把最后状态发布给 ROS 层，
     // 但 getStatus/getPose 不再等待 m_state_mu。
     struct SnapshotGuard {
@@ -5586,6 +5590,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
 
     out_pose.time = f.end_time;
     m_abs_strong = false;
+    m_abs_tracking = false;
     bool abs_weak_conflict = false;
     // 长走廊 multi_hypothesis: 在 2D/融合之前，把 3D 匹配的纵向分量按"可观+有区分度"证据
     // 更新进 belief (不直接改位姿; 位置修正在融合块用 onAxisObservation 有界注入).
@@ -5593,31 +5598,59 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     // L19 绝对约束 (2026-11-30): 按协方差的主方向采纳 —— 只跟随可信方向。
     // 反光板/2D 约束常各向异性 (同一横截面的反光板: 横向准、沿视线方向弱),
     // 各向同性混合会把沿廊位置一起拽偏; 修正量大时直接重锚, 而不是"慢慢混"。
+    // 换图前采样的观测属于旧图 (E03 消费校验, 2026-12-25): ROS 层晚返回的 2D 任务可能带着换图前的
+    // 时间戳送到. 新图第一帧之后才允许消费; 早于它的直接丢弃并计数.
+    if (m_abs_cfg.enabled && m_has_abs && m_abs_map_t0 >= 0.0 &&
+        m_abs_time < m_abs_map_t0 - 1e-6) {
+        ++m_abs_stale_n;
+        m_has_abs = false;
+        diag::log('W', "LocPipeline",
+                  "absolute observation older than map load dropped: t=" +
+                      std::to_string(m_abs_time) + " < " + std::to_string(m_abs_map_t0));
+    }
     if (m_abs_cfg.enabled && m_has_abs &&
         std::fabs(f.end_time - m_abs_time) < m_abs_cfg.window) {
         // 2D 观测 (2026-12-05): 反光板 / 2D 激光这类绝对观测只约束平面位置 (map 系 x/y) 和
         // 绕重力轴的航向. z / roll / pitch 没被观测 —— 无论提供方把它们的方差填成 0 (反光板
         // 节点) 还是大数, 都不采纳, 沿用当前位姿. (旧实现按 3D 处理: 重锚时 z 被拉到 0、
         // 横滚被拉平; 小修正路径每帧拉一半.)
-        const Eigen::Vector2d e2 = (m_abs_pose.trans - out_pose.trans).head<2>();
+        //
+        // 残差相对**观测时刻**的估计 (E06, 2026-12-25): 观测时间戳是扫描时刻, 早于当前帧末;
+        // 旧实现拿它和当前帧位姿相减, 新息里混进 v·(帧末-观测时刻) 的虚假项 (车在动时每份观测
+        // 都往回拉), 再打上旧时间戳交给融合器. 融合器自己会回到观测时刻算新息并向前传播,
+        // 所以交给它的合成观测 = 观测时刻的估计 + 方向门控后的残差, 时间仍是观测时刻.
+        // direct 融合没有历史可查, 沿用当前位姿.
+        PoseStamped est_at_obs = out_pose;
+        if (m_fusion && m_fusion->name() != "direct" && m_abs_time > 0.0 &&
+            std::fabs(f.end_time - m_abs_time) > 1e-6) {
+            std::lock_guard<std::mutex> fk(m_fusion_mu);
+            const PoseStamped pp = m_fusion->predict(m_abs_time);
+            if (pp.time > 0.0 && pp.trans.allFinite()) est_at_obs = pp;
+        }
+        const Eigen::Vector2d e2 = (m_abs_pose.trans - est_at_obs.trans).head<2>();
         Eigen::Matrix2d C2 = m_abs_cov.block<2, 2>(3, 3);
         if (!C2.allFinite() || C2.cwiseAbs().maxCoeff() < 1e-12) {
             C2 = Eigen::Matrix2d::Identity() * 0.01;
         }
         Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> es(0.5 * (C2 + C2.transpose()));
+        // d2: 按 alpha 衰减的小修正 (逐帧渐进); d2_full: 只做方向筛选、不衰减的残差 (大修正重锚用).
         Eigen::Vector2d d2 = Eigen::Vector2d::Zero();
+        Eigen::Vector2d d2_full = Eigen::Vector2d::Zero();
         if (es.info() == Eigen::Success) {
             const Eigen::Vector2d e_hat = es.eigenvectors().transpose() * e2;
             Eigen::Vector2d g = Eigen::Vector2d::Zero();
+            Eigen::Vector2d mask = Eigen::Vector2d::Zero();
             for (int i = 0; i < 2; ++i) {
                 const double sigma = std::sqrt(std::max(0.0, es.eigenvalues()(i)));
                 if (sigma <= m_abs_cfg.sigma_max) {
+                    mask(i) = 1.0;
                     g(i) = m_abs_cfg.alpha *
                            std::max(0.5, 1.0 - 0.5 * sigma /
                                               std::max(1e-6, m_abs_cfg.sigma_max));
                 }
             }
             d2 = es.eigenvectors() * (g.asDiagonal() * e_hat);
+            d2_full = es.eigenvectors() * (mask.asDiagonal() * e_hat);
         }
         // 航向不确定度 = 旋转协方差在**重力轴**上的分量 (up_body: 体系内的"上", 来自安装外参).
         // 不能直接取 cov(2,2): 核心体系 = 雷达系, 雷达斜装时体系 z 轴不是重力轴 —— 绝对观测在 base 系里
@@ -5634,7 +5667,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         // 车在坡上时总转角里混着没被观测的 roll/pitch.
         double dyaw = 0.0;
         {
-            const Eigen::AngleAxisd aa(out_pose.rot.transpose() * m_abs_pose.rot);
+            const Eigen::AngleAxisd aa(est_at_obs.rot.transpose() * m_abs_pose.rot);
             Eigen::Vector3d axis = aa.axis();
             if (axis.allFinite()) dyaw = aa.angle() * axis.dot(up_abs);
         }
@@ -5663,6 +5696,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             absoluteObservationGate(abs_strong, elevator_mode, corridor_weak_mode,
                                     m_abs_trusted, m_corridor_2d_enabled);
         if (abs_gate != AbsoluteGateMode::kIgnore && dyaw_deg <= m_abs_cfg.max_yaw_deg) {
+            ++m_abs_gate_n;
             const bool weak_only = (abs_gate == AbsoluteGateMode::kWeakAxisOnly);
             bool apply_abs = true;
             Eigen::Vector2d d2_use = d2;
@@ -5770,13 +5804,13 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                     const double var_w = std::max(0.0, ux * ux * C2(0, 0) +
                                                         2.0 * ux * uy * C2(0, 1) +
                                                         uy * uy * C2(1, 1));
-                    PoseStamped est_at_abs = out_pose;
+                    PoseStamped est_at_obs = out_pose;
                     if (m_fusion && m_fusion->name() != "direct" && m_abs_time > 0.0) {
                         std::lock_guard<std::mutex> fk(m_fusion_mu);
                         const PoseStamped pp = m_fusion->predict(m_abs_time);
-                        if (pp.time > 0.0 && pp.trans.allFinite()) est_at_abs = pp;
+                        if (pp.time > 0.0 && pp.trans.allFinite()) est_at_obs = pp;
                     }
-                    if (!std::isfinite(var_w) || !est_at_abs.trans.allFinite()) {
+                    if (!std::isfinite(var_w) || !est_at_obs.trans.allFinite()) {
                         apply_abs = false;
                     } else {
                         WeakAxisLongitudinalConfig ccfg;
@@ -5788,7 +5822,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                         ccfg.max_step_m = m_abs_cfg.corridor_weak_max_step_m;
                         const WeakAxisLongitudinalResult wres = m_weak_abs_filter.update(
                             m_abs_time, m_abs_pose.trans.x(), m_abs_pose.trans.y(),
-                            est_at_abs.trans.x(), est_at_abs.trans.y(),
+                            est_at_obs.trans.x(), est_at_obs.trans.y(),
                             wx, wy, var_w, ccfg);
                         if (!wres.update) {
                             apply_abs = false;
@@ -5830,6 +5864,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             if (apply_abs) {
                 // 只有完整观测的强锚才豁免整帧判丢; 弱轴注入只约束纵向.
                 m_abs_strong = absoluteStrongAnchorApplies(abs_strong, abs_gate);
+                bool abs_applied = false;
                 if (weak_only) {
                     // 弱轴纵向观测: 走 ESKF 标量轴观测 (协方差更新 + 单拍 max_step 限幅).
                     if (m_fusion && m_fusion->name() != "direct") {
@@ -5864,9 +5899,10 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                             if (m_prior) m_prior->onAnchor(out_pose);
                         }
                     }
+                    abs_applied = true;
                 } else {
                     // 可信反光贴 (非电梯) 的大修正不能硬重锚: 首次看到贴纸时 1~2m 误差按每帧
-                    // trusted_max_step / trusted_max_yaw_deg 渐进拉回; 电梯 2D 主模式保持原重锚行为.
+                    // trusted_max_step / trusted_max_yaw_deg 渐进拉回.
                     const bool smooth_trusted = m_abs_trusted && !elevator_mode &&
                                                 m_abs_cfg.trusted_max_step > 0.0;
                     if (smooth_trusted) {
@@ -5883,50 +5919,122 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                         }
                         return yaw_step;
                     };
-                    if (!smooth_trusted && d2_use.norm() > m_abs_cfg.reset_trans) {
-                        // 大修正: 重锚. 电梯 2D 主模式保持原行为; 可信反光贴走下方限幅渐进路径.
+                    // 大修正 (2026-12-25 E05): 重锚也只注入**通过方向门控的分量** (不衰减), 航向仅当可信才改.
+                    // 旧实现把原始 XY 和完整航向差写回: X/Y sigma 0.05/0.8m、残差 (1.2, 2.0) 时方向
+                    // 门控只留 X, 重锚却把 Y 也拉走 2m, 不可信航向也被整份采纳.
+                    //
+                    // 小修正的单帧步长受输出限速预算约束 (output_v_max × 帧间隔): 帧末的输出限速只裁输出位姿,
+                    // 而先验/融合已锚在未裁的位姿上, 两者从此打架 (实测: 修正 0.4~0.5m/帧、输出被裁到 0.2m
+                    // 之后位姿卡住不动). 在源头限到预算内, 输出限速就不会再裁绝对修正.
+                    double d2_budget = -1.0;
+                    if (m_out_v_max > 0.0) {
+                        const double dt_lim = m_out_lim_valid ? (f.end_time - m_out_lim_prev.time)
+                                                              : (f.end_time - f.start_time);
+                        if (dt_lim > 1e-3 && dt_lim < 0.5) d2_budget = m_out_v_max * dt_lim;
+                    }
+                    const bool big = !smooth_trusted && d2_use.norm() > m_abs_cfg.reset_trans;
+                    if (!big && d2_budget > 0.0 && d2_use.norm() > d2_budget) {
+                        d2_use *= d2_budget / d2_use.norm();
+                    }
+                    auto reanchorGated = [&](const char* tag) {
                         PoseStamped np = out_pose;
                         np.time = f.end_time;
-                        np.trans.head<2>() = m_abs_pose.trans.head<2>();
-                        np.rot = out_pose.rot * Eigen::AngleAxisd(dyaw, up_abs).toRotationMatrix();
-                        adoptPoseRelock(np, "absolute");
-                        out_pose = m_pose;
-                    } else if (accepted && m_fusion && m_fusion->name() != "direct") {
-                        {
-                            std::lock_guard<std::mutex> fk(m_fusion_mu);
-                            // 始终把"当前位姿 + 方向门控后的修正量 d2_use"交给融合层:
-                            // 2D 原始观测带着整份坐标系偏差 (例: AMCL 偏 274m), 直接透传会被拉偏.
-                            PoseStamped abs_use = m_abs_pose;
-                            abs_use.trans = out_pose.trans;
-                            abs_use.trans.head<2>() += d2_use;
-                            if (smooth_trusted) {
-                                // 给融合器一个"朝观测走一步"的目标, 避免 ESKF 按原始观测一次拉满.
-                                if (yaw_sigma <= m_abs_cfg.yaw_sigma_max) {
-                                    const double yaw_step = limitedYawStep(m_abs_cfg.alpha * dyaw);
-                                    abs_use.rot = (Eigen::Quaterniond(out_pose.rot) *
-                                                   Eigen::Quaterniond(Eigen::AngleAxisd(yaw_step, up_abs)))
-                                                      .normalized()
-                                                      .toRotationMatrix();
-                                } else {
-                                    abs_use.rot = out_pose.rot;
-                                }
-                            }
-                            m_fusion->onAbsolute(abs_use, abs_cov_use);
-                        }
-                    } else {
-                        // direct/无融合回退.
-                        out_pose.trans.head<2>() += d2_use;
+                        np.trans.head<2>() += d2_full;
                         if (yaw_sigma <= m_abs_cfg.yaw_sigma_max) {
-                            const double yaw_step = limitedYawStep(m_abs_cfg.alpha * dyaw);
-                            out_pose.rot = (Eigen::Quaterniond(out_pose.rot) *
-                                            Eigen::Quaterniond(Eigen::AngleAxisd(yaw_step, up_abs)))
-                                               .normalized()
-                                               .toRotationMatrix();
+                            np.rot = out_pose.rot * Eigen::AngleAxisd(dyaw, up_abs).toRotationMatrix();
                         }
-                        if (!accepted) {
-                            std::lock_guard<std::mutex> prior_lk(m_prior_mu);
-                            if (m_prior) m_prior->onAnchor(out_pose);
+                        adoptPoseRelock(np, tag);
+                        out_pose = m_pose;
+                    };
+                    if (big && !m_abs_trusted) {
+                        // 不可信 2D 辅助源 (NDT/AMCL) 的大创新: 协方差再小也要连续独立观测 + 运动一致
+                        // 确认 (E05/E09: 近方形轿厢里旋转别名同样解释扫描, 禁止仅凭小协方差放行大跳).
+                        // 跟踪级观测 (strong=false) 永不确认: 只能用于局部跟踪.
+                        AbsBigCorrectionInput bi;
+                        bi.valid = true;
+                        bi.strong = abs_strong;
+                        bi.x = m_abs_pose.trans.x();
+                        bi.y = m_abs_pose.trans.y();
+                        bi.est_x = est_at_obs.trans.x();
+                        bi.est_y = est_at_obs.trans.y();
+                        bi.t = m_abs_time;
+                        WeakAxisLongitudinalConfig ccfg;
+                        ccfg.confirm_frames = m_abs_cfg.corridor_weak_confirm_frames;
+                        ccfg.confirm_timeout_s = m_abs_cfg.corridor_weak_timeout_s;
+                        ccfg.consistency_m = m_abs_cfg.corridor_weak_consistency_m;
+                        if (m_abs_big_tracker.update(bi, ccfg)) {
+                            reanchorGated("absolute-2d-confirmed");
+                            // 辅助观测触发的重锚不能让输出限速失效 (导航看到的就是瞬移).
+                            m_out_lim_bypass = false;
+                            abs_applied = true;
+                        } else if (out_pose.time - m_weak_abs_log_s >= 1.0) {
+                            m_weak_abs_log_s = out_pose.time;
+                            diag::log('I', "LocPipeline",
+                                      std::string("absolute big correction ") +
+                                          (abs_strong ? "pending" : "tracking-grade (not anchor)") +
+                                          ": streak=" + std::to_string(m_abs_big_tracker.streak()) +
+                                          "/" + std::to_string(ccfg.confirm_frames));
                         }
+                    } else if (big) {
+                        // 可信源的大修正: 重锚 (只含通过方向/航向检查的分量).
+                        reanchorGated("absolute");
+                        abs_applied = true;
+                    } else {
+                        // 小修正: 交给**同一个**估计器 (2026-12-25 E04). 旧实现 3D 被拒时直接改 out_pose 并
+                        // 锚定运动先验, 不写 ESKF; 而高频输出读 ESKF —— 帧输出与高频输出相差一个修正量,
+                        // 静止时每帧交替跳回. 合成观测 = 观测时刻的估计 + 方向门控后的残差 (E06),
+                        // 时间 = 观测时刻 (融合器自己向前传播).
+                        PoseStamped abs_use = m_abs_pose;
+                        abs_use.trans = est_at_obs.trans;
+                        abs_use.trans.head<2>() += d2_use;
+                        if (smooth_trusted) {
+                            // 给融合器一个"朝观测走一步"的目标, 避免 ESKF 按原始观测一次拉满.
+                            if (yaw_sigma <= m_abs_cfg.yaw_sigma_max) {
+                                const double yaw_step = limitedYawStep(m_abs_cfg.alpha * dyaw);
+                                abs_use.rot = (Eigen::Quaterniond(out_pose.rot) *
+                                               Eigen::Quaterniond(Eigen::AngleAxisd(yaw_step, up_abs)))
+                                                  .normalized()
+                                                  .toRotationMatrix();
+                            } else {
+                                abs_use.rot = out_pose.rot;
+                            }
+                        }
+                        if (m_fusion && m_fusion->name() != "direct") {
+                            {
+                                std::lock_guard<std::mutex> fk(m_fusion_mu);
+                                m_fusion->onAbsolute(abs_use, abs_cov_use);
+                                // 被拒的帧没有后面的 onMatch/predict: 输出取融合器, 与高频输出同源.
+                                if (!accepted) out_pose = m_fusion->predict(out_pose.time);
+                            }
+                            if (!accepted) {
+                                std::lock_guard<std::mutex> prior_lk(m_prior_mu);
+                                if (m_prior) m_prior->onAnchor(out_pose);
+                            }
+                        } else {
+                            // direct/无融合回退: 残差当作 map 系常值偏移加到当前位姿.
+                            out_pose.trans.head<2>() += d2_use;
+                            if (yaw_sigma <= m_abs_cfg.yaw_sigma_max) {
+                                const double yaw_step = limitedYawStep(m_abs_cfg.alpha * dyaw);
+                                out_pose.rot = (Eigen::Quaterniond(out_pose.rot) *
+                                                Eigen::Quaterniond(Eigen::AngleAxisd(yaw_step, up_abs)))
+                                                   .normalized()
+                                                   .toRotationMatrix();
+                            }
+                            if (!accepted) {
+                                std::lock_guard<std::mutex> prior_lk(m_prior_mu);
+                                if (m_prior) m_prior->onAnchor(out_pose);
+                            }
+                        }
+                        abs_applied = true;
+                    }
+                }
+                if (abs_applied) {
+                    ++m_abs_apply_n;
+                    // 电梯窗口内实际作用的 2D 辅助观测: 跟踪级也算"本帧有证据", 已锁定时不因 3D 弱判丢
+                    // (E09: 低解释度时保留相对传播并带不确定度); 但它不是强锚, 不能当锁定证据.
+                    if (!m_abs_trusted &&
+                        m_elevator_phase.load() != static_cast<int>(ElevatorHandoverPhase::Off)) {
+                        m_abs_tracking = true;
                     }
                 }
             }
@@ -7266,7 +7374,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         const bool corridor_coasting_now =
             (m_corridor_out.state != CorridorState::Normal || m_corridor_out.exited) &&
             res.converged && !inconsistent;
-        if (!m_abs_strong && (hard_unhealthy || base_unhealthy || consensus_unhealthy)) {
+        if (!m_abs_strong && !m_abs_tracking && (hard_unhealthy || base_unhealthy || consensus_unhealthy)) {
             ++m_unhealthy_streak;
             if (corridor_coasting_now) m_unhealthy_corridor_coast = true;
         } else {
@@ -8033,6 +8141,7 @@ void LocalizationPipeline::onAbsolute(const PoseStamped& pose,
                                       bool trusted) {
     std::lock_guard<std::mutex> lk(m_state_mu);
     if (!m_abs_cfg.enabled) return;
+    ++m_abs_recv_n;
     m_abs_pose = pose;
     m_abs_cov = cov;
     m_abs_time = pose.time;
