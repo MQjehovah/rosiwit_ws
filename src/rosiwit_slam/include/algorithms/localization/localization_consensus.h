@@ -378,4 +378,96 @@ private:
     bool m_has_time = false;
 };
 
+// ==================== 不可信 2D 大修正的连续确认 (2026-12-25 E05/E09) ====================
+//
+// 电梯里 NDT/AMCL 的位姿协方差可以很小, 但近方形轿厢里旋转 90°/180° 的别名同样能解释扫描;
+// 旧实现的大修正分支 (> reset_trans) 直接拿整份观测重锚, 把"不可信方向"和"不可信航向"也一起
+// 拉走 (反例: X/Y sigma 0.05/0.8m, 残差 (1.2, 2.0) -> 方向门控只留 X, 重锚却把 Y 也拉了 2m).
+// 现在: 大修正只注入通过方向门的分量, 且不可信来源要先过这里的确认 ——
+//   - 每份观测必须是"锚点级" (strong: 各方向可信, 证据门在源头);
+//   - 连续 confirm_frames 份独立观测 (时间戳递增, 间隔 <= confirm_timeout_s) 的残差一致;
+//   - 2D 与 3D 的同期位移一致 (排除冻结/滞后的 2D 源; 容差同弱轴纵向融合).
+struct AbsBigCorrectionInput {
+    bool valid = false;      // 本帧有通过方向/时间检查、修正量 > reset_trans 的观测
+    bool strong = false;     // 锚点级 (各方向可信)
+    double x = 0.0;          // 观测位姿 (map 系)
+    double y = 0.0;
+    double est_x = 0.0;      // 观测时刻的估计 (map 系)
+    double est_y = 0.0;
+    double t = -1.0;         // 观测时间
+};
+
+class AbsBigCorrectionTracker {
+public:
+    void reset() {
+        m_streak = 0;
+        m_have_prev = false;
+        m_prev_t = 0.0;
+        m_prev_rx = m_prev_ry = 0.0;
+        m_prev_x = m_prev_y = 0.0;
+        m_prev_ex = m_prev_ey = 0.0;
+    }
+
+    int streak() const { return m_streak; }
+
+    /// 推进一步. 返回 true = 已连续确认, 可以重锚 (只含通过方向/航向检查的分量).
+    bool update(const AbsBigCorrectionInput& in, const WeakAxisLongitudinalConfig& cfg) {
+        if (!in.valid) {
+            reset();
+            return false;
+        }
+        if (!in.strong) {
+            // 跟踪级观测: 不累计确认, 但保留运动参考 (下一份锚点级观测仍要过运动门)
+            m_streak = 0;
+            return false;
+        }
+        if (!std::isfinite(in.t) || !std::isfinite(in.x) || !std::isfinite(in.y) ||
+            !std::isfinite(in.est_x) || !std::isfinite(in.est_y)) {
+            reset();
+            return false;
+        }
+        // 重复/倒序时间戳: 同一条消息不算两份证据, 也不覆盖运动参考.
+        if (m_have_prev && in.t <= m_prev_t + 1e-9) {
+            if (in.t >= m_prev_t - 1e-9) return false;
+            reset();
+        }
+        const double rx = in.x - in.est_x;
+        const double ry = in.y - in.est_y;
+        int streak = 1;
+        if (m_have_prev) {
+            const double dt = in.t - m_prev_t;
+            const double d_res = std::hypot(rx - m_prev_rx, ry - m_prev_ry);
+            const double d_obs_x = in.x - m_prev_x, d_obs_y = in.y - m_prev_y;
+            const double d_est_x = in.est_x - m_prev_ex, d_est_y = in.est_y - m_prev_ey;
+            const double d_motion = std::hypot(d_obs_x - d_est_x, d_obs_y - d_est_y);
+            const double d_est = std::hypot(d_est_x, d_est_y);
+            const double tol = std::max(0.05, cfg.motion_slack_m) +
+                               std::max(0.0, cfg.motion_ratio) * d_est;
+            const bool fresh = dt > 1e-6 && dt <= cfg.confirm_timeout_s;
+            const bool consistent = d_res <= cfg.consistency_m && d_motion <= tol;
+            if (fresh && consistent) {
+                streak = m_streak + 1;
+            }
+        }
+        m_streak = streak;
+        m_have_prev = true;
+        m_prev_t = in.t;
+        m_prev_rx = rx;
+        m_prev_ry = ry;
+        m_prev_x = in.x;
+        m_prev_y = in.y;
+        m_prev_ex = in.est_x;
+        m_prev_ey = in.est_y;
+        return m_streak >= std::max(1, cfg.confirm_frames);
+    }
+
+private:
+    int m_streak = 0;
+    bool m_have_prev = false;
+    double m_prev_t = 0.0;
+    double m_prev_rx = 0.0, m_prev_ry = 0.0;
+    double m_prev_x = 0.0, m_prev_y = 0.0;
+    double m_prev_ex = 0.0, m_prev_ey = 0.0;
+};
+
 }  // namespace rosiwit_slam

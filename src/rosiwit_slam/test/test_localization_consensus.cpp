@@ -286,6 +286,119 @@ TEST(AbsoluteStrongAnchor, WeakAxisOnlyDoesNotCountAsStrongAnchor) {
     EXPECT_FALSE(absoluteStrongAnchorApplies(false, AbsoluteGateMode::kFull));
 }
 
+// ---- 不可信 2D 大创新的连续确认 (2026-12-25 E05/E09) ----
+// 电梯里 NDT/AMCL 的大修正 (> reset_trans) 不能只凭小协方差就触发全姿态重锚:
+// 需要连续 confirm_frames 份**独立**观测残差一致, 且 2D 与 3D 的同期位移一致 (排除冻结/滞后的源).
+
+TEST(AbsBigCorrection, NeedsConsecutiveConsistentObservations) {
+    AbsBigCorrectionTracker tr;
+    WeakAxisLongitudinalConfig cfg;   // confirm_frames=2
+    AbsBigCorrectionInput a;
+    a.valid = a.strong = true;
+    a.x = 4.2; a.y = 3.0; a.est_x = 3.0; a.est_y = 3.0; a.t = 0.0;
+    EXPECT_FALSE(tr.update(a, cfg));
+    EXPECT_EQ(1, tr.streak());
+    a.t = 0.1;
+    EXPECT_TRUE(tr.update(a, cfg));
+    EXPECT_EQ(2, tr.streak());
+}
+
+TEST(AbsBigCorrection, NonStrongNeverConfirms) {
+    AbsBigCorrectionTracker tr;
+    WeakAxisLongitudinalConfig cfg;
+    AbsBigCorrectionInput a;
+    a.valid = true;
+    a.strong = false;                 // 有不可信方向 / 解释度低: 跟踪级, 不能重锚
+    a.x = 4.2; a.y = 3.0; a.est_x = 3.0; a.est_y = 3.0;
+    for (int i = 0; i < 5; ++i) {
+        a.t = 0.1 * i;
+        EXPECT_FALSE(tr.update(a, cfg)) << i;
+    }
+    EXPECT_EQ(0, tr.streak());
+}
+
+TEST(AbsBigCorrection, InconsistentResidualRestarts) {
+    AbsBigCorrectionTracker tr;
+    WeakAxisLongitudinalConfig cfg;
+    AbsBigCorrectionInput a;
+    a.valid = a.strong = true;
+    a.t = 0.0; a.x = 4.2; a.y = 3.0; a.est_x = 3.0; a.est_y = 3.0;
+    EXPECT_FALSE(tr.update(a, cfg));
+    a.t = 0.1; a.x = 5.0;             // 残差从 1.2 跳到 2.0 (> consistency 0.5)
+    EXPECT_FALSE(tr.update(a, cfg));
+    EXPECT_EQ(1, tr.streak());
+}
+
+TEST(AbsBigCorrection, FrozenSourceFailsMotionGate) {
+    AbsBigCorrectionTracker tr;
+    WeakAxisLongitudinalConfig cfg;
+    AbsBigCorrectionInput a;
+    a.valid = a.strong = true;
+    a.t = 0.0; a.x = 4.0; a.y = 3.0; a.est_x = 3.0; a.est_y = 3.0;
+    EXPECT_FALSE(tr.update(a, cfg));
+    // 观测没动, 估计走了 0.9m: 残差仍是 1.0 (一致), 但运动不一致 -> 不能确认
+    a.t = 0.1; a.est_x = 3.9;
+    EXPECT_FALSE(tr.update(a, cfg));
+    EXPECT_EQ(1, tr.streak());
+}
+
+// 估计与观测一起动 (同步良好): 运动门通过, 正常确认.
+TEST(AbsBigCorrection, ConsistentMotionPassesMotionGate) {
+    AbsBigCorrectionTracker tr;
+    WeakAxisLongitudinalConfig cfg;
+    AbsBigCorrectionInput a;
+    a.valid = a.strong = true;
+    a.t = 0.0; a.x = 4.0; a.y = 3.0; a.est_x = 3.0; a.est_y = 3.0;
+    EXPECT_FALSE(tr.update(a, cfg));
+    a.t = 0.1; a.x = 4.4; a.est_x = 3.4;
+    EXPECT_TRUE(tr.update(a, cfg));
+    EXPECT_EQ(2, tr.streak());
+}
+
+TEST(AbsBigCorrection, DuplicateTimestampDoesNotCount) {
+    AbsBigCorrectionTracker tr;
+    WeakAxisLongitudinalConfig cfg;
+    AbsBigCorrectionInput a;
+    a.valid = a.strong = true;
+    a.t = 0.1; a.x = 4.2; a.y = 3.0; a.est_x = 3.0; a.est_y = 3.0;
+    EXPECT_FALSE(tr.update(a, cfg));
+    EXPECT_FALSE(tr.update(a, cfg)) << "同一时间戳的重复观测不是独立证据";
+    EXPECT_EQ(1, tr.streak());
+    a.t = 0.2;
+    EXPECT_TRUE(tr.update(a, cfg));
+}
+
+TEST(AbsBigCorrection, GapRestarts) {
+    AbsBigCorrectionTracker tr;
+    WeakAxisLongitudinalConfig cfg;
+    AbsBigCorrectionInput a;
+    a.valid = a.strong = true;
+    a.t = 0.0; a.x = 4.2; a.y = 3.0; a.est_x = 3.0; a.est_y = 3.0;
+    EXPECT_FALSE(tr.update(a, cfg));
+    a.t = 3.0;                        // > confirm_timeout_s (2.5)
+    EXPECT_FALSE(tr.update(a, cfg));
+    EXPECT_EQ(1, tr.streak());
+}
+
+TEST(AbsBigCorrection, InvalidOrResetClearsStreak) {
+    AbsBigCorrectionTracker tr;
+    WeakAxisLongitudinalConfig cfg;
+    AbsBigCorrectionInput a;
+    a.valid = a.strong = true;
+    a.t = 0.0; a.x = 4.2; a.y = 3.0; a.est_x = 3.0; a.est_y = 3.0;
+    tr.update(a, cfg);
+    a.t = 0.1;
+    EXPECT_TRUE(tr.update(a, cfg));
+    AbsBigCorrectionInput none;       // 本帧没有大修正: 连续性断开
+    EXPECT_FALSE(tr.update(none, cfg));
+    EXPECT_EQ(0, tr.streak());
+    tr.reset();
+    EXPECT_EQ(0, tr.streak());
+    a.t = 0.3;
+    EXPECT_FALSE(tr.update(a, cfg)) << "reset 后重新从 1 起算";
+    EXPECT_EQ(1, tr.streak());
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
