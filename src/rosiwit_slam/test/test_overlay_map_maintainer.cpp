@@ -93,6 +93,44 @@ MatchResult lowFitnessMatch()
 
 }  // namespace
 
+TEST(OverlayWUnits, SettledKeyframesAdvanceViewAndFrameVotes)
+{
+    for (int unit : {0, 1}) {
+        OverlayMapMaintainer m;
+        auto cfg = testCfg();
+        cfg.persistency_unit = unit;
+        cfg.view_min_trans = 1.0;
+        m.configure(cfg);
+        auto wall = mkCloud({{5.2, 0, 0}});
+        m.setBaseMap("test", mkModel(wall));
+        PoseStamped pose;
+        pose.time = 10.0;
+        m.mergeChunk(pose, wall);
+        EXPECT_EQ(m.persistencyAt(V3D(5.2, 0, 0)), 136);
+        pose.trans.x() = 0.1;
+        m.mergeChunk(pose, wall);
+        EXPECT_EQ(m.persistencyAt(V3D(5.2, 0, 0)), unit == 0 ? 144 : 136);
+        pose.trans.x() = 2.0;
+        m.mergeChunk(pose, wall);
+        EXPECT_EQ(m.persistencyAt(V3D(5.2, 0, 0)), unit == 0 ? 152 : 144);
+    }
+}
+
+TEST(OverlayMaintainerWeights, SaturatedHitsAreEvidenceOnly)
+{
+    OverlayMapMaintainer m;
+    auto cfg = testCfg();
+    cfg.base_voxel_w = 255;
+    m.configure(cfg);
+    auto wall = mkCloud({{2.2, 0, 0}});
+    m.setBaseMap("saturated", mkModel(wall));
+    const auto before = m.version();
+    m.mergeChunk(mkPose(0), wall);
+    const auto after = m.version();
+    EXPECT_GT(after.evidence, before.evidence);
+    EXPECT_FALSE(after.anyChanged(before));
+}
+
 TEST(OverlayMaintainerWeights, NoOverlayReturnsNotAvailable)
 {
     OverlayMapMaintainer m;
@@ -615,6 +653,50 @@ TEST(OverlayMaintainerWeights, RebornVoxelDropsOldDeadGeometry)
         if (std::fabs(p.x - 1.15f) < 1e-2f) { ++n_kept; EXPECT_GT(snap->meta[i].w, 0.0f); }
     }
     EXPECT_EQ(n_kept, 1);
+}
+
+// 2026-12-25 问题 14: 同一体素内旧点判死后、回收前又长出新点。
+// 回收只能删旧点, 不能按体素把新点一起删掉。
+TEST(OverlayMaintainerWeights, ReclaimKeepsRebornPointInSameVoxel)
+{
+    OverlayMapMaintainer m;
+    MaintainerConfig cfg = testCfg();
+    cfg.base_voxel_w = 100;
+    m.configure(cfg);
+    m.setBaseMap("reclaim-reborn", mkModel(mkCloud({})));
+
+    const PoseStamped pose = mkPose(0.0);
+    const MatchResult mr = lowFitnessMatch();
+    // 先提交一个 overlay 点 (非底图), 这样判死时才会进入 pending_remove。
+    auto first = mkCloud({V3D(1.0, 0.0, 0.0)});
+    for (int i = 0; i < 3; ++i) m.onLocalized(pose, first, mr, true);
+    ASSERT_GE(m.persistencyAt(V3D(1.0, 0.0, 0.0)), 0);
+
+    MaintainerConfig no_insert = testCfg();
+    no_insert.base_voxel_w = 100;
+    no_insert.novel_min_cluster = 1000;
+    m.configure(no_insert);
+    auto far = mkCloud({V3D(3.0, 0.0, 0.0)});
+    for (int i = 0; i < 40; ++i) m.onLocalized(pose, far, mr, true);
+    ASSERT_EQ(m.persistencyAt(V3D(1.0, 0.0, 0.0)), -1) << "旧 overlay 点应已判死";
+
+    MaintainerConfig ins = testCfg();
+    ins.base_voxel_w = 100;
+    m.configure(ins);
+    auto near = mkCloud({V3D(1.15, 0.1, 0.0)});
+    for (int i = 0; i < 3; ++i) m.onLocalized(pose, near, mr, true);
+    ASSERT_GE(m.persistencyAt(V3D(1.15, 0.1, 0.0)), 0);
+
+    m.reclaim();
+    const CloudType::Ptr ov = m.snapshotOverlay();
+    ASSERT_TRUE(ov);
+    int old_pts = 0, new_pts = 0;
+    for (const auto& p : ov->points) {
+        if (std::fabs(p.x - 1.0f) < 1e-3f && std::fabs(p.y) < 1e-3f) ++old_pts;
+        if (std::fabs(p.x - 1.15f) < 1e-2f && std::fabs(p.y - 0.1f) < 1e-2f) ++new_pts;
+    }
+    EXPECT_EQ(old_pts, 0) << "旧死点应被回收";
+    EXPECT_EQ(new_pts, 1) << "同体素重生的新点不能被一起回收";
 }
 
 // 2026-12-02: 容量重置 (max_voxels) 不能把底图的位图清掉, 升格进工作图的叠加点要进判死集。

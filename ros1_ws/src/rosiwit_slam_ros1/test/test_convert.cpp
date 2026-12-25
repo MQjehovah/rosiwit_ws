@@ -2,6 +2,7 @@
 // convert 单测 (计划 T5 §5.1 的 6 条 + 3 条补充)
 // ============================================================================
 #include "convert.h"
+#include "internal.h"
 
 #include <gtest/gtest.h>
 
@@ -36,6 +37,23 @@ PointType mkPoint(double x, double y, double z) {
     p.y = static_cast<float>(y);
     p.z = static_cast<float>(z);
     return p;
+}
+
+TEST(SwitchMap, OnlyIdenticalRetriesMaySharePendingLoad) {
+    xzrobot_ros_dependency::SwitchMap::Request pending;
+    pending.map_name = "floor";
+    pending.map_dir = "/maps/1";
+    auto next = pending;
+    next.initial_pose.header.stamp.sec = 2;
+    EXPECT_TRUE(interface_internal::sameSwitchTarget(pending, next));
+    next.map_dir = "/maps/2";
+    EXPECT_FALSE(interface_internal::sameSwitchTarget(pending, next));
+    next = pending;
+    next.initial_pose.pose.pose.position.x = 5;
+    EXPECT_FALSE(interface_internal::sameSwitchTarget(pending, next));
+    next = pending;
+    next.vir_obs = "updated";
+    EXPECT_FALSE(interface_internal::sameSwitchTarget(pending, next));
 }
 
 // 1

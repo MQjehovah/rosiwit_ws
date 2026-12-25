@@ -14,6 +14,7 @@
 #include <string>
 
 #include "algorithms/fast_lio2/map_builder/commons.h"
+#include "algorithms/fast_lio2/map_builder/imu_processor.h"
 #include "slam_core/slam_factory.h"
 
 namespace {
@@ -501,6 +502,62 @@ mapping:
     EXPECT_DOUBLE_EQ(cfg.r_il(0, 2), 0.0);
     EXPECT_DOUBLE_EQ(cfg.t_il.norm(), 0.0);
     EXPECT_FALSE(cfg.esti_il);
+}
+
+TEST(MappingImu, PropagationResumesAtFirstSampleAfterOutage) {
+    Config cfg;
+    cfg.undistort_enable = false;
+    cfg.imu_calib_samples = 3;
+    auto kf = std::make_shared<IESKF>();
+    IMUProcessor processor(cfg, kf);
+    SyncPackage init;
+    init.cloud_end_time = 10.0;
+    const V3D gravity(0, 0, 9.81);
+    for (double t : {9.98, 9.99, 10.0})
+        init.imus.emplace_back(gravity, V3D::Zero(), t);
+    ASSERT_TRUE(processor.initialize(init));
+
+    // 缺口 400 ms，之后 100 ms 以 1 rad/s 转动，预积分应只覆盖后者。
+    SyncPackage after;
+    after.cloud_start_time = 10.4;
+    after.cloud_end_time = 10.5;
+    for (double t : {10.4, 10.45, 10.5})
+        after.imus.emplace_back(gravity, V3D::UnitZ(), t);
+    processor.undistort(after);
+    const auto& rot = kf->x().r_wi;
+    EXPECT_NEAR(std::atan2(rot(1, 0), rot(0, 0)), 0.1, 1e-6);
+}
+
+TEST(MappingImu, SplitsLookaheadIntervalAtScanEnd) {
+    Config cfg;
+    cfg.undistort_enable = false;
+    cfg.imu_calib_samples = 3;
+    auto kf = std::make_shared<IESKF>();
+    IMUProcessor processor(cfg, kf);
+    const V3D gravity(0, 0, 9.81);
+    SyncPackage init;
+    init.cloud_end_time = 10.0;
+    for (double t : {9.98, 9.99, 10.0})
+        init.imus.emplace_back(gravity, V3D::Zero(), t);
+    ASSERT_TRUE(processor.initialize(init));
+
+    // 角速度从 0 线性增加至 2 rad/s。10.02 的前瞻样本也会出现在第二包。
+    SyncPackage frame;
+    frame.cloud_start_time = 10.0;
+    frame.cloud_end_time = 10.015;
+    for (double t : {10.0, 10.01, 10.02})
+        frame.imus.emplace_back(gravity, V3D(0, 0, 50.0 * (t - 10.0)), t);
+    processor.undistort(frame);
+    const auto& rot = kf->x().r_wi;
+    EXPECT_NEAR(std::atan2(rot(1, 0), rot(0, 0)), 25.0 * 0.015 * 0.015, 1e-8);
+
+    frame.cloud_start_time = frame.cloud_end_time;
+    frame.cloud_end_time = 10.04;
+    frame.imus.clear();
+    for (double t : {10.02, 10.03, 10.04})
+        frame.imus.emplace_back(gravity, V3D(0, 0, 50.0 * (t - 10.0)), t);
+    processor.undistort(frame);
+    EXPECT_NEAR(std::atan2(rot(1, 0), rot(0, 0)), 0.04, 1e-8);
 }
 
 int main(int argc, char** argv) {

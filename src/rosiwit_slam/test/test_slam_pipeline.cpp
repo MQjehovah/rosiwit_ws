@@ -1,8 +1,13 @@
 #include <gtest/gtest.h>
 #include "slam_core/slam_pipeline.h"
+#include "algorithms/localization/localization_pipeline.h"
 #include "slam_core/slam_factory.h"
+#include "slam_core/map_files.h"
 
+#include <cstdlib>
+#include <cmath>
 #include <fstream>
+#include <limits>
 #include <string>
 
 using namespace rosiwit_slam;
@@ -128,4 +133,393 @@ TEST(SlamPipeline, InitRejectsMalformedExtrinsicRotation) {
         "    imu_lidar_translation: [0.1, 0.2, 0.3]\n")));
     Eigen::Matrix4f T = Eigen::Matrix4f::Identity();
     EXPECT_FALSE(pipe->getLidarToImu(T));
+}
+
+// 用同步入口确定性地模拟后台计算过程中到达的新命令，无需依赖线程调度。
+namespace rosiwit_slam {
+struct LocalizationTestAccess {
+    struct Candidate : IGlobalLocalizer {
+        std::string name() const override { return "test"; }
+        bool setMap(const std::string&, const CloudType::Ptr&) override { return true; }
+        bool localize(const CloudType::Ptr&, GlobalCandidate& out) override {
+            out.pose.trans.x() = 123.0;
+            out.score = 1.0;
+            return true;
+        }
+    };
+    struct Refine : IScanMatcher {
+        std::function<void()> during_match;
+        std::string name() const override { return "test"; }
+        void setTarget(const CloudType::Ptr&) override {}
+        bool match(const CloudType::Ptr&, const PoseStamped& pose, MatchResult& out) override {
+            during_match();
+            out.pose = pose;
+            out.fitness = 1.0;
+            out.converged = true;
+            return true;
+        }
+    };
+    struct EnvProbe : IGlobalLocalizer {
+        int updates = 0;
+        int last_size = -1;
+        std::string name() const override { return "env_probe"; }
+        bool setMap(const std::string&, const CloudType::Ptr&) override { return true; }
+        bool localize(const CloudType::Ptr&, GlobalCandidate&) override { return false; }
+        void updateEnvironment(const CloudType::Ptr& ov) override {
+            ++updates;
+            last_size = ov ? static_cast<int>(ov->size()) : -1;
+        }
+    };
+    static void runSearch(LocalizationPipeline& loc, std::function<void()> during_match) {
+        loc.m_map.reset(new CloudType);
+        loc.m_map->push_back(PointType{});
+        loc.m_reloc_map_snap = loc.m_map;
+        loc.m_reloc_ready = true;
+        loc.m_relocalizer_name = "test";
+        loc.m_relocalizer.reset(new Candidate);
+        auto matcher = std::make_unique<Refine>();
+        matcher->during_match = std::move(during_match);
+        loc.m_global_matcher = std::move(matcher);
+        loc.m_global_request = true;
+        loc.m_global_scan = loc.m_map;
+        loc.m_global_scan_valid = true;
+        loc.m_global_scan_epoch = loc.m_reloc_epoch;
+        loc.m_global_scan_generation = loc.m_global_generation.load();
+        ASSERT_TRUE(loc.runGlobalRelocOnce());
+    }
+
+    static void verifyCommands() {
+        LocalizationPipeline loc;
+        runSearch(loc, [] {});
+        ASSERT_TRUE(loc.m_pending_init_valid);
+        EXPECT_FALSE(loc.m_pending_init_manual);
+        EXPECT_DOUBLE_EQ(loc.m_pending_init.trans.x(), 123.0);
+        loc.requestRelocalization();
+        runSearch(loc, [&] {
+            PoseStamped manual;
+            manual.trans.x() = 42.0;
+            loc.setInitPose(manual);
+        });
+        ASSERT_TRUE(loc.m_pending_init_valid);
+        EXPECT_TRUE(loc.m_pending_init_manual);
+        EXPECT_DOUBLE_EQ(loc.m_pending_init.trans.x(), 42.0);
+        loc.requestRelocalization();
+        runSearch(loc, [&] { loc.requestRelocalization(); });
+        EXPECT_FALSE(loc.m_pending_init_valid);
+        EXPECT_TRUE(loc.m_global_request);
+        EXPECT_TRUE(loc.m_pending_reloc);
+    }
+
+    static void verifyMapAndOutput() {
+        int emitted = 0;
+        SlamPipeline pipe;
+        pipe.m_localization.reset(new LocalizationPipeline);
+        pipe.setOutputCallback([&](const SlamOutput&) { ++emitted; });
+        SlamPipeline::LocFrame f{};
+        f.t_enqueue = std::chrono::steady_clock::now();
+        f.frame.end_time = 11.0;
+        MapData data;
+        data.meta.map_id = "/tmp/rosiwit_regression_missing/map";
+        KeyFrame kf;
+        kf.cloud.reset(new CloudType);
+        kf.cloud->push_back(PointType{});
+        data.keyframes.push_back(kf);
+        ASSERT_TRUE(pipe.loadLocalizationMapData(data));
+        pipe.handleLocalization(f);
+        EXPECT_EQ(emitted, 0);
+
+        // 已成功装过地图时，文件探测失败也必须撤销就绪标记。
+        EXPECT_FALSE(pipe.loadMapForLocalization("", PoseStamped{}));
+        EXPECT_FALSE(pipe.setPipelineMode("localization"));
+        EXPECT_EQ(pipe.localizationStatus(), ILocalization::LOST);
+        ASSERT_TRUE(pipe.loadLocalizationMapData(data));
+        data.keyframes.clear();
+        ASSERT_FALSE(pipe.loadLocalizationMapData(data));
+        EXPECT_FALSE(pipe.setPipelineMode("localization"));
+    }
+
+    static void verifyPoseValidation() {
+        struct Snapshot : LocalizationPipeline {
+            PoseStamped pose;
+            Status status = INIT;
+            void onLidar(const LidarFrame&) override {}
+            Status getStatus() override { return status; }
+            bool getPose(PoseStamped& out) override { out = pose; return true; }
+        };
+        SlamPipeline pipe;
+        auto* snapshot = new Snapshot;
+        pipe.m_localization.reset(snapshot);
+        pipe.m_localization_map_loaded = true;
+        int emitted = 0;
+        pipe.setOutputCallback([&](const SlamOutput&) { ++emitted; });
+        SlamPipeline::LocFrame frame{};
+        frame.t_enqueue = std::chrono::steady_clock::now();
+        for (auto state : {ILocalization::INIT, ILocalization::LOCALIZED, ILocalization::LOST}) {
+            snapshot->status = state;
+            snapshot->pose = PoseStamped{};
+            const int before = emitted;
+            pipe.handleLocalization(frame);
+            snapshot->pose.time = std::numeric_limits<double>::infinity();
+            pipe.handleLocalization(frame);
+            snapshot->pose.time = 1.0;
+            snapshot->pose.trans.x() = std::numeric_limits<double>::quiet_NaN();
+            pipe.handleLocalization(frame);
+            EXPECT_EQ(emitted, before);
+            snapshot->pose.trans.x() = 2.0;
+            pipe.handleLocalization(frame);
+            EXPECT_EQ(emitted, before + 1);
+        }
+    }
+
+    static void verifyWorkingMap() {
+        char root[] = "/tmp/rosiwit_autoupdate_XXXXXX";
+        ASSERT_NE(::mkdtemp(root), nullptr);
+        const std::string folder = std::string(root) + "/floor1";
+        const std::string config = std::string(root) + "/test.yaml";
+        std::ofstream(config) << "localization:\n  pipeline:\n    relocalizer: none\n"
+                                "    map_maintainer: overlay\n    motion_prior: constant_velocity\n"
+                                "    matcher: pp_icp\n    local_map: radius_submap\n"
+                                "  maintainer:\n    shadow: false\n";
+        LocalizationPipeline loc;
+        ASSERT_TRUE(loc.init(config));
+        auto& cfg = loc.m_maintainer_cfg;
+        cfg.voxel = 0.3;
+        cfg.persistency_unit = 0;
+        cfg.persistency_hit_gain = 8;
+        cfg.persist_hits = 1;
+        cfg.novel_min_cluster = 1;
+        cfg.delta_min = 0.0;
+        cfg.base_voxel_w = 128;
+        cfg.match_w_min = 128;
+        loc.m_maintainer->configure(cfg);
+        MapData data;
+        data.meta.map_id = folder + "/map";
+        KeyFrame k;
+        k.cloud.reset(new CloudType);
+        PointType p{};
+        p.x = 1.1f;
+        k.cloud->push_back(p);
+        data.keyframes.push_back(k);
+        ASSERT_TRUE(loc.setMapData(data));
+        CloudType::Ptr observation(new CloudType);
+        p.x = 4.1f;
+        observation->push_back(p);
+        PoseStamped pose;
+        pose.time = 3;
+        MapUpdateWorker::Job job{MapUpdateWorker::Kind::Merge, pose, observation, {}};
+        job.gen = loc.m_map_gen.load();
+        const auto initial = loc.m_maintainer->version();
+        cfg.shadow = true;
+        loc.onMapUpdateJob(job);
+        EXPECT_TRUE(loc.m_maintainer->version() == initial);
+        EXPECT_FALSE(loc.requestWorkingMapSave(loc.m_next_save));
+        cfg.shadow = false;
+        for (int i = 0; i < 10; ++i) loc.onMapUpdateJob(job);
+        auto version = loc.m_maintainer->version();
+        ASSERT_GT(version.geo, initial.geo);
+
+        // 不创建目录，先触发一次真实的写入失败。目录恢复后即使版本不变也要重试。
+        auto waitIdle = [&] {
+            std::unique_lock<std::mutex> lk(loc.m_save_mu);
+            return loc.m_save_cv.wait_for(lk, std::chrono::seconds(8), [&] {
+                return !loc.m_save_req && !loc.m_save_busy;
+            });
+        };
+        ASSERT_TRUE(loc.requestWorkingMapSave(loc.m_next_save));
+        ASSERT_TRUE(waitIdle());
+        ASSERT_EQ(loc.m_save_fail_n.load(), 1u);
+        EXPECT_TRUE(version.anyChanged(loc.m_saved_version));
+        EXPECT_FALSE(loc.requestWorkingMapSave(std::chrono::steady_clock::now()));
+        ASSERT_EQ(::mkdir(folder.c_str(), 0700), 0);
+        ASSERT_TRUE(loc.requestWorkingMapSave(loc.m_next_save));
+        ASSERT_TRUE(waitIdle());
+        ASSERT_EQ(loc.m_save_ok_n.load(), 1u);
+        EXPECT_FALSE(loc.requestWorkingMapSave(loc.m_next_save));
+        MapModel saved;
+        ASSERT_TRUE(saved.load(workingMapPath(data.meta.map_id)));
+        ASSERT_EQ(saved.size(), 2u);
+        size_t novel = 0;
+        for (size_t i = 0; i < saved.size(); ++i) {
+            if (saved.points->points[i].x < 4) continue;
+            ++novel;
+            const auto& m = saved.meta[i];
+            EXPECT_GE(m.w, 64);
+            EXPECT_LT(m.w, 128);
+            EXPECT_TRUE(m.flags & VoxelMeta::kNovel);
+            EXPECT_FALSE(mapPointMatchable(m, 128));
+        }
+        EXPECT_EQ(novel, 1u);
+
+        // 新楼层相同坐标是原始几何，不能继承旧图未确认点的权重或待插入的增量。
+        loc.m_store_delta = observation;
+        loc.m_target_ready = true;
+        data.meta.map_id = std::string(root) + "/floor2";
+        data.keyframes[0].cloud = observation;
+        ASSERT_TRUE(loc.setMapData(data));
+        EXPECT_FALSE(loc.m_store_delta);
+        EXPECT_FALSE(loc.m_target_ready.load());
+        ASSERT_EQ(loc.m_model->size(), 1u);
+        EXPECT_FLOAT_EQ(loc.m_model->meta.front().w, 128);
+        const auto second = loc.m_maintainer->version();
+        loc.onMapUpdateJob(job);
+        EXPECT_TRUE(loc.m_maintainer->version() == second);
+
+        // 裁剪中心远离所有地图点。后台不得向跟踪线程交接空匹配器。
+        pose.trans.x() = 10000.0;
+        loc.requestTargetBuild(pose, false);
+        for (int i = 0; i < 500 && loc.m_target_building.load(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        EXPECT_FALSE(loc.m_target_building.load());
+        EXPECT_FALSE(loc.m_target_ready.load());
+    }
+
+    static void verifyElevator() {
+        LocalizationPipeline loc;
+        loc.m_abs_cfg.enabled = true;
+        loc.m_abs_cfg.window = 0.5;
+        loc.m_base_r_valid = true;
+        loc.m_elevator_2d_primary.store(true);
+        loc.m_elevator_lock.store(true);
+        loc.m_handover_good = 14;
+        PoseStamped p, out;
+        p.time = 10;
+        p.trans.x() = 2.0;
+        loc.onAbsolute(p, Eigen::Matrix<double, 6, 6>::Identity());
+        ASSERT_TRUE(loc.elevator2dLidarPose(10.1, out));
+        EXPECT_FALSE(loc.elevator2dLidarPose(10.6, out));
+        EXPECT_FALSE(loc.elevator2dLidarPose(9.4, out));
+        MapData data;
+        data.meta.map_id = "/tmp/rosiwit_regression_missing/floor2";
+        EXPECT_FALSE(loc.setMapData(data));
+        EXPECT_FALSE(loc.elevator2dLidarPose(10.2, out));
+        EXPECT_FALSE(loc.m_has_abs);
+        EXPECT_FALSE(loc.m_elevator_lock.load());
+        EXPECT_TRUE(loc.m_elevator_2d_primary.load());
+        EXPECT_EQ(loc.m_handover_good.load(), 0);
+    }
+    static void verifyEnvironmentRefresh() {
+        char root[] = "/tmp/rosiwit_envrefresh_XXXXXX";
+        ASSERT_NE(::mkdtemp(root), nullptr);
+        const std::string config = std::string(root) + "/test.yaml";
+        std::ofstream(config) << "localization:\n  pipeline:\n    relocalizer: none\n"
+                                  "    map_maintainer: overlay\n    motion_prior: constant_velocity\n"
+                                  "    matcher: pp_icp\n    local_map: radius_submap\n"
+                                  "  maintainer:\n    shadow: false\n";
+        LocalizationPipeline loc;
+        ASSERT_TRUE(loc.init(config));
+        auto& cfg = loc.m_maintainer_cfg;
+        cfg.voxel = 0.3;
+        cfg.persistency_unit = 0;
+        cfg.persistency_hit_gain = 8;
+        cfg.persist_hits = 1;
+        cfg.novel_min_cluster = 1;
+        cfg.delta_min = 0.0;
+        cfg.base_voxel_w = 100;
+        cfg.match_w_min = 128;
+        cfg.shadow = false;
+        loc.m_maintainer->configure(cfg);
+        MapData data;
+        data.meta.map_id = std::string(root) + "/map";
+        KeyFrame k;
+        k.cloud.reset(new CloudType);
+        PointType base{};
+        base.x = base.y = base.z = 0.0f;
+        base.normal_x = base.normal_y = base.normal_z = 0.0f;
+        base.curvature = 0.0f;
+        base.intensity = 0.0f;
+        k.cloud->push_back(base);
+        data.keyframes.push_back(k);
+        ASSERT_TRUE(loc.setMapData(data));
+        auto probe = std::make_unique<EnvProbe>();
+        auto* raw = probe.get();
+        loc.m_relocalizer = std::move(probe);
+        loc.m_relocalizer_name = "env_probe";
+
+        const auto lifelong = [&] {
+            MapUpdateWorker::Job job{MapUpdateWorker::Kind::Lifelong, {}, {}, {}};
+            job.gen = loc.m_map_gen.load();
+            loc.onMapUpdateJob(job);
+        };
+        const auto merge = [&](const V3D& p) {
+            PoseStamped pose;
+            pose.time = 1.0;
+            CloudType::Ptr c(new CloudType);
+            PointType q{};
+            q.x = static_cast<float>(p.x());
+            q.y = static_cast<float>(p.y());
+            q.z = static_cast<float>(p.z());
+            c->push_back(q);
+            MapUpdateWorker::Job job{MapUpdateWorker::Kind::Merge, pose, c, {}};
+            job.gen = loc.m_map_gen.load();
+            loc.onMapUpdateJob(job);
+        };
+
+        lifelong();
+        EXPECT_EQ(raw->updates, 1);
+        EXPECT_EQ(raw->last_size, 0);
+
+        // 提交一个 overlay 点, 刷新应带上非空环境.
+        merge(V3D(2.0, 0.0, 0.0));
+        lifelong();
+        EXPECT_GT(raw->updates, 1);
+        EXPECT_GT(raw->last_size, 0);
+        const int size_before_replace = raw->last_size;
+
+        // 同点数替换: 判死 A 后在别处提交 B, 刷新不能只看 点数.
+        cfg.novel_min_cluster = 1000;
+        loc.m_maintainer->configure(cfg);
+        for (int i = 0; i < 40; ++i) merge(V3D(3.0, 0.0, 0.0));
+        EXPECT_EQ(loc.m_maintainer->snapshotOverlay()->size(), 0u)
+            << "旧 overlay 点应已被 free 证据删除";
+        cfg.novel_min_cluster = 1;
+        loc.m_maintainer->configure(cfg);
+        merge(V3D(2.1, 0.0, 0.0));
+        loc.m_maintainer->reclaim();   // 回收旧死点, 只保留同体素的新点
+        const int before = raw->updates;
+        lifelong();
+        EXPECT_GT(raw->updates, before) << "等量替换也必须刷新环境";
+        EXPECT_EQ(raw->last_size, size_before_replace);
+        {
+            const CloudType::Ptr ov = loc.m_maintainer->snapshotOverlay();
+            int old_pts = 0, new_pts = 0;
+            for (const auto& p : ov->points) {
+                if (std::fabs(p.x - 2.0f) < 1e-3f && std::fabs(p.y) < 1e-3f) ++old_pts;
+                if (std::fabs(p.x - 2.1f) < 1e-2f && std::fabs(p.y) < 1e-2f) ++new_pts;
+            }
+            EXPECT_EQ(old_pts, 0);
+            EXPECT_GE(new_pts, 1);
+        }
+
+        // 清空: 传空云, 让支持环境更新的实现丢弃旧几何.
+        loc.m_maintainer->setBaseMap(data.meta.map_id, loc.m_model);
+        const int before_clear = raw->updates;
+        lifelong();
+        EXPECT_GT(raw->updates, before_clear) << "清空也必须刷新环境";
+        EXPECT_EQ(raw->last_size, 0);
+    }
+};
+} // namespace rosiwit_slam
+
+TEST(SlamPipeline, DiscardsSupersededRelocalization) {
+    LocalizationTestAccess::verifyCommands();
+}
+TEST(SlamPipeline, RejectsEmptyMapAndInvalidSnapshot) {
+    LocalizationTestAccess::verifyMapAndOutput();
+}
+TEST(SlamPipeline, OnlyPublishesFiniteStampedPoses) {
+    LocalizationTestAccess::verifyPoseValidation();
+}
+TEST(SlamPipeline, RejectsStaleAndPreviousFloorObservations) {
+    LocalizationTestAccess::verifyElevator();
+}
+TEST(SlamPipeline, WorkingMapRetryAndFloorIsolation) {
+    LocalizationTestAccess::verifyWorkingMap();
+}
+TEST(SlamPipeline, RelocalizerEnvironmentRefreshesOnReplaceAndClear) {
+    LocalizationTestAccess::verifyEnvironmentRefresh();
+}
+
+int main(int argc, char** argv) {
+    ::testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
 }

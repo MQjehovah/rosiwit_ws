@@ -650,6 +650,8 @@ private:
     // 不再自己 std::async —— 线程由组装根持有。
     // 在途计数用于析构等待: 任务体捕获了 this, 绝不能析构后还在跑。
     std::atomic<bool> map_switch_busy_{false};
+    // 单线程服务队列访问；控制线程闭包持有请求，覆盖排队及超时后的装载期。
+    std::weak_ptr<const xzrobot_ros_dependency::SwitchMap::Request> pending_switch_;
     /// 扩展建图会话中 (App 的 update_map_operation 之后, 直到切走模式/存图完成)。
     std::atomic<bool> extending_{false};
     // 2026-12-01: 最后一次 LOCALIZATION 态的位姿 (core 系)。

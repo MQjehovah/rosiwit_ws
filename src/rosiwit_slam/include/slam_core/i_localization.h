@@ -30,9 +30,9 @@ public:
     enum Status { INIT, LOCALIZED, LOST };
     virtual ~ILocalization() = default;
     virtual bool init(const std::string& config_path) = 0;
-    virtual void setMap(const std::string& map_name) = 0;
+    virtual bool setMap(const std::string& map_name) = 0;
     /// 中立地图数据加载；ROS1 xzmap 适配层使用。
-    virtual void setMapData(const MapData& /*data*/) {}
+    virtual bool setMapData(const MapData& /*data*/) { return false; }
     /// 取消正在进行的 setMap；实现可在阶段间检查并提前返回。
     virtual void cancelSetMap() {}
     virtual void setInitPose(const PoseStamped& pose) = 0;

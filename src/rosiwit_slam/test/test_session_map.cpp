@@ -534,6 +534,79 @@ TEST(SessionMap, LastKeyframePoseTracksNewestKeyframe) {
   EXPECT_DOUBLE_EQ(p.trans.x(), 2.0);
 }
 
+TEST(SessionMap, SettledTransientDoesNotVoteAgainOnRevisit) {
+  for (bool leaving : {false, true}) {
+    SessionMap sm;
+    sm.configure(cfgKfEveryUpdate(10, 0.25, 100));
+    sm.reset(makePose(0), 0);
+    auto once = makeCloud({{0.1, 0, 0}});
+    auto other = makeCloud({{5.1, 0, 0}});
+    sm.update(*once, makePose(0));
+    sm.update(*other, makePose(0));
+    auto out = leaving ? sm.popLeavingKfs(makePose(15).trans) : sm.popAllKfs(true);
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_TRUE(out.front().world->empty());
+    sm.update(*once, makePose(0));
+    sm.update(*other, makePose(0));
+    EXPECT_EQ(sm.size(), 1u);
+    auto all = sm.popAllKfs(false);
+    ASSERT_EQ(all.size(), 3u);
+    EXPECT_TRUE(all[1].world->empty());
+    EXPECT_EQ(sm.sizeCached(), 0u);
+  }
+}
+
+TEST(SessionMap, CachedSizeReflectsWritesWithoutDebugCloudReads) {
+  SessionMap sm;
+  sm.configure(cfgKfEveryUpdate(25, 0.25, 3));
+  sm.reset(makePose(0), 0);
+  auto cloud = makeCloud({{1, 0, 0}, {2, 0, 0}, {3, 0, 0}, {4, 0, 0}});
+  sm.update(*cloud, makePose(0));
+  EXPECT_EQ(sm.sizeCached(), 3u);
+  EXPECT_EQ(sm.size(), 3u);
+  auto saved = sm.snapshot();
+  sm.deactivate();
+  EXPECT_EQ(sm.sizeCached(), 0u);
+  sm.restore(saved);
+  EXPECT_EQ(sm.sizeCached(), 3u);
+  sm.reset(makePose(0), 1);
+  EXPECT_EQ(sm.sizeCached(), 0u);
+}
+
+TEST(SessionMap, MoreThan255KeyframesKeepAccurateVotes) {
+  SessionMap sm;
+  sm.configure(cfgKfEveryUpdate(25, 0.25, 100));
+  sm.reset(makePose(0), 0);
+  auto cloud = makeCloud({{1, 0, 0}});
+  for (int i = 0; i < 300; ++i) sm.update(*cloud, makePose(0));
+  sm.popAllKfs(true, 2);
+  sm.update(*makeCloud({{2, 0, 0}}), makePose(0));
+  EXPECT_EQ(sm.sizeCached(), 2u);
+  EXPECT_EQ(sm.size(), 2u);
+}
+
+TEST(SessionMap, SettlementUsesStoredPointPrecisionAndActualFirstPose) {
+  SessionMap sm;
+  sm.configure(cfgKfEveryUpdate(25, 1.0, 100));
+  sm.reset(makePose(0), 0);
+  sm.update(*makeCloud({{0.5, 0, 0}}), makePose(0.499999999));
+  sm.update(*makeCloud({{1.0, 0, 0}}), makePose(0));
+  auto out = sm.popAllKfs(false);
+  ASSERT_EQ(out.size(), 2u);
+  EXPECT_DOUBLE_EQ(out.front().pose.trans.x(), 0.499999999);
+  EXPECT_EQ(out.front().world->size(), 1u);
+  EXPECT_EQ(out.back().world->size(), 1u);
+}
+
+TEST(SessionMap, ViewCapLimitsToMaxPoints) {
+  SessionMap sm;
+  sm.configure(cfgKfEveryUpdate(25, 0.25, 3));
+  sm.reset(makePose(0), 0);
+  sm.update(*makeCloud({{1, 0, 0}, {2, 0, 0}, {3, 0, 0}, {4, 0, 0}}), makePose(0));
+  EXPECT_EQ(sm.size(), 3u);
+  EXPECT_EQ(sm.pointsWorld()->size(), 3u);
+}
+
 int main(int argc, char** argv) {
     testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

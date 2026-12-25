@@ -109,18 +109,21 @@ bool GicpLocalization::init(const std::string& config_path) {
     return true;
 }
 
-void GicpLocalization::setMap(const std::string& map_name) {
+bool GicpLocalization::setMap(const std::string& map_name) {
+    has_map_ = false;
+    current_pose_ = PoseStamped{};
     map_cloud_.reset(new CloudType());
-    if (pcl::io::loadPCDFile(map_name, *map_cloud_) == -1) {
+    if (pcl::io::loadPCDFile(map_name, *map_cloud_) == -1 || map_cloud_->empty()) {
         std::cerr << "[GicpLocalization] Failed to load map: " << map_name << std::endl;
-        has_map_ = false;
-        return;
+        return false;
     }
     std::cout << "[GicpLocalization] Loaded map: " << map_name
               << " (" << map_cloud_->size() << " pts)" << std::endl;
     downsampled_map_ = downsampleCloud(map_cloud_, voxel_resolution_);
+    if (!downsampled_map_ || downsampled_map_->empty()) return false;
     has_map_ = true;
     status_ = INIT;
+    return true;
 }
 
 void GicpLocalization::setInitPose(const PoseStamped& pose) {
@@ -318,7 +321,7 @@ ILocalization::Status GicpLocalization::getStatus() {
 }
 
 bool GicpLocalization::getPose(PoseStamped& out) {
-    if (status_ == LOST) return false;
+    if (!has_map_ || status_ == LOST || current_pose_.time < 0.0) return false;
     out = current_pose_;
     return true;
 }
