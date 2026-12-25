@@ -10,23 +10,24 @@ E01～E10 已完成代码修复并补充 C++ 回归测试（核心纯逻辑 + �
 
 | 编号 | 状态 | 主要修复 | 验证 |
 |---|---|---|---|
-| E01 | 已修复 | 交接由核心统一拥有：应用层关闭只是“请求退出”（ExitPending），2D 继续按电梯窗口完整采纳；3D 连续 15 帧稳定（收敛、被接收、fitness 达恢复线）且有 2D 时一致（≤0.3 m / 3°）才确认接管；单帧高分不关闭；超过 `handover_timeout` 进入显式的超时降级（不是“接管成功”）。ROS 侧 `feedAllowed` 改为跟随核心相位，不再“一次 3D 健康”或固定 3 s 就停发。 | `test_elevator_gate`（门控语义、交接判定）；`test_absolute_anchor` 的 `ElevatorHandoverPipeline.*`（退出后 2D 仍被采纳、单帧不关闭、15 帧接管、超时状态、换图清计数） |
+| E01 | 已修复 | 交接由核心统一拥有：应用层关闭只是“请求退出”（ExitPending），2D 继续按电梯窗口完整采纳；3D 连续 15 帧稳定（收敛、被接收、fitness 达恢复线）且有 2D 时一致（≤0.3 m / 3°）才确认接管；单帧高分不关闭；超过 `handover_timeout` 进入显式的超时降级（不是“接管成功”）。ROS 侧 `feedAllowed` 改为跟随核心相位，不再“一次 3D 健康”或固定 3 s 就停发。相位、计时起点、确认器只由定位 worker 在帧边界推进，ROS 回调线程只登记请求（最多晚一帧生效），避免关闭落在一帧中间时用旧计时起点判出假超时。 | `test_elevator_gate`（门控语义、交接判定）；`test_absolute_anchor` 的 `ElevatorHandoverPipeline.*`（退出后 2D 仍被采纳、关闭请求在帧边界生效、单帧不关闭、15 帧接管、超时状态、换图清计数） |
 | E02 | 部分 | 装载期间发布循环不再整体静默：以 5 Hz 发 `INIT` + 零位姿的状态消息并保持 TF 占位，旧图坐标不发，明确表示楼层坐标无效。**未做**：相对定位独立运行、后台预装目标地图（依赖第三、五节）。 | ROS1 编译 + 走查（接口 glue 无单测） |
-| E03 | 已修复 | 加载代号 `switch_gen_`：静态栅格、切图初值、2D 定位器状态、在途 2D 任务都带代号，换图判定同时看指针与代号；切图开始即清空旧层栅格，目标层栅格缺失时清空定位器并上报“该层 2D 定位不可用”；历史位姿只允许同图兜底，跨层初值无效时报错并让核心走地图默认位姿 + 重定位；播种缓存只收应用层可用初值并带代号；任务投递前复核代号；核心消费时丢弃早于新图首帧的观测。 | `test_map_switch_rules`（ROS1 gtest）；`ObservationOlderThanMapLoadIsDropped` |
+| E03 | 已修复 | 加载代号 `switch_gen_`：静态栅格、切图初值、2D 定位器状态、在途 2D 任务都带代号，换图判定同时看指针与代号；切图开始即清空旧层栅格，目标层栅格缺失时清空定位器并上报“该层 2D 定位不可用”；历史位姿只允许同图兜底，跨层初值无效时**不下发任何初始位姿**（核心保持未初始化，走冷启动全局重定位）并报错；播种缓存只收应用层可用初值并带代号；任务投递前复核代号；核心消费时丢弃早于新图首帧的观测（传感器时间倒退时基准跟着重置）。 | `test_map_switch_rules`（ROS1 gtest）；`ObservationOlderThanMapLoadIsDropped`、`ObservationAcceptedAfterTimeJumpBackwards` |
 | E04 | 已修复 | 3D 被拒帧的 2D 修正写入同一个 ESKF，帧输出取融合器预测，与高频输出同源；高频预测执行与帧输出相同的电梯姿态锁。 | `Rejected3dFeedsSameEstimatorAsHighRate`（帧输出与高频差由 0.20 m 降到 <0.01 m） |
-| E05 | 已修复 | 大修正重锚只注入通过方向门的分量，航向仅可信才改；不可信来源要先过连续确认（`corridor_weak_confirm_frames` 份独立观测残差一致且 2D/3D 同期位移一致），重锚后保持输出限速；小修正单帧步长受输出限速预算约束（修复先验锚在未限速位姿与限速输出打架导致的位姿卡住）。 | `BigUntrustedCorrectionKeepsUntrustedAxes`（文档反例：Y、航向不变）、`BigUntrustedCorrectionNeedsConfirmation`；`test_localization_consensus` 的 `AbsBigCorrection.*` |
-| E06 | 已修复 | 残差相对观测时刻的融合估计计算，交给融合器的合成观测时间仍为观测时刻；ROS 侧轮速里程计按时间戳入队并插值到扫描时刻（乱序丢弃、断档不插值、不向未来外推）；NDT 更新带扫描时间戳。 | `test_timed_odom_history`；`ResidualUsesEstimateAtObservationTime`（夹具的 ESKF 无 IMU 传播，末帧滞后旧 0.13 m / 新 0.08 m / 无观测 2.45 m，阈值 0.10 m） |
+| E05 | 已修复 | 大修正重锚只注入通过方向门的分量，航向仅可信才改；不可信来源要先过连续确认（`corridor_weak_confirm_frames` 份独立观测残差一致且 2D/3D 同期位移一致），重锚后保持输出限速；小修正单帧步长受输出限速预算约束（修复先验锚在未限速位姿与限速输出打架导致的位姿卡住）。运动容差按观测间隔归一（`motion_slack_m` 是每秒容差）。**边界**：10 Hz 下运动门只能识别车速约 ≥0.7 m/s 时的冻结 2D 源；更低速时两份观测间的位移差在噪声以内，靠残差一致性（0.5 m）和限幅重锚兜底。 | `BigUntrustedCorrectionKeepsUntrustedAxes`（文档反例：Y、航向不变）、`BigUntrustedCorrectionNeedsConfirmation`；`test_localization_consensus` 的 `AbsBigCorrection.*`（含 1 m/s 冻结源被拒、0.35 m/s 正常同步被确认） |
+| E06 | 已修复 | 残差相对观测时刻的融合估计计算，交给融合器的合成观测时间仍为观测时刻；ROS 侧轮速里程计按时间戳入队并插值到扫描时刻（乱序丢弃、断档不插值、不向未来外推），插值不到时回退到最新样本并计数；NDT 更新带扫描时间戳。 | `test_timed_odom_history`；`ResidualUsesEstimateAtObservationTime`（夹具的 ESKF 无 IMU 传播，末帧滞后旧 0.13 m / 新 0.08 m / 无观测 2.45 m，阈值 0.10 m） |
 | E07 | 已修复 | 3D 局部目标为空时按“本帧无 3D 证据”处理：跳过匹配，继续 2D / 绝对观测 / 运动传播与健康判定；有合格平面证据则被消费，无证据则连续不健康帧后如实 LOST。 | `EmptyTargetTest.*` |
 | E08 | 已修复 | NDT 重定位态退出改看“估计相对同期里程计预测的修正量”与有效覆盖（不再比较相邻最终位姿）；被拒绝/点数不足的帧清零稳定计数；相邻更新间隔超过 0.5 s 清零；成功更新满 60 帧仍不稳定也退出。 | `test_ndt2d_localizer`（播种后前进/倒车、两好一坏一好、长间隔、帧数上限） |
-| E09 | 已修复 | NDT 输出候选峰差 `peak_margin`（旋转 90°/180° 的别名对同一份扫描的解释度差）；锚点级 = 解释度达标 + 峰差达标 + 已退出重定位态，否则协方差放大到强锚门限 1.5 倍以上（仍可用于跟踪，不算强锚）；电梯窗口内已锁定时实际作用的跟踪级观测不判丢，但不能当锁定证据；不可信来源的大修正只有锚点级观测才参与确认。 | `SquareCabinYawIsAmbiguous`、`PillarBreaksYawAmbiguity`、`InflateToTrackingGradeKeepsShapeAndExceedsStrong`、`TrackingGrade2dExemptsLostButNotAcquisition` |
+| E09 | 已修复 | NDT 输出候选峰差 `peak_margin`（旋转 90°/180° 的航向别名对同一份扫描的解释度差；**不覆盖**平移周期性别名和门外结构）；锚点级 = 解释度达标 + 峰差达标 + 已退出重定位态，否则协方差放大到强锚门限 1.5 倍以上（仍可用于跟踪，不算强锚）；电梯窗口内已锁定时实际作用的跟踪级观测不判丢，但不能当锁定证据；不可信来源的大修正只有锚点级观测才参与确认。 | `SquareCabinYawIsAmbiguous`、`PillarBreaksYawAmbiguity`、`InflateToTrackingGradeKeepsShapeAndExceedsStrong`、`TrackingGrade2dExemptsLostButNotAcquisition` |
 | E10 | 已修复 | 2D 主模式：首个新鲜 2D 位姿到达才切主输出（之前核心照常跑 3D，解除 ROS 等发布位姿 / 核心等 2D 的互相等待）；交接超时后仍输出 2D（相位 ExitTimedOut、状态 INIT）；2D 断流超过 `handover_timeout` 退出主模式，走常规 3D 捕获或重定位；2D 未就绪即关闭直接 Off；ROS 播种的 5 s 超时判断前置。 | `ElevatorPrimaryPipeline.*`（就绪才切、第 4 s 才恢复 3D、2D 断流后 3D 重新捕获、交接中重开发 1、未就绪即关闭） |
 
 行为变化（需要现场知晓）：
 
 - 出梯后 2D 的电梯窗口不再固定 3 s：核心确认 3D 接管才结束；超时后非主模式按常规降级（3D 仍弱则 LOST → 重定位），主模式继续输出 2D 并保持 `INIT` 直到接管或 2D 断流。
-- 跨层切换时应用层初值无效（四元数全零/非有限）不再用上一张图的位姿兜底，机器人会从地图默认位姿起算并报错，需要检查 `/switch_map` 请求的 `initial_pose`。
+- 跨层切换时应用层初值无效（四元数全零/非有限）不再用上一张图的位姿兜底，也**不下发**初始位姿：核心保持未初始化并报错，等全局重定位；需要检查 `/switch_map` 请求的 `initial_pose`。
+- 2D 主模式乘梯途中 2D 断流超过 `handover_timeout` 会退出主输出、转 3D 重新捕获；应用层仍报在电梯内时，2D 恢复后不会自动切回主输出，要等下一次 `lift_type` 翻转。
 - 不可信 2D（NDT/AMCL）的大修正不再单帧重锚，需要连续两份一致观测，且受输出限速。
-- 2D 定位的轮速里程计按扫描时刻插值：里程计断流超过 0.5 s 的帧不推进滤波器。
+- 2D 定位的轮速里程计按扫描时刻插值：插值不到时回退到最新样本（日志 `odom_fallback=` 计数）。
 
 未新增 YAML 配置键；`localization.elevator.handover_timeout` 现在同时被核心读取（交接超时判定）。NDT 的搜索期上限（60 帧）与长间隔阈值（0.5 s）只有代码默认值，未接 YAML。
 

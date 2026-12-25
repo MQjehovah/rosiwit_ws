@@ -36,6 +36,14 @@ TEST(MapSwitchRules, SwitchSeedOnlyFromUsableAppPose) {
     EXPECT_TRUE(switchSeedUsable(true));
 }
 
+// 跨层切换: 只有应用层初值可用才向核心下发初始位姿. 否则不播种 —— 上一张图的位姿是另一个坐标系;
+// "位置 + 单位四元数 (yaw=0)"的伪种子同样不对 (toCoreBodyPose 只有在四元数全零时才走地图默认分支);
+// 让核心保持未初始化, 走冷启动全局重定位.
+TEST(MapSwitchRules, FloorSwitchAppliesInitPoseOnlyWhenUsable) {
+    EXPECT_FALSE(applyInitPoseOnFloorSwitch(false));
+    EXPECT_TRUE(applyInitPoseOnFloorSwitch(true));
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

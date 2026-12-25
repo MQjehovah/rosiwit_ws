@@ -280,14 +280,12 @@ Ros1SlamInterface::MapSwitchContext Ros1SlamInterface::beginMapSwitch(
     return ctx;
 }
 
-// App 给的位姿不合法 (空/非有限) 时用最近一次实际位姿兜底 (都是 base 系)。
+// App 给的位姿不合法 (空/非有限) 时用最近一次实际位姿兜底 (都是 base 系).
 // 2026-12-02 B-M2: 同图快路径也要走这个兜底, 否则空位姿仍归零。
-// 2026-12-25 (E03): 兜底只允许在**同一张图**上 (allow_last_pose_fallback=true); 跨层切换传 false ——
-// "最近一次位姿"是上一层的坐标, 两层原点/朝向不同时就是错误初值, 还会被写进目标层的播种缓存.
-// 没有可用初值时给干净的单位四元数: toCoreBodyPose 走 "default_map_pose" 分支 (核心从地图默认
-// 位姿起算, 等待重定位), 而不是把 NaN 带进核心.
+// 只用于**同一张图**的重设初值 (2026-12-25 E03): 跨层切换不走这里 (见 runMapLoadInline) ——
+// "最近一次位姿"是上一层的坐标, 两层原点/朝向不同时就是错误初值.
 geometry_msgs::PoseWithCovarianceStamped Ros1SlamInterface::effectiveInitPose(
-    const geometry_msgs::PoseWithCovarianceStamped& init_pose, bool allow_last_pose_fallback) {
+    const geometry_msgs::PoseWithCovarianceStamped& init_pose) {
     geometry_msgs::PoseWithCovarianceStamped eff = init_pose;
     const auto& q = init_pose.pose.pose.orientation;
     const double qn = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
@@ -298,7 +296,7 @@ geometry_msgs::PoseWithCovarianceStamped Ros1SlamInterface::effectiveInitPose(
     {
         std::lock_guard<std::mutex> lk(last_loc_mu_);
         age = last_any_time_.load() > 0.0 ? ros::WallTime::now().toSec() - last_any_time_.load() : -1.0;
-        if (map_switch::lastPoseFallbackAllowed(allow_last_pose_fallback, age)) {
+        if (map_switch::lastPoseFallbackAllowed(/*same_map=*/true, age)) {
             eff.pose.pose.position.x = last_any_pose_.trans.x();
             eff.pose.pose.position.y = last_any_pose_.trans.y();
             eff.pose.pose.position.z = last_any_pose_.trans.z();
@@ -312,16 +310,12 @@ geometry_msgs::PoseWithCovarianceStamped Ros1SlamInterface::effectiveInitPose(
             return eff;
         }
     }
-    if (!allow_last_pose_fallback) {
-        ROS_ERROR_STREAM("[ros1_slam] /switch_map: cross-floor switch with INVALID initial pose from the app"
-                         " (position/orientation not finite or zero quaternion): the last pose belongs to the"
-                         " previous floor and is NOT reused; core starts from the map default pose and waits"
-                         " for relocalization. Check the initial_pose in the switch_map request");
-    }
+    // 没有缓存: 单位四元数. 注意 toCoreBodyPose 只有在四元数**全零**时才走 "default_map_pose" 分支;
+    // 单位四元数 = 按消息位置 + yaw=0 下发显式种子 (同图快路径的既有行为, 核心的首帧种子校验负责把关).
     eff.pose.pose.orientation.x = 0.0;
     eff.pose.pose.orientation.y = 0.0;
     eff.pose.pose.orientation.z = 0.0;
-    eff.pose.pose.orientation.w = 1.0;   // 没有可用初值: 单位四元数 (让 toCoreBodyPose 走 "default_map_pose" 分支)
+    eff.pose.pose.orientation.w = 1.0;
     return eff;
 }
 
@@ -356,14 +350,14 @@ bool Ros1SlamInterface::runMapLoadInline(
         map_switch_busy_.store(false);
         return false;
     }
-    // 跨层切换: 不用"最近一次位姿"兜底 (那是上一层的坐标, E03); 初值无效时核心从地图默认位姿起算.
-    const geometry_msgs::PoseWithCovarianceStamped eff =
-        effectiveInitPose(init_pose, /*allow_last_pose_fallback=*/false);
+    // 跨层切换 (2026-12-25 E03): 不用"最近一次位姿"兜底 (那是上一层的坐标). 初值无效时**不下发**
+    // 任何初始位姿: 以前这里给"消息位置 + 单位四元数(yaw=0)"的显式种子, 甚至把 NaN 带进核心; 而单位
+    // 四元数并不走 toCoreBodyPose 的地图默认分支. 不下发 = 核心保持未初始化, 走冷启动全局重定位.
+    const auto& q0 = init_pose.pose.pose.orientation;
+    const double qn0 = std::sqrt(q0.x * q0.x + q0.y * q0.y + q0.z * q0.z + q0.w * q0.w);
+    const bool app_pose_ok = map_switch::appInitPoseUsable(init_pose.pose.pose.position.x,
+                                                           init_pose.pose.pose.position.y, qn0);
     {
-        const auto& q0 = init_pose.pose.pose.orientation;
-        const double qn0 = std::sqrt(q0.x * q0.x + q0.y * q0.y + q0.z * q0.z + q0.w * q0.w);
-        const bool app_pose_ok = map_switch::appInitPoseUsable(init_pose.pose.pose.position.x,
-                                                               init_pose.pose.pose.position.y, qn0);
         std::lock_guard<std::mutex> lk(switch_seed_mu_);
         // 换层播种: AMCL 必须用这张新图自己的目标位姿, 不能用换图前的核心位姿
         // (现场: 换层后 AMCL 被播到旧图 (-0.5,-53), expl≈0.02, 2D 全被拒 -> LOST).
@@ -389,7 +383,15 @@ bool Ros1SlamInterface::runMapLoadInline(
                          " 2D seed not set (gen " << ctx.gen << ")" << std::endl;
         }
     }
-    applyInitPose(eff, true);
+    if (map_switch::applyInitPoseOnFloorSwitch(app_pose_ok)) {
+        applyInitPose(init_pose, true);
+    } else {
+        ROS_ERROR_STREAM("[ros1_slam] /switch_map: cross-floor switch with INVALID initial pose from the app"
+                         " (position/orientation not finite or zero quaternion): no initial pose is applied."
+                         " The last pose belongs to the previous floor and is NOT reused; the core stays"
+                         " uninitialized and waits for global relocalization. Check the initial_pose in the"
+                         " switch_map request");
+    }
     map_switch_busy_.store(false);
     publishCurrentMapDir(currentMapPath());   // 新地图就绪: 反光贴节点按此目录加载
     std::cout << "[ros1_slam] /switch_map: localization map ready: " << ctx.base
@@ -446,7 +448,7 @@ bool Ros1SlamInterface::handleSwitchMap(
                     setCurrentMapPath(std::string());
                     return false;   // 需要真的重载
                 }
-                applyInitPose(effectiveInitPose(cmd.initial_pose, /*allow_last_pose_fallback=*/true), true);
+                applyInitPose(effectiveInitPose(cmd.initial_pose), true);
                 // ★同图快路径也必须同步 map_name: 否则 App 用正确名称重切同一张图时,
                 //   /slam/info 的 map_name 停留在上一次(可能错的)名称 (2026-11-26 实机:
                 //   手动切图错传 uuid 后, 再传正确名称 "1楼" 被快路径忽略)。
