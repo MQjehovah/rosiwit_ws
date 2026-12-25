@@ -18,8 +18,8 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 
-// 房间 [0,W]x[0,H]: 四面墙 + 一根柱子 (偏心, 破对称). 0.05m 栅格, 障碍=100, 内部=0.
-PlanarGrid makeRoom(double W = 6.0, double H = 4.0, double res = 0.05) {
+// 房间 [0,W]x[0,H]: 四面墙 + 一根柱子 (偏心, 破对称; pillar=false 不放). 0.05m 栅格, 障碍=100, 内部=0.
+PlanarGrid makeRoom(double W = 6.0, double H = 4.0, double res = 0.05, bool pillar = true) {
     PlanarGrid g;
     g.resolution = res;
     g.origin_x = -0.5;
@@ -35,6 +35,7 @@ PlanarGrid makeRoom(double W = 6.0, double H = 4.0, double res = 0.05) {
     };
     for (double t = -0.1; t <= W + 0.1; t += res / 2) { occ(t, 0.0); occ(t, H); }
     for (double t = -0.1; t <= H + 0.1; t += res / 2) { occ(0.0, t); occ(W, t); }
+    if (!pillar) return g;
     const double pcx = 0.72 * W, pcy = 0.62 * H;
     for (double x = pcx - 0.2; x <= pcx + 0.2; x += res / 2)
         for (double y = pcy - 0.2; y <= pcy + 0.2; y += res / 2) occ(x, y);
@@ -274,6 +275,136 @@ TEST(Ndt2dLocalizer, ExplainedAtIsAbsolute) {
     // (注意: 沿长方形的长墙平移 1m 墙点仍在同一面墙上, 解释度不会降多少 —— 那是几何本身如此)
     EXPECT_LT(loc.explainedAt(2.0, 2.0, 75.0 * kPi / 180.0, scan, 0.47, 0.0), 0.35);
     EXPECT_LT(loc.explainedAt(2.0, 2.0, 30.0 * kPi / 180.0, makeArcScan(1.2), 0.47, 0.0), 0.1);
+}
+
+// ---- 重定位态收敛判据 (2026-12-25 E08) ----
+// 旧判据比较相邻两帧的**最终位姿**: 要求帧间位移 < 2cm. 以 0.35m/s、10Hz 匀速进梯时理想帧间
+// 位移就是 3.5cm —— 完全跟准也永远退不出重定位态 (单帧修正上限一直是 1m 而不是 10cm).
+// 新判据: 估计相对**同期里程计预测**的修正量 dxy_corr/dyaw_corr 足够小, 且响应与有效覆盖达标.
+
+// 长房间 (12m x 3m), 车在 y=1.5 沿 x 每 0.1s 走 0.035m (0.35m/s). dir=+1 前进, -1 倒车.
+Ndt2dLocalizer driveLocalizer(double dir) {
+    const PlanarGrid long_room = makeRoom(12.0, 3.0);
+    Ndt2dLocalizer loc;
+    loc.configure(Ndt2dConfig());
+    loc.setMap(long_room);
+    const double x0 = dir > 0 ? 3.0 : 8.0;
+    const double sy = 5.0 * kPi / 180.0;
+    loc.initPose(x0 + 0.15, 1.5, 0.0, 0.09, 0.0, 0.09, sy * sy);   // 种子偏 15cm
+    loc.setOdometry(0.0, 0.0, 0.0);
+    return loc;
+}
+
+TEST(Ndt2dLocalizer, RelocalizingExitsWhileDrivingForward) {
+    const PlanarGrid long_room = makeRoom(12.0, 3.0);
+    Ndt2dLocalizer loc = driveLocalizer(+1.0);
+    ASSERT_TRUE(loc.relocalizing());
+    int frames = 0;
+    for (; frames < 10 && loc.relocalizing(); ++frames) {
+        const double x = 3.0 + 0.035 * (frames + 1);
+        loc.setOdometry(0.035 * (frames + 1), 0.0, 0.0);
+        ASSERT_TRUE(loc.update(castScan(long_room, x, 1.5, 0.0), 0.47, 0.0, 0.1 * frames))
+                << "frame " << frames;
+    }
+    EXPECT_FALSE(loc.relocalizing()) << "行驶中也应在几帧内收敛";
+    EXPECT_LE(frames, 5) << "收敛用时 frames=" << frames;
+    const AmclEstimate e = loc.estimate();
+    const double x_true = 3.0 + 0.035 * frames;
+    EXPECT_LT(std::hypot(e.x - x_true, e.y - 1.5), 0.06);
+}
+
+TEST(Ndt2dLocalizer, RelocalizingExitsWhileReversing) {
+    const PlanarGrid long_room = makeRoom(12.0, 3.0);
+    Ndt2dLocalizer loc = driveLocalizer(-1.0);
+    ASSERT_TRUE(loc.relocalizing());
+    int frames = 0;
+    for (; frames < 10 && loc.relocalizing(); ++frames) {
+        const double x = 8.0 - 0.035 * (frames + 1);
+        loc.setOdometry(-0.035 * (frames + 1), 0.0, 0.0);
+        ASSERT_TRUE(loc.update(castScan(long_room, x, 1.5, 0.0), 0.47, 0.0, 0.1 * frames))
+                << "frame " << frames;
+    }
+    EXPECT_FALSE(loc.relocalizing());
+    EXPECT_LE(frames, 5) << "倒车收敛用时 frames=" << frames;
+    const AmclEstimate e = loc.estimate();
+    const double x_true = 8.0 - 0.035 * frames;
+    EXPECT_LT(std::hypot(e.x - x_true, e.y - 1.5), 0.06);
+}
+
+// "两好、一坏、一好": 被拒绝的帧要打断稳定计数, 之后重新连续 3 帧稳定才退出.
+TEST(Ndt2dLocalizer, RejectedFrameBreaksRelocStableCount) {
+    Ndt2dLocalizer loc = makeLocalizer(room(), 2.0, 2.0, 30.0, 0.1, 5.0);
+    const std::vector<PlanarPoint> scan = castScan(room(), 2.0, 2.0, 30.0);
+    ASSERT_TRUE(loc.update(scan, 0.47, 0.0, 0.0));
+    ASSERT_TRUE(loc.update(scan, 0.47, 0.0, 0.1));
+    ASSERT_TRUE(loc.relocalizing()) << "只有 2 帧稳定, 还不该退出";
+    EXPECT_FALSE(loc.update(makeArcScan(1.2), 0.47, 0.0, 0.2)) << "对不上的扫描被拒绝";
+    EXPECT_TRUE(loc.update(scan, 0.47, 0.0, 0.3));
+    EXPECT_TRUE(loc.relocalizing()) << "坏帧之后稳定计数应从头起算";
+    EXPECT_TRUE(loc.update(scan, 0.47, 0.0, 0.4));
+    EXPECT_TRUE(loc.relocalizing());
+    EXPECT_TRUE(loc.update(scan, 0.47, 0.0, 0.5));
+    EXPECT_FALSE(loc.relocalizing()) << "重新连续 3 帧稳定后退出";
+}
+
+// 两次更新间隔太久 (任务被延迟/降频): 中间的运动没有约束, 稳定计数不能接着算.
+TEST(Ndt2dLocalizer, LongGapClearsRelocStableCount) {
+    Ndt2dLocalizer loc = makeLocalizer(room(), 2.0, 2.0, 30.0, 0.1, 5.0);
+    const std::vector<PlanarPoint> scan = castScan(room(), 2.0, 2.0, 30.0);
+    ASSERT_TRUE(loc.update(scan, 0.47, 0.0, 0.0));
+    ASSERT_TRUE(loc.update(scan, 0.47, 0.0, 0.1));
+    ASSERT_TRUE(loc.update(scan, 0.47, 0.0, 0.9));   // 间隔 0.8s > 0.5s
+    EXPECT_TRUE(loc.relocalizing()) << "长间隔之后的这一帧只能算第 1 帧稳定";
+    ASSERT_TRUE(loc.update(scan, 0.47, 0.0, 1.0));
+    EXPECT_TRUE(loc.relocalizing());
+    ASSERT_TRUE(loc.update(scan, 0.47, 0.0, 1.1));
+    EXPECT_FALSE(loc.relocalizing());
+}
+
+// 搜索期上限: 一直不稳定的重定位态不能无限保持 1m 的宽松修正上限.
+TEST(Ndt2dLocalizer, RelocalizingEndsAtFrameCap) {
+    const PlanarGrid long_room = makeRoom(12.0, 3.0);
+    Ndt2dConfig cfg;
+    cfg.reloc_max_frames = 6;
+    Ndt2dLocalizer loc;
+    loc.configure(cfg);
+    loc.setMap(long_room);
+    loc.initPose(3.0, 1.5, 0.0, 0.09, 0.0, 0.09, 0.01);
+    loc.setOdometry(0.0, 0.0, 0.0);
+    // 里程计说没动, 扫描却每帧往前挪 5cm: 每帧都要 5cm 修正 (> 稳定门限 2cm), 永远"不稳定".
+    for (int i = 0; i < 5; ++i) {
+        ASSERT_TRUE(loc.update(castScan(long_room, 3.0 + 0.05 * (i + 1), 1.5, 0.0), 0.47, 0.0,
+                               0.1 * i));
+        EXPECT_TRUE(loc.relocalizing()) << "第 " << (i + 1) << " 次更新";
+    }
+    ASSERT_TRUE(loc.update(castScan(long_room, 3.3, 1.5, 0.0), 0.47, 0.0, 0.5));
+    EXPECT_FALSE(loc.relocalizing()) << "到达搜索期帧数上限后必须退出重定位态";
+}
+
+// ---- 候选峰差 (2026-12-25 E09) ----
+// 无柱方舱: 旋转 90°/180° 的位姿对同一份扫描解释得一样好 —— 航向没有独立证据,
+// 协方差再小也不能当"楼层重锚"的锚点.
+TEST(Ndt2dLocalizer, SquareCabinYawIsAmbiguous) {
+    const PlanarGrid cabin = makeRoom(2.0, 2.0, 0.05, /*pillar=*/false);
+    Ndt2dLocalizer loc;
+    loc.configure(Ndt2dConfig());
+    loc.setMap(cabin);
+    loc.initPose(1.0, 1.0, 0.0, 0.01, 0.0, 0.01, 0.0025);
+    loc.setOdometry(0.0, 0.0, 0.0);
+    ASSERT_TRUE(loc.update(castScan(cabin, 1.0, 1.0, 0.0), 0.47, 0.0));
+    const AmclEstimate e = loc.estimate();
+    ASSERT_TRUE(e.valid);
+    EXPECT_GT(e.explained, 0.5) << "方舱里扫描本身是贴合的";
+    EXPECT_LT(e.peak_margin, 0.2) << "旋转别名同样解释扫描: peak_margin=" << e.peak_margin;
+}
+
+// 带偏心柱子的房间 / 非正方形房间: 旋转别名解释不了扫描.
+TEST(Ndt2dLocalizer, PillarBreaksYawAmbiguity) {
+    Ndt2dLocalizer loc = makeLocalizer(room(), 2.0, 2.0, 30.0, 0.1, 5.0);
+    ASSERT_TRUE(loc.update(castScan(room(), 2.0, 2.0, 30.0), 0.47, 0.0));
+    const AmclEstimate e = loc.estimate();
+    ASSERT_TRUE(e.valid);
+    EXPECT_GE(e.peak_margin, 0.2) << "peak_margin=" << e.peak_margin;
 }
 
 int main(int argc, char** argv) {

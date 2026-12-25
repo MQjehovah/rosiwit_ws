@@ -166,6 +166,10 @@ struct AmclEstimate
     // 量级 (单测, 合成房间): 贴合 0.80; 地图里没有的圆弧在真值处 < 0.1, 但注入的粒子会在全图找到它
     //   最好的错解 —— 与墙 / 柱子棱相切处 0.27~0.32 (相切点 ±24deg 内的束都落在 sigma_hit 以内).
     double explained = 0.0;
+    // 候选峰差 (2026-12-25 E09): 1 = 没有可与当前解竞争的别名; 0 = 旋转 90°/180° 的位姿同样
+    // 解释这份扫描 (近方形轿厢). 只有 NDT 填 (见 Ndt2dLocalizer::update); AMCL 用 cluster_weight
+    // 表达多峰, 保持 1.
+    double peak_margin = 1.0;
 };
 
 struct AmclParticle

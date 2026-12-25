@@ -32,6 +32,8 @@ void Ndt2dLocalizer::configure(const Ndt2dConfig & cfg)
     cfg_.max_sigma_xy = std::max(cfg_.min_sigma_xy, cfg_.max_sigma_xy);
     cfg_.min_sigma_yaw = std::max(1e-4, cfg_.min_sigma_yaw);
     cfg_.max_sigma_yaw = std::max(cfg_.min_sigma_yaw, cfg_.max_sigma_yaw);
+    cfg_.reloc_max_frames = std::max(1, cfg_.reloc_max_frames);
+    cfg_.reloc_stable_max_gap_s = std::max(0.0, cfg_.reloc_stable_max_gap_s);
 }
 
 double Ndt2dLocalizer::wrapPi(double a) const
@@ -59,6 +61,8 @@ void Ndt2dLocalizer::setMap(const PlanarGrid & grid)
     seeded_ = false;
     reloc_ = false;
     reloc_stable_count_ = 0;
+    reloc_frames_ = 0;
+    reloc_have_stamp_ = false;
     est_ = AmclEstimate();
     exp_map_.setGrid(grid);
     if (!grid.ready()) return;
@@ -148,6 +152,8 @@ void Ndt2dLocalizer::initPose(double x, double y, double yaw,
     seeded_ = false;
     reloc_ = false;
     reloc_stable_count_ = 0;
+    reloc_frames_ = 0;
+    reloc_have_stamp_ = false;
     if (!ready_) return;
     seeded_ = true;
     reloc_ = true;
@@ -183,14 +189,21 @@ void Ndt2dLocalizer::setOdometry(double x, double y, double yaw)
     have_odom_ = true;
 }
 
-bool Ndt2dLocalizer::update(const std::vector<PlanarPoint> & pts_base, double sensor_x, double sensor_y)
+bool Ndt2dLocalizer::update(const std::vector<PlanarPoint> & pts_base, double sensor_x,
+                            double sensor_y, double stamp)
 {
     if (!ready_ || !seeded_) return false;
     const int n = static_cast<int>(pts_base.size());
     if (n < cfg_.min_points) {
         est_.valid = false;
         est_.cluster_weight = 0.0;
+        reloc_stable_count_ = 0;   // 没有有效观测: 稳定计数不能接着算 (E08)
         return false;
+    }
+    // 相邻两次成功更新间隔太久 (任务被延迟/降频): 中间的运动没有被约束, 稳定计数从头起算.
+    if (reloc_have_stamp_ && stamp > 0.0 && reloc_last_stamp_ > 0.0 &&
+        stamp - reloc_last_stamp_ > cfg_.reloc_stable_max_gap_s) {
+        reloc_stable_count_ = 0;
     }
 
     // ---- 先验: 上一帧输出位姿 + 里程计增量 (与 AMCL 的运动模型同一约定: 增量在里程计系) ----
@@ -305,6 +318,7 @@ bool Ndt2dLocalizer::update(const std::vector<PlanarPoint> & pts_base, double se
         prev_x_ = prior_x;
         prev_y_ = prior_y;
         prev_yaw_ = prior_yaw;
+        reloc_stable_count_ = 0;   // 被拒绝的帧打断稳定计数 (E08: 旧实现提前返回, 计数留着)
         return false;
     }
 
@@ -332,18 +346,26 @@ bool Ndt2dLocalizer::update(const std::vector<PlanarPoint> & pts_base, double se
     }
 
     // ---- 重定位态: 连续稳定帧后退出 ----
+    // 稳定 = 本帧修正量 (相对同期里程计预测的先验) 足够小, 且响应/有效覆盖达标.
+    // 不比较相邻两帧的最终位姿: 车在行驶时帧间位姿本来就在变 (0.35m/s@10Hz = 3.5cm > 2cm),
+    // 旧判据下完全跟准也永远退不出重定位态, 1m 的宽松修正上限一直保留 (E08).
+    ++reloc_frames_;
     if (reloc_) {
-        const double dd = std::hypot(x - prev_x_, y - prev_y_);
-        const double ddy = std::fabs(wrapPi(yaw - prev_yaw_));
-        if (dd < cfg_.reloc_stable_trans && ddy < cfg_.reloc_stable_yaw &&
-            final_score >= cfg_.reloc_stable_min_score) {
-            if (++reloc_stable_count_ >= cfg_.reloc_stable_frames) {
-                reloc_ = false;
-                reloc_stable_count_ = 0;
-            }
+        const bool stable = dxy < cfg_.reloc_stable_trans && dyaw_corr < cfg_.reloc_stable_yaw &&
+                            final_score >= cfg_.reloc_stable_min_score &&
+                            final_ratio >= cfg_.min_scored_ratio;
+        if (stable) {
+            if (++reloc_stable_count_ >= cfg_.reloc_stable_frames) reloc_ = false;
         } else {
             reloc_stable_count_ = 0;
         }
+        // 搜索期上限: 一直不稳定也必须退出, 不能无限保持宽松修正.
+        if (reloc_ && reloc_frames_ >= cfg_.reloc_max_frames) reloc_ = false;
+        if (!reloc_) reloc_stable_count_ = 0;
+    }
+    if (stamp > 0.0) {
+        reloc_last_stamp_ = stamp;
+        reloc_have_stamp_ = true;
     }
     prev_x_ = x;
     prev_y_ = y;
@@ -367,6 +389,17 @@ bool Ndt2dLocalizer::update(const std::vector<PlanarPoint> & pts_base, double se
     e.n_effective = 0.0;
     e.avg_likelihood = final_score;      // 平均 NDT 响应 (0~1)
     e.explained = explainedAt(x, y, yaw, pts_base, sensor_x, sensor_y);
+    // 候选峰差 (E09): 把同一份扫描放到旋转 90°/180° 的别名位姿上, 看地图还能解释多少.
+    // 近方形轿厢里别名同样贴合 -> peak_margin≈0: 这个解只能用于局部跟踪, 不能当楼层重锚的锚点.
+    // (协方差反映不了这种多解 —— 局部解很尖锐, 协方差照样很小.)
+    {
+        double alt = 0.0;
+        for (double dyaw : {0.5 * kPi, -0.5 * kPi, kPi}) {
+            alt = std::max(alt, explainedAt(x, y, wrapPi(yaw + dyaw), pts_base, sensor_x, sensor_y));
+        }
+        e.peak_margin = (e.explained > 1e-9) ? std::max(0.0, std::min(1.0, (e.explained - alt) / e.explained))
+                                             : 0.0;
+    }
     est_ = e;
     return true;
 }

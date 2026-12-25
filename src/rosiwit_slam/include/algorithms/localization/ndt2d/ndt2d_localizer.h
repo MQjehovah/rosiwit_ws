@@ -48,10 +48,15 @@ struct Ndt2dConfig
     double reloc_max_correction_trans = 1.0;   // 重定位态 (刚播种): 放宽到 1m / 30deg
     double reloc_max_correction_yaw = 0.52;
     // ---- 重定位态: initPose 之后连续 N 帧"稳定"才退出 ----
+    // 稳定 = 估计相对**同期里程计预测**的修正量 dxy_corr/dyaw_corr 小于门限 (不是相邻两帧最终位姿之差:
+    // 车在行驶时帧间位姿本来就在变, 0.35m/s@10Hz 就是 3.5cm), 且响应与有效覆盖达标.
     int reloc_stable_frames = 3;
-    double reloc_stable_trans = 0.02;          // 帧间位姿增量 < 2cm
+    double reloc_stable_trans = 0.02;          // 相对里程计预测的平移修正 < 2cm
     double reloc_stable_yaw = 0.3 * 3.14159265358979323846 / 180.0;   // < 0.3deg
     double reloc_stable_min_score = 0.60;
+    // 搜索期上限 (2026-12-25 E08): 重定位态允许 1m 的单帧修正, 不能因为一直"不稳定"就无限保持.
+    int reloc_max_frames = 60;                 // 成功更新累计到这么多帧仍不稳定也退出
+    double reloc_stable_max_gap_s = 0.5;       // 相邻两次更新间隔超过它: 稳定计数清零 (中间的运动没被约束)
     // ---- explained 口径 (与 AmclConfig 一致, 供 min_explained 门用) ----
     double laser_sigma_hit = 0.1;   // m
     double laser_z_hit = 0.95;
@@ -80,7 +85,9 @@ public:
     /// 里程计累计位姿 (任意固定坐标系). 每次 update 取与上次的增量推进先验.
     void setOdometry(double x, double y, double yaw);
     /// 一次配准. pts_base: 车体系 2D 点 (x 前 y 左). 返回 false = 没收敛/没被接受, 位姿保持先验 (valid=false).
-    bool update(const std::vector<PlanarPoint> & pts_base, double sensor_x, double sensor_y);
+    /// stamp (秒, 可选): 这份扫描的时间戳; 用来判断相邻两次更新的间隔 (E08 的长间隔清计数).
+    bool update(const std::vector<PlanarPoint> & pts_base, double sensor_x, double sensor_y,
+                double stamp = -1.0);
     AmclEstimate estimate() const { return est_; }
     /// 与 AmclLocalizer::explainedAt 同口径: 某位姿对当前扫描的解释度 (0~1, 含射线一致性).
     double explainedAt(double x, double y, double yaw,
@@ -111,6 +118,9 @@ private:
     bool seeded_ = false;
     bool reloc_ = false;
     int reloc_stable_count_ = 0;
+    int reloc_frames_ = 0;                 // 本次重定位态以来成功更新的帧数 (搜索期上限用)
+    bool reloc_have_stamp_ = false;
+    double reloc_last_stamp_ = 0.0;        // 上一次成功更新的扫描时间戳
     double prev_x_ = 0.0, prev_y_ = 0.0, prev_yaw_ = 0.0;   // 上一帧输出位姿 (下一帧先验从这里 + 里程计增量出发)
     bool have_odom_ = false;
     double odom_x_ = 0.0, odom_y_ = 0.0, odom_yaw_ = 0.0;
