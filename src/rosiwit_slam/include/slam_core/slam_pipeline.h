@@ -172,6 +172,9 @@ public:
                            const Eigen::Vector3d& t_base_lidar) override;
     /// 电梯状态: 转发给定位流水线 (2D 位姿期间同时锁 z/roll/pitch).
     void setElevatorActive(bool on) override;
+    /// 电梯流程相位 (交接由核心确认) 与诊断计数: 转发定位流水线.
+    int elevatorPhase() const override;
+    ElevatorDiag elevatorDiag() const override;
     bool setGridMapGenerator(const std::string& name) override;
     bool setPipelineMode(const std::string& mode) override;
     std::string getPipelineMode() const override;

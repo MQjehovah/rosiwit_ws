@@ -3,6 +3,7 @@
 #include "slam_core/slam_types.h"
 #include "slam_core/pipeline_types.h"
 #include "slam_core/map_data.h"
+#include "algorithms/localization/elevator_handover.h"
 #include "algorithms/localization/landmark/intensity_landmark_map.h"
 
 namespace rosiwit_common { class IExecutor; }
@@ -24,7 +25,14 @@ public:
 
     /// 电梯状态 (应用层 lift_type=1): 2D 位姿为主的阶段, 同时把 z/roll/pitch 锁在进梯值.
     /// 默认忽略 —— 非定位实现或不需要该保护的实现不受影响.
+    /// false 只是"请求退出": 交接是否完成由实现确认 (见 elevatorPhase), 默认实现不维护相位.
     virtual void setElevatorActive(bool /*on*/) {}
+
+    /// 电梯流程相位 (algorithms/localization/elevator_handover.h 的 ElevatorHandoverPhase 整数值;
+    /// 0 = 不在电梯流程). 交接由核心统一拥有 (2026-12-25 E01), ROS 侧据此决定 2D 位姿是否继续提供.
+    virtual int elevatorPhase() const { return 0; }
+    /// 电梯交接 / 绝对观测的诊断计数 (可从其它线程读).
+    virtual ElevatorDiag elevatorDiag() const { return ElevatorDiag{}; }
 
     // 定位状态只有三种。原 RECOVERING 语义并入 INIT：未确认/重定位中。
     enum Status { INIT, LOCALIZED, LOST };

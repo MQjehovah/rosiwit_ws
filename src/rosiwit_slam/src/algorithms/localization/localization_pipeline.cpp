@@ -370,6 +370,14 @@ bool LocalizationPipeline::init(const std::string& config_path) {
         if (u2 && u2.IsScalar()) use_2d_assist = u2.as<bool>(true);
         bool recognized = true;
         m_elevator_mode = effectiveElevator2dMode(use_2d_assist, ev, &recognized);
+        // 出梯交接最多等多久 (与 ROS1 侧同一个键, 默认 3.0s): 超时是"显式降级", 不是"接管成功".
+        if (el && el["handover_timeout"]) {
+            m_elevator_handover_cfg.handover_timeout =
+                el["handover_timeout"].as<double>(m_elevator_handover_cfg.handover_timeout);
+        }
+        if (!(m_elevator_handover_cfg.handover_timeout > 0.0)) {
+            m_elevator_handover_cfg.handover_timeout = 1.0;
+        }
         if (!recognized) {
             std::cerr << "[LocPipeline] unknown localization.elevator.mode '" << ev
                       << "' (none|amcl|amcl_primary|ndt); using amcl (previous behavior)" << std::endl;
@@ -377,7 +385,8 @@ bool LocalizationPipeline::init(const std::string& config_path) {
         std::cout << "[LocPipeline] 2d_assist=" << (use_2d_assist ? "on" : "off")
                   << " elevator.mode=" << ev
                   << " effective_mode=" << elevator2dModeName(m_elevator_mode)
-                  << " (2d_primary=" << (elevator2dIsPrimary(m_elevator_mode) ? 1 : 0) << ")"
+                  << " (2d_primary=" << (elevator2dIsPrimary(m_elevator_mode) ? 1 : 0)
+                  << " handover_timeout=" << m_elevator_handover_cfg.handover_timeout << ")"
                   << std::endl;
     }
     // ---- 定位 odom: 单一开关 localization.odom_mode (none | fuse) ----
@@ -2024,19 +2033,22 @@ void LocalizationPipeline::setElevatorActive(bool on) {
         //   amcl_primary -> 2D 主模式 (方案 B): 电梯期间 2D 主输出, 3D 只跑影子; 不锁 z.
         // 2D 位姿来源是 AMCL 经 /absolute_pose 进来; absolute.enabled=false 时没有源,
         // 退回之前的行为 (否则会一直停在 INIT).
-        const bool primary_cfg = elevator2dIsPrimary(m_elevator_mode);
-        if (primary_cfg && !m_abs_cfg.enabled) {
+        const bool primary = elevatorPrimaryCfg();
+        if (elevator2dIsPrimary(m_elevator_mode) && !m_abs_cfg.enabled) {
             std::cerr << "[LocPipeline] elevator.mode=amcl_primary but localization.absolute.enabled=false:"
                          " no 2D poses; falling back to amcl (previous behavior)" << std::endl;
         }
-        const bool primary = primary_cfg && m_abs_cfg.enabled;
         std::cout << "[elevator] set active=1 mode="
                   << elevator2dModeName(primary ? Elevator2dMode::AmclPrimary : m_elevator_mode)
                   << std::endl;
         m_elevator_2d_primary.store(primary);
         m_elevator_wait3d.store(false);
         m_handover_good = 0;
+        m_handover_result = 0;
+        m_elevator_exit_requested.store(false);
+        m_abs_big_tracker.reset();
         m_elevator_active.store(true);
+        m_elevator_phase.store(static_cast<int>(ElevatorHandoverPhase::Active));
         return;
     }
     std::cout << "[elevator] set active=0" << std::endl;
@@ -2047,6 +2059,115 @@ void LocalizationPipeline::setElevatorActive(bool on) {
         m_handover_good = 0;
         std::cout << "[elevator] 2D primary -> wait 3D" << std::endl;
     }
+    // 请求退出 (2026-12-25 E01): 不在这里结束电梯流程. 相位立即变为 ExitPending (对外可读),
+    // 接管确认 / 超时由后续帧推进 (见 updateElevatorPhaseOnFrame / evaluateHandover*).
+    if (was_active &&
+        m_elevator_phase.load() == static_cast<int>(ElevatorHandoverPhase::Active)) {
+        m_elevator_phase.store(static_cast<int>(ElevatorHandoverPhase::ExitPending));
+        m_handover_good = 0;
+        m_handover_result = 0;
+        m_elevator_exit_requested.store(true);
+    }
+}
+
+int LocalizationPipeline::elevatorPhase() const {
+    return m_elevator_phase.load();
+}
+
+ElevatorDiag LocalizationPipeline::elevatorDiag() const {
+    ElevatorDiag d;
+    d.phase = m_elevator_phase.load();
+    d.handover_good = m_handover_good.load();
+    d.handover_result = m_handover_result.load();
+    d.primary = m_elevator_2d_primary.load();
+    d.abs_recv = m_abs_recv_n.load();
+    d.abs_gate = m_abs_gate_n.load();
+    d.abs_applied = m_abs_apply_n.load();
+    d.abs_stale_dropped = m_abs_stale_n.load();
+    return d;
+}
+
+void LocalizationPipeline::updateElevatorPhaseOnFrame(double frame_time) {
+    if (m_elevator_exit_requested.exchange(false)) {
+        // 请求退出后的第一帧: 记下等待起点 (帧时间域; 与墙钟无关), 计数从零开始.
+        m_elevator_phase.store(static_cast<int>(ElevatorHandoverPhase::ExitPending));
+        m_elevator_exit_t = frame_time;
+        m_handover_good = 0;
+        m_handover_result = 0;
+        std::cout << "[elevator] exit requested -> wait 3D handover (timeout "
+                  << m_elevator_handover_cfg.handover_timeout << "s)" << std::endl;
+    }
+    const int phase = m_elevator_phase.load();
+    const bool in_flow = phase == static_cast<int>(ElevatorHandoverPhase::Active) ||
+                         phase == static_cast<int>(ElevatorHandoverPhase::ExitPending);
+    // 电梯锁 (2026-12-09): 应用层 lift_type=1 的上升沿记下当前雷达 z; 下降沿解除.
+    // 已初始化才记, 避免用默认 0 当保持值.
+    // 2026-12-25 (E01): 应用层报关闭后锁保持到交接结束 (ExitPending 期间 3D 可能还弱),
+    // 原来下一帧就释放, 出舱门那一段 z/roll/pitch 又开始漂.
+    if (in_flow && m_status == LOCALIZED &&
+        !m_elevator_2d_primary.load(std::memory_order_relaxed) &&
+        !m_elevator_lock.load(std::memory_order_relaxed)) {
+        m_elevator_z.store(m_pose.trans.z(), std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(m_elevator_mu);
+            m_elevator_rot = m_pose.rot;
+        }
+        m_elevator_lock.store(true, std::memory_order_relaxed);
+        std::cout << "[elevator] lock captured z=" << m_pose.trans.z()
+                  << " roll=" << std::atan2(m_pose.rot(2, 1), m_pose.rot(2, 2)) * 57.2957795
+                  << " pitch=" << std::asin(std::max(-1.0, std::min(1.0, -m_pose.rot(2, 0)))) * 57.2957795
+                  << std::endl;
+    } else if (!in_flow && m_elevator_lock.load(std::memory_order_relaxed)) {
+        m_elevator_lock.store(false, std::memory_order_relaxed);
+        std::cout << "[elevator] lock released" << std::endl;
+    }
+}
+
+void LocalizationPipeline::evaluateHandoverNonPrimary(const MatchResult& res, bool accepted,
+                                                      const PoseStamped& two_d, bool have_2d,
+                                                      double frame_time) {
+    ElevatorHandoverInput in;
+    in.threed_good = res.converged && accepted && res.fitness >= m_global_cfg.relocation_fitness;
+    in.have_2d = have_2d;
+    if (have_2d) {
+        in.dxy = (res.pose.trans - two_d.trans).head<2>().norm();
+        const M3D dR = res.pose.rot * two_d.rot.transpose();
+        const double c = std::max(-1.0, std::min(1.0, (dR.trace() - 1.0) * 0.5));
+        in.dyaw_deg = std::acos(c) * 57.2957795;
+    }
+    int good = m_handover_good.load();
+    const ElevatorHandoverOutcome out =
+        elevatorHandoverStep(good, frame_time - m_elevator_exit_t, in, m_elevator_handover_cfg);
+    m_handover_good.store(good);
+    if (out == ElevatorHandoverOutcome::kNone) return;
+    m_elevator_phase.store(static_cast<int>(ElevatorHandoverPhase::Off));
+    m_handover_result.store(static_cast<int>(out));
+    const bool was_lock = m_elevator_lock.exchange(false);
+    if (out == ElevatorHandoverOutcome::kTakenOver) {
+        std::cout << "[elevator] 3D handover ok fitness=" << res.fitness
+                  << " inl=" << res.inliers << (was_lock ? " (lock released)" : "") << std::endl;
+    } else {
+        // 超时: 不是接管成功. 电梯窗口结束 -> 2D 观测按常规门控 (普通区域忽略), 3D 仍弱就由
+        // 健康判定如实降级 (LOST -> 重定位).
+        std::cout << "[elevator] handover timeout (" << m_elevator_handover_cfg.handover_timeout
+                  << "s, 3D not stable): 2D elevator window closed, degrade by 3D health"
+                  << (was_lock ? " (lock released)" : "") << std::endl;
+        diag::log('W', "LocPipeline", "elevator handover timeout: 3D not stable, 2D window closed");
+    }
+}
+
+void LocalizationPipeline::exitElevatorPrimary(const char* reason, double frame_time) {
+    m_elevator_2d_primary.store(false);
+    m_elevator_wait3d.store(false);
+    m_elevator_phase.store(static_cast<int>(ElevatorHandoverPhase::Off));
+    m_handover_good = 0;
+    m_elevator_lock.store(false, std::memory_order_relaxed);
+    // 先验/融合从最后输出位姿重新起算; 之后走常规 3D 捕获 (INIT -> LOCALIZED) 或 LOST -> 重定位.
+    adoptPoseRelock(m_pose, reason);
+    m_status = INIT;
+    std::cout << "[elevator] 2D primary exit (" << reason << ") at t=" << frame_time
+              << " -> 3D recapture" << std::endl;
+    diag::log('I', "LocPipeline", std::string("elevator 2d primary exit: ") + reason);
 }
 
 bool LocalizationPipeline::elevator2dLidarPose(double frame_time, PoseStamped& out) const {
@@ -2210,6 +2331,8 @@ void LocalizationPipeline::resetMapTrackingState() {
     m_out_lim_bypass = true;
     m_elevator_lock.store(false);
     m_handover_good = 0;
+    m_abs_map_t0 = -1.0;      // 换图后第一帧重新记时间基准 (E03: 早于它的观测属于旧图)
+    m_abs_big_tracker.reset();
     m_2d_valid.store(false);
     m_has_abs = false;
     m_abs_time = -1.0;
@@ -4404,28 +4527,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     // 高频输出 predictAt 只走 m_prior_mu, 因此不会被这里的长耗时阻塞.
     std::lock_guard<std::mutex> state_lk(m_state_mu);
     m_frame_perf->locked();
-    // 电梯锁 (2026-12-09): 应用层 lift_type=1 的上升沿记下当前雷达 z; 下降沿解除.
-    // 已初始化才记, 避免用默认 0 当保持值.
-    {
-        const bool elev_now = m_elevator_active.load(std::memory_order_relaxed);
-        if (elev_now && m_status == LOCALIZED &&
-            !m_elevator_2d_primary.load(std::memory_order_relaxed) &&
-            !m_elevator_lock.load(std::memory_order_relaxed)) {
-            m_elevator_z.store(m_pose.trans.z(), std::memory_order_relaxed);
-            {
-                std::lock_guard<std::mutex> lk(m_elevator_mu);
-                m_elevator_rot = m_pose.rot;
-            }
-            m_elevator_lock.store(true, std::memory_order_relaxed);
-            std::cout << "[elevator] lock captured z=" << m_pose.trans.z()
-                      << " roll=" << std::atan2(m_pose.rot(2, 1), m_pose.rot(2, 2)) * 57.2957795
-                      << " pitch=" << std::asin(std::max(-1.0, std::min(1.0, -m_pose.rot(2, 0)))) * 57.2957795
-                      << std::endl;
-        } else if (!elev_now && m_elevator_lock.load(std::memory_order_relaxed)) {
-            m_elevator_lock.store(false, std::memory_order_relaxed);
-            std::cout << "[elevator] lock released" << std::endl;
-        }
-    }
+    // 电梯相位与姿态锁 (2026-12-09 / 2026-12-25 E01): 每帧推进"请求退出 -> ExitPending",
+    // 进梯捕获 z/roll/pitch 锁, 交接结束 (确认接管 / 超时) 才释放.
+    updateElevatorPhaseOnFrame(f.end_time);
     // 快照守卫：任何 return（包括长时间全局重定位）都会把最后状态发布给 ROS 层，
     // 但 getStatus/getPose 不再等待 m_state_mu。
     struct SnapshotGuard {
@@ -5422,6 +5526,14 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         return;
     }
 
+    // 出梯交接 (2026-12-25 E01, 非主模式): 应用层报退出后, 3D 连续稳定且与 2D 一致才确认接管;
+    // 等待超时则显式降级. 期间 2D 观测仍按电梯窗口完整采纳 (见下方 elevator_mode).
+    if (m_elevator_phase.load() == static_cast<int>(ElevatorHandoverPhase::ExitPending)) {
+        PoseStamped two_d;
+        const bool have_two_d = elevator2dLidarPose(f.end_time, two_d);
+        evaluateHandoverNonPrimary(res, accepted, two_d, have_two_d, f.end_time);
+    }
+
     out_pose.time = f.end_time;
     m_abs_strong = false;
     bool abs_weak_conflict = false;
@@ -5487,7 +5599,11 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                                   std::sqrt(std::max(0.0, 0.25 * (a_c2 - c_c2) * (a_c2 - c_c2) + b_c2 * b_c2));
         const bool abs_strong = absoluteIsStrongAnchor(std::sqrt(std::max(0.0, lam_max_c2)), yaw_sigma,
                                                        m_abs_cfg.strong_sigma, m_abs_cfg.strong_yaw_sigma);
-        const bool elevator_mode = m_elevator_active.load() || m_elevator_lock.load();
+        // 电梯窗口 (2026-12-25 E01 改): 应用层在电梯内 (Active) 或已报退出但核心还没确认 3D 接管
+        // (ExitPending) 都算 —— 交接完成前 2D 观测继续完整采纳.
+        const bool elevator_mode =
+            m_elevator_phase.load() != static_cast<int>(ElevatorHandoverPhase::Off) ||
+            m_elevator_lock.load();
         const bool belief_active_abs =
             m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
             m_corridor_belief.active();
@@ -7222,6 +7338,10 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                       << " healthy=" << m_acq.strong_streak << " weak=" << m_acq.weak_streak
                       << " unhealthy=" << m_unhealthy_streak
                       << " abs_strong=" << (m_abs_strong ? 1 : 0)
+                   << " elev_phase=" << m_elevator_phase.load()
+                   << " handover=" << m_handover_good.load() << "/" << m_handover_result.load()
+                   << " abs(r/g/a/s)=" << m_abs_recv_n.load() << "/" << m_abs_gate_n.load()
+                   << "/" << m_abs_apply_n.load() << "/" << m_abs_stale_n.load()
                       << " coast=" << m_coast_count
                       << " have_last=" << (m_have_last_accepted ? 1 : 0)
                       << " rejection=" << reject_reason << std::endl;
@@ -7592,6 +7712,13 @@ std::string LocalizationPipeline::debugStatsJson() {
     w.boolean("elevator_active", m_elevator_active.load());
     w.boolean("elevator_lock", m_elevator_lock.load());
     w.num("elevator_z", m_elevator_z.load(), 3);
+    w.integer("elevator_phase", m_elevator_phase.load());          // ElevatorHandoverPhase
+    w.integer("elevator_handover_good", m_handover_good.load());
+    w.integer("elevator_handover_result", m_handover_result.load());
+    w.integer("abs_recv", m_abs_recv_n.load());
+    w.integer("abs_gate", m_abs_gate_n.load());
+    w.integer("abs_applied", m_abs_apply_n.load());
+    w.integer("abs_stale_dropped", m_abs_stale_n.load());
     w.str("pose_fusion", m_fusion_name);
     w.str("relocalizer", m_relocalizer_name);
     w.boolean("absolute", m_abs_cfg.enabled);

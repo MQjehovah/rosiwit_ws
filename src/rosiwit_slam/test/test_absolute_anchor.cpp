@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <pcl/io/pcd_io.h>
 #include "algorithms/localization/localization_pipeline.h"
@@ -772,6 +773,130 @@ TEST(AbsoluteAnchorTest, SmallCorrectionIgnoresUnobservedDof) {
     EXPECT_GT(e.trans.x(), 3.2) << "平面位置被观测: 采纳";
     EXPECT_NEAR(e.trans.z(), 0.9, 1e-6) << "z 没被观测, 即使观测把 z 方差报成 0";
     EXPECT_NEAR(rollDeg(e.rot), 3.0, 1e-6) << "横滚没被观测, 即使观测把旋转方差报成 0";
+}
+
+// ---- 电梯出梯交接由核心确认 (2026-12-25 E01) ----
+// 机器人在 (x, y) 朝 +x 看到的场景 (车体系, 7m 内): "3D 好"的帧 (能对上地图).
+CloudType::Ptr sceneScanAt(double x, double y) {
+    const CloudType::Ptr map = makeScene();
+    CloudType::Ptr out(new CloudType());
+    for (const auto& p : map->points) {
+        const float dx = p.x - static_cast<float>(x), dy = p.y - static_cast<float>(y);
+        if (dx * dx + dy * dy > 49.0f) continue;
+        out->push_back(mkPoint(dx, dy, p.z));
+    }
+    return out;
+}
+
+// 第 i 帧 (0.1s 一帧): 垃圾扫描 (3D 弱) 或真实场景扫描 (3D 好), 带一个不可信的强 2D 观测
+// (NDT/AMCL 经绝对约束通路进来的样子), 时间 = 帧起始.
+void feedElevatorFrame(LocalizationPipeline& lp, double t0, const PoseStamped& abs, bool good_3d) {
+    LidarFrame f;
+    f.cloud = good_3d ? sceneScanAt(abs.trans.x(), abs.trans.y())
+                      : makeGarbageScan(1500, 7u + static_cast<unsigned>(t0 * 10.0));
+    f.start_time = t0;
+    f.end_time = t0 + 0.1;
+    PoseStamped a = abs;
+    a.time = t0;
+    lp.onAbsolute(a, trustedAbsCov(), /*trusted=*/false);
+    lp.onLidar(f);
+}
+
+// 进梯 -> 20 帧 2D 强观测支撑 (LOCALIZED, 位姿在 (3,3)) -> 应用层报"出梯完成".
+// 返回处于 ExitPending 的流水线. min_coverage=0.9: 垃圾扫描 (fitness≈0.5) 被拒 = "3D 弱",
+// 而真实场景扫描 (fitness=1.0) 被接收 = "3D 好".
+std::unique_ptr<LocalizationPipeline> makeExitPending(const std::string& tag) {
+    const std::string extra = "  local_map:\n    radius: 20.0\n";
+    const std::string cfg = writeFiles(tag, makeScene(), extra, "radius_submap", "gicp", 0.9);
+    std::unique_ptr<LocalizationPipeline> lp(new LocalizationPipeline());
+    if (cfg.empty() || !lp->init(cfg)) return nullptr;
+    lp->setMap("/tmp/rosiwit_test_absolute_anchor_" + tag + ".pcd");
+    lp->setInitPose(makePose(3.3, 2.8, 0.0, 0.0));
+    lp->setElevatorActive(true);
+    const PoseStamped at3 = makePose(3.0, 3.0, 0.0, 0.0);
+    for (int i = 0; i < 20; ++i) feedElevatorFrame(*lp, i * 0.1, at3, false);
+    lp->setElevatorActive(false);
+    return lp;
+}
+
+// 应用层报退出后 3D 仍弱: 2D 观测必须继续被核心**完整采纳** (不是发了被忽略), 直到核心确认 3D 接管.
+TEST(ElevatorHandoverPipeline, ExitKeepsUntrusted2dUntil3dTakesOver) {
+    std::unique_ptr<LocalizationPipeline> lp = makeExitPending("elev_keep2d");
+    ASSERT_NE(lp, nullptr);
+    EXPECT_EQ(lp->getStatus(), ILocalization::LOCALIZED);
+    PoseStamped e;
+    ASSERT_TRUE(lp->getPose(e));
+    EXPECT_LT(std::hypot(e.trans.x() - 3.0, e.trans.y() - 3.0), 0.05);
+    EXPECT_EQ(lp->elevatorPhase(), static_cast<int>(ElevatorHandoverPhase::ExitPending));
+
+    // 退出后 2D 说车挪到了 (3.1, 3.0): 位姿要跟着走
+    const PoseStamped moved = makePose(3.1, 3.0, 0.0, 0.0);
+    for (int i = 0; i < 10; ++i) feedElevatorFrame(*lp, 2.0 + i * 0.1, moved, false);
+    EXPECT_EQ(lp->elevatorPhase(), static_cast<int>(ElevatorHandoverPhase::ExitPending));
+    EXPECT_EQ(lp->getStatus(), ILocalization::LOCALIZED);
+    ASSERT_TRUE(lp->getPose(e));
+    EXPECT_NEAR(e.trans.x(), 3.1, 0.05) << "2D 仍被完整采纳, x=" << e.trans.x();
+    EXPECT_EQ(lp->elevatorDiag().handover_result, 0) << "超时前不能推断交接结果";
+}
+
+// 单帧 3D 高分不能结束交接.
+TEST(ElevatorHandoverPipeline, SingleGood3dFrameDoesNotFinishHandover) {
+    std::unique_ptr<LocalizationPipeline> lp = makeExitPending("elev_single");
+    ASSERT_NE(lp, nullptr);
+    const PoseStamped at3 = makePose(3.0, 3.0, 0.0, 0.0);
+    feedElevatorFrame(*lp, 2.0, at3, /*good_3d=*/true);
+    EXPECT_EQ(lp->elevatorPhase(), static_cast<int>(ElevatorHandoverPhase::ExitPending))
+            << "单帧 3D 高分 match=" << lp->confidence();
+    EXPECT_EQ(lp->elevatorDiag().handover_good, 1);
+}
+
+// 连续 15 帧 3D 稳定且与 2D 一致: 核心确认接管, 电梯流程结束.
+TEST(ElevatorHandoverPipeline, FifteenGoodFramesTakeOver) {
+    std::unique_ptr<LocalizationPipeline> lp = makeExitPending("elev_takeover");
+    ASSERT_NE(lp, nullptr);
+    const PoseStamped at3 = makePose(3.0, 3.0, 0.0, 0.0);
+    int frame = 0;
+    for (; frame < 14; ++frame) {
+        feedElevatorFrame(*lp, 2.0 + frame * 0.1, at3, /*good_3d=*/true);
+        ASSERT_EQ(lp->elevatorPhase(), static_cast<int>(ElevatorHandoverPhase::ExitPending))
+                << "第 " << frame + 1 << " 帧就结束了交接, match=" << lp->confidence();
+    }
+    feedElevatorFrame(*lp, 2.0 + frame * 0.1, at3, /*good_3d=*/true);
+    EXPECT_EQ(lp->elevatorPhase(), static_cast<int>(ElevatorHandoverPhase::Off));
+    EXPECT_EQ(lp->elevatorDiag().handover_result, static_cast<int>(ElevatorHandoverOutcome::kTakenOver));
+    EXPECT_EQ(lp->getStatus(), ILocalization::LOCALIZED);
+}
+
+// 3D 一直没恢复: 等待超过 handover_timeout 后进入**明确的**超时降级 (不是悄悄当成接管成功).
+TEST(ElevatorHandoverPipeline, HandoverTimesOutWithExplicitState) {
+    std::unique_ptr<LocalizationPipeline> lp = makeExitPending("elev_timeout");
+    ASSERT_NE(lp, nullptr);
+    const PoseStamped at3 = makePose(3.0, 3.0, 0.0, 0.0);
+    for (int i = 0; i < 29; ++i) {
+        feedElevatorFrame(*lp, 2.0 + i * 0.1, at3, false);
+        ASSERT_EQ(lp->elevatorPhase(), static_cast<int>(ElevatorHandoverPhase::ExitPending)) << i;
+    }
+    // 第 30 帧: 距请求退出 3.0s (20 帧 x 0.1s 已在 ExitPending... 超时在第 30 帧后生效)
+    for (int i = 29; i < 35; ++i) {
+        feedElevatorFrame(*lp, 2.0 + i * 0.1, at3, false);
+        if (lp->elevatorPhase() == static_cast<int>(ElevatorHandoverPhase::Off)) break;
+    }
+    EXPECT_EQ(lp->elevatorPhase(), static_cast<int>(ElevatorHandoverPhase::Off));
+    EXPECT_EQ(lp->elevatorDiag().handover_result, static_cast<int>(ElevatorHandoverOutcome::kTimedOut));
+}
+
+// 交接等待期间换图 (舱内切层): 接管计数清零, 相位保持.
+TEST(ElevatorHandoverPipeline, MapSwitchResetsHandoverCounters) {
+    std::unique_ptr<LocalizationPipeline> lp = makeExitPending("elev_mapswitch");
+    ASSERT_NE(lp, nullptr);
+    const PoseStamped at3 = makePose(3.0, 3.0, 0.0, 0.0);
+    feedElevatorFrame(*lp, 2.0, at3, /*good_3d=*/true);
+    feedElevatorFrame(*lp, 2.1, at3, /*good_3d=*/true);
+    ASSERT_EQ(lp->elevatorDiag().handover_good, 2);
+    lp->setMap("/tmp/rosiwit_test_absolute_anchor_elev_mapswitch.pcd");
+    lp->setInitPose(makePose(3.0, 3.0, 0.0, 0.0));
+    EXPECT_EQ(lp->elevatorDiag().handover_good, 0);
+    EXPECT_EQ(lp->elevatorPhase(), static_cast<int>(ElevatorHandoverPhase::ExitPending));
 }
 
 int main(int argc, char** argv) {

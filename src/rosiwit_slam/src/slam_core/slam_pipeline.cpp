@@ -1923,6 +1923,14 @@ void SlamPipeline::setElevatorActive(bool on) {
     if (m_localization) m_localization->setElevatorActive(on);
 }
 
+int SlamPipeline::elevatorPhase() const {
+    return m_localization ? m_localization->elevatorPhase() : 0;
+}
+
+ElevatorDiag SlamPipeline::elevatorDiag() const {
+    return m_localization ? m_localization->elevatorDiag() : ElevatorDiag{};
+}
+
 bool SlamPipeline::getLidarToImu(Eigen::Matrix4f& out) const {
     if (!m_lidar_to_imu_valid) return false;
     out = m_lidar_to_imu;

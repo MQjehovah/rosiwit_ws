@@ -79,6 +79,9 @@ public:
     virtual void requestRelocalization() {}
     /// 电梯状态: 转发给定位流水线 (2D 位姿期间同时锁 z/roll/pitch). 默认忽略.
     virtual void setElevatorActive(bool /*on*/) {}
+    /// 电梯流程相位 (ElevatorHandoverPhase 整数值, 0 = 不在电梯流程) 与诊断计数. 默认 0 / 空.
+    virtual int elevatorPhase() const { return 0; }
+    virtual ElevatorDiag elevatorDiag() const { return ElevatorDiag{}; }
     /// 运行时切换 2D 栅格生成策略 (GridMapFactory 注册名); 默认不支持
     virtual bool setGridMapGenerator(const std::string& /*name*/) { return false; }
     /// 设置管线模式: "idle" / "mapping" / "localization"
