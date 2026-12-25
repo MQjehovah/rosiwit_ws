@@ -1243,6 +1243,80 @@ TEST(AbsoluteApply, ObservationOlderThanMapLoadIsDropped) {
     EXPECT_NEAR(e.trans.y(), 3.0, 0.05);
 }
 
+// ---- 3D 局部目标为空 (2026-12-25 E07) ----
+// 轿厢在楼层图里缺关键帧时, 按位姿裁出的局部目标是空的. 旧实现在这里回退旧位姿、复位融合器并
+// 提前 return: 2D 主输出和 NDT 绝对观测都没机会执行, 即使 NDT 有效也一起被截断.
+// 现在: 当作"本帧无 3D 证据", 继续跑 2D / 运动传播 / 健康判定.
+
+// 走廊地图, 机器人在 (5, 20): 离最近的墙 (y=0/3) 17m, 半径 3m 的局部目标是空的.
+std::string emptyTargetConfig(const std::string& tag) {
+    return writeFiles(tag, makeCorridor(), "  local_map:\n    radius: 3.0\n", "radius_submap",
+                      "gicp", 0.9);
+}
+
+TEST(EmptyTargetTest, Empty3dTargetStillConsumes2dAbsolute) {
+    const std::string cfg = emptyTargetConfig("empty_tgt_abs");
+    ASSERT_FALSE(cfg.empty());
+    LocalizationPipeline lp;
+    ASSERT_TRUE(lp.init(cfg));
+    lp.setMap("/tmp/rosiwit_test_absolute_anchor_empty_tgt_abs.pcd");
+    lp.setInitPose(makePose(5.0, 20.0, 0.0, 0.0));
+    for (int i = 0; i < 5; ++i) {
+        feedAbsFrame(lp, i * 0.1, makePose(5.0, 20.0, 0.0, 0.0), trustedAbsCov(), true);
+    }
+    EXPECT_EQ(lp.getStatus(), ILocalization::LOCALIZED) << "未过期的平面证据仍要被消费 (强锚)";
+    PoseStamped e;
+    ASSERT_TRUE(lp.getPose(e));
+    EXPECT_NEAR(std::hypot(e.trans.x() - 5.0, e.trans.y() - 20.0), 0.0, 0.05);
+    for (int i = 5; i < 10; ++i) {
+        feedAbsFrame(lp, i * 0.1, makePose(5.2, 20.0, 0.0, 0.0), trustedAbsCov(), true);
+    }
+    ASSERT_TRUE(lp.getPose(e));
+    EXPECT_NEAR(e.trans.x(), 5.2, 0.05) << "绝对观测的修正要落到输出位姿";
+}
+
+// 没有任何证据: 如实降级 (连续不健康帧后 LOST), 而不是停在 INIT 或冻在旧位姿上.
+TEST(EmptyTargetTest, Empty3dTargetWithoutEvidenceDegradesToLost) {
+    const std::string cfg = emptyTargetConfig("empty_tgt_lost");
+    ASSERT_FALSE(cfg.empty());
+    LocalizationPipeline lp;
+    ASSERT_TRUE(lp.init(cfg));
+    lp.setMap("/tmp/rosiwit_test_absolute_anchor_empty_tgt_lost.pcd");
+    lp.setInitPose(makePose(5.0, 20.0, 0.0, 0.0));
+    for (int i = 0; i < 35; ++i) {
+        LidarFrame f;
+        f.cloud = makeGarbageScan(1500, 7u + static_cast<unsigned>(i));
+        f.start_time = i * 0.1;
+        f.end_time = i * 0.1 + 0.1;
+        lp.onLidar(f);
+    }
+    EXPECT_EQ(lp.getStatus(), ILocalization::LOST);
+}
+
+// 电梯姿态锁在帧输出端生效 (planarizePose); 高频预测走同一条约束, 两路的 z / yaw 一致.
+TEST(EmptyTargetTest, HighRatePoseStaysFiniteUnderElevatorLock) {
+    const std::string cfg = writeFiles("empty_tgt_lock", makeScene(), "  local_map:\n    radius: 20.0\n",
+                                       "radius_submap", "gicp", 0.9);
+    ASSERT_FALSE(cfg.empty());
+    LocalizationPipeline lp;
+    ASSERT_TRUE(lp.init(cfg));
+    lp.setMap("/tmp/rosiwit_test_absolute_anchor_empty_tgt_lock.pcd");
+    lp.setMountExtrinsic(M3D::Identity(), M3D::Identity(), V3D::Zero(), V3D::Zero());
+    lp.setInitPose(makePose(3.0, 3.0, 0.0, 0.0));
+    const PoseStamped at3 = makePose(3.0, 3.0, 0.0, 0.0);
+    for (int i = 0; i < 6; ++i) feedElevatorFrame(lp, i * 0.1, at3, /*good_3d=*/true, /*with_2d=*/false);
+    ASSERT_EQ(lp.getStatus(), ILocalization::LOCALIZED);
+    lp.setElevatorActive(true);
+    feedElevatorFrame(lp, 0.6, at3, /*good_3d=*/true, /*with_2d=*/false);
+    PoseStamped e, pred;
+    ASSERT_TRUE(lp.getPose(e));
+    ASSERT_TRUE(lp.predictAt(0.65, pred));
+    EXPECT_TRUE(pred.trans.allFinite());
+    EXPECT_DOUBLE_EQ(pred.trans.z(), e.trans.z());
+    const auto yaw_of = [](const PoseStamped& p) { return std::atan2(p.rot(1, 0), p.rot(0, 0)); };
+    EXPECT_DOUBLE_EQ(yaw_of(pred), yaw_of(e));
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
