@@ -38,7 +38,44 @@ struct CorridorRelockConfig {
     double cell_m = 0.3;          // 打分栅格边长
     double z_half_m = 3.0;        // 高度带: guess.z ± z_half
     int    max_scan_pts = 1500;   // 打分用扫描点上限 (均匀抽稀)
+    // 采纳几何门: 重锁只允许沿弱轴的小修正 + 小 yaw; 横向/高度/倾斜异常拒绝.
+    double max_lateral_m = 0.3;
+    double max_vertical_m = 0.3;
+    double max_tilt_deg = 5.0;
+    double max_yaw_deg = 10.0;
 };
+
+/// 负栅格索引不能直接左移 (C++17 未定义行为): 先转 uint32 再组合.
+inline int64_t corridorRelockCellKey(int32_t ix, int32_t iy) {
+    return (static_cast<uint64_t>(static_cast<uint32_t>(ix)) << 32) |
+           static_cast<uint32_t>(iy);
+}
+
+struct CorridorRelockGeometry {
+    bool   valid = false;
+    double along = 0.0;    // 机器人自身沿弱轴位移 (m)
+    double lateral = 0.0;  // 横向位移 (m)
+    double vertical = 0.0; // 高度变化 (m)
+    double yaw_deg = 0.0;
+    double tilt_deg = 0.0; // 去掉 yaw 后的残余倾斜
+};
+
+/// 用提交位姿与精配位姿计算机器人自身修正量, 不含绕地图原点的旋转杠杆臂.
+CorridorRelockGeometry decomposeCorridorRelock(const PoseStamped& guess,
+                                               const PoseStamped& refined,
+                                               const Eigen::Vector3d& weak_dir);
+bool corridorRelockGeometryOk(const CorridorRelockGeometry& g,
+                              const CorridorRelockConfig& cfg);
+
+/// 提交节拍: 每段走廊独立计时/计里程; 普通退出后再次进入可立即提交.
+inline bool corridorRelockSubmitDue(double now, double axis_travel,
+                                    double last_submit_t, double last_submit_travel,
+                                    const CorridorRelockConfig& cfg) {
+    if (now - last_submit_t < cfg.period_s) return false;
+    if (last_submit_t > 0.0 &&
+        axis_travel - last_submit_travel < cfg.min_travel_m) return false;
+    return true;
+}
 
 struct CorridorRelockJob {
     CloudType::Ptr scan;                    // lidar 系扫描
@@ -48,20 +85,42 @@ struct CorridorRelockJob {
     double fitness_now = 0.0;               // 提交时的匹配 fitness (参照)
     double stamp = 0.0;                     // 提交帧时间
     uint64_t generation = 0;                // 所属地图代号 (换图后的旧结果不能用, 2026-12-02 审计 C-M2)
+    uint64_t corridor_epoch = 0;            // 走廊段编号: 退出/重锚后旧任务作废
+    uint64_t pose_version = 0;              // 位姿参考版本: 人工设位/其它重锚后旧结果作废
 };
 
 struct CorridorRelockResult {
     bool   ok = false;
     uint64_t generation = 0;                // 来自 job
+    uint64_t corridor_epoch = 0;            // 来自 job
+    uint64_t pose_version = 0;              // 来自 job
     Eigen::Matrix3d R_corr = Eigen::Matrix3d::Identity();   // world 系修正旋转
     Eigen::Vector3d t_corr = Eigen::Vector3d::Zero();       // world 系修正平移
+    Eigen::Vector3d weak_dir = Eigen::Vector3d::UnitX();    // 实际使用的弱轴 (单位)
     double offset_along = 0.0;   // 沿弱轴修正量 (m, 有符号; 诊断/合理性检查)
+    double offset_lateral = 0.0; // 横向位移 (m)
+    double offset_vertical = 0.0;// 高度变化 (m)
+    double tilt_deg = 0.0;       // 去掉 yaw 后的残余倾斜
     double yaw_deg = 0.0;        // 修正 yaw (deg)
     double fitness_refined = -1.0;
     double fitness_now = 0.0;
     double stamp = 0.0;
     bool   peak_ok = false;      // 粗筛是否单峰 (false 时 ok 必为 false)
 };
+
+/// 结果是否仍属于当前走廊段/位姿参考/地图, 且未超时.
+inline bool corridorRelockResultCurrent(const CorridorRelockResult& r,
+                                        uint64_t corridor_epoch,
+                                        uint64_t pose_version,
+                                        uint64_t generation,
+                                        double now, double max_age_s) {
+    if (!r.ok || !r.peak_ok) return false;
+    if (r.generation != generation) return false;
+    if (r.corridor_epoch != corridor_epoch) return false;
+    if (r.pose_version != pose_version) return false;
+    const double age = now - r.stamp;
+    return age >= 0.0 && age <= max_age_s;
+}
 
 class CorridorRelockWorker {
 public:
@@ -80,6 +139,8 @@ public:
     bool submit(CorridorRelockJob job);
     /// 取走最新结果 (没有则 false)。
     bool take(CorridorRelockResult& out);
+    /// 作废未消费的 pending/result (退出走廊/重锚/换图). 在途任务的结果由 epoch 校验丢弃.
+    void cancel();
     bool busy() const;
 
 private:

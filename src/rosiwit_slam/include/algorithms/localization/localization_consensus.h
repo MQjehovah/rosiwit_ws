@@ -57,6 +57,12 @@ inline AbsoluteGateMode absoluteObservationGate(bool abs_strong, bool elevator_m
     return abs_strong ? AbsoluteGateMode::kFull : AbsoluteGateMode::kWeakAxisOnly;
 }
 
+/// 只有实际完整采纳的强锚才能豁免整帧判丢/种子复核.
+/// 走廊弱轴注入只约束纵向, 不能把 m_abs_strong 置 true (2026-12-25 L05).
+inline bool absoluteStrongAnchorApplies(bool abs_strong, AbsoluteGateMode gate) {
+    return abs_strong && gate == AbsoluteGateMode::kFull;
+}
+
 /// 把平移修正 (dx,dy) 投影到弱轴 (wx,wy) 上; 弱轴无效时输出 0 并返回 false.
 inline bool projectTranslationOntoAxis(double dx, double dy, double wx, double wy,
                                        double& ox, double& oy) {
@@ -124,9 +130,12 @@ struct WeakAxisLongitudinalResult {
     bool   update = false;        // 本帧是否可注入 ESKF
     bool   motion_reject = false; // 2D 与 3D 位移不一致 (冻结/滞后/坏源)
     bool   offset_reject = false; // 沿轴残差超过 max_offset_m
+    bool   duplicate_or_stale = false; // 重复/倒序时间戳, 未增加确认次数
     double along = 0.0;           // 沿轴残差 (m), 正值沿弱轴正方向
     double sigma = 0.0;           // 观测 sigma (m), 交给 onAxisObservation
     double max_step = 0.0;        // 单拍步长上限 (m)
+    double axis_x = 0.0;          // 实际使用的弱轴 (已与上一帧对齐符号)
+    double axis_y = 0.0;
     int    streak = 0;
 };
 
@@ -141,6 +150,7 @@ public:
         m_axis_x = m_axis_y = 0.0;
         m_valid = false;
         m_streak = 0;
+        m_have_last_t = false;
         m_last_t = 0.0;
         m_prev_along = 0.0;
     }
@@ -163,20 +173,43 @@ public:
             return out;
         }
         const double ux = wx / n, uy = wy / n;
+        // 先与上一帧轴对齐符号: 特征向量正负都合法, 反号会让有符号残差/点积判断失效.
+        double ax = ux, ay = uy;
+        if (m_have_axis) {
+            const double sign_dot = ax * m_axis_x + ay * m_axis_y;
+            if (sign_dot < 0.0) { ax = -ax; ay = -ay; }
+        }
+        out.axis_x = ax;
+        out.axis_y = ay;
         // 走廊方向改变 (转弯/换走廊): 旧 streak/参考作废.
-        if (m_have_axis && (ux * m_axis_x + uy * m_axis_y) < 0.985) {
+        if (m_have_axis && (ax * m_axis_x + ay * m_axis_y) < 0.985) {
             m_valid = false;
             m_streak = 0;
             m_have_prev = false;
         }
         m_have_axis = true;
-        m_axis_x = ux;
-        m_axis_y = uy;
+        m_axis_x = ax;
+        m_axis_y = ay;
 
         const double dx = abs_x - est_x;
         const double dy = abs_y - est_y;
-        const double along = dx * ux + dy * uy;
+        const double along = dx * ax + dy * ay;
         out.along = along;
+
+        // 重复时间戳: 同一条消息被消费两次不能算两次证据, 也不能覆盖运动参考.
+        if (m_have_last_t && t <= m_last_t + 1e-9) {
+            if (t >= m_last_t - 1e-9) {
+                out.duplicate_or_stale = true;
+                out.streak = m_streak;
+                return out;
+            }
+            // 时间轴倒退/重置: 清历史后把本帧当作新起点.
+            m_have_prev = false;
+            m_valid = false;
+            m_streak = 0;
+            m_prev_along = 0.0;
+            m_have_last_t = false;
+        }
 
         const double gate = (cfg.max_offset_m > 0.0 && std::isfinite(along) &&
                              std::fabs(along) > cfg.max_offset_m);
@@ -195,8 +228,8 @@ public:
             const double dt = t - m_prev_t;
             const double max_dt = std::max(cfg.confirm_timeout_s * 2.0, 3.0);
             if (dt <= max_dt) {
-                const double d_abs = (abs_x - m_prev_abs_x) * ux + (abs_y - m_prev_abs_y) * uy;
-                const double d_est = (est_x - m_prev_est_x) * ux + (est_y - m_prev_est_y) * uy;
+                const double d_abs = (abs_x - m_prev_abs_x) * ax + (abs_y - m_prev_abs_y) * ay;
+                const double d_est = (est_x - m_prev_est_x) * ax + (est_y - m_prev_est_y) * ay;
                 const double tol = std::max(0.05, cfg.motion_slack_m) +
                                    std::max(0.0, cfg.motion_ratio) * std::fabs(d_est);
                 if (std::fabs(d_abs - d_est) > tol) {
@@ -220,6 +253,7 @@ public:
         }
         m_streak = consistent ? (m_streak + 1) : 1;
         m_valid = true;
+        m_have_last_t = true;
         m_last_t = t;
         m_prev_along = along;
         out.streak = m_streak;
@@ -252,6 +286,7 @@ private:
     double m_axis_x = 0.0, m_axis_y = 0.0;
     bool   m_valid = false;
     int    m_streak = 0;
+    bool   m_have_last_t = false;
     double m_last_t = 0.0;
     double m_prev_along = 0.0;
 };

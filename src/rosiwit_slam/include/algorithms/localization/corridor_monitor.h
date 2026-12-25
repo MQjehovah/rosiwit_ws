@@ -43,6 +43,7 @@ struct CorridorConfig {
 struct CorridorInput {
     bool   converged = false;
     double trans_ratio = 1.0;                    // λmin/λmax (平移块); 1=各向同性/未算
+    bool   trans_valid = false;                  // trans_ratio 是否真的算过; false 时不能当恢复证据
     Eigen::Vector3d weak_dir = Eigen::Vector3d::UnitX();   // 弱方向 (世界系, 3D)
     double time = 0.0;
     Eigen::Vector3d pos = Eigen::Vector3d::Zero();  // 世界系位姿 (累计位移用)
@@ -103,7 +104,7 @@ public:
 
         // ---- 弱轴: 投到地面; 竖直/无效时沿用上一次有效方向 ----
         const Eigen::Vector2d wd(in.weak_dir.x(), in.weak_dir.y());
-        if (wd.norm() >= m_cfg.min_dir_xy) m_dir = wd.normalized();
+        if (in.trans_valid && wd.norm() >= m_cfg.min_dir_xy) m_dir = wd.normalized();
 
         // ---- 单帧位移 ----
         Eigen::Vector3d dp = Eigen::Vector3d::Zero();
@@ -113,6 +114,19 @@ public:
             m_have_prev && (!std::isfinite(step) || step > m_cfg.max_step_m);
         m_prev_pos = in.pos;
         m_have_prev = true;
+
+        // 未测得平移可观测性: 不能把默认 ratio=1 当成"已恢复", 也不能用占位弱轴发起重锁.
+        // 这种帧既不算退化也不算恢复, 并打断连续恢复计数.
+        if (!in.trans_valid) {
+            m_good_frames = 0;
+            if (teleport) {
+                // 未知帧上的跳变仍然要作废旧累计, 否则重定位前的里程会留到下一段.
+                m_travel = 0.0;
+                m_since_anchor = 0.0;
+                m_deg_frames = 0;
+            }
+            return out;
+        }
 
         const bool degenerate = in.converged && in.trans_ratio < m_cfg.ratio_enter &&
                                 (m_cfg.sigma_axis_enter <= 0.0 || in.sigma_axis < 0.0 ||
@@ -136,9 +150,12 @@ public:
             ++m_good_frames;
             m_deg_frames = 0;
             m_since_anchor = 0.0;   // 可观帧 = 一次"锚机会"
+            // Normal 段确认恢复时清掉上一段退化里程, 避免跨正常路段累加后
+            // 原地退化直接凭旧里程进入 Corridor.
+            if (m_state == CorridorState::Normal) m_travel = 0.0;
         } else {
-            // 中间地带: 不累计、不计数, 保持状态 (防阈值抖动)。
-            if (in.converged) m_good_frames = 0;
+            // 中间地带/未收敛: 不累计、不计数, 并打断连续恢复计数。
+            m_good_frames = 0;
         }
 
         if (in.abs_anchor) {
@@ -156,7 +173,8 @@ public:
         if (m_state == CorridorState::Normal) {
             if (m_deg_frames >= m_cfg.suspect_frames) m_state = CorridorState::Suspect;
         } else if (m_state == CorridorState::Suspect) {
-            if (m_travel >= m_cfg.enter_travel_m) {
+            // 只有当前帧确实退化才允许进入 Corridor: 旧里程不能让一个已恢复的帧进入.
+            if (degenerate && m_travel >= m_cfg.enter_travel_m) {
                 m_state = CorridorState::Corridor;
                 out.entered = true;
             }

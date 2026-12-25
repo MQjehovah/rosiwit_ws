@@ -198,3 +198,48 @@ TEST(CorridorLongitudinalBelief, OutOfRangeAndNonFiniteInputsAreSafe) {
     EXPECT_TRUE(std::isfinite(b.mean()));
     EXPECT_NEAR(b.mean(), before, 0.15);
 }
+
+TEST(CorridorLongitudinalBelief, InjectionOffsetUsesLocalOrigin) {
+    // 原点 (-350,0), 当前位姿 (-349,0), 后验均值 1m: 正确残差为 0.
+    // 世界坐标投影 p·axis 会算成 350m (M01 复现).
+    const double off = corridorBeliefInjectionOffset(
+        1.0, -349.0, 0.0, -350.0, 0.0, 1.0, 0.0);
+    EXPECT_NEAR(off, 0.0, 1e-12);
+    const double off2 = corridorBeliefInjectionOffset(
+        1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0);
+    EXPECT_NEAR(off2, 0.0, 1e-12);
+    const double ax = 0.6, ay = 0.8;
+    const double px = -350.0 + 2.0 * ax, py = 10.0 + 2.0 * ay;
+    const double off3 = corridorBeliefInjectionOffset(2.0, px, py, -350.0, 10.0, ax, ay);
+    EXPECT_NEAR(off3, 0.0, 1e-12);
+}
+
+TEST(CorridorLongitudinalBelief, EvidenceRequiresTwoValidResiduals) {
+    CorridorLongitudinalBeliefConfig cfg;
+    cfg.discrim_trans_m = 0.8;
+    cfg.discrim_residual_ratio = 0.8;
+    EXPECT_TRUE(corridorBeliefResidualEvidenceOk(0.2, -1.0, -1.0, cfg));
+    EXPECT_TRUE(corridorBeliefResidualEvidenceOk(1.2, 0.10, 0.04, cfg));
+    EXPECT_FALSE(corridorBeliefResidualEvidenceOk(1.2, -1.0, 0.04, cfg));
+    EXPECT_FALSE(corridorBeliefResidualEvidenceOk(1.2, 0.10, -1.0, cfg));
+    EXPECT_FALSE(corridorBeliefResidualEvidenceOk(1.2, 0.10, NAN, cfg));
+    EXPECT_FALSE(corridorBeliefResidualEvidenceOk(1.2, 0.10, 0.09, cfg));
+}
+
+TEST(CorridorLongitudinalBelief, InvalidAxisVarianceIsRejected) {
+    EXPECT_TRUE(corridorBeliefAxisVarianceValid(0.0));
+    EXPECT_TRUE(corridorBeliefAxisVarianceValid(0.04));
+    EXPECT_FALSE(corridorBeliefAxisVarianceValid(-0.01));
+    EXPECT_FALSE(corridorBeliefAxisVarianceValid(NAN));
+    EXPECT_FALSE(corridorBeliefAxisVarianceValid(INFINITY));
+}
+
+TEST(CorridorLongitudinalBelief, ReleaseRequiresAcceptedConsistentConfidentNormal) {
+    EXPECT_TRUE(corridorBeliefReleaseReady(true, true, true, true, true, 10, 10));
+    EXPECT_FALSE(corridorBeliefReleaseReady(false, true, true, true, true, 10, 10));
+    EXPECT_FALSE(corridorBeliefReleaseReady(true, false, true, true, true, 10, 10));
+    EXPECT_FALSE(corridorBeliefReleaseReady(true, true, false, true, true, 10, 10));
+    EXPECT_FALSE(corridorBeliefReleaseReady(true, true, true, false, true, 10, 10));
+    EXPECT_FALSE(corridorBeliefReleaseReady(true, true, true, true, false, 10, 10));
+    EXPECT_FALSE(corridorBeliefReleaseReady(true, true, true, true, true, 9, 10));
+}

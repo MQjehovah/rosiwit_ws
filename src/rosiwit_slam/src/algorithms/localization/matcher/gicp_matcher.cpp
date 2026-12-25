@@ -348,6 +348,7 @@ bool GicpMatcher::match(const CloudType::Ptr& scan, const PoseStamped& guess,
                     const double lm = lv(2);
                     if (lm > 1e-12) {
                         out.trans_ratio = std::max(0.0, lv(0) / lm);
+                        out.trans_observability_valid = true;
                         out.trans_weak_dir = es_tr.eigenvectors().col(0).normalized();
                         // 弱方向信息量下限 (λ 不低于 λmax·fl), 防止 λ≈0 方差爆掉。
                         // <=0 = 关闭各向异性 (λ 统一取 λmax -> 各向同性, 与旧注释一致)。
