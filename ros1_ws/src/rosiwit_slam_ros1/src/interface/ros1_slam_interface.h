@@ -209,6 +209,11 @@ private:
     void amclStep();
     /// 切图/未定位阶段的零点位姿 slam/info (1 = INIT, 0,0,0)
     void publishZeroPoseInfo();
+    /// 切图装载期间 (map_switch_busy_, 可达 25s) 每个发布心跳调用 (2026-12-25 E02): 位姿/TF 不发旧图
+    /// 坐标, 但状态消息不能断流 (旧实现整个发布循环直接 return, 连 20ms 心跳都没了); 状态 = INIT +
+    /// 零位姿, 明确表示"楼层坐标无效".
+    void publishMapSwitchPending();
+    ros::Time map_switch_info_pub_;            // 上面状态消息的节流戳 (发布线程写)
 
     SlamMode updateModeFromCore();   // 核心 pipeline mode -> 旧 SLAMMODE
     bool applyModeToCore(SlamMode m, int wait_ms = 0);
@@ -236,6 +241,7 @@ private:
         bool core_idle_ok = false;   // 核心真的进了 idle 才继续 (否则不能假装切图)
         bool detect_ok = false;
         bool pgm_ok = false;
+        std::uint64_t gen = 0;       // 本次切换的加载代号 (switch_gen_): 栅格/初值/任务都带它 (E03)
     };
     /// 切图第一阶段：停旧核心/清旧输出/发预览/重置本层状态，服务可以立即返回。
     MapSwitchContext beginMapSwitch(const std::string& base,
@@ -280,8 +286,10 @@ private:
     /// (legacy.cpp 里只有换图那条路有; /relocation 没有)。两条路都 **z 强制 0**。
     /// count_as_jump=false 供内部 2D 平面约束纠偏使用 (位姿连续, 不算跳变)
     /// App \u4f4d\u59ff\u4e0d\u5408\u6cd5\u65f6\u7528\u6700\u8fd1\u4e00\u6b21\u5b9e\u9645\u4f4d\u59ff\u515c\u5e95 (2026-12-02 B-M2)
+    /// allow_last_pose_fallback=false (跨层切换): 不用"最近一次位姿"兜底 —— 那是上一层的坐标 (E03).
     geometry_msgs::PoseWithCovarianceStamped effectiveInitPose(
-        const geometry_msgs::PoseWithCovarianceStamped& init_pose);
+        const geometry_msgs::PoseWithCovarianceStamped& init_pose,
+        bool allow_last_pose_fallback = true);
     void applyInitPose(const geometry_msgs::PoseWithCovarianceStamped& in,
                        bool zero_if_insane, bool count_as_jump = true);
 

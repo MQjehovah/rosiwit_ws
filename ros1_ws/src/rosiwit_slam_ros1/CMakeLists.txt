@@ -226,6 +226,13 @@ if(CATKIN_ENABLE_TESTING)
         target_link_libraries(test_debug_state rosiwit_slam_ros1_lib)
     endif()
 
+    # 切图规则 (2026-12-25 E03): 跨层不复用旧图位姿/种子, 纯头文件逻辑
+    catkin_add_gtest(test_map_switch_rules test/test_map_switch_rules.cpp)
+    if(TARGET test_map_switch_rules)
+        target_include_directories(test_map_switch_rules PRIVATE src/interface)
+        target_link_libraries(test_map_switch_rules ${catkin_LIBRARIES})
+    endif()
+
     catkin_add_gtest(test_realtime_grid test/test_realtime_grid.cpp)
     if(TARGET test_realtime_grid)
         target_link_libraries(test_realtime_grid rosiwit_slam_ros1_lib)
