@@ -232,6 +232,43 @@ TEST(RayCastingGridMapTest, DynamicObstacleClearedByLaterFreeRays) {
     EXPECT_EQ(cellValue(out, 3.0, 0.0), 0);     // 第 5 帧 -> 清除
 }
 
+TEST(RayCastingGridMapTest, DynamicClearDisabledKeepsStaticObstacle) {
+    // dynamic_clear=false: 只累积障碍投影, 后续自由射线不能擦掉已占据格
+    // (倾斜 3D 雷达的高处/地面点 2D 射线穿过矮障碍会误清, 因此最终图默认关闭擦除).
+    RayCastingGridMap gen;
+    GridMapConfig cfg;
+    cfg.resolution = 0.1;
+    cfg.min_height = 0.1;
+    cfg.max_height = 2.0;
+    cfg.min_misses = 2;
+    cfg.dynamic_clear = false;
+    cfg.dilate_radius = 0;
+    cfg.close_radius = 0;
+    cfg.min_component_cells = 1;
+
+    auto freeScene = []() {
+        CloudType::Ptr c(new CloudType());
+        for (double y = -2.0; y <= 2.0; y += 0.05)
+            c->push_back(mkPt(5.0f, static_cast<float>(y), 0.0f));
+        return c;
+    };
+
+    std::vector<Observation> obs;
+    Observation o1;
+    o1.origin = Eigen::Vector3d::Zero();
+    o1.cloud = makeWallScene();
+    obs.push_back(o1);
+    for (int k = 0; k < 10; ++k) {
+        Observation o;
+        o.origin = Eigen::Vector3d::Zero();
+        o.cloud = freeScene();
+        obs.push_back(o);
+    }
+    GridInfo out;
+    ASSERT_TRUE(gen.buildFromObservations(obs, Eigen::Vector3d::Zero(), cfg, out));
+    EXPECT_EQ(cellValue(out, 3.0, 0.0), 100);
+}
+
 TEST(RayCastingGridMapTest, StaticWallSurvivesFewFreeRays) {
     // 静态墙被 10 帧观测确认后, 少量(5 帧)自由射线穿过不能把它删掉.
     // 修复前 "2 条 miss 就清" 会让墙频繁消失.

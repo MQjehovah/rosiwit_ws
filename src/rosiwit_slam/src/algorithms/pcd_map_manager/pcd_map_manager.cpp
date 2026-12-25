@@ -226,6 +226,7 @@ bool PcdMapManager::init(const std::string& config_path) {
         if (gv("min_hits")) grid_cfg_.min_hits = gv("min_hits").as<int>();
         if (gv("min_misses")) grid_cfg_.min_misses = gv("min_misses").as<int>();
         if (gv("occlusion_filter")) grid_cfg_.occlusion_filter = gv("occlusion_filter").as<bool>();
+        if (gv("dynamic_clear")) grid_cfg_.dynamic_clear = gv("dynamic_clear").as<bool>();
         if (gv("mark_radius")) grid_cfg_.mark_radius = gv("mark_radius").as<int>();
         // ---- 2D 后处理管道 ----
         if (gv("post_pipeline")) grid_post_cfg_.pipeline = parsePostPipeline(gv("post_pipeline").as<std::string>());

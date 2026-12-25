@@ -26,7 +26,7 @@ inline int cellIndex(int col, int row, int width) { return row * width + col; }
 void traceFree(std::vector<int8_t>& data,
                std::vector<uint16_t>& misses, std::vector<uint16_t>& hits,
                std::vector<int32_t>& miss_stamp, std::vector<int32_t>& hit_stamp,
-               int min_misses, int32_t obs_idx,
+               int min_misses, int32_t obs_idx, bool dynamic_clear,
                int w, int h, int c0, int r0, int c1, int r1,
                int& cleared_cells) {
     int dx = std::abs(c1 - c0);
@@ -41,17 +41,20 @@ void traceFree(std::vector<int8_t>& data,
             if (at_end) {
                 if (data[idx] != 100) data[idx] = 0;   // 观测到但非障碍: free
             } else if (data[idx] == 100) {
-                if (miss_stamp[idx] != obs_idx) {
-                    miss_stamp[idx] = obs_idx;
-                    ++misses[idx];
-                }
-                if (misses[idx] >= min_misses &&
-                    static_cast<int>(misses[idx]) >
-                        static_cast<int>(hits[idx]) * 2 + 2) {
-                    data[idx] = 0;    // 连续多帧自由观测 -> 清除鬼影
-                    misses[idx] = 0;
-                    hits[idx] = 0;
-                    ++cleared_cells;
+                // dynamic_clear=false: 只累积投影, 已占据格不被自由射线擦除
+                if (dynamic_clear) {
+                    if (miss_stamp[idx] != obs_idx) {
+                        miss_stamp[idx] = obs_idx;
+                        ++misses[idx];
+                    }
+                    if (misses[idx] >= min_misses &&
+                        static_cast<int>(misses[idx]) >
+                            static_cast<int>(hits[idx]) * 2 + 2) {
+                        data[idx] = 0;    // 连续多帧自由观测 -> 清除鬼影
+                        misses[idx] = 0;
+                        hits[idx] = 0;
+                        ++cleared_cells;
+                    }
                 }
             } else {
                 data[idx] = 0;
@@ -206,6 +209,7 @@ bool RayCastingGridMap::buildFromObservations(const std::vector<Observation>& ob
 
     std::cout << "[RayCast] ground_method=" << cfg.ground_method
               << " band=[" << cfg.min_height << "," << cfg.max_height << "]"
+              << " dynamic_clear=" << (cfg.dynamic_clear ? 1 : 0)
               << " res=" << res << " leaf=" << leaf << std::endl;
 
     // 5. 初始化 unknown(-1), 逐帧射线投射
@@ -256,7 +260,7 @@ bool RayCastingGridMap::buildFromObservations(const std::vector<Observation>& ob
                 continue;   // 墙后鬼影/多径: 本帧已有更近的表面挡住
             }
             traceFree(data, misses, hits, miss_stamp, hit_stamp,
-                      need_misses, oi, width, height, oc, orow, col, row,
+                      need_misses, oi, cfg.dynamic_clear, width, height, oc, orow, col, row,
                       cleared_cells);
             const float h = pt.h;
             if (h >= cfg.min_height && h <= cfg.max_height) {
