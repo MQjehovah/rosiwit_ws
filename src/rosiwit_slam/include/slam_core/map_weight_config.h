@@ -125,6 +125,21 @@ inline NormalizeResult normalizeLayer(YAML::Node& maintainer) {
         }
         maintainer[key] = v;
     }
+    // 旧刻度的层里, 非满票键换算后不足一格: 很可能是照着新模板写了 0~1 的值、却没写 weight_scale: unit。
+    // 换算不变 (不按数值大小猜单位), 只提示。
+    if (legacy) {
+        for (const char* key : kWeightKeys) {
+            if (std::string(key) == kHitGainKey) continue;     // 满票不足半格已被拒绝
+            const YAML::Node kv = view[key];
+            if (!kv) continue;
+            const double v = kv.as<double>();
+            // 与换算用同一种精度比较: 恰好一格 (旧刻度的 1, 例如仿真配置) 不算不足一格
+            if (v > 0.0 && v < 1.0 / 255.0)
+                r.notices.push_back(std::string(key) + ": 按旧刻度换算后不足一格 (" + detail::shown(kv) +
+                                    " -> " + std::to_string(v) + "); 如果这是 0~1 的值, 请在这一层写 " +
+                                    kScaleKey + ": " + kUnit);
+        }
+    }
     maintainer[kScaleKey] = std::string(kUnit);
     return r;
 }

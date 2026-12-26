@@ -215,12 +215,16 @@ void SlamAlgorithm::applySiteConfig() {
               << " applied=" << site_report_.applied
               << " unknown=" << site_report_.unknownKeys.size()
               << " rejected=" << site_report_.rejected.size()
+              << " notes=" << site_report_.notes.size()
               << " -> effective=" << config_path_ << std::endl;
     for (const auto& k : site_report_.unknownKeys) {
         ROS_WARN_STREAM("[slam_algo] config: site key not in factory defaults (typo?): " << k);
     }
     for (const auto& r : site_report_.rejected) {
-        ROS_ERROR_STREAM("[slam_algo] config: site key rejected, factory value kept: " << r);
+        ROS_ERROR_STREAM("[slam_algo] config: key rejected: " << r);
+    }
+    for (const auto& n : site_report_.notes) {
+        ROS_WARN_STREAM("[slam_algo] config: " << n);
     }
     for (const auto& ig : site_report_.ignored) {
         ROS_WARN_STREAM("[slam_algo] config: more than one site config file, ignored: " << ig);

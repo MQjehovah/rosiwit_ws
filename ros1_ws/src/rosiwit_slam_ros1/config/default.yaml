@@ -1200,6 +1200,7 @@ localization:
     # persistency_hit_gain / target_w_min) 用什么刻度: unit = 0~1; legacy255 (或不写) = 旧的 0~255,
     # 读入时除以 255。现场覆盖文件 (/opt/xzrobot/configs/rosiwit_slam/config.yaml) 按它自己那一层
     # 的单位换算后再叠加。写错单位的键 (例如 unit 下写 8) 会被拒绝, 回落到默认值并报错。
+    # 写 0~1 的值必须同时写 weight_scale: unit —— 没有这一行, 这一层里的值按旧刻度除以 255。
     weight_scale: unit
     # 满票: 每个计票单位加多少 (= 观测正好落在地图点上)。当前 8/255。
     # 依据: anchor 128/255 = 16 个视角的确认; 实机 2026-11 起沿用 8 未改。

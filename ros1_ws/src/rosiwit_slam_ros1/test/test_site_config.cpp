@@ -1082,6 +1082,89 @@ TEST(SiteConfigWeightUnits, SimulationKeepsExplicitOneMeaning) {
     EXPECT_NEAR(dm["target_w_min"].as<double>(), 16.0 / 255.0, 1e-12);
 }
 
+// 出厂层也可能是旧刻度 (现场手改过 default.yaml、或用 simulation.yaml 当出厂配置):
+// 每一层按自己的单位换算一次之后再合并, 现场的键不能被除两次 255 (评审修复)。
+TEST(SiteConfigWeightUnits, LegacyFactoryAndLegacySiteLayersAreEachConvertedOnce) {
+    Fixture fx;
+    writeFile(fx.factory,
+        "localization:\n"
+        "  maintainer:\n"
+        "    match_w_min: 96\n"             // 出厂层: 旧刻度, 没有 weight_scale (合法)
+        "    base_voxel_w: 128\n");
+    writeFile(fx.dir + "/config.yaml",
+        "localization:\n"
+        "  maintainer:\n"
+        "    match_w_min: 64\n");           // 现场层: 旧刻度
+    const Loaded l = load(fx, fx.dir);
+    ASSERT_TRUE(l.ok);
+    EXPECT_TRUE(l.report.rejected.empty());
+    const YAML::Node mt = l.node["localization"]["maintainer"];
+    ASSERT_TRUE(mt);
+    EXPECT_NEAR(mt["match_w_min"].as<double>(), 64.0 / 255.0, 1e-12);     // 不是 64/255/255
+    EXPECT_NEAR(mt["base_voxel_w"].as<double>(), 128.0 / 255.0, 1e-12);
+    EXPECT_EQ(mt["weight_scale"].as<std::string>(), "unit");
+}
+
+TEST(SiteConfigWeightUnits, LegacyFactoryWithUnitSiteLayer) {
+    Fixture fx;
+    writeFile(fx.factory,
+        "localization:\n"
+        "  maintainer:\n"
+        "    match_w_min: 96\n"
+        "    base_voxel_w: 128\n");
+    writeFile(fx.dir + "/config.yaml",
+        "localization:\n"
+        "  maintainer:\n"
+        "    weight_scale: unit\n"
+        "    match_w_min: 0.25\n");
+    const Loaded l = load(fx, fx.dir);
+    ASSERT_TRUE(l.ok);
+    EXPECT_TRUE(l.report.rejected.empty());              // 出厂的旧值不能因为被当成 0~1 而越界
+    const YAML::Node mt = l.node["localization"]["maintainer"];
+    EXPECT_DOUBLE_EQ(mt["match_w_min"].as<double>(), 0.25);
+    EXPECT_NEAR(mt["base_voxel_w"].as<double>(), 128.0 / 255.0, 1e-12);
+    EXPECT_EQ(mt["weight_scale"].as<std::string>(), "unit");
+}
+
+// 现场写了 0~1 的值却没写 weight_scale: unit: 照旧刻度换算 (不猜单位), 但必须在报告里提示。
+TEST(SiteConfigWeightUnits, SiteValueBelowOneTickIsReported) {
+    Fixture fx;
+    writeFile(fx.factory,
+        "localization:\n"
+        "  maintainer:\n"
+        "    weight_scale: unit\n"
+        "    match_w_min: 0.5019607843137255\n");
+    writeFile(fx.dir + "/config.yaml",
+        "localization:\n"
+        "  maintainer:\n"
+        "    match_w_min: 0.376\n");
+    const Loaded l = load(fx, fx.dir);
+    ASSERT_TRUE(l.ok);
+    EXPECT_TRUE(l.report.rejected.empty());
+    EXPECT_NEAR(l.node["localization"]["maintainer"]["match_w_min"].as<double>(), 0.376 / 255.0, 1e-12);
+    ASSERT_EQ(l.report.notes.size(), 1u);
+    EXPECT_NE(l.report.notes[0].find("match_w_min"), std::string::npos);
+    EXPECT_NE(l.report.notes[0].find("weight_scale: unit"), std::string::npos);
+}
+
+// 仿真配置走真实路径 (出厂层合并 -> 核心的那一层换算): 显式的 1 仍是 1/255, 且只换算一次。
+TEST(SiteConfigWeightUnits, SimulationFileKeepsOneTickMeaningThroughTheRealPath) {
+    const std::string sim = std::string(ROSIWIT_ROS1_CONFIG_DIR) + "/simulation.yaml";
+    Loaded l;
+    l.ok = loadEffectiveConfig(sim, "", l.node, l.report);      // 没有现场文件: 只有出厂层
+    ASSERT_TRUE(l.ok);
+    const YAML::Node mt = l.node["localization"]["maintainer"];
+    ASSERT_TRUE(mt);
+    EXPECT_NEAR(mt["persistency_hit_gain"].as<double>(), 1.0 / 255.0, 1e-12);
+    EXPECT_NEAR(mt["persistency_anchor"].as<double>(), 1.0 / 255.0, 1e-12);
+    // 核心还会对合并结果再调用同一个换算: 必须幂等 (不能再除一次 255)
+    YAML::Node again = YAML::Clone(mt);
+    const auto r = rosiwit_slam::map_weight_config::normalizeLayer(again);
+    EXPECT_TRUE(r.rejected.empty());
+    EXPECT_NEAR(again["persistency_hit_gain"].as<double>(), 1.0 / 255.0, 1e-12);
+    EXPECT_NEAR(again["persistency_anchor"].as<double>(), 1.0 / 255.0, 1e-12);
+}
+
 int main(int argc, char** argv) {
     testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
