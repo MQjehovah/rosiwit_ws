@@ -8,6 +8,9 @@
 #include "legacy_working_map_fixture.h"
 
 #include <sys/stat.h>
+#include <unistd.h>
+
+#include <sstream>
 
 #include <pcl/io/pcd_io.h>
 #include <pcl/point_types.h>
@@ -806,6 +809,140 @@ struct LocalizationTestAccess {
         }
         EXPECT_EQ(novel, 1);
     }
+
+    // ---- 读不了的工作图 (评审修复): 存在但打不开、被截断。两条路径都按拒绝处理, 不覆盖、不重生成、不保存 ----
+    static void wmWriteU2(const std::string& path, int n, float w = 0.5f) {
+        MapModel m;
+        for (int i = 0; i < n; ++i) {
+            PointType p{};
+            p.x = static_cast<float>(i);
+            VoxelMeta vm;
+            vm.flags = VoxelMeta::kStatic;
+            vm.w = w;
+            vm.v = 0.5f;
+            m.push(p, vm);
+        }
+        ASSERT_TRUE(m.save(path));
+    }
+    /// 按 PCD 头算出 (数据区起点, 每点字节, 点数)
+    static void wmHeader(const std::string& path, size_t& data_offset, size_t& point_step, size_t& n) {
+        const std::string b = wmBytes(path);
+        const size_t end = b.find("\nDATA ");
+        ASSERT_NE(end, std::string::npos);
+        std::istringstream hdr(b.substr(0, end));
+        std::string line;
+        data_offset = b.find('\n', end + 1) + 1;
+        point_step = 0;
+        n = 0;
+        while (std::getline(hdr, line)) {
+            std::istringstream ls(line);
+            std::string key;
+            ls >> key;
+            if (key == "SIZE") {
+                int v;
+                while (ls >> v) point_step += static_cast<size_t>(v);
+            } else if (key == "POINTS") {
+                ls >> n;
+            }
+        }
+        ASSERT_GT(point_step, 0u);
+        ASSERT_GT(n, 0u);
+    }
+    /// 把一份合法的工作图截成"头部完好、数据只剩一半"
+    static void wmTruncateHalf(const std::string& path) {
+        size_t data_offset, point_step, n;
+        wmHeader(path, data_offset, point_step, n);
+        const off_t keep = static_cast<off_t>(data_offset + point_step * n / 2);
+        ASSERT_LT(keep, static_cast<off_t>(wmBytes(path).size()));
+        ASSERT_EQ(::truncate(path.c_str(), keep), 0);
+    }
+
+    static void verifyWorkingMapFileProtectionUnreadable() {
+        const std::string root = wmMkRoot();
+        ASSERT_FALSE(root.empty());
+        const std::string folder = root + "/floor1";
+        ASSERT_EQ(::mkdir(folder.c_str(), 0700), 0);
+        const std::string config = root + "/test.yaml";
+        wmWriteConfig(config, "");
+        auto loc = wmPipe(config);
+        ASSERT_TRUE(loc);
+        const std::string working = workingMapPath(folder + "/map");
+        wmWriteU2(working, 400);
+        const std::string good = wmBytes(working);
+
+        // (1) 存在但打不开 (没有读权限): 以前被判成"文件不存在", 随后被重新生成的图覆盖
+        if (::geteuid() != 0) {
+            ASSERT_EQ(::chmod(working.c_str(), 0000), 0);
+            const bool ok = loc->setMapData(wmMapData(folder + "/map", {1.0f, 2.0f, 3.0f}));
+            const bool rejected = loc->m_working_map_rejected.load();
+            const bool save_requested = loc->requestWorkingMapSave(loc->m_next_save);
+            ASSERT_EQ(::chmod(working.c_str(), 0644), 0);   // 无论结果如何都把权限改回来
+            ASSERT_TRUE(ok);
+            EXPECT_TRUE(rejected) << "读不了的工作图必须按拒绝处理, 不能当成文件不存在";
+            EXPECT_FALSE(save_requested);
+            EXPECT_EQ(wmBytes(working), good) << "文件必须原样保留";
+            wmWaitIdle(*loc);
+        }
+        // (2) 被截断 (xzmap 路径): 拒绝, 不保存
+        wmTruncateHalf(working);
+        const std::string truncated = wmBytes(working);
+        ASSERT_TRUE(loc->setMapData(wmMapData(folder + "/map", {1.0f, 2.0f, 3.0f})));
+        EXPECT_TRUE(loc->m_working_map_rejected.load());
+        EXPECT_FALSE(loc->requestWorkingMapSave(loc->m_next_save));
+        EXPECT_EQ(wmBytes(working), truncated);
+        // (3) 被截断 (pcd 路径): 拒绝, 不当场覆盖
+        const std::string folder2 = root + "/floor2";
+        ASSERT_EQ(::mkdir(folder2.c_str(), 0700), 0);
+        wmWriteBasePcd(folder2 + "/map", {1.0f, 2.0f, 3.0f});
+        const std::string working2 = workingMapPath(folder2 + "/map.pcd");
+        wmWriteU2(working2, 400);
+        wmTruncateHalf(working2);
+        const std::string truncated2 = wmBytes(working2);
+        ASSERT_TRUE(loc->setMap(folder2 + "/map.pcd"));
+        EXPECT_TRUE(loc->m_working_map_rejected.load());
+        EXPECT_EQ(wmBytes(working2), truncated2) << "pcd 路径不得覆盖读不了的工作图";
+        EXPECT_FALSE(loc->requestWorkingMapSave(loc->m_next_save));
+        wmExpectNoTempLeft(working2);
+    }
+
+    // 从被拒绝 (或旧格式) 的图切到另一张图: 标志按新图复位, 保存恢复
+    static void verifyWorkingMapFileProtectionRecoversAfterSwitch() {
+        const std::string root = wmMkRoot();
+        ASSERT_FALSE(root.empty());
+        const std::string config = root + "/test.yaml";
+        wmWriteConfig(config, "");
+        auto loc = wmPipe(config);
+        ASSERT_TRUE(loc);
+
+        const std::string bad = root + "/rejected";
+        ASSERT_EQ(::mkdir(bad.c_str(), 0700), 0);
+        std::vector<legacy_wm_fixture::Pt> pts(2);
+        pts[0].x = 1; pts[0].w = 0.5f;
+        pts[1].x = 2; pts[1].w = 0.5f; pts[1].wm_version = 3;      // 版本混用: 认不出
+        ASSERT_TRUE(legacy_wm_fixture::writeRaw(workingMapPath(bad + "/map"), legacy_wm_fixture::kU2, pts));
+        ASSERT_TRUE(loc->setMapData(wmMapData(bad + "/map", {1.0f, 2.0f})));
+        EXPECT_TRUE(loc->m_working_map_rejected.load());
+
+        // 切到一张没有工作图的正常地图: 复位, 保存恢复正常
+        const std::string fresh = root + "/fresh";
+        ASSERT_EQ(::mkdir(fresh.c_str(), 0700), 0);
+        ASSERT_TRUE(loc->setMapData(wmMapData(fresh + "/map", {1.1f, 2.2f, 3.3f})));
+        EXPECT_FALSE(loc->m_working_map_rejected.load());
+        EXPECT_FALSE(loc->m_working_map_needs_rewrite.load());
+        ASSERT_TRUE(wmDriveSave(*loc));
+        EXPECT_EQ(loc->m_save_ok_n.load(), 1u);
+        ASSERT_TRUE(wmExists(workingMapPath(fresh + "/map")));
+
+        // 再切到一张旧格式的图: 待重写标记重新置位
+        const std::string legacy = root + "/legacy";
+        ASSERT_EQ(::mkdir(legacy.c_str(), 0700), 0);
+        std::vector<legacy_wm_fixture::Pt> l1(3);
+        for (int i = 0; i < 3; ++i) { l1[i].x = 1.0f + static_cast<float>(i); l1[i].w = 128.0f; }
+        ASSERT_TRUE(legacy_wm_fixture::writeRaw(workingMapPath(legacy + "/map"), legacy_wm_fixture::kL1, l1));
+        ASSERT_TRUE(loc->setMapData(wmMapData(legacy + "/map", {1.0f, 2.0f, 3.0f})));
+        EXPECT_FALSE(loc->m_working_map_rejected.load());
+        EXPECT_TRUE(loc->m_working_map_needs_rewrite.load());
+    }
 };
 } // namespace rosiwit_slam
 
@@ -842,6 +979,13 @@ TEST(LocalizationPipeline, WorkingMapFileProtectionLegacyFileWithUnitConfigMatch
 }
 TEST(LocalizationPipeline, WorkingMapSaveKeepsOverlayFlags) {
     LocalizationTestAccess::verifyWorkingMapSaveKeepsOverlayFlags();
+}
+// ---- 读不了的工作图 (评审修复) ----
+TEST(LocalizationPipeline, WorkingMapFileProtectionUnreadableFileIsNeverOverwritten) {
+    LocalizationTestAccess::verifyWorkingMapFileProtectionUnreadable();
+}
+TEST(LocalizationPipeline, WorkingMapFileProtectionRecoversAfterSwitch) {
+    LocalizationTestAccess::verifyWorkingMapFileProtectionRecoversAfterSwitch();
 }
 
 int main(int argc, char** argv) {
