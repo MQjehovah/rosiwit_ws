@@ -93,21 +93,33 @@ TEST(MapModel, SaveLoadRoundTrip) {
     m.push(mkPoint(0.0f, 30.0f), 128.5f * kT);
     m.push(mkPoint(1.0f, 41.25f), 12.0f * kT);
     m.push(mkPoint(2.0f, 0.0f), 255.0f * kT);
-    m.meta[2].flags = 3;
+    // 标志往返: 取一个不含 kDead 的组合 (带 kDead 的记录读入时剔除, 见 test_working_map_io)
+    const std::uint8_t kFlags = static_cast<std::uint8_t>(rosiwit_slam::VoxelMeta::kStatic |
+                                                          rosiwit_slam::VoxelMeta::kNovel);
+    m.meta[2].flags = kFlags;
+    m.meta[0].v = 0.25f;                    // 变化率随文件往返
+    m.meta[0].flags = static_cast<std::uint8_t>(rosiwit_slam::VoxelMeta::kNovel |
+                                                 rosiwit_slam::VoxelMeta::kOccConfirmed);
 
     const std::string path = tmpPath("roundtrip");
     ASSERT_TRUE(m.save(path));
 
     rosiwit_slam::MapModel back;
-    bool legacy = true;
-    ASSERT_TRUE(back.load(path, &legacy));
-    EXPECT_FALSE(legacy);
+    rosiwit_slam::WorkingMapLoadResult info;
+    ASSERT_TRUE(back.load(path, &info));
+    EXPECT_FALSE(info.legacy);
+    EXPECT_EQ(info.format, rosiwit_slam::WorkingMapFormat::U2);   // 生产 writer 只写 U2
+    EXPECT_FALSE(info.needs_rewrite);
     ASSERT_EQ(back.size(), 3u);
     EXPECT_TRUE(back.aligned());
     EXPECT_FLOAT_EQ(back.points->points[1].intensity, 41.25f);   // 反射率
     EXPECT_FLOAT_EQ(back.meta[1].w, 12.0f * kT);                      // w 是 float, 不掉精度
     EXPECT_FLOAT_EQ(back.meta[0].w, 128.5f * kT);
-    EXPECT_EQ(back.meta[2].flags, 3);
+    EXPECT_EQ(back.meta[2].flags, kFlags);
+    EXPECT_FLOAT_EQ(back.meta[0].v, 0.25f);
+    EXPECT_EQ(back.meta[0].flags, static_cast<std::uint8_t>(rosiwit_slam::VoxelMeta::kNovel |
+                                                              rosiwit_slam::VoxelMeta::kOccConfirmed));
+    EXPECT_FLOAT_EQ(back.meta[1].v, 0.5f);   // 没有设置过的点保持未知
     std::remove(path.c_str());
 }
 

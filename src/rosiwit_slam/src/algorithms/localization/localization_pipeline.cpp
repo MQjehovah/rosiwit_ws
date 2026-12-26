@@ -14,6 +14,7 @@
 #include "algorithms/localization/matcher/gicp_matcher.h"
 #include "algorithms/localization/registration_metrics.h"
 #include "algorithms/map_store/map_store_factory.h"
+#include "algorithms/map_store/working_map_io.h"
 #include "algorithms/map_store/grid_map_io.h"
 #include "algorithms/grid_map/grid_map_factory.h"
 #include "slam_core/map_evidence.h"
@@ -2453,12 +2454,12 @@ bool LocalizationPipeline::setMap(const std::string& map_name) {
         const bool has_work = (stat(working_map.c_str(), &sb_work) == 0);
         if (work_fresh) {
             model = std::make_shared<MapModel>();
-            bool legacy = false;
-            if (model->load(working_map, &legacy) && !model->empty()) {
+            WorkingMapLoadResult wr;
+            if (model->load(working_map, &wr) && !model->empty()) {
                 loaded_working = true;
                 std::cout << "[LocPipeline] loaded WORKING map: " << working_map << " ("
                           << model->size() << " pts, w in meta"
-                          << (legacy ? ", LEGACY format -> rewritten on next save" : "")
+                          << (wr.needs_rewrite ? ", LEGACY format -> rewritten on next save" : "")
                           << ")" << std::endl;
             } else {
                 model.reset();
@@ -2578,14 +2579,14 @@ bool LocalizationPipeline::setMapData(const MapData& data) {
         const bool work_fresh = workingMapIsFresh(m_map_path);
         if (work_fresh) {
             MapModelPtr wm = std::make_shared<MapModel>();
-            bool legacy = false;
-            if (wm->load(working_map, &legacy) && !wm->empty()) {
+            WorkingMapLoadResult wr;
+            if (wm->load(working_map, &wr) && !wm->empty()) {
                 m_model = wm;
                 m_map = m_model->points;
                 using_working_map = true;
                 std::cout << "[LocPipeline] setMapData: using WORKING map " << working_map
                           << " (" << m_map->size() << " pts, w in meta"
-                          << (legacy ? ", LEGACY format -> rewritten on next save" : "")
+                          << (wr.needs_rewrite ? ", LEGACY format -> rewritten on next save" : "")
                           << ")" << std::endl;
             }
         }

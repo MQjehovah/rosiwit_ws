@@ -120,28 +120,34 @@ void MapModel::suppressNear(const CloudType& overlay, double radius) {
     }
 }
 
-bool MapModel::load(const std::string& path, bool* legacy) {
+bool MapModel::load(const std::string& path, WorkingMapLoadResult* info) {
+    WorkingMapLoadResult local;
     CloudType::Ptr pts(new CloudType());
     std::vector<VoxelMeta> m;
-    WorkingMapLoadResult info;
-    if (!loadWorkingMap(path, *pts, m, &info)) {
+    const bool ok = loadWorkingMap(path, *pts, m, &local);
+    if (info) *info = local;
+    if (!ok) {
         clear();
         return false;
     }
-    if (legacy) *legacy = info.legacy;
     points = pts;
     meta = std::move(m);
     return true;
 }
 
-bool MapModel::save(const std::string& path) const {
-    if (!points) return false;
-    if (!aligned()) {
-        std::cerr << "[map_model] refuse to save: points/meta size mismatch (" << size() << " vs "
-                  << meta.size() << ")" << std::endl;
+bool MapModel::save(const std::string& path, std::string* error) const {
+    if (!points) {
+        if (error) *error = "no point cloud";
         return false;
     }
-    return saveWorkingMap(path, *points, meta);
+    if (!aligned()) {
+        const std::string why = "points/meta size mismatch (" + std::to_string(size()) + " vs " +
+                                std::to_string(meta.size()) + ")";
+        if (error) *error = why;
+        std::cerr << "[map_model] refuse to save: " << why << std::endl;
+        return false;
+    }
+    return saveWorkingMap(path, *points, meta, error);
 }
 
 }  // namespace rosiwit_slam

@@ -1,20 +1,26 @@
 // src/algorithms/map_store/working_map_io.cpp
+//
+// 工作图文件读写。格式与识别规则见同名头文件。
+// 这一层只管文件：字节布局、字段校验、死亡记录剔除。策略（资格、V 的学习）不在这里。
 #include "algorithms/map_store/working_map_io.h"
 
+#include <pcl/PCLPointCloud2.h>
 #include <pcl/io/pcd_io.h>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
-#include <pcl/PCLPointCloud2.h>
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
+#include <exception>
+#include <fstream>
 #include <iostream>
+#include <string>
+#include <vector>
 
 namespace rosiwit_slam {
 
-/// 新格式点: 标准 PointXYZINormal 字段 + w + flags
-struct EIGEN_ALIGN16 MapPointW {
+/// L1 的点（只用于读）：标准字段 + w + flags，磁盘上的 w 是 0～255。
+struct EIGEN_ALIGN16 MapPointLegacyW {
     PCL_ADD_POINT4D;
     float intensity = 0.0f;
     float normal_x = 0.0f;
@@ -26,122 +32,333 @@ struct EIGEN_ALIGN16 MapPointW {
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 };
 
-namespace {
+/// U2 的点：标准字段 + w + flags + v + wm_version。字段顺序 = L1 的布局再追加两个字段，
+/// 所以 U2 记录的前半段与 L1 相同。只写这一种格式。
+struct EIGEN_ALIGN16 MapPointW {
+    PCL_ADD_POINT4D;
+    float intensity = 0.0f;
+    float normal_x = 0.0f;
+    float normal_y = 0.0f;
+    float normal_z = 0.0f;
+    float curvature = 0.0f;
+    float w = 0.0f;
+    std::uint8_t flags = 0;
+    float v = 0.5f;
+    std::uint8_t wm_version = 0;
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+};
 
-bool hasField(const pcl::PCLPointCloud2& blob, const std::string& name) {
-    for (const auto& f : blob.fields) {
-        if (f.name == name) return true;
-    }
-    return false;
-}
-
-}  // namespace
 }  // namespace rosiwit_slam
+
+POINT_CLOUD_REGISTER_POINT_STRUCT(
+    rosiwit_slam::MapPointLegacyW,
+    (float, x, x)(float, y, y)(float, z, z)(float, intensity, intensity)
+        (float, normal_x, normal_x)(float, normal_y, normal_y)
+        (float, normal_z, normal_z)(float, curvature, curvature)
+            (float, w, w)(std::uint8_t, flags, flags))
 
 POINT_CLOUD_REGISTER_POINT_STRUCT(
     rosiwit_slam::MapPointW,
     (float, x, x)(float, y, y)(float, z, z)(float, intensity, intensity)
         (float, normal_x, normal_x)(float, normal_y, normal_y)
-            (float, normal_z, normal_z)(float, curvature, curvature)
-                (float, w, w)(std::uint8_t, flags, flags))
+        (float, normal_z, normal_z)(float, curvature, curvature)
+            (float, w, w)(std::uint8_t, flags, flags)
+                (float, v, v)(std::uint8_t, wm_version, wm_version))
 
 namespace rosiwit_slam {
+namespace {
 
-bool loadWorkingMap(const std::string& path, CloudType& points,
-                    std::vector<VoxelMeta>& meta, WorkingMapLoadResult* info) {
+using map_evidence::isUnitW;
+
+constexpr std::uint8_t kF32 = static_cast<std::uint8_t>(pcl::PCLPointField::FLOAT32);
+constexpr std::uint8_t kU8 = static_cast<std::uint8_t>(pcl::PCLPointField::UINT8);
+constexpr std::uint8_t kWorkingMapVersion = 2;
+constexpr float kOldScale = 255.0f;   // L0 / L1 文件里的 W 刻度上限
+
+// 旧格式 (L1) 的 flags 只含原有的位; 新增的占空状态位与易变标记读旧文件时清零。
+constexpr std::uint8_t kLegacyFlagsMask =
+    static_cast<std::uint8_t>(~(VoxelMeta::kOccStateMask | VoxelMeta::kVolatile));
+
+struct FieldSpec {
+    const char* name;
+    std::uint8_t datatype;
+};
+
+const std::vector<FieldSpec>& baseFields() {
+    static const std::vector<FieldSpec> f = {
+        {"x", kF32},        {"y", kF32},        {"z", kF32}, {"intensity", kF32},
+        {"normal_x", kF32}, {"normal_y", kF32}, {"normal_z", kF32}, {"curvature", kF32}};
+    return f;
+}
+
+const std::vector<FieldSpec>& l1Fields() {
+    static const std::vector<FieldSpec> f = [] {
+        std::vector<FieldSpec> v = baseFields();
+        v.push_back({"w", kF32});
+        v.push_back({"flags", kU8});
+        return v;
+    }();
+    return f;
+}
+
+const std::vector<FieldSpec>& u2Fields() {
+    static const std::vector<FieldSpec> f = [] {
+        std::vector<FieldSpec> v = l1Fields();
+        v.push_back({"v", kF32});
+        v.push_back({"wm_version", kU8});
+        return v;
+    }();
+    return f;
+}
+
+const pcl::PCLPointField* findField(const pcl::PCLPointCloud2& blob, const char* name) {
+    for (const auto& f : blob.fields) {
+        if (f.name == name) return &f;
+    }
+    return nullptr;
+}
+
+bool hasField(const pcl::PCLPointCloud2& blob, const char* name) { return findField(blob, name) != nullptr; }
+
+/// 整套字段齐备、类型与 COUNT 都正确（顺序不限，多出的字段忽略）。否则 detail 写第一个有问题的字段。
+bool fieldsMatch(const pcl::PCLPointCloud2& blob, const std::vector<FieldSpec>& spec, std::string* detail) {
+    for (const auto& want : spec) {
+        const auto* f = findField(blob, want.name);
+        if (!f) {
+            if (detail) *detail = std::string(want.name) + " 字段缺失";
+            return false;
+        }
+        if (f->datatype != want.datatype || f->count != 1) {
+            if (detail) *detail = std::string(want.name) + " 字段类型不符";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool finiteXyz(const PointType& p) {
+    return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
+}
+
+/// 死亡记录：读入时剔除，防止重启后复活。
+bool deadRecord(const VoxelMeta& m) {
+    return !(m.w > 0.0f) || (m.flags & static_cast<std::uint8_t>(VoxelMeta::kDrop | VoxelMeta::kDead)) != 0;
+}
+
+template <typename T>
+PointType toPointType(const T& p) {
+    PointType q;
+    q.x = p.x;
+    q.y = p.y;
+    q.z = p.z;
+    q.intensity = p.intensity;
+    q.normal_x = p.normal_x;
+    q.normal_y = p.normal_y;
+    q.normal_z = p.normal_z;
+    q.curvature = p.curvature;
+    return q;
+}
+
+}  // namespace
+
+bool loadWorkingMap(const std::string& path, CloudType& points, std::vector<VoxelMeta>& meta,
+                    WorkingMapLoadResult* info) {
     points.clear();
     meta.clear();
     if (info) *info = WorkingMapLoadResult{};
 
-    pcl::PCLPointCloud2 blob;
-    if (pcl::io::loadPCDFile(path, blob) != 0) {
-        std::cerr << "[map_io] cannot read " << path << std::endl;
-        return false;
-    }
-
-    const bool new_format = hasField(blob, "w");
-    if (new_format) {
-        pcl::PointCloud<MapPointW> tmp;
-        pcl::fromPCLPointCloud2(blob, tmp);
-        points.reserve(tmp.size());
-        meta.reserve(tmp.size());
-        std::size_t finite = 0;
-        for (const auto& p : tmp.points) {
-            PointType q;
-            q.x = p.x; q.y = p.y; q.z = p.z;
-            q.intensity = p.intensity;
-            q.normal_x = p.normal_x; q.normal_y = p.normal_y;
-            q.normal_z = p.normal_z; q.curvature = p.curvature;
-            points.push_back(q);
-            VoxelMeta m;
-            // 临时适配 (任务 5 换成三代格式的正式识别): 磁盘上现在还是旧刻度 (0~255) 的 L1 文件,
-            // 内存里已经是 0~1。这里只在文件边界换算一次。
-            m.w = p.w / 255.0f;
-            m.flags = p.flags;
-            meta.push_back(m);
-            if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z)) ++finite;
-        }
+    const auto fail = [path, info, &points, &meta](WorkingMapStatus status, WorkingMapFormat format,
+                                                   const std::string& detail) {
         if (info) {
-            info->legacy = false;
-            info->points = points.size();
-            info->finite = finite;
+            info->status = status;
+            info->format = format;
+            info->detail = detail;
         }
-        return !points.empty();
+        std::cerr << "[map_io] cannot load " << path << ": " << detail << std::endl;
+        points.clear();
+        meta.clear();
+        return false;
+    };
+
+    {
+        std::ifstream f(path);
+        if (!f.good()) return fail(WorkingMapStatus::NotFound, WorkingMapFormat::Unsupported, "文件不存在");
+    }
+    pcl::PCLPointCloud2 blob;
+    if (pcl::io::loadPCDFile(path, blob) != 0)
+        return fail(WorkingMapStatus::Unreadable, WorkingMapFormat::Unsupported, "不是可读的 PCD 文件");
+
+    // ---- 识别：只看有哪些字段，不看 W 的数值 ----
+    const bool has_w = hasField(blob, "w");
+    const bool has_v = hasField(blob, "v");
+    const bool has_ver = hasField(blob, "wm_version");
+    WorkingMapFormat format = WorkingMapFormat::Unsupported;
+    if (!has_w && !has_v && !has_ver) {
+        format = WorkingMapFormat::IntensityWeight;
+    } else if (has_w && !has_v && !has_ver) {
+        format = WorkingMapFormat::FloatW;
+    } else if (has_w && has_v && has_ver) {
+        format = WorkingMapFormat::U2;
+    } else {
+        std::string present;
+        if (has_w) present += " w";
+        if (has_v) present += " v";
+        if (has_ver) present += " wm_version";
+        return fail(WorkingMapStatus::Unsupported, WorkingMapFormat::Unsupported,
+                    "只带部分新增字段:" + present + " (w、v、wm_version 必须齐备)");
     }
 
-    // 旧格式: intensity 承载 w, 反射率不可恢复 (置 0); flags 无信息 (置 0)。
-    pcl::PointCloud<pcl::PointXYZINormal> tmp;
-    pcl::fromPCLPointCloud2(blob, tmp);
-    points.reserve(tmp.size());
-    meta.reserve(tmp.size());
-    std::size_t finite = 0;
-    for (const auto& p : tmp.points) {
-        PointType q = p;
-        const float w = p.intensity / 255.0f;   // 旧刻度 0~255 -> 0~1 (临时适配, 任务 5 换成正式识别)
-        q.intensity = 0.0f;
-        points.push_back(q);
-        VoxelMeta m;
-        m.w = w;
-        m.flags = 0;
-        meta.push_back(m);
-        if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z)) ++finite;
+    // ---- 字段齐备且类型正确，再解码 ----
+    std::string detail;
+    const std::vector<FieldSpec>& spec =
+        format == WorkingMapFormat::IntensityWeight ? baseFields()
+                                                     : (format == WorkingMapFormat::FloatW ? l1Fields() : u2Fields());
+    if (!fieldsMatch(blob, spec, &detail)) return fail(WorkingMapStatus::Unsupported, format, detail);
+
+    try {
+        if (format == WorkingMapFormat::IntensityWeight) {
+            pcl::PointCloud<pcl::PointXYZINormal> tmp;
+            pcl::fromPCLPointCloud2(blob, tmp);
+            points.reserve(tmp.size());
+            meta.reserve(tmp.size());
+            for (const auto& p : tmp.points) {
+                PointType q = toPointType(p);
+                const float w = p.intensity / kOldScale;
+                q.intensity = 0.0f;                  // 反射率不可恢复：不把 W 留在 intensity 里
+                VoxelMeta m;
+                m.w = w;
+                m.flags = 0;
+                m.v = 0.5f;
+                points.push_back(q);
+                meta.push_back(m);
+            }
+        } else if (format == WorkingMapFormat::FloatW) {
+            pcl::PointCloud<MapPointLegacyW> tmp;
+            pcl::fromPCLPointCloud2(blob, tmp);
+            points.reserve(tmp.size());
+            meta.reserve(tmp.size());
+            for (const auto& p : tmp.points) {
+                VoxelMeta m;
+                m.w = p.w / kOldScale;               // 旧刻度的 1 是一格 (1/255)
+                m.flags = static_cast<std::uint8_t>(p.flags & kLegacyFlagsMask);
+                m.v = 0.5f;                          // 未知
+                points.push_back(toPointType(p));
+                meta.push_back(m);
+            }
+        } else {
+            pcl::PointCloud<MapPointW> tmp;
+            pcl::fromPCLPointCloud2(blob, tmp);
+            for (size_t i = 0; i < tmp.size(); ++i) {
+                if (tmp.points[i].wm_version != kWorkingMapVersion)
+                    return fail(WorkingMapStatus::Unsupported, format,
+                                "wm_version 不一致或未知 (第 " + std::to_string(i) + " 个点是 " +
+                                    std::to_string(static_cast<int>(tmp.points[i].wm_version)) + ", 只认 " +
+                                    std::to_string(kWorkingMapVersion) + ")");
+            }
+            points.reserve(tmp.size());
+            meta.reserve(tmp.size());
+            for (const auto& p : tmp.points) {
+                VoxelMeta m;
+                m.w = p.w;
+                m.flags = p.flags;
+                m.v = p.v;
+                points.push_back(toPointType(p));
+                meta.push_back(m);
+            }
+        }
+    } catch (const std::exception& e) {
+        return fail(WorkingMapStatus::Unreadable, format, std::string("解码失败: ") + e.what());
     }
-    if (info) {
-        info->legacy = true;
-        info->points = points.size();
-        info->finite = finite;
+
+    // ---- 校验 ----
+    WorkingMapLoadResult r;
+    r.format = format;
+    r.legacy = (format == WorkingMapFormat::IntensityWeight);
+    r.needs_rewrite = (format != WorkingMapFormat::U2);
+    r.points = points.size();
+    for (const auto& p : points.points) {
+        if (finiteXyz(p)) ++r.finite;
     }
-    return !points.empty();
+    // W 非法：整份拒绝。不能拿新底图补种这些点，那会把一张损坏的图当成没观测过。
+    for (size_t i = 0; i < meta.size(); ++i) {
+        if (!isUnitW(meta[i].w))
+            return fail(WorkingMapStatus::Invalid, format,
+                        "第 " + std::to_string(i) + " 个点的 w 非法 (" + std::to_string(meta[i].w) +
+                            ", 应在 0 到 1 之间)");
+    }
+    // V 非法：只把这个点降级成未知，撤销状态位与易变标记（它不能带着这些标记当锚）。
+    for (auto& m : meta) {
+        if (isUnitW(m.v)) continue;
+        m.v = 0.5f;
+        m.flags = static_cast<std::uint8_t>(m.flags & kLegacyFlagsMask);
+        ++r.bad_v;
+    }
+    // 剔除：坐标非有限、w<=0、带 kDead 或 kDrop 的记录不进内存。
+    size_t keep = 0;
+    for (size_t i = 0; i < points.size(); ++i) {
+        if (!finiteXyz(points.points[i]) || deadRecord(meta[i])) continue;
+        if (keep != i) {
+            points.points[keep] = points.points[i];
+            meta[keep] = meta[i];
+        }
+        ++keep;
+    }
+    points.points.resize(keep);
+    points.width = static_cast<std::uint32_t>(keep);
+    points.height = 1;
+    meta.resize(keep);
+    r.kept = keep;
+    if (keep == 0)
+        return fail(WorkingMapStatus::Empty, format,
+                    "没有有效的点 (文件里 " + std::to_string(r.points) + " 个)");
+    r.status = WorkingMapStatus::Ok;
+    if (info) *info = r;
+    return true;
 }
 
 bool saveWorkingMap(const std::string& path, const CloudType& points,
-                    const std::vector<VoxelMeta>& meta) {
-    if (meta.size() != points.size()) {
-        std::cerr << "[map_io] meta/points size mismatch (" << meta.size() << " vs "
-                  << points.size() << "), refuse to write" << std::endl;
+                    const std::vector<VoxelMeta>& meta, std::string* error) {
+    const auto refuse = [path, error](const std::string& why) {
+        if (error) *error = why;
+        std::cerr << "[map_io] refuse to write " << path << ": " << why << std::endl;
         return false;
-    }
+    };
+    if (meta.size() != points.size())
+        return refuse("meta/points size mismatch (" + std::to_string(meta.size()) + " vs " +
+                      std::to_string(points.size()) + ")");
+    if (points.empty()) return refuse("empty model");
+
     pcl::PointCloud<MapPointW> out;
     out.reserve(points.size());
     for (std::size_t i = 0; i < points.size(); ++i) {
         const auto& p = points.points[i];
+        if (!finiteXyz(p))
+            return refuse("point " + std::to_string(i) + " has non-finite coordinates");
+        if (!isUnitW(meta[i].w))
+            return refuse("point " + std::to_string(i) + " has invalid w (" + std::to_string(meta[i].w) + ")");
         MapPointW q;
         q.x = p.x; q.y = p.y; q.z = p.z;
         q.intensity = p.intensity;
         q.normal_x = p.normal_x; q.normal_y = p.normal_y;
         q.normal_z = p.normal_z; q.curvature = p.curvature;
-        q.w = meta[i].w * 255.0f;   // 临时适配: 内存 0~1 -> 磁盘旧刻度 (任务 5 改为写 U2)
-        q.flags = meta[i].flags;
+        q.w = meta[i].w;
+        q.wm_version = kWorkingMapVersion;
+        if (isUnitW(meta[i].v)) {
+            q.v = meta[i].v;
+            q.flags = meta[i].flags;
+        } else {
+            // 不把非法的 V 写进文件：按未知写出，撤销状态位与易变标记。
+            q.v = 0.5f;
+            q.flags = static_cast<std::uint8_t>(meta[i].flags & kLegacyFlagsMask);
+        }
         out.push_back(q);
     }
     out.width = static_cast<std::uint32_t>(out.size());
     out.height = 1;
     out.is_dense = false;
-    // 必须二进制: w 是 float, ASCII 往返会有精度损失
-    if (pcl::io::savePCDFileBinary(path, out) != 0) {
-        std::cerr << "[map_io] cannot write " << path << std::endl;
-        return false;
-    }
+    // 必须二进制: w、v 是 float, ASCII 往返会有精度损失
+    if (pcl::io::savePCDFileBinary(path, out) != 0)
+        return refuse(std::string("cannot write ") + path);
     return true;
 }
 
