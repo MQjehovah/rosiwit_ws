@@ -10,6 +10,7 @@
 #include "slam_core/localization_stage_types.h"
 #include "slam_core/map_model.h"
 #include "slam_core/map_version.h"
+#include "algorithms/localization/maintainer/observation_ledger.h"
 
 #include <functional>
 
@@ -98,6 +99,23 @@ public:
     ///        不写入/不雕刻, 避免把变化写到漂移位姿上而污染地图.
     virtual void onLocalized(const PoseStamped& /*pose*/, const CloudType::Ptr& /*scan_body*/,
                              const MatchResult& /*match*/, bool /*pose_confident*/) {}
+
+    // ---- 证据链 (2026-12-27, 任务书 4.2): 带观测身份的唯一入口 ----
+    /// @param pose 这一帧的输出位姿 (scan_body 与 rays 都在它的车体系里)
+    /// @param obs 采集时定下的身份、计票单位与准入结论 (不受信的观测不写)
+    /// @param rays 写图用的射线; 为空时只支持命中, 不出自由证据
+    /// @param match 仅诊断用, 可空
+    /// 返回台账的结论: 只有 Accepted 表示这一帧被处理了。
+    virtual obs_ledger::SubmitResult submitObservation(
+        const PoseStamped& /*pose*/, const obs_ledger::ObservationRef& /*obs*/,
+        const CloudType::Ptr& /*scan_body*/, const std::shared_ptr<const BeamRays>& /*rays*/,
+        const MatchResult* /*match*/) {
+        return obs_ledger::SubmitResult::VoidUntrusted;
+    }
+    /// 装图之后: 观测身份里的地图代号与会话号。换图后旧代号的观测都是过期的。
+    virtual void setObservationScope(uint64_t /*map_generation*/, uint32_t /*session_id*/) {}
+    /// 队列丢弃了带着这个身份的任务 (任意线程)。
+    virtual void noteDropped(const obs_ledger::ObservationId& /*id*/) {}
 
     /// 返回位姿附近(半径内)的 overlay 点云(世界系), 用于叠加到配准目标
     virtual CloudType::Ptr getOverlay(const PoseStamped& /*pose*/) { return nullptr; }

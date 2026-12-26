@@ -7,21 +7,36 @@
 #include <cstdint>
 #include <vector>
 #include <cmath>
-#include <pcl/kdtree/kdtree_flann.h>
-#include "slam_core/i_map_maintainer.h"
-#include "slam_core/map_evidence.h"
 #include <mutex>
 #include <atomic>
 #include <memory>
+#include "slam_core/i_map_maintainer.h"
+#include "slam_core/map_evidence.h"
+#include "slam_core/map_model.h"
+#include "algorithms/localization/maintainer/observation_ledger.h"
+#include "algorithms/localization/maintainer/ray_surface.h"
+#include "algorithms/localization/maintainer/view_voting.h"
 
 namespace rosiwit_slam {
 
 /// 非破坏性叠加地图维护:
 ///   - 原图冻结, 不改写;
-///   - 新结构 (离底图 > delta_min、按计票单位重复确认) 提交进工作图 + w 账本;
-///   - 提交点 w 首次 >= match_w_min 才升格: 经 commit sink 进局部地图提供者 / store,
+///   - 新结构 (离活着的表面 > delta_min、按独立视角重复确认) 提交进工作图 + w 账本;
+///   - 提交点达到匹配资格才升格: 经 commit sink 进局部地图提供器 / store,
 ///     参与配准 (2026-12-02 之前提交即进目标, 下一帧扫描对上自己刚写的点 -> 自证);
-///   - getOverlay() (调试/导出/重定位库刷新) 返回位姿附近的 overlay, 不再是配准目标来源.
+///   - getOverlay() (调试/导出/重定位库刷新) 返回位姿附近的 overlay, 不再是配准目标来源。
+///
+/// 证据链 (2026-12-27, 任务书 4.2、4.3; P2):
+///   - 唯一入口是 submitObservation: 先过观测台账 (同一扫描只记一次), 不受信的观测不写;
+///   - 命中来自扫描端点, 穿透来自写图用的射线 (光束表), 关系统一由 ray_surface 判定;
+///     没有射线时只支持命中, 不出自由证据;
+///   - 命中在每个计票单位内即时应用 (每单位每个表面只应用最强的一次, 哪怕 0 格也标记
+///     "这个单位有命中"); 穿透等单位关闭才应用, 该单位对这个表面有过命中、单位不完整
+///     (有观测被丢弃)、或单位是超时关闭的, 都不扣 —— 所以结果不依赖处理顺序 (W07);
+///   - 计票单位在采集时生成 (view_voting), 这里只使用; 一个单位对一个表面只有相对上一次
+///     计入的单位有足够的基线或视线方向差时才计入 (防止原地来回旋转反复确认同一面);
+///   - 候选查询只看账本里活着的表面: 判死的点不再挡住原位重建 (W03)。
+/// 公式只在 map_evidence / ray_surface / view_voting 里; 这里只找候选、调模块、把净结果写进账本。
 class OverlayMapMaintainer : public IMapMaintainer {
 public:
     using DeadSet = std::unordered_set<int64_t>;   // 判死体素集 (底图里 w 降到 0 的体素)
@@ -31,27 +46,61 @@ public:
         // 满票换算成格数只在这里做一次 (0 = 用类默认的一格); 计票时不再碰浮点的配置值。
         m_gain_ticks = m_cfg.persistency_hit_gain > 0 ? map_evidence::gainTicks(m_cfg.persistency_hit_gain) : 1;
         resolveSigmas();
+        int k = m_cfg.persistency_unit;
+        if (k < 0) k = 0;
+        if (k > 3) k = 3;
+        m_unit_kind = static_cast<view_voting::VoteUnit>(k);
+        m_legacy_view.configure(m_cfg.view_min_trans, m_cfg.view_min_rot_deg);
+        m_legacy_clock.configure(m_cfg.persistency_session_hours);
     }
     void setBaseMap(const std::string& map_path, const MapModelPtr& base) override;
+
+    // ---- 证据链入口 (2026-12-27) ----
+    /// 唯一入口 (地图更新线程)。obs 是采集时定下的身份、计票单位与准入结论; rays 是写图用的
+    /// 射线 (pose 的车体系), 没有就只支持命中。返回台账的结论: 只有 Accepted 才处理了这一帧。
+    obs_ledger::SubmitResult submitObservation(const PoseStamped& pose,
+                                               const obs_ledger::ObservationRef& obs,
+                                               const CloudType::Ptr& scan_body,
+                                               const std::shared_ptr<const BeamRays>& rays,
+                                               const MatchResult* match) override {
+        std::lock_guard<std::recursive_mutex> lk(m_mu);
+        const obs_ledger::SubmitResult r = submitObservationLocked(pose, obs, scan_body, rays, match);
+        refreshDiagLocked(pose);      // 写完把诊断缓存/判死快照发布出去 (读方不加主锁)
+        return r;
+    }
+    /// 流水线装图之后告诉维护器当前的地图代号与会话号 (观测身份的前两项)。
+    void setObservationScope(uint64_t map_generation, uint32_t session_id) override {
+        std::lock_guard<std::recursive_mutex> lk(m_mu);
+        m_ledger_gen = map_generation;
+        m_ledger_session = session_id;
+        m_ledger.reset(map_generation, session_id);
+    }
+    /// 队列丢弃的回执 (任意线程): 观测记为"已作废-被丢弃", 受信的可以补交一次; 它所在单位的证据不完整。
+    void noteDropped(const obs_ledger::ObservationId& id) override { m_ledger.noteDropped(id); }
+    /// 生成一个观测引用 (供没有采集端的调用方和测试用): 序号自增, 单位由维护器自己的视角跟踪器
+    /// 按这个位姿给出。流水线不走这里 —— 它在采集线程上生成。
+    obs_ledger::ObservationRef nextObservation(const PoseStamped& pose, bool trusted);
+
+    /// 旧入口: 保留给既有调用方。等价于 nextObservation + submitObservation, 射线由扫描端点
+    /// 合成 (光心在位姿原点, 每个端点一束), 所以下面的既有用例不必改。
     void onLocalized(const PoseStamped& pose, const CloudType::Ptr& scan_body,
                      const MatchResult& match, bool pose_confident) override {
         std::lock_guard<std::recursive_mutex> lk(m_mu);
-        onLocalizedLocked(pose, scan_body, match, pose_confident);
-        refreshDiagLocked(pose);      // 写完把诊断缓存/判死快照发布出去 (读方不加主锁)
+        if (!scan_body || scan_body->empty()) return;
+        const obs_ledger::ObservationRef obs = nextObservation(pose, pose_confident);
+        submitObservationLocked(pose, obs, scan_body, raysFromScan(scan_body), &match);
+        refreshDiagLocked(pose);
     }
-    void onLocalizedLocked(const PoseStamped& pose, const CloudType::Ptr& scan_body,
-                     const MatchResult& match, bool pose_confident);
     CloudType::Ptr getOverlay(const PoseStamped& pose) override {
         std::lock_guard<std::recursive_mutex> lk(m_mu);
         return getOverlayLocked(pose);
     }
     // ★线程安全 (2026-11-26 实机段错误根因): 之前零锁, 并发读写 unordered_map -> 进入定位瞬间
     //   (overlay_map 首发布) 与账本更新相撞 -> SIGSEGV (exit -11)。所有公开入口统一加递归锁。
-    // ★线程模型 (2026-11-27): 写账本 (onLocalized / mergeChunk) 只在**地图更新线程** (MapUpdateWorker)
+    // ★线程模型 (2026-11-27): 写账本 (submitObservation) 只在**地图更新线程** (MapUpdateWorker)
     //   上; IO 发布线程 snapshotOverlay/getOverlay、换图线程 setBaseMap 仍拿主锁 (它们不是实时路径)。
     //   **跟踪线程不再拿主锁**: 它只读下面这些不加锁的视图 —— revision / lastNovel* (原子量),
     //   filterDeadBase (判死体素集的写时复制快照), cachedPersistencyCoverage (每次写入后算好的缓存)。
-    //   持主锁的一次写入实测 30~550ms, 跟踪线程每帧都要读账本, 等这把锁 = 账本开销原样回到帧预算里。
     CloudType::Ptr snapshotOverlay() override {
         std::lock_guard<std::recursive_mutex> lk(m_mu);
         return snapshotOverlayLocked();
@@ -61,16 +110,15 @@ public:
         popOverlayDeltaLocked(out);
     }
 
-    /// A 阶段(影子): 最近一次可信帧的扫描点里, 落在 overlay 体素上的点中
-    /// w >= cfg.persistency_anchor 的占比; 只统计, 不参与决策. 无变化结构可见时返回 -1.
+    /// 最近一次可信帧的扫描点里, 落在账本体素上的点中 w >= cfg.persistency_anchor 的占比。无变化结构可见时返回 -1.
     double persistencyCoverage(const PoseStamped& pose,
-                                 int* anchor_age = nullptr,
-                                 size_t* session_map_pts = nullptr) const override {
+                                  int* anchor_age = nullptr,
+                                  size_t* session_map_pts = nullptr) const override {
         std::lock_guard<std::recursive_mutex> lk(m_mu);   // 现算: 拿主锁 (测试/外部调用用)
         return persistencyCoverageLocked(pose, anchor_age, session_map_pts);
     }
     double cachedPersistencyCoverage(int* anchor_age = nullptr,
-                                     size_t* session_map_pts = nullptr) const override {
+                                      size_t* session_map_pts = nullptr) const override {
         std::lock_guard<std::mutex> lk(m_diag_mu);        // 只保护三个数的拷贝, 从不在写账本时持有
         if (anchor_age) *anchor_age = m_diag.age;
         if (session_map_pts) *session_map_pts = m_diag.pts;
@@ -78,14 +126,13 @@ public:
     }
 
     /// 开始一个新会话(任务): w 按 session 计票时, 每个会话最多 +1。
-    /// 由 /start_task (或换图/节点启动) 调用; 超过 persistency_session_hours 也会自动换。
+    /// 由 /start_task 调用; 超过 persistency_session_hours 也会自动换。
     void beginPersistencySession();
     /// 诊断/测试: 某点所在体素的权重, 换成格数 (255 格); 不存在返回 -1。不加锁 (与此前一致)。
     int persistencyTicksAt(const Eigen::Vector3d& p) const;
     /// 诊断/测试: 某点所在体素的权重, 0～1 刻度; 不存在返回 false。
     bool persistencyWAt(const Eigen::Vector3d& p, float& w) const;
     /// 批量: 按体素把账本 w 写进 w (与 cloud 同 index); 判死体素写 0。
-    /// 几何分辨率 (0.3/0.1/原始) 与 w 体素解耦, 但语义仍由账本裁决。
     void annotateCloudWithW(const CloudType& cloud, std::vector<float>& w) const override;
 
     /// 诊断: 最近一帧参与"新结构候选"计票的体素数 / 本帧实际沉淀的体素数
@@ -93,14 +140,10 @@ public:
     size_t lastNovelCommitted() const override { return m_novel_committed.load(); }
 
     size_t overlaySize() const { return m_overlay_count; }
-    /// 统一工作图 Phase A: 底图体素的 w 账本查询 (目标里剔除已衰减的底图点)。
-    /// 返回快照 (写时复制, 不加主锁) —— 内容不可变, 可以在任何线程上读。
+    /// 工作图体素的 w 账本查询 (目标里剔除已衰减的底图点)。返回快照 (写时复制, 不加主锁)。
     std::shared_ptr<const DeadSet> deadBaseVoxels() const { return deadBaseSnapshot(); }
     double voxelSize() const { return m_voxel; }
     static int64_t voxelKeyOf(int cx, int cy, int cz) { return voxelKey(cx, cy, cz); }
-    // 统一工作图: 工作图文件里 w 在 meta 里 (FLOAT32), intensity 只表示反射率
-    /// 底图是否已是"工作图"(带 w, 已烘焙之前的 overlay)。
-    /// 原子量: 跟踪线程在 tryBoundedRecovery 里要读它, 不能为此拿主锁。
     bool baseEmbedded() const override { return m_base_embedded.load(); }
     void setBaseEmbeddedWeights(bool on) override {
         std::lock_guard<std::recursive_mutex> lk(m_mu);
@@ -118,39 +161,36 @@ public:
     /// 保存用: 叠加层点 + 完整 meta (同下标对齐, 同一次账本快照)。snapshotOverlayWeighted 由它导出。
     void snapshotOverlayMeta(CloudType::Ptr& out, std::vector<VoxelMeta>& meta) override;
     CloudType::Ptr filterDeadBase(const CloudType::Ptr& cloud) const override {
-        // 判死体素集的快照 (写时复制): 读方 (目标裁剪 / 覆盖率重裁剪, 可能在定位线程上) 不拿主锁,
-        // 不会卡在地图更新线程的一次写入上 (实车实测每次 30~550ms)。
         return filterDeadBaseWith(deadBaseSnapshot(), cloud, m_voxel);
     }
     // 快照过滤 (静态: 不碰 this 的任何可变状态)。snap 为空或 cloud 为空时原样返回。
     static CloudType::Ptr filterDeadBaseWith(const std::shared_ptr<const DeadSet>& snap,
-                                             const CloudType::Ptr& cloud, double voxel) {
+                                              const CloudType::Ptr& cloud, double voxel) {
         if (!cloud || !snap || snap->empty() || voxel <= 0.0) return cloud;
         CloudType::Ptr out(new CloudType());
         out->reserve(cloud->size());
         for (const auto& p : cloud->points) {
             if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
             if (snap->count(voxelKey(static_cast<int>(std::floor(p.x / voxel)),
-                                     static_cast<int>(std::floor(p.y / voxel)),
-                                     static_cast<int>(std::floor(p.z / voxel))))) continue;
+                                      static_cast<int>(std::floor(p.y / voxel)),
+                                      static_cast<int>(std::floor(p.z / voxel))))) continue;
             out->push_back(p);
         }
         return out;
     }
-    /// 回收已删除体素的点 (w 降到 0 / 硬删的那些): 由落盘时刻调用 (1h 一次)。
-    /// 逐条删除要扫整格点云, 太贵; 攒到落盘时全量扫一遍, 成本可忽略。
+    /// 回收已删除体素的点: 由落盘时刻调用 (1h 一次)。
     void reclaim() override {
         std::lock_guard<std::recursive_mutex> lk(m_mu);
         compactCells();
     }
-    /// w-map 段级融合: 把一块 (位姿+世界系点云) 走完整账目 ——
-    /// 命中票 / 自由票(雕刻) / 新结构提交, 一次完成。用于子图关键帧走出覆盖时。
+    /// 旧入口: 子图关键帧的段级融合。保留给既有调用方 (流水线改走 submitObservation,
+    /// 带着关键帧采集时的身份, 同一扫描只记一次)。
     void mergeChunk(const PoseStamped& pose, const CloudType::Ptr& world) {
         std::lock_guard<std::recursive_mutex> lk(m_mu);
         mergeChunkLocked(pose, world);
         refreshDiagLocked(pose);
     }
-    /// 提交钩子: 新结构升格时回调 (w-map 模式下管道用它把点插进工作图分块缓存)
+    /// 提交钩子: 新结构达到匹配资格时回调 (管道用它把点插进工作图分块缓存)
     void setCommitHook(std::function<void(const Eigen::Vector3d&, float)> hook) {
         m_commit_sink = std::move(hook);
     }
@@ -158,7 +198,6 @@ public:
     uint64_t targetRevision() const override { return m_target_rev.load(); }   // 原子量: 目标缓存判失效在定位线程上
     uint64_t saveRevision() const override { return m_saverev.load(); }  // 原子量: w 版本 (落盘触发用)
     /// 语义化版本 (2026-12-01): geo = 点增删, weight = w 变化, evidence = 投票/衰减累计次数。
-    /// 读方不加锁 (三个原子量分别 load)。
     MapVersion version() const override {
         MapVersion v;
         v.geo = m_revision.load();
@@ -168,85 +207,111 @@ public:
     }
     /// 内存归因 (诊断): 账本/索引的条目数与估算占用 (JSON 片段, 不带外层花括号)
     std::string memStatsJson() const override;
-    // ---- 加锁实现 (原函数体改名, 由上面的公开入口统一加锁) ----
+    // ---- 加锁实现 (由上面的公开入口统一加锁) ----
     CloudType::Ptr snapshotOverlayLocked();
     void popOverlayDeltaLocked(CloudType::Ptr& out);
     CloudType::Ptr filterDeadBaseLocked(const CloudType::Ptr& cloud) const;
     void mergeChunkLocked(const PoseStamped& pose, const CloudType::Ptr& world);
-    void beginObservationLocked(const PoseStamped& pose, bool confident);
     CloudType::Ptr getOverlayLocked(const PoseStamped& pose);
 
 private:
     static int64_t voxelKey(int cx, int cy, int cz);
 
-    void addPoint(const Eigen::Vector3d& p);
-    void rayCarve(const PoseStamped& pose, const CloudType::Ptr& scan_body);
-    void observeHits(const PoseStamped& pose, const CloudType::Ptr& scan_body);
-    uint32_t currentUnitKey() const;
+    // 嵌套类型的前置声明: 下面的成员声明要用到它们, 定义在后面。
+    struct PersistencyVoxel;
+    struct CandidateVoxel;
+    struct EvSurf;
+
+    // ---- 证据链 ----
+    obs_ledger::SubmitResult submitObservationLocked(const PoseStamped& pose,
+                                                     const obs_ledger::ObservationRef& obs,
+                                                     const CloudType::Ptr& scan_body,
+                                                     const std::shared_ptr<const BeamRays>& rays,
+                                                     const MatchResult* match);
+    /// 由扫描端点合成射线 (旧入口用): 光心在车体系原点, 每个端点一束, 都可雕刻。
+    static std::shared_ptr<const BeamRays> raysFromScan(const CloudType::Ptr& scan_body);
+    /// 本帧一个表面的证据 (取最强)。
+    struct EvSurf {
+        int64_t vk = 0;
+        uint32_t sid = 0;
+        int hit = 0;
+        bool hit_seen = false;
+        int free = 0;
+        Eigen::Vector3f origin = Eigen::Vector3f::Zero();   // 最强证据那束光的光心 (世界系)
+    };
+    void addEvidence(int64_t vk, PersistencyVoxel& v, const ray_surface::Relation& rel, bool is_hit,
+                     const Eigen::Vector3f& origin);
+    /// 命中: 扫描端点附近 (27 邻域) 的账本体素, 按端点层规则判定。
+    void observeEndpoints(const PoseStamped& pose, const CloudType::Ptr& scan_body);
+    /// 穿透与遮挡: 可雕刻的射线沿途找账本体素 (按 carve_stride 抽样, 位图预筛), 精确判定。
+    void carveBeams(const BeamRays& rays_world);
+    /// 命中即时应用 (每单位每表面只应用最强的一次)。
+    void applyHits(uint32_t unit);
+    /// 这个位置有没有被本帧可雕刻的射线干净地穿过 (取消未确认的新面候选用)。
+    bool passedThrough(const Eigen::Vector3f& p) const;
+    /// 单位关闭: 把聚合器里这个单位的穿透应用掉 (命中已经应用过)。
+    void applyFreeResults(const view_voting::UnitKey& u, bool timed_out, bool complete);
+    /// 关闭到期的单位。
+    void sealDueUnits(const obs_ledger::ObservationRef& obs);
+    /// 这个单位对这个表面算不算新的独立视角 (只用于 view 单位)。
+    bool unitIndependent(const PersistencyVoxel& v, const Eigen::Vector3f& origin, uint32_t unit) const;
+    /// 光心相对上一次计入时有没有 >= view_min_trans 的基线。
+    bool reachedByBaseline(const Eigen::Vector3f& last_origin, const Eigen::Vector3f& origin) const;
+    /// 把一次计入记在表面上: 单位、光心, 以及这次是不是用掉了原地旋转的那一次确认。
+    void markCounted(PersistencyVoxel& v, const Eigen::Vector3f& origin, uint32_t unit);
+    bool candidateIndependent(const CandidateVoxel& c, const Eigen::Vector3f& origin,
+                              const Eigen::Vector3f& surface, uint32_t unit) const;
+    /// 离 w 最近的活着的代表点 (只看账本), 返回距离 (m) 和它的体素键; 没有返回很大的数。
+    double nearestAlive(const Eigen::Vector3d& w, double radius, int64_t* near_vk) const;
+
+    void addPoint(const Eigen::Vector3d& p, uint32_t unit, const Eigen::Vector3f& origin);
     void rebuildCells();
-    /// 懒建底图索引(降采样点云 + KD树 + 体素粗筛表)
-    void ensureBaseIndex();
-    /// 该体素是否属于底图 (替代原 m_base_voxels 集合, 见 .cpp 说明)
-    bool isBaseVoxel(int64_t vk) const;
-    /// 新结构沉淀: 与 fitness 解耦, 只看"离底图 > delta_min" + 计票单位 + 最小簇
-    void collectNovel(const PoseStamped& pose, const CloudType::Ptr& body);
+    /// 新结构沉淀: 只看几何证据 —— 离活着的表面 > delta_min + 独立视角重复确认 + 最小簇
+    void collectNovel(const PoseStamped& pose, const CloudType::Ptr& body, uint32_t unit);
     void flushBuffer();
     void optimizePoses();   // GTSAM 位姿图平滑缓冲关键帧
 
     MaintainerConfig m_cfg;
     std::string m_map_path;
     MapModelPtr m_base_model;                   // 工作图模型 (points + meta), 与管道共享
-    // 2026-12-01 (S3): 只为"离底图最近距离"服务 -> 只需 xyz。
-    // 原来存 PointXYZINormal (48 B/点), 259 万点 = 124 MB; PointXYZ (16 B) = 41 MB, 省 83 MB。
-    // 必须是**快照**: addPoint 会往 m_base_model 追加点, 直接建树会因 realloc 悬空。
-    pcl::PointCloud<pcl::PointXYZ>::Ptr m_base;
-    pcl::KdTreeFLANN<pcl::PointXYZ> m_base_kdtree;
-    bool m_has_base = false;
-    std::unordered_set<int64_t> m_base_voxels;   // 底图体素(粗筛: 同体素直接跳过 KD)
-    bool m_base_indexed = false;                 // 懒建标志
     double m_voxel = 0.3;
     double m_cell = 10.0;
-    // 新结构候选: 与 w 用同一套计票单位 (frame/view/session/day).
-    // votes 够 persist_hits 才 addPoint; 单帧同体素只算一次.
+    // 新结构候选: 与 w 用同一套计票单位。votes 够 persist_hits 才 addPoint; 同一单位只算一次。
     struct CandidateVoxel {
-        uint16_t votes = 0;      // 已获得的计票单位数
-        uint32_t last_key = 0;   // 上次计票的单位键 (session/day)
-        uint32_t last_frame = 0; // 上次观测的帧号 (view 用; 0=从未)
+        uint32_t votes = 0;       // 已计入的独立单位数
+        uint32_t last_unit = 0;   // 上次计入的单位
+        long last_frame = 0;      // 上次出现的帧号 (过期清理用)
+        bool has_origin = false;
+        bool rot_used = false;    // 当前光心位置上的那一次原地旋转确认已经用掉
+        Eigen::Vector3f origin = Eigen::Vector3f::Zero();   // 上次计入时的光心
+        Eigen::Vector3f pos = Eigen::Vector3f::Zero();      // 最近一次出现的位置 (世界系)
     };
     std::unordered_map<int64_t, CandidateVoxel> m_hits;
-    // A 阶段(影子): 体素可信度 w. 计票单位见 cfg.persistency_unit (frame/view/session/day).
-    // 只在可信帧写; shadow=true 时不参与决策.
+    // 替换候选 (任务书 4.3 第 4 条): 端点离活着的旧面在 (0.30, delta_min] 之内 —— 可能是同一个结构挪了位置。
+    // 首版只记录, 旧面还活着就不入账, 也不覆盖旧面。
+    std::unordered_map<int64_t, int64_t> m_replace;          // 候选体素键 -> 旧面的体素键
+    // 体素可信度 w 的账本。只在受信观测上写。
     struct PersistencyVoxel {
-        // S2 (2026-12-01): w 的唯一真源是 MapModel::meta[pi].w (float)。
-        // 账本只记"哪个点"和计票单位, 不再存一份 w。
+        // w 的唯一真源是 MapModel::meta[pi].w (float)。账本只记"哪个点"和计票单位。
         uint32_t pi = 0xFFFFFFFFu;   // 模型点下标 (meta[pi].w)
-        uint32_t last_key = 0;   // 上次计票的单位键 (session/day)
-        uint32_t last_frame = 0; // 最近一次有端点落在 r_hit 内的帧号 (诊断/帧龄衰减用;
-                                 //   2026-12-02 取代原 m_voxel_seen 影子表, 账本就是唯一出处;
-                                 //   同时是 hit_x 的有效期标记: last_frame == 当前帧 时 hit_x 才有效)
-        uint32_t last_view = 0;       // 上次 hit 的视角编号 (view 单位)
-        uint32_t last_miss_view = 0;  // 上次 free 证据的视角编号
-        uint32_t last_miss_frame = 0; // 本帧 free 证据的记账帧号 (同一帧只取最近的一次)
-        uint32_t last_miss_key = 0;   // 上次 free 证据的计票单位键 (session/day)
+        uint32_t sid = 0;            // 表面代号: 条目创建时领取; 判死后同体素再现的点是新的表面
+        uint32_t last_frame = 0;     // 最近一次有端点落在 r_hit 内的帧号 (诊断/帧龄衰减用)
+        uint32_t hit_unit = 0;       // 最近一次有命中的单位 (哪怕 0 格): 这个单位不再扣分
+        uint32_t free_unit = 0;      // 最近一次计入穿透的单位
+        uint32_t counted_unit = 0;   // 最近一次计入任何证据的单位 (独立视角判据用)
+        uint16_t hit_applied = 0;    // hit_unit 内已经应用的最强命中 (格)
         bool     from_base = false;  // 该体素来自底图 (点不在 m_cells, 死亡时进 m_dead_base)
-        // 2026-12-02: 该体素的点是否已经在匹配目标里 (provider 的关键帧点云 / store)。
-        // 新提交的点 w 很低, 要等 w 首次 >= match_w_min 才经 commit sink 交出去 ——
-        // 提交即交 = 下一帧扫描对上自己刚写的点 (实机"墙自证"根因)。
-        // 单向: 之后再衰减不撤回, 判死由 m_dead_base 快照从目标里剔除。
+        // 该体素的点是否已经在匹配目标里 (provider 的关键帧点云 / store)。单向: 之后衰减不撤回。
         bool     promoted = false;
-        // ★ELite 式 5: 证据强度随"观测到本地图点的距离"衰减 -> 每个体素记住自己的代表点
-        //   (体素内偏移, 毫米; 底图 = 该体素的地图点, overlay = 提交时的扫描端点)。
+        bool     has_cnt = false;
+        bool     rot_used = false;   // 当前光心位置上的那一次原地旋转确认已经用掉
+        // 证据强度随"观测到本地图点的距离"衰减 -> 每个体素记住自己的代表点 (体素内偏移, 毫米)。
         uint16_t rx = 0, ry = 0, rz = 0;
-        // 本帧 free 证据的最近距离 (mm): 同一帧多次掠过只投一票, 取最强的那次
-        // (只在 last_miss_frame == 当前帧 时有效; hit 侧的同等角色见 hit_x)
-        uint16_t free_x = 0xFFFF;
-        // 本帧 hit 证据的最近距离 (mm): 记在**体素**上, 同一帧里相邻几个扫描体素组的候选
-        // 共用这一份最强值 (只在 last_frame == 当前帧 时有效; 帧末投票后置回 0xFFFF =
-        // 本帧已处理, 同一帧里再遇到它的候选不再投)。
-        uint16_t hit_x = 0xFFFF;
+        Eigen::Vector3f cnt_origin = Eigen::Vector3f::Zero();   // 上次计入时的光心
     };
     std::unordered_map<int64_t, PersistencyVoxel> m_persistency;
-    /// w 的唯一读写口 (S2): 真源在模型 meta，账本只持点下标。
+    uint32_t m_sid_counter = 0;                 // 表面代号发号器
+    /// w 的唯一读口: 真源在模型 meta，账本只持点下标。
     float wOf(const PersistencyVoxel& v) const {
         if (!m_base_model || v.pi >= m_base_model->meta.size()) return 0.0f;
         return m_base_model->meta[v.pi].w;
@@ -261,86 +326,93 @@ private:
     /// (账本到 P3 变化学习才有 V)。调用方持锁。
     VoxelMeta overlayMetaOf(const PersistencyVoxel& v) const;
     float& wRef(PersistencyVoxel& v) {
-        static thread_local float dummy = 0.0f;
-        if (!m_base_model || v.pi >= m_base_model->meta.size()) return dummy;
+        if (!m_base_model || v.pi >= m_base_model->meta.size()) {
+            m_w_out_of_range = true;     // 越界不再静默: 诊断里能看到 (2026-12-27)
+            return w_dummy_;
+        }
         return m_base_model->meta[v.pi].w;
     }
     // 账本的占用位图 (派生索引, 与 m_persistency 同步增删): 每 8^3 体素一块, 512 bit。
-    // 只回答"这个体素在账本里吗" —— 一次位测试 (~1ns) 代替一次哈希查找 (实机 260 万条
-    // 账本上 100~160ns)。端点附近 27 个邻格 / 射线沿途的采样点绝大多数是空体素。
     std::unordered_map<int64_t, std::array<uint64_t, 8>> m_occ;
-    int64_t m_occ_cache_key = -1;                    // 最近一次查过的块 (连续查询几乎都在同一块里)
-    const uint64_t* m_occ_cache_words = nullptr;
+    // 最近一次查过的块 (连续查询几乎都在同一块里)。只读查询 (nearestAlive) 也要用它, 所以是 mutable。
+    mutable int64_t m_occ_cache_key = -1;
+    mutable const uint64_t* m_occ_cache_words = nullptr;
     void occSet(int vx, int vy, int vz);
     void occClear(int vx, int vy, int vz);
-    bool occupied(int vx, int vy, int vz);
+    bool occupied(int vx, int vy, int vz) const;
 
     // ---- w 证据模型 (ELite 式 5/6, 见 .cpp 顶部说明) ----
     void resolveSigmas();
-    /// 立即投一票占据证据 (观测正好落在地图点上: 新体素创建 / 重复观测的旧路径)
-    void voteHit(int64_t vk, double x);
-    /// 升格: w 首次 >= match_w_min 的点经 commit sink 交给匹配目标 (+ store 增量)。
-    /// 调用方持 m_mu; 幂等 (已升格的直接返回)。
+    /// 升格: 点达到匹配资格后经 commit sink 交给匹配目标 (+ store 增量)。调用方持 m_mu; 幂等。
     void promoteIfConfirmedLocked(PersistencyVoxel& v);
-    bool hitUnitAllows(const PersistencyVoxel& v) const;     // 计票单位: 本单位还没投过 hit 票
-    bool freeUnitAllows(const PersistencyVoxel& v) const;
     /// 代表点 (世界系) 的读写: 体素内偏移 (mm)
     void setRep(PersistencyVoxel& v, const Eigen::Vector3d& p, int vx, int vy, int vz) const;
     Eigen::Vector3d repPoint(const PersistencyVoxel& v, int vx, int vy, int vz) const;
-    /// observeHits 的逐帧分组: 同一扫描体素里的端点共用一组候选地图体素 (27 邻域里的账本体素)
+    static void coordsOf(int64_t vk, int& vx, int& vy, int& vz);
+    /// observeEndpoints 的逐帧分组: 同一扫描体素里的端点共用一组候选地图体素 (27 邻域里的账本体素)
     struct Cand {
         int64_t key = 0;
         PersistencyVoxel* v = nullptr;
         Eigen::Vector3d p = Eigen::Vector3d::Zero();
-        double best2 = 0.0;      // 本帧最近的观测距离²
-        bool has = false;
     };
     struct Group {
         bool scanned = false;    // 候选已收集
         bool own = false;        // 这个扫描体素自己就是账本体素
         uint32_t off = 0, n = 0; // 候选在 m_cand 里的区间
     };
-    std::unordered_map<int64_t, Group> m_groups;   // 仅 observeHits 内使用 (帧末清空)
+    std::unordered_map<int64_t, Group> m_groups;   // 仅 observeEndpoints 内使用 (帧末清空)
     std::vector<Cand> m_cand;
-    std::vector<std::pair<int64_t, PersistencyVoxel*>> m_free_touch;   // 本帧有 free 证据的体素
-    void applyFreeVotes();
-    /// 判死的统一记账 (不删账本条目, 由调用方 erase —— 调用方可能正持有账本迭代器):
-    ///   meta.w = 0 + 位图清位 + 进判死集 (匹配目标剔除 / 落盘丢弃 / 可重生) + overlay 几何登记回收。
-    ///   dynamic_evidence: 这次死亡是 free 证据 (位置曾有过结构又被射线穿过) -> 进动态候选表;
-    ///   按帧龄衰减 / 容量重置不是动态证据, 不进。
+    std::unordered_map<uint32_t, EvSurf> m_ev;     // 本帧的证据 (表面代号 -> 证据)
+    std::vector<int64_t> m_ray_keys;               // carveBeams: 本束已收集的账本体素
+    std::vector<Eigen::Vector3f> m_pts;            // classifyBeam 的候选 (复用)
+    std::vector<std::pair<int64_t, PersistencyVoxel*>> m_ray_cand;
+    /// 判死的统一记账 (不删账本条目, 由调用方 erase —— 调用方可能正持有账本迭代器)。
     void killVoxelLocked(int64_t vk, PersistencyVoxel& v, bool dynamic_evidence);
     /// 帧龄衰减兜底 (decay_frames > 0 时): 只扫 m_cells (叠加几何), 按 last_frame 判死
     void decayStaleOverlayLocked();
+    // ---- 观测身份与计票单位 ----
+    obs_ledger::ObservationLedger m_ledger;
+    uint64_t m_ledger_gen = 0;
+    uint32_t m_ledger_session = 0;
+    uint32_t m_legacy_seq = 0;                     // 旧入口的序号 (流水线不走这里)
+    view_voting::VoteUnit m_unit_kind = view_voting::VoteUnit::View;
+    view_voting::ViewTracker m_legacy_view;        // 旧入口: 按位姿生成视角号
+    view_voting::UnitClock m_legacy_clock;
+    view_voting::UnitAggregator m_aggregator;      // 每个单位内每个表面的最强证据
+    struct UnitInfo {
+        uint32_t min_seq = 0xFFFFFFFFu;
+        uint32_t max_seq = 0;
+        double last_stamp = 0.0;
+    };
+    std::unordered_map<view_voting::UnitKey, UnitInfo, view_voting::UnitKey::Hash> m_unit_info;
+    uint32_t m_newest_unit_value[4] = {0u, 0u, 0u, 0u};   // 每种单位已见过的最大值
+    view_voting::UnitKey m_cur_unit;                      // 正在处理的观测的单位
+    uint32_t m_cur_seq = 0;                               // 它的扫描序号
+    double m_cur_stamp = 0.0;                             // 它的采集时间
+    std::unordered_set<int64_t> m_traversed;              // 本帧可雕刻的射线经过的体素
+    std::vector<BeamRay> m_carve_rays;                    // 本帧用来雕刻的射线 (世界系)
+    std::unordered_map<uint32_t, int64_t> m_free_sid_vk;   // 等待单位关闭的穿透: 表面代号 -> 体素键
+    ray_surface::Params m_ray_params;
     double m_sigma_hit = 0.25, m_sigma_free = 0.05, m_r_hit = 0.3, m_r_free = 0.06;
     int m_gain_ticks = 1;   ///< 满强度一票的格数 (configure 时由 persistency_hit_gain 换算)
-    /// 底图云是否已是"工作图"(intensity = w, 已烘焙之前的 overlay)
+    /// 底图云是否已是"工作图"
     std::atomic<bool> m_base_embedded{false};
-    /// 工作图里 w 衰减到 0 的体素集合 (底图点 + 后来升格进工作图的提交点):
-    /// 匹配目标里剔除这些体素里的点 (墙挪了/拆了 = 射线穿过 -> w 递减为 0),
-    /// 落盘时同样按它丢弃 -> 跨会话持久。
+    /// 工作图里 w 衰减到 0 的体素集合: 匹配目标里剔除这些体素里的点, 落盘时同样按它丢弃 -> 跨会话持久。
     std::unordered_set<int64_t> m_dead_base;
-    std::atomic<bool> m_carve_enabled{true};   // 静止不雕刻
-    // ★视角编号 (2026-11-26 根因修复): view 计票单位必须显式化 —— 位姿移动超过
-    // 阈值才产生新视角。静止机器人只有一个视角, hit/miss 都只计一票:
-    // 否则 miss 侧的"每帧"语义会把静止时未被当前扫描返回的真实几何逐帧减死
-    // (射线抽样间歇 = 假的新视角), 工作图被自更新侵蚀 -> 位姿缓漂。
-
     /// 判死体素集的当前快照 (写时复制, 指向的内容不可变) —— 读方不加账本主锁
     std::shared_ptr<const DeadSet> deadBaseSnapshot() const override {
         std::lock_guard<std::mutex> lk(m_dead_mu);
         return m_dead_snap;
     }
 
-    /// 动态体素快照 (写时复制): 只看叠加层里 miss >= dynamic_min_free 且 w < dynamic_max_w
-    /// 的体素。读方不拿账本主锁; 未启用时返回 nullptr。
+    /// 动态体素快照 (写时复制)。读方不拿账本主锁; 未启用时返回 nullptr。
     std::shared_ptr<const DynamicVoxelSnapshot> dynamicVoxelsSnapshot() const override {
         if (!m_cfg.dynamic_enabled) return nullptr;
         std::lock_guard<std::mutex> lk(m_dynamic_mu);
         return m_dynamic_snap;
     }
 
-    // 一次写入之后 (持 m_mu) 调用: 把诊断覆盖率算好缓存起来 (定位线程的 1Hz 状态日志只读缓存),
-    // 判死体素集有变化就发布一份新快照。写账本的线程 = 地图更新线程 (MapUpdateWorker)。
+    // 一次写入之后 (持 m_mu) 调用: 把诊断覆盖率算好缓存起来, 判死体素集有变化就发布一份新快照。
     void refreshDiagLocked(const PoseStamped& pose) {
         double cov = -1.0;
         int age = 0;
@@ -352,11 +424,9 @@ private:
             m_diag.age = age;
             m_diag.pts = pts;
         }
-        // 2026-12-02: 判死集大了 (实机行驶几分钟就上万条) 每帧整份拷贝是毫秒级 -> 每 8 帧发布一次,
-        //   小集合照旧立即发布。刚死的体素最多晚 8 帧才从匹配目标里剔除, 与它死之前没有区别。
         if (m_dead_dirty && (m_dead_base.size() < 4096 || (m_frame % 8) == 0)) {
             m_dead_dirty = false;
-            std::shared_ptr<const DeadSet> fresh = std::make_shared<const DeadSet>(m_dead_base);   // 拷贝在锁外做
+            std::shared_ptr<const DeadSet> fresh = std::make_shared<const DeadSet>(m_dead_base);
             std::lock_guard<std::mutex> lk(m_dead_mu);
             m_dead_snap.swap(fresh);
         }
@@ -374,7 +444,7 @@ private:
     mutable std::mutex m_dead_mu;                // 只保护 m_dead_snap 指针的读写; 从不在写账本时持有
     std::shared_ptr<const DeadSet> m_dead_snap;   // 写时复制快照
     bool m_dead_dirty = true;                    // m_dead_base 变过, 下次写入后要发布快照 (持 m_mu)
-    // 动态体素快照 (2026-12-01): 与 dead 分开, 只用于匹配前剔除移动物。
+    // 动态体素快照: 与 dead 分开, 只用于匹配前剔除移动物。
     mutable std::mutex m_dynamic_mu;
     std::shared_ptr<const DynamicVoxelSnapshot> m_dynamic_snap;
     bool m_dynamic_dirty = true;
@@ -382,18 +452,11 @@ private:
     mutable std::mutex m_mem_mu;          // 只保护 m_mem_cache (内存诊断缓存)
     mutable std::string m_mem_cache;
     mutable std::recursive_mutex m_mu;   // 全对象递归锁 (见公开入口说明)
-    uint32_t m_view_id = 1;
-    PoseStamped m_view_pose;
-    bool m_view_valid = false;
     std::function<void(const Eigen::Vector3d&, float)> m_commit_sink;
-    uint32_t m_session_id = 1;     // 计票单位 = session
-    uint32_t m_day_index = 0;      // 计票单位 = day (pose.time/86400)
-    double   m_session_start_s = -1.0;
     CloudType::Ptr m_last_world;   // 最近一次可信帧的扫描点(世界系, 按体素去重, 供 persistencyCoverage)
     std::unordered_map<int64_t, CloudType::Ptr> m_cells;  // 粗分块索引
     /// 已删除点 (voxel key -> 该体素内被删的点) 的待回收清单: w 降到 0 时登记,
-    /// 由 reclaim() 从 m_cells 里精确删除。不能只记 voxel key —— 同体素在回收前
-    /// 长出新点时, 按体素删会把新点一起删掉 (2026-12-25 问题 14)。
+    /// 由 reclaim() 从 m_cells 里精确删除 (同体素在回收前长出新点时不能按体素删)。
     std::unordered_map<int64_t, std::vector<PointType>> m_pending_remove;
     void compactCells();
     Eigen::Vector3d m_last_add = Eigen::Vector3d::Zero();
@@ -403,21 +466,18 @@ private:
     size_t m_overlay_count = 0;
     std::atomic<size_t> m_novel_votes{0};       // 本帧计票的候选体素数(诊断; 原子量, 读方不加锁)
     std::atomic<size_t> m_novel_committed{0};   // 本帧沉淀的体素数(诊断; 原子量, 读方不加锁)
-    // [诊断] collectNovel 各分支计数, 定位"新结构不进 overlay"
+    // [诊断] collectNovel 各分支计数
     size_t m_dbg_scan = 0, m_dbg_seen = 0, m_dbg_base = 0, m_dbg_kd = 0, m_dbg_cluster = 0;
-    std::atomic<uint64_t> m_revision{0};   // 工作图点集版本号: 点写入工作图 (提交, 含未确认的) / 判死 / 载入时自增 (读方不加锁)
-    // 匹配目标内容版本号 (2026-12-02): 目标里可能出现的点集变了才自增 —— 载入 / 覆盖层重置 /
-    // 升格 (未确认的提交点确认后进目标) / 已在目标里的点判死。提交未确认点不改它: 那不改变
-    // 目标, 没必要让目标缓存失效去重建 (后台一次裁剪 + KD + 协方差 ~0.8s CPU)。
-    std::atomic<uint64_t> m_target_rev{0};
-    // 权重版本号 + 计数 (2026-12-01): 落盘要能看到"只改了 w"的情况, 诊断要能看到
-    // "底图体素到底被投过票没有"。三个都是原子量, 读方不加锁。
-    std::atomic<uint64_t> m_saverev{0};      // 落盘版本: w 变一次 +1 (别用于目标缓存)
+    std::atomic<uint64_t> m_revision{0};   // 工作图点集版本号
+    std::atomic<uint64_t> m_target_rev{0}; // 匹配目标内容版本号
+    std::atomic<uint64_t> m_saverev{0};    // 落盘版本: w 变一次 +1
     std::atomic<size_t>   m_w_votes{0};    // 命中的 w 累加次数
     std::atomic<size_t>   m_w_decays{0};   // free 衰减 / 判死次数
+    bool m_w_out_of_range = false;         // 诊断: 有账本条目的点下标越界 (写被丢弃)
+    float w_dummy_ = 0.0f;
 
-    // L13 位姿图: 变化关键帧缓冲 (pose + 机体系点云)
-    struct KfBuf { PoseStamped pose; CloudType::Ptr body; };
+    // L13 位姿图: 变化关键帧缓冲 (pose + 机体系点云 + 采集时的单位)
+    struct KfBuf { PoseStamped pose; CloudType::Ptr body; uint32_t unit = 0; Eigen::Vector3f origin; };
     std::vector<KfBuf> m_buf;
     CloudType::Ptr m_pending_store;   // 新增 overlay 点(供 store 增量插入)
 };

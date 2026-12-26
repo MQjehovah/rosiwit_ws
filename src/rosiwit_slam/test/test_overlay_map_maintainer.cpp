@@ -95,10 +95,68 @@ MatchResult lowFitnessMatch()
     mr.fitness = 0.1;
     return mr;
 }
+// ---------------------------------------------------------------------------
+// 证据链的测试辅助 (2026-12-27): 带观测身份喂一帧; 射线由扫描端点合成 (光心在位姿原点), 与旧入口
+// onLocalized 的做法相同。需要自定义射线 (过滤掉的束、只穿透不命中) 的用例自己拼 BeamRays。
+// ---------------------------------------------------------------------------
+namespace {
+
+std::shared_ptr<const BeamRays> raysOf(const CloudType::Ptr& scan) {
+    BeamRays rays;
+    for (const auto& p : scan->points) {
+        const Eigen::Vector3f d(p.x, p.y, p.z);
+        const float len = d.norm();
+        if (!(len > 0.f)) continue;
+        BeamRay r;
+        r.dir = d / len;
+        r.range = len;
+        r.flags = kBeamValid | kBeamCarve;
+        rays.rays.push_back(r);
+    }
+    rays.carveable = static_cast<uint32_t>(rays.rays.size());
+    return std::make_shared<const BeamRays>(std::move(rays));
+}
+
+// 一束光: 从位姿原点指向世界系的 q。
+BeamRay rayToWorld(const PoseStamped& pose, const V3D& q, uint8_t flags = kBeamValid | kBeamCarve) {
+    const Eigen::Vector3d d = pose.rot.transpose() * (q - pose.trans);
+    BeamRay r;
+    r.dir = d.cast<float>().normalized();
+    r.range = static_cast<float>(d.norm());
+    r.flags = flags;
+    return r;
+}
+
+// 喂一帧受信的观测: scan 是车体系的端点, 射线由端点合成。
+void feed(OverlayMapMaintainer& m, const PoseStamped& pose, std::initializer_list<V3D> body_pts) {
+    const CloudType::Ptr scan = mkCloud(body_pts);
+    const obs_ledger::SubmitResult r =
+        m.submitObservation(pose, m.nextObservation(pose, true), scan, raysOf(scan), nullptr);
+    EXPECT_EQ(r, obs_ledger::SubmitResult::Accepted);
+}
+
+PoseStamped poseAt(double x, double t = 10.0) {
+    PoseStamped p = mkPose(x);
+    p.time = t;
+    return p;
+}
+
+PoseStamped yawAt(double deg, double t = 10.0) {
+    PoseStamped p = mkPose(0.0);
+    p.rot = Eigen::AngleAxisd(deg * M_PI / 180.0, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    p.time = t;
+    return p;
+}
 
 }  // namespace
 
-TEST(OverlayWUnits, SettledKeyframesAdvanceViewAndFrameVotes)
+
+}  // namespace
+
+// 旧 (SettledKeyframesAdvanceViewAndFrameVotes): 结算任务带着历史位姿进来, 每个任务都推进帧票, view 单位下
+// 还拿历史位姿推进视角。新 (2026-12-27, 任务书 4.1、4.2; W05): 结算带着关键帧采集时的身份, 同一个观测
+// 只记一次 —— 同一份扫描结算三次是重复, 不再各记一票; 不同单位的观测仍各记一次。
+TEST(OverlayWUnits, SettledKeyframesAreCountedOnce)
 {
     for (int unit : {0, 1}) {
         OverlayMapMaintainer m;
@@ -108,16 +166,20 @@ TEST(OverlayWUnits, SettledKeyframesAdvanceViewAndFrameVotes)
         m.configure(cfg);
         auto wall = mkCloud({{5.2, 0, 0}});
         m.setBaseMap("test", mkModel(wall));
-        PoseStamped pose;
-        pose.time = 10.0;
-        m.mergeChunk(pose, wall);
-        EXPECT_EQ(m.persistencyTicksAt(V3D(5.2, 0, 0)), 136);
-        pose.trans.x() = 0.1;
-        m.mergeChunk(pose, wall);
-        EXPECT_EQ(m.persistencyTicksAt(V3D(5.2, 0, 0)), unit == 0 ? 144 : 136);
-        pose.trans.x() = 2.0;
-        m.mergeChunk(pose, wall);
-        EXPECT_EQ(m.persistencyTicksAt(V3D(5.2, 0, 0)), unit == 0 ? 152 : 144);
+        PoseStamped pose = poseAt(0.0);
+        // 同一份扫描结算三次: 带的是同一个观测身份
+        const obs_ledger::ObservationRef obs = m.nextObservation(pose, true);
+        for (int i = 0; i < 3; ++i) {
+            const auto r = m.submitObservation(pose, obs, wall, raysOf(wall), nullptr);
+            EXPECT_EQ(r, i == 0 ? obs_ledger::SubmitResult::Accepted : obs_ledger::SubmitResult::Duplicate)
+                << "unit=" << unit;
+        }
+        EXPECT_EQ(m.persistencyTicksAt(V3D(5.2, 0.0, 0.0)), 136) << "unit=" << unit;
+        // 另外两个不同单位的观测: frame 单位各记一次; view 单位下挪 0.1 m 还是同一个视角
+        feed(m, poseAt(0.1), {{5.1, 0, 0}});
+        EXPECT_EQ(m.persistencyTicksAt(V3D(5.2, 0.0, 0.0)), unit == 0 ? 144 : 136);
+        feed(m, poseAt(2.0), {{3.2, 0, 0}});
+        EXPECT_EQ(m.persistencyTicksAt(V3D(5.2, 0.0, 0.0)), unit == 0 ? 152 : 144);
     }
 }
 
@@ -445,7 +507,10 @@ TEST(OverlayNovelStructure, CommittedWhileFitnessHigh)
     EXPECT_GE(m.persistencyTicksAt(V3D(2.0, 0.0, 0.6)), 1);
 }
 
-TEST(OverlayNovelStructure, VotesPerViewNotPerFrame)
+// 旧 (VotesPerViewNotPerFrame): view 单位下候选按“处理帧号中断后再出现”计票 —— 连续看到的新货架
+// 只有 1 票, 原地遮挡闪烁反而能凑票 (W01)。新 (2026-12-27, 任务书 4.3 第 5 条): 候选按独立视角计数,
+// 连续可见跨 3 个合格视角入账, 第 3 个视角只给一次首票。
+TEST(OverlayNovelStructure, NewSurfaceNeedsThreeQualifyingViews)
 {
     OverlayMapMaintainer m;
     MaintainerConfig c = testCfg();
@@ -454,22 +519,55 @@ TEST(OverlayNovelStructure, VotesPerViewNotPerFrame)
     c.delta_min = 0.3;
     c.novel_min_cluster = 3;
     c.persistency_unit = 1;      // view
-    c.persist_hits = 2;          // 需要两次"重新看到"
+    c.persist_hits = 3;
+    c.view_min_trans = 2.0;
+    c.view_min_rot_deg = 30.0;
     m.configure(c);
     m.setBaseMap("", mkModel(mkFloorBase()));
-
-    const PoseStamped pose = mkPose(0.0);
-    auto box = mkScanWithNovelBox(true);
-    auto plain = mkScanWithNovelBox(false);
     const MatchResult mr = confidentMatch();
+    const CloudType::Ptr box = mkScanWithNovelBox(true);
+    // 同一个箱子连续可见, 传感器每步挪 2 m (每一步都是新的独立视角); 扫描跟着平移, 箱子在世界系不动。
+    for (int view = 0; view < 3; ++view) {
+        const double dx = 2.0 * view;
+        CloudType::Ptr scan(new CloudType());
+        for (const auto& p : box->points) scan->push_back(mkPt(p.x - static_cast<float>(dx), p.y, p.z));
+        scan->width = static_cast<uint32_t>(scan->size());
+        scan->height = 1;
+        m.onLocalized(mkPose(dx), scan, mr, true);
+        if (view < 2) EXPECT_EQ(m.overlaySize(), 0u) << "第 " << view + 1 << " 个视角: 还不够";
+    }
+    ASSERT_GT(m.overlaySize(), 0u);     // 第 3 个合格视角入账
+    // 入账只给一次首票: 每个新点的 W 都是 8 格 (前两次出现不补投)
+    const CloudType::Ptr ov = m.snapshotOverlay();
+    ASSERT_FALSE(ov->empty());
+    for (const auto& p : ov->points)
+        EXPECT_EQ(m.persistencyTicksAt(V3D(p.x, p.y, p.z)), 8) << "点 (" << p.x << ", " << p.y << ", " << p.z << ")";
+}
 
-    m.onLocalized(pose, box, mr, true);
-    m.onLocalized(pose, box, mr, true);      // 连续看到: 仍只有 1 票
-    EXPECT_EQ(m.overlaySize(), 0u);
-
-    m.onLocalized(pose, plain, mr, true);    // 中间一帧看不到
-    m.onLocalized(pose, box, mr, true);      // 重新进入视野: 第 2 票
-    EXPECT_GT(m.overlaySize(), 0u);
+// 原地闪烁 (同一视角里被挡又露出) 不增加票: 视角没变, 就不是新的独立观测。
+TEST(OverlayNovelStructure, InPlaceFlickerDoesNotAccumulateVotes)
+{
+    OverlayMapMaintainer m;
+    MaintainerConfig c = testCfg();
+    c.fitness_trigger = 0.5;
+    c.min_keyframe_dist = 1.0;
+    c.delta_min = 0.3;
+    c.novel_min_cluster = 3;
+    c.persistency_unit = 1;      // view
+    c.persist_hits = 3;
+    c.view_min_trans = 2.0;
+    c.view_min_rot_deg = 30.0;
+    m.configure(c);
+    m.setBaseMap("", mkModel(mkFloorBase()));
+    const MatchResult mr = confidentMatch();
+    const PoseStamped pose = mkPose(0.0);
+    const CloudType::Ptr box = mkScanWithNovelBox(true);
+    const CloudType::Ptr plain = mkScanWithNovelBox(false);
+    for (int i = 0; i < 10; ++i) {
+        m.onLocalized(pose, box, mr, true);      // 看到
+        EXPECT_EQ(m.overlaySize(), 0u) << "第 " << i + 1 << " 次看到";
+        m.onLocalized(pose, plain, mr, true);    // 被挡
+    }
 }
 
 TEST(OverlayNovelStructure, StructureAlreadyInBaseIsNotCommitted)
@@ -1597,20 +1695,27 @@ TEST(OverlayPromotion, CommittedPointReachesMatcherOnlyWhenConfirmed)
     EXPECT_EQ(sink_calls, static_cast<int>(m.overlaySize())) << "已交给匹配目标的点不重复交";
 }
 
-TEST(OverlayPromotion, MatchWMinZeroKeepsImmediateCommit)
+// 旧 (MatchWMinZeroKeepsImmediateCommit): match_w_min = 0 时提交即进匹配目标 (“关闭过滤 = 旧行为”),
+// 而重启后的载图门却要求 64/255 —— 在线与重启不一致。
+// 新 (2026-12-27, 任务书 2.2): 0 只关闭新点的附加门, 新点仍要达到底图的基础门 (64/255) 才进匹配目标,
+// 与重启后的载图门是同一个判据。旧行为要显式打开兼容开关。
+TEST(OverlayPromotion, MatchWMinZeroKeepsTheBaseFloor)
 {
-    // 关闭过滤 (match_w_min=0) = 旧行为: 提交即进匹配目标
-    OverlayMapMaintainer m;
-    MaintainerConfig c = promoteCfg(8);
-    c.match_w_min = 0 * kT;
-    m.configure(c);
-    int sink_calls = 0;
-    m.setCommitHook([&](const Eigen::Vector3d&, float) { ++sink_calls; });
-    m.setBaseMap("", mkModel(mkFloorBase()));
+    for (const bool legacy : {false, true}) {
+        OverlayMapMaintainer m;
+        MaintainerConfig c = promoteCfg(8);
+        c.match_w_min = 0 * kT;
+        c.legacy_match_w_min_zero_immediate = legacy;
+        m.configure(c);
+        int sink_calls = 0;
+        m.setCommitHook([&](const Eigen::Vector3d&, float) { ++sink_calls; });
+        m.setBaseMap("", mkModel(mkFloorBase()));
 
-    m.onLocalized(mkPose(0.0), mkScanWithNovelBox(), confidentMatch(), true);
-    ASSERT_GT(m.overlaySize(), 0u);
-    EXPECT_EQ(sink_calls, static_cast<int>(m.overlaySize()));
+        m.onLocalized(mkPose(0.0), mkScanWithNovelBox(), confidentMatch(), true);
+        ASSERT_GT(m.overlaySize(), 0u) << "legacy=" << legacy;
+        if (legacy) EXPECT_EQ(sink_calls, static_cast<int>(m.overlaySize()));   // 旧行为: 入账即进匹配目标
+        else EXPECT_EQ(sink_calls, 0) << "8/255 还没到 64/255 的基础门";
+    }
 }
 
 // 同一帧里一个账本体素被相邻两个扫描体素里的端点都够到时 (点阵间距 = r_hit, 跨体素边界):
@@ -1702,6 +1807,9 @@ TEST(OverlayPromotion, RestartPathLoadsThroughTheSameGate)
 // 生产的视角间距 (2m/30°) 下, 删除侧的节拍: 一个已经不存在的底图点, 射线每个视角都贴着它穿过
 // -> 每视角 -8, 128 -> 0 要 16 个视角 (= 沿射线方向走 32m)。原来 0.2m 一个视角时是 3.2m。
 // 这是把 view 改成"真换视角"的直接代价: 鬼影 (挪走的货) 要走更远才删掉。
+// 2026-12-27 (W07, 任务书 4.3 第 5 条): 一个视角的穿透要等这个视角关闭 (下一个视角的第一个观测
+// 处理完、它的观测都已到齐) 才应用 —— 先聚合再结算, 结果才不依赖帧到达顺序。所以第 k 个视角的
+// 穿透在第 k+1 个视角处理完时生效: 15 个视角后 14 票已生效 (w = 16), 第 17 个观测处理完时判死。
 TEST(OverlayWEvidence, GhostRemovalCadenceUnderProductionViewSpacing)
 {
     OverlayMapMaintainer m;
@@ -1718,15 +1826,18 @@ TEST(OverlayWEvidence, GhostRemovalCadenceUnderProductionViewSpacing)
 
     int w = 999;
     // 传感器沿射线方向每帧后退 2m (= 一个新视角), 射线始终从鬼影正中穿过
-    for (int k = 0; k < 15; ++k) {                           // 15 个视角 (30m): 还差一票
+    for (int k = 0; k < 15; ++k) {                           // 15 个视角 (30m): 14 票已生效
         scan->points[0].x = static_cast<float>(3.0 + 2.0 * k);
         m.onLocalized(mkPose(-2.0 * k, 0.0, 0.0), scan, lowFitnessMatch(), true);
         w = m.persistencyTicksAt(V3D(1.0, 0.0, 0.0));
     }
-    EXPECT_EQ(w, 8) << "每个视角 -8: 15 个视角后 w = 128 - 15*8";
+    EXPECT_EQ(w, 16) << "每个视角 -8, 晚一个视角生效: 15 个视角后 w = 128 - 14*8";
     scan->points[0].x = static_cast<float>(3.0 + 2.0 * 15);
     m.onLocalized(mkPose(-30.0, 0.0, 0.0), scan, lowFitnessMatch(), true);
-    EXPECT_EQ(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), -1) << "第 16 个视角判死";
+    EXPECT_EQ(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), 8) << "第 15 个视角的穿透生效, 还差一票";
+    scan->points[0].x = static_cast<float>(3.0 + 2.0 * 16);
+    m.onLocalized(mkPose(-32.0, 0.0, 0.0), scan, lowFitnessMatch(), true);
+    EXPECT_EQ(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), -1) << "16 票到齐: 判死";
 }
 
 // 调试点云的 intensity 继续承载 0～255 刻度的 W（现场按这个范围配色）；模型里的 W 已经是 0～1。
@@ -1785,4 +1896,217 @@ TEST(OverlaySnapshot, MetaCarriesWeightAndFlags)
             EXPECT_FLOAT_EQ(wpts->points[i].x, pts->points[i].x) << "gain=" << gain;
         }
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// 证据链 (2026-12-27, 任务书 4.2、4.3; P2)
+// ---------------------------------------------------------------------------
+
+// 没有射线时只支持命中 (任务书 4.3 第 1 条: 缺少可靠光束来源时禁止补造自由证据)。
+TEST(OverlayEvidenceChain, HitOnlyWhenNoBeams)
+{
+    OverlayMapMaintainer m;
+    MaintainerConfig cfg = testCfg();        // frame 单位: 一帧一个单位, 处理完立即关闭
+    m.configure(cfg);
+    m.setBaseEmbeddedWeights(false);
+    m.setBaseMap("", mkModel(mkCloud({{1.0, 0, 0}})));
+    const PoseStamped pose = poseAt(0.0);
+    const CloudType::Ptr scan = mkCloud({{3.0, 0, 0}});     // 端点在地图点后面 2 m: 光束本该穿过它
+    const obs_ledger::ObservationRef no_beams = m.nextObservation(pose, true);
+    EXPECT_EQ(m.submitObservation(pose, no_beams, scan, nullptr, nullptr), obs_ledger::SubmitResult::Accepted);
+    EXPECT_EQ(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), 128);     // 没有射线: 不扣
+    feed(m, pose, {{3.0, 0, 0}});                                  // 同样的扫描带着射线: 穿透生效
+    EXPECT_EQ(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), 120);
+}
+
+// 最近回波被过滤掉的束什么都不提供: 不让后面的远点顶替成首回波 (任务书 4.3 第 1 条)。
+TEST(OverlayWEvidence, FilteredBeamContributesNothing)
+{
+    OverlayMapMaintainer m;
+    MaintainerConfig cfg = testCfg();
+    m.configure(cfg);
+    m.setBaseEmbeddedWeights(false);
+    m.setBaseMap("", mkModel(mkCloud({{1.0, 0, 0}})));
+    const PoseStamped pose = poseAt(0.0);
+    BeamRays b;
+    b.rays.push_back(rayToWorld(pose, V3D(3.0, 0, 0), kBeamFiltered));
+    b.rays.push_back(rayToWorld(pose, V3D(1.0, 0, 0), kBeamFiltered));
+    const CloudType::Ptr scan = mkCloud({{3.0, 0, 0}});
+    const obs_ledger::ObservationRef obs = m.nextObservation(pose, true);
+    m.submitObservation(pose, obs, scan, std::make_shared<const BeamRays>(std::move(b)), nullptr);
+    EXPECT_EQ(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), 128);
+}
+
+// 采集时没过写图门的观测不写 (任务书 4.2: 结算不能自动传可信, 离开覆盖、任务结束都不能补发授权)。
+TEST(OverlayEvidenceChain, UntrustedObservationIsNotWritten)
+{
+    OverlayMapMaintainer m;
+    MaintainerConfig cfg = testCfg();
+    m.configure(cfg);
+    m.setBaseEmbeddedWeights(false);
+    m.setBaseMap("", mkModel(mkCloud({{5.2, 0, 0}})));
+    const PoseStamped pose = poseAt(0.0);
+    const CloudType::Ptr scan = mkCloud({{5.2, 0, 0}});
+    const obs_ledger::ObservationRef obs = m.nextObservation(pose, false);
+    EXPECT_EQ(m.submitObservation(pose, obs, scan, raysOf(scan), nullptr), obs_ledger::SubmitResult::VoidUntrusted);
+    EXPECT_EQ(m.persistencyTicksAt(V3D(5.2, 0.0, 0.0)), 128);
+}
+
+// 被队列丢弃的受信观测最多补交一次 (任务书 4.2)。
+TEST(OverlayEvidenceChain, DroppedTrustedObservationCanBeResubmittedOnce)
+{
+    OverlayMapMaintainer m;
+    MaintainerConfig cfg = testCfg();
+    m.configure(cfg);
+    m.setBaseEmbeddedWeights(false);
+    m.setBaseMap("", mkModel(mkCloud({{5.2, 0, 0}})));
+    const PoseStamped pose = poseAt(0.0);
+    const CloudType::Ptr scan = mkCloud({{5.2, 0, 0}});
+    const obs_ledger::ObservationRef obs = m.nextObservation(pose, true);
+    m.noteDropped(obs.id);                                                  // 队列的丢弃回执
+    EXPECT_EQ(m.submitObservation(pose, obs, scan, raysOf(scan), nullptr), obs_ledger::SubmitResult::Accepted);
+    EXPECT_EQ(m.persistencyTicksAt(V3D(5.2, 0.0, 0.0)), 136);
+    EXPECT_EQ(m.submitObservation(pose, obs, scan, raysOf(scan), nullptr), obs_ledger::SubmitResult::Duplicate);
+    EXPECT_EQ(m.persistencyTicksAt(V3D(5.2, 0.0, 0.0)), 136);
+}
+
+// 计票单位来自采集时 (任务书 4.1): 不按任务位姿推进视角。
+TEST(OverlayEvidenceChain, UnitComesFromCaptureNotFromJobPose)
+{
+    OverlayMapMaintainer m;
+    MaintainerConfig cfg = testCfg();
+    cfg.persistency_unit = 1;
+    cfg.view_min_trans = 1.0;
+    m.configure(cfg);
+    m.setBaseEmbeddedWeights(false);
+    m.setBaseMap("", mkModel(mkCloud({{5.2, 0, 0}})));
+    const CloudType::Ptr scan = mkCloud({{5.2, 0, 0}});
+    auto see_in_view = [&](uint32_t view, double x, double t) {
+        const PoseStamped p = poseAt(x, t);
+        obs_ledger::ObservationRef o = m.nextObservation(p, true);
+        o.unit = view_voting::UnitKey{view_voting::VoteUnit::View, view};    // 采集时的单位
+        // 扫描在车体系: 世界系的 (5.2, 0, 0) 从 x 处看
+        const CloudType::Ptr body_scan = mkCloud({{5.2 - x, 0, 0}});
+        m.submitObservation(p, o, body_scan, raysOf(body_scan), nullptr);
+        return m.persistencyTicksAt(V3D(5.2, 0.0, 0.0));
+    };
+    EXPECT_EQ(see_in_view(1, 0.0, 10.0), 136);
+    EXPECT_EQ(see_in_view(1, 2.0, 11.0), 136);    // 任务位姿挪了 2 m, 采集时的单位还是视角 1: 不再记
+    EXPECT_EQ(see_in_view(2, 2.0, 12.0), 144);
+}
+
+// T09 (任务书 7.1): 3 m 的货挡住 8 m 的墙。遮挡期墙的 W 不变; 货搬走后同一束光给旧货 FREE、墙 HIT。
+TEST(OverlayWEvidence, OccludedWallIsNotEroded)
+{
+    OverlayMapMaintainer m;
+    MaintainerConfig cfg = eliteCfg();       // view 单位, 视角 = 0.2 m
+    m.configure(cfg);
+    m.setBaseEmbeddedWeights(false);
+    m.setBaseMap("", mkModel(mkCloud({{3.0, 0, 0}, {8.0, 0, 0}})));
+    auto pallet = [&] { return m.persistencyTicksAt(V3D(3.0, 0.0, 0.0)); };
+    auto wall = [&] { return m.persistencyTicksAt(V3D(8.0, 0.0, 0.0)); };
+    feed(m, poseAt(0.0), {{3.0, 0, 0}});            // 货挡在前面: 这一束只到 3 m
+    EXPECT_EQ(wall(), 128);                         // 被遮挡: 不扣分
+    feed(m, poseAt(0.5), {{2.5, 0, 0}});
+    EXPECT_EQ(pallet(), 144);                       // 两个视角各一票命中
+    EXPECT_EQ(wall(), 128);
+    feed(m, poseAt(1.0), {{7.0, 0, 0}});            // 货搬走: 首回波变成 8 m 的墙
+    EXPECT_EQ(wall(), 136);
+    EXPECT_EQ(pallet(), 144);                       // 穿透等单位关闭: 视角 3 还开着
+    feed(m, poseAt(1.5), {{6.5, 0, 0}});            // 视角 4: 关闭视角 3
+    EXPECT_EQ(pallet(), 136);                       // 旧货的位置收到穿透
+    EXPECT_EQ(wall(), 144);
+}
+
+// W07 (任务书 4.3 第 5 条): 同一个视角内先穿透后命中、先命中后穿透, 结果相同。
+// 旧实现先穿透时已经扣分甚至判死, 后来的命中找不到它。
+TEST(OverlayWEvidence, FreeAndHitOrderInsideAViewDoesNotMatter)
+{
+    for (const bool free_first : {true, false}) {
+        OverlayMapMaintainer m;
+        MaintainerConfig cfg = eliteCfg();
+        cfg.persist_hits = 1;
+        cfg.novel_min_cluster = 1;
+        cfg.delta_min = 0.0;
+        m.configure(cfg);
+        m.setBaseEmbeddedWeights(false);
+        m.setBaseMap("", mkModel(mkCloud({{20.0, 20.0, 0}})));      // 远处一个底图点, 不参与
+        feed(m, poseAt(0.0), {{5.0, 0, 0}});                        // 视角 1: 新点入账, W = 8
+        ASSERT_EQ(m.persistencyTicksAt(V3D(5.0, 0.0, 0.0)), 8);
+        const double x = 0.5;                                       // 视角 2
+        if (free_first) {
+            feed(m, poseAt(x), {{8.0 - x, 0, 0}});                  // 光束穿过新点
+            feed(m, poseAt(x), {{5.0 - x, 0, 0}});                  // 端点落在它上
+        } else {
+            feed(m, poseAt(x), {{5.0 - x, 0, 0}});
+            feed(m, poseAt(x), {{8.0 - x, 0, 0}});
+        }
+        EXPECT_EQ(m.persistencyTicksAt(V3D(5.0, 0.0, 0.0)), 16) << "free_first=" << free_first;
+        feed(m, poseAt(x + 0.5), {{5.0 - x - 0.5, 0, 0}});          // 视角 3: 关闭视角 2, 再记一票命中
+        EXPECT_EQ(m.persistencyTicksAt(V3D(5.0, 0.0, 0.0)), 24) << "free_first=" << free_first;
+    }
+}
+
+// 原地来回旋转不是反复确认的理由 (持久工作图设计 5.2): 每次 30° 是新的计票单位 (任务书 4.1),
+// 但对同一个面没有新的基线 —— 同一个光心位置上至多再确认一次, 转回来、再转过去都不再记。
+TEST(OverlayWEvidence, InPlaceRotationDoesNotReconfirm)
+{
+    OverlayMapMaintainer m;
+    MaintainerConfig cfg = eliteCfg();
+    cfg.view_min_trans = 2.0;               // 生产阈值
+    cfg.view_min_rot_deg = 30.0;
+    m.configure(cfg);
+    m.setBaseEmbeddedWeights(false);
+    m.setBaseMap("", mkModel(mkCloud({{5.0, 0, 0}})));
+    auto see = [&](double deg) {
+        const PoseStamped p = yawAt(deg);
+        feed(m, p, {p.rot.transpose() * V3D(5.0, 0.0, 0.0)});
+    };
+    see(0.0);
+    EXPECT_EQ(m.persistencyTicksAt(V3D(5.0, 0.0, 0.0)), 136);
+    see(30.0);      // 视角 2: 原地转了 30° —— 这一次还记
+    EXPECT_EQ(m.persistencyTicksAt(V3D(5.0, 0.0, 0.0)), 144);
+    see(0.0);       // 视角 3: 转回来 —— 同一个光心, 不再记
+    see(30.0);      // 视角 4: 再转过去 —— 不再记
+    EXPECT_EQ(m.persistencyTicksAt(V3D(5.0, 0.0, 0.0)), 144);
+    feed(m, poseAt(2.0), {{3.0, 0, 0}});     // 挪 2 m: 有基线了
+    EXPECT_EQ(m.persistencyTicksAt(V3D(5.0, 0.0, 0.0)), 152);
+}
+
+// 替换候选 (任务书 4.3 第 4 条): 端点离活着的旧面在 (0.30, delta_min] 内 —— 可能是同一个结构挪了位置。
+// 首版只记录, 旧面还活着就不入账, 也不覆盖旧面。
+TEST(OverlayNovelStructure, ReplacementCandidateIsRecordedNotCommitted)
+{
+    OverlayMapMaintainer m;
+    MaintainerConfig c = testCfg();         // persist_hits 1, frame 单位
+    c.delta_min = 0.5;
+    c.novel_min_cluster = 1;
+    m.configure(c);
+    m.setBaseEmbeddedWeights(false);
+    m.setBaseMap("", mkModel(mkCloud({{5.0, 0, 0}})));
+    feed(m, poseAt(0.0), {{5.2, 0, 0}});    // 离旧面 0.2 m: 同一个面, 只算命中 (证据随距离衰减: +2)
+    EXPECT_EQ(m.overlaySize(), 0u);
+    EXPECT_EQ(m.persistencyTicksAt(V3D(5.0, 0.0, 0.0)), 130);
+    feed(m, poseAt(0.0), {{5.4, 0, 0}});    // 0.4 m: 替换候选, 不入账 (光束干净地穿过旧面: 旧面 -8)
+    EXPECT_EQ(m.overlaySize(), 0u);
+    EXPECT_EQ(m.persistencyTicksAt(V3D(5.0, 0.0, 0.0)), 122);
+    feed(m, poseAt(0.0), {{5.6, 0, 0}});    // 0.6 m > delta_min: 普通新增
+    EXPECT_EQ(m.overlaySize(), 1u);
+}
+
+// W03: 判死的点不再挡住原位重建 (旧实现的候选去重索引是建图时的快照, 判死的旧点还留在里面)。
+TEST(OverlayMaintainerWeights, DeadPointDoesNotBlockRebirth)
+{
+    OverlayMapMaintainer m;
+    MaintainerConfig c = testCfg();
+    c.novel_min_cluster = 1;
+    m.configure(c);
+    m.setBaseEmbeddedWeights(false);
+    m.setBaseMap("", mkModel(mkCloud({{5.0, 0, 0}})));
+    for (int i = 0; i < 16; ++i) feed(m, poseAt(0.0), {{8.0, 0, 0}});   // 光束正中穿过: 16 票判死
+    EXPECT_EQ(m.persistencyTicksAt(V3D(5.0, 0.0, 0.0)), -1);
+    feed(m, poseAt(0.0), {{5.0, 0, 0}});                                // 原位长出结构
+    EXPECT_EQ(m.overlaySize(), 2u);                                     // 远处的端点 (第一帧) + 原位重现的点
+    EXPECT_EQ(m.persistencyTicksAt(V3D(5.0, 0.0, 0.0)), 8);            // 新表面从首票开始, 不继承旧的 W
 }

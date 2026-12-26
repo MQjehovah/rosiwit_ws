@@ -678,6 +678,10 @@ struct MaintainerConfig {
     // 参与匹配的最低可信度: w < 此值的 overlay 点只当"虚影", 不进匹配目标。
     // 默认 = persistency_anchor(128): 只有被反复确认(≈16 个 view)的结构才参与定位。
     double match_w_min = map_evidence::kDefaultMatchWMin;   // 旧 128
+    // 旧即时升格的兼容开关 (2026-12-27, 任务书 2.2; 默认关)。match_w_min = 0 现在只关闭新点的附加门,
+    // 新提交的点仍要达到底图的基础门 (64/255) 才进匹配目标, 与重启后的载图门一致。
+    // 打开后恢复旧行为: match_w_min = 0 时入账即进匹配目标。
+    bool   legacy_match_w_min_zero_immediate = false;
     bool   override_base = false;    // 叠加层压制同位置的原图点(处理"结构被移除/被替换")
     double delta_min = 0.3;          // 只沉淀"离原图 > 该距离(m)"的新结构(变化增量)
     int    novel_min_cluster = 3;    // 新结构最小簇(26 邻域内本帧新颖体素数, 含自身)
