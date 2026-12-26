@@ -1,5 +1,7 @@
 # 清洁导航分项开关与验证记录
 
+未完成的算法、异常排查及 V01–V17 验收见[清洁导航 TODO](TODO-navigation-cleaning.md)。
+
 配套 [整改任务书](navigation-remediation-implementation.md)、[偏心差速设计](navigation-cleaning-offset-drive-design.md)、[进阶技术](navigation-cleaning-advanced-techniques.md) 和[首轮复审](navigation-cleaning-advanced-review.md)。共享算法在 `src/rosiwit_navigation`，清洁任务接线在 ROS1。ROS2 验证共享库编译和链接，没有移植厂商任务协议。
 
 ## 先确认哪些行为始终生效
