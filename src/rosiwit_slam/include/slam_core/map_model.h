@@ -54,6 +54,7 @@ inline bool mapPointMatchable(const VoxelMeta& m, float commit_min_w) {
 
 struct MapModel;
 using MapModelPtr = std::shared_ptr<MapModel>;
+struct WorkingMapLoadResult;   // 定义在 algorithms/map_store/working_map_io.h
 
 /// 统一地图模型 (2026-11-30):///   points[i]  —— 几何 + intensity(反射率) + 法向/曲率   (标准 pcl 点类型, 生态不变)
 ///   meta[i]    —— w(持久度, float) + flags(状态位) + v(变化率, float)   (与 points 下标一一对齐)
@@ -107,10 +108,11 @@ struct MapModel {
     /// 去掉 overlay 半径内的点 (叠加处由 overlay 点取代); 原地修改, meta 同步。
     void suppressNear(const CloudType& overlay, double radius);
 
-    // ---- 文件边界 (新格式: intensity=反射率 + w/flags; 旧格式自动识别) ----
-    /// legacy 为 true 时表示读的是旧图 (intensity 曾承载 w), 调用方可据此重写为新格式。
-    bool load(const std::string& path, bool* legacy = nullptr);
-    bool save(const std::string& path) const;
+    // ---- 文件边界: 三代格式自动识别 (见 working_map_io.h), 只写 U2 ----
+    /// 载入工作图。失败时清空模型并返回 false, 格式与原因在 info 里; 原文件不变。
+    bool load(const std::string& path, WorkingMapLoadResult* info = nullptr);
+    /// 写出 U2。空的、点与 meta 数量不符的、含非法值的模型拒绝写出, 原因在 error 里。
+    bool save(const std::string& path, std::string* error = nullptr) const;
 };
 
 }  // namespace rosiwit_slam
