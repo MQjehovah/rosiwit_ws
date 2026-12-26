@@ -381,6 +381,7 @@ planning_start_relax_radius: 0.0
 # 这些键只有兼容模式才用; 普通导航不用关心。
 # ============================================================================
 movebase_compat_enabled: true
+movebase_action_threads: 2  # 1/2 独立处理目标与取消，0 与传感器共用回调队列
 cmd_vel_topic: "/cmd_vel"
 movebase_cmd_vel_topic: "/movebase_cmd_vel"
 movebase_robot_footprint: [-0.262, -0.338, 0.644, -0.338, 0.644, 0.338, -0.262, 0.338]

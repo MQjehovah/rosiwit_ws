@@ -2,12 +2,13 @@
 # -*- coding: utf-8 -*-
 """Isolated end-to-end check for the robot_movebase compat layer.
 
-Runs against a PRIVATE roscore (ROS_MASTER_URI=127.0.0.1:11312) so the real
-robot (master on 11311) is never touched: we publish a fake /map, fake /odom,
-fake map->base_footprint TF and only observe /navtest/movebase_cmd_vel.
+Runs against the private loopback master started by smoke_movebase.sh.
+Publishes synthetic sensor data and observes both /navtest velocity topics.
 """
 from __future__ import print_function
 
+from collections import deque
+import os
 import math
 import sys
 import threading
@@ -21,9 +22,10 @@ from geometry_msgs.msg import Pose2D, PoseStamped, TransformStamped, Twist
 from nav_msgs.msg import OccupancyGrid, Odometry
 from actionlib_msgs.msg import GoalID
 from std_srvs.srv import Trigger
-from xzrobot_ros_dependency.msg import NaviCmdActionAction, NaviCmdActionGoal, SlamInfo
+from xzrobot_ros_dependency.msg import (NaviCmdActionAction, NaviCmdActionGoal,
+                                       NaviCmdActionActionResult, SlamInfo)
 from sensor_msgs.msg import LaserScan
-from std_msgs.msg import String
+from std_msgs.msg import Float64, String
 from rosgraph_msgs.msg import Clock
 
 ACTION = "/navtest/RobotNaviCmdAction"
@@ -37,14 +39,50 @@ scan_enabled.set()
 native_cmd = [None]
 edge_wall = threading.Event()
 base_position = [(0.,0.)]
+map_name = ["floor_A"]
+# Melodic uses Python 2. Linux os.times()[4] measures elapsed real time in
+# clock ticks (10 ms here), independent of /clock and wall clock corrections.
+elapsed = getattr(time, "monotonic", lambda: os.times()[4])
+trace_lock = threading.Lock()
+traces = {"native": deque(maxlen=512), "compat": deque(maxlen=512)}
+
+
+def record_command(topic, msg):
+    axes = (msg.linear.x, msg.linear.y, msg.linear.z,
+            msg.angular.x, msg.angular.y, msg.angular.z)
+    with trace_lock:
+        traces[topic].append((elapsed(), any(axes)))
+
+
+def both_moving():
+    with trace_lock:
+        return all(q and q[-1][1] for q in traces.values())
+
+
+def check_stop(label, start, timeout):
+    with trace_lock:
+        samples = {k: list(q) for k, q in traces.items()}
+    for topic, events in samples.items():
+        stops = [i for i, (t, moving) in enumerate(events) if t >= start and not moving]
+        i = stops[0] if stops else 0
+        dt = events[i][0]-events[i-1][0] if i else -1.
+        # Allow one watchdog period and 30 ms for clock resolution + TCPROS.
+        check(label + " " + topic, i > 0 and events[i-1][1] and
+              0 <= dt <= timeout+.020+.030 and not any(m for t, m in events[i:]),
+              "last_nonzero_to_zero_ms=%.1f" % (dt*1000))
+
+
+
 
 def on_native(msg):
+    record_command("native", msg)
     native_cmd[0] = (msg.linear.x, msg.angular.z)
 
 
 
 def check(name, ok, detail=""):
-    print(("[PASS] " if ok else "[FAIL] ") + name + (" " + detail if detail else ""))
+    print(("[PASS] " if ok else "[FAIL] ") + name + (" " + detail if detail else "") +
+          " [steady=%.3f ros=%.3f]" % (elapsed(), rospy.Time.now().to_sec()))
     if not ok:
         failures.append(name)
 
@@ -56,6 +94,7 @@ def on_feedback(msg):
 
 
 def on_cmd(msg):
+    record_command("compat", msg)
     last_cmd["linear"] = msg.linear.x
     last_cmd["angular"] = msg.angular.z
 
@@ -87,7 +126,7 @@ def start_odom():
 
 
     def loop():
-        rate = rospy.Rate(20)
+        rate = rospy.Rate(int(os.environ.get("NAV_TEST_SENSOR_HZ", "20")))
         x = y = yaw = 0.
         previous = rospy.Time.now()
         while not rospy.is_shutdown():
@@ -111,6 +150,7 @@ def start_odom():
             try:
                 broadcaster.sendTransform(transform)
                 publisher.publish(msg)
+                info.map_name = map_name[0]
                 slam.publish(info)
                 if scan_enabled.is_set():
                     scan.ranges = wall_ranges if edge_wall.is_set() else free_ranges
@@ -128,22 +168,23 @@ def start_odom():
     thread.start()
 
 
-def publish_map(barrier=None):
-    publisher = rospy.Publisher("/map", OccupancyGrid, queue_size=1, latch=True)
+def publish_map(barrier=None, width=200, publisher=None):
+    if publisher is None:
+        publisher = rospy.Publisher("/map", OccupancyGrid, queue_size=1, latch=True)
     grid = OccupancyGrid()
     grid.header.stamp = rospy.Time.now()
     grid.header.frame_id = "map"
     grid.info.resolution = 0.05
-    grid.info.width = 200
+    grid.info.width = width
     grid.info.height = 200
     grid.info.origin.position.x = -5.0
     grid.info.origin.position.y = -5.0
     grid.info.origin.orientation.w = 1.0
-    grid.data = [0] * (200 * 200)
+    grid.data = [0] * (width * grid.info.height)
     if barrier is not None:
         column = int((barrier+5.)/.05)
-        for j in range(200):
-            grid.data[200*j+column] = 100
+        for j in range(grid.info.height):
+            grid.data[width*j+column] = 100
     deadline = time.time() + 10.0
     while publisher.get_num_connections() == 0 and time.time() < deadline:
         rospy.sleep(0.1)
@@ -202,6 +243,184 @@ def start_private_clock():
     return running
 
 
+def disk_stall(client):
+    # The first stop opens the isolated metrics FIFO. Withhold its reader
+    # for one second, then confirm a real write and a single cancellation.
+    import select
+    fifo = os.path.join(os.environ["ROS_HOME"], "metrics.csv")
+    client.send_goal(make_goal(6))
+    check("moving before blocked CSV", wait_until(both_moving))
+    start = elapsed()
+    client.cancel_goal()
+    time.sleep(1.)
+    check_stop("zero before CSV open completes", start, .1)
+    check("cancel still writing CSV", client.get_state() == actionlib.GoalStatus.ACTIVE)
+    fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        readable = select.select([fd], [], [], 3.)[0]
+        check("metrics bytes received", bool(readable and os.read(fd, 65536)))
+        check("cancel after CSV release", client.wait_for_result(rospy.Duration(3.)) and
+              client.get_state() == actionlib.GoalStatus.PREEMPTED)
+    finally:
+        os.close(fd)
+        os.rename(fifo, fifo + ".fifo")
+
+
+def inject_stalls(client, second):
+    events = []
+    observer = rospy.Subscriber("/navtest/stall_event", String, lambda m: events.append(m.data))
+    requests = rospy.Publisher("/navtest/stall", String, queue_size=1)
+    timeout = rospy.get_param("/navtest/navtest/velocity_timeout")
+    if not wait_until(lambda: observer.get_num_connections() and requests.get_num_connections()):
+        check("stall test node connected", False)
+        return
+    for point in ("queue", "output"):
+        client.send_goal(make_goal(6))
+        check("moving before " + point, wait_until(both_moving))
+        start = elapsed()
+        requests.publish(point)
+        check(point + " entered", wait_until(lambda: point + "_begin" in events))
+        # Withdraw scan data so a new control iteration cannot authorize motion
+        # after the stall. Do not cancel until after the watchdog deadline.
+        scan_enabled.clear()
+        try:
+            time.sleep(timeout+.15)
+            check(point + " still blocked", point + "_end" not in events)
+            check_stop(point + " watchdog", start, timeout)
+            client.cancel_goal()
+            check(point + " returned", wait_until(lambda: point + "_end" in events))
+            finished = client.wait_for_result(rospy.Duration(3.))
+            check(point + " cancelled", finished and
+                  client.get_state() == actionlib.GoalStatus.PREEMPTED,
+                  "state=%d" % client.get_state())
+            time.sleep(.15)
+            check_stop(point + " late command discarded", start, timeout)
+        finally:
+            scan_enabled.set()
+        rospy.sleep(.3)
+    requests.publish("planner")
+    check("planner armed", wait_until(lambda: "planner_armed" in events))
+    x, y = base_position[0]
+    client.send_goal(make_goal(1, [(x+1., y, 0.)]))
+    check("planner entered", wait_until(lambda: "planner_begin" in events))
+    second.send_goal(make_goal(6))
+    check("planner preempted", client.wait_for_result(rospy.Duration(3.)) and
+          client.get_state() == actionlib.GoalStatus.PREEMPTED)
+    check("new goal moves during planning", wait_until(both_moving) and
+          "planner_end" not in events and last_cmd["angular"] > 0.)
+    check("planner returned", wait_until(lambda: "planner_end" in events))
+    rospy.sleep(.25)
+    check("late plan cannot replace rotation", second.get_state() == actionlib.GoalStatus.ACTIVE
+          and last_cmd["linear"] == 0 and last_cmd["angular"] > 0.)
+    second.cancel_goal()
+    check("rotation cancelled", second.wait_for_result(rospy.Duration(3.)) and
+          second.get_state() == actionlib.GoalStatus.PREEMPTED)
+
+
+
+def stress(rounds, client, second, cancel_pub, map_pub):
+    """Exercise map identity and goal ownership on the private master."""
+    third = actionlib.SimpleActionClient(ACTION, NaviCmdActionAction)
+    profile = rospy.Publisher("/set_motion_profile", String, queue_size=1)
+    zones = rospy.Publisher("/speed_limit_zones", String, queue_size=1)
+    results, areas, malformed = [], [], []
+    widths = set()
+
+    def on_map(msg):
+        widths.add(msg.info.width)
+        if len(msg.data) != msg.info.width*msg.info.height:
+            malformed.append(msg.header.stamp)
+
+    observers = [
+        rospy.Subscriber(ACTION + "/result", NaviCmdActionActionResult,
+                         lambda msg: results.append(msg.status.goal_id.id)),
+        rospy.Subscriber("/navtest/clean_area", Float64, lambda msg: areas.append(msg.data)),
+        rospy.Subscriber("/navtest/clean_map", OccupancyGrid, on_map)]
+    if not third.wait_for_server(rospy.Duration(5.)) or not wait_until(
+            lambda: all(p.get_num_connections() for p in observers + [profile, zones, cancel_pub])):
+        check("stress connections", False)
+        return
+
+    def coverage():
+        x, y = base_position[0]
+        return make_goal(20, [(x-1., y-1., 0.), (x+2., y-1., 0.),
+                              (x+2., y+1., 0.), (x-1., y+1., 0.)])
+
+    def active(c):
+        return c.get_state() == actionlib.GoalStatus.ACTIVE
+
+    def preempted(c):
+        return c.wait_for_result(rospy.Duration(3.)) and c.get_state() == actionlib.GoalStatus.PREEMPTED
+
+    def goal_id(c):
+        return c.gh.comm_state_machine.action_goal.goal_id
+
+    expected = []
+    # Start each task on a fresh grid. The old task's area belongs only to
+    # its result. The live topic must return to zero even on a same-size floor.
+    for code in (-2, -1):
+        areas[:] = []
+        client.send_goal(coverage())
+        expected.append(goal_id(client).id)
+        check("fresh coverage grid", wait_until(lambda: areas and areas[-1] > 0 and
+                                               both_moving()) and areas[0] == 0, str(areas[:3]))
+        if code == -2:
+            publish_map(width=208, publisher=map_pub)
+        else:
+            map_name[0] = "floor_B"
+        result = wait_result(client, 4.)
+        check("map replacement ends old coverage", result is not None and
+              result.tracking_path_result == code and result.clean_area > 0,
+              str((result.tracking_path_result, result.clean_area)) if result else "timeout")
+        check("current area reset", wait_until(lambda: areas and areas[-1] == 0))
+        rospy.sleep(.2)
+        check("valid map dimensions and stopped", not malformed and native_cmd[0] == (0., 0.)
+              and last_cmd["linear"] == last_cmd["angular"] == 0)
+        if failures:
+            return
+
+    for n in range(rounds):
+        # Alternate immediate and moving coverage preemption. Let B enter
+        # planning or sampling, then cancel A/B late while C owns rotation.
+        client.send_goal(coverage())
+        a = goal_id(client)
+        if not wait_until(lambda: active(client) and (n % 2 or both_moving())):
+            check("coverage active", False, str(n))
+            return
+        x, y = base_position[0]
+        second.send_goal(make_goal(1, [(x+1.5, y, 0.)]))
+        b = goal_id(second)
+        if not preempted(client) or not wait_until(lambda: active(second)):
+            check("A to B", False, str(n))
+            return
+        zones.publish("-2,-2,4,4,0.15" if n % 2 else "")
+        profile.publish(",rpp" if n % 2 else ",mppi")
+        rospy.sleep(.015 + .045*(n % 5))
+        third.send_goal(make_goal(6))
+        expected.extend([a.id, b.id, goal_id(third).id])
+        if not preempted(second):
+            check("B preempted", False, str(n))
+            return
+        cancel_pub.publish(a)
+        publish_map(width=208, publisher=map_pub)
+        cancel_pub.publish(b)
+        check("C owns rotation after delayed cancels", wait_until(
+            lambda: active(third) and both_moving() and last_cmd["angular"] > .05), str(n))
+        third.cancel_goal()
+        check("C preempted", preempted(third), str(n))
+        rospy.sleep(.12)
+        check("stopped after C", native_cmd[0] == (0., 0.) and
+              last_cmd["linear"] == last_cmd["angular"] == 0, str(n))
+        if failures:
+            return
+    rospy.sleep(.4)
+    check("exactly one result per id", sorted(results) == sorted(expected),
+          "received=%d expected=%d" % (len(results), len(expected)))
+    check("no mixed coverage map", not malformed and widths == {200, 208},
+          "widths=%s" % sorted(widths))
+
+
+
 def main():
     rospy.init_node("navtest_driver")
     clock = start_private_clock() if rospy.get_param("/use_sim_time", False) else None
@@ -219,6 +438,11 @@ def main():
         print("[FAIL] action server 未出现: " + ACTION)
         return 2
     check("action server 可用", True, ACTION)
+    if os.environ.get("NAV_TEST_DISK") == "1":
+        disk_stall(client)
+        if failures:
+            return 1
+        rospy.sleep(.3)
 
     # 1) 不支持的命令必须立即失败
     feedback_seen["count"] = 0
@@ -358,23 +582,24 @@ def main():
     check("coverage preempted",client.wait_for_result(rospy.Duration(3.)) and
           client.get_state() == actionlib.GoalStatus.PREEMPTED)
     if clock:
+        timeout = rospy.get_param("/navtest/navtest/velocity_timeout")
         client.send_goal(make_goal(6))
-        check("moving before clock pause", wait_until(lambda: last_cmd["angular"]>.05)
+        check("moving before clock pause", wait_until(lambda: both_moving() and last_cmd["angular"]>.05)
               and client.get_state() == actionlib.GoalStatus.ACTIVE)
+        pause = elapsed()
         clock.clear()
         try:
             # ROS timers and synthetic sensors stop. The independent watchdog
             # must still send a fresh zero to both publishers on wall time.
-            time.sleep(.85)
-            check("watchdog stops with frozen ROS time", native_cmd[0] == (0.,0.) and
-                  last_cmd["linear"] == 0 and last_cmd["angular"] == 0)
+            time.sleep(timeout+.25)
+            check_stop("watchdog stops with frozen ROS time", pause, timeout)
             client.cancel_goal()
             time.sleep(.15)
         finally:
             clock.set()
         rospy.sleep(.3)
-        check("no resurrection on clock resume", native_cmd[0] == (0.,0.) and
-              last_cmd["linear"] == 0 and last_cmd["angular"] == 0)
+        check("cancel while frozen", client.get_state() == actionlib.GoalStatus.PREEMPTED)
+        check_stop("no resurrection on clock resume", pause, timeout)
 
     if rospy.get_param("/navtest/navtest/edge_cleaning_enabled", False):
         edge = rospy.Publisher("/edge_cleaning_cmd",String,queue_size=1)
@@ -394,7 +619,7 @@ def main():
         # A barrier through the front overhang. The axle cell is free, but
         # moving or turning across the wall must not be permitted.
         x,y = base_position[0]
-        map_pub = publish_map(x+.39)
+        publish_map(x+.39, publisher=map_pub)
         rospy.sleep(.6)
         client.send_goal(make_goal(20,[(x-1.,y-1.,0.),(x+2.,y-1.,0.),
                                       (x+2.,y+1.,0.),(x-1.,y+1.,0.)]))
@@ -405,6 +630,14 @@ def main():
               (result.tracking_path_result,result.execution_percent,result.clean_area) if result else "timeout")
         check("partial coverage stopped",native_cmd[0] == (0.,0.) and
               last_cmd["linear"] == 0 and last_cmd["angular"] == 0)
+        publish_map(publisher=map_pub)
+        rospy.sleep(.3)
+
+    if os.environ.get("NAV_TEST_STALLS") == "1" and not failures:
+        inject_stalls(client, second)
+    rounds = int(os.environ.get("NAV_TEST_ROUNDS", "0"))
+    if rounds > 0 and not failures:
+        stress(rounds, client, second, cancel_pub, map_pub)
 
     print("")
     if failures:

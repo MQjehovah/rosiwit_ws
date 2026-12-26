@@ -127,9 +127,30 @@ TEST(ActionTask, HalfTurnKeepsRequestedDirectionAtWrap)
       cmd.rotate_angle = sign*M_PI;
       ASSERT_TRUE(task.start(cmd,pose(0,0,yaw),0.));
       EXPECT_GT(sign*task.rotationCommand(pose(0,0,yaw)),0.);
+      // The last odometry sample from a preempted turn can arrive after start.
+      for (double drift : {-.02, -.0001, .0001, .02}) {
+        EXPECT_GT(sign*task.rotationCommand(pose(0,0,yaw+drift)),0.);
+      }
+      const double target = task.rotationTarget();
+      EXPECT_DOUBLE_EQ(task.rotationCommand(pose(0,0,target)), 0.);
+      EXPECT_LT(sign*task.rotationCommand(pose(0,0,target+sign*.1)),0.);
     }
   }
 }
+
+TEST(ActionTask, NearHalfTurnStillUsesShortestPath)
+{
+  ActionTask task;
+  task.configure(testConfig());
+  ActionTaskCommand cmd;
+  cmd.kind = ActionKind::ROTATE;
+  for (double sign : {1., -1.}) {
+    cmd.rotate_angle = sign*(M_PI + .01);
+    ASSERT_TRUE(task.start(cmd, pose(0,0,.35), 0.));
+    EXPECT_LT(sign*task.rotationCommand(pose(0,0,.35)), 0.);
+  }
+}
+
 
 TEST(ActionTask, BackOffCompletesAtRequestedDistance)
 {

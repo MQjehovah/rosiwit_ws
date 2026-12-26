@@ -88,6 +88,9 @@
 #include "follow_path_sequence.h"
 #include "teb_local_controller.hpp"
 #include "mppi_sampler.hpp"
+#ifdef ROSIWIT_NAV_STALL_TEST
+#include "../test/nav_stall_injector.hpp"
+#endif
 
 // 算法核心命名空间 (ROS2 薄层同样使用 rosiwit_navigation 前缀).
 using namespace rosiwit_navigation;
@@ -180,11 +183,20 @@ public:
     setupCore();
     setupRos();
     control_spinner_ = std::make_unique<ros::AsyncSpinner>(1, &control_queue_);
-    control_spinner_->start();
-    costmap_worker_ = std::thread(&RosiwitNavigationRos1Node::costmapWorkerLoop, this);
-    ROS_INFO("[rosiwit_navigation_ros1] node started (planner=%s, controller=%s; "
-             "costmap worker off the ROS spinner)", planner_name_.c_str(),
-             controller_name_.c_str());
+    // Start workers only after setupRos has installed both velocity publishers.
+    try {
+      command_watchdog_thread_ = std::thread(
+        &RosiwitNavigationRos1Node::commandWatchdogLoop, this);
+      costmap_worker_ = std::thread(&RosiwitNavigationRos1Node::costmapWorkerLoop, this);
+      control_spinner_->start();
+      if (action_spinner_) action_spinner_->start();
+      ROS_INFO("[rosiwit_navigation_ros1] node started (planner=%s, controller=%s; "
+               "costmap worker off the ROS spinner)", planner_name_.c_str(),
+               controller_name_.c_str());
+    } catch (...) {
+      stopWorkers();
+      throw;
+    }
   }
 
 private:
@@ -1590,6 +1602,9 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     // 控制环仍能按周期跑 (之前单队列下 velocity_timeout 形同虚设).
     ros::NodeHandle control_nh(nh_);
     control_nh.setCallbackQueue(&control_queue_);
+#ifdef ROSIWIT_NAV_STALL_TEST
+    stalls_.connect(control_nh);
+#endif
     control_timer_ = control_nh.createTimer(
       ros::Duration(1.0 / std::max(1.0, controller_frequency_)),
       &RosiwitNavigationRos1Node::controlLoop, this);
@@ -1598,11 +1613,6 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
       &RosiwitNavigationRos1Node::replanningCheck, this);
     diagnostics_timer_ = nh_.createTimer(
       ros::Duration(1.0), &RosiwitNavigationRos1Node::diagnosticsCallback, this);
-    // 死手: 20Hz 检查"还有没有指令在流", 超时就平滑回零
-    // (nav2 velocity_smoother 的 velocity_timeout; 以前节点卡死底盘会一直跑最后一条指令)
-    command_watchdog_stop_.store(false);
-    command_watchdog_thread_ = std::thread(
-      &RosiwitNavigationRos1Node::commandWatchdogLoop, this);
     if (!teleop_topic_.empty()) {
       teleop_sub_ = nh_.subscribe(teleop_topic_, 5,
                                   &RosiwitNavigationRos1Node::teleopCallback, this);
@@ -1611,8 +1621,16 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     }
 
     // robot_movebase 兼容层: action + 旧话题. 未启用时全部是空操作.
-    mb_.reset(new movebase::Interface(nh_, pnh_));
+    // A blocked state_mu_ can occupy every sensor callback thread. Let
+    // actionlib retire a cancelled handle before waiting for the state lock.
+    ros::NodeHandle action_nh(nh_);
+    const int action_threads = std::clamp(pnh_.param<int>("movebase_action_threads", 2), 0, 2);
+    if (action_threads) action_nh.setCallbackQueue(&action_queue_);
+    mb_.reset(new movebase::Interface(action_nh, pnh_));
     if (mb_->enabled()) {
+      if (action_threads) {
+        action_spinner_ = std::make_unique<ros::AsyncSpinner>(action_threads, &action_queue_);
+      }
       mb_->configure(
         boost::bind(&RosiwitNavigationRos1Node::movebaseGoalCallback, this, _1),
         boost::bind(&RosiwitNavigationRos1Node::movebaseCancelCallback, this, _1));
@@ -1627,6 +1645,17 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
 public:
   ~RosiwitNavigationRos1Node()
   {
+    stopWorkers();
+  }
+
+private:
+  void stopWorkers()
+  {
+    // A control callback can still own state or launch a planner during shutdown.
+    // Drain it before touching futures, controllers or any of the worker threads.
+    control_timer_.stop();
+    if (control_spinner_) control_spinner_->stop();
+    if (action_spinner_) action_spinner_->stop();
     command_watchdog_stop_.store(true);
     if (command_watchdog_thread_.joinable()) command_watchdog_thread_.join();
     costmap_worker_stop_ = true;
@@ -1765,7 +1794,16 @@ private:
     }
     last_map_stamp_ = ros::Time::now();
     if (coverage_active_ && coverage_grid_.ready()) {
-      coverage_map_dirty_.store(true);
+      // Detect a replacement here, even if another map or a cancel arrives
+      // before the next control tick. Never attach old cells to new metadata.
+      const auto & a = msg->info;
+      const auto & b = coverage_grid_.info();
+      if (a.width != b.width || a.height != b.height || a.resolution != b.resolution ||
+          a.origin.position.x != b.origin.position.x || a.origin.position.y != b.origin.position.y) {
+        abortCoverageMapChange(movebase::RESULT_GLOBAL_MAP_ERROR, "COVERAGE_MAP_CHANGED");
+      } else {
+        coverage_map_dirty_.store(true);
+      }
     }
     global_dirty_.store(true);
     wakeCostmapWorker();
@@ -2178,6 +2216,7 @@ private:
   {
     if (task_active_) {
       ROS_WARN("[rosiwit_navigation_ros1] 收到 %s, 结束进行中的任务", source);
+      stopNavigation();
       if (mb_) mb_->preempted(action_goal_.request_id);
       clearActionState();
     }
@@ -2415,6 +2454,9 @@ private:
       (checked-last_odom_stamp_).toSec() <= odom_timeout_ &&
       (!action_interface_active_ || (mb_ && mb_->hasGoal(action_goal_.request_id))) &&
       sensorFailSafe(reason, code);
+#ifdef ROSIWIT_NAV_STALL_TEST
+    stalls_.beforeOutput();  // state_mu_ held, output_mu_ still free
+#endif
     {
       std::lock_guard<std::mutex> lk(output_mu_);
       const auto published = steadyMs();
@@ -2702,6 +2744,7 @@ private:
     }
 
     // actionlib 在收到新 goal 前会先触发 preempt; 这里再清一次, 保证状态干净.
+    if (task_active_ || planning_active_ || is_navigating_) stopNavigation();
     clearActionState();
     action_interface_active_ = true;
     action_traveled_.clear();
@@ -3554,8 +3597,8 @@ private:
       mb_->succeed(action_goal_.request_id, actionOutcome(result_code));
     }
     setGoalStatus(status);
-    clearActionState();
     stopNavigation();
+    clearActionState();
   }
 
   void failTask(int result_code, const std::string & status)
@@ -3850,13 +3893,6 @@ private:
     const ros::Time now = ros::Time::now();
     const core::Pose2D pose = toCorePose(current_pose_);
     if (coverage_map_dirty_.exchange(false) && current_map_) {
-      const auto & a = current_map_->info;
-      const auto & b = coverage_grid_.info();
-      if (a.width != b.width || a.height != b.height || a.resolution != b.resolution ||
-          a.origin.position.x != b.origin.position.x || a.origin.position.y != b.origin.position.y) {
-        failTask(movebase::RESULT_GLOBAL_MAP_ERROR,"COVERAGE_MAP_CHANGED");
-        return;
-      }
       refreshCoverageMap();
       coverage_route_.clear();
       current_path_.poses.clear();
@@ -4395,21 +4431,23 @@ private:
   // 覆盖路线统一由 CoverageGrid::buildRoute 生成; 旧 coverage_planner_/buildCoverageCostmap
   // 从未被调用, 已移除 (见架构文档"覆盖三套实现"收敛).
 
-  void publishCoverageOutputs(const ros::Time & stamp, bool force_report)
+  void publishCoverageOutputs(const ros::Time & stamp, bool force_report, bool same_map = true)
   {
     if (!mb_ || !coverage_grid_.ready() || !current_map_) { return; }
     const auto stats = coverage_grid_.stats();
-    const double res = current_map_->info.resolution;
+    const double res = coverage_grid_.info().resolution;
     last_clean_area_ = stats.coveredArea(res);
     last_coverage_rate_ = stats.coverageRate();
 
-    nav_msgs::OccupancyGrid map_msg;
-    map_msg.header.frame_id = map_frame_;
-    map_msg.header.stamp = stamp;
-    map_msg.info = current_map_->info;
-    map_msg.data = coverage_grid_.encode();
-    mb_->publishCoverageMap(map_msg);
-    mb_->publishCoveredArea(last_clean_area_);
+    if (same_map) {
+      nav_msgs::OccupancyGrid map_msg;
+      map_msg.header.frame_id = map_frame_;
+      map_msg.header.stamp = stamp;
+      map_msg.info = current_map_->info;
+      map_msg.data = coverage_grid_.encode();
+      mb_->publishCoverageMap(map_msg);
+    }
+    mb_->publishCoveredArea(same_map ? last_clean_area_ : 0.0);
 
     const auto quality = coverage_grid_.cleaningStats();
     std::ostringstream os;
@@ -4498,7 +4536,20 @@ private:
              static_cast<double>(final_stats.blocked) * res * res);
   }
 
-  void stopCoverageInternal()
+  void abortCoverageMapChange(int code, const std::string & reason)
+  {
+    if (!coverage_active_) return;
+    publishHardStop();
+    ++coverage_epoch_;
+    coverage_grid_.breakSweep();
+    coverage_partial_ = true;
+    coverage_completion_reason_ = "map_changed";
+    // Retain the old task's final statistics only in its report and action result.
+    stopCoverageInternal(false);
+    failTask(code, reason);
+  }
+
+  void stopCoverageInternal(bool same_map = true)
   {
     if (!coverage_active_) { return; }
     coverage_active_ = false;
@@ -4506,7 +4557,7 @@ private:
     coverage_has_target_ = false;
     current_path_.poses.clear();
     if (coverage_controller_) { coverage_controller_->reset(); }
-    publishCoverageOutputs(ros::Time::now(), true);
+    publishCoverageOutputs(ros::Time::now(), true, same_map);
   }
 
   std::string navigationStateName() const
@@ -5341,6 +5392,9 @@ private:
         return core::Result<core::Path>::error(
           core::ErrorCode::PLANNING_FAILED, "planner gone");
       }
+#ifdef ROSIWIT_NAV_STALL_TEST
+      stalls_.beforePlan();
+#endif
       auto primary = planner->plan(start, goal);
       if (cancelled()) {
         return core::Result<core::Path>::error(
@@ -6728,6 +6782,7 @@ private:
       pending_jump_seq_.store(0);
       pending_jump_reason_.store(1);
       pose_jump_pending_.store(true);
+      abortCoverageMapChange(movebase::RESULT_POSE_ERROR, "FAILED_MAP_CHANGED");
     }
     if (!msg->map_name.empty()) {
       last_map_id_ = msg->map_name;
@@ -6779,7 +6834,8 @@ private:
       ++coverage_epoch_;
       votes_ = {};
       last_defect_ = quality_epoch_;
-      if (why == "map_switched") failTask(movebase::RESULT_POSE_ERROR, "FAILED_MAP_CHANGED");
+      if (why == "map_switched")
+        abortCoverageMapChange(movebase::RESULT_POSE_ERROR, "FAILED_MAP_CHANGED");
     }
     if (pose_ekf_enabled_) {
       geometry_msgs::Twist last_cmd_copy;
@@ -7886,6 +7942,8 @@ private:
   void stopNavigation()
   {
     std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
+    // Stop before logging or writing the metrics file. Both may block.
+    publishHardStop();
     ROS_WARN("[plan-dbg] stopNavigation active=%d task=%d nav=%d pending='%s'",
              static_cast<int>(planning_active_), static_cast<int>(task_active_),
              static_cast<int>(is_navigating_), pending_goal_.header.frame_id.c_str());
@@ -7929,7 +7987,6 @@ private:
       ++plan_cancel_epoch_;
       if (async_planner_) { async_planner_->cancel(); }
     }
-    publishHardStop();
   }
 
   /// 取消/结束时的停车: **不能**走速度整形器 —— 整形器对"目标 0"也做加速度限幅
@@ -8232,7 +8289,6 @@ private:
   bool strict_config_ = false;
   geometry_msgs::Twist last_published_cmd_;
   bool last_published_nonzero_ = false;
-  ros::Timer command_watchdog_timer_;
   std::thread command_watchdog_thread_;
   std::atomic<bool> command_watchdog_stop_{false};
   std::mutex output_mu_;
@@ -8480,8 +8536,13 @@ private:
   ros::Time last_plan_time_;
   ros::Time last_costmap_build_;
   ros::Time last_global_costmap_update_;
-  ros::Timer control_timer_;
+  // Timer::stop removes itself from its queue, including during destruction.
+  // Members are destroyed in reverse order, so the queue must be declared first.
   ros::CallbackQueue control_queue_;
+#ifdef ROSIWIT_NAV_STALL_TEST
+  NavStallInjector stalls_;
+#endif
+  ros::Timer control_timer_;
   std::unique_ptr<ros::AsyncSpinner> control_spinner_;
   std::recursive_mutex state_mu_;
   mutable std::mutex pose_hist_mu_;
@@ -8516,6 +8577,9 @@ private:
   double m_initial_rotate_target_ = 0.0;
 
   // ---- robot_movebase 兼容层 (接口层) ----
+  // The interface owns ROS handles registered with this queue.
+  ros::CallbackQueue action_queue_;
+  std::unique_ptr<ros::AsyncSpinner> action_spinner_;
   std::unique_ptr<movebase::Interface> mb_;
   bool movebase_compat_enabled_ = true;
   std::string cmd_vel_topic_ = "/cmd_vel";
@@ -8674,6 +8738,11 @@ private:
 int main(int argc, char ** argv)
 {
   ros::init(argc, argv, "rosiwit_navigation_ros1_node");
+#ifdef ROSIWIT_NAV_STALL_TEST
+  if (ros::this_node::getName() != "/navtest/navtest" ||
+      ros::master::getURI().find("http://127.0.0.1:") != 0 ||
+      ros::master::getURI().find("http://127.0.0.1:11311") == 0) return 2;
+#endif
   // 崩溃时打印带符号的栈 (roswit 现场排查: exit code -11 不能只有一行 died)
   rosiwit_navigation_ros1::installCrashHandler();
   ros::NodeHandle nh;

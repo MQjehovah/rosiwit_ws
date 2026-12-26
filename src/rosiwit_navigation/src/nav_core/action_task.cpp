@@ -171,10 +171,15 @@ double ActionTask::rotationCommand(const Pose2D & pose) const
 {
   if (!rotating_) { return 0.0; }
   double error = angleError(rotation_target_, pose.theta);
-  // At exactly half a turn either direction is shortest. Roundoff after
-  // wrapping must not flip an explicitly requested rotation.
-  if (command_.kind == ActionKind::ROTATE && std::fabs(std::fabs(error)-kPi) < 1e-8)
-    error = std::copysign(kPi,command_.rotate_angle);
+  // For an explicit half-turn, a late odometry sample from the previous
+  // command can cross the +/-pi branch cut before the first control tick.
+  // Resolve only that ambiguity. Final yaw and overshoot use the shortest arc.
+  const double tie_band = std::max(1e-8, std::min(0.05, config_.rotate_tolerance));
+  if (command_.kind == ActionKind::ROTATE &&
+      std::fabs(std::fabs(command_.rotate_angle) - kPi) < 1e-8 &&
+      kPi - std::fabs(error) <= tie_band) {
+    error = std::copysign(std::fabs(error), command_.rotate_angle);
+  }
   if (std::fabs(error) < config_.rotate_tolerance) { return 0.0; }
   const double limit = std::max(0.05, config_.rotate_speed);
   return std::max(-limit, std::min(limit, 1.5 * error));

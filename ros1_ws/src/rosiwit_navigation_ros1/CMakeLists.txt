@@ -103,6 +103,20 @@ add_dependencies(rosiwit_navigation_ros1_node ${${PROJECT_NAME}_EXPORTED_TARGETS
 # TEB vendored 的头文件直接 include 宿主包生成的消息/配置头, 必须先就绪
 add_dependencies(rosiwit_navigation_ros1_node ${PROJECT_NAME}_generate_messages_cpp ${PROJECT_NAME}_gencfg)
 
+# Deliberately separate, never installed or included in a default build.
+set(nav_stall_target rosiwit_navigation_stall_test_node)
+get_target_property(nav_sources rosiwit_navigation_ros1_node SOURCES)
+add_executable(${nav_stall_target} EXCLUDE_FROM_ALL ${nav_sources})
+target_compile_definitions(${nav_stall_target} PRIVATE ROSIWIT_NAV_STALL_TEST)
+foreach(prop INCLUDE_DIRECTORIES COMPILE_OPTIONS LINK_FLAGS ENABLE_EXPORTS)
+    get_target_property(value rosiwit_navigation_ros1_node ${prop})
+    set_property(TARGET ${nav_stall_target} PROPERTY ${prop} "${value}")
+endforeach()
+get_target_property(nav_libs rosiwit_navigation_ros1_node LINK_LIBRARIES)
+target_link_libraries(${nav_stall_target} ${nav_libs})
+add_dependencies(${nav_stall_target} ${${PROJECT_NAME}_EXPORTED_TARGETS}
+    ${catkin_EXPORTED_TARGETS} ${PROJECT_NAME}_generate_messages_cpp ${PROJECT_NAME}_gencfg)
+
 install(TARGETS rosiwit_navigation_ros1_node
     RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 install(DIRECTORY launch DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})

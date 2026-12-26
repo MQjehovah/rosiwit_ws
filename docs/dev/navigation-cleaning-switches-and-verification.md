@@ -56,7 +56,7 @@ NAV_TEST_CONFIG="$PWD/$pkg/test/cleaning_edge_smoke.yaml" bash "$pkg/scripts/smo
 
 ## 验收边界
 
-| 最终离线测试 | 通过情况 |
+| 基线离线测试（`36fdcc97`） | 通过情况 |
 |---|---|
 | Movebase 协议、多段路径和进度 | 25/25 |
 | ROS1 默认配置 | 25/25 |
@@ -66,9 +66,71 @@ NAV_TEST_CONFIG="$PWD/$pkg/test/cleaning_edge_smoke.yaml" bash "$pkg/scripts/smo
 
 本次 Release 构建通过 37/37 个核心 CTest 目标，其中清洁专项 19/19。Melodic 构建导航与后视节点，Humble 构建导航节点。默认和组合配置都检查 20,001 点超限拒绝、迟到取消、激光断流后两路速度归零、任务抢占与覆盖启停。独立贴边测试增加左墙捕获、丢墙停车和车头被墙阻挡的覆盖任务。阻挡用例返回 `-16`，记录 0.200 m² 和 3.39% 的实际几何进度。
 
-故障排查中发现过一次模拟时钟下的节点异常退出。当时的临时日志未保留，原因尚未确认。脚本已增加节点存活检查和失败日志输出。另一次 RViz 单发目标没有抵达订阅者，测试现在等待订阅连接建立才发目标。模拟时钟测试在运动时暂停时钟 0.85 s，检查两路速度，暂停中取消，恢复后再次检查。该测试不测物理制动距离。
+基线的一次覆盖阶段异常退出没有留下堆栈，后续记录见下方 P0 回归。RViz 单发目标测试会等待订阅连接建立。
 
 - V01–V03、V06–V08、V11–V16 有核心算法回归或部分故障注入。仍需真实扫描缺失、弧退侧后突入、动态禁区及双话题时间序列回放。
-- V04、V05、V09、V10 重点验证异步任务失效、迟到取消、双话题停车与并发开关。未完成 TSAN 长稳压力测试、所有阻塞点故障注入和跨楼层实测。
+- V04、V05、V09、V10 的 P0 回归覆盖部分并发及故障场景。仍需处理 TSan 告警，验证恢复、绕障及节点销毁组合并发和跨楼层实测。
 - V17 需实机、独立真值与不同地面场景。保留同一轮廓、安全参数和控制频率对照，测最小净空、停车延迟、轮端 jerk P95、刷沿横向偏差、漏扫率、残水、重复面积与任务耗时。先验收单项，再比较组合。
 - 连续进度为分步有界优化，行序为有限候选搜索，双频 MPPI 采用限时速度。完整联合状态 MPCC、全局最优行序、逐地材视觉模型和实机闭环效果均没有得到验证。
+
+## P0 稳定性回归
+
+### 运行方法
+
+使用独立的 Melodic 工作空间。先构建正式节点。需要注入阻塞时在同一构建目录额外构建 `rosiwit_navigation_stall_test_node`。该目标不参与默认构建或安装，正式节点没有阻塞订阅入口。加载对应的 `devel/setup.bash` 后从仓库根目录运行。
+
+```bash
+pkg=ros1_ws/src/rosiwit_navigation_ros1
+cfg="$PWD/$pkg/test/cleaning_async_smoke.yaml"
+test_nav="$pkg/scripts/smoke_movebase.sh"
+
+# 生产节点，三线程传感器回调，30 Hz 控制，10 Hz 异步采样
+NAV_TEST_CONFIG="$cfg" NAV_TEST_CLOCK=1 NAV_TEST_ROUNDS=60 NAV_TEST_TIMEOUT=210 \
+  bash "$test_nav" 12462
+
+# 单独验证磁盘阻塞。只在新建的本轮 ROS_HOME 下创建 FIFO
+NAV_TEST_DISK=1 bash "$test_nav" 12465
+
+# 测试专用节点，依次注入控制队列、状态锁和规划阻塞
+NAV_TEST_CONFIG="$cfg" NAV_TEST_CLOCK=1 NAV_TEST_DISK=1 NAV_TEST_STALLS=1 \
+  NAV_TEST_ROUNDS=5 bash "$test_nav" 12463
+
+# 禁用独立队列，验证原有控制流程
+NAV_TEST_ACTION_THREADS=0 bash "$test_nav" 12466
+```
+
+- `movebase_action_threads` 只控制兼容接口的 Action 队列。默认 2，目标和取消可以并发。设为 1 时独立串行，设为 0 时复用传感器队列。关闭兼容接口不会启动额外线程。共享队列在所有回调线程等待同一状态锁时，取消可能晚于感知超时。
+- `NAV_TEST_ACTION_THREADS` 只覆盖私有 master 的参数。`NAV_TEST_SENSOR_HZ` 设定模拟里程计、定位状态、TF 和扫描发布频率，默认 20 Hz。`NAV_TEST_ROUNDS` 默认为 0，正数开启切图和 A 覆盖、B 单点、C 旋转抢占压力测试。每轮交错更新限速区、控制器和地图，向已结束的 A、B 发送迟到取消，核对 C 的归属及原始结果消息。60 轮加两次切图共 182 个目标。
+- `NAV_TEST_CLOCK`、`NAV_TEST_DISK` 和 `NAV_TEST_STALLS` 均默认关闭。注入时控制队列、持有状态锁的输出前计算、异步主规划分别等待 1 s。输出前的暂停点位于最后一次代号检查之前。CSV 测试推迟打开 FIFO 读端，确认零速先于文件写入完成，随后读取数据并检查取消终态。
+- 两个话题均记录 Twist 六轴。在最后一条非零命令和第一条全零命令之间计时，继续检查恢复窗口内有无非零命令。Melodic 的 Python 2 使用 Linux 已运行时间，粒度约 10 ms。看门狗判定上限为 600 ms 超时、20 ms 检查周期和 30 ms 测试余量之和。该余量用于本机测试，不能当作实测调度误差。计时点位于订阅端，不能代替底盘实测制动距离。
+- 默认保留在 `${XDG_CACHE_HOME:-$HOME/.cache}/rosiwit-nav-smoke/run.*`，可用 `NAV_TEST_LOG_DIR` 指定根目录。对照 `config.yaml`、`driver.log`、`movebase_smoke_node.log`、`movebase_smoke_core.log` 和 `status`。要求驱动退出码和节点退出码均为 0，且节点在请求关闭时仍存活。脚本先向节点发送 SIGINT，等待最多 10 s 后才强制回收。节点先于驱动退出、关闭超时或检测器返回非零均算失败。
+
+### 修复和实测结果
+
+下列目录位于本机 WSL Ubuntu-18.04 的 `~/.cache/rosiwit-nav-smoke/`。测试使用合成输入和本地私有 master。
+
+| 场景 | 观测结果 | 日志目录 |
+|---|---|---|
+| 退出回归 | 旧版驱动通过后节点退出码为 134。栈经过 `ros::Timer::~Timer`、`TimerManager::remove` 和 `CallbackQueue::removeByID`，抛出 `boost::lock_error`。修复后先停控制定时器和回调线程，再回收工作线程，确保队列比定时器晚析构 | `run.8KElsPeX`，修复后见下列正常退出轮次 |
+| 取消与状态锁竞争 | 共享队列时阻塞 1 s 后感知超时 `-6` 抢先结束任务。独立队列时输出阻塞及控制队列阻塞均返回 PREEMPTED，恢复后无旧命令 | `run.ddJK8fBn`、`run.qdYS6leB` |
+| 180° 转向 | 旧版第 50 轮未观察到正角速度。单测复现相反方向的微小里程计变化导致角速度翻转。仅对明确的正负半周命令，在起点附近按指令符号消除歧义，范围不超过旋转完成容差和 0.05 rad。终点超调和非半周仍按最短角纠偏 | `run.pk4RkVwQ`、`test_action_task` |
+| 正式节点 60 轮 | 221 项断言通过，182 个目标各有一次结果。切换栅格宽度、同尺寸切换地图名分别返回 `-2`、`-1`。旧任务保留实际面积，实时面积清零，未观察到尺寸和数据混用。模拟时间暂停后双话题 600 ms 归零，节点退出码 0 | `run.4usfGOiZ` |
+| 故障注入与 5 轮抢占 | 87 项断言通过。双话题归零间隔分别为 CSV 阻塞 30 ms、控制队列 600 ms、状态锁 610 ms、暂停时钟 610 ms。异步规划阻塞期间新旋转任务生效，迟到规划未覆盖旋转。节点退出码 0 | `run.qdYS6leB` |
+| 队列配置对照 | 关闭独立队列的常规冒烟通过。单线程独立队列、60 Hz 合成传感器和 10 轮抢占通过，32 个目标各有一次结果 | `run.G4dXp72G`、`run.p1MWs899` |
+| 其他回归 | 默认 25/25、异步配置 25/25、独立贴边与受阻覆盖 29/29。半周修复后重新构建 Melodic 和 Humble，核心 CTest 37/37 | `run.LPr9qhig`、`run.4GHNzkBf`、`run.obVKMkhl` |
+
+旧记录中的**覆盖过程中异常退出**缺原始堆栈。已定位的退出时崩溃发生在请求关闭之后，不能据此认定两次事故同源。地图几何不变且上游没有提供变化的地图名时，目前仍按同图刷新处理。磁盘测试证明零速在阻塞写入之前发出，写入仍可能延迟终态和后续任务。
+
+### ThreadSanitizer 未通过
+
+在独立的 Melodic 构建目录中给节点和核心库均加 `-fsanitize=thread -O1 -g1 -fno-omit-frame-pointer`，可执行文件链接加 `-fsanitize=thread -no-pie`。环境为 GCC 7，已安装的 ROS 动态库未重新插桩。WSL 上首次遇到 `unexpected memory mapping`，本次仅对隔离测试进程使用 `setarch x86_64 -R`。加载该构建的环境后，在上文示例变量下运行。
+
+```bash
+TSAN_OPTIONS=history_size=5:halt_on_error=0:second_deadlock_stack=1 \
+  NAV_TEST_CONFIG="$cfg" NAV_TEST_CLOCK=1 NAV_TEST_ROUNDS=60 NAV_TEST_TIMEOUT=230 \
+  setarch x86_64 -R bash "$test_nav" 12464
+```
+
+`run.BvztqgzH` 第 51 轮收到覆盖目标后约 1.5 s 输出 262 点路线，随后返回感知超时 `-6`。日志中 ROS 时间依次为 1045.234、1046.739、1046.745 s。驱动未等到运动，检测器退出码 66，共报告 54 条数据竞争与 54 条潜在锁顺序反转。已有堆栈涉及 ROS 消息序列化、引用计数、定时器和 log4cxx。仅凭这些帧无法判定归属，不能排除导航自身的问题。
+
+下一步按访问栈和锁环分组，在同样插桩的 ROS 依赖环境中复核。分别记录传感器消息时间、到达回调时间、获得状态锁时间、覆盖任务快照复制及 `coveragePlanTick` 逐段碰撞复核耗时，定位超时源。继续保留超时硬停和检测器退出码。
