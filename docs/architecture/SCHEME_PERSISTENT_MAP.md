@@ -23,9 +23,9 @@
 把世界概率化为**两阶段持久度（ephemerality）**，代替"静态/动态"二元分类：
 
 ```
-w (0~255) = 体素的持久度证据
-  高 w (≥128)  → 已确认的静态结构，可当匹配目标/锚
-  低 w (>0)    → 新出现、未确认的结构（观察中）
+w (公开刻度 0~1，内部按 255 格整数运算；下文括号里的 128、64 是旧的 255 格刻度) = 体素的持久度证据
+  高 w (≥128/255) → 已确认的静态结构，可当匹配目标/锚
+  低 w (>0)       → 新出现、未确认的结构（观察中）
   w = 0 / 不存在 → 无证据（自由空间或从未见过）
 
 局部瞬态 (ELite ε_l)：单次会话内看它是动的（行驶的车）
@@ -37,7 +37,7 @@ w (0~255) = 体素的持久度证据
 
 ```
 map.pcd            原始底图备份（稠密，如 6cm）。只读，永不修改（回滚随时可行）。
-map.overlay.pcd    工作图 = 底图(降采样 0.3) + overlay，**每个点 intensity = w**。
+map.overlay.pcd    工作图 = 底图(降采样 0.3) + overlay，**每个点带独立的 w 字段（intensity 是反射率）**。
                    **匹配目标的数据源**；w==0 的点不写盘（跨会话删除生效）。
     每 1h 且几何/权重有变化 → 后台全量落盘（无变化不写盘）。只有这一张工作图，
     没有增量日志文件；旧版 `map.overlay.map` / `map.pcd.overlay.pcd` 启动时自动清理。
@@ -128,9 +128,9 @@ w = 128 即 ELite 的 ε 初值 0.5（对数几率 0）。
   墙前鬼影（w=128）要 16 个视角、沿射线走 32 m 才判死（单测 `GhostRemovalCadenceUnderProductionViewSpacing`），
   新结构确认到 `match_w_min` 同样要 16 个视角。位姿一直不越过阈值（原地打转、< 2 m 的往返）
   = 没有新视角：既不确认也不衰减。
-- 提交的新结构只记账，`w` 首次 ≥ `match_w_min`(128) 才进匹配目标（provider / store）；载图时
+- 提交的新结构只记账，`w` 首次 ≥ `match_w_min`(128/255) 才进匹配目标（provider / store）；载图时
   同一个门（`mapPointMatchable`）：带 `kNovel` 标记的提交点按 `match_w_min` 卡，底图点只按历史口径
-  （w ≥ 64）。背景：提交即进目标会让下一帧扫描对上自己刚写的点，写图门被自己抬高（实机"墙自证"）。
+  （w ≥ 64/255）。背景：提交即进目标会让下一帧扫描对上自己刚写的点，写图门被自己抬高（实机"墙自证"）。
 
 **已知边界**：地图点距今天表面 < `inlier_dist` 的"鬼影"（例如贴墙 0.2 m 内被搬走的货）会一直
 拿到占据证据，不会删 —— 它对匹配无害（在真实表面的内点带里）。墙面挪动 0.3~0.5 m 时旧点会
@@ -166,9 +166,9 @@ w = 128 即 ELite 的 ε 初值 0.5（对数几率 0）。
 | ELite | 我们的对应 | 状态 |
 |---|---|---|
 | 局部 ephemeral ε_l（会话内） | 子图（覆盖式，无 w） | ✅ 已有 |
-| 持久底图 + 全局 ephemeral ε_g（跨会话） | **单一工作图**：0.3 底图与 overlay 同一账本，点+`intensity=w` | ✅ 2026-11-25 落地 |
-| 底图小错由证据修正（地图不是冻结的） | 底图体素 w=128 → 射线穿过递减到 0 → 目标剔除 + 不落盘 | ✅ 2026-11-25 落地 |
-| 式 5 距离衰减 hit/miss | `evidenceStep()`：Δ(x) 随距离指数衰减，σ_hit / σ_free（§3.1）；`persistency_hit_gain` = 满强度一票 | ✅ 2026-11-27 移植 |
+| 持久底图 + 全局 ephemeral ε_g（跨会话） | **单一工作图**：0.3 底图与 overlay 同一账本，点 + 独立的 w 字段 | ✅ 2026-11-25 落地 |
+| 底图小错由证据修正（地图不是冻结的） | 底图体素 w=128/255 → 射线穿过递减到 0 → 目标剔除 + 不落盘 | ✅ 2026-11-25 落地 |
+| 式 5 距离衰减 hit/miss | `map_evidence::stepTicks()`：Δ(x) 随距离指数衰减，σ_hit / σ_free（§3.1）；`persistency_hit_gain` = 满强度一票 | ✅ 2026-11-27 移植 |
 | 跨会话最近邻关联（0.4 m 内有点 → 共存） | 占据优先：同一计票单位内有端点落在 `inlier_dist` 内 → 不叠加自由证据（§3.1） | ✅ 2026-11-27 |
 | 式 8 目标度 γ | `min_cluster` 二值 | ⏳ 后续移植（P2/T6） |
 | 式 4 ε_g 加权 GICP | `target_w_min` 过滤（离散化） | ⏳ 后续移植（P4） |
@@ -185,7 +185,7 @@ w = 128 即 ELite 的 ε 初值 0.5（对数几率 0）。
 
 ### 已落地（代码侧，待装机）
 - 车底贴地：初值/输出按 `T(base_footprint←lidar)` 互逆换算（z=0=车底）
-- 工作图 `map.overlay.pcd`（0.3 底图+overlay，点+intensity=w，单文件）：首次载入生成/1h 全量落盘/无变化不写；旧版残留启动时自动清理
+- 工作图 `map.overlay.pcd`（0.3 底图+overlay，点 + 独立的 w 字段，单文件）：首次载入生成/1h 全量落盘/无变化不写；旧版残留启动时自动清理
 - `dynamic_filter: false`：评分诚实
 - overlay 计票/雕刻机制（rayCarve/observeHits/collectNovel/decay）
 - T4 写图门控：必须锚在底图（非桥接 + `cov_base` 达标），去掉对"含子图目标"自证
@@ -225,12 +225,13 @@ w = 128 即 ELite 的 ε 初值 0.5（对数几率 0）。
 
 ```
 map.pcd            原始稠密底图（如 6cm）。只读备份，永不修改，运行时不加载。
-map.overlay.pcd    工作图 = 底图(0.3) + overlay，每个点 intensity = w。
+map.overlay.pcd    工作图 = 底图(0.3) + overlay，每个点带独立的 w 字段（2026-11-30 起；
+                   更早的版本把 w 放在 intensity 里，仍能读）。
                    运行时的唯一数据源。1h 全量落盘一次，无变化不写。
 ```
 
 1. **首次载入即生成工作图**：`map.pcd` 降采样到 0.3，每个体素赋初值
-   `base_voxel_w`（128），写入 `intensity` → 落成 `map.overlay.pcd`；
+   `base_voxel_w`（128/255），写入独立的 `w` 字段 → 落成 `map.overlay.pcd`；
    本次会话也改用这张 0.3 图（和下次加载完全一致）。
 2. **之后只加载工作图**：0.3 体素 + w 一体，不再加载稠密原图。
    （匹配本来也是 0.3：`local_map.voxel_resolution` / matcher 都是 0.3，
@@ -238,9 +239,11 @@ map.overlay.pcd    工作图 = 底图(0.3) + overlay，每个点 intensity = w�
 3. **不做增量日志**：删除 20s autosave、析构落盘、`map.pcd.overlay.pcd` 增量文件、
    `autosave_frames` 配置。代价：崩溃最多丢 1 小时学习量（几何不丢，
    `map.pcd` 永远在）。
-4. **w 的持久化就是 PCD 的 intensity**：不需要额外 sidecar；`w==0` 的点落盘时
-   直接不写 → 跨会话"删除"自动生效。注意 `map.pcd` 的 intensity 是反射率，
-   只有工作图的 intensity 才当 w 解释（由加载路径决定）。
+4. **w 的持久化在工作图 PCD 自己的字段里**（2026-11-30 起：float `w` + `flags`；2026-12-26 起
+   U2 再加 float `v` 与 `wm_version`）：不需要额外 sidecar；`w==0` 的点读入时剔除、落盘时
+   直接不写 → 跨会话"删除"自动生效。intensity 始终是反射率（最老的一代 L0 例外：由加载路径
+   识别后把 intensity 当旧的 w 读入并归零）。三代格式的识别与升级步骤见
+   `docs/dev/slam-working-map-wv-upgrade.md`。
 5. **底图网格与 overlay 同源**：落盘/首次生成都先降到 0.3，账本 ≈ 1:1 对应底图点，
    不复制第二份几何。
 6. **原图更新的处理**：工作图 mtime 早于 `map.pcd`（同名地图被重新导入）→
@@ -269,7 +272,8 @@ map.overlay.pcd    工作图 = 底图(0.3) + overlay，每个点 intensity = w�
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `maintainer.persistency_unit` | session | w 计票单位（frame/view/session/day） |
-| `maintainer.persistency_hit_gain` | 8 | 满强度一票（观测正好落在地图点上）的 w 增量；随距离衰减到 0（§3.1） |
+| `maintainer.weight_scale` | unit | 下面这些 w 键的单位（2026-12-26）：unit = 0~1；legacy255（或不写）= 旧的 0~255，读入时除以 255。现场覆盖文件按它自己那一层的单位换算后再叠加 |
+| `maintainer.persistency_hit_gain` | 8/255 ≈ 0.0314（旧刻度 8） | 满强度一票（观测正好落在地图点上）的 w 增量；随距离衰减到 0（§3.1） |
 | `maintainer.persistency_sigma_hit` | 0.25 | 占据证据的距离尺度；1.2σ = 0.3 = `matcher.inlier_dist`（≤0 = 自动 voxel·5/6） |
 | `maintainer.persistency_sigma_free` | 0.05 | 自由证据的距离尺度 = voxel/6（≤0 = 自动）；只有贴着地图点 6 cm 内经过的射线才算 |
 | `maintainer.carve_stride` | 5 | 自由证据射线的抽样步长（按点序，相位逐帧轮转）；20 → 5（2026-11-27） |
@@ -278,8 +282,8 @@ map.overlay.pcd    工作图 = 底图(0.3) + overlay，每个点 intensity = w�
 | `maintainer.persist_hits` | 3 | novel 升格票数 |
 | `maintainer.novel_min_cluster` | - | 最小簇 |
 | `maintainer.delta_min` | 0.5 | 离底图多远算"新"。注意它 > `inlier_dist`(0.3)：墙面挪 0.3~0.5 m 时旧点衰减而新位置补不上（§3.1 已知边界） |
-| `maintainer.base_voxel_w` | 128 | 底图点（体素）的 w 初值；归零才会从目标剔除 |
-| `maintainer.target_w_min` | 16 | 匹配目标里 overlay 点最低 w（固定物参与，动态/未确认忽略） |
-| `w_anchor`（建议新增） | 128 | 可当锚的最低 w |
+| `maintainer.base_voxel_w` | 128/255 ≈ 0.502（旧刻度 128） | 底图点（体素）的 w 初值；归零才会从目标剔除 |
+| `maintainer.target_w_min` | 16/255 ≈ 0.0627（旧刻度 16） | 匹配目标里 overlay 点最低 w（固定物参与，动态/未确认忽略） |
+| `w_anchor`（建议新增） | 128/255 | 可当锚的最低 w |
 | `w_match_min`（建议新增） | 0 | 参与匹配的最低 w（0=不过滤） |
 | `static_support_min`（建议新增） | 0.25 | 锚更新门限（LOCALIZATION_ANCHOR §4） |
