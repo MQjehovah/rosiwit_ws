@@ -106,10 +106,20 @@ public:
     virtual CloudType::Ptr snapshotOverlay() { return nullptr; }
 
     /// 同 snapshotOverlay, 但 w 走**旁路数组**而不是 intensity (intensity 只留反射率)。
-    /// 落盘时用它把 overlay 点按 (点, w) 一起并进工作图。
+    /// 调试与诊断用。保存不走它: 见 snapshotOverlayMeta。
     virtual void snapshotOverlayWeighted(CloudType::Ptr& out, std::vector<float>& w) {
         out.reset();
         w.clear();
+    }
+
+    /// 保存用的交接 (2026-12-26, 任务书 3.2): 叠加层点 + 与之间下标对齐的**完整** meta (w、flags、v),
+    /// 在同一次账本快照里取出。保存路径只认它, 不再只拿 w 再重建标志 (那样会丢掉 V 与状态)。
+    /// 默认实现退化为只有 w。
+    virtual void snapshotOverlayMeta(CloudType::Ptr& out, std::vector<VoxelMeta>& meta) {
+        std::vector<float> w;
+        snapshotOverlayWeighted(out, w);
+        meta.assign(w.size(), VoxelMeta{});
+        for (std::size_t i = 0; i < w.size(); ++i) meta[i].w = w[i];
     }
 
     /// 工作图点集版本号: 任何点**写入工作图** (提交, 含未确认的) / 删除 / 载入时自增。

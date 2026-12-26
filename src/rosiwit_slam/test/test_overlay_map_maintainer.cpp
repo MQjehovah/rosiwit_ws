@@ -1750,3 +1750,39 @@ TEST(OverlayDebugScale, WeightedXICarriesLegacyScale)
     ASSERT_EQ(xi.size(), 1u);
     EXPECT_FLOAT_EQ(xi.points[0].intensity, 136.0f);
 }
+
+// 保存交接用 (任务书 3.2): 叠加层快照直接带完整的 meta (w、flags、v), 保存路径不再只拿 w 再重建标志。
+// 规则与此前保存合并处写死的一致: flags = kNovel, w >= kStaticMarkW 再加 kStatic; v 取未知 (账本到 P3 才有 V)。
+TEST(OverlaySnapshot, MetaCarriesWeightAndFlags)
+{
+    for (const int gain : {136, 8}) {
+        OverlayMapMaintainer m;
+        m.configure(promoteCfg(gain));          // 提交即领首票: w = gain 格
+        m.setBaseMap("", mkModel(mkFloorBase()));
+        m.onLocalized(mkPose(0.0), mkBoxEndpointsBody(0.0), confidentMatch(), true);
+        ASSERT_EQ(m.overlaySize(), 27u) << "gain=" << gain;
+
+        CloudType::Ptr pts;
+        std::vector<VoxelMeta> meta;
+        m.snapshotOverlayMeta(pts, meta);
+        ASSERT_TRUE(pts) << "gain=" << gain;
+        ASSERT_EQ(pts->size(), 27u) << "gain=" << gain;
+        ASSERT_EQ(meta.size(), pts->size()) << "gain=" << gain;
+        const std::uint8_t want = static_cast<std::uint8_t>(
+            VoxelMeta::kNovel | (gain >= 128 ? VoxelMeta::kStatic : 0));
+        for (size_t i = 0; i < meta.size(); ++i) {
+            EXPECT_FLOAT_EQ(meta[i].w, static_cast<float>(gain) * kT) << "gain=" << gain;
+            EXPECT_EQ(meta[i].flags, want) << "gain=" << gain;
+            EXPECT_FLOAT_EQ(meta[i].v, 0.5f) << "gain=" << gain;
+        }
+        // 与只给 w 的快照逐点一致 (同一个遍历顺序)
+        CloudType::Ptr wpts;
+        std::vector<float> ws;
+        m.snapshotOverlayWeighted(wpts, ws);
+        ASSERT_EQ(ws.size(), meta.size()) << "gain=" << gain;
+        for (size_t i = 0; i < ws.size(); ++i) {
+            EXPECT_FLOAT_EQ(ws[i], meta[i].w) << "gain=" << gain;
+            EXPECT_FLOAT_EQ(wpts->points[i].x, pts->points[i].x) << "gain=" << gain;
+        }
+    }
+}

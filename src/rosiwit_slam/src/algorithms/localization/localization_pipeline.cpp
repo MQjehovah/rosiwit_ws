@@ -1512,7 +1512,7 @@ void LocalizationPipeline::mapSaveWorker() {
                 }
                 stage = "annotate";
                 CloudType::Ptr ov;
-                std::vector<float> ov_w;
+                std::vector<VoxelMeta> ov_meta;
                 bool handover = false;
                 {
                     std::unique_lock<std::mutex> lk(m_save_mu);
@@ -1528,9 +1528,9 @@ void LocalizationPipeline::mapSaveWorker() {
                         base_snap = m_save_snap;
                         m_save_snap.reset();
                         ov = m_save_overlay;
-                        ov_w = std::move(m_save_overlay_w);
+                        ov_meta = std::move(m_save_overlay_meta);
                         m_save_overlay.reset();
-                        m_save_overlay_w.clear();
+                        m_save_overlay_meta.clear();
                     }
                 }
                 if (!handover) throw std::runtime_error("aborted");
@@ -1542,13 +1542,11 @@ void LocalizationPipeline::mapSaveWorker() {
                 if (ov && !ov->empty()) {
                     base_snap->suppressNear(*ov, vox);   // 叠加处由 overlay 点取代底图点
                     base_snap->reserve(base_snap->size() + ov->size());
-                    for (size_t i = 0; i < ov->size(); ++i) {
-                        VoxelMeta m;
-                        m.w = (i < ov_w.size()) ? ov_w[i] : 0.0f;
-                        if (!(m.w > 0.0f)) continue;
-                        // suppressNear 会删掉快照中原有的同一点，补回时必须保留提交点身份。
-                        m.flags = VoxelMeta::kNovel;
-                        if (m.w >= map_evidence::kStaticMarkW) m.flags |= VoxelMeta::kStatic;
+                    for (size_t i = 0; i < ov->size() && i < ov_meta.size(); ++i) {
+                        // 完整 meta 由维护器在同一次账本快照里给出 (kNovel 身份、kStatic、v 都在里面),
+                        // 这里不再从 w 重建标志 —— 那样会丢掉 V 与状态 (任务书 3.2)。
+                        const VoxelMeta& m = ov_meta[i];
+                        if (!(m.w > 0.0f)) continue;      // 已衰减 / 判死的不写
                         base_snap->push(ov->points[i], m);
                     }
                 }
@@ -1641,7 +1639,7 @@ void LocalizationPipeline::mapSaveWorker() {
             std::lock_guard<std::mutex> g(m_save_mu);
             m_save_snap.reset();
             m_save_overlay.reset();
-            m_save_overlay_w.clear();
+            m_save_overlay_meta.clear();
             m_save_next = 0;
             // 只确认成功写出的请求版本。构建期间发生的更新留到下一轮。
             if (!m_save_abort) {
@@ -1691,7 +1689,7 @@ void LocalizationPipeline::advanceSaveAnnotation() {
     const double used_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     const bool finished = (next >= n);
     CloudType::Ptr ov;
-    std::vector<float> ov_w;
+    std::vector<VoxelMeta> ov_meta;
     double extra_ms = 0.0;
     if (finished) {
         {
@@ -1704,7 +1702,7 @@ void LocalizationPipeline::advanceSaveAnnotation() {
         }
         // 账本相关的收尾同样只在本线程做: 回收已删除体素的点 + overlay 快照 (overlay 分块小)
         m_maintainer->reclaim();
-        m_maintainer->snapshotOverlayWeighted(ov, ov_w);
+        m_maintainer->snapshotOverlayMeta(ov, ov_meta);
         extra_ms = std::chrono::duration<double, std::milli>(clk::now() - t1).count();
     }
     std::lock_guard<std::mutex> lk(m_save_mu);
@@ -1713,7 +1711,7 @@ void LocalizationPipeline::advanceSaveAnnotation() {
     m_save_slice_ms += used_ms + extra_ms;
     if (finished && m_save_stage == SaveStage::Annotate && !m_save_abort) {   // 没被换图 / 析构作废
         m_save_overlay = ov;
-        m_save_overlay_w = std::move(ov_w);
+        m_save_overlay_meta = std::move(ov_meta);
         m_save_stage = SaveStage::Write;                     // 交接: 快照归落盘线程
         m_save_annotating.store(false);
         m_save_cv.notify_all();

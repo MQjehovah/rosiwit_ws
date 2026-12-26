@@ -714,8 +714,7 @@ struct LocalizationTestAccess {
     static void verifyWorkingMapFileProtectionUnitsRoundTrip() {
         const std::string root = wmMkRoot();
         ASSERT_FALSE(root.empty());
-        const float w128 = 128.0f * kT;
-        std::vector<legacy_wm_fixture::Pt> pts(3);
+        const float w128 = 128.0f * kT;        std::vector<legacy_wm_fixture::Pt> pts(3);
         for (int i = 0; i < 3; ++i) {
             pts[i].x = 1.0f + static_cast<float>(i);
             pts[i].w = 128.0f;               // (a) L1: 旧刻度的 128
@@ -747,6 +746,65 @@ struct LocalizationTestAccess {
             ASSERT_EQ(loc->m_model->size(), w_a.size());
             for (size_t i = 0; i < w_a.size(); ++i) EXPECT_FLOAT_EQ(loc->m_model->meta[i].w, w_a[i]);
         }
+    }
+
+    // 保存交接带完整元数据 (任务书 3.2): 提交并升格的新结构, 保存后读回标志完整 (kNovel 与 kStatic 都在)。
+    // 守护用例: 保存合并处此前只拿 w 再重建标志, 结果相同; 改为交接完整 meta 之后必须仍然相同。
+    static void verifyWorkingMapSaveKeepsOverlayFlags() {
+        char root[] = "/tmp/rosiwit_wmflags_XXXXXX";
+        ASSERT_NE(::mkdtemp(root), nullptr);
+        const std::string folder = std::string(root) + "/floor1";
+        ASSERT_EQ(::mkdir(folder.c_str(), 0700), 0);
+        const std::string config = std::string(root) + "/test.yaml";
+        wmWriteConfig(config, "");
+        auto loc = wmPipe(config);
+        ASSERT_TRUE(loc);
+        auto& cfg = loc->m_maintainer_cfg;
+        cfg.voxel = 0.3;
+        cfg.persistency_unit = 0;
+        cfg.persistency_hit_gain = 8 * kT;
+        cfg.persist_hits = 1;
+        cfg.novel_min_cluster = 1;
+        cfg.delta_min = 0.0;
+        cfg.base_voxel_w = 128 * kT;
+        cfg.match_w_min = 128 * kT;
+        loc->m_maintainer->configure(cfg);
+
+        MapData data;                              // 底图点不在观测射线上 (射线沿 y = 0), 否则会被自由票扣死
+        data.meta.map_id = folder + "/map";
+        KeyFrame k;
+        k.cloud.reset(new CloudType);
+        PointType base{};
+        base.x = 1.1f;
+        base.y = 2.0f;
+        k.cloud->push_back(base);
+        data.keyframes.push_back(k);
+        ASSERT_TRUE(loc->setMapData(data));
+        CloudType::Ptr observation(new CloudType);
+        PointType p{};
+        p.x = 4.1f;                              // 离底图点足够远: 新结构
+        observation->push_back(p);
+        PoseStamped pose;
+        pose.time = 3;
+        MapUpdateWorker::Job job{MapUpdateWorker::Kind::Merge, pose, observation, {}};
+        job.gen = loc->m_map_gen.load();
+        for (int i = 0; i < 20; ++i) loc->onMapUpdateJob(job);   // 每个任务一票 +8 (入账的那票算第一个): 160 格 >= 128, 已升格
+
+        ASSERT_TRUE(wmDriveSave(*loc));
+        ASSERT_EQ(loc->m_save_ok_n.load(), 1u);
+        MapModel saved;
+        WorkingMapLoadResult info;
+        ASSERT_TRUE(saved.load(workingMapPath(folder + "/map"), &info));
+        ASSERT_EQ(saved.size(), 2u);
+        int novel = 0;
+        for (size_t i = 0; i < saved.size(); ++i) {
+            if (saved.points->points[i].x < 4) continue;
+            ++novel;
+            EXPECT_EQ(saved.meta[i].flags, static_cast<std::uint8_t>(VoxelMeta::kNovel | VoxelMeta::kStatic));
+            EXPECT_FLOAT_EQ(saved.meta[i].w, 160.0f * kT);
+            EXPECT_FLOAT_EQ(saved.meta[i].v, 0.5f);
+        }
+        EXPECT_EQ(novel, 1);
     }
 };
 } // namespace rosiwit_slam
@@ -781,6 +839,9 @@ TEST(LocalizationPipeline, WorkingMapFileProtectionLegacyLoadIsRewrittenAsU2) {
 }
 TEST(LocalizationPipeline, WorkingMapFileProtectionLegacyFileWithUnitConfigMatchesUnitFileWithLegacyConfig) {
     LocalizationTestAccess::verifyWorkingMapFileProtectionUnitsRoundTrip();
+}
+TEST(LocalizationPipeline, WorkingMapSaveKeepsOverlayFlags) {
+    LocalizationTestAccess::verifyWorkingMapSaveKeepsOverlayFlags();
 }
 
 int main(int argc, char** argv) {
