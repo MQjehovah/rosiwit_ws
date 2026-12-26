@@ -256,7 +256,7 @@ private:
     double m_save_req_vox = 0.3;
     MapModelPtr m_save_snap;          // 底图快照: Annotate 阶段归地图更新线程, Write 阶段归落盘线程
     size_t m_save_next = 0;           // 下一个待标注点
-    std::vector<float> m_save_overlay_w;   // overlay 旁路 w (与 m_save_overlay 对齐)
+    std::vector<VoxelMeta> m_save_overlay_meta;   // overlay 的完整 meta (与 m_save_overlay 对齐): 保存交接用
     CloudType::Ptr m_save_overlay;    // 标注完成时拍的 overlay 快照 (地图更新线程拍, 交接给落盘线程)
     int m_save_slice_frames = 0;      // 诊断: 标注用了多少片
     double m_save_slice_ms = 0.0;     // 诊断: 分片累计耗时

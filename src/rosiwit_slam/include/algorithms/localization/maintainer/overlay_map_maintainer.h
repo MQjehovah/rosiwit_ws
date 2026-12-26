@@ -115,6 +115,8 @@ public:
     bool buildWeightedXI(pcl::PointCloud<pcl::PointXYZI>& out, float leaf) const override;
     /// overlay 快照 + 旁路 w (intensity 不再兼职 w)
     void snapshotOverlayWeighted(CloudType::Ptr& out, std::vector<float>& w) override;
+    /// 保存用: 叠加层点 + 完整 meta (同下标对齐, 同一次账本快照)。snapshotOverlayWeighted 由它导出。
+    void snapshotOverlayMeta(CloudType::Ptr& out, std::vector<VoxelMeta>& meta) override;
     CloudType::Ptr filterDeadBase(const CloudType::Ptr& cloud) const override {
         // 判死体素集的快照 (写时复制): 读方 (目标裁剪 / 覆盖率重裁剪, 可能在定位线程上) 不拿主锁,
         // 不会卡在地图更新线程的一次写入上 (实车实测每次 30~550ms)。
@@ -255,6 +257,9 @@ private:
         const PointType& r = m_base_model->points->points[v.pi];
         return std::fabs(r.x - p.x) < 1e-3f && std::fabs(r.y - p.y) < 1e-3f && std::fabs(r.z - p.z) < 1e-3f;
     }
+    /// 叠加层点的 meta (保存用): w 取账本; flags = kNovel, 过了 kStatic 线再加 kStatic; v 取未知
+    /// (账本到 P3 变化学习才有 V)。调用方持锁。
+    VoxelMeta overlayMetaOf(const PersistencyVoxel& v) const;
     float& wRef(PersistencyVoxel& v) {
         static thread_local float dummy = 0.0f;
         if (!m_base_model || v.pi >= m_base_model->meta.size()) return dummy;

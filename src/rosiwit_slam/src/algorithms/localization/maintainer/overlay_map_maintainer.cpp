@@ -1111,9 +1111,29 @@ CloudType::Ptr OverlayMapMaintainer::snapshotOverlayLocked() {
 
 void OverlayMapMaintainer::snapshotOverlayWeighted(CloudType::Ptr& out,
                                                    std::vector<float>& w) {
+    // 只给 w 的视图由完整 meta 的快照导出: 遍历账本的代码只留一份。
+    std::vector<VoxelMeta> meta;
+    snapshotOverlayMeta(out, meta);
+    w.resize(meta.size());
+    for (size_t i = 0; i < meta.size(); ++i) w[i] = meta[i].w;
+}
+
+// 叠加层点的 meta (保存用)。与此前保存合并处写死的规则相同, 只是从流水线挪到了账本这一侧:
+// 新增结构的 V 和状态以后只需在这里接上。
+VoxelMeta OverlayMapMaintainer::overlayMetaOf(const PersistencyVoxel& v) const {
+    VoxelMeta m;
+    m.w = wOf(v);
+    m.flags = VoxelMeta::kNovel;                     // 本图新提交的结构 (随文件落盘, 载图门按它卡)
+    if (m.w >= map_evidence::kStaticMarkW)
+        m.flags = static_cast<std::uint8_t>(m.flags | VoxelMeta::kStatic);
+    m.v = 0.5f;                                      // 未知: 账本要到 P3 变化学习才有 V
+    return m;
+}
+
+void OverlayMapMaintainer::snapshotOverlayMeta(CloudType::Ptr& out, std::vector<VoxelMeta>& meta) {
     std::lock_guard<std::recursive_mutex> lk(m_mu);
     out.reset(new CloudType());
-    w.clear();
+    meta.clear();
     for (const auto& kv : m_cells) {
         if (!kv.second) continue;
         for (const auto& p : kv.second->points) {
@@ -1124,7 +1144,7 @@ void OverlayMapMaintainer::snapshotOverlayWeighted(CloudType::Ptr& out,
             if (it == m_persistency.end() || it->second.from_base) continue;
             if (!sameRepresentative(it->second, p)) continue;  // 同体素旧死点   // 已衰减/被雕刻
             out->push_back(p);          // intensity 保持点自己的值 (扫描端点 = 0)
-            w.push_back(wOf(it->second));
+            meta.push_back(overlayMetaOf(it->second));
         }
     }
 }
