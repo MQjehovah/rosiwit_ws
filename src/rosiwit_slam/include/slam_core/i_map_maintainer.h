@@ -137,6 +137,8 @@ public:
 
     /// 返回全部 overlay 点云(世界系), 供刷新全局重定位器 (lifelong)
     virtual CloudType::Ptr snapshotOverlay() { return nullptr; }
+    /// 重定位器的环境点云 (2026-12-27): 叠加层里活着、且没有退出匹配资格的点。默认等同 snapshotOverlay。
+    virtual CloudType::Ptr snapshotRelocEnvironment() { return snapshotOverlay(); }
 
     /// 同 snapshotOverlay, 但 w 走**旁路数组**而不是 intensity (intensity 只留反射率)。
     /// 调试与诊断用。保存不走它: 见 snapshotOverlayMeta。

@@ -24,8 +24,9 @@ namespace rosiwit_slam {
 /// 非破坏性叠加地图维护:
 ///   - 原图冻结, 不改写;
 ///   - 新结构 (离活着的表面 > delta_min、按独立视角重复确认) 提交进工作图 + w 账本;
-///   - 提交点达到匹配资格才升格: 经 commit sink 进局部地图提供器 / store,
-///     参与配准 (2026-12-02 之前提交即进目标, 下一帧扫描对上自己刚写的点 -> 自证);
+///   - 提交点达到匹配资格才升格: 资格通知在提交之后发布, 流水线在帧边界把它加进局部地图提供器,
+    ///     store 的增量由 Lifelong 任务取走 (2026-12-27; 之前是持有模型锁时调用的 commit sink, 只有升格);
+    ///     跌破门限 / 被隔离 / 判死则降格, 同一条通知的反向 —— 在线与重启后的资格一致 (W08);
 ///   - getOverlay() (调试/导出/重定位库刷新) 返回位姿附近的 overlay, 不再是配准目标来源。
 ///
 /// 证据链 (2026-12-27, 任务书 4.2、4.3; P2):
@@ -126,7 +127,14 @@ public:
     //   filterDeadBase (判死体素集的写时复制快照), cachedPersistencyCoverage (每次写入后算好的缓存)。
     CloudType::Ptr snapshotOverlay() override {
         std::lock_guard<std::recursive_mutex> lk(m_mu);
-        return snapshotOverlayLocked();
+        return snapshotOverlayLocked(false);
+    }
+    /// 重定位器的环境点云 (2026-12-27, 任务书第 6 节: 尚未更新的重定位库不得继续作为独立证据): 叠加层里
+    /// 活着、且没有退出匹配资格的点。判死的已不在账本; 升过又退出的 (跌破门限 / 被隔离) 不交;
+    /// 从未达到匹配资格的新结构照旧交 (P2 的行为: 让重定位器尽快看到新货)。
+    CloudType::Ptr snapshotRelocEnvironment() override {
+        std::lock_guard<std::recursive_mutex> lk(m_mu);
+        return snapshotOverlayLocked(true);
     }
     void popOverlayDelta(CloudType::Ptr& out) override {
         std::lock_guard<std::recursive_mutex> lk(m_mu);
@@ -267,7 +275,7 @@ public:
     /// 内存归因 (诊断): 账本/索引的条目数与估算占用 (JSON 片段, 不带外层花括号)
     std::string memStatsJson() const override;
     // ---- 加锁实现 (由上面的公开入口统一加锁) ----
-    CloudType::Ptr snapshotOverlayLocked();
+    CloudType::Ptr snapshotOverlayLocked(bool skip_demoted = false);
     void popOverlayDeltaLocked(CloudType::Ptr& out);
     CloudType::Ptr filterDeadBaseLocked(const CloudType::Ptr& cloud) const;
     void mergeChunkLocked(const PoseStamped& pose, const CloudType::Ptr& world);
@@ -360,8 +368,10 @@ private:
         uint32_t counted_unit = 0;   // 最近一次计入任何证据的单位 (独立视角判据用)
         uint16_t hit_applied = 0;    // hit_unit 内已经应用的最强命中 (格)
         bool     from_base = false;  // 该体素来自底图 (点不在 m_cells, 死亡时进 m_dead_base)
-        // 该体素的点是否已经在匹配目标里 (provider 的关键帧点云 / store)。单向: 之后衰减不撤回。
+        // 该体素的点现在是否具备匹配资格 (provider 的关键帧点云 / store 里有没有它)。双向: 升格与降格
+        // 都经 refreshEligibilityLocked 翻转并发通知 (2026-12-27; 以前单向, 衰减不撤回)。
         bool     promoted = false;
+        bool     was_promoted = false;  // 曾经具备匹配资格: 退出后不再交给重定位器 (从未升格的新结构照旧交)
         bool     has_cnt = false;
         bool     rot_used = false;   // 当前光心位置上的那一次原地旋转确认已经用掉
         // 证据强度随"观测到本地图点的距离"衰减 -> 每个体素记住自己的代表点 (体素内偏移, 毫米)。

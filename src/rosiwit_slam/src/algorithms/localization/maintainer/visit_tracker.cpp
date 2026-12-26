@@ -55,9 +55,10 @@ void VisitTracker::update(double x, double y, double stamp) {
                 odom_ += step;
             }
         } else if (dt == 0.0) {
-            odom_ += step;                 // 同一时刻的另一个观测（例如结算补交）
+            odom_ += step;                 // 同一时刻的另一个观测
+        } else {
+            return;                        // 比上一个旧的观测 (迟到的补交): 不计里程, 也不动"上一个位置"
         }
-        // dt < 0：比上一个旧的观测（迟到的补交），不计里程，也不当作中断。
     }
     last_x_ = x;
     last_y_ = y;

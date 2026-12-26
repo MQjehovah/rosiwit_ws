@@ -216,6 +216,42 @@ TEST(WorkingMapVisits, EvidenceOutOfRangeIsIgnored) {
     EXPECT_EQ(vt.surfaces(far), 0u);
 }
 
+// 提出关闭之后调用方没有关 (水位没到): 下一帧 update 会再提出来, 不丢; 关了之后就不再提。
+TEST(WorkingMapVisits, ClosingIsReofferedUntilClosed) {
+    VisitTracker vt;
+    vt.configure(15.0, 2.0);
+    vt.restart(2.5, 2.5);
+    Robot r{vt};
+    r.at(2.5, 2.5);
+    r.drive(2.5, 2.5, 24.8, 2.5);          // 离开已证
+    EXPECT_TRUE(closingHas(vt, kB0));      // 取走了, 但没人 close
+    r.at(24.9, 2.5);
+    EXPECT_TRUE(vt.isOpen(kB0));
+    EXPECT_TRUE(closingHas(vt, kB0)) << "下一帧再提出来";
+    const ClosedBlock cb = vt.close(kB0);  // 水位到了: 关
+    EXPECT_TRUE(cb.conclusions.empty());
+    EXPECT_FALSE(vt.isOpen(kB0));
+    r.at(25.0, 2.5);
+    EXPECT_FALSE(closingHas(vt, kB0)) << "关了就不再提";
+}
+
+// 迟到的观测 (比上一个旧) 不动"上一个位置": 否则下一个正常观测的里程会从旧关键帧的位置算起, 一次虚增,
+// 已经离开的块会提前满足"再行驶 2 m"而关闭。
+TEST(WorkingMapVisits, LateObservationDoesNotMoveTheReference) {
+    VisitTracker vt;
+    vt.configure(1.0, 2.0);                  // 离开: 到块边界 > 3 m, 再走 2 m
+    vt.restart(2.5, 2.5);
+    Robot r{vt};
+    r.at(2.5, 2.5);
+    r.drive(2.5, 2.5, 8.1, 2.5, 0.1);        // 到块边界 3.1 m: 开始计里程
+    vt.update(9.0, 2.5, r.t - 0.05);         // 迟到的观测 (在 9.0): 不计里程, 不动参照
+    r.drive(8.1, 2.5, 9.5, 2.5, 0.1);        // 再走 1.4 m: 还没到 2 m
+    EXPECT_FALSE(closingHas(vt, kB0)) << "参照若被挪到 9.0, 第一步就虚增 0.8 m, 这里已经关了";
+    EXPECT_EQ(vt.interrupts(), 0u);
+    r.drive(9.5, 2.5, 10.2, 2.5, 0.1);       // 2.1 m
+    EXPECT_TRUE(closingHas(vt, kB0));
+}
+
 // 相邻两个可信观测之间快得不合理：按跟踪中断处理，打开的访问丢弃。
 TEST(WorkingMapVisits, JumpIsAnInterrupt) {
     VisitTracker vt;

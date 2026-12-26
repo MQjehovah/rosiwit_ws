@@ -2430,7 +2430,8 @@ TEST(OverlayVolatility, ApplyLearnsAcrossVisits)
     m.setBaseMap("", mkModel(mkCloud({{5.0, 0, 0}})));
     VisitDriver d{m};
     const V3D pt(5.0, 0.0, 0.0);
-    d.visit(pt);                                     // 访问 1: 启动时机器人不在块 (1, 0) 旁 -> 有离开证明
+    d.visit(pt);                                     // 访问 1: 启动点 (4.6, 0) 离块 (1, 0) 0.4 m, 在学习半径内 -> 这一次访问没有离开证明;
+                                                     // 未知的表面不论有没有证明都建立参照
     VoxelMeta mm = metaAt(m, 0);
     EXPECT_FLOAT_EQ(mm.v, 0.5f);                     // 首次只建立参照
     EXPECT_EQ(stateOf(mm), OccState::Occupied);
@@ -2629,4 +2630,33 @@ TEST(OverlayVolatility, TrackingInterruptedDiscardsOpenVisits)
     const VoxelMeta mm = metaAt(m, 0);
     EXPECT_FLOAT_EQ(mm.v, 0.5f);
     EXPECT_EQ(stateOf(mm), OccState::Unknown);
+}
+
+// 保存用的叠加层 meta 带上本会话提交点学到的 V 与状态位 (任务书 3.2 第 4 条: 只变 V 也能写回;
+// 以前 overlayMetaOf 把 v 写死 0.5)。
+TEST(OverlaySnapshot, OverlayMetaCarriesVolatilityAndState)
+{
+    MaintainerConfig cfg = VisitDriver::cfg(2);
+    cfg.persist_hits = 1;
+    cfg.novel_min_cluster = 1;
+    cfg.delta_min = 0.0;
+    OverlayMapMaintainer m;
+    m.configure(cfg);
+    m.setBaseEmbeddedWeights(false);
+    m.setBaseMap("", mkModel(mkCloud({{5.0, 0, 0}})));
+    VisitDriver d{m};
+    const V3D novel(5.0, 0.95, 0.0);                // 离底图 0.95 m: 新结构 (0.95 不在体素边界上)
+    d.visit(novel);                                 // 第一次访问: 入账 (第一眼时它还没入账, 那个单位没有证据; 只有 1 个视角在半径内看到它: 没有结论)
+    ASSERT_EQ(m.overlaySize(), 1u);
+    d.visit(novel);                                 // 第二次访问: 两个相距 2 m 的视角 -> 建立参照
+    d.visit(novel);                                 // 第三次访问: 同态 -> V 衰减, 连续占据
+    CloudType::Ptr ov;
+    std::vector<VoxelMeta> meta;
+    m.snapshotOverlayMeta(ov, meta);
+    ASSERT_TRUE(ov && !ov->empty());
+    ASSERT_EQ(meta.size(), ov->size());
+    EXPECT_FLOAT_EQ(meta[0].v, 0.5f * std::exp2(-1.0 / 8.0));
+    EXPECT_EQ(stateOf(meta[0]), OccState::Confirmed);
+    EXPECT_NE(meta[0].flags & VoxelMeta::kNovel, 0);
+    EXPECT_EQ(meta[0].flags & VoxelMeta::kVolatile, 0);
 }

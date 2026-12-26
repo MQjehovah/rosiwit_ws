@@ -158,6 +158,7 @@ void OverlayMapMaintainer::setBaseMap(const std::string& map_path, const MapMode
             pv.promoted = mapPointMatchable(
                 m_base_model->meta[i],
                 m_cfg.match_w_min > 0 ? static_cast<float>(m_cfg.match_w_min) : 0.0f, m_isolate_volatile);
+            pv.was_promoted = pv.promoted;        // 载入时就在目标里的点, 日后退出匹配不再交给重定位器
             m_persistency.emplace(vk, pv);
             occSet(vx, vy, vz);
             ++seeded;
@@ -563,11 +564,13 @@ void OverlayMapMaintainer::markCounted(PersistencyVoxel& v, const Eigen::Vector3
 void OverlayMapMaintainer::applyFreeResults(const view_voting::UnitKey& u, bool timed_out, bool complete) {
     (void)timed_out;   // 超时封存不单独丢弃穿透: 只有证据不完整才丢 (见下)
     m_aggregator.seal(u, [&](const view_voting::UnitResult& r) {
-        if (r.kind == view_voting::UnitResult::Kind::Hit || r.kind == view_voting::UnitResult::Kind::Free)
-            feedVisitsLocked(r);                 // 封存后的结论才给访问跟踪 (同一单位不能同时生效)
+        // 封存后的结论才给访问跟踪 (同一单位不能同时生效)。命中照旧给 (W 对命中也不看完整性);
+        // 穿透只在单位完整时给 —— W 路径拒绝的孤立负票, V 路径同样不能收 (任务书 4.2; 2026-12-27 评审)。
+        if (r.kind == view_voting::UnitResult::Kind::Hit) feedVisitsLocked(r);
         if (r.kind != view_voting::UnitResult::Kind::Free) return;   // 这个单位对这个表面有过可信的同面命中
         // 超时封存 (视角长期不变): 只在证据不完整时丢弃穿透 (持久工作图设计 5.2)
         if (!complete) return;                 // 这个单位有观测被丢弃: 不接受孤立的负票
+        feedVisitsLocked(r);
         const auto sv = m_free_sid_vk.find(r.surface);
         if (sv == m_free_sid_vk.end()) return;
         const int64_t vk = sv->second;
@@ -600,8 +603,15 @@ void OverlayMapMaintainer::sealDueUnits(const obs_ledger::ObservationRef& obs) {
     //     session / day 是兼容模式, 封存之后同一会话剩下的观测都会被当成迟到, 所以它们只被下一个会话 / 第二天取代;
     //   frame 单位一帧一个, 处理完立即关闭。已封存的单位拒绝迟到的证据。
     //   关之前核对证据完整性: 有观测被丢弃 (回执记下的单位, 或序号区间里的) 就不接受孤立的负票。
+    //   没有任何证据的单位 (那一帧看到的都是还没入账的新结构) 不在聚合器里, 但在 m_unit_info 里登记过:
+    //   也要按同样的条件关掉, 否则它的登记永远留着 (P2 时只是漏一点内存; P3 起访问跟踪按它核对水位, 块会关不掉)。
     const uint32_t settled = m_ledger.settledWatermark();
-    const std::vector<view_voting::UnitKey> keys = m_aggregator.openUnitKeys();
+    std::vector<view_voting::UnitKey> keys = m_aggregator.openUnitKeys();
+    {
+        std::unordered_set<view_voting::UnitKey, view_voting::UnitKey::Hash> open(keys.begin(), keys.end());
+        for (const auto& kv : m_unit_info)
+            if (!open.count(kv.first)) keys.push_back(kv.first);
+    }
     pruneIncompleteLocked();
     for (const view_voting::UnitKey& u : keys) {
         auto ui = m_unit_info.find(u);
@@ -839,6 +849,7 @@ void OverlayMapMaintainer::refreshEligibilityLocked(int64_t vk, PersistencyVoxel
     if (!ok && m_cfg.legacy_match_w_min_zero_immediate && m_cfg.match_w_min <= 0) ok = true;
     if (ok == v.promoted) return;
     v.promoted = ok;
+    if (ok) v.was_promoted = true;
     const PointType& r = m_base_model->points->points[v.pi];
     if (!m_pending_erase) m_pending_erase.reset(new CloudType());
     if (!m_pending_store) m_pending_store.reset(new CloudType());
@@ -919,8 +930,11 @@ void OverlayMapMaintainer::commitVisitLocked(const visit_tracker::ClosedBlock& c
         if (it == m_persistency.end() || it->second.sid != c.surface.sid) continue;   // 新表面不背旧账
         PersistencyVoxel& v = it->second;
         change_learning::SurfaceState io = stateOfLocked(v);
+        const change_learning::SurfaceState before = io;
         if (!m_learn.commit(c.surface, c, cb.trusted_entry, io)) continue;
         if (m_learn.mode() != change_learning::Mode::Apply) continue;
+        if (io.v == before.v && io.state == before.state && io.volatile_flag == before.volatile_flag)
+            continue;                       // 只置了冲突标记: meta 没变, 不推进落盘版本
         writeStateLocked(v, io);
         ++m_saverev;                       // 只变 V 也算落盘版本变化
         refreshEligibilityLocked(c.surface.voxel, v);   // 易变位的翻转可能改变匹配资格
@@ -976,9 +990,13 @@ bool OverlayMapMaintainer::keepMatchable(CloudType::Ptr& cloud, std::vector<floa
         if (it != m_persistency.end()) {
             const change_learning::SurfaceState st =
                 m_learn.view(visit_tracker::SurfaceKey{vk, it->second.sid}, stateOfLocked(it->second));
-            const uint8_t flags = static_cast<uint8_t>(map_evidence::encodeState(st.state) |
-                                                       (st.volatile_flag ? VoxelMeta::kVolatile : 0) |
-                                                       (it->second.from_base ? 0 : VoxelMeta::kNovel));
+            // 以模型里的真实标志为底 (kNovel 随文件落盘, 与 from_base 不是一回事), 只覆盖状态位与易变位。
+            uint8_t flags = m_base_model && it->second.pi < m_base_model->meta.size()
+                                ? m_base_model->meta[it->second.pi].flags
+                                : static_cast<uint8_t>(it->second.from_base ? 0 : VoxelMeta::kNovel);
+            flags = static_cast<uint8_t>((flags & ~(VoxelMeta::kOccStateMask | VoxelMeta::kVolatile)) |
+                                         map_evidence::encodeState(st.state) |
+                                         (st.volatile_flag ? VoxelMeta::kVolatile : 0));
             const auto elig = map_evidence::classify(flags, wOf(it->second), st.v, commit_min_w, anchor_min_w,
                                                      m_learn.params(), isolate, st.conflict);
             if (elig == map_evidence::Eligibility::Dead || elig == map_evidence::Eligibility::Unmatchable) continue;
@@ -1025,6 +1043,7 @@ void OverlayMapMaintainer::killVoxelLocked(int64_t vk, PersistencyVoxel& v, bool
     // 按 base_voxel_w 复活 (见 annotateBaseWeightsRange)。
     m_dead_base.insert(vk);
     m_dead_dirty = true;
+    m_excl_dirty = true;      // 判死 ∪ 退出匹配 的快照也要重建 (即使这个点从未升格过)
     if (!from_base) {
         // 精确记录被删的点: 同体素回收前可能已长出新点, 不能按 voxel key 一起删.
         PointType dead;
@@ -1556,7 +1575,7 @@ void OverlayMapMaintainer::mergeChunkLocked(const PoseStamped& pose, const Cloud
     submitObservationLocked(pose, obs, body, raysFromScan(body), nullptr);
 }
 
-CloudType::Ptr OverlayMapMaintainer::snapshotOverlayLocked() {
+CloudType::Ptr OverlayMapMaintainer::snapshotOverlayLocked(bool skip_demoted) {
     CloudType::Ptr out(new CloudType());
     for (const auto& kv : m_cells) {
         if (!kv.second) continue;
@@ -1568,6 +1587,7 @@ CloudType::Ptr OverlayMapMaintainer::snapshotOverlayLocked() {
             auto wit = m_persistency.find(vk);
             if (wit == m_persistency.end() || wit->second.from_base) continue;
             if (!sameRepresentative(wit->second, p)) continue;  // 同体素旧死点   // 已衰减/被雕刻
+            if (skip_demoted && wit->second.was_promoted && !wit->second.promoted) continue;   // 升过又退出: 不交重定位器
             // intensity 保持点自己的值 (反射率)。W 不再经由 intensity 交给在线模块:
             // 这份快照的消费者 (全局重定位器的环境更新) 只投影 xyz。
             out->push_back(p);
