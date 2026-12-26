@@ -9,17 +9,24 @@
 //
 // frame / session / day 三种兼容单位保持原有语义。
 //
-// 只依赖标准库和 Eigen。
+// 按单位聚合（UnitAggregator）也在这个模块里：一个单位内同一表面的最强命中与最强穿透先记下，
+// 单位封存时才合成一个净结果 —— 可信同面命中优先，所以结果不依赖处理顺序（任务书 4.3 第 5 条）。
+//
+// 只依赖标准库、Eigen 和射线分类的输出结构。
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <unordered_map>
 #include <utility>
 
 #include <Eigen/Core>
 #include <Eigen/Geometry>
+
+#include "algorithms/localization/maintainer/ray_surface.h"
 
 namespace rosiwit_slam {
 namespace view_voting {
@@ -101,6 +108,84 @@ private:
     bool has_start_ = false;
     double start_ = 0.0;
 };
+
+// 一个单位封存时，对一个表面的净结果。
+struct UnitResult {
+    UnitKey unit;
+    uint64_t surface = 0;        // 表面代号，由调用方定义
+    int net_ticks = 0;           // > 0 命中，< 0 穿透，0 不改 W
+    enum class Kind : uint8_t { None = 0, Hit, Free } kind = Kind::None;
+    Eigen::Vector3f origin = Eigen::Vector3f::Zero();   // 最强证据那束光的光心
+};
+
+// 按单位聚合：每个 (单位, 表面) 各记最强命中与最强穿透，封存时才合成净结果。
+// 已封存的单位拒绝迟到的证据。由地图更新线程使用；不是线程安全的。
+class UnitAggregator {
+public:
+    void add(const UnitKey& unit, uint64_t surface, const ray_surface::Relation& rel,
+             const Eigen::Vector3f& origin);
+    void noteIncomplete(const UnitKey& unit);            // 这个单位有观测被丢弃或作废
+    // 产出这个单位的每条 UnitResult 并清掉它，之后它拒绝迟到的证据。返回产出的条数。
+    template <class Sink>
+    size_t seal(const UnitKey& unit, Sink sink) {
+        const auto it = units_.find(unit);
+        if (it == units_.end()) {
+            markSealed(unit);
+            return 0;
+        }
+        size_t n = 0;
+        for (const auto& kv : it->second.surfaces) {
+            UnitResult r;
+            r.unit = unit;
+            r.surface = kv.first;
+            r.origin = kv.second.origin;
+            if (kv.second.hit_seen) {
+                r.kind = UnitResult::Kind::Hit;          // 可信同面命中优先，即使量化为 0
+                r.net_ticks = kv.second.hit_ticks;
+            } else if (kv.second.free_ticks > 0 && !it->second.incomplete) {
+                r.kind = UnitResult::Kind::Free;         // 证据不完整的单位不接受孤立的负票
+                r.net_ticks = -kv.second.free_ticks;
+            }
+            sink(r);
+            ++n;
+        }
+        open_surfaces_ -= it->second.surfaces.size();
+        units_.erase(it);
+        markSealed(unit);
+        return n;
+    }
+    // 这个单位，或比它更早的同类单位，已经封存。
+    bool sealed(const UnitKey& unit) const;
+    size_t openUnits() const { return units_.size(); }
+    size_t openSurfaces() const { return open_surfaces_; }
+
+private:
+    struct SurfaceEvidence {
+        bool hit_seen = false;
+        int hit_ticks = 0;
+        int free_ticks = 0;
+        Eigen::Vector3f origin = Eigen::Vector3f::Zero();
+    };
+    struct Unit {
+        std::unordered_map<uint64_t, SurfaceEvidence> surfaces;
+        bool incomplete = false;
+    };
+    void markSealed(const UnitKey& unit);
+
+    std::unordered_map<UnitKey, Unit, UnitKey::Hash> units_;
+    size_t open_surfaces_ = 0;
+    uint32_t sealed_value_[4] = {0u, 0u, 0u, 0u};       // 每种单位已封存的最大 value
+    bool sealed_any_[4] = {false, false, false, false};
+};
+
+// 从光心看表面的单位方向；光心与表面重合时给零向量。
+Eigen::Vector3f bearingTo(const Eigen::Vector3f& origin, const Eigen::Vector3f& surface);
+
+// 这个单位对这个面算不算一个新的独立视角：光心相对上一次有 >= min_trans 的基线，
+// 或者视线方向差 >= min_bearing_deg（防止原地来回旋转反复确认同一面）。
+bool unitIsIndependent(const Eigen::Vector3f& last_origin, const Eigen::Vector3f& last_bearing,
+                       const Eigen::Vector3f& origin, const Eigen::Vector3f& surface,
+                       double min_trans, double min_bearing_deg = 15.0);
 
 }  // namespace view_voting
 }  // namespace rosiwit_slam

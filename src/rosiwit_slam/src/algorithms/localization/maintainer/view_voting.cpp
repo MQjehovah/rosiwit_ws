@@ -69,5 +69,59 @@ std::pair<uint32_t, uint32_t> UnitClock::onScan(double stamp) {
     return std::make_pair(session_, dayIndexOf(stamp));
 }
 
+void UnitAggregator::add(const UnitKey& unit, uint64_t surface, const ray_surface::Relation& rel,
+                         const Eigen::Vector3f& origin) {
+    if (sealed(unit)) return;                           // 已封存的单位拒绝迟到的证据
+    if (rel.label != ray_surface::Label::Hit && rel.label != ray_surface::Label::Free) return;   // 遮挡、未知、没有关系
+    Unit& u = units_[unit];
+    const auto inserted = u.surfaces.emplace(surface, SurfaceEvidence{});
+    if (inserted.second) ++open_surfaces_;
+    SurfaceEvidence& e = inserted.first->second;
+    if (rel.label == ray_surface::Label::Hit) {
+        e.hit_seen = true;
+        e.hit_ticks = std::max(e.hit_ticks, rel.ticks);
+    } else {
+        e.free_ticks = std::max(e.free_ticks, rel.ticks);
+    }
+    e.origin = origin;
+}
+
+void UnitAggregator::noteIncomplete(const UnitKey& unit) {
+    if (sealed(unit)) return;
+    units_[unit].incomplete = true;
+}
+
+bool UnitAggregator::sealed(const UnitKey& unit) const {
+    const size_t k = static_cast<size_t>(unit.kind);
+    if (k >= 4u) return false;
+    return sealed_any_[k] && unit.value <= sealed_value_[k];
+}
+
+void UnitAggregator::markSealed(const UnitKey& unit) {
+    const size_t k = static_cast<size_t>(unit.kind);
+    if (k >= 4u) return;
+    if (!sealed_any_[k] || unit.value > sealed_value_[k]) sealed_value_[k] = unit.value;
+    sealed_any_[k] = true;
+}
+
+Eigen::Vector3f bearingTo(const Eigen::Vector3f& origin, const Eigen::Vector3f& surface) {
+    const Eigen::Vector3f d = surface - origin;
+    const float n = d.norm();
+    if (!(n > 0.f) || !std::isfinite(n)) return Eigen::Vector3f::Zero();
+    return d / n;
+}
+
+bool unitIsIndependent(const Eigen::Vector3f& last_origin, const Eigen::Vector3f& last_bearing,
+                       const Eigen::Vector3f& origin, const Eigen::Vector3f& surface,
+                       double min_trans, double min_bearing_deg) {
+    const double baseline = (origin - last_origin).cast<double>().norm();
+    if (baseline + kEps >= min_trans) return true;
+    const Eigen::Vector3f bearing = bearingTo(origin, surface);
+    if (!bearing.allFinite() || bearing.squaredNorm() < 0.25f) return false;   // 这个光心看不见这个面
+    const double cosang = std::min(1.0, std::max(-1.0, static_cast<double>(bearing.dot(last_bearing))));
+    const double turned = std::acos(cosang);
+    return turned + kEps >= min_bearing_deg * kPi / 180.0;
+}
+
 }  // namespace view_voting
 }  // namespace rosiwit_slam
