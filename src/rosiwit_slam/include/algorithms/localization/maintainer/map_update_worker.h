@@ -9,8 +9,10 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "slam_core/localization_stage_types.h"
+#include "algorithms/localization/maintainer/observation_ledger.h"
 
 namespace rosiwit_slam {
 
@@ -47,7 +49,10 @@ public:
         // S1b (2026-12-01): 换图属于哪一代地图。队列里的旧代任务
         // 绝不能落到新图上 (坐标系/体素格式都可能不同)。
         uint64_t gen = 0;
-
+        // 2026-12-27 (任务书 4.2): 观测身份与写图用的射线。实时任务和结算任务带的是同一个身份,
+        // 维护器据此让同一扫描只记一次。rays 在任务位姿的车体系里; 没有光束表时为空。
+        obs_ledger::ObservationRef obs;
+        std::shared_ptr<const BeamRays> rays;
     };
     struct Stats {
         size_t done = 0;               // 完成的任务数 (全部类型)
@@ -73,10 +78,17 @@ public:
     void flush();
     Stats stats() const;
 
+    /// 丢弃回执 (2026-12-27, 任务书 4.2): 任务被挤掉或被 flush 清掉之后, 在入队/flush 的调用线程上
+    /// 逐个通知 (不持本类的锁)。析构时不通知。维护器用它给观测台账记"已作废-被丢弃"。
+    using DropHook = std::function<void(const Job&)>;
+    void set_drop_hook(DropHook hook);
+
 private:
     void run();
+    void notifyDropped(const std::vector<Job>& dropped);
     std::function<void(Job&)> m_handler;
     std::function<void()> m_idle_hook;
+    DropHook m_drop_hook;
     const size_t m_capacity;
     const std::string m_name;
     mutable std::mutex m_mu;              // 保护下面全部状态

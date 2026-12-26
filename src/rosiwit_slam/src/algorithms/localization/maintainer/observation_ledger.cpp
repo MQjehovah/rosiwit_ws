@@ -121,5 +121,25 @@ size_t ObservationLedger::size() const {
     return impl_->records.size();
 }
 
+uint32_t ObservationLedger::settledWatermark() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    uint32_t w = impl_->newest_seq;
+    for (const auto& rec : impl_->records) {
+        if (rec.second == ObsState::Enqueued || rec.second == ObsState::Aggregated) {
+            if (rec.first == 0) return 0;
+            w = std::min(w, rec.first - 1);
+        }
+    }
+    return w;
+}
+
+uint32_t ObservationLedger::countDropped(uint32_t lo, uint32_t hi) const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    uint32_t n = 0;
+    for (const auto& rec : impl_->records)
+        if (rec.second == ObsState::VoidDropped && rec.first >= lo && rec.first <= hi) ++n;
+    return n;
+}
+
 }  // namespace obs_ledger
 }  // namespace rosiwit_slam

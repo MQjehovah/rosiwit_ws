@@ -6,6 +6,8 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <memory>
+#include <utility>
 
 #include "algorithms/localization/local_map/session_map.h"
 
@@ -605,6 +607,54 @@ TEST(SessionMap, ViewCapLimitsToMaxPoints) {
   sm.update(*makeCloud({{1, 0, 0}, {2, 0, 0}, {3, 0, 0}, {4, 0, 0}}), makePose(0));
   EXPECT_EQ(sm.size(), 3u);
   EXPECT_EQ(sm.pointsWorld()->size(), 3u);
+}
+
+// 关键帧带着采集时的观测身份 (2026-12-27, 任务书 4.2): 结算时原样带回, 同一扫描只记一次;
+// 采集时没过写图门的帧是不可信的, 结算不能替它补发授权。
+TEST(SessionMap, KeyframeCarriesObservationIdentity) {
+  SessionMap sm;
+  sm.configure(cfgKfEveryUpdate(25.0, 0.15, 0));
+  sm.reset(makePose(0.0), 1.0);
+  obs_ledger::ObservationRef obs;
+  obs.id.map_generation = 3;
+  obs.id.session_id = 7;
+  obs.id.scan_seq = 42;
+  obs.trusted = true;
+  obs.unit = view_voting::UnitKey{view_voting::VoteUnit::View, 5};
+  BeamRays rays;
+  BeamRay r;
+  r.range = 3.f;
+  r.flags = kBeamValid | kBeamCarve;
+  rays.rays.push_back(r);
+  const auto rp = std::make_shared<const BeamRays>(std::move(rays));
+  sm.update(*makeCloud({{1.0, 0.0, 0.0}}), makePose(0.0), obs, rp);
+  const auto kfs = sm.popAllKfs(false);
+  ASSERT_EQ(kfs.size(), 1u);
+  EXPECT_EQ(kfs[0].obs.id.scan_seq, 42u);
+  EXPECT_EQ(kfs[0].obs.id.map_generation, 3u);
+  EXPECT_EQ(kfs[0].obs.id.session_id, 7u);
+  EXPECT_EQ(kfs[0].obs.unit.value, 5u);
+  EXPECT_TRUE(kfs[0].trusted);
+  EXPECT_EQ(kfs[0].rays.get(), rp.get());
+  // 快照与恢复也带着身份
+  sm.reset(makePose(0.0), 1.0);
+  obs.trusted = false;
+  sm.update(*makeCloud({{1.0, 0.0, 0.0}}), makePose(0.0), obs, nullptr);
+  const SessionMap::Snapshot snap = sm.snapshot();
+  sm.deactivate();
+  sm.restore(snap);
+  const auto back = sm.popAllKfs(false);
+  ASSERT_EQ(back.size(), 1u);
+  EXPECT_EQ(back[0].obs.id.scan_seq, 42u);
+  EXPECT_FALSE(back[0].trusted);
+  // 不给身份的调用方: 没有身份, 不可信 (流水线不走这条路)
+  sm.reset(makePose(0.0), 1.0);
+  sm.update(*makeCloud({{1.0, 0.0, 0.0}}), makePose(0.0));
+  const auto plain = sm.popAllKfs(false);
+  ASSERT_EQ(plain.size(), 1u);
+  EXPECT_FALSE(plain[0].trusted);
+  EXPECT_EQ(plain[0].obs.id.scan_seq, 0u);
+  EXPECT_EQ(plain[0].rays, nullptr);
 }
 
 int main(int argc, char** argv) {

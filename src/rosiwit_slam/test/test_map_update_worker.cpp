@@ -542,6 +542,92 @@ TEST(MapUpdateWorker, DroppableAccountingStaysConsistentWhenMixed)
     EXPECT_EQ(w.stats().queued, 0u);
 }
 
+// ---- 丢弃回执 (2026-12-27, 任务书 4.2): 没处理的任务不能被标成已记账 ----
+
+// 队列满时被挤掉的观测任务, 每个通知一次; 在入队的调用线程上、任务被执行之前。
+TEST(MapUpdateWorker, DropHookReportsEvictedJobs)
+{
+    std::atomic<bool> started{false}, release{false};
+    std::mutex mu;
+    std::vector<int> reported;
+    MapUpdateWorker w(
+        [&](Job&) {
+            started = true;
+            while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        },
+        [] {}, 1, "wm_drop");
+    w.set_drop_hook([&](const Job& j) {
+        std::lock_guard<std::mutex> lk(mu);
+        reported.push_back(tagOf(j));
+    });
+    w.submit(mkJob(Kind::Localized, 1));        // 在途: 卡在 handler 里
+    ASSERT_TRUE(waitUntil([&] { return started.load(); }));
+    w.submit(mkJob(Kind::Localized, 2));        // capacity 1: 排队
+    w.submit(mkJob(Kind::Localized, 3));        // 挤掉 2
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        ASSERT_EQ(reported.size(), 1u);
+        EXPECT_EQ(reported[0], 2);
+    }
+    release = true;
+    ASSERT_TRUE(waitUntil([&] { return w.stats().done == 2; }));    // 1 和 3 执行
+    w.flush();
+    std::lock_guard<std::mutex> lk(mu);
+    EXPECT_EQ(reported.size(), 1u);            // 结算任务和已执行的任务不通知
+}
+
+// flush 清掉的排队任务 (可丢与不可丢都算) 各通知一次; 在途的那个不算丢弃。
+TEST(MapUpdateWorker, FlushReportsQueuedJobsOnce)
+{
+    std::atomic<bool> started{false}, release{false};
+    std::mutex mu;
+    int n = 0;
+    MapUpdateWorker w(
+        [&](Job&) {
+            started = true;
+            while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        },
+        [] {}, 3, "wm_flush");
+    w.set_drop_hook([&](const Job&) {
+        std::lock_guard<std::mutex> lk(mu);
+        ++n;
+    });
+    w.submit(mkJob(Kind::Localized, 1));       // 在途
+    ASSERT_TRUE(waitUntil([&] { return started.load(); }));
+    w.submit(mkJob(Kind::Merge, 2));           // 不可丢: 排队
+    w.submit(mkJob(Kind::Localized, 3));
+    std::thread t([&] { w.flush(); });         // 清队列, 然后等在途的做完
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        EXPECT_EQ(n, 0) << "在途任务还没结束, flush 还没返回";
+    }
+    release = true;
+    t.join();
+    std::lock_guard<std::mutex> lk(mu);
+    EXPECT_EQ(n, 2);                           // 2 和 3 各一次
+}
+
+// 析构路径不发回执: 接收回执的维护器可能已经先一步析构。
+TEST(MapUpdateWorker, DestructorDoesNotNotify)
+{
+    std::mutex mu;
+    int n = 0;
+    {
+        MapUpdateWorker w(
+            [](Job&) { std::this_thread::sleep_for(std::chrono::milliseconds(200)); }, [] {}, 3,
+            "wm_dtor");
+        w.set_drop_hook([&](const Job&) {
+            std::lock_guard<std::mutex> lk(mu);
+            ++n;
+        });
+        w.submit(mkJob(Kind::Localized, 1));   // 在途 ~200 ms
+        w.submit(mkJob(Kind::Localized, 2));   // 排队: 析构时被清掉, 不通知
+    }
+    std::lock_guard<std::mutex> lk(mu);
+    EXPECT_EQ(n, 0);
+}
+
 int main(int argc, char** argv) {
     testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

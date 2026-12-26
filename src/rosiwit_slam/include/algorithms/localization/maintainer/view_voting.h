@@ -98,8 +98,15 @@ private:
 // day 是 stamp 所在的自然日。
 class UnitClock {
 public:
-    void configure(double session_hours);                   // <= 0：不自动换会话
+    // <= 0：不自动换会话
+    void configure(double session_hours) { hours_ = session_hours; }
     void reset();
+    // 手动开始新会话 (/start_task)。
+    void newSession() {
+        ++session_;
+        if (session_ == 0) session_ = 1;
+        has_start_ = false;
+    }
     std::pair<uint32_t, uint32_t> onScan(double stamp);     // (session_seq, day_index)
 
 private:
@@ -158,6 +165,13 @@ public:
     bool sealed(const UnitKey& unit) const;
     size_t openUnits() const { return units_.size(); }
     size_t openSurfaces() const { return open_surfaces_; }
+    // 还没封存的单位 (维护器逐个判断是否到期)。
+    std::vector<UnitKey> openUnitKeys() const {
+        std::vector<UnitKey> keys;
+        keys.reserve(units_.size());
+        for (const auto& kv : units_) keys.push_back(kv.first);
+        return keys;
+    }
 
 private:
     struct SurfaceEvidence {

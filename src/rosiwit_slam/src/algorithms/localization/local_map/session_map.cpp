@@ -134,7 +134,9 @@ void SessionMap::pruneKfs() {
     view_dirty_ = true;
 }
 
-void SessionMap::update(const CloudType& scan_body, const PoseStamped& pose_world) {
+void SessionMap::update(const CloudType& scan_body, const PoseStamped& pose_world,
+                        const obs_ledger::ObservationRef& obs,
+                        const std::shared_ptr<const BeamRays>& rays) {
     if (!active_ || scan_body.empty()) return;
     if (!pose_world.trans.allFinite() || !pose_world.rot.allFinite()) return;
 
@@ -192,6 +194,9 @@ void SessionMap::update(const CloudType& scan_body, const PoseStamped& pose_worl
         if (back_empty) kf.world.reset(new CloudType());
         kf.pose = pose_world;
         kf.seq = ++m_kf_seq;
+        kf.obs = obs;                 // 采集时的身份、单位与准入结论, 结算时原样带回
+        kf.trusted = obs.trusted;
+        kf.rays = rays;
         kf.world->reserve(scan_body.size());
         Eigen::Vector3d acc = Eigen::Vector3d::Zero();
         size_t npts = 0;

@@ -84,6 +84,11 @@ public:
     ObsState state(const ObservationId& id) const;
     uint32_t watermark() const;
     size_t size() const;
+    // 已处理水位 (2026-12-27): 所有序号 <= 它的观测都已提交或作废, 没有在途的。
+    // 判断"一个计票单位的观测是不是都处理完了"用它, 不用裁剪记录的 watermark()。
+    uint32_t settledWatermark() const;
+    // [lo, hi] 里处于"已作废-被丢弃"的观测数。一个单位的序号区间里有被丢弃的观测, 它的证据就不完整。
+    uint32_t countDropped(uint32_t lo, uint32_t hi) const;
 
 private:
     struct Impl;

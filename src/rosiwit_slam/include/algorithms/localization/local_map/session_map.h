@@ -32,6 +32,7 @@
 #include <Eigen/Eigen>
 
 #include "slam_core/slam_types.h"
+#include "algorithms/localization/maintainer/observation_ledger.h"
 
 namespace rosiwit_slam {
 
@@ -74,7 +75,10 @@ public:
   /// 桥接注册: 一帧机体系点云 + 当时的估计位姿。
   /// 内部: 变换到世界系 → 追加到当前关键帧 (按距离/帧数滚动切新关键帧) →
   ///       掠射 free 投票 (每帧每体素一票) → 老关键帧裁剪。
-  void update(const CloudType& scan_body, const PoseStamped& pose_world);
+  /// obs / trusted / rays (2026-12-27): 这一帧扫描的观测身份、采集时是否过了写图门、写图用的射线。
+  void update(const CloudType& scan_body, const PoseStamped& pose_world,
+              const obs_ledger::ObservationRef& obs = obs_ledger::ObservationRef(),
+              const std::shared_ptr<const BeamRays>& rays = std::shared_ptr<const BeamRays>());
 
   /// 段级出口修正 (ROLL Fig.3 简化闭式解): 用重锚得到的可靠位姿作为末端约束,
   /// 把整段关键帧的漂移按序号线性摊平。返回参与修正的关键帧数。
@@ -113,6 +117,11 @@ public:
     CloudType::Ptr world;      // 世界系点云 (观测时变换)
     Eigen::Vector3d centroid = Eigen::Vector3d::Zero();
     uint32_t seq = 0;          // 关键帧序号 (视图里"最新帧免过滤"用)
+    // 2026-12-27 (任务书 4.2): 这一帧扫描的观测身份、采集时的可信标记和写图用的射线 (车体系)。
+    // 结算时原样带给维护器: 同一扫描只记一次, 没过写图门的帧不补发授权。
+    obs_ledger::ObservationRef obs;
+    bool trusted = false;
+    std::shared_ptr<const BeamRays> rays;
   };
 
   /// 走出子图覆盖的关键帧整体退出 (由管道取走做一次性融合+雕刻)。

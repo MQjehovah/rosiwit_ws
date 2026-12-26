@@ -109,3 +109,35 @@ TEST(ObservationLedger, DroppedNoticeFromAnotherThreadIsSafe) {
     t.join();
     EXPECT_LE(l.size(), ObservationLedger::kMaxRecords);
 }
+
+// 已处理水位: 在途的观测把它压在自己的序号之前; 全部提交后追到最新序号。
+TEST(ObservationLedger, SettledWatermarkWaitsForInFlightObservations) {
+    auto l = ready();
+    EXPECT_EQ(l.settledWatermark(), 0u);
+    for (uint32_t s = 1; s <= 3; ++s) EXPECT_EQ(l.submit(ref(s)), SubmitResult::Accepted);
+    EXPECT_EQ(l.settledWatermark(), 0u);          // 1 还在途
+    l.noteCommitted(ref(1).id);
+    l.noteCommitted(ref(2).id);
+    EXPECT_EQ(l.settledWatermark(), 2u);          // 3 还在途
+    l.noteCommitted(ref(3).id);
+    EXPECT_EQ(l.settledWatermark(), 3u);
+}
+
+// 被丢弃的观测可以数出来: 一个单位的序号区间里有它, 证据就不完整。
+TEST(ObservationLedger, CountDroppedInRange) {
+    auto l = ready();
+    l.submit(ref(5));
+    l.noteDropped(ref(5).id);
+    l.submit(ref(6));
+    l.noteDropped(ref(7).id);                     // 从未入队的观测也会留下丢弃记录
+    EXPECT_EQ(l.countDropped(4, 8), 2u);
+    EXPECT_EQ(l.countDropped(6, 6), 0u);
+    l.submit(ref(5));                             // 受信的补交一次: 不再算被丢弃
+    EXPECT_EQ(l.countDropped(4, 8), 1u);
+}
+
+// catkin_add_gtest (melodic) 不链 gtest_main: 自带 main, 与其它在 catkin 下登记的核心测试一致。
+int main(int argc, char** argv) {
+    ::testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
+}

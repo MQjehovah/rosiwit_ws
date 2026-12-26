@@ -50,8 +50,6 @@ void ViewTracker::rebase(const Eigen::Matrix4d& world_correction) {
     anchor_rot_ = r * anchor_rot_;
 }
 
-void UnitClock::configure(double session_hours) { hours_ = session_hours; }
-
 void UnitClock::reset() {
     session_ = 1;
     has_start_ = false;

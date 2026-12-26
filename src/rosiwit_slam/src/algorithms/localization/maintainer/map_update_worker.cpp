@@ -24,6 +24,11 @@ MapUpdateWorker::MapUpdateWorker(std::function<void(Job&)> handler, std::functio
 }
 
 MapUpdateWorker::~MapUpdateWorker() {
+    {
+        // 析构路径不发丢弃回执: 维护器 (回执的接收方) 可能已经先一步析构
+        std::lock_guard<std::mutex> lk(m_mu);
+        m_drop_hook = nullptr;
+    }
     flush();                       // 先让当前任务与维护回调做完 (它们会访问调用方的成员)
     {
         std::lock_guard<std::mutex> lk(m_mu);
@@ -39,7 +44,24 @@ static bool isDroppable(const MapUpdateWorker::Job& j) {
     return (j.droppable < 0) ? (j.kind == MapUpdateWorker::Kind::Localized) : (j.droppable != 0);
 }
 
+void MapUpdateWorker::set_drop_hook(DropHook hook) {
+    std::lock_guard<std::mutex> lk(m_mu);
+    m_drop_hook = std::move(hook);
+}
+
+void MapUpdateWorker::notifyDropped(const std::vector<Job>& dropped) {
+    if (dropped.empty()) return;
+    DropHook hook;
+    {
+        std::lock_guard<std::mutex> lk(m_mu);
+        hook = m_drop_hook;
+    }
+    if (!hook) return;
+    for (const Job& j : dropped) hook(j);     // 不持本类的锁: 回执里会去拿别的锁
+}
+
 void MapUpdateWorker::submit(Job job) {
+    std::vector<Job> dropped;
     {
         std::lock_guard<std::mutex> lk(m_mu);
         if (m_closed) return;
@@ -51,6 +73,7 @@ void MapUpdateWorker::submit(Job job) {
                 const auto it = std::find_if(m_q.begin(), m_q.end(),
                                              [](const Job& j) { return isDroppable(j); });
                 if (it == m_q.end()) break;
+                dropped.push_back(std::move(*it));
                 m_q.erase(it);
                 --m_obs;
                 ++m_stats.dropped;
@@ -60,20 +83,28 @@ void MapUpdateWorker::submit(Job job) {
         m_q.push_back(std::move(job));
     }
     m_cv.notify_one();
+    notifyDropped(dropped);
 }
 
 void MapUpdateWorker::flush() {
-    std::unique_lock<std::mutex> lk(m_mu);
-    for (const auto& j : m_q) ++m_stats.dropped;   // 可丢与不可丢都算丢弃 (2026-12-02 审计)
-    m_q.clear();
-    m_obs = 0;
-    // 等本线程回到"等任务": 手里的任务 / 维护回调做完, 之后队列保持为空
-    // (调用方保证换图期间不再 submit —— 例如持 m_state_mu, 与帧处理互斥)。
-    if (!m_cv.wait_for(lk, kFlushTimeout, [this] { return m_idle; })) {
-        // 不无限等: 回调卡死时不能把换图/析构也挂死。数据结构仍然安全 —— 账本入口都持主锁。
-        std::fprintf(stderr, "[map_update] flush: 地图更新线程 %lus 内没有回到空闲 (仍在一次任务/维护回调里)\n",
-                     static_cast<unsigned long>(kFlushTimeout.count()));
+    std::vector<Job> dropped;
+    {
+        std::unique_lock<std::mutex> lk(m_mu);
+        for (auto& j : m_q) {
+            ++m_stats.dropped;                // 可丢与不可丢都算丢弃 (2026-12-02 审计)
+            dropped.push_back(std::move(j));
+        }
+        m_q.clear();
+        m_obs = 0;
+        // 等本线程回到"等任务": 手里的任务 / 维护回调做完, 之后队列保持为空
+        // (调用方保证换图期间不再 submit —— 例如持 m_state_mu, 与帧处理互斥)。
+        if (!m_cv.wait_for(lk, kFlushTimeout, [this] { return m_idle; })) {
+            // 不无限等: 回调卡死时不能把换图/析构也挂死。数据结构仍然安全 —— 账本入口都持主锁。
+            std::fprintf(stderr, "[map_update] flush: 地图更新线程 %lus 内没有回到空闲 (仍在一次任务/维护回调里)\n",
+                         static_cast<unsigned long>(kFlushTimeout.count()));
+        }
     }
+    notifyDropped(dropped);
 }
 
 MapUpdateWorker::Stats MapUpdateWorker::stats() const {
