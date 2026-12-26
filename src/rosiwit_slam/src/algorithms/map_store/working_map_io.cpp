@@ -14,6 +14,8 @@
 #include <exception>
 #include <fstream>
 #include <iostream>
+#include <sstream>
+#include <sys/stat.h>
 #include <string>
 #include <vector>
 
@@ -159,6 +161,59 @@ PointType toPointType(const T& p) {
     return q;
 }
 
+/// 自己从 PCD 头读出的信息 (不经过 PCL)。
+struct PcdHeaderInfo {
+    bool has_header = false;          // 读到了完整的头 (到 DATA 行)
+    bool binary = false;
+    std::uint64_t points = 0;
+    std::uint64_t point_step = 0;     // 每点字节 (SIZE × COUNT 之和)
+    std::uint64_t data_offset = 0;    // 数据区起点 (DATA 行之后的第一个字节)
+};
+
+/// 读 PCD 头 (到 DATA 行)。返回空串表示头读到了 (或根本不是 PCD, 交给 PCL 去报错);
+/// 返回原因表示文件存在但打不开。
+std::string readPcdHeader(const std::string& path, PcdHeaderInfo& h) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f.good()) return "文件存在但打不开, 检查权限或属主";
+    std::string line;
+    std::vector<std::uint64_t> sizes, counts;
+    std::size_t nfields = 0;
+    while (std::getline(f, line)) {
+        const std::uint64_t offset = static_cast<std::uint64_t>(f.tellg());   // 这一行连同换行已读走
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream ls(line);
+        std::string key;
+        ls >> key;
+        if (key == "FIELDS" || key == "FIELD") {
+            std::string name;
+            nfields = 0;
+            while (ls >> name) ++nfields;
+        } else if (key == "SIZE" || key == "COUNT") {
+            std::vector<std::uint64_t>& dst = (key == "SIZE") ? sizes : counts;
+            std::uint64_t v = 0;
+            dst.clear();
+            while (ls >> v) dst.push_back(v);
+        } else if (key == "POINTS") {
+            ls >> h.points;
+        } else if (key == "DATA") {
+            std::string kind;
+            ls >> kind;
+            h.binary = (kind == "binary");
+            h.has_header = true;
+            h.data_offset = offset;
+            break;
+        }
+        if (offset > (1ull << 20)) break;   // 头部异常长: 不再往下读, 交给 PCL
+    }
+    if (h.has_header && h.binary && !sizes.empty() && sizes.size() == nfields) {
+        if (counts.size() != sizes.size()) counts.assign(sizes.size(), 1);
+        h.point_step = 0;
+        for (std::size_t i = 0; i < sizes.size(); ++i) h.point_step += sizes[i] * counts[i];
+    }
+    return std::string();
+}
+
 }  // namespace
 
 bool loadWorkingMap(const std::string& path, CloudType& points, std::vector<VoxelMeta>& meta,
@@ -166,27 +221,52 @@ bool loadWorkingMap(const std::string& path, CloudType& points, std::vector<Voxe
     points.clear();
     meta.clear();
     if (info) *info = WorkingMapLoadResult{};
+    WorkingMapLoadResult r;   // 失败时也带上已经知道的格式与计数 (例如 Empty 时文件里有多少点)
 
-    const auto fail = [path, info, &points, &meta](WorkingMapStatus status, WorkingMapFormat format,
-                                                   const std::string& detail) {
-        if (info) {
-            info->status = status;
-            info->format = format;
-            info->detail = detail;
-        }
+    const auto fail = [path, info, &points, &meta, &r](WorkingMapStatus status, const std::string& detail) {
+        r.status = status;
+        r.detail = detail;
+        if (info) *info = r;
         std::cerr << "[map_io] cannot load " << path << ": " << detail << std::endl;
         points.clear();
         meta.clear();
         return false;
     };
 
-    {
-        std::ifstream f(path);
-        if (!f.good()) return fail(WorkingMapStatus::NotFound, WorkingMapFormat::Unsupported, "文件不存在");
+    // ---- 存在性与可读性 ----
+    // "不存在"只能由 stat 判定。文件在、但打不开 (属主不是本进程 / 没有读权限) 必须归"读不了":
+    // 报成"不存在"会让流水线当成首次生成, 用重新生成的图把它覆盖掉 (2026-11-25 现场: 工作图属主 root)。
+    struct stat sb {};
+    if (::stat(path.c_str(), &sb) != 0) return fail(WorkingMapStatus::NotFound, "文件不存在");
+    if (!S_ISREG(sb.st_mode)) return fail(WorkingMapStatus::Unreadable, "不是普通文件");
+
+    // ---- 调 PCL 之前先自己读文件头, 核对声明的数据长度 ----
+    // melodic 自带的 PCL 1.8.1 对被截断的二进制 PCD 会读出映射区之外而崩溃 (Bus error),
+    // 进程在能给文件分类之前就死了; "读不了 -> 拒绝 -> 只读定位"的保护必须在设备上也成立。
+    PcdHeaderInfo hdr;
+    const std::string why = readPcdHeader(path, hdr);
+    if (!why.empty()) return fail(WorkingMapStatus::Unreadable, why);
+    if (hdr.has_header) {
+        if (hdr.points == 0) return fail(WorkingMapStatus::Empty, "文件里没有点");
+        if (hdr.binary && hdr.point_step > 0) {
+            const std::uint64_t size = static_cast<std::uint64_t>(sb.st_size);
+            const std::uint64_t avail = size > hdr.data_offset ? size - hdr.data_offset : 0;
+            if (hdr.points > avail / hdr.point_step)
+                return fail(WorkingMapStatus::Unreadable,
+                            "文件长度不够: 头部声明 " + std::to_string(hdr.points) + " 个点、每点 " +
+                                std::to_string(hdr.point_step) + " 字节, 文件只有 " + std::to_string(size) +
+                                " 字节 (被截断?)");
+        }
     }
     pcl::PCLPointCloud2 blob;
-    if (pcl::io::loadPCDFile(path, blob) != 0)
-        return fail(WorkingMapStatus::Unreadable, WorkingMapFormat::Unsupported, "不是可读的 PCD 文件");
+    try {
+        if (pcl::io::loadPCDFile(path, blob) != 0)
+            return fail(WorkingMapStatus::Unreadable, "不是可读的 PCD 文件");
+    } catch (const std::exception& e) {
+        return fail(WorkingMapStatus::Unreadable, std::string("读取失败: ") + e.what());
+    } catch (...) {
+        return fail(WorkingMapStatus::Unreadable, "读取失败 (PCL 抛出了异常)");
+    }
 
     // ---- 识别：只看有哪些字段，不看 W 的数值 ----
     const bool has_w = hasField(blob, "w");
@@ -204,16 +284,17 @@ bool loadWorkingMap(const std::string& path, CloudType& points, std::vector<Voxe
         if (has_w) present += " w";
         if (has_v) present += " v";
         if (has_ver) present += " wm_version";
-        return fail(WorkingMapStatus::Unsupported, WorkingMapFormat::Unsupported,
+        return fail(WorkingMapStatus::Unsupported,
                     "只带部分新增字段:" + present + " (w、v、wm_version 必须齐备)");
     }
 
+    r.format = format;
     // ---- 字段齐备且类型正确，再解码 ----
     std::string detail;
     const std::vector<FieldSpec>& spec =
         format == WorkingMapFormat::IntensityWeight ? baseFields()
                                                      : (format == WorkingMapFormat::FloatW ? l1Fields() : u2Fields());
-    if (!fieldsMatch(blob, spec, &detail)) return fail(WorkingMapStatus::Unsupported, format, detail);
+    if (!fieldsMatch(blob, spec, &detail)) return fail(WorkingMapStatus::Unsupported, detail);
 
     try {
         if (format == WorkingMapFormat::IntensityWeight) {
@@ -250,7 +331,7 @@ bool loadWorkingMap(const std::string& path, CloudType& points, std::vector<Voxe
             pcl::fromPCLPointCloud2(blob, tmp);
             for (size_t i = 0; i < tmp.size(); ++i) {
                 if (tmp.points[i].wm_version != kWorkingMapVersion)
-                    return fail(WorkingMapStatus::Unsupported, format,
+                    return fail(WorkingMapStatus::Unsupported,
                                 "wm_version 不一致或未知 (第 " + std::to_string(i) + " 个点是 " +
                                     std::to_string(static_cast<int>(tmp.points[i].wm_version)) + ", 只认 " +
                                     std::to_string(kWorkingMapVersion) + ")");
@@ -267,12 +348,10 @@ bool loadWorkingMap(const std::string& path, CloudType& points, std::vector<Voxe
             }
         }
     } catch (const std::exception& e) {
-        return fail(WorkingMapStatus::Unreadable, format, std::string("解码失败: ") + e.what());
+        return fail(WorkingMapStatus::Unreadable, std::string("解码失败: ") + e.what());
     }
 
     // ---- 校验 ----
-    WorkingMapLoadResult r;
-    r.format = format;
     r.legacy = (format == WorkingMapFormat::IntensityWeight);
     r.needs_rewrite = (format != WorkingMapFormat::U2);
     r.points = points.size();
@@ -282,7 +361,7 @@ bool loadWorkingMap(const std::string& path, CloudType& points, std::vector<Voxe
     // W 非法：整份拒绝。不能拿新底图补种这些点，那会把一张损坏的图当成没观测过。
     for (size_t i = 0; i < meta.size(); ++i) {
         if (!isUnitW(meta[i].w))
-            return fail(WorkingMapStatus::Invalid, format,
+            return fail(WorkingMapStatus::Invalid,
                         "第 " + std::to_string(i) + " 个点的 w 非法 (" + std::to_string(meta[i].w) +
                             ", 应在 0 到 1 之间)");
     }
@@ -309,7 +388,7 @@ bool loadWorkingMap(const std::string& path, CloudType& points, std::vector<Voxe
     meta.resize(keep);
     r.kept = keep;
     if (keep == 0)
-        return fail(WorkingMapStatus::Empty, format,
+        return fail(WorkingMapStatus::Empty,
                     "没有有效的点 (文件里 " + std::to_string(r.points) + " 个)");
     r.status = WorkingMapStatus::Ok;
     if (info) *info = r;

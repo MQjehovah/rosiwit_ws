@@ -16,13 +16,18 @@
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <iostream>
 #include <iterator>
 #include <limits>
 #include <string>
 #include <vector>
+
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "algorithms/map_store/working_map_io.h"
 #include "slam_core/map_evidence.h"
@@ -488,6 +493,129 @@ TEST(WorkingMapIoU2, MissingAndUnreadableFilesAreToldApart) {
     EXPECT_FALSE(unreadable.ok);
     EXPECT_EQ(unreadable.info.status, rosiwit_slam::WorkingMapStatus::Unreadable);
     std::remove(path.c_str());
+}
+
+// =================  读不了的文件 (评审修复)  =================
+
+std::vector<Pt> squarePts(std::size_t n, float w = 0.5f) {
+    std::vector<Pt> pts(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        pts[i].x = static_cast<float>(i);
+        pts[i].w = w;
+    }
+    return pts;
+}
+
+off_t fileSize(const std::string& path) {
+    struct stat sb {};
+    return ::stat(path.c_str(), &sb) == 0 ? static_cast<off_t>(sb.st_size) : static_cast<off_t>(-1);
+}
+
+// 文件在、但打不开 (属主不是本进程 / 没有读权限): 归"读不了", 不能报成"文件不存在"。
+// 否则流水线会当成首次生成, 用重新生成的图覆盖它 (2026-11-25 现场: 工作图属主 root, 本进程读不了)。
+// root 能读任何文件, 这条用例在 root 下没有意义。
+TEST(WorkingMapIoU2, ExistingFileThatCannotBeOpenedIsUnreadable) {
+    if (::geteuid() == 0) {
+        std::cout << "[  SKIPPED] running as root: every file is readable" << std::endl;
+        return;
+    }
+    const std::string path = tmpPath("noperm");
+    ASSERT_TRUE(save(path, squarePts(3)));
+    const auto good = load(path);
+    ASSERT_TRUE(good.ok) << "文件本身是好的";
+
+    ASSERT_EQ(::chmod(path.c_str(), 0000), 0);
+    const auto l = load(path);
+    ASSERT_EQ(::chmod(path.c_str(), 0644), 0);      // 无论断言结果如何都把权限改回来
+    EXPECT_FALSE(l.ok);
+    EXPECT_EQ(l.info.status, rosiwit_slam::WorkingMapStatus::Unreadable);   // 不是 NotFound
+    EXPECT_NE(l.info.detail.find("打不开"), std::string::npos);
+    std::remove(path.c_str());
+}
+
+// 被截断的二进制 PCD (断电、磁盘满、写到一半): 头部完好, 声明的点数比文件实际长度多。
+// melodic 自带的 PCL 1.8.1 对这种文件会读出映射区之外而崩溃 (Bus error), 进程在能分类之前就死了;
+// 所以必须在调 PCL 之前就按文件长度识别出来。
+TEST(WorkingMapIoU2, TruncatedBinaryFileIsUnreadable) {
+    for (const auto& gen : {legacy_wm_fixture::kL0, legacy_wm_fixture::kL1, legacy_wm_fixture::kU2}) {
+        std::vector<Pt> pts = squarePts(400);
+        for (auto& p : pts) p.intensity = 128.0f;    // L0 的 W 在 intensity 里
+        const std::string path = tmpPath("truncated");
+        ASSERT_TRUE(legacy_wm_fixture::writeRaw(path, gen, pts));
+        const off_t size = fileSize(path);
+        ASSERT_GT(size, 1000);
+        // 只留 60%: 头部完整, 数据缺一截
+        ASSERT_EQ(::truncate(path.c_str(), size * 6 / 10), 0);
+        const auto l = load(path);
+        EXPECT_FALSE(l.ok);
+        EXPECT_EQ(l.info.status, rosiwit_slam::WorkingMapStatus::Unreadable) << "points=" << pts.size();
+        EXPECT_NE(l.info.detail.find("长度"), std::string::npos);
+        EXPECT_TRUE(l.cloud.empty());
+        std::remove(path.c_str());
+    }
+}
+
+// 文件里没有点, 或全是死亡记录: 读不出任何东西 -> Empty (流水线按拒绝处理, 永不覆盖)。
+TEST(WorkingMapIoU2, EmptyFilesAreReportedAsEmpty) {
+    {
+        std::vector<Pt> pts = squarePts(3, 0.0f);     // 全是 w = 0
+        const std::string path = tmpPath("alldead");
+        ASSERT_TRUE(legacy_wm_fixture::writeRaw(path, legacy_wm_fixture::kU2, pts));
+        const auto l = load(path);
+        EXPECT_FALSE(l.ok);
+        EXPECT_EQ(l.info.status, rosiwit_slam::WorkingMapStatus::Empty);
+        EXPECT_EQ(l.info.points, 3u);
+        std::remove(path.c_str());
+    }
+    {
+        const std::string path = tmpPath("zeropoints");
+        ASSERT_TRUE(legacy_wm_fixture::writeRaw(path, legacy_wm_fixture::kU2, {}));
+        const auto l = load(path);
+        EXPECT_FALSE(l.ok);
+        EXPECT_EQ(l.info.status, rosiwit_slam::WorkingMapStatus::Empty);
+        std::remove(path.c_str());
+    }
+}
+
+// 识别按字段名与类型: 字段顺序不限, 头部多出的未知字段忽略。
+TEST(WorkingMapIoU2, FieldOrderAndExtraFieldsDoNotMatter) {
+    std::vector<Pt> pts = squarePts(3, 0.5f);
+    pts[0].intensity = 77.0f;
+    pts[0].flags = VoxelMeta::kNovel;
+    pts[1].curvature = 0.25f;
+
+    // L1, 字段倒序排列
+    {
+        std::vector<Field> fields = legacy_wm_fixture::kL1;
+        std::reverse(fields.begin(), fields.end());
+        std::vector<Pt> l1 = pts;
+        for (auto& p : l1) p.w = p.w * 255.0f;       // L1 的 w 是旧刻度
+        const std::string path = tmpPath("reordered");
+        ASSERT_TRUE(legacy_wm_fixture::writeRaw(path, fields, l1));
+        const auto l = load(path);
+        ASSERT_TRUE(l.ok) << l.info.detail;
+        EXPECT_EQ(l.info.format, rosiwit_slam::WorkingMapFormat::FloatW);
+        ASSERT_EQ(l.meta.size(), 3u);
+        EXPECT_FLOAT_EQ(l.meta[0].w, 0.5f);
+        EXPECT_EQ(l.meta[0].flags, VoxelMeta::kNovel);
+        EXPECT_FLOAT_EQ(l.cloud.points[0].intensity, 77.0f);
+        EXPECT_FLOAT_EQ(l.cloud.points[1].curvature, 0.25f);
+        std::remove(path.c_str());
+    }
+    // U2, 末尾多一个未知字段
+    {
+        std::vector<Field> fields = legacy_wm_fixture::kU2;
+        fields.push_back({"some_future_field", legacy_wm_fixture::kF32, 4});
+        const std::string path = tmpPath("extrafield");
+        ASSERT_TRUE(legacy_wm_fixture::writeRaw(path, fields, pts));
+        const auto l = load(path);
+        ASSERT_TRUE(l.ok) << l.info.detail;
+        EXPECT_EQ(l.info.format, rosiwit_slam::WorkingMapFormat::U2);
+        ASSERT_EQ(l.meta.size(), 3u);
+        EXPECT_FLOAT_EQ(l.meta[2].w, 0.5f);
+        EXPECT_FLOAT_EQ(l.meta[2].v, 0.5f);
+        std::remove(path.c_str());
+    }
 }
 
 int main(int argc, char** argv) {
