@@ -1431,13 +1431,17 @@ void LocalizationPipeline::baseProbeWorker() {
 
 bool LocalizationPipeline::requestWorkingMapSave(std::chrono::steady_clock::time_point now) {
     if (!m_maintainer || m_maintainer_cfg.shadow || m_working_map_save_min <= 0.0 ||
-        m_map_path.empty()) return false;
+        m_map_path.empty() || m_working_map_rejected.load()) return false;   // 认不出的工作图永远不覆盖
     const MapVersion ver = m_maintainer->version();
+    // 读入的是旧格式: 即使没有新票, 也要在下一个允许保存的时间点升级成 U2 (任务书 3.1)
+    const bool rewrite = m_working_map_needs_rewrite.load();
     {
         std::lock_guard<std::mutex> lk(m_save_mu);
         if (now < m_next_save || m_save_busy || m_save_req || m_save_stop ||
-            !m_save_thread.joinable() || !ver.anyChanged(m_saved_version)) return false;
+            !m_save_thread.joinable() ||
+            (!rewrite && !ver.anyChanged(m_saved_version))) return false;
         m_save_req_version = ver;
+        m_save_req_gen = m_map_gen.load();
         m_save_req_path = workingMapPath(m_map_path);
         m_save_req_vox = m_maintainer_cfg.voxel > 0 ? m_maintainer_cfg.voxel : 0.3;
         m_save_req = true;
@@ -1643,6 +1647,8 @@ void LocalizationPipeline::mapSaveWorker() {
             if (!m_save_abort) {
                 const double seconds = m_working_map_save_min * 60.0;
                 if (ok) m_saved_version = m_save_req_version;
+                // 旧格式已在这次写成 U2。换图后 (代号不同) 不动新图的标记。
+                if (ok && m_map_gen.load() == m_save_req_gen) m_working_map_needs_rewrite.store(false);
                 m_next_save = clk::now() + std::chrono::duration_cast<clk::duration>(
                     std::chrono::duration<double>(ok ? seconds : std::min(seconds, 30.0)));
             }
@@ -2411,10 +2417,31 @@ static void seedFreshMap(MapModel& model, double configured_weight) {
     }
 }
 
+// 工作图读入结果归类 (任务书 3.1), 两条加载路径共用:
+//   文件不存在      = 首次生成, 照旧;
+//   读入成功        = 按格式决定是否待重写 (L0 / L1 在下一个允许保存的时间点升级成 U2);
+//   其余 (认不出、损坏、W 非法、没有有效的点) = 拒绝: 不覆盖、不重生成, 用原图在内存里播种做
+//   只读定位, 也不保存。返回是否被拒绝。
+static bool classifyWorkingMapLoad(const WorkingMapLoadResult& wr, const std::string& path,
+                                   std::atomic<bool>& rejected, std::atomic<bool>& needs_rewrite) {
+    const bool ok = (wr.status == WorkingMapStatus::Ok);
+    const bool missing = (wr.status == WorkingMapStatus::NotFound);
+    rejected.store(!ok && !missing);
+    needs_rewrite.store(ok && wr.needs_rewrite);
+    if (ok || missing) return false;
+    std::cerr << "[LocPipeline] 工作图被拒绝, 不会覆盖也不会重生成 (本图只读定位, 不保存工作图): "
+              << path << "  原因: " << wr.detail
+              << (wr.format == WorkingMapFormat::Unsupported ? " (格式: 认不出)" : "")
+              << std::endl;
+    return true;
+}
+
 bool LocalizationPipeline::setMap(const std::string& map_name) {
     std::lock_guard<std::mutex> state_lk(m_state_mu);
     m_cancel_set_map.store(false);
     resetMapTrackingState();
+    m_working_map_rejected.store(false);
+    m_working_map_needs_rewrite.store(false);
     const auto t_total0 = std::chrono::steady_clock::now();
     auto stage_ms = [](const std::chrono::steady_clock::time_point& t) {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
@@ -2464,6 +2491,8 @@ bool LocalizationPipeline::setMap(const std::string& map_name) {
             } else {
                 model.reset();
             }
+            // 文件不存在 = 首次生成; 认不出 = 拒绝 (下面的生成与写盘都不做)
+            classifyWorkingMapLoad(wr, working_map, m_working_map_rejected, m_working_map_needs_rewrite);
         } else if (has_work) {
             std::cout << "[LocPipeline] working map older than original map -> regenerate"
                       << std::endl;
@@ -2507,9 +2536,22 @@ bool LocalizationPipeline::setMap(const std::string& map_name) {
             const double vox = m_maintainer_cfg.voxel > 0 ? m_maintainer_cfg.voxel : 0.3;
             MapModelPtr wm = m_model->downsampleVoxel(static_cast<float>(vox));
             seedFreshMap(*wm, m_maintainer_cfg.base_voxel_w);
-            wm->save(working_map);
-            std::cout << "[LocPipeline] working map generated: " << working_map << " ("
-                      << wm->size() << " pts @ " << vox << "m, w in meta)" << std::endl;
+            // 首次生成 (2026-12-26): 临时文件 + 改名, 工作图文件要么不存在、要么是完整的一份。
+            // 写不了 (目录不存在、没有权限) 只影响落盘, 本次会话照常用内存里的这一份。
+            // 工作图被拒绝时不写: 不能用重新生成的图覆盖一份认不出的文件。
+            if (!m_working_map_rejected.load()) {
+                const std::string tmp = working_map + ".tmp";
+                std::string err;
+                if (wm->save(tmp, &err) && std::rename(tmp.c_str(), working_map.c_str()) == 0) {
+                    std::cout << "[LocPipeline] working map generated: " << working_map << " ("
+                              << wm->size() << " pts @ " << vox << "m, w in meta)" << std::endl;
+                } else {
+                    if (err.empty()) err = std::string("rename: ") + std::strerror(errno);
+                    std::remove(tmp.c_str());
+                    std::cerr << "[LocPipeline] working map generated in memory only, cannot write "
+                              << working_map << ": " << err << std::endl;
+                }
+            }
             m_model = wm;             // 本次会话也用 0.3, 与下次加载的完全一致
             m_map = m_model->points;
             if (m_local_map) m_local_map->setModel(map_name, m_model);
@@ -2565,6 +2607,8 @@ bool LocalizationPipeline::setMapData(const MapData& data) {
     std::lock_guard<std::mutex> state_lk(m_state_mu);
     m_cancel_set_map.store(false);
     resetMapTrackingState();
+    m_working_map_rejected.store(false);
+    m_working_map_needs_rewrite.store(false);
     m_map_path = data.meta.map_id;
     resetIntensityLandmarks();
     // ★先探工作图 (2026-11-29 内存优化): 工作图存在且不比底图旧就直接用它,
@@ -2589,6 +2633,8 @@ bool LocalizationPipeline::setMapData(const MapData& data) {
                           << (wr.needs_rewrite ? ", LEGACY format -> rewritten on next save" : "")
                           << ")" << std::endl;
             }
+            // 文件不存在 = 首次生成 (内存里); 认不出 = 拒绝, 之后也不保存
+            classifyWorkingMapLoad(wr, working_map, m_working_map_rejected, m_working_map_needs_rewrite);
         }
     }
     if (!m_map) {

@@ -4,6 +4,13 @@
 #include "slam_core/slam_factory.h"
 #include "slam_core/map_files.h"
 #include "slam_core/map_evidence.h"
+#include "algorithms/map_store/working_map_io.h"
+#include "legacy_working_map_fixture.h"
+
+#include <sys/stat.h>
+
+#include <pcl/io/pcd_io.h>
+#include <pcl/point_types.h>
 
 #include <cstdlib>
 #include <cmath>
@@ -503,6 +510,244 @@ struct LocalizationTestAccess {
         EXPECT_GT(raw->updates, before_clear) << "清空也必须刷新环境";
         EXPECT_EQ(raw->last_size, 0);
     }
+
+    // ================= 工作图文件保护 (任务书 3.1): 两条加载路径共用一套规则 =================
+    //   认不出的工作图 (版本混用或未知、字段不齐、W 非法、读不了): 拒绝, 不覆盖, 不重生成, 不保存;
+    //   定位用原始地图在内存里播种, 照常进行。读入旧格式 (L0/L1): 标记待重写, 下一个允许保存的
+    //   时间点升级成 U2。首次生成走临时文件 + 改名, 不留半截文件。
+    static std::string wmMkRoot() {
+        char root[] = "/tmp/rosiwit_wmprot_XXXXXX";
+        return ::mkdtemp(root) ? std::string(root) : std::string();
+    }
+    static void wmWriteConfig(const std::string& config, const std::string& maintainer_extra) {
+        std::ofstream(config) << "localization:\n  pipeline:\n    relocalizer: none\n"
+                                 "    map_maintainer: overlay\n    motion_prior: constant_velocity\n"
+                                 "    matcher: pp_icp\n    local_map: radius_submap\n"
+                                 "  maintainer:\n    shadow: false\n"
+                              << maintainer_extra;
+    }
+    // 一帧关键帧 (就是"原始地图"): 点的反射率故意写成 200, 不等于任何 W
+    static MapData wmMapData(const std::string& map_id, std::initializer_list<float> xs) {
+        MapData data;
+        data.meta.map_id = map_id;
+        KeyFrame k;
+        k.cloud.reset(new CloudType);
+        for (float x : xs) {
+            PointType p{};
+            p.x = x;
+            p.y = 0.0f;
+            p.z = 0.0f;
+            p.intensity = 200.0f;
+            k.cloud->push_back(p);
+        }
+        data.keyframes.push_back(k);
+        return data;
+    }
+    static void wmWriteBasePcd(const std::string& map_stem, std::initializer_list<float> xs) {
+        pcl::PointCloud<pcl::PointXYZINormal> cloud;
+        for (float x : xs) {
+            pcl::PointXYZINormal p;
+            p.x = x;
+            p.y = 0.0f;
+            p.z = 0.0f;
+            p.intensity = 200.0f;
+            cloud.push_back(p);
+        }
+        ASSERT_EQ(pcl::io::savePCDFileBinary(map_stem + ".pcd", cloud), 0);
+    }
+    static std::unique_ptr<LocalizationPipeline> wmPipe(const std::string& config) {
+        auto loc = std::make_unique<LocalizationPipeline>();
+        if (!loc->init(config)) loc.reset();
+        return loc;
+    }
+    static bool wmExists(const std::string& path) {
+        std::ifstream f(path);
+        return f.good();
+    }
+    static std::string wmBytes(const std::string& path) {
+        std::ifstream f(path, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    }
+    static bool wmWaitIdle(LocalizationPipeline& loc) {
+        std::unique_lock<std::mutex> lk(loc.m_save_mu);
+        return loc.m_save_cv.wait_for(lk, std::chrono::seconds(8),
+                                      [&] { return !loc.m_save_req && !loc.m_save_busy; });
+    }
+    /// 驱动一次保存 (把"下次保存时刻"当成现在): 请求被接受且落盘线程已经空闲
+    static bool wmDriveSave(LocalizationPipeline& loc) {
+        return loc.requestWorkingMapSave(loc.m_next_save) && wmWaitIdle(loc);
+    }
+    static void wmExpectNoTempLeft(const std::string& working) {
+        EXPECT_FALSE(wmExists(working + ".tmp")) << "临时文件必须已改名或已删除";
+    }
+
+    // 版本混用的 U2: 认不出 -> 两条路径都不覆盖、不重生成、不保存, 文件一个字节不变
+    static void verifyWorkingMapFileProtectionRejected() {
+        const std::string root = wmMkRoot();
+        ASSERT_FALSE(root.empty());
+        const std::string folder = root + "/floor1";
+        ASSERT_EQ(::mkdir(folder.c_str(), 0700), 0);
+        const std::string config = root + "/test.yaml";
+        wmWriteConfig(config, "");
+        auto loc = wmPipe(config);
+        ASSERT_TRUE(loc);
+        const std::string working = workingMapPath(folder + "/map");
+        std::vector<legacy_wm_fixture::Pt> pts(3);
+        const std::uint8_t versions[3] = {2, 2, 3};
+        for (int i = 0; i < 3; ++i) {
+            pts[i].x = 1.0f + static_cast<float>(i);
+            pts[i].w = 0.5f;
+            pts[i].wm_version = versions[i];
+        }
+        ASSERT_TRUE(legacy_wm_fixture::writeRaw(working, legacy_wm_fixture::kU2, pts));
+        const std::string before = wmBytes(working);
+
+        // xzmap 路径: 定位用传入的原始点云在内存里播种, 照常进行
+        ASSERT_TRUE(loc->setMapData(wmMapData(folder + "/map", {1.0f, 2.0f, 3.0f})));
+        EXPECT_TRUE(loc->m_working_map_rejected.load());
+        EXPECT_FALSE(loc->m_working_map_needs_rewrite.load());
+        ASSERT_EQ(loc->m_model->size(), 3u);
+        for (const auto& m : loc->m_model->meta) EXPECT_FLOAT_EQ(m.w, 128.0f * kT);
+        EXPECT_FALSE(loc->requestWorkingMapSave(loc->m_next_save));
+        EXPECT_EQ(wmBytes(working), before);
+        wmExpectNoTempLeft(working);
+
+        // pcd 路径: 从 map.pcd 播种, 但不重生成工作图 (原来会直接覆盖)
+        const std::string folder2 = root + "/floor2";
+        ASSERT_EQ(::mkdir(folder2.c_str(), 0700), 0);
+        wmWriteBasePcd(folder2 + "/map", {1.0f, 2.0f, 3.0f});
+        const std::string working2 = workingMapPath(folder2 + "/map");
+        ASSERT_TRUE(legacy_wm_fixture::writeRaw(working2, legacy_wm_fixture::kU2, pts));
+        ASSERT_TRUE(loc->setMap(folder2 + "/map.pcd"));      // pcd 路径: 传带扩展名的底图文件
+        EXPECT_TRUE(loc->m_working_map_rejected.load());
+        ASSERT_EQ(loc->m_model->size(), 3u);
+        for (const auto& m : loc->m_model->meta) EXPECT_FLOAT_EQ(m.w, 128.0f * kT);
+        EXPECT_EQ(wmBytes(working2), before);      // 内容与另一份相同: 仍然是被拒绝的那份
+        EXPECT_FALSE(loc->requestWorkingMapSave(loc->m_next_save));
+        wmExpectNoTempLeft(working2);
+    }
+
+    // 工作图不存在: 内存里播种 (反射率不被当成 W), 第一次保存原子地创建文件, 不留临时文件
+    static void verifyWorkingMapFileProtectionFirstSave() {
+        const std::string root = wmMkRoot();
+        ASSERT_FALSE(root.empty());
+        const std::string folder = root + "/floor1";
+        ASSERT_EQ(::mkdir(folder.c_str(), 0700), 0);
+        const std::string config = root + "/test.yaml";
+        wmWriteConfig(config, "");
+        auto loc = wmPipe(config);
+        ASSERT_TRUE(loc);
+        const std::string working = workingMapPath(folder + "/map");
+        EXPECT_FALSE(wmExists(working));
+
+        // xzmap 路径: 装图时不写盘, 由周期保存创建
+        ASSERT_TRUE(loc->setMapData(wmMapData(folder + "/map", {1.1f, 2.2f, 3.3f})));
+        EXPECT_FALSE(loc->m_working_map_rejected.load());
+        EXPECT_FALSE(loc->m_working_map_needs_rewrite.load());
+        ASSERT_TRUE(wmDriveSave(*loc));
+        EXPECT_EQ(loc->m_save_ok_n.load(), 1u);
+        MapModel saved;
+        WorkingMapLoadResult info;
+        ASSERT_TRUE(saved.load(working, &info));
+        EXPECT_EQ(info.format, WorkingMapFormat::U2);
+        ASSERT_EQ(saved.size(), 3u);
+        for (const auto& m : saved.meta) EXPECT_FLOAT_EQ(m.w, 128.0f * kT);   // 不是反射率的 200
+        wmExpectNoTempLeft(working);
+
+        // pcd 路径: 装图时当场生成并写盘 (临时文件 + 改名)
+        const std::string folder2 = root + "/floor2";
+        ASSERT_EQ(::mkdir(folder2.c_str(), 0700), 0);
+        wmWriteBasePcd(folder2 + "/map", {1.1f, 2.2f, 3.3f});
+        const std::string working2 = workingMapPath(folder2 + "/map.pcd");
+        ASSERT_TRUE(loc->setMap(folder2 + "/map.pcd"));
+        EXPECT_FALSE(loc->m_working_map_rejected.load());
+        EXPECT_FALSE(loc->m_working_map_needs_rewrite.load());   // 刚生成的就是 U2
+        ASSERT_TRUE(wmExists(working2));
+        wmExpectNoTempLeft(working2);
+        ASSERT_TRUE(saved.load(working2, &info));
+        EXPECT_EQ(info.format, WorkingMapFormat::U2);
+        ASSERT_EQ(saved.size(), 3u);
+        for (const auto& m : saved.meta) EXPECT_FLOAT_EQ(m.w, 128.0f * kT);
+    }
+
+    // 读入旧格式 (L1): 内存里已经是 0~1; 没有投任何票, 下一次允许保存时就升级成 U2, 之后没变化不再写
+    static void verifyWorkingMapFileProtectionLegacyRewrite() {
+        const std::string root = wmMkRoot();
+        ASSERT_FALSE(root.empty());
+        const std::string folder = root + "/floor1";
+        ASSERT_EQ(::mkdir(folder.c_str(), 0700), 0);
+        const std::string config = root + "/test.yaml";
+        wmWriteConfig(config, "");
+        auto loc = wmPipe(config);
+        ASSERT_TRUE(loc);
+        const std::string working = workingMapPath(folder + "/map");
+        const float ws[3] = {128.0f, 64.0f, 8.0f};             // 旧刻度
+        std::vector<legacy_wm_fixture::Pt> pts(3);
+        for (int i = 0; i < 3; ++i) {
+            pts[i].x = 1.0f + static_cast<float>(i);
+            pts[i].w = ws[i];
+        }
+        ASSERT_TRUE(legacy_wm_fixture::writeRaw(working, legacy_wm_fixture::kL1, pts));
+
+        ASSERT_TRUE(loc->setMapData(wmMapData(folder + "/map", {1.0f, 2.0f, 3.0f})));
+        EXPECT_FALSE(loc->m_working_map_rejected.load());
+        EXPECT_TRUE(loc->m_working_map_needs_rewrite.load());
+        ASSERT_EQ(loc->m_model->size(), 3u);
+        for (int i = 0; i < 3; ++i) EXPECT_FLOAT_EQ(loc->m_model->meta[i].w, ws[i] * kT);
+
+        ASSERT_TRUE(wmDriveSave(*loc));                        // 没有任何新票也要重写
+        EXPECT_EQ(loc->m_save_ok_n.load(), 1u);
+        EXPECT_FALSE(loc->m_working_map_needs_rewrite.load());
+        MapModel saved;
+        WorkingMapLoadResult info;
+        ASSERT_TRUE(saved.load(working, &info));
+        EXPECT_EQ(info.format, WorkingMapFormat::U2);
+        EXPECT_FALSE(info.needs_rewrite);
+        ASSERT_EQ(saved.size(), 3u);
+        for (int i = 0; i < 3; ++i) EXPECT_FLOAT_EQ(saved.meta[i].w, ws[i] * kT);   // 只除过一次 255
+        wmExpectNoTempLeft(working);
+
+        EXPECT_FALSE(loc->requestWorkingMapSave(loc->m_next_save));   // 没有变化: 不再写
+    }
+
+    // T03 的组合: 旧图配新单位的配置, 与新图配旧刻度的配置, 读进来是一样的
+    static void verifyWorkingMapFileProtectionUnitsRoundTrip() {
+        const std::string root = wmMkRoot();
+        ASSERT_FALSE(root.empty());
+        const float w128 = 128.0f * kT;
+        std::vector<legacy_wm_fixture::Pt> pts(3);
+        for (int i = 0; i < 3; ++i) {
+            pts[i].x = 1.0f + static_cast<float>(i);
+            pts[i].w = 128.0f;               // (a) L1: 旧刻度的 128
+        }
+        double w_min_a = 0.0;
+        std::vector<float> w_a;
+        {
+            const std::string folder = root + "/a";
+            ASSERT_EQ(::mkdir(folder.c_str(), 0700), 0);
+            wmWriteConfig(root + "/a.yaml", "    weight_scale: unit\n    match_w_min: 0.5019607843137255\n");
+            auto loc = wmPipe(root + "/a.yaml");
+            ASSERT_TRUE(loc);
+            ASSERT_TRUE(legacy_wm_fixture::writeRaw(workingMapPath(folder + "/map"), legacy_wm_fixture::kL1, pts));
+            ASSERT_TRUE(loc->setMapData(wmMapData(folder + "/map", {1.0f, 2.0f, 3.0f})));
+            w_min_a = loc->m_local_map_cfg.w_min;
+            for (const auto& m : loc->m_model->meta) w_a.push_back(m.w);
+        }
+        {
+            const std::string folder = root + "/b";
+            ASSERT_EQ(::mkdir(folder.c_str(), 0700), 0);
+            wmWriteConfig(root + "/b.yaml", "    weight_scale: legacy255\n    match_w_min: 128\n");
+            auto loc = wmPipe(root + "/b.yaml");
+            ASSERT_TRUE(loc);
+            for (auto& p : pts) p.w = w128;   // (b) U2: 128/255
+            ASSERT_TRUE(legacy_wm_fixture::writeRaw(workingMapPath(folder + "/map"), legacy_wm_fixture::kU2, pts));
+            ASSERT_TRUE(loc->setMapData(wmMapData(folder + "/map", {1.0f, 2.0f, 3.0f})));
+            EXPECT_DOUBLE_EQ(loc->m_local_map_cfg.w_min, w_min_a);
+            EXPECT_DOUBLE_EQ(loc->m_maintainer_cfg.match_w_min, 128.0 / 255.0);
+            ASSERT_EQ(loc->m_model->size(), w_a.size());
+            for (size_t i = 0; i < w_a.size(); ++i) EXPECT_FLOAT_EQ(loc->m_model->meta[i].w, w_a[i]);
+        }
+    }
 };
 } // namespace rosiwit_slam
 
@@ -523,6 +768,19 @@ TEST(SlamPipeline, WorkingMapRetryAndFloorIsolation) {
 }
 TEST(SlamPipeline, RelocalizerEnvironmentRefreshesOnReplaceAndClear) {
     LocalizationTestAccess::verifyEnvironmentRefresh();
+}
+// ---- 工作图文件保护 (任务书 3.1) ----
+TEST(LocalizationPipeline, WorkingMapFileProtectionRejectedFileIsNeverOverwritten) {
+    LocalizationTestAccess::verifyWorkingMapFileProtectionRejected();
+}
+TEST(LocalizationPipeline, WorkingMapFileProtectionFirstSaveIsAtomic) {
+    LocalizationTestAccess::verifyWorkingMapFileProtectionFirstSave();
+}
+TEST(LocalizationPipeline, WorkingMapFileProtectionLegacyLoadIsRewrittenAsU2) {
+    LocalizationTestAccess::verifyWorkingMapFileProtectionLegacyRewrite();
+}
+TEST(LocalizationPipeline, WorkingMapFileProtectionLegacyFileWithUnitConfigMatchesUnitFileWithLegacyConfig) {
+    LocalizationTestAccess::verifyWorkingMapFileProtectionUnitsRoundTrip();
 }
 
 int main(int argc, char** argv) {
