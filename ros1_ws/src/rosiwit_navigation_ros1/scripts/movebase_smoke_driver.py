@@ -19,8 +19,12 @@ import tf2_ros
 
 from geometry_msgs.msg import Pose2D, PoseStamped, TransformStamped, Twist
 from nav_msgs.msg import OccupancyGrid, Odometry
+from actionlib_msgs.msg import GoalID
 from std_srvs.srv import Trigger
-from xzrobot_ros_dependency.msg import NaviCmdActionAction, NaviCmdActionGoal
+from xzrobot_ros_dependency.msg import NaviCmdActionAction, NaviCmdActionGoal, SlamInfo
+from sensor_msgs.msg import LaserScan
+from std_msgs.msg import String
+from rosgraph_msgs.msg import Clock
 
 ACTION = "/navtest/RobotNaviCmdAction"
 CMD_TOPIC = "/navtest/movebase_cmd_vel"
@@ -28,6 +32,15 @@ CMD_TOPIC = "/navtest/movebase_cmd_vel"
 failures = []
 feedback_seen = {"percent": 0.0, "navi_state": 0, "count": 0}
 last_cmd = {"linear": 0.0, "angular": 0.0}
+scan_enabled = threading.Event()
+scan_enabled.set()
+native_cmd = [None]
+edge_wall = threading.Event()
+base_position = [(0.,0.)]
+
+def on_native(msg):
+    native_cmd[0] = (msg.linear.x, msg.angular.z)
+
 
 
 def check(name, ok, detail=""):
@@ -47,33 +60,62 @@ def on_cmd(msg):
     last_cmd["angular"] = msg.angular.z
 
 
-def publish_static_tf():
-    broadcaster = tf2_ros.StaticTransformBroadcaster()
+def start_odom():
+    broadcaster = tf2_ros.TransformBroadcaster()
     transform = TransformStamped()
     transform.header.stamp = rospy.Time.now()
     transform.header.frame_id = "map"
     transform.child_frame_id = "base_footprint"
     transform.transform.rotation.w = 1.0
-    broadcaster.sendTransform(transform)
-
-
-def start_odom():
     publisher = rospy.Publisher("/odom", Odometry, queue_size=1)
+    laser = rospy.Publisher("/scan", LaserScan, queue_size=1)
+    slam = rospy.Publisher("/slam/info", SlamInfo, queue_size=1)
+    scan = LaserScan()
+    scan.header.frame_id = "base_footprint"
+    scan.angle_min, scan.angle_max = -math.pi, math.pi
+    scan.angle_increment = math.pi/180
+    scan.range_min, scan.range_max = .05, 10.
+    scan.ranges = [4.] * 361
+    free_ranges = scan.ranges
+    wall_ranges = list(free_ranges)
+    for i in range(361):
+        angle = scan.angle_min + i*scan.angle_increment
+        if math.sin(angle) > .45:
+            wall_ranges[i] = .68/math.sin(angle)
+    info = SlamInfo()
+    info.slam_state, info.location_status, info.matching_degree = SlamInfo.LOCALIZATION, SlamInfo.SUCCESS, 1.
+
 
     def loop():
         rate = rospy.Rate(20)
+        x = y = yaw = 0.
+        previous = rospy.Time.now()
         while not rospy.is_shutdown():
             msg = Odometry()
             msg.header.stamp = rospy.Time.now()
             msg.header.frame_id = "map"
             msg.child_frame_id = "base_footprint"
-            msg.pose.pose.orientation.w = 1.0
-            # DWA/MPPI 会按 odom 的当前速度做加速度限制; 假 odom 必须回填
-            # 上一条控制量, 否则永远从 0 加速, 只能看到 0.03m/s.
+            dt = max(0., min(.1, (msg.header.stamp-previous).to_sec()))
+            previous = msg.header.stamp
+            yaw += dt*last_cmd["angular"]
+            x += dt*last_cmd["linear"]*math.cos(yaw)
+            y += dt*last_cmd["linear"]*math.sin(yaw)
+            base_position[0] = (x,y)
+            transform.header.stamp = msg.header.stamp
+            transform.transform.translation.x = msg.pose.pose.position.x = x
+            transform.transform.translation.y = msg.pose.pose.position.y = y
+            transform.transform.rotation.z = msg.pose.pose.orientation.z = math.sin(.5*yaw)
+            transform.transform.rotation.w = msg.pose.pose.orientation.w = math.cos(.5*yaw)
             msg.twist.twist.linear.x = last_cmd["linear"]
             msg.twist.twist.angular.z = last_cmd["angular"]
             try:
+                broadcaster.sendTransform(transform)
                 publisher.publish(msg)
+                slam.publish(info)
+                if scan_enabled.is_set():
+                    scan.ranges = wall_ranges if edge_wall.is_set() else free_ranges
+                    scan.header.stamp = msg.header.stamp
+                    laser.publish(scan)
             except rospy.ROSException:
                 break  # 退出时 publisher 已关闭, 不是测试失败
             try:
@@ -86,7 +128,7 @@ def start_odom():
     thread.start()
 
 
-def publish_map():
+def publish_map(barrier=None):
     publisher = rospy.Publisher("/map", OccupancyGrid, queue_size=1, latch=True)
     grid = OccupancyGrid()
     grid.header.stamp = rospy.Time.now()
@@ -98,6 +140,10 @@ def publish_map():
     grid.info.origin.position.y = -5.0
     grid.info.origin.orientation.w = 1.0
     grid.data = [0] * (200 * 200)
+    if barrier is not None:
+        column = int((barrier+5.)/.05)
+        for j in range(200):
+            grid.data[200*j+column] = 100
     deadline = time.time() + 10.0
     while publisher.get_num_connections() == 0 and time.time() < deadline:
         rospy.sleep(0.1)
@@ -131,12 +177,41 @@ def wait_until(predicate, timeout=4.0):
     return False
 
 
+def start_private_clock():
+    clock = rospy.Publisher("/clock", Clock, queue_size=1)
+    running = threading.Event()
+    running.set()
+
+    def loop():
+        t = 1000.
+        prev = time.time()
+        while not rospy.is_shutdown():
+            current = time.time()
+            if running.is_set():
+                t += max(0., current-prev)
+                try:
+                    clock.publish(Clock(rospy.Time.from_sec(t)))
+                except rospy.ROSException:
+                    return
+            prev = current
+            time.sleep(.005)
+
+    thread = threading.Thread(target=loop)
+    thread.setDaemon(True)
+    thread.start()
+    return running
+
+
 def main():
     rospy.init_node("navtest_driver")
-    publish_static_tf()
-    publish_map()
+    clock = start_private_clock() if rospy.get_param("/use_sim_time", False) else None
+    if clock:
+        time.sleep(.5)
+    map_pub = publish_map()
+    cancel_pub = rospy.Publisher(ACTION + "/cancel", GoalID, queue_size=1)
     start_odom()
     rospy.Subscriber(CMD_TOPIC, Twist, on_cmd)
+    rospy.Subscriber("/navtest/cmd_vel", Twist, on_native)
     rospy.sleep(0.5)
 
     client = actionlib.SimpleActionClient(ACTION, NaviCmdActionAction)
@@ -230,7 +305,9 @@ def main():
     last_cmd["linear"] = 0.0
     goal_pub = rospy.Publisher("/navtest/move_base_simple/goal", PoseStamped,
                                queue_size=1)
-    rospy.sleep(0.3)
+    # Transport negotiation is independent of simulated time. A fixed
+    # delay can drop the only goal before TCPROS has a subscriber.
+    check("RViz goal subscriber ready",wait_until(lambda: goal_pub.get_num_connections()>0))
     rviz_goal = PoseStamped()
     rviz_goal.header.frame_id = "map"
     rviz_goal.header.stamp = rospy.Time.now()
@@ -248,6 +325,86 @@ def main():
               "v=%.3f w=%.3f" % (last_cmd["linear"], last_cmd["angular"]))
     except rospy.ServiceException as exc:
         check("RViz goal 可被 /nav_stop 停止", False, str(exc))
+
+    # Replace A by B then send a late cancel for A. The fresh command
+    # must remain owned by B. Finally starve scan on both velocity topics.
+    second = actionlib.SimpleActionClient(ACTION, NaviCmdActionAction)
+    second.wait_for_server(rospy.Duration(5.))
+    client.send_goal(make_goal(6))
+    check("A rotation active", wait_until(lambda: last_cmd["angular"] > .05))
+    old_goal_id = client.gh.comm_state_machine.action_goal.goal_id
+    second.send_goal(make_goal(3, [(0.,0.,0.),(.5,0.,0.),(1.,0.,0.)]))
+    check("A preempted", client.wait_for_result(rospy.Duration(3.)) and
+          client.get_state() == actionlib.GoalStatus.PREEMPTED)
+    cancel_pub.publish(old_goal_id)
+    check("late cancel leaves B active", wait_until(lambda: last_cmd["linear"] > .05)
+          and second.get_state() == actionlib.GoalStatus.ACTIVE)
+    # Invalid requests must be rejected before disturbing B.
+    client.send_goal(make_goal(3, [(0.,0.,0.)]*20001))
+    check("oversize rejected without preempting B", client.wait_for_result(rospy.Duration(3.))
+          and client.get_state() == actionlib.GoalStatus.REJECTED
+          and second.get_state() == actionlib.GoalStatus.ACTIVE)
+    scan_enabled.clear()
+    rospy.sleep(1.1)
+    check("scan timeout stops both topics", native_cmd[0] == (0.,0.) and
+          last_cmd["linear"] == 0 and last_cmd["angular"] == 0)
+    check("stale scan terminates B", second.wait_for_result(rospy.Duration(2.)) and
+          second.get_result().tracking_path_result == -6)
+    scan_enabled.set()
+    rospy.sleep(.5)
+    client.send_goal(make_goal(20,[(-1.,-1.,0.),(2.,-1.,0.),(2.,1.,0.),(-1.,1.,0.)]))
+    check("coverage starts",wait_until(lambda: abs(last_cmd["linear"])+abs(last_cmd["angular"])>.05))
+    client.cancel_goal()
+    check("coverage preempted",client.wait_for_result(rospy.Duration(3.)) and
+          client.get_state() == actionlib.GoalStatus.PREEMPTED)
+    if clock:
+        client.send_goal(make_goal(6))
+        check("moving before clock pause", wait_until(lambda: last_cmd["angular"]>.05)
+              and client.get_state() == actionlib.GoalStatus.ACTIVE)
+        clock.clear()
+        try:
+            # ROS timers and synthetic sensors stop. The independent watchdog
+            # must still send a fresh zero to both publishers on wall time.
+            time.sleep(.85)
+            check("watchdog stops with frozen ROS time", native_cmd[0] == (0.,0.) and
+                  last_cmd["linear"] == 0 and last_cmd["angular"] == 0)
+            client.cancel_goal()
+            time.sleep(.15)
+        finally:
+            clock.set()
+        rospy.sleep(.3)
+        check("no resurrection on clock resume", native_cmd[0] == (0.,0.) and
+              last_cmd["linear"] == 0 and last_cmd["angular"] == 0)
+
+    if rospy.get_param("/navtest/navtest/edge_cleaning_enabled", False):
+        edge = rospy.Publisher("/edge_cleaning_cmd",String,queue_size=1)
+        wait_until(lambda: edge.get_num_connections()>0)
+        edge_wall.set()
+        rospy.sleep(.3)
+        edge.publish("left")
+        check("left wall acquired",wait_until(lambda: last_cmd["linear"] > .05))
+        edge_wall.clear()
+        rospy.sleep(.8)
+        check("lost wall stops both outputs",native_cmd[0] == (0.,0.) and
+              last_cmd["linear"] == 0 and last_cmd["angular"] == 0)
+        edge.publish("stop")
+        rospy.sleep(.15)
+
+    if rospy.get_param("/navtest/navtest/test_partial_coverage",False):
+        # A barrier through the front overhang. The axle cell is free, but
+        # moving or turning across the wall must not be permitted.
+        x,y = base_position[0]
+        map_pub = publish_map(x+.39)
+        rospy.sleep(.6)
+        client.send_goal(make_goal(20,[(x-1.,y-1.,0.),(x+2.,y-1.,0.),
+                                      (x+2.,y+1.,0.),(x-1.,y+1.,0.)]))
+        result = wait_result(client,5.)
+        check("partial coverage reports -16 and actual area",result is not None and
+              result.tracking_path_result == -16 and 0 < result.execution_percent < 1 and
+              result.clean_area > 0, "code=%d progress=%.4f area=%.3f" %
+              (result.tracking_path_result,result.execution_percent,result.clean_area) if result else "timeout")
+        check("partial coverage stopped",native_cmd[0] == (0.,0.) and
+              last_cmd["linear"] == 0 and last_cmd["angular"] == 0)
 
     print("")
     if failures:

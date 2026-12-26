@@ -219,6 +219,8 @@ struct ControllerConfig
   double nmpc_wheel_jerk_weight = 0.0;
   double drive_track = 0.0; // effective left-to-right contact spacing (m)
   bool nmpc_contouring = false;
+  bool nmpc_continuous_progress = false;
+  bool mppi_increment_sampling = false;
   double nmpc_budget_ms = 0.0;
   double mppi_smooth_weight = 0.0;
   // ---- DWA (ignored by other controllers) ----

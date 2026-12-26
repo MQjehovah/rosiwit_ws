@@ -1,0 +1,6 @@
+# Isolated simulated wall and blocked-coverage tests. Do not deploy.
+edge_cleaning_enabled: true
+edge_supervision: true
+edge_predictive: true
+test_partial_coverage: true
+coverage_retry_timeout: 1.0

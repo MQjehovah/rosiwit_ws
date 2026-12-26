@@ -60,6 +60,8 @@ public:
   double lastEffectiveSampleSize() const { return last_ess_; }
 
 private:
+  friend class MppiSampler;
+  uint64_t path_version_ = 0;
   struct Control { double v{0.0}; double w{0.0}; };
 
   size_t nearestPathIndex(const core::Pose2D& pose) const;
@@ -83,7 +85,7 @@ private:
   double refYawAt(size_t i) const;
   double lateralErrorAt(const core::Pose2D& p, size_t i) const;
   /// footprint 离最近障碍的间隙 (m); *collide = 有采样点压在致命格上.
-  double clearanceAt(const core::Pose2D& p, bool* collide) const;
+  double clearanceAt(const core::Pose2D& p, bool* collide, bool executing = false) const;
   /// 参考序列: ref_v_[t] = 速度剖面上限包络, ref_w_[t] = 曲率前馈,
   /// ref_clear_[t] = 参考轨迹自己的间隙; 返回斜坡在时域内走过的弧长.
   double buildReference(const core::Pose2D & pose, double base_v);

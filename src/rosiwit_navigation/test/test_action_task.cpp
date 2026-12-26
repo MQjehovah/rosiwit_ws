@@ -116,6 +116,21 @@ TEST(ActionTask, RotateWrapsAcrossPi)
   EXPECT_NEAR(std::remainder(target - (-170.0 * M_PI / 180.0), 2.0 * M_PI), M_PI, 1e-9);
 }
 
+TEST(ActionTask, HalfTurnKeepsRequestedDirectionAtWrap)
+{
+  ActionTask task;
+  task.configure(testConfig());
+  ActionTaskCommand cmd;
+  cmd.kind = ActionKind::ROTATE;
+  for (double yaw : {-.01, .01, .000321, 2.5, -2.5}) {
+    for (double sign : {1.,-1.}) {
+      cmd.rotate_angle = sign*M_PI;
+      ASSERT_TRUE(task.start(cmd,pose(0,0,yaw),0.));
+      EXPECT_GT(sign*task.rotationCommand(pose(0,0,yaw)),0.);
+    }
+  }
+}
+
 TEST(ActionTask, BackOffCompletesAtRequestedDistance)
 {
   ActionTask task;

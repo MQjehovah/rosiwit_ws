@@ -78,6 +78,7 @@ MppiController::MppiController()
 : name_("mppi"), logger_("mppi") {}
 
 bool MppiController::initialize(const core::ControllerConfig& config) {
+  ++path_version_;
   cfg_ = config;
   max_vx_ = config.max_linear_velocity > 0.0 ? config.max_linear_velocity : 0.5;
   max_vw_ = config.max_angular_velocity > 0.0 ? config.max_angular_velocity : 1.0;
@@ -195,6 +196,7 @@ size_t MppiController::nearestIndexNear(const core::Path& path,
 }
 
 void MppiController::setPath(const core::Path& path) {
+  ++path_version_;
   const core::Path path_in = resamplePath(path, cfg_.path_resample_step);
   const core::Pose2D last_pose = last_pose_;
   const bool have_pose = has_last_pose_;
@@ -259,6 +261,7 @@ void MppiController::setPath(const core::Path& path) {
 }
 
 void MppiController::setTrajectory(const core::TimedTrajectory& traj) {
+  ++path_version_;
   traj_ = traj;
   rebuildSpeedProfile();
 }
@@ -421,20 +424,23 @@ double MppiController::lateralErrorAt(const core::Pose2D& p, size_t i) const {
 // footprint 离最近障碍的间隙 (m). *collide = 有采样点压在致命格上.
 // 距离场来自 setLocalCostmap(); 没有局部图时退回障碍圆 (圆模型是粗的,
 // 只用于无图场景, 不作为主判据).
-double MppiController::clearanceAt(const core::Pose2D& p, bool* collide) const {
+double MppiController::clearanceAt(const core::Pose2D& p, bool* collide, bool executing) const {
   *collide = false;
   if (has_local_costmap_) {
     const auto& info = local_costmap_.info;
     const double res = info.resolution;
     const int w = static_cast<int>(info.width);
     const int h = static_cast<int>(info.height);
-    if (res <= 1e-6 || w <= 0 || h <= 0) return 10.0;
+    if (!(res > 1e-6) || w <= 0 || h <= 0) { *collide = true; return 0.; }
     const double ox = info.origin.position.x;
     const double oy = info.origin.position.y;
     if (footprint_samples_.empty()) {
       const int gx = static_cast<int>(std::floor((p.x - ox) / res));
       const int gy = static_cast<int>(std::floor((p.y - oy) / res));
-      if (gx < 0 || gy < 0 || gx >= w || gy >= h) return 10.0;   // 窗口外: 无信息
+      if (gx < 0 || gy < 0 || gx >= w || gy >= h) {
+        if (!executing) return 10.;
+        *collide = true; return 0.;
+      }
       const float d = clearance_[static_cast<size_t>(gy) * w + gx];
       if (d <= 1e-6f) { *collide = true; return 0.0; }
       return d;
@@ -446,7 +452,12 @@ double MppiController::clearanceAt(const core::Pose2D& p, bool* collide) const {
       const double wy = p.y + s * smp.first + c * smp.second;
       const int gx = static_cast<int>(std::floor((wx - ox) / res));
       const int gy = static_cast<int>(std::floor((wy - oy) / res));
-      if (gx < 0 || gy < 0 || gx >= w || gy >= h) continue;   // 窗口外: 无信息
+      if (gx < 0 || gy < 0 || gx >= w || gy >= h) {
+        // The rolling window need not contain a multi-second prediction.
+        // Only a fully observed first command can be dispatched.
+        if (!executing) continue;
+        *collide = true; return 0.;
+      }
       const float d = clearance_[static_cast<size_t>(gy) * w + gx];
       if (d <= 1e-6f) { *collide = true; return 0.0; }
       dmin = std::min(dmin, static_cast<double>(d));
@@ -725,10 +736,18 @@ core::VelocityCommand MppiController::computeVelocityCommand(
     int len = 0;            // 本样本实际推演过的步数 (碰撞后不再写)
     bool collided = false;
 
+    // Gaussian proposals in normalized control increments. Score likelihood
+    // before clipping. Keep the legacy coloured-noise sampler independent.
+    std::normal_distribution<double> standard(0.,1.);
     for (int t = 0; t < H; ++t) {
       const size_t ti = static_cast<size_t>(t);
       double v = nominal_[ti].v - v_sign * brake + noise_v(rng_);
-      if (smooth_weight_ > 0) {
+      if (cfg_.mppi_increment_sampling) {
+        const double mean = std::clamp((nominal_[ti].v-v_prev)/dv_win,-1.,1.);
+        const double eps = standard(rng_);
+        v = v_prev + dv_win*(mean+eps);
+        cost += lambda_*(mean*eps + .5*mean*mean);
+      } else if (smooth_weight_ > 0) {
         const double dv = std::clamp(v-v_prev, -dv_win, dv_win);
         v = v_prev + 0.5*(dv_last + dv);
       }
@@ -741,7 +760,12 @@ core::VelocityCommand MppiController::computeVelocityCommand(
       const double speed_scale = (v_ref_t > 0.05)
         ? std::clamp(std::fabs(v) / v_ref_t, 0.0, 1.5) : 1.0;
       double w = ref_w_[ti] * speed_scale + resid_w_[ti] + bias + ar;
-      if (smooth_weight_ > 0) {
+      if (cfg_.mppi_increment_sampling) {
+        const double mean = std::clamp((nominal_[ti].w-w_prev)/dw_win,-1.,1.);
+        const double eps = standard(rng_);
+        w = w_prev + dw_win*(mean+eps);
+        cost += lambda_*(mean*eps + .5*mean*mean);
+      } else if (smooth_weight_ > 0) {
         const double dw = std::clamp(w-w_prev, -dw_win, dw_win);
         w = w_prev + 0.5*(dw_last + dw);
       }
@@ -967,7 +991,7 @@ core::VelocityCommand MppiController::computeVelocityCommand(
       for (int s2 = 0; s2 < substeps; ++s2) {
         p = integrate(p, v, w, sub_dt);
         bool hit = false;
-        const double d = clearanceAt(p, &hit);
+        const double d = clearanceAt(p, &hit, t == 0);
         if (hit || d <= 1e-6) {
           // Already in contact at the start of the tick: allow the first
           // substep only as a monotone peel-off, but never a new contact.
@@ -1077,6 +1101,7 @@ double MppiController::getProgress() const {
 }
 
 void MppiController::reset() {
+  ++path_version_;
   idx_ = 0;
   path_.points.clear();
   s_.clear();

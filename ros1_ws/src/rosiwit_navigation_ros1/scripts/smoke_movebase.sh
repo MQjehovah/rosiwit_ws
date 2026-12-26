@@ -27,10 +27,13 @@ fi
 
 export ROS_MASTER_URI="http://127.0.0.1:${port}"
 export ROS_IP=127.0.0.1
-export ROS_HOME="${ROS_HOME:-/tmp/rosiwit_movebase_smoke}"
-
-rm -rf "$ROS_HOME"
-mkdir -p "$ROS_HOME"
+if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1024 ] || [ "$port" -gt 65535 ] ||
+   [ "$port" -eq 11311 ] || rosparam list >/dev/null 2>&1; then
+    echo "Need an unused private ROS port"
+    exit 2
+fi
+ROS_HOME="$(mktemp -d /tmp/rosiwit_movebase_smoke.XXXXXXXX)" || exit 2
+export ROS_HOME
 
 cleanup() {
     [ -n "${NODE_PID:-}" ] && kill "$NODE_PID" 2>/dev/null
@@ -39,24 +42,31 @@ cleanup() {
 }
 trap cleanup EXIT
 
-roscore -p "$port" >/tmp/movebase_smoke_core.log 2>&1 &
+roscore -p "$port" >"$ROS_HOME"/movebase_smoke_core.log 2>&1 &
 CORE_PID=$!
 for _ in $(seq 1 40); do
     rosparam list >/dev/null 2>&1 && break
     sleep 0.5
 done
+kill -0 "$CORE_PID" 2>/dev/null && rosparam list >/dev/null 2>&1 || exit 2
+if [ "${NAV_TEST_CLOCK:-0}" = 1 ]; then
+    rosparam set /use_sim_time true || exit 2
+fi
 
 # 用真实部署配置 (default.yaml) 跑, 只把两个输出话题改到 /navtest,
 # 避免碰到实车 (私有 master 本身也不会影响实车).
 CONFIG="$(rospack find rosiwit_navigation_ros1)/config/default.yaml"
-rosparam load "$CONFIG" /navtest/navtest
+rosparam load "$CONFIG" /navtest/navtest || exit 2
+if [ -n "${NAV_TEST_CONFIG:-}" ]; then
+    rosparam load "$NAV_TEST_CONFIG" /navtest/navtest || exit 2
+fi
 rosparam set /navtest/navtest/cmd_vel_topic /navtest/cmd_vel
 rosparam set /navtest/navtest/movebase_cmd_vel_topic /navtest/movebase_cmd_vel
 
 rosrun rosiwit_navigation_ros1 rosiwit_navigation_ros1_node \
     __name:=navtest __ns:=/navtest \
     _rviz_goal_topic:=/navtest/move_base_simple/goal \
-    >/tmp/movebase_smoke_node.log 2>&1 &
+    >"$ROS_HOME"/movebase_smoke_node.log 2>&1 &
 NODE_PID=$!
 
 for _ in $(seq 1 120); do
@@ -64,7 +74,9 @@ for _ in $(seq 1 120); do
     sleep 0.5
 done
 
-python "$here/movebase_smoke_driver.py"
+timeout 120s python "$here/movebase_smoke_driver.py"
 rc=$?
-echo "节点日志: /tmp/movebase_smoke_node.log"
+if ! kill -0 "$NODE_PID" 2>/dev/null; then rc=1; fi
+if [ "$rc" -ne 0 ]; then tail -30 "$ROS_HOME/movebase_smoke_node.log"; fi
+echo "节点日志: $ROS_HOME/movebase_smoke_node.log"
 exit $rc
