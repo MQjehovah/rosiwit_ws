@@ -9,12 +9,26 @@
 #include <utility>
 #include <vector>
 
+#include <string>
+
+#include <yaml-cpp/yaml.h>
+
 #include "slam_core/map_evidence.h"
+#include "slam_core/map_weight_config.h"
 
 using namespace rosiwit_slam::map_evidence;
+using rosiwit_slam::map_weight_config::normalizeLayer;
 
 namespace {
 constexpr float kT = kTickUnit;
+
+double wOf(const YAML::Node& n, const char* key) { return n[key].as<double>(); }
+
+bool contains(const std::vector<std::string>& v, const std::string& needle) {
+    for (const auto& s : v)
+        if (s.find(needle) != std::string::npos) return true;
+    return false;
+}
 }
 
 // T01：W 从 0 到 255、步长从 −8 到 8，共 256×17 组。归一化之后还原成整数，必须与整数格上的运算完全一致。
@@ -119,6 +133,127 @@ TEST(MapEvidence, ConstantsAreTheOldNumbersOver255) {
     EXPECT_FLOAT_EQ(kStaticMarkW, 128.0f / 255.0f);
     EXPECT_FLOAT_EQ(kLegacyScale, 255.0f);
     EXPECT_EQ(kMaxTicks, 255);
+}
+
+// ---- 配置的单位标识与逐键校验（任务书 2.3；T03）。每一层 YAML 按它自己的 weight_scale 换算一次 ----
+
+// 旧 YAML 里没有 weight_scale：显式的 1 是一格（1/255），不是满分。不是 W 的键原样不动。
+TEST(MapWeightConfig, LegacyExplicitOneIsOneTick) {
+    YAML::Node n = YAML::Load("persistency_hit_gain: 1\npersistency_anchor: 1\nmax_rmse: 0.2\n");
+    const auto r = normalizeLayer(n);
+    EXPECT_TRUE(r.rejected.empty());
+    EXPECT_NEAR(wOf(n, "persistency_hit_gain"), 1.0 / 255.0, 1e-12);
+    EXPECT_NEAR(wOf(n, "persistency_anchor"), 1.0 / 255.0, 1e-12);
+    EXPECT_EQ(n["weight_scale"].as<std::string>(), "unit");   // 换算之后这一层标成新单位
+    EXPECT_DOUBLE_EQ(wOf(n, "max_rmse"), 0.2);
+}
+
+TEST(MapWeightConfig, LegacyExplicitEightIsConverted) {
+    YAML::Node n = YAML::Load(
+        "persistency_hit_gain: 8\nbase_voxel_w: 128\nmatch_w_min: 128\ntarget_w_min: 16\n");
+    const auto r = normalizeLayer(n);
+    EXPECT_TRUE(r.rejected.empty());
+    EXPECT_TRUE(r.notices.empty());
+    EXPECT_NEAR(wOf(n, "persistency_hit_gain"), 8.0 / 255.0, 1e-12);
+    EXPECT_NEAR(wOf(n, "base_voxel_w"), 128.0 / 255.0, 1e-12);
+    EXPECT_NEAR(wOf(n, "match_w_min"), 128.0 / 255.0, 1e-12);
+    EXPECT_NEAR(wOf(n, "target_w_min"), 16.0 / 255.0, 1e-12);
+}
+
+TEST(MapWeightConfig, UnitExplicitOneIsNotConvertedTwice) {
+    YAML::Node n = YAML::Load("weight_scale: unit\npersistency_hit_gain: 1.0\nmatch_w_min: 0.5019607843137255\n");
+    const auto r = normalizeLayer(n);
+    EXPECT_TRUE(r.rejected.empty());
+    EXPECT_DOUBLE_EQ(wOf(n, "persistency_hit_gain"), 1.0);
+    EXPECT_NEAR(wOf(n, "match_w_min"), 128.0 / 255.0, 1e-12);
+}
+
+TEST(MapWeightConfig, UnitConflictIsRejectedPerKey) {
+    YAML::Node n = YAML::Load("weight_scale: unit\npersistency_hit_gain: 8\nbase_voxel_w: 0.5\n");
+    const auto r = normalizeLayer(n);
+    ASSERT_EQ(r.rejected.size(), 1u);
+    EXPECT_TRUE(contains(r.rejected, "persistency_hit_gain"));
+    EXPECT_FALSE(n["persistency_hit_gain"]);                   // 被拒绝的键移除：上层或代码默认值生效
+    EXPECT_DOUBLE_EQ(wOf(n, "base_voxel_w"), 0.5);             // 其余键照常
+}
+
+TEST(MapWeightConfig, OutOfRangeAndNonFiniteAreRejected) {
+    for (const char* bad : {"-1", "2", ".nan", ".inf", "not_a_number"}) {
+        YAML::Node n = YAML::Load(std::string("weight_scale: unit\nbase_voxel_w: ") + bad);
+        const auto r = normalizeLayer(n);
+        EXPECT_EQ(r.rejected.size(), 1u) << bad;
+        EXPECT_TRUE(contains(r.rejected, "base_voxel_w")) << bad;
+        EXPECT_FALSE(n["base_voxel_w"]) << bad;
+    }
+    YAML::Node legacy = YAML::Load("base_voxel_w: 300");       // 旧刻度最大 255
+    EXPECT_EQ(normalizeLayer(legacy).rejected.size(), 1u);
+}
+
+TEST(MapWeightConfig, UnknownUnitRejectsEveryWeightKey) {
+    YAML::Node n = YAML::Load("weight_scale: quarter\nbase_voxel_w: 128\nmatch_w_min: 64\nmax_rmse: 0.2\n");
+    const auto r = normalizeLayer(n);
+    EXPECT_EQ(r.rejected.size(), 2u);
+    EXPECT_TRUE(contains(r.rejected, "base_voxel_w"));
+    EXPECT_TRUE(contains(r.rejected, "match_w_min"));
+    EXPECT_TRUE(contains(r.rejected, "weight_scale"));
+    EXPECT_FALSE(n["base_voxel_w"]);                           // 不按数值大小猜单位
+    EXPECT_FALSE(n["match_w_min"]);
+    EXPECT_FALSE(n["weight_scale"]);
+    EXPECT_DOUBLE_EQ(wOf(n, "max_rmse"), 0.2);
+
+    // 单位未知但这一层没有 W 键：仍然要报出来
+    YAML::Node bare = YAML::Load("weight_scale: quarter\nradius: 60\n");
+    const auto rb = normalizeLayer(bare);
+    ASSERT_EQ(rb.rejected.size(), 1u);
+    EXPECT_TRUE(contains(rb.rejected, "weight_scale"));
+    EXPECT_FALSE(bare["weight_scale"]);
+    EXPECT_DOUBLE_EQ(wOf(bare, "radius"), 60.0);
+}
+
+TEST(MapWeightConfig, SubTickGainIsRejectedAndOffTickGainIsReported) {
+    YAML::Node tiny = YAML::Load("weight_scale: unit\npersistency_hit_gain: 0.001\n");
+    const auto r1 = normalizeLayer(tiny);
+    ASSERT_EQ(r1.rejected.size(), 1u);                         // 不足半格：每一票都会取整成 0
+    EXPECT_FALSE(tiny["persistency_hit_gain"]);
+
+    YAML::Node off = YAML::Load("weight_scale: unit\npersistency_hit_gain: 0.005\n");
+    const auto r2 = normalizeLayer(off);
+    EXPECT_TRUE(r2.rejected.empty());
+    ASSERT_EQ(r2.notices.size(), 1u);                          // 不是整格：照常生效，提示实际格数
+    EXPECT_TRUE(contains(r2.notices, "1/255"));
+    EXPECT_DOUBLE_EQ(wOf(off, "persistency_hit_gain"), 0.005);
+}
+
+TEST(MapWeightConfig, NonWeightKeysAreUntouchedAndCallIsIdempotent) {
+    YAML::Node n = YAML::Load(
+        "persistency_hit_gain: 8\nmatch_w_min: 0\nmax_rmse: 0.2\nwrite_min_fitness: 0.6\nradius: 60\n");
+    const auto r = normalizeLayer(n);
+    EXPECT_TRUE(r.rejected.empty());
+    EXPECT_TRUE(r.notices.empty());
+    EXPECT_DOUBLE_EQ(wOf(n, "match_w_min"), 0.0);              // 零是合法值：关闭新点的附加门
+    EXPECT_DOUBLE_EQ(wOf(n, "max_rmse"), 0.2);
+    EXPECT_DOUBLE_EQ(wOf(n, "write_min_fitness"), 0.6);
+    EXPECT_DOUBLE_EQ(wOf(n, "radius"), 60.0);
+
+    YAML::Emitter e1;
+    e1 << n;
+    const std::string once = e1.c_str();
+    const auto again = normalizeLayer(n);
+    EXPECT_TRUE(again.rejected.empty());
+    EXPECT_TRUE(again.notices.empty());
+    YAML::Emitter e2;
+    e2 << n;
+    EXPECT_EQ(e2.c_str(), once);                               // 第二次调用不产生任何变化
+}
+
+TEST(MapWeightConfig, MissingWeightKeysLeaveTheNodeAlone) {
+    YAML::Node n = YAML::Load("radius: 60\n");
+    const auto r = normalizeLayer(n);
+    EXPECT_TRUE(r.rejected.empty());
+    EXPECT_TRUE(r.notices.empty());
+    EXPECT_DOUBLE_EQ(wOf(n, "radius"), 60.0);
+    EXPECT_EQ(n["weight_scale"].as<std::string>(), "unit");
+    for (const auto& it : n) EXPECT_NE(it.first.as<std::string>(), "base_voxel_w");   // 不顺手创建空键
 }
 
 int main(int argc, char** argv) {
