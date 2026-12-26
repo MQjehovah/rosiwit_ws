@@ -82,7 +82,7 @@ ROS2 的 `default.yaml` 里没有这些 W 键，用的是代码默认值，不�
 ## 4. 日志与调试输出
 
 - 日志里的 W 用 0～1。启动时打印一行生效值：`[maintainer] w unit=1 (0~1): base_voxel_w=… persistency_anchor=… match_w_min=… …`，满票同时给出换算后的格数。
-- 调试点云 `slam/debug/overlay_map` 的 intensity **仍然承载 0～255 刻度的 W**，现场的配色不用改。这是唯一保留旧刻度的对外输出。
+- 调试点云 `slam/debug/overlay_map` 的 intensity **仍然承载 0～255 刻度的 W**，现场的配色不用改。旧刻度只留在这类调试点云里：`getWorkingMapCloud`、`getWorkingMapCloudXI`、`MapModel::toWeightedCloud` 给出的点云同样按 0～255 承载 W（共 4 处赋值，都乘同一个调试刻度常量 `kLegacyScale`）；日志和调试状态里的 W 一律是 0～1。
 - W 不再经由 intensity 传给在线模块（重定位器收到的叠加层点云、局部图提供器的兜底）。
 
 ## 5. 工具
@@ -152,17 +152,17 @@ map_convert --old <overlay.pcd> --out <new.pcd> [--base <map.pcd>] [--leaf 0.3]
 
 以上都是单元与集成级的合成数据验证，未经实车验证。
 
-## 验证记录（2026-12-26，P1 提交 `54286b01`～`c6e0f32e`）
+## 验证记录（2026-12-26，P1 提交 `54286b01`～`8076d7ad`；评审修复 `dbc69f01`、`a8107b50` 之后全量重跑）
 
 环境：核心在 WSL `Ubuntu-22.04` 独立构建（构建目录放在 WSL 文件系统内，Release）；ROS1 在 `Ubuntu-18.04`（melodic）；ROS2 在 `Ubuntu-22.04`（humble），`rosiwit_slam_ros2` 在 WSL 文件系统内的独立构建目录里编译（Release）。
 
 | 范围 | 结果 |
 | --- | --- |
-| 核心：与 W 相关的目标 | 全部通过。`test_map_evidence` 17、`test_working_map_io` 16、`test_map_model` 8、`test_overlay_map_maintainer` 49、`test_slam_pipeline` 19、`test_w_channel` 7、`test_map_update_worker` 13、`test_map_files` 7、`test_localization_debug_state` 5；`test_map_policy`、`test_map_store`、`test_session_map`、`test_base_reanchor_arbiter`、`test_elevator_gate`、`test_localization_consensus`、`test_absolute_anchor` 通过 |
-| 核心：全量套件 | 69 个目标，59 个通过。未通过的 10 个与 P0 基线逐个相同：`test_ceres_backend`、`test_grid_map_generator`、`test_gicp_localization` 的一个用例是既有失败；`test_ieskf_*` 3 个和 `test_lidar_*` 4 个在这棵独立构建树里缺 Sophus 头文件路径，编不过 |
-| ROS1 melodic | 库编译通过。`test_working_map_save` 1/1（连续三次落盘）、`test_fitness_base_background` 4/4、`test_map_switch_rules` 4/4、`test_map_evidence` 17/17、`test_site_config` 53/53 |
-| ROS2 humble | `rosiwit_slam_ros2` 编译通过，无错误；12 条告警都是既有类型（忽略返回值、宏重复定义），没有一条来自本批新增的文件。`test_frame_utils` 3/3、`test_extrinsic_override` 32/32 |
+| 核心：与 W 相关的目标 | 全部通过。`test_map_evidence` 19、`test_working_map_io` 20、`test_map_model` 8、`test_overlay_map_maintainer` 49、`test_slam_pipeline` 21、`test_w_channel` 7、`test_map_update_worker` 13、`test_map_files` 7、`test_localization_debug_state` 5；`test_map_policy`、`test_map_store`、`test_session_map`、`test_base_reanchor_arbiter`、`test_elevator_gate`、`test_localization_consensus`、`test_absolute_anchor` 通过 |
+| 核心：全量套件 | 69 个目标，59 个通过。未通过的 10 个与 P0 基线逐个相同：`test_ceres_backend`、`test_grid_map_generator`、`test_gicp_localization` 的一个用例是既有失败；`test_ieskf_*` 3 个和 `test_lidar_*` 4 个在这棵独立构建树里缺 Sophus 头文件路径，编不过。修复前后两次全量的失败用例名字完全相同（7 个） |
+| ROS1 melodic | 库编译通过。`test_working_map_save` 1/1（连续三次落盘）、`test_fitness_base_background` 4/4、`test_map_switch_rules` 4/4、`test_map_evidence` 19/19、`test_site_config` 57/57、`test_working_map_io` 20/20（含在 PCL 1.8.1 上被截断的文件）、`test_map_model` 8/8 |
+| ROS2 humble | `rosiwit_slam_ros2` 编译通过，无错误；12 条告警都是既有类型（忽略返回值、宏重复定义），没有一条来自本批新增的文件；评审修复后重跑，仍然无错误、本批文件无告警。`test_frame_utils` 3/3、`test_extrinsic_override` 32/32 |
 | 迁移工具 | `map_convert` 在 melodic 下构建，在离线副本上运行，输出用不依赖生产代码的解码器逐点核对：L0（含反射率回填）与 L1 迁移成 U2，反射率、来源标志、非整数格都原样；U2 输入退出码 3 且不写文件；非法输入退出码 1 且不写文件；用法错误 2。`wmap_diff.py` 认三代并跨代比较 |
-| 解耦检查 | 把 W 赋给 intensity 的只剩 4 处调试导出，每处都乘调试刻度常量；核心里没有旧刻度的整数运算，维护器不再有自己的证据公式副本；新逻辑在新文件里（证据内核 100 行、单位换算 135 行），流水线增加 63 行、维护器增加 20 行，都是接线 |
+| 解耦检查 | 把 W 赋给 intensity 的只剩 4 处调试导出，每处都乘调试刻度常量；核心里没有旧刻度的整数运算，维护器不再有自己的证据公式副本；新逻辑在新文件里（证据内核 100 行、单位换算 150 行），流水线增加 63 行、维护器增加 20 行，都是接线 |
 
 没有执行：实车数据回放、设备上的性能测量、ROS2 的建图与定位冒烟。
