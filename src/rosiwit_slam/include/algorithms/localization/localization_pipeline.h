@@ -129,6 +129,27 @@ private:
     bool anchorOk(const MatchResult& res, bool accepted) const;
     /// 按逐点时间戳把一帧扫描补偿到帧末位姿; 旋转时避免点云在时间上被拉斜.
     CloudType::Ptr deskewScan(const LidarFrame& f, const PoseStamped& end_pose);
+
+    /// 去畸变模型 (2026-12-27): 帧内按采样时间插值的位姿。扫描点与光束表共用同一套插值,
+    /// 这样每束光的光心 (同一个变换作用在雷达原点上) 和端点与扫描点走的是同一条路。
+    struct DeskewModel {
+        bool valid = false;                                          // false: 不补偿, 点原样
+        double span_ms = 0.0;                                        // 帧时间跨度
+        double a0 = 0.0, angle_deg = 0.0, gap = 0.0, max_curv = 0.0; // 诊断
+        bool gyro_ok = false;
+        Eigen::Quaterniond qf = Eigen::Quaterniond::Identity();     // 帧始姿态 (世界系)
+        Eigen::Quaterniond q1 = Eigen::Quaterniond::Identity();     // 帧末姿态 (世界系)
+        Eigen::Vector3d tf = Eigen::Vector3d::Zero();               // 帧始位置
+        Eigen::Vector3d te = Eigen::Vector3d::Zero();               // 帧末位置
+    };
+    /// 建去畸变模型。不能补偿 (首帧、没有逐点时间、帧内旋转太小/太大) 时返回 false, 模型无效。
+    bool buildDeskewModel(const LidarFrame& f, const PoseStamped& end_pose, DeskewModel& m) const;
+    /// 用模型把一个雷达系的点变到帧末雷达系。
+    static void deskewPoint(const DeskewModel& m, const PointType& in, PointType& out);
+    CloudType::Ptr deskewWithModel(const DeskewModel& m, const CloudType::Ptr& cloud) const;
+    /// 写图用的射线: 光束表 (雷达系) -> 帧末车体系。与同一模型的去畸变点走同一条路。
+    /// 最近回波落在高度带之外的束整束作废 (不让带外的远点顶替成首回波)。没有光束表时返回空。
+    std::shared_ptr<const BeamRays> prepareBeams(const LidarFrame& f, const DeskewModel& m) const;
     bool tryBoundedRecovery(const CloudType::Ptr& scan);   // 出口重锁(有界局部重定位)
     CloudType::Ptr buildTarget(const PoseStamped& pose);
     CloudType::Ptr buildTarget(const PoseStamped& pose, std::vector<float>* w);
@@ -145,8 +166,9 @@ private:
     /// 转差 corr_deg 那几度, 同一面墙写两次就是两层(实车叠图根因之一)。
     /// uncropped (可空): 输出**裁剪前**的车体系扫描 —— 地面约束要看到地面,
     /// 裁剪后的点云 z>match_z_min, 地板已被去掉。
+    /// model (可空): 调用方已建好的去畸变模型。写图路径把同一个模型同时交给这里和 prepareBeams。
     CloudType::Ptr prepareScan(const LidarFrame& f, const PoseStamped& end_pose,
-                               CloudType::Ptr* uncropped = nullptr);
+                               CloudType::Ptr* uncropped = nullptr, const DeskewModel* model = nullptr);
     /// 只做 雷达系 -> IMU/车体系 的外参变换 (不依赖位姿, 冷启动也能用).
     /// 全局重定位的查询点云必须和地图关键帧同系: 本机雷达俯装 41.67°, 直接用
     /// 雷达系点云算 ScanContext 描述子会和关键帧(车体系)对不上 -> 永远召回失败.
@@ -616,6 +638,22 @@ private:
     size_t settleSubmap(SettleReason why, const PoseStamped& at);
     std::atomic<size_t> m_settle_kfs[static_cast<int>(SettleReason::kCount)] = {};   // 每个理由并回的关键帧数
     std::atomic<size_t> m_settle_calls[static_cast<int>(SettleReason::kCount)] = {}; // 每个理由触发次数
+    std::atomic<size_t> m_settle_deferred{0};        // 回滚观察窗内推迟的结算次数 (诊断)
+
+    // ---- 观测身份 (2026-12-27, 任务书 4.2) ----
+    // 采集时给每一帧分配身份 (地图代号, 会话号, 传感器, 扫描序号) 和计票单位 (视角号按连续局部运动
+    // 在跟踪线程上生成, 不在地图更新线程上按任务位姿重新生成)。换图后扫描序号不归零。
+    obs_ledger::ObservationRef makeFrameObservation(const PoseStamped& pose, double stamp, bool trusted);
+    view_voting::ViewTracker m_view_tracker;         // 视角号
+    view_voting::UnitClock m_unit_clock;             // session / day 两种兼容单位
+    view_voting::VoteUnit m_vote_unit = view_voting::VoteUnit::View;
+    uint32_t m_obs_session = 0;                      // 会话号: 本流水线实例的标识
+    uint32_t m_scan_seq = 0;                         // 扫描序号 (采集顺序)
+    // 重锚观察窗内不提交长期修改 (任务书 4.2): 修正后的位姿还没被确认, 受信的实时观测不投递
+    // (回滚时已经写进去的证据收不回来)。不留待确认的缓冲: 每个观测带着点云和光束表约 2.5 MB,
+    // 4 GB 的设备攒不起一个 15 s 的窗口。代价: 每次重锚修正后最多 15 s 的证据不要了。
+    std::atomic<size_t> m_window_dropped{0};        // 观察窗内丢弃的受信观测数 (诊断)
+    void submitObservationJob(MapUpdateWorker::Job job);
     // 落盘事件计数 (诊断): 现场日志读不到, 用 loc_stats 看
     std::atomic<size_t> m_save_req_n{0};
     std::atomic<size_t> m_save_ok_n{0};

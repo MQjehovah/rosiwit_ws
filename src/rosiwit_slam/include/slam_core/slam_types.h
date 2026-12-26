@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+#include "slam_core/lidar_beams.h"
+
 namespace rosiwit_slam {
 
 using PointType = pcl::PointXYZINormal;
@@ -53,6 +55,9 @@ struct LidarFrame {
     // 本帧 IMU 覆盖窗内存在大空洞 (>100~120ms). 前端应跳过该帧,
     // 不能拿空洞前后的陈旧 IMU 速度/零偏强行传播 (长航时发散根因).
     bool imu_gap = false;
+    // 写图用的光束表 (2026-12-27, 任务书 4.3 第 1 条): 接口层在抽稀和各类过滤之前, 从整帧点里
+    // 取每束光的最近回波。只给写图用, 跟踪照旧用 cloud。没有时为空: 写图只支持命中, 不出自由证据。
+    std::shared_ptr<const BeamTable> beams;
 };
 
 /// 相机图像帧（核心不依赖 ROS；接口层负责把 sensor_msgs 转成 cv::Mat）。

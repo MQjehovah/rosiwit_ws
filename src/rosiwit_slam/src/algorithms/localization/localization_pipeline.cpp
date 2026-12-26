@@ -10,6 +10,7 @@
 #include "algorithms/localization/recovery_sanity.h"
 #include "algorithms/localization/maintainer/insert_gate.h"
 #include "algorithms/localization/maintainer/annotate_slice.h"
+#include "algorithms/localization/maintainer/observation_ledger.h"
 #include "algorithms/localization/frame_perf.h"
 #include "algorithms/localization/matcher/gicp_matcher.h"
 #include "algorithms/localization/registration_metrics.h"
@@ -684,6 +685,9 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         m_maintainer_cfg.persistency_anchor = getv<double>(mtc, "persistency_anchor", m_maintainer_cfg.persistency_anchor);
         m_maintainer_cfg.shadow   = getv<bool>(mtc, "shadow", m_maintainer_cfg.shadow);
         m_maintainer_cfg.match_w_min = getv<double>(mtc, "match_w_min", m_maintainer_cfg.match_w_min);
+        // 旧即时升格的兼容开关 (2026-12-27): 默认关, 见 MaintainerConfig 的说明。
+        m_maintainer_cfg.legacy_match_w_min_zero_immediate = getv<bool>(
+            mtc, "legacy_match_w_min_zero_immediate", m_maintainer_cfg.legacy_match_w_min_zero_immediate);
         // view 计票单位 = 位姿位移/旋转超过这两个阈值才算新视角 (2026-12-02, 原硬编码 0.2m/2°)
         m_maintainer_cfg.view_min_trans =
             getv<double>(mtc, "view_min_trans", m_maintainer_cfg.view_min_trans);
@@ -705,6 +709,16 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         m_maintainer_cfg.persistency_session_hours = getv<int>(mtc, "persistency_session_hours", m_maintainer_cfg.persistency_session_hours);
         m_maintainer_cfg.dynamic_ttl_frames = getv<int>(mtc, "dynamic_ttl_frames", m_maintainer_cfg.dynamic_ttl_frames);
         m_maintainer_cfg.dynamic_max_keys   = getv<int>(mtc, "dynamic_max_keys", m_maintainer_cfg.dynamic_max_keys);
+        // 计票单位 (2026-12-27): 视角号在采集线程上按连续局部运动生成 (view_voting::ViewTracker);
+        // session / day 两种兼容单位由 UnitClock 给出。阈值与维护器的载图/在线判据同源。
+        {
+            int k = m_maintainer_cfg.persistency_unit;
+            if (k < 0) k = 0;
+            if (k > 3) k = 3;
+            m_vote_unit = static_cast<view_voting::VoteUnit>(k);
+            m_view_tracker.configure(m_maintainer_cfg.view_min_trans, m_maintainer_cfg.view_min_rot_deg);
+            m_unit_clock.configure(m_maintainer_cfg.persistency_session_hours);
+        }
     }
     // ---- 动态点剔除 (experimental.dynamic_removal, 默认关) ----
     if (auto exp = loc["experimental"]) {
@@ -1086,6 +1100,16 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         m_map_update.reset(new MapUpdateWorker(
             [this](MapUpdateWorker::Job& job) { onMapUpdateJob(job); },
             [this] { advanceSaveAnnotation(); }));
+        // 队列丢弃的回执 (2026-12-27): 观测台账记下"已作废-被丢弃", 它所在的计票单位证据不完整。
+        // 回调在入队/flush 的调用线程上执行, 维护器的台账自己带锁。
+        m_map_update->set_drop_hook([this](const MapUpdateWorker::Job& job) {
+            if (m_maintainer && job.obs.id.scan_seq != 0) m_maintainer->noteDropped(job.obs.id);
+        });
+    }
+    // 观测身份里的会话号 (2026-12-27): 本流水线实例的标识, 进程内递增。
+    {
+        static std::atomic<uint32_t> s_obs_session{0};
+        m_obs_session = ++s_obs_session;
     }
     // 工作图落盘线程 (见头文件 m_save_thread 注释)。可 join 的成员线程, 析构时先停再收。
     if (!m_save_thread.joinable()) {
@@ -1815,6 +1839,45 @@ void LocalizationPipeline::submitMapUpdate(MapUpdateWorker::Job job) {
     if (m_map_update) m_map_update->submit(std::move(job));
 }
 
+// 采集时给这一帧分配观测身份与计票单位 (2026-12-27, 任务书 4.1、4.2)。跟踪线程上按采集顺序调用,
+// 每一帧都调用 —— 不管过没过写图门: 视角跟踪要按采集顺序看到每一个位姿。
+obs_ledger::ObservationRef LocalizationPipeline::makeFrameObservation(const PoseStamped& pose, double stamp,
+                                                                      bool trusted) {
+    obs_ledger::ObservationRef o;
+    o.id.map_generation = m_map_gen.load();
+    o.id.session_id = m_obs_session;
+    o.id.sensor_id = 0;
+    o.id.scan_seq = ++m_scan_seq;
+    o.stamp = stamp;
+    // 视角号按连续局部运动生成; 重锚修正不算运动 (rebase 在修正生效处调用)。
+    const uint32_t view = m_view_tracker.onScan(pose.rot, pose.trans);
+    const std::pair<uint32_t, uint32_t> sd = m_unit_clock.onScan(stamp);
+    o.unit = view_voting::unitFor(m_vote_unit, view, o.id.scan_seq, sd.first, stamp);
+    o.trusted = trusted;
+    return o;
+}
+
+// 世界系点云 -> 任务位姿的车体系 (关键帧结算用: 关键帧存的是世界系点云, 维护器的唯一入口要车体系)。
+static CloudType::Ptr worldToBody(const PoseStamped& pose, const CloudType::Ptr& world) {
+    if (!world || world->empty()) return world;
+    if (!pose.trans.allFinite() || !pose.rot.allFinite()) return world;
+    Eigen::Matrix4d ti = Eigen::Matrix4d::Identity();
+    ti.block<3, 3>(0, 0) = pose.rot.transpose();
+    ti.block<3, 1>(0, 3) = -pose.rot.transpose() * pose.trans;
+    CloudType::Ptr body(new CloudType());
+    pcl::transformPointCloud(*world, *body, ti);
+    return body;
+}
+
+// 重锚观察窗内不提交长期修改 (任务书 4.2): 修正后的位姿还没被确认, 这段时间的受信观测不投递。
+void LocalizationPipeline::submitObservationJob(MapUpdateWorker::Job job) {
+    if (m_reanchor_rollback.valid) {
+        ++m_window_dropped;
+        return;
+    }
+    submitMapUpdate(std::move(job));
+}
+
 // 只在地图更新线程上执行 (MapUpdateWorker::run): 账本 (维护器) 的全部读写在这里串行。
 void LocalizationPipeline::onMapUpdateJob(MapUpdateWorker::Job& job) {
     if (!m_maintainer || m_maintainer_cfg.shadow) return;
@@ -1826,12 +1889,24 @@ void LocalizationPipeline::onMapUpdateJob(MapUpdateWorker::Job& job) {
     }
     switch (job.kind) {
         case MapUpdateWorker::Kind::Localized:
-            // 逐帧写入 (门槛已在跟踪线程判定过, 见 onLidar 帧尾; pose_confident 恒为 true 同旧实现)
-            m_maintainer->onLocalized(job.pose, job.cloud, job.match, true);
+            if (job.obs.id.scan_seq != 0) {
+                // 带观测身份 (流水线): 唯一入口, 台账保证同一扫描只记一次; 可信与否是采集时的结论。
+                m_maintainer->submitObservation(job.pose, job.obs, job.cloud, job.rays, &job.match);
+            } else {
+                // 没有身份的任务 (外部调用方): 旧入口, 按可信处理。
+                m_maintainer->onLocalized(job.pose, job.cloud, job.match, true);
+            }
             break;
         case MapUpdateWorker::Kind::Merge:
-            // 段级结算: 走出子图覆盖的关键帧一次性「命中 + 雕刻 + 新结构」记账
-            m_maintainer->mergeChunk(job.pose, job.cloud);
+            if (job.obs.id.scan_seq != 0) {
+                // 结算: 带着关键帧采集时的身份、单位与准入结论。实时写入已经记过的是重复;
+                // 被队列丢弃过、采集时受信的才补交一次; 采集时没过写图门的不入账 (任务书 4.2)。
+                // 关键帧的点云是世界系的, 唯一入口要的是任务位姿的车体系 (与实时任务一致)。
+                m_maintainer->submitObservation(job.pose, job.obs, worldToBody(job.pose, job.cloud),
+                                                job.rays, nullptr);
+            } else {
+                m_maintainer->mergeChunk(job.pose, job.cloud);
+            }
             break;
         case MapUpdateWorker::Kind::Lifelong: {
             // lifelong: 用叠加层 (环境变化) 刷新全局重定位器, 避免重定位失效。
@@ -2401,6 +2476,9 @@ void LocalizationPipeline::resetMapTrackingState() {
     m_has_cached_target = false;
     resetSessionMap();
     resetCorridorState();
+    // 视角号与 session / day 时钟按图算 (2026-12-27); 扫描序号不归零 (观测身份要跨图唯一)。
+    m_view_tracker.reset();
+    m_unit_clock.reset();
 }
 
 // 原始点云没有持久化权重。当前维护器仍持有上一张地图，不能向它查询同坐标旧票。
@@ -2557,6 +2635,7 @@ bool LocalizationPipeline::setMap(const std::string& map_name) {
         }
         local_lock.unlock();
         m_maintainer->setBaseMap(map_name, m_model);   // 维护器与管道共享同一个模型
+        m_maintainer->setObservationScope(m_map_gen.load(), m_obs_session);   // 观测身份的前两项
         GicpMatcher::clearTargetCovarianceCache();     // 换图: 目标协方差缓存按点位置索引, 位置相同不代表几何相同
         // commit hook 与 setMapData 一致: 升格的新结构要进 keyframe_submap 的目标 (2026-12-02 A-7)
         m_maintainer->setCommitHook([this](const Eigen::Vector3d& pt, float w) {
@@ -2714,6 +2793,7 @@ bool LocalizationPipeline::setMapData(const MapData& data) {
     if (m_maintainer) {
         m_maintainer->setBaseEmbeddedWeights(using_working_map);
         m_maintainer->setBaseMap(m_map_path, m_model);
+        m_maintainer->setObservationScope(m_map_gen.load(), m_obs_session);   // 观测身份的前两项
         GicpMatcher::clearTargetCovarianceCache();     // 换图: 同上
         // ★w-map: 升格回调 —— **已确认**的点 (w 首次 >= match_w_min) 进 provider 的分块缓存。
         // 未确认的提交点不走这里 (2026-12-02; 原来提交即进 -> 下一帧对上自己刚写的点)。
@@ -3088,9 +3168,14 @@ CloudType::Ptr LocalizationPipeline::toBodyFrame(const CloudType::Ptr& cloud) co
 }
 
 CloudType::Ptr LocalizationPipeline::prepareScan(const LidarFrame& f,
-                                                const PoseStamped& end_pose,
-                                                CloudType::Ptr* uncropped) {
-    CloudType::Ptr scan = deskewScan(f, end_pose);
+                                                 const PoseStamped& end_pose,
+                                                 CloudType::Ptr* uncropped,
+                                                 const DeskewModel* model) {
+    CloudType::Ptr scan;
+    if (model)
+        scan = model->valid ? deskewWithModel(*model, f.cloud) : f.cloud;
+    else
+        scan = deskewScan(f, end_pose);
     // 雷达系 -> IMU 系 (定位路径不经过建图前端, 需要自己做)
     scan = toBodyFrame(scan);
     // 地面约束用裁剪前的云 (裁剪把 z<=match_z_min 的地板点去掉了)
@@ -3117,9 +3202,11 @@ CloudType::Ptr LocalizationPipeline::prepareScan(const LidarFrame& f,
     return scan;
 }
 
-CloudType::Ptr LocalizationPipeline::deskewScan(const LidarFrame& f, const PoseStamped& end_pose) {
-    if (!m_deskew_enabled || !f.cloud || f.cloud->empty()) return f.cloud;
-    if (!m_have_last_accepted && m_pose.time < 0.0) return f.cloud;
+bool LocalizationPipeline::buildDeskewModel(const LidarFrame& f, const PoseStamped& end_pose,
+                                            DeskewModel& m) const {
+    m = DeskewModel{};
+    if (!m_deskew_enabled || !f.cloud || f.cloud->empty()) return false;
+    if (!m_have_last_accepted && m_pose.time < 0.0) return false;
 
     // 起点: 必须是严格早于 end_pose 的位姿。m_pose 在本帧匹配后已是 f.end_time
     // (写图路径 end=res.pose 时 time 相同), 旧逻辑取 m_pose 会让 end<=start
@@ -3134,7 +3221,7 @@ CloudType::Ptr LocalizationPipeline::deskewScan(const LidarFrame& f, const PoseS
     if (m_pose.time >= 0.0 && m_pose.time < end_pose.time - 1e-6 &&
         (!start || m_pose.time > start->time))
         start = &m_pose;
-    if (!start) return f.cloud;   // 无可用起点 (首帧/注入后): 不补偿, 保底
+    if (!start) return false;   // 无可用起点 (首帧/注入后): 不补偿, 保底
     const PoseStamped& start_pose = *start;
     const double span = f.end_time - f.start_time;
     const double gap = f.start_time - start_pose.time;
@@ -3145,7 +3232,7 @@ CloudType::Ptr LocalizationPipeline::deskewScan(const LidarFrame& f, const PoseS
         end_pose.time <= start_pose.time) {
         if (dg) std::cout << "[DeskewDiag] skip=validity span=" << span << " gap=" << gap
                           << " max_gap=" << m_deskew_max_gap << std::endl;
-        return f.cloud;
+        return false;
     }
 
     // 检查逐点时间是否真的可用; 全 0 说明驱动/ROS 层没填时间, 不能盲目补偿.
@@ -3162,7 +3249,7 @@ CloudType::Ptr LocalizationPipeline::deskewScan(const LidarFrame& f, const PoseS
             std::cout << "[LocPipeline] no per-point time (curvature==0): "
                          "deskew disabled automatically" << std::endl;
         }
-        return f.cloud;
+        return false;
     }
 
     // **姿态约定必须统一**: guess(帧末) 已被 lock_zrp 平面化, 而 start(上一帧输出/融合)
@@ -3196,56 +3283,120 @@ CloudType::Ptr LocalizationPipeline::deskewScan(const LidarFrame& f, const PoseS
     } else {
         qf = q0.slerp(a0, q1);
     }
-    const V3D tf = (1.0 - a0) * s_pose.trans + a0 * e_pose.trans;
     Eigen::Quaterniond qrel = qf.conjugate() * q1;
     qrel.normalize();
     const double angle = 2.0 * std::acos(std::min(1.0, std::fabs(qrel.w())));
     if (angle * 57.2957795 < m_deskew_min_angle_deg) {
         if (dg) std::cout << "[DeskewDiag] skip=small_angle angle=" << angle * 57.2957795 << std::endl;
-        return f.cloud;
+        return false;
     }
     // 单帧内实际旋转过大 -> 先验跳变, 宁可不去畸变, 也不要主动把点云转坏.
     if (angle > 0.8) {
         if (dg) std::cout << "[DeskewDiag] skip=big_angle angle=" << angle * 57.2957795 << std::endl;
-        return f.cloud;
+        return false;
     }
 
-    CloudType::Ptr out(new CloudType());
-    out->header = f.cloud->header;
-    out->reserve(f.cloud->size());
-    const double span_ms = span * 1000.0;
-    for (const auto& p : f.cloud->points) {
-        if (!pcl::isFinite(p)) continue;
-        double alpha = (std::isfinite(p.curvature) ? p.curvature : 0.0) / span_ms;
-        alpha = std::max(0.0, std::min(1.0, alpha));
-        const Eigen::Quaterniond qt = qf.slerp(alpha, q1);
-        const M3D rt = qt.toRotationMatrix();
-        const V3D tt = (1.0 - alpha) * tf + alpha * e_pose.trans;
-        const V3D pw = rt * V3D(p.x, p.y, p.z) + tt;
-        const V3D pe = q1.conjugate() * (pw - e_pose.trans);
-
-        PointType q = p;
-        q.x = static_cast<float>(pe.x());
-        q.y = static_cast<float>(pe.y());
-        q.z = static_cast<float>(pe.z());
-        const V3D n(p.normal_x, p.normal_y, p.normal_z);
-        if (n.norm() > 1e-6) {
-            const V3D ne = q1.conjugate() * (rt * n);
-            q.normal_x = static_cast<float>(ne.x());
-            q.normal_y = static_cast<float>(ne.y());
-            q.normal_z = static_cast<float>(ne.z());
-        }
-        out->push_back(q);
-    }
+    m.valid = true;
+    m.span_ms = span * 1000.0;
+    m.a0 = a0;
+    m.angle_deg = angle * 57.2957795;
+    m.gap = gap;
+    m.max_curv = max_curv;
+    m.gyro_ok = gyro_ok;
+    m.qf = qf;
+    m.q1 = q1;
+    m.tf = (1.0 - a0) * s_pose.trans + a0 * e_pose.trans;
+    m.te = e_pose.trans;
     if (dg) std::cout << "[DeskewDiag] run span=" << span << " gap=" << gap << " a0=" << a0
                       << " gyro=" << (gyro_ok ? 1 : 0)
-                      << " angle=" << angle * 57.2957795 << " maxcurv=" << max_curv
-                      << " in=" << f.cloud->size() << " out=" << out->size() << std::endl;
-    if (out->empty()) return f.cloud;
+                      << " angle=" << angle * 57.2957795 << " maxcurv=" << max_curv << std::endl;
+    return true;
+}
+
+void LocalizationPipeline::deskewPoint(const DeskewModel& m, const PointType& in, PointType& out) {
+    double alpha = (std::isfinite(in.curvature) ? in.curvature : 0.0) / m.span_ms;
+    alpha = std::max(0.0, std::min(1.0, alpha));
+    const Eigen::Quaterniond qt = m.qf.slerp(alpha, m.q1);
+    const M3D rt = qt.toRotationMatrix();
+    const V3D tt = (1.0 - alpha) * m.tf + alpha * m.te;
+    const V3D pw = rt * V3D(in.x, in.y, in.z) + tt;
+    const V3D pe = m.q1.conjugate() * (pw - m.te);
+    out = in;
+    out.x = static_cast<float>(pe.x());
+    out.y = static_cast<float>(pe.y());
+    out.z = static_cast<float>(pe.z());
+    const V3D n(in.normal_x, in.normal_y, in.normal_z);
+    if (n.norm() > 1e-6) {
+        const V3D ne = m.q1.conjugate() * (rt * n);
+        out.normal_x = static_cast<float>(ne.x());
+        out.normal_y = static_cast<float>(ne.y());
+        out.normal_z = static_cast<float>(ne.z());
+    }
+}
+
+CloudType::Ptr LocalizationPipeline::deskewWithModel(const DeskewModel& m, const CloudType::Ptr& cloud) const {
+    if (!m.valid || !cloud || cloud->empty()) return cloud;
+    CloudType::Ptr out(new CloudType());
+    out->header = cloud->header;
+    out->reserve(cloud->size());
+    for (const auto& p : cloud->points) {
+        if (!pcl::isFinite(p)) continue;
+        PointType q;
+        deskewPoint(m, p, q);
+        out->push_back(q);
+    }
+    if (out->empty()) return cloud;
     out->width = static_cast<uint32_t>(out->size());
     out->height = 1;
-    out->is_dense = f.cloud->is_dense;
+    out->is_dense = cloud->is_dense;
     return out;
+}
+
+CloudType::Ptr LocalizationPipeline::deskewScan(const LidarFrame& f, const PoseStamped& end_pose) {
+    DeskewModel m;
+    if (!buildDeskewModel(f, end_pose, m)) return f.cloud;
+    return deskewWithModel(m, f.cloud);
+}
+
+std::shared_ptr<const BeamRays> LocalizationPipeline::prepareBeams(const LidarFrame& f,
+                                                                   const DeskewModel& dm) const {
+    if (!f.beams || f.beams->beams.empty()) return nullptr;
+    Eigen::Isometry3d t_bl = Eigen::Isometry3d::Identity();   // 雷达系 -> 车体系
+    if (m_lidar_to_imu_valid) t_bl.matrix() = m_lidar_to_imu.cast<double>();
+    const DeskewModel& mm = dm;
+    const BeamPoseAt at = [&mm, &t_bl](double alpha) -> Eigen::Isometry3d {
+        Eigen::Isometry3d t = Eigen::Isometry3d::Identity();
+        if (mm.valid) {
+            // 与 deskewPoint 同一公式: pe = q1⁻¹ (qt·p + tt − te); p = 0 时得到的就是这一刻的光心
+            const Eigen::Quaterniond qt = mm.qf.slerp(alpha, mm.q1);
+            const Eigen::Vector3d tt = (1.0 - alpha) * mm.tf + alpha * mm.te;
+            t.linear() = mm.q1.conjugate() * qt.toRotationMatrix();
+            t.translation() = mm.q1.conjugate() * (tt - mm.te);
+        }
+        return t_bl * t;
+    };
+    BeamRays rays = transformBeams(*f.beams, mm.valid ? mm.span_ms : 0.0, at);
+    // 高度带: 与 prepareScan 同一套外参和 z 带。最近回波落在带外的束 (地面、天花板) 整束作废,
+    // 不让带外的远点顶替成首回波。
+    if (m_matcher_cfg.match_z_filter &&
+        m_matcher_cfg.match_z_max > m_matcher_cfg.match_z_min &&
+        m_matcher_cfg.crop_r_valid) {
+        const Eigen::Matrix3d& R = m_matcher_cfg.crop_r;
+        const double z_off = m_matcher_cfg.crop_t.z();
+        rays.carveable = 0;
+        for (auto& r : rays.rays) {
+            if (beamHasEndpoint(r.flags)) {
+                const Eigen::Vector3f e = r.origin + r.range * r.dir;
+                const double zf = R(2, 0) * e.x() + R(2, 1) * e.y() + R(2, 2) * e.z() + z_off;
+                if (!(zf > m_matcher_cfg.match_z_min && zf < m_matcher_cfg.match_z_max)) {
+                    r.flags = static_cast<uint8_t>((r.flags & static_cast<uint8_t>(~(kBeamValid | kBeamCarve))) |
+                                                   kBeamFiltered);
+                }
+            }
+            if (beamCanCarve(r.flags)) ++rays.carveable;
+        }
+    }
+    return std::make_shared<const BeamRays>(std::move(rays));
 }
 
 // "子图 vs 先验图 的一致性观测 (只测不改)": 把子图刚性地对齐到先验图,
@@ -4538,6 +4689,12 @@ size_t LocalizationPipeline::settleSubmap(SettleReason why, const PoseStamped& a
     const int idx = static_cast<int>(why);
     ++m_settle_calls[idx];
     if (!m_session_map.active() || m_session_map.keyframes() == 0) return 0;
+    // 回滚观察窗内不结算 (2026-12-27, 任务书 4.2): 修正后的位姿还没被确认, 这段时间不把子图证据
+    // 并回长期账本; 窗口结束 (确认或回滚) 之后再结算。换图/不可信的丢弃照旧。
+    if (m_reanchor_rollback.valid && why != SettleReason::MapSwitch && why != SettleReason::Untrusted) {
+        ++m_settle_deferred;
+        return 0;
+    }
 
     std::vector<SessionMap::EpKf> kfs;
     switch (why) {
@@ -4572,15 +4729,18 @@ size_t LocalizationPipeline::settleSubmap(SettleReason why, const PoseStamped& a
     for (auto& kf : kfs) {
         if (!m_map_update || m_maintainer_cfg.shadow) break;
         if (!kf.world || kf.world->empty()) continue;
-        submitMapUpdate(MapUpdateWorker::Job{MapUpdateWorker::Kind::Merge, kf.pose,
-                                             std::move(kf.world), {}});
+        // 带着关键帧采集时的身份与射线 (2026-12-27): 不带当前时间, 也不重新生成单位。
+        MapUpdateWorker::Job job{MapUpdateWorker::Kind::Merge, kf.pose, std::move(kf.world), {}};
+        job.obs = kf.obs;
+        job.rays = kf.rays;
+        submitObservationJob(std::move(job));
         ++n;
     }
     m_settle_kfs[idx] += n;
     m_flush_kfs_n += n;
     if (!kfs.empty()) {
-        // 即使整批都被过滤，联合目标的几何也已发生变化。
-        clearReanchorRollback();
+        // 结算不再清掉重锚回滚快照 (2026-12-27): 观察窗内根本不结算 (见函数开头), 走到这里说明
+        // 快照已经不存在, 或者是换图/不可信的丢弃。
         bumpSubmapEpoch();
         if (!n) return 0;
         static const char* kNames[] = {"leaving", "anchored", "session_end", "map_switch", "manual"};
@@ -6255,6 +6415,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                                 m_reanchor_rollback.applied_correction.inverse() * Tcur;
                             out_pose.rot = Tundo.block<3, 3>(0, 0);
                             out_pose.trans = Tundo.block<3, 1>(0, 3);
+                            // 回滚也是世界系的一次整体修正: 视角跟踪的参照位姿一起搬回去, 不算运动。
+                            m_view_tracker.rebase(m_reanchor_rollback.applied_correction.inverse());
                             const double pre_b = m_reanchor_rollback.base_before;
                             const double exp_a = m_reanchor_rollback.base_after;
                             {
@@ -6335,6 +6497,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                     const Eigen::Matrix4d Tnew = dec.correction * Tcur;
                     out_pose.rot = Tnew.block<3, 3>(0, 0);
                     out_pose.trans = Tnew.block<3, 1>(0, 3);
+                    // 重锚是世界系的一次整体修正 (2026-12-27): 视角跟踪的参照位姿一起搬过去,
+                    // 不能被解释成走了 2 m。
+                    m_view_tracker.rebase(dec.correction);
                     prop.pose = out_pose;   // 结果位姿同步成当前时刻 (下游写图/健康判定用)
                     res = prop;
                     accepted = true;
@@ -7182,10 +7347,17 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     // 同一面墙就分成了两层(建图模式不会, 因为它用同一套位姿做去畸变和写图)。
     m_frame_perf->mark(3);     // post 子阶段: 子图窗口锚 / 飞行记录 / 状态打印 之后
     CloudType::Ptr scan_write;
+    // 这一帧的观测身份 (2026-12-27): 采集时分配 —— 扫描序号、计票单位 (视角号按连续局部运动在这里
+    // 生成, 不在地图更新线程上按任务位姿重新生成)。每一帧都分配, 不管过没过写图门。
+    obs_ledger::ObservationRef frame_obs = makeFrameObservation(out_pose, f.end_time, false);
+    DeskewModel deskew_model;
+    std::shared_ptr<const BeamRays> rays_write;     // 写图门放行时才计算
     if ((m_maintainer || m_session_map_enabled) && res.converged) {
         // ★写图用融合输出位姿 (与发布/闭环一致): res.pose 在弱观测区是谷底自由量,
         //   按它写入会把棘轮/侧偏烙进子图与 w 账本 (2026-11-26 扇形根因)。
-        scan_write = prepareScan(f, out_pose);
+        // 去畸变模型只建一次: 写图点云和光束表共用同一套插值 (光心 = 同一变换作用在雷达原点上)。
+        buildDeskewModel(f, out_pose, deskew_model);
+        scan_write = prepareScan(f, out_pose, nullptr, &deskew_model);
     }
     const CloudType::Ptr& scan_map =
         (scan_write && !scan_write->empty()) ? scan_write : scan;
@@ -7257,8 +7429,12 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         }
         // 写图门 (唯一判据, 见 MapPolicy::canWriteFrame); 与上面 [write_gate] 诊断同一个 wg_pass
         if (wg_pass) {
-            submitMapUpdate(MapUpdateWorker::Job{MapUpdateWorker::Kind::Localized, out_pose, scan_map,
-                                                 m_last_match});
+            frame_obs.trusted = true;        // 采集时的准入结论: 全局可信且过了写图门
+            rays_write = prepareBeams(f, deskew_model);
+            MapUpdateWorker::Job job{MapUpdateWorker::Kind::Localized, out_pose, scan_map, m_last_match};
+            job.obs = frame_obs;
+            job.rays = rays_write;
+            submitObservationJob(std::move(job));    // 重锚观察窗内不投递
         }
     }
     m_frame_perf->mark(5);     // post 子阶段: 写入门槛判定 + 投递 之后 (之后 = 假设重播 / 状态机 / 下一帧请求)
@@ -7731,7 +7907,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                         if (accepted && res.converged && pose_stable_sm && corridor_write_ok &&
                             submap_write_fresh &&
                             res.fitness >= write_bar && scan_map && !scan_map->empty()) {
-                            m_session_map.update(*scan_map, out_pose);
+                            // 关键帧记下这一帧的观测身份 (2026-12-27): 结算时原样带回, 同一扫描只记一次。
+                            // 重锚观察窗内登记的关键帧不可信: 修正后的位姿还没被确认。
+                            m_session_map.update(*scan_map, out_pose, frame_obs, rays_write);
                         }
                         // ★走出子图覆盖的旧关键帧: 段级一次性「融合+雕刻」进 w 账本。
                         // 子图覆盖内纯几何跟踪 (零账本交互); 只有整段退出时才与

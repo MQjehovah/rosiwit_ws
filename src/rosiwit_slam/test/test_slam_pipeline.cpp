@@ -19,7 +19,12 @@
 #include <cmath>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <string>
+#include <thread>
+#include <vector>
+
+#include "algorithms/localization/maintainer/overlay_map_maintainer.h"
 
 using namespace rosiwit_slam;
 
@@ -943,6 +948,279 @@ struct LocalizationTestAccess {
         EXPECT_FALSE(loc->m_working_map_rejected.load());
         EXPECT_TRUE(loc->m_working_map_needs_rewrite.load());
     }
+
+    // ================= 观测身份、光束表与结算 (2026-12-27, 任务书 4.1、4.2、4.3; P2 后半) =================
+    static CloudType::Ptr wmScan(std::initializer_list<float> xs, float z = 1.0f) {
+        CloudType::Ptr c(new CloudType);
+        for (float x : xs) {
+            PointType p{};
+            p.x = x;
+            p.y = 0.0f;
+            p.z = z;
+            c->push_back(p);
+        }
+        c->width = static_cast<uint32_t>(c->size());
+        c->height = 1;
+        return c;
+    }
+    static std::shared_ptr<const BeamRays> wmRays(const CloudType::Ptr& scan) {
+        BeamRays b;
+        for (const auto& p : scan->points) {
+            const Eigen::Vector3f d(p.x, p.y, p.z);
+            const float len = d.norm();
+            if (!(len > 0.f)) continue;
+            BeamRay r;
+            r.dir = d / len;
+            r.range = len;
+            r.flags = kBeamValid | kBeamCarve;
+            b.rays.push_back(r);
+        }
+        b.carveable = static_cast<uint32_t>(b.rays.size());
+        return std::make_shared<const BeamRays>(std::move(b));
+    }
+    static int wmTicks(LocalizationPipeline& loc, double x) {
+        const auto* m = dynamic_cast<const OverlayMapMaintainer*>(loc.m_maintainer.get());
+        return m ? m->persistencyTicksAt(V3D(x, 0.0, 0.0)) : -2;
+    }
+    /// 等地图更新线程做完 >= n 个任务
+    static bool wmWaitDone(LocalizationPipeline& loc, size_t n) {
+        if (!loc.m_map_update) return n == 0;
+        const auto t0 = std::chrono::steady_clock::now();
+        while (loc.m_map_update->stats().done < n) {
+            if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(8)) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return true;
+    }
+    static MapUpdateWorker::Job wmObservation(LocalizationPipeline& loc, MapUpdateWorker::Kind kind,
+                                              const PoseStamped& pose, const CloudType::Ptr& cloud,
+                                              bool trusted, double t) {
+        MapUpdateWorker::Job job;
+        job.kind = kind;
+        job.pose = pose;
+        job.cloud = cloud;
+        job.gen = loc.m_map_gen.load();
+        job.obs = loc.makeFrameObservation(pose, t, trusted);
+        job.rays = wmRays(cloud);
+        return job;
+    }
+
+    // 采集时的观测身份: 序号递增; 视角号按连续局部运动生成, 重锚不算运动; 换图后视角从头、序号不归零。
+    static void verifyObservationIdentity() {
+        const std::string root = wmMkRoot();
+        ASSERT_FALSE(root.empty());
+        const std::string config = root + "/test.yaml";
+        wmWriteConfig(config, "    persistency_unit: view\n    view_min_trans: 2.0\n    view_min_rot_deg: 30.0\n");
+        auto loc = wmPipe(config);
+        ASSERT_TRUE(loc);
+        PoseStamped a;
+        a.rot = M3D::Identity();
+        a.time = 100.0;
+        const auto o1 = loc->makeFrameObservation(a, 100.0, false);
+        const auto o2 = loc->makeFrameObservation(a, 100.1, true);
+        ASSERT_EQ(o1.id.scan_seq, 1u);
+        ASSERT_EQ(o2.id.scan_seq, 2u);
+        EXPECT_EQ(o1.id.map_generation, loc->m_map_gen.load());
+        EXPECT_NE(o1.id.session_id, 0u);
+        EXPECT_EQ(o1.unit.kind, view_voting::VoteUnit::View);
+        EXPECT_TRUE(o1.unit == o2.unit);                  // 原地: 同一个视角
+        EXPECT_FALSE(o1.trusted);
+        EXPECT_TRUE(o2.trusted);
+        PoseStamped b = a;
+        b.trans = V3D(1.9, 0.0, 0.0);
+        EXPECT_TRUE(loc->makeFrameObservation(b, 100.2, true).unit == o1.unit);     // 1.9 m: 不到阈值
+        b.trans = V3D(2.0, 0.0, 0.0);
+        const auto o4 = loc->makeFrameObservation(b, 100.3, true);
+        EXPECT_FALSE(o4.unit == o1.unit);                 // 2 m: 新视角
+        EXPECT_EQ(o4.unit.value, o1.unit.value + 1);
+        // 重锚: 世界系整体平移 5 m, 不算运动
+        Eigen::Matrix4d c = Eigen::Matrix4d::Identity();
+        c(0, 3) = 5.0;
+        loc->m_view_tracker.rebase(c);
+        b.trans = V3D(7.0, 0.0, 0.0);
+        EXPECT_TRUE(loc->makeFrameObservation(b, 100.4, true).unit == o4.unit);
+        // 换图: 视角从头开始, 扫描序号不归零, 地图代号变了
+        const std::string folder = root + "/floor1";
+        ASSERT_EQ(::mkdir(folder.c_str(), 0700), 0);
+        ASSERT_TRUE(loc->setMapData(wmMapData(folder + "/map", {1.0f, 2.0f, 3.0f})));
+        const auto o6 = loc->makeFrameObservation(b, 100.5, true);
+        EXPECT_EQ(o6.id.scan_seq, 6u);
+        EXPECT_EQ(o6.unit.value, 1u);
+        EXPECT_NE(o6.id.map_generation, o1.id.map_generation);
+    }
+
+    // 光束表 -> 帧末车体系: 光心与端点走同一条路 (同一个去畸变模型); 高度带外的束作废。
+    static void verifyBeamPreparation() {
+        const std::string root = wmMkRoot();
+        ASSERT_FALSE(root.empty());
+        const std::string config = root + "/test.yaml";
+        wmWriteConfig(config, "");
+        auto loc = wmPipe(config);
+        ASSERT_TRUE(loc);
+        LidarFrame f;
+        f.start_time = 100.0;
+        f.end_time = 100.1;
+        f.cloud.reset(new CloudType);
+        const float xs[3] = {3.f, 4.f, 5.f};
+        const float zs[3] = {1.f, 1.f, 0.1f};
+        const float ts[3] = {0.f, 50.f, 100.f};
+        std::vector<RawPoint> raw;
+        for (int i = 0; i < 3; ++i) {
+            PointType p{};
+            p.x = xs[i];
+            p.z = zs[i];
+            p.curvature = ts[i];
+            f.cloud->push_back(p);
+            RawPoint r;
+            r.x = xs[i];
+            r.z = zs[i];
+            r.t_ms = ts[i];
+            r.ring = static_cast<uint16_t>(i);     // 三条不同的线 (同线同方位的回波会被归成一束)
+            raw.push_back(r);
+        }
+        f.cloud->width = 3;
+        f.cloud->height = 1;
+        f.beams = std::make_shared<const BeamTable>(buildBeamTable(raw.data(), raw.size(), [](const RawPoint&) { return false; }));
+        // 帧内雷达沿 x 移动 0.5 m (线性), 姿态不变: 与 deskewScan 的插值同一套
+        LocalizationPipeline::DeskewModel dm;
+        dm.valid = true;
+        dm.span_ms = 100.0;
+        dm.qf = Eigen::Quaterniond::Identity();
+        dm.q1 = Eigen::Quaterniond::Identity();
+        dm.tf = V3D::Zero();
+        dm.te = V3D(0.5, 0.0, 0.0);
+        // 高度带 (车体系): 0.2 ~ 2.2 m, 与扫描点云的裁剪同一套
+        loc->m_matcher_cfg.match_z_filter = true;
+        loc->m_matcher_cfg.match_z_min = 0.2;
+        loc->m_matcher_cfg.match_z_max = 2.2;
+        loc->m_matcher_cfg.crop_r_valid = true;
+        loc->m_matcher_cfg.crop_r = M3D::Identity();
+        loc->m_matcher_cfg.crop_t = V3D::Zero();
+        loc->m_lidar_to_imu_valid = false;       // 雷达系 = 车体系
+
+        const auto rays = loc->prepareBeams(f, dm);
+        ASSERT_TRUE(rays);
+        ASSERT_EQ(rays->rays.size(), 3u);
+        // 雷达沿 +x 前进: 在帧末坐标系里, 越早时刻的光心越靠后 (x = −0.5·(1−alpha))
+        const double want_origin[3] = {-0.5, -0.25, 0.0};
+        for (int i = 0; i < 3; ++i) {
+            const BeamRay& r = rays->rays[i];
+            EXPECT_NEAR(r.origin.x(), want_origin[i], 1e-5) << "beam " << i;
+            EXPECT_FLOAT_EQ(r.range, std::sqrt(xs[i] * xs[i] + zs[i] * zs[i])) << "beam " << i;
+            EXPECT_NEAR((r.origin + r.range * r.dir).x(), want_origin[i] + xs[i], 1e-4) << "beam " << i;
+        }
+        EXPECT_TRUE(beamCanCarve(rays->rays[0].flags));
+        EXPECT_TRUE(beamCanCarve(rays->rays[1].flags));
+        EXPECT_FALSE(beamHasEndpoint(rays->rays[2].flags)) << "端点在高度带外 (z=0.1): 整束作废";
+        EXPECT_TRUE(rays->rays[2].flags & kBeamFiltered);
+        // 去畸变后的扫描端点与对应的光束端点是同一个点: 两条路走的是同一个变换
+        PoseStamped end;
+        end.rot = M3D::Identity();
+        end.time = 100.1;
+        const CloudType::Ptr scan = loc->prepareScan(f, end, nullptr, &dm);
+        ASSERT_EQ(scan->size(), 2u);            // 高度带外的那个点被裁掉
+        EXPECT_NEAR(scan->points[0].x, 3.0 + want_origin[0], 1e-4);
+        EXPECT_NEAR(scan->points[1].x, 4.0 + want_origin[1], 1e-4);
+        // 跟踪用的点云不变 (光束表是另一步)
+        EXPECT_FLOAT_EQ(f.cloud->points[1].x, 4.f);
+    }
+
+    // 结算带着关键帧采集时的身份 (任务书 4.2): 采集时没过写图门的帧不入账; 同一观测的结算任务是重复;
+    // 旧地图代号的任务丢弃。
+    static void verifySettlementIdentity() {
+        const std::string root = wmMkRoot();
+        ASSERT_FALSE(root.empty());
+        const std::string config = root + "/test.yaml";
+        wmWriteConfig(config, "    persistency_unit: frame\n    base_voxel_w: 128\n    persistency_hit_gain: 8\n");
+        auto loc = wmPipe(config);
+        ASSERT_TRUE(loc);
+        const std::string folder = root + "/floor1";
+        ASSERT_EQ(::mkdir(folder.c_str(), 0700), 0);
+        ASSERT_TRUE(loc->setMapData(wmMapData(folder + "/map", {1.0f, 2.0f, 3.0f})));
+        PoseStamped pose;
+        pose.rot = M3D::Identity();
+        pose.time = 100.0;
+        ASSERT_EQ(wmTicks(*loc, 2.0), 128);
+
+        // (1) 采集时没过写图门的关键帧: 结算时不入账
+        MapUpdateWorker::Job untrusted =
+            wmObservation(*loc, MapUpdateWorker::Kind::Merge, pose, wmScan({2.0f}, 0.0f), false, 100.1);
+        loc->onMapUpdateJob(untrusted);
+        EXPECT_EQ(wmTicks(*loc, 2.0), 128) << "不可信的关键帧结算后 W 不应变化";
+
+        // (2) 受信的观测经实时路径记一次
+        MapUpdateWorker::Job live =
+            wmObservation(*loc, MapUpdateWorker::Kind::Localized, pose, wmScan({2.0f}, 0.0f), true, 100.2);
+        loc->onMapUpdateJob(live);
+        EXPECT_EQ(wmTicks(*loc, 2.0), 136);
+        // 同一身份的结算任务是重复
+        MapUpdateWorker::Job dup = live;
+        dup.kind = MapUpdateWorker::Kind::Merge;
+        loc->onMapUpdateJob(dup);
+        EXPECT_EQ(wmTicks(*loc, 2.0), 136) << "同一观测的结算任务是重复, 不再记";
+        // (3) 旧地图代号的任务: 丢弃
+        MapUpdateWorker::Job again =
+            wmObservation(*loc, MapUpdateWorker::Kind::Localized, pose, wmScan({2.0f}, 0.0f), true, 100.3);
+        loc->onMapUpdateJob(again);
+        EXPECT_EQ(wmTicks(*loc, 2.0), 144);      // 对照: 新身份的新任务是会记的
+        MapUpdateWorker::Job stale =
+            wmObservation(*loc, MapUpdateWorker::Kind::Localized, pose, wmScan({2.0f}, 0.0f), true, 100.4);
+        stale.gen = stale.gen - 1;
+        loc->onMapUpdateJob(stale);
+        EXPECT_EQ(wmTicks(*loc, 2.0), 144) << "旧代号的任务不得落到新图上";
+        // (4) 再一个受信观测 (新身份): 再记一次
+        MapUpdateWorker::Job last =
+            wmObservation(*loc, MapUpdateWorker::Kind::Localized, pose, wmScan({2.0f}, 0.0f), true, 100.5);
+        loc->onMapUpdateJob(last);
+        EXPECT_EQ(wmTicks(*loc, 2.0), 152);
+    }
+
+    // 回滚不污染 (任务书 4.2): 重锚观察窗内不投递受信的实时观测, 也不结算; 窗口结束后结算照常,
+    // 带着关键帧采集时的身份。
+    static void verifyReanchorWindow() {
+        const std::string root = wmMkRoot();
+        ASSERT_FALSE(root.empty());
+        const std::string config = root + "/test.yaml";
+        wmWriteConfig(config, "    persistency_unit: frame\n    base_voxel_w: 128\n    persistency_hit_gain: 8\n");
+        auto loc = wmPipe(config);
+        ASSERT_TRUE(loc);
+        const std::string folder = root + "/floor1";
+        ASSERT_EQ(::mkdir(folder.c_str(), 0700), 0);
+        ASSERT_TRUE(loc->setMapData(wmMapData(folder + "/map", {1.0f, 2.0f, 3.0f})));
+        ASSERT_TRUE(wmWaitDone(*loc, 0));
+        PoseStamped pose;
+        pose.rot = M3D::Identity();
+        pose.time = 100.0;
+
+        loc->m_reanchor_rollback.valid = true;           // 观察窗打开 (修正已生效, 还没确认)
+        MapUpdateWorker::Job held =
+            wmObservation(*loc, MapUpdateWorker::Kind::Localized, pose, wmScan({2.0f}, 0.0f), true, 100.1);
+        loc->submitObservationJob(std::move(held));
+        EXPECT_EQ(loc->m_window_dropped.load(), 1u);
+        if (loc->m_map_update) EXPECT_EQ(loc->m_map_update->stats().queued, 0u);
+        // 两个关键帧都看到了地图点 (2, 0, 0): 相距 1 m, 是两个关键帧; 都过了子图的瞬态过滤 (至少两个关键帧看到)
+        loc->m_session_map.reset(pose, 100.0);
+        loc->m_session_map.update(*wmScan({2.0f}, 0.0f), pose, loc->makeFrameObservation(pose, 100.2, true), nullptr);
+        PoseStamped pose_b = pose;
+        pose_b.trans = V3D(1.0, 0.0, 0.0);
+        loc->m_session_map.update(*wmScan({1.0f}, 0.0f), pose_b, loc->makeFrameObservation(pose_b, 100.3, true), nullptr);
+        ASSERT_EQ(loc->m_session_map.keyframes(), 2u);
+        EXPECT_EQ(loc->settleSubmap(LocalizationPipeline::SettleReason::SessionEnd, pose), 0u);
+        EXPECT_EQ(loc->m_settle_deferred.load(), 1u);
+        EXPECT_EQ(loc->m_session_map.keyframes(), 2u) << "观察窗内不结算: 关键帧留在子图里";
+        EXPECT_EQ(wmTicks(*loc, 2.0), 128);
+
+        loc->clearReanchorRollback();                   // 观察窗结束 (确认或回滚都走这里)
+        EXPECT_EQ(loc->settleSubmap(LocalizationPipeline::SettleReason::SessionEnd, pose), 2u);
+        EXPECT_EQ(loc->m_session_map.keyframes(), 0u);
+        ASSERT_TRUE(wmWaitDone(*loc, 2));
+        EXPECT_EQ(wmTicks(*loc, 2.0), 144) << "结算带着各关键帧采集时的身份: 两帧各记一次";
+        MapUpdateWorker::Job after =
+            wmObservation(*loc, MapUpdateWorker::Kind::Localized, pose, wmScan({2.0f}, 0.0f), true, 100.4);
+        loc->submitObservationJob(std::move(after));
+        ASSERT_TRUE(wmWaitDone(*loc, 3));
+        EXPECT_EQ(wmTicks(*loc, 2.0), 152) << "窗口结束后照常投递";
+    }
 };
 } // namespace rosiwit_slam
 
@@ -986,6 +1264,19 @@ TEST(LocalizationPipeline, WorkingMapFileProtectionUnreadableFileIsNeverOverwrit
 }
 TEST(LocalizationPipeline, WorkingMapFileProtectionRecoversAfterSwitch) {
     LocalizationTestAccess::verifyWorkingMapFileProtectionRecoversAfterSwitch();
+}
+// ---- 观测身份、光束表与结算 (P2 后半, 2026-12-27) ----
+TEST(LocalizationPipeline, ObservationIdentityIsAssignedAtCapture) {
+    LocalizationTestAccess::verifyObservationIdentity();
+}
+TEST(LocalizationPipeline, BeamsFollowTheSameDeskewAsTheScan) {
+    LocalizationTestAccess::verifyBeamPreparation();
+}
+TEST(LocalizationPipeline, SettlementCarriesTheCaptureTimeIdentity) {
+    LocalizationTestAccess::verifySettlementIdentity();
+}
+TEST(LocalizationPipeline, ReanchorWindowHoldsLongTermWrites) {
+    LocalizationTestAccess::verifyReanchorWindow();
 }
 
 int main(int argc, char** argv) {
