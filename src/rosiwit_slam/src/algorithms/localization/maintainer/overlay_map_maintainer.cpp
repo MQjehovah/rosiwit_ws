@@ -79,6 +79,11 @@ void OverlayMapMaintainer::setBaseMap(const std::string& map_path, const MapMode
     m_legacy_clock.reset();
     m_aggregator = view_voting::UnitAggregator();
     m_unit_info.clear();
+    {
+        std::lock_guard<std::mutex> lk(m_incomplete_mu);
+        m_incomplete.clear();
+        m_incomplete_order.clear();
+    }
     m_free_sid_vk.clear();
     m_ev.clear();
     m_traversed.clear();
@@ -86,6 +91,7 @@ void OverlayMapMaintainer::setBaseMap(const std::string& map_path, const MapMode
     for (int i = 0; i < 4; ++i) m_newest_unit_value[i] = 0;
 
     m_occ.clear();                 // 账本的派生索引, 随账本一起清
+    m_occ_cnt.clear();
     m_occ_cache_key = -1;
     m_occ_cache_words = nullptr;
     m_map_path = map_path;
@@ -266,10 +272,6 @@ void OverlayMapMaintainer::addEvidence(int64_t vk, PersistencyVoxel& v, const ra
     // 命中和穿透都记进聚合器: 单位关闭时由它裁决 —— 这个单位对这个表面有过可信的同面命中
     // (哪怕 0 格) 就不扣 (W07)。不能只靠账本上的一个标记: 后一个单位的命中会把它覆盖掉。
     m_aggregator.add(m_cur_unit, v.sid, rel, origin);
-    UnitInfo& info = m_unit_info[m_cur_unit];
-    info.min_seq = std::min(info.min_seq, m_cur_seq);
-    info.max_seq = std::max(info.max_seq, m_cur_seq);
-    info.last_stamp = m_cur_stamp;
     if (is_hit) {
         s.hit_seen = true;
         s.hit = std::max(s.hit, rel.ticks);
@@ -346,12 +348,12 @@ void OverlayMapMaintainer::observeEndpoints(const PoseStamped& pose, const Cloud
         ray.dir = (d / len).cast<float>();
         ray.range = static_cast<float>(len);
         ray.flags = kBeamValid | kBeamCarve;
-        const std::vector<ray_surface::Relation> rels = ray_surface::classifyBeam(ray, m_pts, m_ray_params);
-        for (size_t i = 0; i < rels.size(); ++i) {
-            if (rels[i].label != ray_surface::Label::Hit) continue;
+        ray_surface::classifyBeamInto(ray, m_pts, m_ray_params, m_rels);
+        for (size_t i = 0; i < m_rels.size(); ++i) {
+            if (m_rels[i].label != ray_surface::Label::Hit) continue;
             auto it = m_persistency.find(m_ray_keys[i]);
             if (it == m_persistency.end()) continue;
-            addEvidence(m_ray_keys[i], it->second, rels[i], true, ray.origin);
+            addEvidence(m_ray_keys[i], it->second, m_rels[i], true, ray.origin);
         }
     }
     m_groups.clear();
@@ -370,6 +372,26 @@ void OverlayMapMaintainer::carveBeams(const BeamRays& rays) {
     // 采样点离体素面小于这个距离时, 面那一侧的邻格也要查: 代表点离射线 <= r_free, 而采样点沿射线
     // 最多偏离它的投影半个步长。
     const double tol = m_r_free + 0.5 * step + 0.005;
+    // "经过"只对新结构候选有意义 (passedThrough 取消这一帧没再看到的候选): 先把候选体素抄出来,
+    // 沿途只对这些体素记一笔。以前每个采样点都往哈希表里插 (一帧上百万次节点分配), 是地图更新线程
+    // 最大的一笔开销 (2026-12-27 评审)。
+    m_trav_cand.clear();
+    for (const auto& kv : m_hits) m_trav_cand.insert(kv.first);
+    // 块级预筛 (2026-12-27 评审第 1 条): 先按 8^3 体素 (2.4 m) 的块沿光束走一遍, 找出有账本体素或候选的
+    // 第一块与最后一块, 细采样只覆盖这一段。房间内部的束绝大多数长度都是空的, 逐采样做预筛是地图更新线程
+    // 剩下的最大一笔开销。
+    const double blk = m_voxel * 8.0;
+    m_trav_cand_blocks.clear();
+    const auto fd8 = [](int c) { return static_cast<int>(std::floor(static_cast<double>(c) / 8.0)); };
+    for (const int64_t vk : m_trav_cand) {
+        int cx = 0, cy = 0, cz = 0;
+        coordsOf(vk, cx, cy, cz);
+        m_trav_cand_blocks.insert(voxelKey(fd8(cx), fd8(cy), fd8(cz)));
+    }
+    const int carved = (n + stride - 1) / stride;
+    m_carve_rays.reserve(static_cast<size_t>(carved));
+    m_ray_cand.reserve(64);
+    const double inf = std::numeric_limits<double>::infinity();
     for (int i = phase; i < n + phase; i += stride) {
         const BeamRay& r = rays.rays[i % n];
         if (!beamCanCarve(r.flags)) continue;
@@ -377,14 +399,49 @@ void OverlayMapMaintainer::carveBeams(const BeamRays& rays) {
         const Eigen::Vector3d u = r.dir.cast<double>();
         const double len = static_cast<double>(r.range);
         if (!(len > step * 2.0)) continue;
+        // ---- 块级 DDA: 参数 t 沿单位方向, 位置 = o + t·u ----
+        int bx = static_cast<int>(std::floor(o.x() / blk)), by = static_cast<int>(std::floor(o.y() / blk)),
+            bz = static_cast<int>(std::floor(o.z() / blk));
+        const int sx = u.x() > 0.0 ? 1 : -1, sy = u.y() > 0.0 ? 1 : -1, sz = u.z() > 0.0 ? 1 : -1;
+        double t_max_x = u.x() != 0.0 ? ((bx + (sx > 0 ? 1 : 0)) * blk - o.x()) / u.x() : inf;
+        double t_max_y = u.y() != 0.0 ? ((by + (sy > 0 ? 1 : 0)) * blk - o.y()) / u.y() : inf;
+        double t_max_z = u.z() != 0.0 ? ((bz + (sz > 0 ? 1 : 0)) * blk - o.z()) / u.z() : inf;
+        const double t_dx = u.x() != 0.0 ? blk / std::fabs(u.x()) : inf;
+        const double t_dy = u.y() != 0.0 ? blk / std::fabs(u.y()) : inf;
+        const double t_dz = u.z() != 0.0 ? blk / std::fabs(u.z()) : inf;
+        double t_enter = 0.0, first_t = -1.0, last_t = -1.0;
+        for (int iter = 0; iter < 512 && t_enter < len; ++iter) {
+            const int64_t bk = voxelKey(bx, by, bz);
+            if (m_occ_cnt.count(bk) != 0 || m_trav_cand_blocks.count(bk) != 0) {
+                const double t_exit = std::min(t_max_x, std::min(t_max_y, t_max_z));
+                if (first_t < 0.0) first_t = t_enter;
+                last_t = t_exit;
+            }
+            if (t_max_x < t_max_y && t_max_x < t_max_z) {
+                bx += sx; t_enter = t_max_x; t_max_x += t_dx;
+            } else if (t_max_y < t_max_z) {
+                by += sy; t_enter = t_max_y; t_max_y += t_dy;
+            } else {
+                bz += sz; t_enter = t_max_z; t_max_z += t_dz;
+            }
+        }
+        if (first_t < 0.0) continue;                     // 整束光不经过任何有东西的块
+        // 细采样从第一块入口前 (一步 + 容差) 到最后一块出口后 (一步 + 容差), 与逐采样预筛的结论相同。
+        const double d0 = std::max(step, first_t - tol - step);
+        const double d1 = std::min(len, last_t + tol + step);
         const Eigen::Vector3d du = u * step;
-        Eigen::Vector3d q = o + du;
+        Eigen::Vector3d q = o + du * (d0 / step);
         m_ray_cand.clear();
-        for (double d = step; d < len; d += step, q += du) {
+        int last_vx = std::numeric_limits<int>::max(), last_vy = 0, last_vz = 0;
+        for (double d = d0; d < d1; d += step, q += du) {
             const int vx = static_cast<int>(std::floor(q.x() * inv));
             const int vy = static_cast<int>(std::floor(q.y() * inv));
             const int vz = static_cast<int>(std::floor(q.z() * inv));
-            m_traversed.insert(voxelKey(vx, vy, vz));
+            if (vx != last_vx || vy != last_vy || vz != last_vz) {   // 换了体素才查一次候选表
+                last_vx = vx; last_vy = vy; last_vz = vz;
+                if (m_trav_cand.count(voxelKey(vx, vy, vz)) != 0) m_traversed.insert(voxelKey(vx, vy, vz));
+            }
+            // 预筛按采样点在体素里的位置决定查哪几侧的邻格, 每个采样点都要做。
             const double fx = q.x() - vx * m_voxel, fy = q.y() - vy * m_voxel, fz = q.z() - vz * m_voxel;
             const int ax0 = (fx < tol) ? -1 : 0, ax1 = (fx > m_voxel - tol) ? 1 : 0;
             const int ay0 = (fy < tol) ? -1 : 0, ay1 = (fy > m_voxel - tol) ? 1 : 0;
@@ -412,10 +469,10 @@ void OverlayMapMaintainer::carveBeams(const BeamRays& rays) {
             coordsOf(rc.first, cx, cy, cz);
             m_pts.push_back(repPoint(*rc.second, cx, cy, cz).cast<float>());
         }
-        const std::vector<ray_surface::Relation> rels = ray_surface::classifyBeam(r, m_pts, m_ray_params);
-        for (size_t k = 0; k < rels.size(); ++k) {
-            if (rels[k].label != ray_surface::Label::Free) continue;
-            addEvidence(m_ray_cand[k].first, *m_ray_cand[k].second, rels[k], false, r.origin);
+        ray_surface::classifyBeamInto(r, m_pts, m_ray_params, m_rels);
+        for (size_t k = 0; k < m_rels.size(); ++k) {
+            if (m_rels[k].label != ray_surface::Label::Free) continue;
+            addEvidence(m_ray_cand[k].first, *m_ray_cand[k].second, m_rels[k], false, r.origin);
         }
     }
 }
@@ -468,6 +525,10 @@ void OverlayMapMaintainer::applyHits(uint32_t unit) {
 }
 
 void OverlayMapMaintainer::markCounted(PersistencyVoxel& v, const Eigen::Vector3f& origin, uint32_t unit) {
+    if (v.has_cnt && v.counted_unit == unit) {
+        v.cnt_origin = origin;       // 同一个单位里再计入: 只刷新光心, 不动 rot_used (它只由换单位那一记决定)
+        return;
+    }
     const bool by_baseline = v.has_cnt && reachedByBaseline(v.cnt_origin, origin);
     const bool first = !v.has_cnt;
     v.counted_unit = unit;
@@ -477,7 +538,7 @@ void OverlayMapMaintainer::markCounted(PersistencyVoxel& v, const Eigen::Vector3
 }
 
 void OverlayMapMaintainer::applyFreeResults(const view_voting::UnitKey& u, bool timed_out, bool complete) {
-    (void)timed_out;   // 超时封存不再单独丢弃穿透: 只有证据不完整才丢 (见下)
+    (void)timed_out;   // 超时封存不单独丢弃穿透: 只有证据不完整才丢 (见下)
     std::vector<uint32_t> done;
     m_aggregator.seal(u, [&](const view_voting::UnitResult& r) {
         done.push_back(r.surface);
@@ -509,10 +570,13 @@ void OverlayMapMaintainer::applyFreeResults(const view_voting::UnitKey& u, bool 
 void OverlayMapMaintainer::sealDueUnits(const obs_ledger::ObservationRef& obs) {
     // 单位的关闭 (任务书 4.1; 持久工作图设计 5.2):
     //   - 被更新的同类单位取代, 且它的观测都已处理 (已处理水位不小于它的最大序号);
-    //   - 视角长期不变: 距它最后一次观测超过 kUnitIdleSealS 就封存 (只保留命中, 丢弃穿透)。
+    //   - 视角持续 kUnitIdleSealS 不变 (从它的第一个观测算起, 例如机器人停下): 封存。只对 view 单位 ——
+    //     session / day 是兼容模式, 封存之后同一会话剩下的观测都会被当成迟到, 所以它们只被下一个会话 / 第二天取代;
     //   frame 单位一帧一个, 处理完立即关闭。已封存的单位拒绝迟到的证据。
+    //   关之前核对证据完整性: 有观测被丢弃 (回执记下的单位, 或序号区间里的) 就不接受孤立的负票。
     const uint32_t settled = m_ledger.settledWatermark();
     const std::vector<view_voting::UnitKey> keys = m_aggregator.openUnitKeys();
+    pruneIncompleteLocked();
     for (const view_voting::UnitKey& u : keys) {
         auto ui = m_unit_info.find(u);
         if (ui == m_unit_info.end()) continue;
@@ -523,14 +587,43 @@ void OverlayMapMaintainer::sealDueUnits(const obs_ledger::ObservationRef& obs) {
             close = true;
         } else if (k < 4u && m_newest_unit_value[k] > u.value && settled >= info.max_seq) {
             close = true;
-        } else if (obs.stamp - info.last_stamp > kUnitIdleSealS) {
+        } else if (u.kind == view_voting::VoteUnit::View && obs.stamp - info.first_stamp > kUnitIdleSealS) {
             close = true;
             timed_out = true;
         }
         if (!close) continue;
-        const bool complete = m_ledger.countDropped(info.min_seq, info.max_seq) == 0;
+        const bool complete = !unitIncompleteLocked(u) && m_ledger.countDropped(info.min_seq, info.max_seq) == 0;
         applyFreeResults(u, timed_out, complete);
         m_unit_info.erase(u);
+    }
+}
+
+void OverlayMapMaintainer::markIncomplete(const view_voting::UnitKey& u) {
+    std::lock_guard<std::mutex> lk(m_incomplete_mu);
+    if (m_incomplete.insert(u).second) {
+        m_incomplete_order.push_back(u);
+        while (m_incomplete_order.size() > 4096) {      // 有界: 丢最早的 (那种单位多半早就关了)
+            m_incomplete.erase(m_incomplete_order.front());
+            m_incomplete_order.pop_front();
+        }
+    }
+}
+
+bool OverlayMapMaintainer::unitIncompleteLocked(const view_voting::UnitKey& u) {
+    std::lock_guard<std::mutex> lk(m_incomplete_mu);
+    return m_incomplete.count(u) != 0;
+}
+
+void OverlayMapMaintainer::pruneIncompleteLocked() {
+    // 已经不在等关闭的单位 (封存过的) 不用再记。持主锁时调用; 小锁是叶子锁。
+    std::lock_guard<std::mutex> lk(m_incomplete_mu);
+    for (auto it = m_incomplete_order.begin(); it != m_incomplete_order.end();) {
+        if (m_unit_info.count(*it) == 0) {
+            m_incomplete.erase(*it);
+            it = m_incomplete_order.erase(it);
+        } else {
+            ++it;
+        }
     }
 }
 
@@ -653,8 +746,10 @@ inline bool samePointCoords(const PointType& a, const PointType& b) {
 } // namespace
 
 void OverlayMapMaintainer::occSet(int vx, int vy, int vz) {
-    std::array<uint64_t, 8>& w = m_occ[voxelKey(floorDiv8(vx), floorDiv8(vy), floorDiv8(vz))];
+    const int64_t bk = voxelKey(floorDiv8(vx), floorDiv8(vy), floorDiv8(vz));
+    std::array<uint64_t, 8>& w = m_occ[bk];
     const int idx = ((vx & 7) * 8 + (vy & 7)) * 8 + (vz & 7);
+    if (((w[idx >> 6] >> (idx & 63)) & 1u) == 0u) ++m_occ_cnt[bk];   // 块级预筛用: 这一块里有几个账本体素
     w[idx >> 6] |= (uint64_t(1) << (idx & 63));
     m_occ_cache_key = -1;          // m_occ 可能刚 rehash: 之前缓存的块指针作废
     m_occ_cache_words = nullptr;
@@ -665,7 +760,10 @@ void OverlayMapMaintainer::occClear(int vx, int vy, int vz) {
     auto it = m_occ.find(bk);
     if (it == m_occ.end()) return;
     const int idx = ((vx & 7) * 8 + (vy & 7)) * 8 + (vz & 7);
+    if (((it->second[idx >> 6] >> (idx & 63)) & 1u) == 0u) return;   // 本来就没占
     it->second[idx >> 6] &= ~(uint64_t(1) << (idx & 63));
+    auto cit = m_occ_cnt.find(bk);
+    if (cit != m_occ_cnt.end() && --cit->second == 0u) m_occ_cnt.erase(cit);
     m_occ_cache_key = -1;
     m_occ_cache_words = nullptr;
 }
@@ -879,9 +977,9 @@ obs_ledger::SubmitResult OverlayMapMaintainer::submitObservationLocked(
     ++m_frame;
     m_novel_votes = 0;
     m_novel_committed = 0;
-    if (m_aggregator.sealed(obs.unit)) {           // 迟到: 这个单位已经封存
+    if (m_aggregator.sealed(obs.unit)) {           // 迟到: 这个单位已经封存 (例如视角持续 60 s 后机器人还停着)
         m_ledger.noteCommitted(obs.id);
-        return res;
+        return obs_ledger::SubmitResult::LateSealedUnit;
     }
     if (!obs.trusted) {                            // 过桥/漂移期: 不写、不雕刻, 避免污染地图
         m_low_count = 0;
@@ -895,13 +993,14 @@ obs_ledger::SubmitResult OverlayMapMaintainer::submitObservationLocked(
     {
         const size_t k = static_cast<size_t>(obs.unit.kind);
         if (k < 4u) m_newest_unit_value[k] = std::max(m_newest_unit_value[k], obs.unit.value);
-        auto ui = m_unit_info.find(obs.unit);     // 已经在等关闭的单位: 记下这次观测
-        if (ui != m_unit_info.end()) {
-            UnitInfo& info = ui->second;
-            info.min_seq = std::min(info.min_seq, obs.id.scan_seq);
-            info.max_seq = std::max(info.max_seq, obs.id.scan_seq);
-            info.last_stamp = obs.stamp;
+        UnitInfo& info = m_unit_info[obs.unit];     // 等待关闭的单位: 记下这次观测 (第一个观测的时刻是超时基准)
+        if (!info.opened) {
+            info.opened = true;
+            info.first_stamp = obs.stamp;
         }
+        info.min_seq = std::min(info.min_seq, obs.id.scan_seq);
+        info.max_seq = std::max(info.max_seq, obs.id.scan_seq);
+        info.last_stamp = obs.stamp;
     }
 
     // 1) 命中: 扫描端点附近的账本体素

@@ -82,8 +82,9 @@ void MapUpdateWorker::submit(Job job) {
         }
         m_q.push_back(std::move(job));
     }
-    m_cv.notify_one();
+    // 先发回执再叫醒工作线程: 工作线程处理下一个任务 (可能关掉被丢观测所在的单位) 之前, 回执已经记下。
     notifyDropped(dropped);
+    m_cv.notify_one();
 }
 
 void MapUpdateWorker::flush() {
@@ -164,6 +165,12 @@ void MapUpdateWorker::run() {
         } catch (...) {
             ok = false;
             std::fprintf(stderr, "[map_update] 任务 (%d) 抛未知异常, 已跳过\n", static_cast<int>(job.kind));
+        }
+        if (!ok && job.obs.id.scan_seq != 0) {
+            // 任务没处理完: 观测会停在"已入队", 把已处理水位压低。按丢弃发回执 (不持本类的锁)。
+            std::vector<Job> failed;
+            failed.push_back(job);
+            notifyDropped(failed);
         }
         const double ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
         std::unique_lock<std::mutex> lk(m_mu);

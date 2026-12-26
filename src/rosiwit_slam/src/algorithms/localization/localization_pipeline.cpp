@@ -1115,7 +1115,7 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         // 队列丢弃的回执 (2026-12-27): 观测台账记下"已作废-被丢弃", 它所在的计票单位证据不完整。
         // 回调在入队/flush 的调用线程上执行, 维护器的台账自己带锁。
         m_map_update->set_drop_hook([this](const MapUpdateWorker::Job& job) {
-            if (m_maintainer && job.obs.id.scan_seq != 0) m_maintainer->noteDropped(job.obs.id);
+            if (m_maintainer && job.obs.id.scan_seq != 0) m_maintainer->noteDropped(job.obs);
         });
     }
     // 观测身份里的会话号 (2026-12-27): 本流水线实例的标识, 进程内递增。
@@ -1891,6 +1891,12 @@ void LocalizationPipeline::submitObservationJob(MapUpdateWorker::Job job) {
 }
 
 // 只在地图更新线程上执行 (MapUpdateWorker::run): 账本 (维护器) 的全部读写在这里串行。
+void LocalizationPipeline::noteSubmitResult(obs_ledger::SubmitResult r, bool settled) {
+    const int i = static_cast<int>(r);
+    if (i >= 0 && i < 6) ++m_submit_cnt[i];
+    if (settled && r == obs_ledger::SubmitResult::Accepted) ++m_settle_accepted;
+}
+
 void LocalizationPipeline::onMapUpdateJob(MapUpdateWorker::Job& job) {
     if (!m_maintainer || m_maintainer_cfg.shadow) return;
     // S1b: 换图前投递的任务绝不能落到新图上 (两张图的体素格式/坐标系可能不同。
@@ -1903,7 +1909,8 @@ void LocalizationPipeline::onMapUpdateJob(MapUpdateWorker::Job& job) {
         case MapUpdateWorker::Kind::Localized:
             if (job.obs.id.scan_seq != 0) {
                 // 带观测身份 (流水线): 唯一入口, 台账保证同一扫描只记一次; 可信与否是采集时的结论。
-                m_maintainer->submitObservation(job.pose, job.obs, job.cloud, job.rays, &job.match);
+                noteSubmitResult(m_maintainer->submitObservation(job.pose, job.obs, job.cloud, job.rays, &job.match),
+                                 false);
             } else {
                 // 没有身份的任务 (外部调用方): 旧入口, 按可信处理。
                 m_maintainer->onLocalized(job.pose, job.cloud, job.match, true);
@@ -1914,8 +1921,9 @@ void LocalizationPipeline::onMapUpdateJob(MapUpdateWorker::Job& job) {
                 // 结算: 带着关键帧采集时的身份、单位与准入结论。实时写入已经记过的是重复;
                 // 被队列丢弃过、采集时受信的才补交一次; 采集时没过写图门的不入账 (任务书 4.2)。
                 // 关键帧的点云是世界系的, 唯一入口要的是任务位姿的车体系 (与实时任务一致)。
-                m_maintainer->submitObservation(job.pose, job.obs, worldToBody(job.pose, job.cloud),
-                                                job.rays, nullptr);
+                noteSubmitResult(m_maintainer->submitObservation(job.pose, job.obs, worldToBody(job.pose, job.cloud),
+                                                                job.rays, nullptr),
+                                 true);
             } else {
                 m_maintainer->mergeChunk(job.pose, job.cloud);
             }
@@ -4756,8 +4764,11 @@ size_t LocalizationPipeline::settleSubmap(SettleReason why, const PoseStamped& a
         bumpSubmapEpoch();
         if (!n) return 0;
         static const char* kNames[] = {"leaving", "anchored", "session_end", "map_switch", "manual"};
+        // 这里数的是投递数; 真正入账的要等地图更新线程过完唯一入口 (重复的、采集时不可信的不入账),
+        // 见 [maint] submit 行里的 settled_ok。
         std::cout << "[session_map] settle(" << kNames[idx] << ") " << n
-                  << " kfs -> w ledger (total=" << m_flush_kfs_n.load() << ")" << std::endl;
+                  << " kfs queued -> w ledger (total=" << m_flush_kfs_n.load()
+                  << ", settled_ok=" << m_settle_accepted.load() << ")" << std::endl;
     }
     return n;
 }
@@ -7439,8 +7450,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                           << std::endl;
             }
         }
-        // 写图门 (唯一判据, 见 MapPolicy::canWriteFrame); 与上面 [write_gate] 诊断同一个 wg_pass
-        if (wg_pass) {
+        // 写图门 (唯一判据, 见 MapPolicy::canWriteFrame); 与上面 [write_gate] 诊断同一个 wg_pass。
+        // 重锚观察窗内 (回滚快照有效) 的帧不可信: 修正后的位姿还没被确认, 它的关键帧日后结算时也不入账。
+        if (wg_pass && !m_reanchor_rollback.valid) {
             frame_obs.trusted = true;        // 采集时的准入结论: 全局可信且过了写图门
             rays_write = prepareBeams(f, deskew_model);
             MapUpdateWorker::Job job{MapUpdateWorker::Kind::Localized, out_pose, scan_map, m_last_match};
@@ -7983,6 +7995,21 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                     //   现在跟踪线程只投递请求; w 标注由地图更新线程在队列空的间隙分片做
                     //   (advanceSaveAnnotation), 其余 (降采样 / 压缩 / 合并 / 写盘) 由 mapSaveWorker 执行。
                     requestWorkingMapSave(std::chrono::steady_clock::now());
+                // 唯一入口的结论 (2026-12-27 评审): 近 1 s 里有被拒的观测才打, 按类计数。
+                if (m_maintainer) {
+                    static const char* kRes[] = {"accepted", "duplicate", "untrusted", "beyond_watermark",
+                                                 "stale_generation", "sealed_unit"};
+                    bool any = false;
+                    std::ostringstream rs;
+                    for (int i = 0; i < 6; ++i) {
+                        const size_t now = m_submit_cnt[i].load();
+                        const size_t delta = now - m_submit_last[i].exchange(now);
+                        if (i > 0 && delta > 0) any = true;
+                        if (i == 0 || delta > 0) rs << " " << kRes[i] << "=" << delta;
+                    }
+                    if (any) std::cout << "[maint] submit(近 1 s):" << rs.str()
+                                       << " settled_ok=" << m_settle_accepted.load() << std::endl;
+                }
                 std::ostringstream qs;
                 qs.setf(std::ios::fixed);
                 qs.precision(3);

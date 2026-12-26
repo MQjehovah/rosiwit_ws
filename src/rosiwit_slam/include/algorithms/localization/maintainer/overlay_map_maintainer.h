@@ -4,6 +4,7 @@
 #include <array>
 #include <functional>
 #include <unordered_set>
+#include <deque>
 #include <cstdint>
 #include <vector>
 #include <cmath>
@@ -75,8 +76,14 @@ public:
         m_ledger_session = session_id;
         m_ledger.reset(map_generation, session_id);
     }
-    /// 队列丢弃的回执 (任意线程): 观测记为"已作废-被丢弃", 受信的可以补交一次; 它所在单位的证据不完整。
+    /// 队列丢弃的回执 (任意线程): 观测记为"已作废-被丢弃", 受信的可以补交一次。
     void noteDropped(const obs_ledger::ObservationId& id) override { m_ledger.noteDropped(id); }
+    /// 带单位的回执: 它所在的单位证据不完整 (首尾被丢的观测落在收到的序号区间之外, 只能靠回执记)。
+    /// 用自己的小锁, 不拿主锁 (回执来自跟踪线程)。
+    void noteDropped(const obs_ledger::ObservationRef& obs) override {
+        m_ledger.noteDropped(obs.id);
+        markIncomplete(obs.unit);
+    }
     /// 生成一个观测引用 (供没有采集端的调用方和测试用): 序号自增, 单位由维护器自己的视角跟踪器
     /// 按这个位姿给出。流水线不走这里 —— 它在采集线程上生成。
     obs_ledger::ObservationRef nextObservation(const PoseStamped& pose, bool trusted);
@@ -365,6 +372,7 @@ private:
     std::unordered_map<uint32_t, EvSurf> m_ev;     // 本帧的证据 (表面代号 -> 证据)
     std::vector<int64_t> m_ray_keys;               // carveBeams: 本束已收集的账本体素
     std::vector<Eigen::Vector3f> m_pts;            // classifyBeam 的候选 (复用)
+    std::vector<ray_surface::Relation> m_rels;     // classifyBeam 的结果 (复用, 热路径上不分配)
     std::vector<std::pair<int64_t, PersistencyVoxel*>> m_ray_cand;
     /// 判死的统一记账 (不删账本条目, 由调用方 erase —— 调用方可能正持有账本迭代器)。
     void killVoxelLocked(int64_t vk, PersistencyVoxel& v, bool dynamic_evidence);
@@ -380,16 +388,28 @@ private:
     view_voting::UnitClock m_legacy_clock;
     view_voting::UnitAggregator m_aggregator;      // 每个单位内每个表面的最强证据
     struct UnitInfo {
+        bool opened = false;
+        double first_stamp = 0.0;     // 这个单位的第一个观测的采集时间 (超时封存的基准)
         uint32_t min_seq = 0xFFFFFFFFu;
         uint32_t max_seq = 0;
         double last_stamp = 0.0;
     };
     std::unordered_map<view_voting::UnitKey, UnitInfo, view_voting::UnitKey::Hash> m_unit_info;
+    // 证据不完整的单位 (有观测被队列丢弃, 或任务抛了异常)。回执来自跟踪线程: 自己的小锁, 不拿主锁。
+    std::mutex m_incomplete_mu;
+    std::unordered_set<view_voting::UnitKey, view_voting::UnitKey::Hash> m_incomplete;
+    std::deque<view_voting::UnitKey> m_incomplete_order;
+    void markIncomplete(const view_voting::UnitKey& u);
+    bool unitIncompleteLocked(const view_voting::UnitKey& u);
+    void pruneIncompleteLocked();
     uint32_t m_newest_unit_value[4] = {0u, 0u, 0u, 0u};   // 每种单位已见过的最大值
     view_voting::UnitKey m_cur_unit;                      // 正在处理的观测的单位
     uint32_t m_cur_seq = 0;                               // 它的扫描序号
     double m_cur_stamp = 0.0;                             // 它的采集时间
-    std::unordered_set<int64_t> m_traversed;              // 本帧可雕刻的射线经过的体素
+    std::unordered_set<int64_t> m_traversed;              // 本帧可雕刻的射线经过的、且是新结构候选所在的体素
+    std::unordered_set<int64_t> m_trav_cand;              // 本帧开雕刻前的新结构候选体素 (只对这些体素记"经过")
+    std::unordered_set<int64_t> m_trav_cand_blocks;       // 候选体素所在的 8^3 块 (块级预筛时要算"有东西")
+    std::unordered_map<int64_t, uint32_t> m_occ_cnt;      // 每个 8^3 块里的账本体素数 (块级预筛)
     std::vector<BeamRay> m_carve_rays;                    // 本帧用来雕刻的射线 (世界系)
     std::unordered_map<uint32_t, int64_t> m_free_sid_vk;   // 等待单位关闭的穿透: 表面代号 -> 体素键
     ray_surface::Params m_ray_params;

@@ -60,6 +60,7 @@ enum class SubmitResult : uint8_t {
     VoidUntrusted,         // 采集时没有通过准入：不能补交
     VoidBeyondWatermark,   // 比它早的观测都已处理完，无法保证顺序
     VoidStaleGeneration,   // 属于旧的地图代号或会话
+    LateSealedUnit,        // 它的计票单位已经封存（视角持续太久没变）：迟到的证据不再处理
 };
 
 // 单写线程的唯一入口配合一张有界的观测记录。内部有一把互斥锁：丢弃回执来自跟踪线程，

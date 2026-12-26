@@ -116,6 +116,8 @@ public:
     virtual void setObservationScope(uint64_t /*map_generation*/, uint32_t /*session_id*/) {}
     /// 队列丢弃了带着这个身份的任务 (任意线程)。
     virtual void noteDropped(const obs_ledger::ObservationId& /*id*/) {}
+    /// 带单位的回执（流水线的队列丢弃回调用这个）：实现方据此把这个计票单位标成证据不完整。
+    virtual void noteDropped(const obs_ledger::ObservationRef& obs) { noteDropped(obs.id); }
 
     /// 返回位姿附近(半径内)的 overlay 点云(世界系), 用于叠加到配准目标
     virtual CloudType::Ptr getOverlay(const PoseStamped& /*pose*/) { return nullptr; }

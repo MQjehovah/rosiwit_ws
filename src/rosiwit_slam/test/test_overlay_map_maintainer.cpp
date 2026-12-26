@@ -2110,3 +2110,176 @@ TEST(OverlayMaintainerWeights, DeadPointDoesNotBlockRebirth)
     EXPECT_EQ(m.overlaySize(), 2u);                                     // 远处的端点 (第一帧) + 原位重现的点
     EXPECT_EQ(m.persistencyTicksAt(V3D(5.0, 0.0, 0.0)), 8);            // 新表面从首票开始, 不继承旧的 W
 }
+
+// ---- 单位关闭的三个缺陷 (2026-12-27 评审) ----
+
+// 同一个单位里后续一帧的命中更强时不再把 rot_used 置真: 原地旋转出的那一次额外确认只由换单位那一记决定。
+// 旧行为: 视角 1 的第二帧更强 (车在靠近) 也会调一次 markCounted, 把 rot_used 置真, 原地转 30° 就不再确认。
+TEST(OverlayWEvidence, InPlaceRotationAfterAWeakerFrameInTheSameUnitStillReconfirmsOnce)
+{
+    OverlayMapMaintainer m;
+    MaintainerConfig cfg = eliteCfg();
+    cfg.view_min_trans = 2.0;
+    cfg.view_min_rot_deg = 30.0;
+    m.configure(cfg);
+    m.setBaseEmbeddedWeights(false);
+    m.setBaseMap("", mkModel(mkCloud({{5.0, 0, 0}})));
+    feed(m, poseAt(0.0), {{5.0, 0.1, 0}});          // 视角 1, 第一帧: 端点离旧面 0.1 m, 较弱 (+6)
+    EXPECT_EQ(m.persistencyTicksAt(V3D(5.0, 0.0, 0.0)), 134);
+    feed(m, poseAt(0.5), {{4.5, 0, 0}});            // 视角 1, 第二帧: 车前进 0.5 m, 端点正中旧面 (+2)
+    EXPECT_EQ(m.persistencyTicksAt(V3D(5.0, 0.0, 0.0)), 136);
+    PoseStamped p = poseAt(0.5);
+    p.rot = Eigen::AngleAxisd(30.0 * M_PI / 180.0, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    feed(m, p, {p.rot.transpose() * (V3D(5.0, 0.0, 0.0) - p.trans)});   // 视角 2: 在新的光心位置上原地转 30°, 这一次还记
+    EXPECT_EQ(m.persistencyTicksAt(V3D(5.0, 0.0, 0.0)), 144);
+    p.rot = Eigen::AngleAxisd(0.0, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    feed(m, p, {p.rot.transpose() * (V3D(5.0, 0.0, 0.0) - p.trans)});   // 视角 3: 转回来, 不再记
+    EXPECT_EQ(m.persistencyTicksAt(V3D(5.0, 0.0, 0.0)), 144);
+}
+
+// 单位末尾的观测被队列丢弃 (任务书 4.2: 缺帧的单位不接受孤立的负票)。
+// 旧行为: 完整性只看收到的序号区间 [min, max], 被丢的观测从来到不了维护器, 落在区间外就查不到。
+TEST(OverlayEvidenceChain, UnitTailDropBlocksFreeVotes)
+{
+    OverlayMapMaintainer m;
+    MaintainerConfig cfg = eliteCfg();
+    cfg.persistency_unit = 1;
+    cfg.view_min_trans = 2.0;
+    m.configure(cfg);
+    m.setBaseEmbeddedWeights(false);
+    m.setBaseMap("", mkModel(mkCloud({{5.0, 0, 0}})));
+    const PoseStamped p1 = poseAt(0.0, 10.0);
+    obs_ledger::ObservationRef o1 = m.nextObservation(p1, true);
+    o1.unit = view_voting::UnitKey{view_voting::VoteUnit::View, 1};
+    o1.id.scan_seq = 1;
+    const CloudType::Ptr far = mkCloud({{8.0, 0, 0}});              // 光束正中穿过旧面
+    ASSERT_EQ(m.submitObservation(p1, o1, far, raysOf(far), nullptr), obs_ledger::SubmitResult::Accepted);
+    obs_ledger::ObservationRef o2 = m.nextObservation(p1, true);    // 视角 1 的最后一帧: 被队列丢弃
+    o2.unit = view_voting::UnitKey{view_voting::VoteUnit::View, 1};
+    o2.id.scan_seq = 2;
+    m.noteDropped(o2);
+    const PoseStamped p3 = poseAt(2.0, 11.0);                      // 视角 2: 取代视角 1, 它关闭
+    obs_ledger::ObservationRef o3 = m.nextObservation(p3, true);
+    o3.unit = view_voting::UnitKey{view_voting::VoteUnit::View, 2};
+    o3.id.scan_seq = 3;
+    ASSERT_EQ(m.submitObservation(p3, o3, mkCloud({{6.0, 0, 0}}), raysOf(mkCloud({{6.0, 0, 0}})), nullptr),
+              obs_ledger::SubmitResult::Accepted);
+    EXPECT_EQ(m.persistencyTicksAt(V3D(5.0, 0.0, 0.0)), 128);      // 视角 1 不完整: 穿透不扣
+}
+
+// 视角持续 60 s 不变 (例如机器人停下) 就封存 (持久工作图设计 5.2): 基准是单位的第一个观测。
+// 旧行为: 基准是最后一次观测, 而它在同一次调用里已经刷新成当前时刻, 超时永远不触发。
+TEST(OverlayWEvidence, ViewHeldForSixtySecondsSealsItsFreeVotes)
+{
+    OverlayMapMaintainer m;
+    MaintainerConfig cfg = eliteCfg();
+    cfg.persistency_unit = 1;
+    cfg.view_min_trans = 2.0;
+    m.configure(cfg);
+    m.setBaseEmbeddedWeights(false);
+    m.setBaseMap("", mkModel(mkCloud({{5.0, 0, 0}})));
+    const CloudType::Ptr far = mkCloud({{8.0, 0, 0}});
+    const PoseStamped p1 = poseAt(0.0, 10.0);
+    obs_ledger::ObservationRef o1 = m.nextObservation(p1, true);
+    o1.unit = view_voting::UnitKey{view_voting::VoteUnit::View, 1};
+    o1.id.scan_seq = 1;
+    ASSERT_EQ(m.submitObservation(p1, o1, far, raysOf(far), nullptr), obs_ledger::SubmitResult::Accepted);
+    EXPECT_EQ(m.persistencyTicksAt(V3D(5.0, 0.0, 0.0)), 128);      // 视角还没关: 穿透等着
+    const PoseStamped p2 = poseAt(0.0, 69.0);                      // 59 s: 还没到
+    obs_ledger::ObservationRef o2 = m.nextObservation(p2, true);
+    o2.unit = view_voting::UnitKey{view_voting::VoteUnit::View, 1};
+    o2.id.scan_seq = 2;
+    ASSERT_EQ(m.submitObservation(p2, o2, far, raysOf(far), nullptr), obs_ledger::SubmitResult::Accepted);
+    EXPECT_EQ(m.persistencyTicksAt(V3D(5.0, 0.0, 0.0)), 128);
+    const PoseStamped p3 = poseAt(0.0, 71.0);                      // 视角持续 61 s: 封存, 穿透生效
+    obs_ledger::ObservationRef o3 = m.nextObservation(p3, true);
+    o3.unit = view_voting::UnitKey{view_voting::VoteUnit::View, 1};
+    o3.id.scan_seq = 3;
+    ASSERT_EQ(m.submitObservation(p3, o3, far, raysOf(far), nullptr), obs_ledger::SubmitResult::Accepted);
+    EXPECT_EQ(m.persistencyTicksAt(V3D(5.0, 0.0, 0.0)), 120);
+    const PoseStamped p4 = poseAt(0.0, 72.0);                      // 同一视角再来: 迟到, 不处理
+    obs_ledger::ObservationRef o4 = m.nextObservation(p4, true);
+    o4.unit = view_voting::UnitKey{view_voting::VoteUnit::View, 1};
+    o4.id.scan_seq = 4;
+    EXPECT_EQ(m.submitObservation(p4, o4, far, raysOf(far), nullptr), obs_ledger::SubmitResult::LateSealedUnit);
+    EXPECT_EQ(m.persistencyTicksAt(V3D(5.0, 0.0, 0.0)), 120);
+}
+
+// session / day 是兼容模式: 只被下一个会话 / 第二天取代, 不按超时封存 (封存后同一会话剩下的观测都会被当成迟到)。
+TEST(OverlayWEvidence, SessionUnitAppliesFreeOnlyAtTheNextSession)
+{
+    OverlayMapMaintainer m;
+    MaintainerConfig cfg = eliteCfg();
+    cfg.persistency_unit = 2;
+    m.configure(cfg);
+    m.setBaseEmbeddedWeights(false);
+    m.setBaseMap("", mkModel(mkCloud({{5.0, 0, 0}})));
+    const CloudType::Ptr far = mkCloud({{8.0, 0, 0}});
+    auto see = [&](uint32_t session, uint32_t seq, double t) {
+        const PoseStamped p = poseAt(0.0, t);
+        obs_ledger::ObservationRef o = m.nextObservation(p, true);
+        o.unit = view_voting::UnitKey{view_voting::VoteUnit::Session, session};
+        o.id.scan_seq = seq;
+        return m.submitObservation(p, o, far, raysOf(far), nullptr);
+    };
+    ASSERT_EQ(see(1, 1, 10.0), obs_ledger::SubmitResult::Accepted);
+    ASSERT_EQ(see(1, 2, 200.0), obs_ledger::SubmitResult::Accepted);   // 同一会话 190 s 之后: 仍不封存
+    EXPECT_EQ(m.persistencyTicksAt(V3D(5.0, 0.0, 0.0)), 128);
+    ASSERT_EQ(see(2, 3, 210.0), obs_ledger::SubmitResult::Accepted);   // 下一个会话: 上一个会话的穿透生效
+    EXPECT_EQ(m.persistencyTicksAt(V3D(5.0, 0.0, 0.0)), 120);
+}
+
+// 地图更新线程每帧的开销 (2026-12-27 评审第 1 条): 32 线 × 1800 方位的合成帧 (carve_stride 5) 打在
+// 30 m × 30 m 房间的四面墙上 (0.3 m 体素), 束长约 15 m。只打印, 不设时间断言 (x86 WSL 上的数不代表设备);
+// 升级说明 P2.4 记录的是这里打印的数。评审时旧实现 111～119 ms/帧, 其中雕刻约 95 ms
+// (每个采样点往哈希表里插一次, 一帧上百万次节点分配)。
+TEST(OverlayWEvidence, CarvingCostOnADenseSyntheticFrame)
+{
+    OverlayMapMaintainer m;
+    MaintainerConfig cfg = eliteCfg();
+    cfg.carve_stride = 5;
+    cfg.view_min_trans = 2.0;
+    m.configure(cfg);
+    m.setBaseEmbeddedWeights(false);
+    CloudType::Ptr room(new CloudType());
+    for (double s = -15.0; s <= 15.0; s += 0.3) {
+        PointType a, b, c, d;
+        a.x = static_cast<float>(s); a.y = -15.f; b.x = static_cast<float>(s); b.y = 15.f;
+        c.x = -15.f; c.y = static_cast<float>(s); d.x = 15.f; d.y = static_cast<float>(s);
+        room->push_back(a); room->push_back(b); room->push_back(c); room->push_back(d);
+    }
+    m.setBaseMap("", mkModel(room));
+    BeamRays rays;
+    for (int ring = 0; ring < 32; ++ring) {
+        for (int c = 0; c < 1800; ++c) {
+            const double az = 2.0 * M_PI * c / 1800.0;
+            const double cx = std::cos(az), sy = std::sin(az);
+            const double tx = cx != 0.0 ? 15.0 / std::fabs(cx) : 1e9;
+            const double ty = sy != 0.0 ? 15.0 / std::fabs(sy) : 1e9;
+            BeamRay r;
+            r.dir = Eigen::Vector3f(static_cast<float>(cx), static_cast<float>(sy), 0.f);
+            r.range = static_cast<float>(std::min(tx, ty));
+            r.flags = kBeamValid | kBeamCarve;
+            rays.rays.push_back(r);
+        }
+    }
+    const auto rp = std::make_shared<BeamRays>(rays);
+    CloudType::Ptr scan(new CloudType());
+    for (size_t i = 0; i < rays.rays.size(); i += 5) {
+        const BeamRay& r = rays.rays[i];
+        PointType p;
+        p.x = r.dir.x() * r.range; p.y = r.dir.y() * r.range; p.z = 0.f;
+        scan->push_back(p);
+    }
+    const int frames = 20;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int f = 0; f < frames; ++f) {
+        const PoseStamped p = poseAt(0.01 * f, 10.0 + 0.1 * f);
+        const obs_ledger::ObservationRef o = m.nextObservation(p, true);
+        m.submitObservation(p, o, scan, rp, nullptr);
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / frames;
+    std::cout << "[bench] submitObservation: " << rays.rays.size() << " beams, carve_stride " << cfg.carve_stride
+              << ", " << scan->size() << " endpoints: " << ms << " ms/frame (x86 WSL, 不代表设备)" << std::endl;
+    EXPECT_LT(ms, 2000.0);
+}

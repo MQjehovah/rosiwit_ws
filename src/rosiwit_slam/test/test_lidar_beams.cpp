@@ -97,6 +97,37 @@ TEST(LidarBeams, RingWraparoundIsOneBeam) {
     for (const auto& b : t.beams) EXPECT_FLOAT_EQ(rangeOf(b), 5.f);
 }
 
+// 首尾相接的线 (末尾的点与第一个点同一方位) 且别处有一个更近的回波: 接缝那束只多看第一个点。
+// 旧行为 (2026-12-27 评审): 把最后一束的区间起点改成第一个点, 等于把整条线并进最后一束,
+// 接缝处的真实首回波被别处的近点顶替, 得到 358 个 5 m + 2 个 2 m。
+TEST(LidarBeams, SeamGroupWithUnequalRangesKeepsTheSeamReturn) {
+    std::vector<RawPoint> pts;
+    const double step = 2.0 * M_PI / 360.0;
+    for (int k = 0; k < 360; ++k) {
+        const double az = -M_PI + k * step;
+        pts.push_back(pt(5.f * float(std::cos(az)), 5.f * float(std::sin(az)), 0.f, float(k), 3));
+    }
+    pts.push_back(pt(-5.f, 0.f, 0.f, 360.f, 3));     // 方位角 +π: 与第一束 (−π) 是同一束, 首尾相接
+    pts.push_back(pt(-9.f, 0.f, 0.f, 0.f, 3));       // 与第一束同方位的远回波
+    const double az90 = -M_PI + 90 * step;
+    pts.push_back(pt(2.f * float(std::cos(az90)), 2.f * float(std::sin(az90)), 0.f, 90.f, 3));   // 别处的近回波
+    const BeamTable t = buildBeamTable(pts.data(), pts.size(), kKeepAll);
+    ASSERT_EQ(t.beams.size(), 360u);
+    size_t near = 0;
+    for (const auto& b : t.beams) {
+        const float r = rangeOf(b);
+        if (std::fabs(r - 2.f) < 1e-3f) {
+            ++near;
+            continue;
+        }
+        EXPECT_FLOAT_EQ(r, 5.f);
+    }
+    EXPECT_EQ(near, 1u);
+    for (const auto& b : t.beams) {
+        if (b.x < 0.f && std::fabs(b.y) < 0.1f) EXPECT_FLOAT_EQ(rangeOf(b), 5.f);   // 接缝那束
+    }
+}
+
 // 光心 = 同一个变换作用在 (0,0,0) 上; 端点与扫描点走同一条路; 范围在刚体变换下不变。
 TEST(LidarBeams, TransformKeepsRangeAndPutsOriginOnTheSensorPath) {
     const std::vector<RawPoint> pts = {pt(3.f, 4.f, 0.f, 50.f, 0)};

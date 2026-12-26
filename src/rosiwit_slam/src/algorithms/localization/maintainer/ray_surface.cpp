@@ -14,11 +14,11 @@ constexpr double kPerpGain = 2.0;
 
 }  // namespace
 
-std::vector<Relation> classifyBeam(const BeamRay& ray,
-                                   const std::vector<Eigen::Vector3f>& candidates,
-                                   const Params& p, Stats* stats) {
+void classifyBeamInto(const BeamRay& ray,
+                       const std::vector<Eigen::Vector3f>& candidates,
+                       const Params& p, std::vector<Relation>& out, Stats* stats) {
     const size_t n = candidates.size();
-    std::vector<Relation> out(n, Relation{});
+    out.assign(n, Relation{});
     if (stats) {
         ++stats->beams;
         stats->candidates += static_cast<uint32_t>(n);
@@ -27,13 +27,13 @@ std::vector<Relation> classifyBeam(const BeamRay& ray,
     // 规则 1：没有可用端点的束什么都不提供
     const bool usable = std::isfinite(ray.range) && ray.range > 0.f && ray.dir.allFinite() &&
                         (ray.flags & kBeamFiltered) == 0;
-    if (!usable) return out;
+    if (!usable) return;
     if (stats && beamCanCarve(ray.flags)) ++stats->carveable;
 
     // 用 double 计算：几十米的距离上 float 的投影误差已经不可忽略
     Eigen::Vector3d u = ray.dir.cast<double>();
     const double un = u.norm();
-    if (!(un > 0.0) || !std::isfinite(un)) return out;
+    if (!(un > 0.0) || !std::isfinite(un)) return;
     u /= un;
     const Eigen::Vector3d o = ray.origin.cast<double>();
     const double range = static_cast<double>(ray.range);
@@ -107,6 +107,14 @@ std::vector<Relation> classifyBeam(const BeamRay& ray,
             }
         }
     }
+    return;
+}
+
+std::vector<Relation> classifyBeam(const BeamRay& ray,
+                                   const std::vector<Eigen::Vector3f>& candidates,
+                                   const Params& p, Stats* stats) {
+    std::vector<Relation> out;
+    classifyBeamInto(ray, candidates, p, out, stats);
     return out;
 }
 

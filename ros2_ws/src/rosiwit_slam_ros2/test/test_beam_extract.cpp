@@ -23,7 +23,7 @@ struct P {
     float t;
 };
 
-sensor_msgs::msg::PointCloud2 makeCloud(const std::vector<P>& pts) {
+sensor_msgs::msg::PointCloud2 makeCloud(const std::vector<P>& pts, bool with_time = true) {
     sensor_msgs::msg::PointCloud2 msg;
     msg.header.frame_id = "lidar";
     msg.height = 1;
@@ -47,7 +47,7 @@ sensor_msgs::msg::PointCloud2 makeCloud(const std::vector<P>& pts) {
     const uint32_t ring_off = msg.point_step;
     add("ring", F::UINT16, 2);
     const uint32_t time_off = msg.point_step;
-    add("timestamp", F::FLOAT32, 4);      // 相对帧首的秒
+    if (with_time) add("timestamp", F::FLOAT32, 4);      // 相对帧首的秒
     msg.row_step = msg.point_step * msg.width;
     msg.data.resize(msg.row_step * msg.height);
     for (size_t i = 0; i < pts.size(); ++i) {
@@ -57,7 +57,7 @@ sensor_msgs::msg::PointCloud2 makeCloud(const std::vector<P>& pts) {
         std::memcpy(base + 8, &pts[i].z, 4);
         std::memcpy(base + 12, &pts[i].intensity, 4);
         std::memcpy(base + ring_off, &pts[i].ring, 2);
-        std::memcpy(base + time_off, &pts[i].t, 4);
+        if (with_time) std::memcpy(base + time_off, &pts[i].t, 4);
     }
     return msg;
 }
@@ -100,6 +100,18 @@ TEST(BeamExtract, RangeFilterMatchesRos2PCL) {
     EXPECT_TRUE(table.beams[0].flags & rosiwit_slam::kBeamFiltered);     // 3 m 太近, 8 m 的又替不了
     EXPECT_TRUE(rosiwit_slam::beamCanCarve(table.beams[1].flags));       // 5 m
     EXPECT_EQ(table.carveable, 1u);
+}
+
+// 没有逐点时间字段时不推导 (2026-12-27 评审: 回到前半的裁定 —— 驱动没有填逐点时间 → 不出自由证据)。
+// 旧行为: 按点序线性推导出时间, 这些束也能出自由证据。
+TEST(BeamExtract, MissingTimeIsNotInvented) {
+    const rosiwit_slam::BeamTable table = RosUtils::buildBeams(makeCloud(kPts, false), 0.5, 100.0, 100.0f, nullptr);
+    ASSERT_EQ(table.beams.size(), 2u);
+    for (const auto& b : table.beams) {
+        EXPECT_TRUE(b.flags & rosiwit_slam::kBeamNoTime);
+        EXPECT_TRUE(b.flags & rosiwit_slam::kBeamValid);       // 命中照常
+    }
+    EXPECT_EQ(table.carveable, 0u);
 }
 
 }  // namespace

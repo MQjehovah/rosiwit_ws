@@ -440,6 +440,10 @@ localization:
   # 地图维护 (map_maintainer: overlay) —— 非破坏性: 原图冻结, 变化存为叠加层
   maintainer:
     enabled: true
+    # W 的计票单位 (2026-12-27, 证据链): view = 每移动 2 m 或旋转 30° 一个视角, 一个视角对每个表面一票,
+    # 视角关闭时结算穿透。不写这个键时核心的字面量默认是 session (兼容模式): 穿透要等到下一个会话才生效,
+    # 一次会话 (12 h) 之内不会清除任何消失的结构, 所以出厂配置显式写成 view。
+    persistency_unit: view
     fitness_trigger: 0.5      # fitness 低于此判为环境变化
     min_keyframe_dist: 1.0    # 叠加关键帧最小间距(m)
     min_confirm: 2            # 连续确认帧数

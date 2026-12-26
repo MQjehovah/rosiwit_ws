@@ -148,9 +148,10 @@ rosiwit_slam::BeamTable RosUtils::buildBeams(
             }
             p.ring = ring >= rosiwit_slam::kNoRing ? static_cast<uint16_t>(ring % 0xFFFEu) : static_cast<uint16_t>(ring);
         }
-        // 时间: 与 ros2PCL 的 curvature 同一个值 (没有逐点时间时按点序线性, 与它的兜底一致)
-        p.t_ms = have_time ? static_cast<float>(pt_ms[i])
-                           : scan_period_ms * static_cast<float>(i) / static_cast<float>(n);
+        // 时间: 与 ros2PCL 写进 curvature 的同一个值 (相对帧首的 ms)。没有逐点时间时不推导
+        // (2026-12-27 评审: 前半的裁定是"驱动没有填逐点时间 → 不出自由证据"), t_ms 保持 NaN,
+        // 这些束只支持命中; 跟踪点云的去畸变照旧用它自己的按点序兜底。
+        if (have_time) p.t_ms = static_cast<float>(pt_ms[i]);
         raw.push_back(p);
     }
     const double min2 = min_range * min_range, max2 = max_range * max_range;

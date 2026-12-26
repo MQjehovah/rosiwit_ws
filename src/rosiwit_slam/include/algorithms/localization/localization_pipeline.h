@@ -654,6 +654,12 @@ private:
     // 4 GB 的设备攒不起一个 15 s 的窗口。代价: 每次重锚修正后最多 15 s 的证据不要了。
     std::atomic<size_t> m_window_dropped{0};        // 观察窗内丢弃的受信观测数 (诊断)
     void submitObservationJob(MapUpdateWorker::Job job);
+    // 唯一入口的结论按类计数 (2026-12-27 评审): 以前返回值被丢掉, 不可信 / 重复 / 迟到的拒绝是静默的,
+    // 结算日志还把被拒的关键帧记成"已并回账本"。下标 = obs_ledger::SubmitResult。
+    std::atomic<size_t> m_submit_cnt[6] = {};
+    std::atomic<size_t> m_submit_last[6] = {};     // 上一次打印时的值
+    std::atomic<size_t> m_settle_accepted{0};      // 结算任务里真正入账的关键帧数
+    void noteSubmitResult(obs_ledger::SubmitResult r, bool settled);
     // 落盘事件计数 (诊断): 现场日志读不到, 用 loc_stats 看
     std::atomic<size_t> m_save_req_n{0};
     std::atomic<size_t> m_save_ok_n{0};

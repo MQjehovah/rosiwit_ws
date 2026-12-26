@@ -53,6 +53,9 @@ struct Stats {
 std::vector<Relation> classifyBeam(const BeamRay& ray,
                                    const std::vector<Eigen::Vector3f>& candidates,
                                    const Params& p, Stats* stats = nullptr);
+// 同上，但结果写进调用方的缓冲区（地图更新线程每束光调一次，不在热路径上分配）。
+void classifyBeamInto(const BeamRay& ray, const std::vector<Eigen::Vector3f>& candidates, const Params& p,
+                      std::vector<Relation>& out, Stats* stats = nullptr);
 
 }  // namespace ray_surface
 }  // namespace rosiwit_slam
