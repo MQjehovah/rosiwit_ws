@@ -15,6 +15,7 @@
 #include "algorithms/localization/maintainer/overlay_map_maintainer.h"
 #include "algorithms/localization/maintainer/insert_gate.h"
 #include "algorithms/localization/maintainer/annotate_slice.h"
+#include "legacy_working_map_fixture.h"
 
 using namespace rosiwit_slam;
 
@@ -114,6 +115,38 @@ TEST(OverlayWUnits, SettledKeyframesAdvanceViewAndFrameVotes)
         m.mergeChunk(pose, wall);
         EXPECT_EQ(m.persistencyAt(V3D(5.2, 0, 0)), unit == 0 ? 152 : 144);
     }
+}
+
+// 旧图（L1）里的 W 可以不是整数。旧程序第一次正票按 int(w) + 满票 截断：128.5 -> 136，不是 136.5。
+// 这是归一化之前的行为记录；P1 把它改成按格数断言，期望值不变。
+TEST(OverlayWUnits, LegacyNonIntegerWeightFirstHitTruncates)
+{
+    const std::string path = "/tmp/rosiwit_test_fx_l1_noninteger.pcd";
+    legacy_wm_fixture::Pt p;
+    p.x = 5.2f;
+    p.w = 128.5f;
+    ASSERT_TRUE(legacy_wm_fixture::writeRaw(path, legacy_wm_fixture::kL1, {p}));
+    MapModelPtr model = std::make_shared<MapModel>();
+    ASSERT_TRUE(model->load(path));
+    std::remove(path.c_str());
+    ASSERT_EQ(model->size(), 1u);
+
+    OverlayMapMaintainer m;
+    m.configure(testCfg());             // 每帧计票，满票 8
+    m.setBaseEmbeddedWeights(true);     // 工作图自带 w
+    m.setBaseMap("non-integer", model);
+    EXPECT_EQ(m.persistencyAt(V3D(5.2, 0, 0)), 128);   // 旧查询把 128.5 截成 128
+
+    PoseStamped pose;
+    pose.time = 10.0;
+    const auto wall = mkCloud({{5.2, 0, 0}});
+    m.mergeChunk(pose, wall);
+    EXPECT_EQ(m.persistencyAt(V3D(5.2, 0, 0)), 136);   // int(128.5) + 8
+    // 小数部分必须被丢掉：旧规则是先截断再加，不是 128.5 + 8 = 136.5
+    std::vector<float> w;
+    m.annotateCloudWithW(*wall, w);
+    ASSERT_EQ(w.size(), 1u);
+    EXPECT_FLOAT_EQ(w[0], 136.0f);
 }
 
 TEST(OverlayMaintainerWeights, SaturatedHitsAreEvidenceOnly)

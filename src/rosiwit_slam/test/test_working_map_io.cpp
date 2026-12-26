@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "algorithms/map_store/working_map_io.h"
+#include "legacy_working_map_fixture.h"
 
 namespace {
 
@@ -103,6 +104,72 @@ TEST(WorkingMapIo, RefusesMismatchedMeta) {
     const auto cloud = makeCloud();
     std::vector<rosiwit_slam::VoxelMeta> meta(cloud.size() - 1);   // 故意少一条
     EXPECT_FALSE(rosiwit_slam::saveWorkingMap(tmpPath("bad"), cloud, meta));
+}
+
+// ---- 旧格式夹具：记录归一化之前（旧程序）对独立写入的旧文件的读法 ----
+// P1 之后这两个用例按新口径改写期望（W 除以 255、用 format 代替 legacy），夹具文件不变。
+
+TEST(WorkingMapIoFixtures, L0ReadByOldLoader) {
+    // intensity 就是 W = {0, 1, 128}；其余字段各取不同值，确认读取时没有串位
+    const std::vector<legacy_wm_fixture::Pt> pts = {
+        {-1.0f, 2.0f, 3.0f, 0.0f, 0.1f, 0.2f, 0.97f, 0.05f},
+        {4.0f, 5.0f, 6.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.25f},
+        {7.0f, 8.0f, 9.0f, 128.0f, 0.3f, 0.4f, 0.87f, 0.5f}};
+    const std::string path = tmpPath("fx_l0");
+    ASSERT_TRUE(legacy_wm_fixture::writeRaw(path, legacy_wm_fixture::kL0, pts));
+
+    rosiwit_slam::CloudType loaded;
+    std::vector<rosiwit_slam::VoxelMeta> meta;
+    rosiwit_slam::WorkingMapLoadResult info;
+    ASSERT_TRUE(rosiwit_slam::loadWorkingMap(path, loaded, meta, &info));
+
+    EXPECT_TRUE(info.legacy);
+    ASSERT_EQ(meta.size(), 3u);
+    EXPECT_FLOAT_EQ(meta[0].w, 0.0f);
+    EXPECT_FLOAT_EQ(meta[1].w, 1.0f);
+    EXPECT_FLOAT_EQ(meta[2].w, 128.0f);
+    EXPECT_EQ(meta[2].flags, 0);
+    // 反射率不可恢复：旧程序把它归零，不把 W 留在 intensity 里
+    for (const auto& p : loaded.points) EXPECT_FLOAT_EQ(p.intensity, 0.0f);
+    // 几何与法向原样：证明夹具的字节布局就是 PCL 的读法
+    EXPECT_FLOAT_EQ(loaded.points[2].x, 7.0f);
+    EXPECT_FLOAT_EQ(loaded.points[2].z, 9.0f);
+    EXPECT_FLOAT_EQ(loaded.points[0].normal_z, 0.97f);
+    EXPECT_FLOAT_EQ(loaded.points[1].curvature, 0.25f);
+    std::remove(path.c_str());
+}
+
+TEST(WorkingMapIoFixtures, L1ReadByOldLoader) {
+    // w = {1, 255}（旧刻度），反射率、法向、曲率、flags 都与 W 不同，确认各自原样
+    std::vector<legacy_wm_fixture::Pt> pts(2);
+    pts[0].x = 1.0f;
+    pts[0].w = 1.0f;
+    pts[0].intensity = 77.0f;
+    pts[0].nz = 1.0f;
+    pts[0].curvature = 0.25f;
+    pts[0].flags = rosiwit_slam::VoxelMeta::kNovel;
+    pts[1].x = 2.0f;
+    pts[1].w = 255.0f;
+    pts[1].intensity = 200.0f;
+    const std::string path = tmpPath("fx_l1");
+    ASSERT_TRUE(legacy_wm_fixture::writeRaw(path, legacy_wm_fixture::kL1, pts));
+
+    rosiwit_slam::CloudType loaded;
+    std::vector<rosiwit_slam::VoxelMeta> meta;
+    rosiwit_slam::WorkingMapLoadResult info;
+    ASSERT_TRUE(rosiwit_slam::loadWorkingMap(path, loaded, meta, &info));
+
+    EXPECT_FALSE(info.legacy);
+    ASSERT_EQ(meta.size(), 2u);
+    EXPECT_FLOAT_EQ(meta[0].w, 1.0f);
+    EXPECT_FLOAT_EQ(meta[1].w, 255.0f);
+    EXPECT_EQ(meta[0].flags, rosiwit_slam::VoxelMeta::kNovel);
+    EXPECT_EQ(meta[1].flags, 0);
+    EXPECT_FLOAT_EQ(loaded.points[0].intensity, 77.0f);
+    EXPECT_FLOAT_EQ(loaded.points[0].normal_z, 1.0f);
+    EXPECT_FLOAT_EQ(loaded.points[0].curvature, 0.25f);
+    EXPECT_FLOAT_EQ(loaded.points[1].intensity, 200.0f);
+    std::remove(path.c_str());
 }
 
 int main(int argc, char** argv) {
