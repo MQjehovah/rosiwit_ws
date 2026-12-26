@@ -16,9 +16,13 @@
 #include <vector>
 
 #include "algorithms/map_store/working_map_io.h"
+#include "slam_core/map_evidence.h"
 #include "legacy_working_map_fixture.h"
 
 namespace {
+
+// W 的公开刻度是 0～1；下面写的是格数（旧刻度），乘一格换算。
+constexpr float kT = rosiwit_slam::map_evidence::kTickUnit;
 
 std::string tmpPath(const char* name) {
     return std::string("/tmp/rosiwit_test_") + name + ".pcd";
@@ -93,8 +97,8 @@ TEST(WorkingMapIo, LegacyFormatDetected) {
 
     EXPECT_TRUE(info.legacy);
     ASSERT_EQ(meta.size(), 2u);
-    EXPECT_FLOAT_EQ(meta[0].w, 128.0f);
-    EXPECT_FLOAT_EQ(meta[1].w, 8.0f);
+    EXPECT_FLOAT_EQ(meta[0].w, 128.0f * kT);   // 旧刻度的 128 -> 128/255
+    EXPECT_FLOAT_EQ(meta[1].w, 8.0f * kT);
     // 反射率不可恢复 -> 归零, 不能把 w 留在 intensity 里
     for (const auto& p : loaded.points) EXPECT_FLOAT_EQ(p.intensity, 0.0f);
     std::remove(path.c_str());
@@ -106,8 +110,9 @@ TEST(WorkingMapIo, RefusesMismatchedMeta) {
     EXPECT_FALSE(rosiwit_slam::saveWorkingMap(tmpPath("bad"), cloud, meta));
 }
 
-// ---- 旧格式夹具：记录归一化之前（旧程序）对独立写入的旧文件的读法 ----
-// P1 之后这两个用例按新口径改写期望（W 除以 255、用 format 代替 legacy），夹具文件不变。
+// ---- 旧格式夹具：独立写入的旧文件读进来是什么样 ----
+// 旧文件里的 W 是 0～255 刻度，读入后换算成 0～1：旧图里的 1 是 1/255，不是满分。
+// 任务 5 再把 legacy 换成 format 并补齐 U2 的用例，夹具文件不变。
 
 TEST(WorkingMapIoFixtures, L0ReadByOldLoader) {
     // intensity 就是 W = {0, 1, 128}；其余字段各取不同值，确认读取时没有串位
@@ -126,8 +131,8 @@ TEST(WorkingMapIoFixtures, L0ReadByOldLoader) {
     EXPECT_TRUE(info.legacy);
     ASSERT_EQ(meta.size(), 3u);
     EXPECT_FLOAT_EQ(meta[0].w, 0.0f);
-    EXPECT_FLOAT_EQ(meta[1].w, 1.0f);
-    EXPECT_FLOAT_EQ(meta[2].w, 128.0f);
+    EXPECT_FLOAT_EQ(meta[1].w, 1.0f * kT);      // 旧图里的 1 = 一格
+    EXPECT_FLOAT_EQ(meta[2].w, 128.0f * kT);
     EXPECT_EQ(meta[2].flags, 0);
     // 反射率不可恢复：旧程序把它归零，不把 W 留在 intensity 里
     for (const auto& p : loaded.points) EXPECT_FLOAT_EQ(p.intensity, 0.0f);
@@ -161,8 +166,8 @@ TEST(WorkingMapIoFixtures, L1ReadByOldLoader) {
 
     EXPECT_FALSE(info.legacy);
     ASSERT_EQ(meta.size(), 2u);
-    EXPECT_FLOAT_EQ(meta[0].w, 1.0f);
-    EXPECT_FLOAT_EQ(meta[1].w, 255.0f);
+    EXPECT_FLOAT_EQ(meta[0].w, 1.0f * kT);      // 旧图里的 1 = 一格
+    EXPECT_FLOAT_EQ(meta[1].w, 255.0f * kT);    // 旧刻度的满分 = 1.0
     EXPECT_EQ(meta[0].flags, rosiwit_slam::VoxelMeta::kNovel);
     EXPECT_EQ(meta[1].flags, 0);
     EXPECT_FLOAT_EQ(loaded.points[0].intensity, 77.0f);

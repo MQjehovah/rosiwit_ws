@@ -214,7 +214,7 @@ TEST(WorkingMapSaveTest, PeriodicSaveRewritesWorkingMapViaSlicedAnnotation)
                 for (size_t k = 0; k < got.size(); ++k) {
                     const PointType& p = got.points->points[k];
                     if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
-                        !(got.meta[k].w >= 1.0f)) ++bad;
+                        !(got.meta[k].w >= 1.0f / 255.0f)) ++bad;   // 至少一格 (W 的刻度是 0~1)
                 }
                 EXPECT_EQ(bad, 0) << "第 " << saves + 1 << " 次落盘: 工作图里有非有限点或 w<=0 的点";
                 // 内容 = 底图体素 (+ 若有 overlay 则更多)

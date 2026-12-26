@@ -27,11 +27,15 @@
 #include "algorithms/localization/local_map/keyframe_submap_provider.h"
 #include "algorithms/localization/registration_metrics.h"
 #include "slam_core/i_map_maintainer.h"
+#include "slam_core/map_evidence.h"
 #include "slam_core/map_model.h"
 
 using namespace rosiwit_slam;
 
 namespace {
+
+// W 的公开刻度是 0～1；下面写的是格数（旧刻度），乘一格换算。期望值里的格数与归一化之前完全相同。
+constexpr float kT = map_evidence::kTickUnit;
 
 PointType mkPt(float x, float y, float z = 0.5f) {
     PointType p;
@@ -59,10 +63,10 @@ TEST(WChannel, KeyframeSubmapCarriesParallelW) {
     map->push_back(mkPt(0.6f, 0.0f));
     auto model = std::make_shared<MapModel>(map);
     model->syncMeta();
-    model->meta[0].w = 128.0f;
-    model->meta[1].w = 8.0f;     // 未确认 -> 不进目标
-    model->meta[2].w = 200.0f;
-    model->meta[3].w = 128.0f;
+    model->meta[0].w = 128.0f * kT;
+    model->meta[1].w = 8.0f * kT;     // 未确认 -> 不进目标
+    model->meta[2].w = 200.0f * kT;
+    model->meta[3].w = 128.0f * kT;
 
     KeyframeSubmapProvider provider;
     LocalMapConfig cfg;
@@ -81,8 +85,8 @@ TEST(WChannel, KeyframeSubmapCarriesParallelW) {
     for (const auto& p : local->points) EXPECT_FLOAT_EQ(p.intensity, 0.0f);
     // w 与点一一对应; 未确认点已被过滤
     for (size_t i = 0; i < local->size(); ++i) {
-        EXPECT_NE(w[i], 8.0f);
-        EXPECT_TRUE(w[i] == 128.0f || w[i] == 200.0f);
+        EXPECT_NE(w[i], 8.0f * kT);
+        EXPECT_TRUE(w[i] == 128.0f * kT || w[i] == 200.0f * kT);
     }
 }
 
@@ -107,19 +111,19 @@ TEST(WChannel, FallbackVirtualKeyframesFollowMatchable) {
         KeyframeSubmapProvider provider;
         LocalMapConfig cfg;
         cfg.voxel_resolution = 0.0;
-        cfg.w_min = w_min;
+        cfg.w_min = w_min * kT;   // w_min 是格数
         provider.configure(cfg);
         provider.setModel("", model);
         std::vector<float> w;
         return provider.getLocalMap(mkPose(0.0, 0.0), w)->size();
     };
     // 提交点: 8 (刚提交) / 64 (半确认) / 128 (已确认) / 255
-    const MapModelPtr commits = mk(VoxelMeta::kNovel, {8.0f, 64.0f, 128.0f, 255.0f});
+    const MapModelPtr commits = mk(VoxelMeta::kNovel, {8.0f * kT, 64.0f * kT, 128.0f * kT, 255.0f * kT});
     EXPECT_EQ(count(commits, 128), 2u) << "w < match_w_min 的提交点不能凭重启进目标";
     EXPECT_EQ(count(commits, 64), 3u) << "门 = 64 (无维护器时的历史值): 只挡 8";
     EXPECT_EQ(count(commits, 0), 3u) << "w_min=0: 提交点也只按历史口径 (w >= 64)";
     // 底图点: 偶尔挨一两张自由票 (w 127) 不能因为重启掉出目标; 侵蚀到 64 以下才算没了
-    const MapModelPtr base = mk(0, {8.0f, 63.0f, 64.0f, 127.0f, 128.0f});
+    const MapModelPtr base = mk(0, {8.0f * kT, 63.0f * kT, 64.0f * kT, 127.0f * kT, 128.0f * kT});
     EXPECT_EQ(count(base, 128), 3u) << "底图点不受提交点确认门约束";
 }
 
@@ -129,15 +133,15 @@ TEST(WChannel, DownsampleKeepsWAlignedPerVoxel) {
     in->push_back(mkPt(0.01f, 0.01f, 0.01f));
     in->push_back(mkPt(0.02f, 0.02f, 0.02f));
     in->push_back(mkPt(0.51f, 0.51f, 0.51f));
-    std::vector<float> w{100.0f, 200.0f, 40.0f};
+    std::vector<float> w{100.0f * kT, 200.0f * kT, 40.0f * kT};
     std::vector<float> out_w;
     CloudType::Ptr out = downsampleCloudWithWeights(in, w, 0.2, out_w);
     ASSERT_EQ(out->size(), 2u);
     ASSERT_EQ(out_w.size(), out->size());
     float a = out_w[0], b = out_w[1];
     if (a > b) std::swap(a, b);
-    EXPECT_NEAR(a, 40.0f, 1e-3f);
-    EXPECT_NEAR(b, 150.0f, 1e-3f);   // (100+200)/2
+    EXPECT_NEAR(a, 40.0f * kT, 1e-6f);
+    EXPECT_NEAR(b, 150.0f * kT, 1e-6f);   // (100+200)/2
 }
 
 // ---- 3. 判死剔除: 点与 w 同步剔除, 不错位 ----
@@ -145,13 +149,13 @@ TEST(WChannel, DeadBaseFilterKeepsWAligned) {
     CloudType::Ptr c(new CloudType());
     c->push_back(mkPt(0.1f, 0.0f));   // 体素 (0,0,1) @0.3m -> 判死
     c->push_back(mkPt(5.0f, 0.0f));   // 保留
-    std::vector<float> w{10.0f, 20.0f};
+    std::vector<float> w{10.0f * kT, 20.0f * kT};
     IMapMaintainer::DeadSet dead;
     dead.insert(IMapMaintainer::voxelKeyOf(0, 0, 1));
     IMapMaintainer::filterDeadBaseWithW(dead, c, w, 0.3);
     ASSERT_EQ(c->size(), 1u);
     ASSERT_EQ(w.size(), 1u);
-    EXPECT_FLOAT_EQ(w[0], 20.0f);     // 权重跟着它自己的点走
+    EXPECT_FLOAT_EQ(w[0], 20.0f * kT);     // 权重跟着它自己的点走
     EXPECT_NEAR(c->points[0].x, 5.0f, 1e-4f);
 }
 
@@ -170,7 +174,7 @@ TEST(WChannel, CoverageUsesParallelW) {
     CloudType::Ptr scan(new CloudType());
     scan->push_back(mkPt(0.0f, 0.0f));   // 配上 (w=128)
     scan->push_back(mkPt(10.0f, 5.0f));  // 配不上 (最近点 w=128)
-    std::vector<float> w{128.0f, 128.0f};
+    std::vector<float> w{128.0f * kT, 128.0f * kT};
     const Eigen::Matrix4d T = Eigen::Matrix4d::Identity();
 
     const CoverageStats with_w = evaluateCoverage(kd, *scan, T, 0.5, 3000, &w);

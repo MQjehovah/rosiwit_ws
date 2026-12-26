@@ -21,6 +21,7 @@
 #include <thread>
 #include <vector>
 
+#include "slam_core/map_evidence.h"
 #include "algorithms/localization/maintainer/map_update_worker.h"
 #include "algorithms/localization/maintainer/overlay_map_maintainer.h"
 
@@ -30,6 +31,9 @@ using Job = MapUpdateWorker::Job;
 using clk = std::chrono::steady_clock;
 
 namespace {
+
+// W 的公开刻度是 0～1；下面写的是格数（旧刻度），乘一格换算。期望值里的格数与归一化之前完全相同。
+constexpr float kT = map_evidence::kTickUnit;
 
 Job mkJob(Kind k, int tag)
 {
@@ -66,13 +70,13 @@ MaintainerConfig testCfg()
     c.novel_min_cluster = 1;
     c.carve_stride = 1;
     c.decay_frames = 0;
-    c.persistency_anchor = 128;
+    c.persistency_anchor = 128 * kT;
     c.shadow = true;
     c.persistency_unit = 0;
-    c.persistency_hit_gain = 8;
+    c.persistency_hit_gain = 8 * kT;
     c.persistency_miss_confirm = 1;
     c.persistency_miss_action = 1;
-    c.base_voxel_w = 100;
+    c.base_voxel_w = 100 * kT;
     return c;
 }
 

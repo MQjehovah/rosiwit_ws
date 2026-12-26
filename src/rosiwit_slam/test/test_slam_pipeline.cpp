@@ -3,6 +3,7 @@
 #include "algorithms/localization/localization_pipeline.h"
 #include "slam_core/slam_factory.h"
 #include "slam_core/map_files.h"
+#include "slam_core/map_evidence.h"
 
 #include <cstdlib>
 #include <cmath>
@@ -11,6 +12,11 @@
 #include <string>
 
 using namespace rosiwit_slam;
+
+namespace {
+// W 的公开刻度是 0～1；下面写的是格数（旧刻度），乘一格换算。期望值里的格数与归一化之前完全相同。
+constexpr float kT = map_evidence::kTickUnit;
+}
 
 TEST(SlamPipeline, CreatePipeline) {
     auto pipe = std::make_unique<SlamPipeline>();
@@ -285,12 +291,12 @@ struct LocalizationTestAccess {
         auto& cfg = loc.m_maintainer_cfg;
         cfg.voxel = 0.3;
         cfg.persistency_unit = 0;
-        cfg.persistency_hit_gain = 8;
+        cfg.persistency_hit_gain = 8 * kT;
         cfg.persist_hits = 1;
         cfg.novel_min_cluster = 1;
         cfg.delta_min = 0.0;
-        cfg.base_voxel_w = 128;
-        cfg.match_w_min = 128;
+        cfg.base_voxel_w = 128 * kT;
+        cfg.match_w_min = 128 * kT;
         loc.m_maintainer->configure(cfg);
         MapData data;
         data.meta.map_id = folder + "/map";
@@ -343,10 +349,10 @@ struct LocalizationTestAccess {
             if (saved.points->points[i].x < 4) continue;
             ++novel;
             const auto& m = saved.meta[i];
-            EXPECT_GE(m.w, 64);
-            EXPECT_LT(m.w, 128);
+            EXPECT_GE(map_evidence::wToTicks(m.w), 64);
+            EXPECT_LT(map_evidence::wToTicks(m.w), 128);
             EXPECT_TRUE(m.flags & VoxelMeta::kNovel);
-            EXPECT_FALSE(mapPointMatchable(m, 128));
+            EXPECT_FALSE(mapPointMatchable(m, 128 * kT));
         }
         EXPECT_EQ(novel, 1u);
 
@@ -359,7 +365,7 @@ struct LocalizationTestAccess {
         EXPECT_FALSE(loc.m_store_delta);
         EXPECT_FALSE(loc.m_target_ready.load());
         ASSERT_EQ(loc.m_model->size(), 1u);
-        EXPECT_FLOAT_EQ(loc.m_model->meta.front().w, 128);
+        EXPECT_FLOAT_EQ(loc.m_model->meta.front().w, 128 * kT);
         const auto second = loc.m_maintainer->version();
         loc.onMapUpdateJob(job);
         EXPECT_TRUE(loc.m_maintainer->version() == second);
@@ -410,12 +416,12 @@ struct LocalizationTestAccess {
         auto& cfg = loc.m_maintainer_cfg;
         cfg.voxel = 0.3;
         cfg.persistency_unit = 0;
-        cfg.persistency_hit_gain = 8;
+        cfg.persistency_hit_gain = 8 * kT;
         cfg.persist_hits = 1;
         cfg.novel_min_cluster = 1;
         cfg.delta_min = 0.0;
-        cfg.base_voxel_w = 100;
-        cfg.match_w_min = 128;
+        cfg.base_voxel_w = 100 * kT;
+        cfg.match_w_min = 128 * kT;
         cfg.shadow = false;
         loc.m_maintainer->configure(cfg);
         MapData data;

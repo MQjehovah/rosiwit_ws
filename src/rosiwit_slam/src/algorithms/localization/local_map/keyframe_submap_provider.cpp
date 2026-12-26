@@ -1,6 +1,7 @@
 // src/algorithms/localization/local_map/keyframe_submap_provider.cpp
 #include "algorithms/localization/local_map/keyframe_submap_provider.h"
 #include "algorithms/localization/localization_utils.h"
+#include "slam_core/map_evidence.h"
 #include <cmath>
 #include <sstream>
 #include <unordered_map>
@@ -65,7 +66,7 @@ void KeyframeSubmapProvider::setKeyframes(const std::vector<LocalKeyframe>& keyf
         // 已确认 (base_voxel_w=128) 记; w 走并行数组, 不占 intensity。
         k.world.reset(new pcl::PointCloud<pcl::PointXYZ>());
         k.world->reserve(tmp->size());
-        k.w.assign(tmp->size(), 128.0f);
+        k.w.assign(tmp->size(), map_evidence::kDefaultBaseW);   // 旧刻度的 128
         for (const auto& p : tmp->points) {
             pcl::PointXYZ q;
             q.x = p.x; q.y = p.y; q.z = p.z;
@@ -120,9 +121,10 @@ void KeyframeSubmapProvider::buildFromMapFallback() {
     const float commit_min_w = static_cast<float>(m_cfg.w_min > 0 ? m_cfg.w_min : 0);
     for (size_t i = 0; i < m_map->points.size(); ++i) {
         const auto& p = m_map->points[i];
-        const float w = use_meta ? m_model->meta[i].w : p.intensity;
+        // 无模型时的旧路径: intensity 按旧刻度 (0~255) 承载 w, 换算到 0~1。
+        const float w = use_meta ? m_model->meta[i].w : p.intensity * map_evidence::kTickUnit;
         if (use_meta ? !mapPointMatchable(m_model->meta[i], commit_min_w)
-                     : !(w >= kMapMatchFloorW)) continue;
+                     : !map_evidence::passesGate(w, map_evidence::kBaseMatchFloor)) continue;
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
         const long long cx = static_cast<long long>(std::floor(p.x / cell));
         const long long cy = static_cast<long long>(std::floor(p.y / cell));

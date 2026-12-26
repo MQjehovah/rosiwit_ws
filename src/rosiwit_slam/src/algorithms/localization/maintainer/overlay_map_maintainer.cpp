@@ -21,20 +21,12 @@ namespace rosiwit_slam {
 
 namespace {
 // ---- ELite (Gil et al., ICRA 2025, "Ephemerality meets LiDAR-based Lifelong Mapping") 式 5/6 ----
-constexpr double kEliteAlpha = 0.5;
-constexpr double kEliteBeta = 0.1;
-constexpr double kFullLogit = 2.1972245773362196;   // logit(0.9) = ln 9: x = 0 时的一票 (满强度)
+// 公式与常数在 slam_core/map_evidence.h (stepTicks), 只此一份。
 // 式 5: f(x) = min(α(1 − e^(−x²/σ²)) + β, α) —— 观测到地图点的距离为 x 时, 这个观测给出的
 //       "瞬态"概率。x = 0 -> 0.1 (强占据证据); x ≥ 1.27σ -> 0.5 (中性: 不提供任何信息)。
 // 式 6: ε' = fε / (fε + (1−f)(1−ε)) —— 贝叶斯更新, 在对数几率域里就是加 logit(1 − f)。
-// 映射到 w (0~255, 128 = 中性): 满强度一票 (x = 0) = persistency_hit_gain。
-inline int evidenceStep(double x, double sigma, int gain) {
-    if (!(sigma > 0.0) || !(x >= 0.0) || !(x < 1.2 * sigma)) return 0;
-    const double u2 = (x / sigma) * (x / sigma);
-    const double f = kEliteAlpha * (1.0 - std::exp(-u2)) + kEliteBeta;
-    if (f >= kEliteAlpha) return 0;
-    return static_cast<int>(std::lround(gain * std::log((1.0 - f) / f) / kFullLogit));
-}
+// 映射到 w (公开刻度 0~1, 内部按 255 格整数运算): 满强度一票 (x = 0) = persistency_hit_gain 换算的格数。
+// 计票一律走 map_evidence::applyHit / applyFree, 与归一化之前的整数格运算逐格相同。
 constexpr int kBlkShift = 3;                         // 占用位图: 每块 8^3 体素
 } // namespace
 
@@ -103,7 +95,8 @@ void OverlayMapMaintainer::setBaseMap(const std::string& map_path, const MapMode
     // 工作图文件 (map.overlay.pcd) 里 w 在 meta 里, intensity 是反射率;
     // 原图 map.pcd 没有 w -> 此时全部按 base_voxel_w 播种。
     if (m_base_model && !m_base_model->empty()) {
-        const int w0 = std::min(255, m_cfg.base_voxel_w > 0 ? m_cfg.base_voxel_w : 128);
+        const float w0 = static_cast<float>(m_cfg.base_voxel_w > 0 ? m_cfg.base_voxel_w
+                                                                   : map_evidence::kDefaultBaseW);
         const double v = m_voxel;
         size_t seeded = 0, dead = 0;
         const auto& pts = m_base_model->points->points;
@@ -129,11 +122,11 @@ void OverlayMapMaintainer::setBaseMap(const std::string& map_path, const MapMode
             if (i >= m_base_model->meta.size()) continue;
             if (m_base_embedded) {
                 const float wf = meta[i].w;            // 工作图已带 w
-                const float w = std::min(255.0f, std::max(0.0f, wf));
+                const float w = std::min(map_evidence::kMaxW, std::max(0.0f, wf));
                 if (!(w > 0.0f)) { ++dead; continue; }  // 理论上不会: 落盘已剔除
                 m_base_model->meta[i].w = w;
             } else {
-                m_base_model->meta[i].w = static_cast<float>(w0);   // 原图没 w -> 播种
+                m_base_model->meta[i].w = w0;            // 原图没 w -> 播种
             }
             setRep(pv, Eigen::Vector3d(p.x, p.y, p.z), vx, vy, vz);   // 代表点 = 该体素的地图点
             // 2026-12-02: 载图门与 provider/store 共用 (mapPointMatchable)。载入时就在目标里的点
@@ -319,7 +312,7 @@ uint32_t OverlayMapMaintainer::currentUnitKey() const {
 // fitness 持续下降; 而 cov_base (对未剔除的底图) 始终是平的 —— 不是地图变差, 是自更新
 // 的"删除"侧在过度删除。
 //
-// ELite (Gil et al., ICRA 2025) 的做法 (见文件头 evidenceStep): 证据强度随"观测到地图点
+// ELite (Gil et al., ICRA 2025) 的做法 (见 slam_core/map_evidence.h 的 stepTicks): 证据强度随"观测到地图点
 // 的距离"指数衰减, 远了趋于中性; 关联用最近邻而不是体素包含。移植要点:
 //   占据证据 (扫描端点):  端点附近 r_hit = 1.2σ_hit 内的**每个**账本体素各记一次
 //                         (ELite 的 k 近邻)。σ_hit 的默认值让证据恰好在 inlier_dist 处
@@ -422,14 +415,13 @@ void OverlayMapMaintainer::voteHit(int64_t vk, double x) {
     auto it = m_persistency.find(vk);
     if (it == m_persistency.end()) return;
     PersistencyVoxel& v = it->second;
-    const int gain = m_cfg.persistency_hit_gain > 0 ? m_cfg.persistency_hit_gain : 1;
-    const int d = evidenceStep(x, m_sigma_hit, gain);
+    const int d = map_evidence::stepTicks(x, m_sigma_hit, m_gain_ticks);
     v.last_frame = static_cast<uint32_t>(m_frame);
     if (d <= 0 || !hitUnitAllows(v)) return;
     v.last_view = m_view_id;
     if (m_cfg.persistency_unit >= 2) v.last_key = currentUnitKey();
-    if (wOf(v) < 255.0f) {
-        wRef(v) = static_cast<float>(std::min(255, static_cast<int>(wOf(v)) + d));
+    if (wOf(v) < map_evidence::kMaxW) {
+        wRef(v) = map_evidence::applyHit(wOf(v), d);
         ++m_saverev;
     }
     ++m_w_votes;
@@ -438,7 +430,8 @@ void OverlayMapMaintainer::voteHit(int64_t vk, double x) {
 
 void OverlayMapMaintainer::promoteIfConfirmedLocked(PersistencyVoxel& v) {
     if (v.promoted) return;
-    if (m_cfg.match_w_min > 0 && static_cast<int>(wOf(v)) < m_cfg.match_w_min) return;
+    // 门限直接比较 0~1 的浮点值 (此前先截断成整数再比, 对整数门限两者等价)。
+    if (m_cfg.match_w_min > 0 && !(wOf(v) >= static_cast<float>(m_cfg.match_w_min))) return;
     if (!m_base_model || !m_base_model->points || v.pi >= m_base_model->points->size()) return;
     v.promoted = true;
     const PointType& r = m_base_model->points->points[v.pi];
@@ -451,11 +444,11 @@ void OverlayMapMaintainer::promoteIfConfirmedLocked(PersistencyVoxel& v) {
 }
 
 void OverlayMapMaintainer::applyFreeVotes() {
-    const int gain = m_cfg.persistency_hit_gain > 0 ? m_cfg.persistency_hit_gain : 1;
     const uint32_t frame = static_cast<uint32_t>(m_frame);
     for (auto& kv : m_free_touch) {
         PersistencyVoxel& v = *kv.second;
-        const int d = evidenceStep(static_cast<double>(v.free_x) * 0.001, m_sigma_free, gain);
+        const int d = map_evidence::stepTicks(static_cast<double>(v.free_x) * 0.001, m_sigma_free,
+                                              m_gain_ticks);
         if (d <= 0 || !freeUnitAllows(v)) continue;
         // ★占据证据优先 (ELite 跨会话关联的规则: 新会话在该点关联距离内有点 -> 共存, 不删)。
         //   同一计票单位内已有扫描端点落在 r_hit (inlier_dist) 内的体素, 不叠加自由证据。
@@ -472,10 +465,7 @@ void OverlayMapMaintainer::applyFreeVotes() {
         v.last_miss_view = m_view_id;
         if (m_cfg.persistency_unit >= 2) v.last_miss_key = currentUnitKey();
         const bool from_base = v.from_base;
-        {
-            const float nw = wOf(v) - static_cast<float>(d);
-            wRef(v) = nw > 0.0f ? nw : 0.0f;
-        }
+        wRef(v) = map_evidence::applyFree(wOf(v), d);   // 减到 0 以下归零 = 判死
         ++m_saverev;      // 衰减/判死也是 w 变化
         ++m_w_decays;
         if (!(wOf(v) > 0.0f)) {
@@ -577,19 +567,27 @@ void OverlayMapMaintainer::compactCells() {
     if (removed > 0) ++m_revision;
 }
 
-int OverlayMapMaintainer::persistencyAt(const Eigen::Vector3d& p) const {
+int OverlayMapMaintainer::persistencyTicksAt(const Eigen::Vector3d& p) const {
+    float w = 0.0f;
+    return persistencyWAt(p, w) ? map_evidence::wToTicks(w) : -1;
+}
+
+bool OverlayMapMaintainer::persistencyWAt(const Eigen::Vector3d& p, float& w) const {
     const int64_t vk = voxelKey(static_cast<int>(std::floor(p.x() / m_voxel)),
                                 static_cast<int>(std::floor(p.y() / m_voxel)),
                                 static_cast<int>(std::floor(p.z() / m_voxel)));
     auto it = m_persistency.find(vk);
-    return it == m_persistency.end() ? -1 : static_cast<int>(wOf(it->second));
+    if (it == m_persistency.end()) return false;
+    w = wOf(it->second);
+    return true;
 }
 
 void OverlayMapMaintainer::annotateCloudWithW(const CloudType& cloud,
                                               std::vector<float>& w) const {
     w.assign(cloud.points.size(), 0.0f);
     if (m_voxel <= 0.0) return;
-    const float w_default = static_cast<float>(m_cfg.base_voxel_w > 0 ? m_cfg.base_voxel_w : 128);
+    const float w_default = static_cast<float>(m_cfg.base_voxel_w > 0 ? m_cfg.base_voxel_w
+                                                                      : map_evidence::kDefaultBaseW);
     std::lock_guard<std::recursive_mutex> lk(m_mu);
     for (size_t i = 0; i < cloud.points.size(); ++i) {
         const auto& p = cloud.points[i];
@@ -681,19 +679,19 @@ void OverlayMapMaintainer::observeHits(const PoseStamped& pose, const CloudType:
     // 体素的候选 (cd.has 同样为真): 投过之后 hit_x 置回 0xFFFF, 再遇到就跳过。
     // (2026-12-02 前"取最强"只在组内成立: 先处理的邻组用弱证据占掉本视角唯一的一票,
     //  自己端点的满强度被每视角一票的门挡掉 —— 0.3m 间距的 27 点箱子换个视角只升格 6 个)
-    const int gain = m_cfg.persistency_hit_gain > 0 ? m_cfg.persistency_hit_gain : 1;
     for (auto& cd : m_cand) {
         if (!cd.has) continue;
         PersistencyVoxel& v = *cd.v;
         if (v.last_frame != frame || v.hit_x == 0xFFFFu) continue;
-        const int d = evidenceStep(static_cast<double>(v.hit_x) * 0.001, m_sigma_hit, gain);
+        const int d = map_evidence::stepTicks(static_cast<double>(v.hit_x) * 0.001, m_sigma_hit,
+                                              m_gain_ticks);
         v.hit_x = 0xFFFFu;
         if (d <= 0 || !hitUnitAllows(v)) continue;
         v.last_view = m_view_id;
         if (m_cfg.persistency_unit >= 2) v.last_key = currentUnitKey();
         // 饱和后的命中仍是观测证据，但不会改变工作图，不应触发整图重写。
-        if (wOf(v) < 255.0f) {
-            wRef(v) = static_cast<float>(std::min(255, static_cast<int>(wOf(v)) + d));
+        if (wOf(v) < map_evidence::kMaxW) {
+            wRef(v) = map_evidence::applyHit(wOf(v), d);
             ++m_saverev;
         }
         ++m_w_votes;
@@ -1008,7 +1006,8 @@ CloudType::Ptr OverlayMapMaintainer::getOverlayLocked(const PoseStamped& pose) {
                     if (!sameRepresentative(pit->second, p)) continue;  // 同体素旧死点   // 已衰减/被雕刻
                     // 只让"高可信度"的 overlay 点参与匹配 (w>=match_w_min);
                     // 低于门槛的是虚影/单次观测, 只留在调试云里, 不进目标。
-                    if (m_cfg.match_w_min > 0 && static_cast<int>(wOf(pit->second)) < m_cfg.match_w_min) continue;
+                    if (m_cfg.match_w_min > 0 &&
+                        !(wOf(pit->second) >= static_cast<float>(m_cfg.match_w_min))) continue;
                     const double ddx = p.x - pose.trans.x();
                     const double ddy = p.y - pose.trans.y();
                     const double ddz = p.z - pose.trans.z();
@@ -1028,7 +1027,8 @@ double OverlayMapMaintainer::persistencyCoverageLocked(const PoseStamped& pose,
     if (!m_last_world || m_last_world->empty()) return -1.0;
     const double radius = m_cfg.radius > 0 ? m_cfg.radius : 60.0;
     const double r2 = radius * radius;
-    const int anchor = m_cfg.persistency_anchor > 0 ? m_cfg.persistency_anchor : 128;
+    const float anchor = static_cast<float>(m_cfg.persistency_anchor > 0 ? m_cfg.persistency_anchor
+                                                                         : map_evidence::kDefaultAnchorW);
     size_t total = 0;
     size_t trusted = 0;
     long oldest = -1;
@@ -1043,7 +1043,7 @@ double OverlayMapMaintainer::persistencyCoverageLocked(const PoseStamped& pose,
         auto wit = m_persistency.find(vk);
         if (wit == m_persistency.end()) continue;
         ++total;
-        if (static_cast<int>(wOf(wit->second)) >= anchor) {
+        if (wOf(wit->second) >= anchor) {
             ++trusted;
             const long last = wit->second.last_frame;
             if (oldest < 0 || last < oldest) oldest = last;
@@ -1101,11 +1101,9 @@ CloudType::Ptr OverlayMapMaintainer::snapshotOverlayLocked() {
             auto wit = m_persistency.find(vk);
             if (wit == m_persistency.end() || wit->second.from_base) continue;
             if (!sameRepresentative(wit->second, p)) continue;  // 同体素旧死点   // 已衰减/被雕刻
-            // intensity 带 A 阶段持久度 w(0~255): 0=无记录/刚提交, >=persistency_anchor
-            // (默认 128) 才算"高可信静态几何". 调试可视化按它上色, 落盘 PCD 也带这个值.
-            PointType q = p;
-            q.intensity = wOf(wit->second);
-            out->push_back(q);
+            // intensity 保持点自己的值 (反射率)。W 不再经由 intensity 交给在线模块:
+            // 这份快照的消费者 (全局重定位器的环境更新) 只投影 xyz。
+            out->push_back(p);
         }
     }
     return out;
@@ -1154,7 +1152,8 @@ void OverlayMapMaintainer::annotateBaseWeightsRange(MapModel& model, size_t begi
     // (工作图落盘: 账本只有跟踪线程在写, 需要账本的这一步就由跟踪线程在自己的帧预算内
     // 分片完成, 见 localization_pipeline.cpp mapSaveWorker 上方注释)。持锁范围 = 这一片。
     if (m_voxel <= 0.0 || !model.points) return;
-    const float w_default = static_cast<float>(m_cfg.base_voxel_w > 0 ? m_cfg.base_voxel_w : 128);
+    const float w_default = static_cast<float>(m_cfg.base_voxel_w > 0 ? m_cfg.base_voxel_w
+                                                                      : map_evidence::kDefaultBaseW);
     std::lock_guard<std::recursive_mutex> lk(m_mu);
     auto& pts = model.points->points;
     if (model.meta.size() < pts.size()) model.meta.resize(pts.size());
@@ -1207,7 +1206,7 @@ void OverlayMapMaintainer::annotateBaseWeightsRange(MapModel& model, size_t begi
             m.flags |= VoxelMeta::kDrop;            // 已删除: 不写进工作图
         } else {
             m.flags &= static_cast<uint8_t>(~VoxelMeta::kDrop);
-            if (w >= 128.0f) m.flags |= VoxelMeta::kStatic;
+            if (w >= map_evidence::kStaticMarkW) m.flags |= VoxelMeta::kStatic;
             else             m.flags &= static_cast<uint8_t>(~VoxelMeta::kStatic);
         }
     }
@@ -1263,7 +1262,8 @@ bool OverlayMapMaintainer::buildWeightedXI(pcl::PointCloud<pcl::PointXYZI>& out,
     if (pts.empty()) return false;
     const float v = leaf > 0.0f ? leaf : static_cast<float>(m_voxel);
     const float inv = 1.0f / std::max(0.05f, v);
-    const float w_default = static_cast<float>(m_cfg.base_voxel_w > 0 ? m_cfg.base_voxel_w : 128);
+    const float w_default = static_cast<float>(m_cfg.base_voxel_w > 0 ? m_cfg.base_voxel_w
+                                                                      : map_evidence::kDefaultBaseW);
     // 2026-12-01 内存: 工作图本身已按 m_voxel 降采样 -> 1 体素 1 点。
     // 这时再建 "2.6M 条的哈希集"每次发布白花 ~100 MB (arena 还不退 OS),
     // 直接跳过去重。真要降采样 (leaf < m_voxel) 才走哈希。
@@ -1293,7 +1293,7 @@ bool OverlayMapMaintainer::buildWeightedXI(pcl::PointCloud<pcl::PointXYZI>& out,
         if (w <= 0.0f) continue;            // 已删除: 不发给调试端
         pcl::PointXYZI q;
         q.x = p.x; q.y = p.y; q.z = p.z;
-        q.intensity = w;
+        q.intensity = w * map_evidence::kLegacyScale;   // 调试刻度 0~255: 现场按这个范围配色
         out.push_back(q);
     }
     return !out.empty();

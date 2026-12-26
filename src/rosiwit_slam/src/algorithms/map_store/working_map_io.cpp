@@ -74,7 +74,9 @@ bool loadWorkingMap(const std::string& path, CloudType& points,
             q.normal_z = p.normal_z; q.curvature = p.curvature;
             points.push_back(q);
             VoxelMeta m;
-            m.w = p.w;
+            // 临时适配 (任务 5 换成三代格式的正式识别): 磁盘上现在还是旧刻度 (0~255) 的 L1 文件,
+            // 内存里已经是 0~1。这里只在文件边界换算一次。
+            m.w = p.w / 255.0f;
             m.flags = p.flags;
             meta.push_back(m);
             if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z)) ++finite;
@@ -95,7 +97,7 @@ bool loadWorkingMap(const std::string& path, CloudType& points,
     std::size_t finite = 0;
     for (const auto& p : tmp.points) {
         PointType q = p;
-        const float w = p.intensity;
+        const float w = p.intensity / 255.0f;   // 旧刻度 0~255 -> 0~1 (临时适配, 任务 5 换成正式识别)
         q.intensity = 0.0f;
         points.push_back(q);
         VoxelMeta m;
@@ -128,7 +130,7 @@ bool saveWorkingMap(const std::string& path, const CloudType& points,
         q.intensity = p.intensity;
         q.normal_x = p.normal_x; q.normal_y = p.normal_y;
         q.normal_z = p.normal_z; q.curvature = p.curvature;
-        q.w = meta[i].w;
+        q.w = meta[i].w * 255.0f;   // 临时适配: 内存 0~1 -> 磁盘旧刻度 (任务 5 改为写 U2)
         q.flags = meta[i].flags;
         out.push_back(q);
     }
