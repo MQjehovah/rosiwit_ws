@@ -256,6 +256,32 @@ TEST(MapWeightConfig, MissingWeightKeysLeaveTheNodeAlone) {
     for (const auto& it : n) EXPECT_NE(it.first.as<std::string>(), "base_voxel_w");   // 不顺手创建空键
 }
 
+// 显式写 legacy255 与不写等价 (评审补): 仿真配置里的 1 仍是 1/255, 满票正好一格, 不提示。
+TEST(MapWeightConfig, ExplicitLegacyScaleIsConvertedOnce) {
+    YAML::Node n = YAML::Load(
+        "weight_scale: legacy255\npersistency_hit_gain: 1\npersistency_anchor: 1\nmatch_w_min: 128\n");
+    const auto r = normalizeLayer(n);
+    EXPECT_TRUE(r.rejected.empty());
+    EXPECT_TRUE(r.notices.empty());
+    EXPECT_NEAR(wOf(n, "persistency_hit_gain"), 1.0 / 255.0, 1e-12);
+    EXPECT_NEAR(wOf(n, "persistency_anchor"), 1.0 / 255.0, 1e-12);
+    EXPECT_NEAR(wOf(n, "match_w_min"), 128.0 / 255.0, 1e-12);
+    EXPECT_EQ(n["weight_scale"].as<std::string>(), "unit");
+}
+
+// 按旧刻度换算后不足一格 (很可能是照着新模板写了 0~1 的值、却没写 weight_scale: unit):
+// 换算不变, 但要提示。只提示、不拒绝, 不按数值大小猜单位。
+TEST(MapWeightConfig, LegacyLayerValueBelowOneTickGetsANotice) {
+    YAML::Node m = YAML::Load("match_w_min: 0.376\nbase_voxel_w: 128\n");
+    const auto r = normalizeLayer(m);
+    EXPECT_TRUE(r.rejected.empty());
+    ASSERT_EQ(r.notices.size(), 1u);
+    EXPECT_TRUE(contains(r.notices, "match_w_min"));
+    EXPECT_TRUE(contains(r.notices, "weight_scale: unit"));
+    EXPECT_NEAR(wOf(m, "match_w_min"), 0.376 / 255.0, 1e-12);     // 换算本身不变
+    EXPECT_NEAR(wOf(m, "base_voxel_w"), 128.0 / 255.0, 1e-12);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
