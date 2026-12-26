@@ -152,3 +152,9 @@ TEST(UnitSettlement, IndependentUnitNeedsBaselineOrNewBearing) {
     EXPECT_TRUE(unitIsIndependent(kOrigin, straight, kOrigin, V3f(10.f, 3.f, 0.f), 2.0));
     EXPECT_FALSE(unitIsIndependent(kOrigin, straight, kOrigin, V3f(10.f, 1.f, 0.f), 2.0));    // 只差 5.7°
 }
+
+// catkin_add_gtest (melodic) 不链 gtest_main: 自带 main, 与其它在 catkin 下登记的核心测试一致。
+int main(int argc, char** argv) {
+    ::testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
+}

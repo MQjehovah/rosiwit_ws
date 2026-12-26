@@ -132,3 +132,9 @@ TEST(UnitClock, KeepsTheLegacyMeaning) {
     EXPECT_EQ(c.onScan(80000.0 + 43199.0), std::make_pair(1u, 1u));     // 12 小时内还是同一会话, 已跨日
     EXPECT_EQ(c.onScan(80000.0 + 43201.0), std::make_pair(2u, 1u));
 }
+
+// catkin_add_gtest (melodic) 不链 gtest_main: 自带 main, 与其它在 catkin 下登记的核心测试一致。
+int main(int argc, char** argv) {
+    ::testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
+}

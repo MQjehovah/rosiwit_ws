@@ -152,3 +152,9 @@ TEST(RaySurface, StatsCountEveryLabel) {
     EXPECT_EQ(st.occluded, 1u);
     EXPECT_EQ(st.unknown, 1u);
 }
+
+// catkin_add_gtest (melodic) 不链 gtest_main: 自带 main, 与其它在 catkin 下登记的核心测试一致。
+int main(int argc, char** argv) {
+    ::testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
+}

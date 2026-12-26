@@ -161,3 +161,9 @@ TEST(LidarBeams, BuildTimeOnSyntheticFrames) {
     EXPECT_EQ(t.beams.size(), pts.size());
     EXPECT_LT(ms, 300.0);
 }
+
+// catkin_add_gtest (melodic) 不链 gtest_main: 自带 main, 与其它在 catkin 下登记的核心测试一致。
+int main(int argc, char** argv) {
+    ::testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
+}
