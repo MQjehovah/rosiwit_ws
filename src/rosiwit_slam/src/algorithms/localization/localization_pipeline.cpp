@@ -732,15 +732,23 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
             m_unit_clock.configure(m_maintainer_cfg.persistency_session_hours);
         }
         // 变化学习 (2026-12-27, 任务书 5.1、5.2; P3): 每个键单独校验 —— 不合法的回落到代码默认并报错指出
-        // 键名与取值, 其余键照常 (设计决议 5.3)。
+        // 键名与取值, 其余键照常 (设计决议 5.3)。取值不是标量 (列表 / 映射) 也按不合法处理, 不让 yaml-cpp 的
+        // 异常冒出 init。
         {
-            const auto reject = [](const char* key, const std::string& val, const char* why) {
+            const auto yamlText = [](const YAML::Node& n) {
+                try {
+                    return n.as<std::string>();
+                } catch (...) {
+                    return std::string("<非标量>");
+                }
+            };
+            const auto reject = [&](const char* key, const std::string& val, const char* why) {
                 std::cerr << "[maintainer] 配置被拒绝, 使用默认值: localization.maintainer." << key << "=" << val
                           << " (" << why << ")" << std::endl;
             };
             change_learning::Mode mode = static_cast<change_learning::Mode>(m_maintainer_cfg.volatility_mode);
-            const std::string vm = getv<std::string>(mtc, "volatility_mode", "");
-            if (!vm.empty()) {
+            if (mtc["volatility_mode"]) {
+                const std::string vm = yamlText(mtc["volatility_mode"]);
                 if (change_learning::parseMode(vm, mode)) {
                     m_maintainer_cfg.volatility_mode = static_cast<int>(mode);
                 } else {
@@ -748,25 +756,59 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
                 }
             }
             if (mtc["volatility_half_life"]) {
-                const double v = getv<double>(mtc, "volatility_half_life", -1.0);
+                double v = -1.0;
+                try {
+                    v = mtc["volatility_half_life"].as<double>();
+                } catch (...) {
+                }
                 if (std::isfinite(v) && v > 0.0) m_maintainer_cfg.volatility_half_life = v;
-                else reject("volatility_half_life", mtc["volatility_half_life"].as<std::string>(), "必须是大于 0 的数");
+                else reject("volatility_half_life", yamlText(mtc["volatility_half_life"]), "必须是大于 0 的数");
             }
+            bool exit_given = false, enter_given = false;
             if (mtc["volatility_exit"]) {
-                const double v = getv<double>(mtc, "volatility_exit", -1.0);
-                if (std::isfinite(v) && v >= 0.0 && v < 1.0) m_maintainer_cfg.volatility_exit = static_cast<float>(v);
-                else reject("volatility_exit", mtc["volatility_exit"].as<std::string>(), "必须在 [0, 1) 内, 且小于 volatility_enter");
+                double v = -1.0;
+                try {
+                    v = mtc["volatility_exit"].as<double>();
+                } catch (...) {
+                }
+                if (std::isfinite(v) && v >= 0.0 && v < 1.0) {
+                    m_maintainer_cfg.volatility_exit = static_cast<float>(v);
+                    exit_given = true;
+                } else {
+                    reject("volatility_exit", yamlText(mtc["volatility_exit"]), "必须在 [0, 1) 内, 且小于 volatility_enter");
+                }
             }
             if (mtc["volatility_enter"]) {
-                const double v = getv<double>(mtc, "volatility_enter", -1.0);
-                if (std::isfinite(v) && v > 0.0 && v <= 1.0 && v > m_maintainer_cfg.volatility_exit)
+                double v = -1.0;
+                try {
+                    v = mtc["volatility_enter"].as<double>();
+                } catch (...) {
+                }
+                if (std::isfinite(v) && v > 0.0 && v <= 1.0) {
                     m_maintainer_cfg.volatility_enter = static_cast<float>(v);
-                else reject("volatility_enter", mtc["volatility_enter"].as<std::string>(), "必须在 (0, 1] 内, 且大于 volatility_exit");
+                    enter_given = true;
+                } else {
+                    reject("volatility_enter", yamlText(mtc["volatility_enter"]), "必须在 (0, 1] 内, 且大于 volatility_exit");
+                }
+            }
+            // 两键都读完再核对一次 exit < enter: 只写大 exit (enter 用默认) 也要报出来, 不让学习器静默整组回落。
+            if (!(m_maintainer_cfg.volatility_exit < m_maintainer_cfg.volatility_enter)) {
+                if (enter_given) {
+                    m_maintainer_cfg.volatility_enter = map_evidence::kVolatilityEnter;
+                    reject("volatility_enter", yamlText(mtc["volatility_enter"]), "必须大于 volatility_exit");
+                } else {
+                    m_maintainer_cfg.volatility_exit = map_evidence::kVolatilityExit;
+                    reject("volatility_exit", yamlText(mtc["volatility_exit"]), "必须小于 volatility_enter");
+                }
             }
             if (mtc["volatility_range"]) {
-                const double v = getv<double>(mtc, "volatility_range", -1.0);
+                double v = -1.0;
+                try {
+                    v = mtc["volatility_range"].as<double>();
+                } catch (...) {
+                }
                 if (std::isfinite(v) && v > 0.0) m_maintainer_cfg.volatility_range = v;
-                else reject("volatility_range", mtc["volatility_range"].as<std::string>(), "必须是大于 0 的数 (米)");
+                else reject("volatility_range", yamlText(mtc["volatility_range"]), "必须是大于 0 的数 (米)");
             }
             m_isolate_volatile = (static_cast<change_learning::Mode>(m_maintainer_cfg.volatility_mode) ==
                                   change_learning::Mode::Apply);
@@ -1996,11 +2038,14 @@ void LocalizationPipeline::onMapUpdateJob(MapUpdateWorker::Job& job) {
             // 重定位器实现如果覆盖了 updateEnvironment, 须自己保证与 localizeTopK (跟踪线程) 的
             // 并发安全 (现用的 fpfh_ransac 没有实现它, 是空操作)。
             // 不能只比较点数: 等量替换或清空时点数不变, 但几何已经变了 (2026-12-25 问题 15)。
-            // 2026-12-27: 退出匹配资格的点不交给重定位器 (任务书第 6 节: 尚未更新的重定位库不得继续作为独立证据)。
-            const CloudType::Ptr ov = m_maintainer->filterUnmatchable(m_maintainer->snapshotOverlay());
+            // 2026-12-27: 升过又退出匹配资格的点不交给重定位器 (任务书第 6 节: 尚未更新的重定位库不得继续作为
+            // 独立证据); 降格不改变点集版本, 所以匹配目标版本变了也要刷新。
+            const CloudType::Ptr ov = m_maintainer->snapshotRelocEnvironment();
             const uint64_t overlay_rev = m_maintainer->revision();
-            if (overlay_rev != m_last_overlay_rev) {
+            const uint64_t tgt_rev = m_maintainer->targetRevision();
+            if (overlay_rev != m_last_overlay_rev || tgt_rev != m_last_target_rev) {
                 m_last_overlay_rev = overlay_rev;
+                m_last_target_rev = tgt_rev;
                 if (m_relocalizer) {
                     // 清空也要通知: 传空云让支持环境更新的实现丢弃旧几何。
                     m_relocalizer->updateEnvironment(ov ? ov : CloudType::Ptr(new CloudType()));
@@ -2531,6 +2576,7 @@ void LocalizationPipeline::resetMapTrackingState() {
         m_store_erase.reset();
     }
     m_last_overlay_rev = 0;
+    m_last_target_rev = 0;
     m_fitness_base.store(-1.0);
     m_fitness_base_after.store(-1.0);
     resetMapTilt();
@@ -5304,9 +5350,10 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         if (m_target_ready) {
             std::lock_guard<std::mutex> lk(m_target_mu);
             const bool epoch_ok = !m_spare_joint || m_spare_epoch == m_submap_epoch.load();
-            // 目标与配套权重同版本交换 (2026-12-27): 建成之后又有资格变化 (版本落后) 的目标不交接,
-            // 丢掉重建 —— 后面的失效判定会用旧目标的版本再请求一次。
-            const bool rev_ok = m_spare_rev == maint_rev;
+            // 后台建好的目标只要不比手里的旧就交接 (2026-12-27 评审: 以前要求与当前版本完全相等, 资格变化密集时
+            // 多数后台构建白建, 手里的目标整段爆发期都是旧的)。交接后 stale 判定发现版本落后会再请求一次,
+            // 所以最多落后一次构建。目标与配套权重 (w、旁算通道) 同一份交接。
+            const bool rev_ok = spareShouldReplace(m_has_cached_target, m_spare_rev, m_cached_target_rev);
             if (m_spare_valid && m_matcher_spare && m_spare_joint == m_on_submap && epoch_ok && rev_ok &&
                 !(base_only && m_spare_joint)) {
                 m_matcher.swap(m_matcher_spare);

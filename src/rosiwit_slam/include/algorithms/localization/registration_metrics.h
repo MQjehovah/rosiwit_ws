@@ -25,7 +25,8 @@ struct CoverageStats {
     double w_support = -1.0;
     int    inl128 = 0;        // 内点中落在 w>=128 (高可信) 体素上的个数
     // ---- 变化学习的旁算诊断 (2026-12-27, 任务书 5.2; P3) ----
-    // q_support = Σ Q(内点) / Σ Q(全部目标点), Q = W·(1−V)²; stable_coverage = 落在学习锚上的内点 / 参与评估的扫描点。
+    // q_support = Σ Q(内点落的目标点) / Σ Q(全部落点), Q = W·(1−V)² (与 w_support 同口径);
+    // stable_coverage = 落在学习锚上的内点 / 参与评估的扫描点。
     // 目标里没有已学习的点、或没有旁算通道时都是 −1 (未知)。
     double q_support = -1.0;
     double stable_coverage = -1.0;

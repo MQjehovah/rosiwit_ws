@@ -166,20 +166,12 @@ void KeyframeSubmapProvider::addWorldPoint(float x, float y, float z, float w) {
         const double d = dx * dx + dy * dy;
         if (d < bd) { bd = d; best = i; }
     }
-    // 同一体素里已经有它 (例如载图时 replayConfirmedCommits 补交过): 不重复插。
-    const double vox = m_cfg.voxel_resolution > 0 ? m_cfg.voxel_resolution : 0.3;
-    Kf& kf = m_kfs[best];
-    if (kf.w.size() == kf.world->size()) {
-        for (size_t j = 0; j < kf.world->size(); ++j) {
-            if (kf.w[j] <= 0.0f) continue;
-            const auto& p = kf.world->points[j];
-            if (std::fabs(p.x - x) < 0.5 * vox && std::fabs(p.y - y) < 0.5 * vox && std::fabs(p.z - z) < 0.5 * vox) return;
-        }
-    }
+    // 不做同体素去重: 维护器只在资格翻转时发一次通知, 载入时已具备资格的点不再发 (2026-12-27 评审: 线性扫描
+    // 跑在跟踪线程的帧边界上, 新结构成片升格时是上千万次比较)。
     pcl::PointXYZ qi;
     qi.x = x; qi.y = y; qi.z = z;
-    kf.world->push_back(qi);
-    kf.w.push_back(w);   // 已确认 (升格) 结构的 w 与点同步进目标
+    m_kfs[best].world->push_back(qi);
+    m_kfs[best].w.push_back(w);   // 已确认 (升格) 结构的 w 与点同步进目标
 }
 
 void KeyframeSubmapProvider::removeWorldPoint(float x, float y, float z, double voxel) {

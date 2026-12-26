@@ -423,6 +423,25 @@ struct LocalizationTestAccess {
         EXPECT_FLOAT_EQ(c2.volatility_exit, rosiwit_slam::map_evidence::kVolatilityExit);
         EXPECT_DOUBLE_EQ(c2.volatility_range, rosiwit_slam::map_evidence::kVolatilityRangeM);
         EXPECT_EQ(loc2->m_maintainer->volatilityStats().mode, rosiwit_slam::change_learning::Mode::Off);
+        EXPECT_NE(loc2->debugStatsJson().find("\"q_support\":"), std::string::npos) << "调试 JSON 带旁算诊断";
+
+        // 只写大 exit (enter 用默认): 两键读完再核对一次, 拒绝 exit 并报错, 不让学习器静默整组回落
+        const std::string bad2 = root + "/bad2.yaml";
+        wmWriteConfig(bad2, "    volatility_exit: 0.9\n    volatility_half_life: [8]\n    volatility_range: {a: 1}\n");
+        auto loc3 = wmPipe(bad2);
+        ASSERT_TRUE(loc3) << "取值不是标量也只拒绝那个键, 不让异常冒出 init";
+        EXPECT_FLOAT_EQ(loc3->m_maintainer_cfg.volatility_exit, rosiwit_slam::map_evidence::kVolatilityExit);
+        EXPECT_FLOAT_EQ(loc3->m_maintainer_cfg.volatility_enter, rosiwit_slam::map_evidence::kVolatilityEnter);
+        EXPECT_DOUBLE_EQ(loc3->m_maintainer_cfg.volatility_half_life, rosiwit_slam::map_evidence::kVolatilityHalfLife);
+        EXPECT_DOUBLE_EQ(loc3->m_maintainer_cfg.volatility_range, rosiwit_slam::map_evidence::kVolatilityRangeM);
+
+        // 两个都显式写且 exit >= enter: 拒绝 enter, exit 保留
+        const std::string bad3 = root + "/bad3.yaml";
+        wmWriteConfig(bad3, "    volatility_exit: 0.7\n    volatility_enter: 0.6\n");
+        auto loc4 = wmPipe(bad3);
+        ASSERT_TRUE(loc4);
+        EXPECT_FLOAT_EQ(loc4->m_maintainer_cfg.volatility_exit, 0.7f);
+        EXPECT_FLOAT_EQ(loc4->m_maintainer_cfg.volatility_enter, rosiwit_slam::map_evidence::kVolatilityEnter);
     }
 
     // 存盘带完整 meta: apply 下学到的 V 与状态位写进文件, 读回与内存逐点相同; 只变 V 的一轮也能请求保存。
@@ -492,6 +511,126 @@ struct LocalizationTestAccess {
             EXPECT_EQ(saved.meta[i].flags, loc->m_model->meta[i].flags);
         }
         EXPECT_EQ(rosiwit_slam::map_evidence::decodeState(saved.meta[0].flags), rosiwit_slam::map_evidence::OccState::Confirmed);
+    }
+
+    // T12: 重启后匹配点集合及状态与已提交版本相同 —— 同一份工作图 (一个易变点) 在 apply 下在线与重启后目标一致;
+    // 在线切到 off 恢复, 切回 apply 再隔离。
+    static void verifyRestartMatchesOnlineEligibility() {
+        const std::string root = wmMkRoot();
+        ASSERT_FALSE(root.empty());
+        const std::string folder = root + "/floor1";
+        ASSERT_EQ(::mkdir(folder.c_str(), 0700), 0);
+        const std::string config = root + "/test.yaml";
+        wmWriteConfig(config, "    volatility_mode: apply\n");
+        const std::string working = workingMapPath(folder + "/map");
+        {
+            MapModel wm;
+            PointType a{};
+            a.x = 5.0f;
+            PointType b = a;
+            b.x = 6.0f;
+            wm.push(a, VoxelMeta{VoxelMeta::kStatic, 128.0f * kT, 0.25f});
+            wm.push(b, VoxelMeta{static_cast<uint8_t>(VoxelMeta::kStatic | VoxelMeta::kOccConfirmed | VoxelMeta::kVolatile),
+                                 128.0f * kT, 0.9f});
+            ASSERT_TRUE(wm.save(working));     // 上次会话 (apply) 写出的工作图
+        }
+        const PoseStamped center;
+        const auto countX = [&](LocalizationPipeline& loc, float x) {
+            const CloudType::Ptr t = loc.buildAnchoredTarget(center);
+            int n = 0;
+            if (t)
+                for (const auto& p : t->points)
+                    if (std::fabs(p.x - x) < 1e-3f && std::fabs(p.y) < 1e-3f) ++n;
+            return n;
+        };
+        auto loc = wmPipe(config);
+        ASSERT_TRUE(loc);
+        ASSERT_TRUE(loc->setMapData(wmMapData(folder + "/map", {5.0f, 6.0f})));   // 工作图文件已存在: 读它
+        ASSERT_EQ(loc->m_model->size(), 2u);
+        EXPECT_EQ(countX(*loc, 5.0f), 1);
+        EXPECT_EQ(countX(*loc, 6.0f), 0) << "apply: 易变点退出匹配";
+        loc->m_maintainer->setVolatilityMode(rosiwit_slam::change_learning::Mode::Off);
+        loc->applyEligibilityChanges();
+        EXPECT_EQ(countX(*loc, 6.0f), 1) << "off: 恢复";
+        loc->m_maintainer->setVolatilityMode(rosiwit_slam::change_learning::Mode::Apply);
+        loc->applyEligibilityChanges();
+        EXPECT_EQ(countX(*loc, 6.0f), 0) << "apply: 再隔离";
+
+        auto loc2 = wmPipe(config);                 // 重启: 同一文件, 同一配置
+        ASSERT_TRUE(loc2);
+        ASSERT_TRUE(loc2->setMapData(wmMapData(folder + "/map", {5.0f, 6.0f})));
+        EXPECT_EQ(countX(*loc2, 5.0f), countX(*loc, 5.0f));
+        EXPECT_EQ(countX(*loc2, 6.0f), countX(*loc, 6.0f)) << "重启后的目标与在线 apply 相同";
+    }
+
+    // 重定位器收到的环境点云不含退出匹配资格的点 (任务书第 6 节); 降格不改变点集版本, 匹配目标版本变了也要刷新。
+    static void verifyRelocalizerExcludesUnmatchable() {
+        const std::string root = wmMkRoot();
+        ASSERT_FALSE(root.empty());
+        const std::string folder = root + "/floor1";
+        ASSERT_EQ(::mkdir(folder.c_str(), 0700), 0);
+        const std::string config = root + "/test.yaml";
+        wmWriteConfig(config, "");
+        auto loc = wmPipe(config);
+        ASSERT_TRUE(loc);
+        auto& cfg = loc->m_maintainer_cfg;
+        cfg.voxel = 0.3;
+        cfg.persistency_unit = 0;
+        cfg.persistency_hit_gain = 8 * kT;
+        cfg.persist_hits = 1;
+        cfg.novel_min_cluster = 1;
+        cfg.delta_min = 0.0;
+        cfg.base_voxel_w = 128 * kT;
+        cfg.match_w_min = 128 * kT;
+        loc->m_maintainer->configure(cfg);
+        MapData data;
+        data.meta.map_id = folder + "/map";
+        KeyFrame k;
+        k.cloud.reset(new CloudType);
+        PointType base{};
+        base.x = 1.1f;
+        base.y = 2.0f;
+        k.cloud->push_back(base);
+        data.keyframes.push_back(k);
+        ASSERT_TRUE(loc->setMapData(data));
+        auto probe = std::make_unique<EnvProbe>();
+        auto* raw = probe.get();
+        loc->m_relocalizer = std::move(probe);
+        loc->m_relocalizer_name = "env_probe";
+        const auto merge = [&](float x, int n) {
+            for (int i = 0; i < n; ++i) {
+                PoseStamped pose;
+                pose.time = 3.0;
+                CloudType::Ptr c(new CloudType);
+                PointType q{};
+                q.x = x;
+                c->push_back(q);
+                MapUpdateWorker::Job job{MapUpdateWorker::Kind::Merge, pose, c, {}};
+                job.gen = loc->m_map_gen.load();
+                loc->onMapUpdateJob(job);
+            }
+        };
+        const auto lifelong = [&] {
+            MapUpdateWorker::Job job{MapUpdateWorker::Kind::Lifelong, {}, {}, {}};
+            job.gen = loc->m_map_gen.load();
+            loc->onMapUpdateJob(job);
+        };
+        merge(4.1f, 20);                      // 新结构 160/255: 升格
+        lifelong();
+        EXPECT_GT(raw->last_size, 0) << "升格的点交给重定位器";
+        cfg.novel_min_cluster = 1000;
+        loc->m_maintainer->configure(cfg);
+        merge(8.1f, 5);                       // 160 -> 120: 退出匹配
+        lifelong();
+        EXPECT_EQ(raw->last_size, 0) << "退出匹配的点不再交给重定位器 (降格不改变点集版本, 靠匹配目标版本触发刷新)";
+    }
+
+    // 后台建好的目标的交接规则: 手里没有目标就交接; 有的话备用的不比它旧就交接, 更旧的不交接。
+    static void verifySpareSwapRule() {
+        EXPECT_TRUE(LocalizationPipeline::spareShouldReplace(false, 0, 0));
+        EXPECT_TRUE(LocalizationPipeline::spareShouldReplace(true, 7, 5));
+        EXPECT_TRUE(LocalizationPipeline::spareShouldReplace(true, 5, 5));
+        EXPECT_FALSE(LocalizationPipeline::spareShouldReplace(true, 4, 5));
     }
 
     static void verifyCommands() {
@@ -1598,6 +1737,15 @@ TEST(LocalizationPipeline, VolatilityConfigIsReadPerKey) {
 }
 TEST(LocalizationPipeline, SaveCarriesVolatility) {
     LocalizationTestAccess::verifySaveCarriesVolatility();
+}
+TEST(LocalizationPipeline, RestartMatchesTheOnlineEligibility) {
+    LocalizationTestAccess::verifyRestartMatchesOnlineEligibility();
+}
+TEST(LocalizationPipeline, RelocalizerEnvironmentExcludesUnmatchablePoints) {
+    LocalizationTestAccess::verifyRelocalizerExcludesUnmatchable();
+}
+TEST(LocalizationPipeline, BackgroundTargetIsSwappedOnlyWhenNotOlder) {
+    LocalizationTestAccess::verifySpareSwapRule();
 }
 TEST(LocalizationPipeline, BeamsFollowTheSameDeskewAsTheScan) {
     LocalizationTestAccess::verifyBeamPreparation();

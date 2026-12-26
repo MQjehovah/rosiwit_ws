@@ -219,8 +219,7 @@ TEST(WChannel, CoverageReportsQAndStableCoverage) {
     EXPECT_NEAR(none.w_support, 0.5, 1e-6);           // 原 W 支撑率不受影响
 }
 
-// ---- 6. 资格下降 (2026-12-27, 任务书第 6 节): 退出匹配的点从局部地图里消失, 其余点的 w 下标不错位;
-//         同一体素里已有的点不重复插 ----
+// ---- 6. 资格下降 (2026-12-27, 任务书第 6 节): 退出匹配的点从局部地图里消失, 其余点的 w 下标不错位 ----
 TEST(WChannel, RemovedWorldPointLeavesTheLocalMap) {
     auto model = std::make_shared<MapModel>();
     model->push(mkPt(0.0f, 0.0f), VoxelMeta{0, 128.0f * kT, 0.5f});
@@ -237,14 +236,16 @@ TEST(WChannel, RemovedWorldPointLeavesTheLocalMap) {
         provider.getLocalMap(mkPose(0.0, 0.0), w0);   // 兜底虚拟关键帧在第一次查询时才建; 之后才能往上加
     }
     provider.addWorldPoint(2.0f, 0.0f, 0.0f, 100.0f * kT);    // 升格的新结构
-    provider.addWorldPoint(2.05f, 0.0f, 0.0f, 100.0f * kT);   // 同一体素: 不重复插
     std::vector<float> w;
     auto local = provider.getLocalMap(mkPose(0.0, 0.0), w);
     ASSERT_EQ(local->size(), 3u);
     ASSERT_EQ(w.size(), 3u);
     int n2 = 0;
-    for (const auto& p : local->points)
-        if (std::fabs(p.x - 2.0f) < 1e-3f) ++n2;
+    for (size_t i = 0; i < local->size(); ++i)
+        if (std::fabs(local->points[i].x - 2.0f) < 1e-3f) {
+            ++n2;
+            EXPECT_FLOAT_EQ(w[i], 100.0f * kT);
+        }
     EXPECT_EQ(n2, 1);
 
     provider.removeWorldPoint(2.0f, 0.0f, 0.0f, 0.3);        // 退出匹配

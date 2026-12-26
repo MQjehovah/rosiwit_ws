@@ -305,6 +305,11 @@ private:
     //   声明在 m_maintainer 之后 (先于它析构); 析构函数体第一件事就是停它。
     std::unique_ptr<MapUpdateWorker>      m_map_update;
     void onMapUpdateJob(MapUpdateWorker::Job& job);   // 地图更新线程: 执行一个任务
+    /// 后台建好的目标要不要交接 (2026-12-27 评审): 手里没有目标就交接; 有的话, 备用的版本不比它旧就交接
+    /// (交接后 stale 判定发现落后会再请求, 最多落后一次构建)。
+    static bool spareShouldReplace(bool has_cached, uint64_t spare_rev, uint64_t cached_rev) {
+        return !has_cached || spare_rev >= cached_rev;
+    }
     /// 帧边界 (跟踪线程, 2026-12-27, P3): 取走维护器发布的资格变化 —— 升格的点进 provider, 降格的点从
     /// provider 里删。store 的删除增量由地图更新线程在 Lifelong 任务里取走, 跟踪线程在帧尾交给 store。
     void applyEligibilityChanges();
@@ -848,6 +853,7 @@ private:
     int m_refresh_counter = 0;
     // 叠加层几何版本: 点数相同但内容替换/清空时也必须刷新重定位环境 (2026-12-25 问题 15)。
     uint64_t m_last_overlay_rev = 0;
+    uint64_t m_last_target_rev = 0;        // 重定位器环境刷新也看匹配目标版本 (降格不改变点集版本)
     // 地图更新线程 -> 跟踪线程: 存储底座增量 (地图存储没有内部锁, 只能跟踪线程写)
     CloudType::Ptr m_store_delta;
     CloudType::Ptr m_store_erase;           // 退出匹配资格的点 (2026-12-27): 帧尾交给 store 删除
