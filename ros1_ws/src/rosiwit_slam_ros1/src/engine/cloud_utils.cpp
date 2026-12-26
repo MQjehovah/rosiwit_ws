@@ -28,6 +28,7 @@
 #include <sys/types.h>
 
 #include "engine/cloud_convert.h"
+#include "engine/beam_extract.h"
 #include "slam_core/slam_factory.h"
 #include "slam_core/slam_pipeline.h"
 
@@ -168,6 +169,12 @@ CloudType::Ptr pointCloud2ToCore(const sensor_msgs::PointCloud2::ConstPtr& msg,
     return out;
 }
 
+bool SlamAlgorithm::inSelfBox(const Eigen::Vector3d& q) const {
+    return q.x() >= cfg_.self_x_min && q.x() <= cfg_.self_x_max &&
+           q.y() >= cfg_.self_y_min && q.y() <= cfg_.self_y_max &&
+           q.z() >= cfg_.self_z_min && q.z() <= cfg_.self_z_max;
+}
+
 void SlamAlgorithm::applySelfFilter(CloudType::Ptr& cloud) {
     if (!cfg_.self_filter_enabled || !cloud || cloud->empty()) return;
     const RigidTransform& base_lidar = baseLidar();
@@ -185,10 +192,7 @@ void SlamAlgorithm::applySelfFilter(CloudType::Ptr& cloud) {
     size_t removed = 0;
     for (const auto& p : cloud->points) {
         const Eigen::Vector3d q = base_lidar.R * Eigen::Vector3d(p.x, p.y, p.z) + base_lidar.t;
-        const bool in_body = q.x() >= cfg_.self_x_min && q.x() <= cfg_.self_x_max &&
-                             q.y() >= cfg_.self_y_min && q.y() <= cfg_.self_y_max &&
-                             q.z() >= cfg_.self_z_min && q.z() <= cfg_.self_z_max;
-        if (in_body) { ++removed; continue; }
+        if (inSelfBox(q)) { ++removed; continue; }
         out->push_back(p);
     }
     out->width = static_cast<uint32_t>(out->size());
@@ -201,6 +205,33 @@ void SlamAlgorithm::applySelfFilter(CloudType::Ptr& cloud) {
         std::cout << "[slam_algo] self_filter removed " << removed << "/"
                   << (removed + cloud->size()) << " points" << std::endl;
     }
+}
+
+std::shared_ptr<const rosiwit_slam::BeamTable> SlamAlgorithm::buildBeams(
+    const sensor_msgs::PointCloud2::ConstPtr& msg) const {
+    // 写图用的光束表 (2026-12-27): 在抽稀和各类过滤之前从整帧消息里取每束光的最近回波。
+    // 建表是核心里的纯函数 (buildBeamTable), 这里只做字段提取, 并告诉它哪些点会被接口层的
+    // 量程裁剪和自车过滤删掉 —— 判据与 pointCloud2ToCore / applySelfFilter 完全相同。
+    std::vector<rosiwit_slam::RawPoint> raw;
+    if (!rosiwit_slam_ros1::extractRawPoints(*msg, cfg_.scan_period_ms, raw)) return nullptr;
+    const double min2 = cfg_.lidar_min_range * cfg_.lidar_min_range;
+    const double max2 = cfg_.lidar_max_range * cfg_.lidar_max_range;
+    const bool self = cfg_.self_filter_enabled;
+    const RigidTransform base_lidar = self ? baseLidar() : RigidTransform();
+    const bool have_tf = base_lidar.valid;
+    const rosiwit_slam::BeamTable table = rosiwit_slam::buildBeamTable(
+        raw.data(), raw.size(),
+        [min2, max2, self, have_tf, base_lidar, this](const rosiwit_slam::RawPoint& p) {
+            const double d2 = static_cast<double>(p.x) * p.x + static_cast<double>(p.y) * p.y +
+                              static_cast<double>(p.z) * p.z;
+            if (d2 < min2 || d2 > max2) return true;      // 量程裁剪: 与 pointCloud2ToCore 同一判据
+            if (self && have_tf) {
+                const Eigen::Vector3d q = base_lidar.R * Eigen::Vector3d(p.x, p.y, p.z) + base_lidar.t;
+                if (inSelfBox(q)) return true;            // 自车过滤: 与 applySelfFilter 同一判据
+            }
+            return false;
+        });
+    return std::make_shared<const rosiwit_slam::BeamTable>(std::move(table));
 }
 
 } // namespace rosiwit_slam_ros1

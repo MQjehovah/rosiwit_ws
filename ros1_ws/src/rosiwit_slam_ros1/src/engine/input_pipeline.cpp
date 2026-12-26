@@ -203,6 +203,8 @@ void SlamAlgorithm::processLidarLocked(const sensor_msgs::PointCloud2::ConstPtr&
     }
 
     LidarFrame f;
+    // 写图用的光束表 (2026-12-27): 在抽稀之前从整帧取, 只给写图用; 跟踪照旧用抽稀后的 f.cloud。
+    f.beams = buildBeams(msg);
     f.cloud = ros2Pcl(msg, cfg_.lidar_filter_num, cfg_.lidar_min_range, cfg_.lidar_max_range,
                       cfg_.scan_period_ms);
     if (!f.cloud || f.cloud->empty()) return;

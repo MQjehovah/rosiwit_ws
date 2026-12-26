@@ -377,6 +377,11 @@ private:
     bool computeBaseFramesLocked(bool blocking);
     /// 删除 base_link 机身盒内的点 (输入点云仍为雷达系, 用 base_lidar 变换).
     void applySelfFilter(rosiwit_slam::CloudType::Ptr& cloud);
+    /// 这个 base_link 坐标在不在本机机身盒里 (自车过滤与光束表共用同一判据).
+    bool inSelfBox(const Eigen::Vector3d& q_base) const;
+    /// 写图用的光束表 (2026-12-27): 在抽稀和过滤之前, 从整帧消息里取每束光的最近回波。
+    /// 最近回波会被量程或自车过滤删掉的束标成作废 (不让后面的远点顶替成首回波)。
+    std::shared_ptr<const rosiwit_slam::BeamTable> buildBeams(const sensor_msgs::PointCloud2::ConstPtr& msg) const;
 
     void voCB(const nav_msgs::Odometry::ConstPtr& msg);
     void absoluteCB(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg, bool trusted);

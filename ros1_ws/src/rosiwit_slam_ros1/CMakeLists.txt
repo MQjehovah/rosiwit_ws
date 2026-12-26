@@ -178,7 +178,7 @@ if(CATKIN_ENABLE_TESTING)
     # ---- 核心算法库 (src/rosiwit_slam) 的单测 ----
     # 以前只在核心的 STANDALONE 构建里跑 (需要单独 cmake), catkin_make run_tests 看不到。
     # 这里接入与本次改动直接相关的两个: 体素存储 (列索引) 与地图管理 (增量累积)。
-    foreach(slam_test test_slam_base_sync test_slam_pipeline test_map_store test_pcd_map_manager test_working_map_io test_map_model test_grid_map_io test_map_policy test_w_channel test_map_evidence)
+    foreach(slam_test test_slam_base_sync test_slam_pipeline test_map_store test_pcd_map_manager test_working_map_io test_map_model test_grid_map_io test_map_policy test_w_channel test_map_evidence test_lidar_beams test_ray_surface test_view_voting test_unit_settlement test_observation_ledger)
         catkin_add_gtest(${slam_test}
             ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/${slam_test}.cpp)
         if(TARGET ${slam_test})
@@ -401,6 +401,11 @@ if(CATKIN_ENABLE_TESTING)
     catkin_add_gtest(test_working_map_save test/test_working_map_save.cpp)
     if(TARGET test_working_map_save)
         target_link_libraries(test_working_map_save rosiwit_slam_ros1_lib)
+    endif()
+    # 2026-12-27: 写图用的光束表 —— 接口层在抽稀之前从 PointCloud2 取坐标、线号、时间 (beam_extract.h)
+    catkin_add_gtest(test_beam_extract test/test_beam_extract.cpp)
+    if(TARGET test_beam_extract)
+        target_link_libraries(test_beam_extract rosiwit_slam_ros1_lib ${catkin_LIBRARIES})
     endif()
     # 地图更新线程 (2026-11-27): 账本写入挪出跟踪线程 —— 队列契约 + 账本的加锁读视图
     catkin_add_gtest(test_map_update_worker ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/test_map_update_worker.cpp)
