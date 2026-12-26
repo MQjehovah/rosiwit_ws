@@ -1,0 +1,189 @@
+// test/test_stable_structure_verifier.cpp
+//
+// 独立稳定结构验证的契约（任务书 5.2；桥接设计第 2 节；2026-12-27，P4）：
+// 对冻结的稳定点集单独评分；墙角加柱子能约束，只有一面平行墙、重复货架错位、输入不足都不能约束；
+// 总覆盖很低但剩余稳定结构分散可辨时仍能约束。合成几何，不构造流水线。
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <vector>
+
+#include "algorithms/localization/local_map/stable_structure_verifier.h"
+
+using namespace rosiwit_slam;
+using namespace rosiwit_slam::stable_verify;
+
+namespace {
+
+PointType mkPt(double x, double y, double z, double nx = 0.0, double ny = 0.0, double nz = 0.0) {
+    PointType p{};
+    p.x = static_cast<float>(x);
+    p.y = static_cast<float>(y);
+    p.z = static_cast<float>(z);
+    p.normal_x = static_cast<float>(nx);
+    p.normal_y = static_cast<float>(ny);
+    p.normal_z = static_cast<float>(nz);
+    return p;
+}
+
+// 一面墙：x 固定，沿 y 从 y0 到 y1，每 step 一个点，三层高度；法向指向 −x。
+void addWallX(CloudType& c, double x, double y0, double y1, double step = 0.1) {
+    for (double y = y0; y <= y1 + 1e-9; y += step)
+        for (double z = 0.5; z <= 1.5; z += 0.5) c.push_back(mkPt(x, y, z, -1.0, 0.0, 0.0));
+}
+// 一面墙：y 固定，沿 x；法向指向 −y。
+void addWallY(CloudType& c, double y, double x0, double x1, double step = 0.1) {
+    for (double x = x0; x <= x1 + 1e-9; x += step)
+        for (double z = 0.5; z <= 1.5; z += 0.5) c.push_back(mkPt(x, y, z, 0.0, -1.0, 0.0));
+}
+// 一根柱子：竖直，四个朝向的法向各一层。
+void addPillar(CloudType& c, double x, double y, double r = 0.15) {
+    const double dirs[4][2] = {{1.0, 0.0}, {-1.0, 0.0}, {0.0, 1.0}, {0.0, -1.0}};
+    for (const auto& d : dirs)
+        for (double z = 0.3; z <= 2.0; z += 0.3) c.push_back(mkPt(x + r * d[0], y + r * d[1], z, d[0], d[1], 0.0));
+}
+
+CloudType::Ptr mkCornerRoom() {
+    CloudType::Ptr c(new CloudType());
+    addWallX(*c, 5.0, -3.0, 5.0);     // x = 5 的墙，法向 −x
+    addWallY(*c, 5.0, 2.0, 5.0);      // y = 5 的墙，法向 −y
+    addPillar(*c, 7.0, 2.0);
+    addPillar(*c, 7.0, 7.0);
+    c->width = static_cast<uint32_t>(c->size());
+    c->height = 1;
+    return c;
+}
+
+// 从稳定点集“看到”的扫描：把稳定点原样当成扫描（传感器在原点，位姿为单位）。
+CloudType::Ptr scanFrom(const CloudType& stable, int every = 1) {
+    CloudType::Ptr s(new CloudType());
+    for (size_t i = 0; i < stable.size(); i += static_cast<size_t>(every)) s->push_back(stable.points[i]);
+    s->width = static_cast<uint32_t>(s->size());
+    s->height = 1;
+    return s;
+}
+
+FrozenStable freeze(const CloudType::Ptr& c) {
+    FrozenStable f;
+    f.points = c;
+    f.center = Eigen::Vector3d::Zero();
+    return f;
+}
+
+}  // namespace
+
+// 墙角（两个法向扇区）加柱子：能约束。
+TEST(StableStructureVerifier, CornerIsConstrained) {
+    const CloudType::Ptr room = mkCornerRoom();
+    const CloudType::Ptr scan = scanFrom(*room, 2);
+    const Result r = verifyStableStructure(freeze(room), *scan, Eigen::Matrix4d::Identity());
+    ASSERT_TRUE(r.valid);
+    EXPECT_GE(r.effective, 30);
+    EXPECT_GE(r.sectors, 2);
+    EXPECT_GE(r.span_xy, 2.0);
+    EXPECT_NEAR(r.mean_residual, 0.0, 1e-6);
+    EXPECT_GE(r.margin, 0.10);
+    EXPECT_TRUE(r.constrained);
+}
+
+// 只有一面平行墙：法向只有一个扇区，不能确认沿墙方向。
+TEST(StableStructureVerifier, SingleParallelWallIsRejected) {
+    CloudType::Ptr wall(new CloudType());
+    addWallX(*wall, 5.0, -10.0, 10.0);
+    wall->width = static_cast<uint32_t>(wall->size());
+    wall->height = 1;
+    const CloudType::Ptr scan = scanFrom(*wall, 3);
+    const Result r = verifyStableStructure(freeze(wall), *scan, Eigen::Matrix4d::Identity());
+    ASSERT_TRUE(r.valid);
+    EXPECT_EQ(r.sectors, 1);
+    EXPECT_GE(r.effective, 30);
+    EXPECT_FALSE(r.constrained);
+}
+
+// T14 第二例的几何：一排等间距的柱子，位姿按一个柱距错位——扫描仍能对上柱子，偏移一个柱距也一样，
+// 次峰差为零：重复结构有多解时不强行选最高峰。
+TEST(StableStructureVerifier, ShiftedRackRowIsNotConstrained) {
+    CloudType::Ptr rack(new CloudType());
+    for (int k = 0; k < 12; ++k) addPillar(*rack, 8.0, 1.0 * k);
+    rack->width = static_cast<uint32_t>(rack->size());
+    rack->height = 1;
+    CloudType::Ptr scan(new CloudType());
+    for (int k = 0; k < 12; ++k) addPillar(*scan, 8.0, 1.0 * k);
+    // 位姿错开一个柱距 (0, 1): 扫描里的第 k 根柱子落在稳定集的第 k+1 根上
+    Eigen::Matrix4d T = Eigen::Matrix4d::Identity();
+    T(1, 3) = 1.0;
+    const Result r = verifyStableStructure(freeze(rack), *scan, T);
+    ASSERT_TRUE(r.valid);
+    EXPECT_GT(r.coverage, 0.9) << "错位后仍能对上柱子";
+    EXPECT_LT(r.margin, 0.10) << "偏移一个柱距同样对得上: 没有次峰差";
+    EXPECT_FALSE(r.constrained);
+}
+
+// T14 第一例的几何：底图整体覆盖只有 0.4（扫描里 60% 是新货物），剩余是分散的墙角和柱子 → 仍能约束。
+TEST(StableStructureVerifier, LowTotalCoverageStillConstrains) {
+    const CloudType::Ptr room = mkCornerRoom();
+    CloudType::Ptr scan(new CloudType());
+    *scan += *scanFrom(*room, 3);          // 稳定结构 (约 200 点)
+    for (double x = 1.0; x <= 3.0; x += 0.5)    // 新货物 (约 275 点): 离任何稳定点都超过 0.3 m
+        for (double y = -4.0; y <= 1.0; y += 0.5)
+            for (double z = 0.2; z <= 1.8; z += 0.4) scan->push_back(mkPt(x, y, z));
+    scan->width = static_cast<uint32_t>(scan->size());
+    scan->height = 1;
+    const Result r = verifyStableStructure(freeze(room), *scan, Eigen::Matrix4d::Identity());
+    ASSERT_TRUE(r.valid);
+    EXPECT_LT(r.coverage, 0.5) << "总分很低";
+    EXPECT_GT(r.coverage, 0.2);
+    EXPECT_GE(r.effective, 30);
+    EXPECT_TRUE(r.constrained) << "剩余的墙角和柱子分散、可辨";
+}
+
+// 输入不足：稳定点为空、扫描为空 → 未知，不是通过也不是不通过。
+TEST(StableStructureVerifier, InputsMissingIsInvalid) {
+    const CloudType::Ptr room = mkCornerRoom();
+    const CloudType::Ptr scan = scanFrom(*room, 2);
+    FrozenStable none;
+    EXPECT_FALSE(verifyStableStructure(none, *scan, Eigen::Matrix4d::Identity()).valid);
+    CloudType::Ptr empty(new CloudType());
+    EXPECT_FALSE(verifyStableStructure(freeze(room), *empty, Eigen::Matrix4d::Identity()).valid);
+}
+
+// 位姿偏了 0.5 m：残差与次峰差都能看出来。
+TEST(StableStructureVerifier, HalfMetrePoseErrorIsVisible) {
+    const CloudType::Ptr room = mkCornerRoom();
+    const CloudType::Ptr scan = scanFrom(*room, 2);
+    Eigen::Matrix4d T = Eigen::Matrix4d::Identity();
+    T(0, 3) = 0.5;
+    const Result r = verifyStableStructure(freeze(room), *scan, T);
+    ASSERT_TRUE(r.valid);
+    EXPECT_FALSE(r.constrained);
+    EXPECT_LT(r.coverage, 0.6);
+}
+
+// 冻结：有学习锚时只取学习锚；没有时取 W >= 阈值的点；范围外的不要。
+TEST(StableStructureVerifier, FreezePrefersLearningAnchors) {
+    CloudType::Ptr target(new CloudType());
+    addPillar(*target, 6.0, 0.0);
+    addPillar(*target, 6.0, 2.0);
+    addPillar(*target, 6.0, 4.0);
+    addPillar(*target, 60.0, 0.0);      // 范围外
+    target->width = static_cast<uint32_t>(target->size());
+    target->height = 1;
+    ASSERT_EQ(target->size() % 4u, 0u);
+    const size_t per = target->size() / 4;
+    std::vector<float> w(target->size(), 0.5f);
+    std::vector<uint8_t> anchor(target->size(), 0u);
+    for (size_t i = 0; i < 2u * per; ++i) anchor[i] = 1u;      // 前两根柱子是学习锚
+    const FrozenStable a = freezeStablePoints(target, &w, &anchor, 0.5f, Eigen::Vector3d::Zero(), 30.0);
+    EXPECT_EQ(a.size(), 2u * per);
+    std::vector<uint8_t> no_anchor(target->size(), 0u);
+    std::vector<float> w2(target->size(), 0.5f);
+    for (size_t i = per; i < 2u * per; ++i) w2[i] = 0.1f;      // 第二根柱子 W 低
+    const FrozenStable b = freezeStablePoints(target, &w2, &no_anchor, 0.5f, Eigen::Vector3d::Zero(), 30.0);
+    EXPECT_EQ(b.size(), 2u * per) << "没有学习锚: 取 W >= 阈值的点 (第一、三根柱子), 范围外的不要";
+    EXPECT_TRUE(freezeStablePoints(target, nullptr, nullptr, 0.5f, Eigen::Vector3d::Zero(), 30.0).empty());
+}
+
+int main(int argc, char** argv) {
+    ::testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
+}

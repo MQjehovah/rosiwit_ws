@@ -1,0 +1,380 @@
+// test/test_bridge_controller.cpp
+//
+// 桥接状态机的契约（任务书 5.2；桥接设计第 3～5 节；2026-12-27，P4；T14、T15 的逻辑部分）：
+// 四个阶段按传感器时间逐帧判定；局部健康与全局不确定度分开计数；误差预算按未验证里程增长、独立验证通过才刷新；
+// 禁写条件在任何阶段都不授权新写门。合成事实序列，不构造流水线。
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "algorithms/localization/bridge_controller.h"
+
+using namespace rosiwit_slam::bridge;
+
+namespace {
+
+Facts good(double t, double fitness = 0.95) {
+    Facts f;
+    f.stamp = t;
+    f.localized = true;
+    f.accepted = true;
+    f.fitness_joint = fitness;
+    f.motion_consistent = true;
+    return f;
+}
+
+// 把一条轨迹喂进去，返回阶段变化 (时间, 阶段) 的序列。
+std::vector<std::pair<double, Stage>> run(BridgeController& c, double t0, double t1, double dt,
+                                          const std::function<Facts(double)>& gen) {
+    std::vector<std::pair<double, Stage>> out;
+    Stage last = c.stage();
+    out.emplace_back(t0, last);
+    const int n = static_cast<int>(std::llround((t1 - t0) / dt));
+    for (int i = 1; i <= n; ++i) {
+        const double t = t0 + i * dt;
+        const Decision& d = c.onFrame(gen(t));
+        if (d.stage != last) {
+            last = d.stage;
+            out.emplace_back(t, last);
+        }
+    }
+    return out;
+}
+
+// 直接进入局部桥接：底图分数持续偏弱 (0.60～0.70 之间) weak_s 秒 → 准备 → 3 个有效帧 (换到联合目标之后)。
+// 单帧低于 0.60 的急降另行测试 (第一帧就进入准备)。
+void driveToBridging(BridgeController& c, double& t) {
+    t = 0.0;
+    for (int i = 0; i < 10; ++i) c.onFrame(good(t += 0.1, 0.90));
+    for (int i = 0; i < 6; ++i) c.onFrame(good(t += 0.1, 0.65));     // 底图 0.65: 0.5 s 后进入准备
+    ASSERT_EQ(c.stage(), Stage::Prepare);
+    EXPECT_EQ(c.reason(), std::string("weak_streak"));
+    for (int i = 0; i < 3; ++i) {                                    // 联合目标 0.95: 候选验证
+        Facts f = good(t += 0.1, 0.95);
+        f.on_joint_target = true;
+        c.onFrame(f);
+    }
+    ASSERT_EQ(c.stage(), Stage::LocalBridging);
+}
+
+double firstTime(const std::vector<std::pair<double, Stage>>& seq, Stage s) {
+    for (const auto& p : seq)
+        if (p.second == s) return p.first;
+    return -1.0;
+}
+
+}  // namespace
+
+// 桥接设计第 5 节第一行：可信起步后突发遮挡，底图 0.45 —— 单帧急降，第一帧就进入准备（不再等 1 Hz tick）；
+// 3 个有效帧后局部桥接，报表降级；预算内一直保持。
+TEST(BridgeController, SuddenOcclusionPreparesBeforeLost) {
+    BridgeController c;
+    double t = 0.0;
+    for (int i = 0; i < 10; ++i) c.onFrame(good(t += 0.1, 0.90));
+    ASSERT_EQ(c.stage(), Stage::Trusted);
+    const Decision& first = c.onFrame(good(t += 0.1, 0.45));
+    EXPECT_EQ(first.stage, Stage::Prepare) << "低于 0.60 的第一帧就准备";
+    EXPECT_TRUE(first.prepare_joint);
+    EXPECT_EQ(c.reason(), std::string("sharp_drop"));
+    for (int i = 0; i < 3; ++i) {
+        Facts f = good(t += 0.1, 0.95);
+        f.on_joint_target = true;
+        c.onFrame(f);
+    }
+    ASSERT_EQ(c.stage(), Stage::LocalBridging);
+    // 预算内（每 10 帧独立验证一次刷新预算）：保持局部桥接
+    for (int i = 0; i < 60; ++i) {
+        Facts f = good(t += 0.1, 0.97);
+        f.on_joint_target = true;
+        f.step_m = 0.1;
+        f.stable_checked = (i % 10 == 9);
+        f.stable_verified = f.stable_checked;
+        const Decision& d = c.onFrame(f);
+        ASSERT_EQ(d.stage, Stage::LocalBridging) << "i=" << i;
+        EXPECT_TRUE(d.allow_local_tracking);
+        EXPECT_TRUE(d.degraded);
+        EXPECT_FALSE(d.over_budget);
+        EXPECT_LE(d.err_est_m, c.params().budget_tolerance_m);
+    }
+}
+
+// 同一条轨迹用 5 / 10 / 15 Hz 采样：阶段序列相同，进入准备、进入局部桥接、预算耗尽的时刻各相差不超过半秒。
+TEST(BridgeController, SameTrajectoryAtFiveTenFifteenHzGivesSameStages) {
+    std::vector<std::vector<std::pair<double, Stage>>> seqs;
+    for (const double hz : {5.0, 10.0, 15.0}) {
+        BridgeController c;
+        const double dt = 1.0 / hz;
+        const auto gen = [&](double t) {
+            Facts f = good(t);
+            f.fitness_joint = t < 1.0 ? 0.90 : (t < 1.6 ? 0.45 : 0.97);   // 1.0 s 突发遮挡, 1.6 s 起联合目标
+            f.on_joint_target = t >= 1.6;
+            f.step_m = 1.0 * dt;                                            // 1 m/s
+            return f;
+        };
+        seqs.push_back(run(c, 0.0, 12.0, dt, gen));
+    }
+    for (size_t k = 1; k < seqs.size(); ++k) {
+        ASSERT_EQ(seqs[k].size(), seqs[0].size());
+        for (size_t i = 0; i < seqs[0].size(); ++i) EXPECT_EQ(seqs[k][i].second, seqs[0][i].second) << "seq " << k << " step " << i;
+    }
+    // 1 m/s, 容差 0.30 m: 0.05 + m·(0.02 + sin 1°) > 0.30 → m > 6.67 m; 进入桥接后开始计
+    for (const auto& s : seqs) {
+        ASSERT_EQ(s.size(), 4u);
+        EXPECT_NEAR(firstTime(s, Stage::Prepare), 1.0, 0.21) << "单帧急降: 第一个低于 0.60 的采样就准备";
+        EXPECT_NEAR(firstTime(s, Stage::LocalBridging), 1.6, 0.5);
+        EXPECT_NEAR(firstTime(s, Stage::Isolated), 1.6 + 6.67, 1.0);
+    }
+}
+
+// T14 第二例：一排货架恒定错位，联合 0.99、运动一致，稳定结构验证不通过 → 永不授权；预算耗尽 → 明确隔离。
+TEST(BridgeController, RackOffsetNeverWritesAndIsolatesOnBudget) {
+    // 容差先耗尽: 0.05 + m·(0.02 + sin 1°) > 0.30 在 6.7 m 处
+    {
+        BridgeController c;
+        double t = 0.0;
+        driveToBridging(c, t);
+        bool any_write = false;
+        for (int i = 0; i < 60 && c.stage() == Stage::LocalBridging; ++i) {
+            Facts f = good(t += 0.1, 0.99);
+            f.on_joint_target = true;
+            f.step_m = 0.5;
+            f.stable_checked = true;
+            f.stable_verified = false;
+            const Decision& d = c.onFrame(f);
+            any_write = any_write || d.candidate_write;
+        }
+        EXPECT_FALSE(any_write);
+        ASSERT_EQ(c.stage(), Stage::Isolated);
+        EXPECT_EQ(c.reason(), std::string("over_budget"));
+        EXPECT_TRUE(c.last().over_budget);
+        EXPECT_GT(c.last().err_est_m, c.params().budget_tolerance_m);
+        // 隔离之后不再授权，直到回锚
+        Facts f = good(t += 0.1, 0.99);
+        f.on_joint_target = true;
+        f.stable_checked = f.stable_verified = true;
+        EXPECT_FALSE(c.onFrame(f).candidate_write);
+    }
+    // 未验证里程的上限先到 (容差放得很大)
+    {
+        BridgeController c;
+        Params p;
+        p.budget_tolerance_m = 100.0;
+        c.configure(p);
+        double t = 0.0;
+        driveToBridging(c, t);
+        for (int i = 0; i < 60 && c.stage() == Stage::LocalBridging; ++i) {
+            Facts f = good(t += 0.1, 0.99);
+            f.on_joint_target = true;
+            f.step_m = 0.5;
+            f.stable_checked = true;
+            f.stable_verified = false;
+            c.onFrame(f);
+        }
+        ASSERT_EQ(c.stage(), Stage::Isolated);
+        EXPECT_EQ(c.reason(), std::string("over_budget"));
+        EXPECT_GT(c.last().unverified_m, c.params().max_unverified_m);
+        EXPECT_LT(c.last().err_est_m, 100.0) << "容差没耗尽, 是里程上限";
+    }
+}
+
+// T14 第一例：真实稳定锚足够 → 刷新预算并授权；稳定验证一旦不通过，授权立即收回。
+TEST(BridgeController, StableAnchorsRefreshBudgetAndAuthorize) {
+    BridgeController c;
+    double t = 0.0;
+    driveToBridging(c, t);
+    for (int i = 0; i < 40; ++i) {
+        Facts f = good(t += 0.1, 0.97);
+        f.step_m = 0.5;
+        f.stable_checked = true;
+        f.stable_verified = true;
+        const Decision& d = c.onFrame(f);
+        ASSERT_EQ(d.stage, Stage::LocalBridging);
+        EXPECT_TRUE(d.candidate_write) << "i=" << i;
+        EXPECT_DOUBLE_EQ(d.unverified_m, 0.0);
+        EXPECT_DOUBLE_EQ(d.err_est_m, c.params().budget_start_err_m);
+    }
+    Facts f = good(t += 0.1, 0.97);
+    f.step_m = 0.5;
+    f.stable_checked = true;
+    f.stable_verified = false;
+    EXPECT_FALSE(c.onFrame(f).candidate_write);
+    f = good(t += 0.1, 0.97);
+    f.stable_checked = false;      // 这一帧没算验证: 也不能授权
+    EXPECT_FALSE(c.onFrame(f).candidate_write);
+}
+
+// T15：任何模式都不能绕过禁写条件。其它条件全部满足，逐条打开禁写条件 → 不授权，阶段不变（影子只记）。
+TEST(BridgeController, ForbiddenConditionsAlwaysBlockWrite) {
+    const char* names[] = {"map_switch", "false_lock", "elevator", "corridor_degenerate", "rollback_window", "shadow"};
+    for (int k = 0; k < 6; ++k) {
+        BridgeController c;
+        double t = 0.0;
+        driveToBridging(c, t);
+        Facts f = good(t += 0.1, 0.97);
+        f.step_m = 0.1;
+        f.stable_checked = f.stable_verified = true;
+        switch (k) {
+            case 0: f.forbidden.map_switch = true; break;
+            case 1: f.forbidden.false_lock = true; break;
+            case 2: f.forbidden.elevator = true; break;
+            case 3: f.forbidden.corridor_degenerate = true; break;
+            case 4: f.forbidden.rollback_window = true; break;
+            default: f.forbidden.shadow = true; break;
+        }
+        const Decision& d = c.onFrame(f);
+        EXPECT_FALSE(d.candidate_write) << names[k];
+        EXPECT_EQ(d.stage, Stage::LocalBridging) << names[k] << ": 只挡授权, 不改阶段";
+    }
+    // 失锁：进入隔离
+    {
+        BridgeController c;
+        double t = 0.0;
+        driveToBridging(c, t);
+        Facts f = good(t += 0.1, 0.97);
+        f.localized = false;
+        f.forbidden.lost = true;
+        f.stable_checked = f.stable_verified = true;
+        const Decision& d = c.onFrame(f);
+        EXPECT_TRUE(d.isolate);
+        EXPECT_EQ(d.stage, Stage::Isolated);
+        EXPECT_FALSE(d.candidate_write);
+    }
+}
+
+// 两个计数器各自清零：局部好、全局坏累计 3 s → 隔离；反过来也隔离；一次高分只清自己那一个。
+TEST(BridgeController, TwoCountersAreIndependent) {
+    {
+        BridgeController c;
+        double t = 0.0;
+        driveToBridging(c, t);
+        for (int i = 0; i < 40 && c.stage() == Stage::LocalBridging; ++i) {
+            Facts f = good(t += 0.1, 0.97);
+            f.fitness_base = 0.50;
+            f.fitness_base_age_s = 0.0;
+            f.stable_checked = true;
+            f.stable_verified = true;      // 稳定结构还在，但底图探测一直说不好
+            const Decision& d = c.onFrame(f);
+            ASSERT_DOUBLE_EQ(d.local_bad_s, 0.0);
+        }
+        ASSERT_EQ(c.stage(), Stage::Isolated);
+        EXPECT_EQ(c.reason(), std::string("global_uncertain"));
+    }
+    {
+        BridgeController c;
+        double t = 0.0;
+        driveToBridging(c, t);
+        for (int i = 0; i < 40 && c.stage() == Stage::LocalBridging; ++i) {
+            Facts f = good(t += 0.1, 0.97);
+            f.accepted = false;
+            f.fitness_base = 0.90;
+            f.fitness_base_age_s = 0.0;
+            f.stable_checked = f.stable_verified = true;
+            const Decision& d = c.onFrame(f);
+            ASSERT_DOUBLE_EQ(d.global_bad_s, 0.0);
+        }
+        ASSERT_EQ(c.stage(), Stage::Isolated);
+        EXPECT_EQ(c.reason(), std::string("local_unhealthy"));
+    }
+    {
+        BridgeController c;
+        double t = 0.0;
+        driveToBridging(c, t);
+        for (int i = 0; i < 10; ++i) {           // 局部坏 1 s
+            Facts f = good(t += 0.1, 0.97);
+            f.accepted = false;
+            c.onFrame(f);
+        }
+        Facts f = good(t += 0.1, 0.97);           // 一帧好的: 只清局部
+        f.stable_checked = f.stable_verified = true;
+        EXPECT_DOUBLE_EQ(c.onFrame(f).local_bad_s, 0.0);
+    }
+}
+
+// 底图探测停更（后台忙）：既不计全局不确定度，也不清已有的累计——不把旧结果当成新证据。
+TEST(BridgeController, StaleBaseProbeIsUnknown) {
+    BridgeController c;
+    double t = 0.0;
+    driveToBridging(c, t);
+    for (int i = 0; i < 20; ++i) {                // 新鲜且不好: 累计 2 s
+        Facts f = good(t += 0.1, 0.97);
+        f.fitness_base = 0.50;
+        f.fitness_base_age_s = 0.0;
+        f.stable_checked = f.stable_verified = true;
+        c.onFrame(f);
+    }
+    EXPECT_NEAR(c.last().global_bad_s, 2.0, 1e-9);
+    for (int i = 0; i < 10; ++i) {                // 停更 10 s
+        Facts f = good(t += 0.1, 0.97);
+        f.fitness_base = 0.50;
+        f.fitness_base_age_s = 10.0;
+        f.stable_checked = f.stable_verified = true;
+        c.onFrame(f);
+    }
+    EXPECT_NEAR(c.last().global_bad_s, 2.0, 1e-9) << "停更: 不计也不清";
+    EXPECT_EQ(c.stage(), Stage::LocalBridging);
+    Facts f = good(t += 0.1, 0.97);               // 新鲜且好: 清
+    f.fitness_base = 0.90;
+    f.fitness_base_age_s = 0.0;
+    f.stable_checked = f.stable_verified = true;
+    EXPECT_DOUBLE_EQ(c.onFrame(f).global_bad_s, 0.0);
+}
+
+TEST(BridgeController, ReanchorReturnsToTrustedAndClearsBudget) {
+    BridgeController c;
+    double t = 0.0;
+    driveToBridging(c, t);
+    Facts f = good(t += 0.1, 0.97);
+    f.step_m = 5.0;
+    c.onFrame(f);
+    EXPECT_GT(c.last().unverified_m, 0.0);
+    c.onReanchored();
+    EXPECT_EQ(c.stage(), Stage::Trusted);
+    EXPECT_DOUBLE_EQ(c.last().unverified_m, 0.0);
+    EXPECT_FALSE(c.last().degraded);
+    // 回到可信跟踪后分数仍弱: 重新按时间进入准备
+    for (int i = 0; i < 6; ++i) c.onFrame(good(t += 0.1, 0.45));
+    EXPECT_EQ(c.stage(), Stage::Prepare);
+}
+
+TEST(BridgeController, InvalidParamsFallBackToDefaults) {
+    BridgeController c;
+    Params p;
+    p.budget_tolerance_m = 0.0;
+    p.max_unverified_m = -1.0;
+    c.configure(p);
+    EXPECT_DOUBLE_EQ(c.params().budget_tolerance_m, Params{}.budget_tolerance_m);
+    EXPECT_DOUBLE_EQ(c.params().max_unverified_m, Params{}.max_unverified_m);
+    EXPECT_FALSE(p.valid());
+    EXPECT_TRUE(Params{}.valid());
+}
+
+// 同一时间戳的帧只算一次（候选验证要不同时间戳；预算的时长不重复累计）。
+TEST(BridgeController, SameStampCountsOnce) {
+    BridgeController c;
+    double t = 0.0;
+    for (int i = 0; i < 10; ++i) c.onFrame(good(t += 0.1, 0.90));
+    for (int i = 0; i < 6; ++i) c.onFrame(good(t += 0.1, 0.45));
+    ASSERT_EQ(c.stage(), Stage::Prepare);
+    const double ts = t + 0.1;
+    for (int i = 0; i < 3; ++i) c.onFrame(good(ts, 0.95));
+    EXPECT_EQ(c.last().valid_frames, 1);
+    EXPECT_EQ(c.stage(), Stage::Prepare);
+    c.onFrame(good(ts + 0.1, 0.95));
+    c.onFrame(good(ts + 0.2, 0.95));
+    EXPECT_EQ(c.stage(), Stage::LocalBridging);
+}
+
+TEST(BridgeController, StageNamesAreStable) {
+    EXPECT_STREQ(stageName(Stage::Trusted), "trusted");
+    EXPECT_STREQ(stageName(Stage::Prepare), "prepare");
+    EXPECT_STREQ(stageName(Stage::LocalBridging), "local_bridging");
+    EXPECT_STREQ(stageName(Stage::Isolated), "isolated");
+}
+
+int main(int argc, char** argv) {
+    ::testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
+}
