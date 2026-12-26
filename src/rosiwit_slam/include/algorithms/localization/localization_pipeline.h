@@ -247,6 +247,11 @@ private:
     std::chrono::steady_clock::time_point m_next_save{};
     MapVersion m_saved_version{};
     MapVersion m_save_req_version{};
+    uint64_t m_save_req_gen = 0;      // 请求时刻的地图代号: 保存成功后只清掉同一张图的"待重写"
+    // 工作图文件的状态 (2026-12-26, 任务书 3.1)。只在 setMap / setMapData (持 m_state_mu) 里写,
+    // 保存线程读, 所以用 atomic。
+    std::atomic<bool> m_working_map_rejected{false};       // 认不出的工作图: 不覆盖、不重生成、不保存
+    std::atomic<bool> m_working_map_needs_rewrite{false};  // 读入的是旧格式: 下一个允许保存的时间点升级成 U2
     std::string m_save_req_path;      // 请求时刻的工作图路径
     double m_save_req_vox = 0.3;
     MapModelPtr m_save_snap;          // 底图快照: Annotate 阶段归地图更新线程, Write 阶段归落盘线程
