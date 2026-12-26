@@ -62,7 +62,7 @@ rosiwit_navigation_node:
     # 后退 + 旋转才能从贴墙/家具卡死中脱出; 纯原地旋转会被物理卡住
     recovery_linear_velocity: -0.12
     recovery_angular_velocity: 0.60
-    recovery_bypass_safety: true
+    recovery_bypass_safety: false
 
     # ---- LiDAR safety layer (Nav2 Collision Monitor style) ----
     safety_enabled: true

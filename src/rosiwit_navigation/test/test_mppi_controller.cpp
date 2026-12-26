@@ -171,4 +171,17 @@ TEST(MppiController, ReportsGoalReachedAtPathEnd)
   EXPECT_FALSE(controller.isGoalReached(Pose2D(1.0, 0.0, 0.0)));
 }
 
+
+TEST(MppiController, AllSamplesBlockedRequestsHardStop)
+{
+  auto controller = makeController();
+  controller.setPath(makeStraightPath());
+  controller.setLocalCostmap(makeLocalGrid(100));
+  const auto command = controller.computeVelocityCommand(
+    Pose2D(0.0, 0.0, 0.0), VelocityCommand(0.0, 0.0, 0.0));
+  EXPECT_DOUBLE_EQ(command.linear_x, 0.0);
+  EXPECT_DOUBLE_EQ(command.angular_z, 0.0);
+  EXPECT_TRUE(controller.hardStopRequested());
+}
+
 }  // namespace

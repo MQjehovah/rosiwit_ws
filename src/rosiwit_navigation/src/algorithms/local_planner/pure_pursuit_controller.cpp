@@ -1,8 +1,4 @@
 #include "rosiwit_navigation/nav_core/logger.hpp"
-// ============================================================
-// Diffbot Navigation - Pure Pursuit 控制器实现
-// ============================================================
-
 #include "pure_pursuit_controller.hpp"
 
 #include <algorithm>
@@ -13,6 +9,16 @@ namespace rosiwit_navigation
 {
 namespace controllers
 {
+
+namespace
+{
+double normAngle(double a)
+{
+  while (a > M_PI) a -= 2.0 * M_PI;
+  while (a < -M_PI) a += 2.0 * M_PI;
+  return a;
+}
+}  // namespace
 
 PurePursuitController::PurePursuitController()
 : controller_name_("PurePursuitController"),
@@ -33,250 +39,384 @@ PurePursuitController::~PurePursuitController()
 
 bool PurePursuitController::initialize(const core::ControllerConfig& config)
 {
-    config_ = config;
-    lookahead_distance_ = config.lookahead_distance;
-    goal_tolerance_ = config.xy_goal_tolerance;
-    // 用 max_linear_velocity (控制器自己的速度上限), 不要用 kinematics 里的
-    // 底盘极限: 覆盖模式给的是 coverage_max_speed=0.45, 而 kinematics 是
-    // 普通导航的 0.8 -> 以前覆盖实际按 0.8 跑, 行末必然冲过头.
-    max_linear_velocity_ = config.max_linear_velocity > 0.0
-        ? config.max_linear_velocity : config.kinematics.max_velocity_x;
-    max_angular_velocity_ = config.max_angular_velocity > 0.0
-        ? config.max_angular_velocity : config.kinematics.max_velocity_theta;
-    initialized_ = true;
+  config_ = config;
+  lookahead_distance_ = config.lookahead_distance > 0.0
+    ? config.lookahead_distance : 0.6;
+  goal_tolerance_ = config.xy_goal_tolerance;
+  max_linear_velocity_ = config.max_linear_velocity > 0.0
+    ? config.max_linear_velocity : config.kinematics.max_velocity_x;
+  max_angular_velocity_ = config.max_angular_velocity > 0.0
+    ? config.max_angular_velocity : config.kinematics.max_velocity_theta;
+  initialized_ = true;
+  LOG_INFO(logger_, "Pure Pursuit Controller initialized with lookahead=%.2f, tolerance=%.2f, vmax=%.2f",
+           lookahead_distance_, goal_tolerance_, max_linear_velocity_);
+  return true;
+}
 
-    LOG_INFO(logger_, "Pure Pursuit Controller initialized with lookahead=%.2f, tolerance=%.2f, vmax=%.2f",
-                lookahead_distance_, goal_tolerance_, max_linear_velocity_);
-    return true;
+void PurePursuitController::rebuildArcLength()
+{
+  const size_t n = path_.points.size();
+  s_.assign(n, 0.0);
+  for (size_t i = 1; i < n; ++i) {
+    s_[i] = s_[i - 1] + std::hypot(
+      path_.points[i].pose.x - path_.points[i - 1].pose.x,
+      path_.points[i].pose.y - path_.points[i - 1].pose.y);
+  }
 }
 
 void PurePursuitController::setPath(const core::Path& path)
 {
-    path_ = path;
+  path_ = path;
+  current_waypoint_idx_ = 0;
+  goal_reached_ = false;
+  progress_s_ = 0.0;
+  rebuildArcLength();
+  trajectory_ = core::TimedTrajectory();
+  LOG_INFO(logger_, "Path set with %zu waypoints", path_.size());
+}
+
+void PurePursuitController::setTrajectory(const core::TimedTrajectory& trajectory)
+{
+  if (!trajectory.valid || trajectory.points.size() != path_.points.size()) {
+    trajectory_ = core::TimedTrajectory();
+    return;
+  }
+  trajectory_ = trajectory;
+}
+
+void PurePursuitController::projectToPath(const core::Pose2D& pose)
+{
+  const size_t n = path_.points.size();
+  if (n == 0) return;
+  if (s_.size() != n) rebuildArcLength();
+  if (n == 1) {
+    progress_s_ = 0.0;
     current_waypoint_idx_ = 0;
-    goal_reached_ = false;
-    
-    LOG_INFO(logger_, "Path set with %zu waypoints", path_.size());
+    return;
+  }
+  // Search only around the current progress so parallel coverage rows or
+  // self-intersections cannot pull the projection to a far-away index.
+  const size_t center = std::min(current_waypoint_idx_, n - 1);
+  const size_t lo = (center > 2) ? center - 2 : 0;
+  const size_t hi = std::min(n - 2, center + 160);
+  double best_d2 = std::numeric_limits<double>::max();
+  size_t best_i = lo;
+  double best_t = 0.0;
+  for (size_t i = lo; i <= hi; ++i) {
+    const auto& a = path_.points[i].pose;
+    const auto& b = path_.points[i + 1].pose;
+    const double dx = b.x - a.x;
+    const double dy = b.y - a.y;
+    const double len2 = dx * dx + dy * dy;
+    double t = 0.0;
+    if (len2 > 1e-12) {
+      t = ((pose.x - a.x) * dx + (pose.y - a.y) * dy) / len2;
+      t = std::max(0.0, std::min(1.0, t));
+    }
+    const double px = a.x + t * dx;
+    const double py = a.y + t * dy;
+    const double d2 = (pose.x - px) * (pose.x - px) + (pose.y - py) * (pose.y - py);
+    if (d2 < best_d2 - 1e-12 ||
+        (std::fabs(d2 - best_d2) <= 1e-12 && i == best_i && t > best_t)) {
+      best_d2 = d2;
+      best_i = i;
+      best_t = t;
+    }
+  }
+  progress_s_ = s_[best_i] + best_t * (s_[best_i + 1] - s_[best_i]);
+  current_waypoint_idx_ = std::min(n - 1, best_i + (best_t > 0.5 ? 1u : 0u));
+}
+
+core::Pose2D PurePursuitController::pointAtArc(double s_query) const
+{
+  const size_t n = path_.points.size();
+  if (n == 0) return core::Pose2D();
+  if (n == 1) return path_.points[0].pose;
+  if (s_.size() != n) return path_.points.back().pose;
+  if (s_query <= 0.0) return path_.points.front().pose;
+  if (s_query >= s_.back()) {
+    core::Pose2D p = path_.points.back().pose;
+    return p;
+  }
+  auto it = std::lower_bound(s_.begin(), s_.end(), s_query);
+  size_t hi = static_cast<size_t>(it - s_.begin());
+  if (hi == 0) return path_.points.front().pose;
+  size_t lo = hi - 1;
+  const double seg = s_[hi] - s_[lo];
+  const double t = seg > 1e-12 ? (s_query - s_[lo]) / seg : 0.0;
+  const auto& a = path_.points[lo].pose;
+  const auto& b = path_.points[hi].pose;
+  core::Pose2D out;
+  out.x = a.x + t * (b.x - a.x);
+  out.y = a.y + t * (b.y - a.y);
+  // Heading: use interpolation of stored headings; this keeps reverse and
+  // explicit rotation segments meaningful, while tangent is used for paths
+  // whose stored theta is not aligned with travel direction.
+  const double da = normAngle(b.theta - a.theta);
+  out.theta = normAngle(a.theta + t * da);
+  return out;
+}
+
+double PurePursuitController::eventArcAfter(double s_proj) const
+{
+  const size_t n = path_.points.size();
+  if (n < 2 || s_.size() != n) return std::numeric_limits<double>::max();
+  double last_sign = 0.0;
+  for (size_t i = 0; i <= current_waypoint_idx_ && i < n; ++i) {
+    const double v = path_.points[i].velocity_x;
+    if (v > 1e-6) last_sign = 1.0;
+    else if (v < -1e-6) last_sign = -1.0;
+  }
+  for (size_t i = current_waypoint_idx_ + 1; i < n; ++i) {
+    if (s_[i] <= s_proj + 1e-4) continue;
+    const double v = path_.points[i].velocity_x;
+    const double step = std::hypot(
+      path_.points[i].pose.x - path_.points[i - 1].pose.x,
+      path_.points[i].pose.y - path_.points[i - 1].pose.y);
+    if (step < 1e-4) return s_[i];
+    if (v > 1e-6 && last_sign < 0.0) return s_[i];
+    if (v < -1e-6 && last_sign > 0.0) return s_[i];
+    if (v > 1e-6) last_sign = 1.0;
+    else if (v < -1e-6) last_sign = -1.0;
+  }
+  return std::numeric_limits<double>::max();
 }
 
 core::VelocityCommand PurePursuitController::computeVelocityCommand(
-    const core::Pose2D& current_pose,
-    const core::VelocityCommand& current_velocity)
+  const core::Pose2D& current_pose,
+  const core::VelocityCommand& current_velocity)
 {
-    if (!initialized_ || path_.empty()) {
-        return core::VelocityCommand(0, 0, 0);
+  (void)current_velocity;
+  if (!initialized_ || path_.empty()) {
+    diagnostics_ = "pp idle";
+    return core::VelocityCommand(0, 0, 0);
+  }
+  if (s_.size() != path_.points.size()) rebuildArcLength();
+  projectToPath(current_pose);
+
+  if (s_.size() == 2 && s_.back() < 1e-9) {
+    goal_reached_ = true;
+    return core::VelocityCommand(0, 0, 0);
+  }
+
+  const size_t lookahead_idx = findLookaheadPoint(current_pose);
+  (void)lookahead_idx;
+  if (isGoalReached(current_pose) && s_.back() - progress_s_ < goal_tolerance_) {
+    goal_reached_ = true;
+    diagnostics_ = "pp goal reached";
+    return core::VelocityCommand(0, 0, 0);
+  }
+
+  const double s_goal = s_.back();
+  const double s_proj = std::min(progress_s_, s_goal);
+  const double remaining_arc = std::max(0.0, s_goal - s_proj);
+  const double event_s = eventArcAfter(s_proj);
+  if (event_s > s_proj && event_s - s_proj < 0.02) {
+    diagnostics_ = "pp stop event";
+    return core::VelocityCommand(0, 0, 0);
+  }
+
+  // Local curvature over arc length (independent of point spacing).
+  const double window = std::max(0.20, lookahead_distance_);
+  const core::Pose2D h0 = pointAtArc(s_proj);
+  const core::Pose2D h1 = pointAtArc(std::min(s_goal, s_proj + window));
+  const double sample_arc = std::max(0.05, std::min(s_goal, s_proj + window) - s_proj);
+  const double local_kappa = std::fabs(normAngle(h1.theta - h0.theta)) / sample_arc;
+
+  double dynamic_lookahead = config_.max_lookahead_distance;
+  if (!(dynamic_lookahead > 0.0)) dynamic_lookahead = lookahead_distance_;
+  dynamic_lookahead = std::clamp(
+    dynamic_lookahead / (1.0 + 1.5 * local_kappa),
+    std::max(0.05, config_.min_lookahead_distance),
+    std::max(0.05, dynamic_lookahead));
+
+  double target_s = std::min(s_goal, s_proj + dynamic_lookahead);
+  // For a coarse two-point path, the endpoint encodes the requested arc;
+  // interpolating linearly inside that chord would overestimate curvature.
+  if (path_.points.size() == 2) target_s = s_goal;
+  if (event_s < target_s) target_s = std::max(s_proj, event_s);
+  const core::Pose2D target = pointAtArc(target_s);
+
+  double dx = target.x - current_pose.x;
+  double dy = target.y - current_pose.y;
+  const double c = std::cos(current_pose.theta);
+  const double sn = std::sin(current_pose.theta);
+  const double local_x = dx * c + dy * sn;
+  const double local_y = -dx * sn + dy * c;
+  const double L = std::hypot(local_x, local_y);
+  if (L < 1e-3) {
+    diagnostics_ = "pp zero lookahead";
+    return core::VelocityCommand(0, 0, 0);
+  }
+  const double curvature_pp = 2.0 * local_y / (L * L);
+  const double heading_err = std::atan2(local_y, local_x);
+
+  // Explicit rotation only for very large heading error.  The threshold is
+  // moved out of the normal tracking range and smoothly blended.
+  const double rotate_threshold = 1.2;
+  if (std::fabs(heading_err) > rotate_threshold) {
+    const double ramp = std::min(1.0, (std::fabs(heading_err) - rotate_threshold) / 0.25);
+    const double w_mag = std::min(max_angular_velocity_,
+      std::max(0.15, 2.0 * std::fabs(heading_err))) * std::max(0.15, ramp);
+    diagnostics_ = "pp rotate";
+    return core::VelocityCommand(0.0, 0.0,
+      (heading_err > 0.0 ? 1.0 : -1.0) * w_mag);
+  }
+
+  double speed = max_linear_velocity_;
+  double curvature = curvature_pp;
+  const bool has_traj = trajectory_.valid &&
+    trajectory_.points.size() == path_.points.size() && trajectory_.duration > 0.0;
+  if (has_traj) {
+    // Time-parameterised reference: preview one control step so a zero-speed
+    // first sample does not pin the robot at standstill.
+    const double preview = std::min(remaining_arc, std::max(0.03, 0.05));
+    const double s_eval = std::min(s_goal, s_proj + preview);
+    size_t hi = 0;
+    while (hi + 1 < trajectory_.points.size() &&
+           trajectory_.points[hi].s < s_eval) {
+      ++hi;
     }
-
-    // 检查是否到达目标
-    if (isGoalReached(current_pose)) {
-        goal_reached_ = true;
-        return core::VelocityCommand(0, 0, 0);
+    const size_t lo = hi > 0 ? hi - 1 : 0;
+    const double s0 = trajectory_.points[lo].s;
+    const double s1 = trajectory_.points[hi].s;
+    const double t = s1 > s0 + 1e-9 ? (s_eval - s0) / (s1 - s0) : 0.0;
+    const double v_ref = trajectory_.points[lo].v +
+      t * (trajectory_.points[hi].v - trajectory_.points[lo].v);
+    const double w_ref = trajectory_.points[lo].w +
+      t * (trajectory_.points[hi].w - trajectory_.points[lo].w);
+    speed = std::min(max_linear_velocity_, std::fabs(v_ref));
+    if (std::fabs(v_ref) > 1e-4) {
+      const double k_ref = w_ref / v_ref;
+      curvature = k_ref + 0.7 * (curvature_pp - k_ref);
     }
-
-    // 寻找前视点（使用返回索引的版本）
-    size_t lookahead_idx = findLookaheadPoint(current_pose);
-    const core::PathPoint& lookahead_point = path_.points[lookahead_idx];
-
-    // 使用 Pure Pursuit 算法计算速度命令
-    core::VelocityCommand cmd = purePursuitAlgorithm(current_pose, lookahead_point.pose);
-
-    // 根据距离目标调整速度
-    double distance_to_goal = current_pose.distanceTo(path_.points.back().pose);
-    if (config_.slow_down_distance > 1e-6 &&
-        distance_to_goal < config_.slow_down_distance) {
-        double slowdown_factor = distance_to_goal / config_.slow_down_distance;
-        slowdown_factor = std::max(slowdown_factor, 0.1);
-        cmd.linear_x *= slowdown_factor;
+    if (speed < 1e-4 && std::fabs(w_ref) < 1e-4) {
+      diagnostics_ = "pp trajectory stop";
+      return core::VelocityCommand(0, 0, 0);
     }
+  } else {
+    // Continuous curvature speed regulation (no |kappa| > 0.1 jump).
+    if (std::fabs(curvature) > 1e-6 && max_angular_velocity_ > 0.0) {
+      speed = std::min(speed, max_angular_velocity_ / std::fabs(curvature));
+    }
+    if (config_.slow_down_distance > 1e-6) {
+      const double factor = std::clamp(
+        remaining_arc / config_.slow_down_distance, 0.05, 1.0);
+      speed *= factor;
+    }
+  }
 
-    // 应用速度限制
-    cmd.linear_x = std::clamp(cmd.linear_x, -max_linear_velocity_, max_linear_velocity_);
-    cmd.angular_z = std::clamp(cmd.angular_z, -max_angular_velocity_, max_angular_velocity_);
+  // Continuous heading-error speed scaling: 1 at aligned, 0 at rotate_threshold.
+  const double cos_edge = std::cos(rotate_threshold);
+  const double heading_factor = std::clamp(
+    (std::cos(std::fabs(heading_err)) - cos_edge) / (1.0 - cos_edge), 0.0, 1.0);
+  speed *= heading_factor;
+  if (max_linear_velocity_ < 0.0) speed = std::max(speed, -max_linear_velocity_);
+  speed = std::clamp(speed, 0.0, std::max(0.0, max_linear_velocity_));
+  if (std::fabs(curvature) > 1e-6 && max_angular_velocity_ > 0.0) {
+    speed = std::min(speed, max_angular_velocity_ / std::fabs(curvature));
+  }
+  double w = curvature * speed;
+  w = std::clamp(w, -max_angular_velocity_, max_angular_velocity_);
 
-    return cmd;
+  char buf[192];
+  std::snprintf(buf, sizeof(buf), "pp s=%.2f/%.2f v=%.3f w=%.3f k=%.3f err=%.3f",
+                s_proj, s_goal, speed, w, curvature, heading_err);
+  diagnostics_ = buf;
+  return core::VelocityCommand(speed, 0.0, w);
 }
 
 bool PurePursuitController::isGoalReached(const core::Pose2D& current_pose) const
 {
-    if (path_.empty()) return false;
-
-    // 闭环/往返路径起点≈终点: 只看欧氏距离会在起步就判到达.
-    if (current_waypoint_idx_ + 3 < path_.points.size()) return false;
-    const auto& goal = path_.points.back();
-    double distance = current_pose.distanceTo(goal.pose);
-
-    return distance < goal_tolerance_;
+  if (path_.empty()) return false;
+  if (current_waypoint_idx_ + 3 < path_.points.size()) return false;
+  const auto& goal = path_.points.back();
+  const double distance = current_pose.distanceTo(goal.pose);
+  return distance < goal_tolerance_;
 }
 
 size_t PurePursuitController::getCurrentWaypointIndex() const
 {
-    return current_waypoint_idx_;
+  return current_waypoint_idx_;
 }
 
 double PurePursuitController::getProgress() const
 {
-    if (path_.empty()) return 1.0;
-    return static_cast<double>(current_waypoint_idx_) / static_cast<double>(path_.size());
+  if (path_.empty()) return 1.0;
+  if (!s_.empty() && s_.back() > 1e-9) {
+    return std::clamp(progress_s_ / s_.back(), 0.0, 1.0);
+  }
+  return static_cast<double>(current_waypoint_idx_) / static_cast<double>(path_.size());
 }
 
 void PurePursuitController::reset()
 {
-    path_.points.clear();
-    current_waypoint_idx_ = 0;
-    goal_reached_ = false;
+  path_.points.clear();
+  current_waypoint_idx_ = 0;
+  goal_reached_ = false;
+  progress_s_ = 0.0;
+  s_.clear();
+  trajectory_ = core::TimedTrajectory();
+  diagnostics_.clear();
 }
 
 void PurePursuitController::setVelocityLimit(double linear_x, double angular_z)
 {
-    max_linear_velocity_ = linear_x;
-    max_angular_velocity_ = angular_z;
+  max_linear_velocity_ = linear_x;
+  max_angular_velocity_ = angular_z;
 }
 
-std::string PurePursuitController::getName() const
-{
-    return controller_name_;
-}
-
-std::string PurePursuitController::getVersion() const
-{
-    return "1.0.0";
-}
+std::string PurePursuitController::getName() const { return controller_name_; }
+std::string PurePursuitController::getVersion() const { return "1.1.0"; }
 
 void PurePursuitController::setObstacles(const core::ObstacleArray& obstacles)
 {
-    // Pure Pursuit 不直接使用障碍物信息
-    // 可以用于可选的避障调整
-    (void)obstacles;
+  (void)obstacles;
 }
-
-// ========== 内部方法实现 ==========
 
 size_t PurePursuitController::findLookaheadPoint(const core::Pose2D& current_pose)
 {
-    if (path_.empty()) return 0;
-
-    // 先找最近路径点，计算局部路径曲率
-    size_t nearest_idx = 0;
-    double nearest_dist = std::numeric_limits<double>::max();
-    for (size_t i = 0; i < path_.size(); ++i) {
-        double d = current_pose.distanceTo(path_.points[i].pose);
-        if (d < nearest_dist) {
-            nearest_dist = d;
-            nearest_idx = i;
-        }
-    }
-    // 索引只前进不后退: 机器人偏离路径时 "最近点" 可能跳到身后, 允许回退
-    // 会让它在原地来回绕圈 (覆盖行段的轨迹就是一团乱线). 用历史进度当下限.
-    if (nearest_idx < current_waypoint_idx_) { nearest_idx = current_waypoint_idx_; }
-
-    // 评估前方路径段的曲率: 取最近点前 3 个点的转角
-    double path_curvature = 0.0;
-    if (nearest_idx + 3 < path_.size()) {
-        const auto& p0 = path_.points[nearest_idx].pose;
-        const auto& p1 = path_.points[nearest_idx + 1].pose;
-        const auto& p2 = path_.points[nearest_idx + 3].pose;
-        double dx1 = p1.x - p0.x, dy1 = p1.y - p0.y;
-        double dx2 = p2.x - p1.x, dy2 = p2.y - p1.y;
-        double angle_diff = std::abs(std::atan2(dy2, dx2) - std::atan2(dy1, dx1));
-        if (angle_diff > M_PI) angle_diff = 2 * M_PI - angle_diff;
-        path_curvature = angle_diff;  // rad/segment
-    }
-
-    // 动态前视: 曲率越大前视越短 (0.3~1.2m)
-    double base_lookahead = config_.max_lookahead_distance;
-    double curvature_factor = 1.0 / (1.0 + 4.0 * path_curvature);
-    double dynamic_lookahead = base_lookahead * curvature_factor;
-    dynamic_lookahead = std::clamp(dynamic_lookahead,
-        config_.min_lookahead_distance, config_.max_lookahead_distance);
-
-    // 从最近路径点开始搜索
-    size_t start_index = nearest_idx;
-
-    for (size_t i = start_index; i < path_.size(); ++i) {
-        double distance = current_pose.distanceTo(path_.points[i].pose);
-        if (distance >= dynamic_lookahead) {
-            current_waypoint_idx_ = std::max(current_waypoint_idx_, i);
-            return i;
-        }
-    }
-
-    // 如果没有找到，返回最后一个点（目标）
-    current_waypoint_idx_ = path_.size() - 1;
-    return path_.size() - 1;
+  (void)current_pose;
+  if (path_.empty()) return 0;
+  return current_waypoint_idx_;
 }
 
 double PurePursuitController::calculateLookaheadDistance(double current_speed) const
 {
-    // 基于速度动态调整前视距离
-    double dynamic_lookahead = config_.lookahead_gain * current_speed + 
-                               config_.min_lookahead_distance;
-    return std::clamp(dynamic_lookahead, 
-                      config_.min_lookahead_distance, 
-                      config_.max_lookahead_distance);
+  double dynamic_lookahead = config_.lookahead_gain * current_speed +
+    config_.min_lookahead_distance;
+  return std::clamp(dynamic_lookahead,
+                    std::max(0.05, config_.min_lookahead_distance),
+                    std::max(0.05, config_.max_lookahead_distance));
 }
 
 core::VelocityCommand PurePursuitController::purePursuitAlgorithm(
-    const core::Pose2D& current_pose,
-    const core::Pose2D& lookahead_point) const
+  const core::Pose2D& current_pose,
+  const core::Pose2D& lookahead_point) const
 {
-    double dx = lookahead_point.x - current_pose.x;
-    double dy = lookahead_point.y - current_pose.y;
-
-    // 转换到机器人坐标系
-    double local_x = dx * std::cos(current_pose.theta) + 
-                     dy * std::sin(current_pose.theta);
-    double local_y = -dx * std::sin(current_pose.theta) + 
-                     dy * std::cos(current_pose.theta);
-
-    // 计算到前视点的距离
-    double L = std::sqrt(local_x * local_x + local_y * local_y);
-    
-    if (L < 0.01) {
-        return core::VelocityCommand(0, 0, 0);
-    }
-
-    // 计算曲率
-    double curvature = 2.0 * local_y / (L * L);
-
-    // 根据曲率调整线速度 (系数 2.0, 原始 FAST-LIO2 用的 5.0 过于激进)
-    double linear_vel = max_linear_velocity_;
-    if (std::abs(curvature) > 0.1) {
-        linear_vel *= (1.0 / (1.0 + 2.0 * std::abs(curvature)));
-    }
-    // 按航向误差减速: 大误差时先原地转, 不要"边转边蹭".
-    // 以前这里有一句 `linear_vel = max(linear_vel, 0.10)` —— 航向差再大也
-    // 保持 0.1m/s 前进, 于是行末/转角处一直往前蹭并绕圈 (覆盖轨迹成一团).
-    const double heading_err = std::fabs(std::atan2(local_y, local_x));
-    if (heading_err > 0.9) {
-        linear_vel = 0.0;
-    } else {
-        linear_vel *= std::max(0.15, std::cos(heading_err));
-    }
-
-    // 计算角速度. 注意: w 不能直接用 linear_vel 乘 —— 上面"航向差大就
-    // 停车原地转"会把 linear_vel 置 0, 那样 w 也变 0, 机器人就永远转不动.
-    // 原地转时用 max_linear_velocity_ 的一个保守基值.
-    const double w_base = (linear_vel > 1e-3)
-        ? linear_vel : std::min(0.25, max_linear_velocity_);
-    double angular_vel = curvature * w_base;
-
-    // 限制角速度
-    angular_vel = std::clamp(angular_vel, -max_angular_velocity_, max_angular_velocity_);
-
-    // 原地转时给一个最小转向速度, 避免曲率很小时"想转但转不动"
-    if (linear_vel < 1e-3 && std::fabs(angular_vel) > 1e-3) {
-        const double sign = angular_vel > 0.0 ? 1.0 : -1.0;
-        angular_vel = sign * std::max(0.15, std::fabs(angular_vel));
-    }
-
-    return core::VelocityCommand(linear_vel, 0.0, angular_vel);
+  const double dx = lookahead_point.x - current_pose.x;
+  const double dy = lookahead_point.y - current_pose.y;
+  const double local_x = dx * std::cos(current_pose.theta) + dy * std::sin(current_pose.theta);
+  const double local_y = -dx * std::sin(current_pose.theta) + dy * std::cos(current_pose.theta);
+  const double L = std::hypot(local_x, local_y);
+  if (L < 0.01) return core::VelocityCommand(0, 0, 0);
+  const double curvature = 2.0 * local_y / (L * L);
+  double v = max_linear_velocity_;
+  if (std::fabs(curvature) > 1e-6 && max_angular_velocity_ > 0.0) {
+    v = std::min(v, max_angular_velocity_ / std::fabs(curvature));
+  }
+  const double heading_err = std::atan2(local_y, local_x);
+  const double cos_edge = std::cos(1.2);
+  const double hf = std::clamp((std::cos(std::fabs(heading_err)) - cos_edge) /
+                               (1.0 - cos_edge), 0.0, 1.0);
+  v *= hf;
+  return core::VelocityCommand(v, 0.0,
+                               std::clamp(curvature * v, -max_angular_velocity_, max_angular_velocity_));
 }
 
 double PurePursuitController::normalizeAngle(double angle) const
 {
-    while (angle > M_PI) angle -= 2.0 * M_PI;
-    while (angle < -M_PI) angle += 2.0 * M_PI;
-    return angle;
+  return normAngle(angle);
 }
 
 }  // namespace controllers

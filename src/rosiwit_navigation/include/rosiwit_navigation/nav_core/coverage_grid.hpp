@@ -35,6 +35,15 @@ enum class CoverageCell : int8_t
 struct CoverageConfig
 {
   double sweep_width = 0.5;       // 清扫宽度 (覆盖盘直径)
+  double tool_width = 0.0;
+  double tool_offset_x = 0.0;
+  double tool_offset_y = 0.0;
+  double overlap = 0.0;           // desired overlap between neighbouring swaths (m)
+  double recovery_width = 0.0;    // zero disables water tracking
+  double recovery_x = 0.0, recovery_y = 0.0;
+  bool skip_rows = false;         // compare adjacent and odd/even connections
+  bool quality_feedback = false;
+  bool resweep_dirt = false;
   double obstacle_dilation = 0.10;  // 动态障碍点膨胀半径
   // 车体中心相对区域边界的内缩量. 设成 sweep_width/2 时, 清扫边缘由
   // 工具宽度覆盖, 车体中心不必贴到边界, 避免控制超调跑出区域.
@@ -58,6 +67,17 @@ struct CoverageConfig
   // 0 = 关闭. 整屋覆盖时设为 2*robot_inset+0.1 (0.72m), 让门洞成为独立单元,
   // 房间之间按单元贪心排序, 不再一条长行线横跨两个房间.
   double doorway_width = 0.0;
+};
+
+// Actual feedback, never inferred from a request to start the brush.
+struct ToolFeedback
+{
+  bool valid = false, brushing = false, spraying = false, collecting = false;
+};
+
+struct CleaningStats
+{
+  size_t pending = 0, collected = 0, wet_alerts = 0, dirt_alerts = 0, retries = 0;
 };
 
 struct CoverageStats
@@ -95,6 +115,12 @@ public:
 
   // 用当前位姿推进覆盖: 把上一帧到这一帧的轨迹按 sweep_width 标成 covered.
   void updateCovered(const Pose2D & pose);
+  void updateTools(const Pose2D & pose, const ToolFeedback & feedback);
+  void breakSweep() { has_last_pose_ = false; }
+  // Independent observations are in map coordinates. Only dirt may reopen a cell, once.
+  bool observeDefect(const Pose2D & point, bool water);
+  CleaningStats cleaningStats() const;
+
   void resetPose(const Pose2D & pose);
 
   // 最近的可达未覆盖格 (BFS, 4 邻域). avoid_dynamic=true 时绕开动态障碍.
@@ -151,6 +177,10 @@ public:
   size_t dynamicCount() const;
 
 private:
+  enum Quality : uint8_t { Pending = 1, Collected = 2, Wet = 4, Dirt = 8, Retried = 16 };
+  std::vector<uint8_t> quality_;
+  ToolFeedback previous_tools_;
+  void stampTools(const Pose2D & pose, const ToolFeedback & feedback);
   int index(int mx, int my) const { return my * static_cast<int>(info_.width) + mx; }
   bool cellInBounds(int mx, int my) const;
   bool worldToCell(double x, double y, int & mx, int & my) const;
@@ -170,6 +200,12 @@ private:
   std::vector<uint8_t> inset_;
   /// 静态障碍的车体半径 halo: !=0 表示"车体中心不能到这里" (但清扫宽度可覆盖).
   std::vector<uint8_t> halo_;
+  // Static-layer masks are rebuilt from the latest map independently from
+  // historical coverage / blocked bookkeeping.
+  std::vector<uint8_t> obstacle_mask_;
+  std::vector<uint8_t> unknown_mask_;
+  std::vector<uint8_t> covered_history_;
+  std::vector<uint8_t> blocked_history_;
   std::vector<Pose2D> polygon_;
   bool ready_ = false;
   bool scan_vertical_ = false;  // true: 沿 y 扫; false: 沿 x 扫

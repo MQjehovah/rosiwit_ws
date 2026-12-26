@@ -83,6 +83,57 @@ TEST(VelocityShaper, RampDownToZeroIsSmooth)
   EXPECT_GT(v.linear_x, 0.0);
 }
 
+
+TEST(VelocityShaper, JerkJumpsUsePredictiveRampWithoutOvershoot)
+{
+  VelocityShaperConfig cfg;
+  cfg.max_v = 0.8;
+  cfg.max_w = 1.5;
+  cfg.max_acc_v = 0.8;
+  cfg.max_acc_w = 1.0;
+  cfg.max_jerk_v = 4.0;
+  cfg.max_jerk_w = 4.0;
+  VelocityShaper shaper;
+  shaper.configure(cfg);
+  std::vector<double> seq;
+  for (int i = 0; i < 6; ++i) {
+    seq.push_back(shaper.shape(VelocityCommand(0.12, 0.0, 0.0), 0.1).linear_x);
+  }
+  const std::vector<double> expected{0.04, 0.10, 0.12, 0.12, 0.12, 0.12};
+  for (size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_NEAR(seq[i], expected[i], 1e-9) << "step=" << i;
+  }
+  // Symmetric negative target.
+  VelocityShaper neg;
+  neg.configure(cfg);
+  const auto n1 = neg.shape(VelocityCommand(-0.12, 0.0, 0.0), 0.1).linear_x;
+  EXPECT_NEAR(n1, -0.04, 1e-9);
+}
+
+TEST(VelocityShaper, JerkReversalNeverOvershootsZeroAcceleration)
+{
+  VelocityShaperConfig cfg;
+  cfg.max_v = 1.0;
+  cfg.max_w = 1.0;
+  cfg.max_acc_v = 0.8;
+  cfg.max_jerk_v = 4.0;
+  VelocityShaper shaper;
+  shaper.configure(cfg);
+  for (int i = 0; i < 8; ++i) {
+    shaper.shape(VelocityCommand(0.5, 0.0, 0.0), 0.1);
+  }
+  double prev = shaper.last().linear_x;
+  // Sudden reverse target must brake within configured limits and never
+  // retain a lingering acceleration that later pushes past the target.
+  for (int i = 0; i < 40; ++i) {
+    const double v = shaper.shape(VelocityCommand(-0.2, 0.0, 0.0), 0.1).linear_x;
+    EXPECT_LE(v, 0.5 + 1e-9);
+    EXPECT_LE(std::fabs(v - prev), 0.08 + 1e-9);
+    prev = v;
+  }
+  EXPECT_NEAR(prev, -0.2, 0.02);
+}
+
 int main(int argc, char ** argv)
 {
   testing::InitGoogleTest(&argc, argv);

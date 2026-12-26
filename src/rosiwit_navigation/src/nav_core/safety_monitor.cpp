@@ -72,34 +72,58 @@ int countPointsInPolygon(
 /// 原地旋转的停车判定: **只**统计"当前朝向 + 角速度预测的旋转范围"扫过的扇形,
 /// 不是整圈. 整圈 (半径 = 车体外接圆 + 余量) 在 1.5m 走廊里永远有墙, 车根本
 /// 转不动 (实车 2026-11-04 12:53 起步原地转 20s 不动).
-/// 已经落在车体内的点仍算命中 (那是真的贴着).
-int countPointsInRotationSweep(
+/// Rotation stop: test the real footprint rotated over the braking sweep in
+/// the commanded direction.  The radius is only a coarse prefilter.
+void computeRotationSweepFlags(
   const std::vector<std::pair<double, double>> & points,
   double radius, double angular_sweep, double sign,
-  const std::vector<std::pair<double, double>> & footprint)
+  const std::vector<std::pair<double, double>> & footprint,
+  double heading_brake_decel, double reaction_time,
+  std::vector<uint8_t> & flags)
 {
-  if (radius <= 0.0) return 0;
+  flags.assign(points.size(), 0);
+  if (radius <= 0.0 || footprint.size() < 3) return;
+  double max_vertex_r = 0.0;
+  for (const auto & q : footprint) {
+    max_vertex_r = std::max(max_vertex_r, std::hypot(q.first, q.second));
+  }
   const double r2 = radius * radius;
   const double total = std::fabs(angular_sweep);
   const double s = (sign >= 0.0) ? 1.0 : -1.0;
-  int count = 0;
-  for (const auto & p : points) {
+  const int steps = std::max(1, std::min(720, static_cast<int>(
+    std::ceil(max_vertex_r * total / 0.01))));
+  const double a_step = total / static_cast<double>(steps);
+  for (size_t pi = 0; pi < points.size(); ++pi) {
+    const auto & p = points[pi];
+    if (!std::isfinite(p.first) || !std::isfinite(p.second)) continue;
     if (p.first * p.first + p.second * p.second > r2) continue;
-    if (pointInPolygon(p.first, p.second, footprint)) { ++count; continue; }
-    if (total < 1e-3) continue;   // 不转: 只看车体内
-    // 把旋转方向归一化到逆时针, 判断点是否落在 [0, Δθ] 扇区内.
-    double ang = std::atan2(p.second * s, p.first * s);
-    while (ang < 0.0) ang += 2.0 * M_PI;
-    if (ang <= total) ++count;
+    bool hit = false;
+    for (int k = 0; k <= steps && !hit; ++k) {
+      const double a = s * a_step * static_cast<double>(k);
+      const double c = std::cos(a);
+      const double sn = std::sin(a);
+      const double bx = p.first * c + p.second * sn;
+      const double by = -p.first * sn + p.second * c;
+      hit = pointInPolygon(bx, by, footprint);
+    }
+    flags[pi] = hit ? 1 : 0;
   }
+}
+
+int countPointsInRotationSweep(
+  const std::vector<std::pair<double, double>> & points,
+  double radius, double angular_sweep, double sign,
+  const std::vector<std::pair<double, double>> & footprint,
+  double heading_brake_decel, double reaction_time)
+{
+  std::vector<uint8_t> flags;
+  computeRotationSweepFlags(points, radius, angular_sweep, sign, footprint,
+                            heading_brake_decel, reaction_time, flags);
+  int count = 0;
+  for (auto f : flags) count += (f != 0) ? 1 : 0;
   return count;
 }
 
-/// 按车体几何 + 制动距离生成停车区 (base 系) —— 等价于 nav2_collision_monitor 的
-/// velocity_polygon (translation_forward / translation_backward / rotation)：
-/// 前/后方向: 车体该侧外沿 + v²/(2a) + v*reaction + stop_margin;
-/// 侧向: 半宽 + side_margin + 转向扫掠 (v*|w|*reaction), 上限 turn_margin。
-/// extra_time: SLOWDOWN 区用它把"看得更远"的那一段加进去 (同一个多边形, 更长的车头)。
 void buildDynamicStopPolygon(
   const VelocityCommand & cmd,
   const std::vector<std::pair<double, double>> & footprint,
@@ -196,16 +220,17 @@ double approachScale(  const std::vector<std::pair<double, double>> & points,
 /// 余量必须**各向异性**: 前/后用 long_margin (制动余量), 侧向用 lat_margin。
 /// 以前只有一个 margin = max(stop_margin, side_margin) 沿径向均匀外扩, 于是
 /// 5cm 的"刹车余量"被同时加到了车身两侧: 0.33+0.05=0.38 > 0.75/2=0.375,
-/// 0.75m 门洞在**任何**跟踪精度下都不可能通过 (实测门洞场景必停在门前 0.6m)。
-int countSweptHits(const std::vector<std::pair<double, double>> & pts,
+void computeSweptHits(const std::vector<std::pair<double, double>> & pts,
                    const std::vector<std::pair<double, double>> & footprint,
                    double v, double w, double brake_decel, double heading_brake_decel,
                    double reaction_time, int samples, double max_time,
-                   double long_margin, double lat_margin, double extra_time)
+                   double long_margin, double lat_margin, double extra_time,
+                   std::vector<uint8_t> & flags)
 {
   // extra_time: SLOWDOWN 区用它把"看得更远"的那一段加上去 (同样的 footprint, 更长的扫掠)
 
-  if (footprint.size() < 3) { return 0; }
+  flags.assign(pts.size(), 0);
+  if (footprint.size() < 3) { return; }
   // 先把 footprint 按静态余量外扩 (前/后 = long_margin, 左右 = lat_margin):
   // 这样"静态安全区(外扩)"与"动态安全区(扫掠)"是叠加的, 而不是二选一。
   // 用包围盒中心的各向异性缩放, 保持车体形状的相对比例 (梯形前脸不会被拉平)。
@@ -262,21 +287,42 @@ int countSweptHits(const std::vector<std::pair<double, double>> & pts,
     poses.push_back(std::move(poly));
   }
 
-  int hits = 0;
-  for (const auto & pt : pts) {
+  for (size_t pi = 0; pi < pts.size(); ++pi) {
+    const auto & pt = pts[pi];
+    if (!std::isfinite(pt.first) || !std::isfinite(pt.second)) continue;
     for (const auto & poly : poses) {
-      if (pointInPolygon(pt.first, pt.second, poly)) { ++hits; break; }
+      if (pointInPolygon(pt.first, pt.second, poly)) { flags[pi] = 1; break; }
     }
   }
+}
+
+int countSweptHits(const std::vector<std::pair<double, double>> & pts,
+                   const std::vector<std::pair<double, double>> & footprint,
+                   double v, double w, double brake_decel, double heading_brake_decel,
+                   double reaction_time, int samples, double max_time,
+                   double long_margin, double lat_margin, double extra_time)
+{
+  std::vector<uint8_t> flags;
+  computeSweptHits(pts, footprint, v, w, brake_decel, heading_brake_decel,
+                   reaction_time, samples, max_time, long_margin, lat_margin,
+                   extra_time, flags);
+  int hits = 0;
+  for (auto f : flags) hits += (f != 0) ? 1 : 0;
   return hits;
 }
 
-SafetyResult SafetyMonitor::filter(
+SafetyResult SafetyMonitor::filterWithObservation(
   const VelocityCommand & cmd,
-  const std::vector<std::pair<double, double>> & points) const
+  const std::vector<std::pair<double, double>> & points,
+  uint64_t observation_id) const
 {
   SafetyResult result;
   result.command = cmd;
+  ++last_scan_seq_;
+  const bool new_observation =
+    !has_observation_id_ || observation_id != last_observation_id_;
+  last_observation_id_ = observation_id;
+  has_observation_id_ = true;
 
   if (!config_.enabled) {
     result.state = "DISABLED";
@@ -305,37 +351,35 @@ SafetyResult SafetyMonitor::filter(
   const bool sweep = config_.swept_geometry && config_.heading_aware &&
     config_.dynamic_geometry && config_.footprint.size() >= 3 &&
     (std::fabs(cmd.linear_x) > 1e-3 || std::fabs(cmd.angular_z) > 1e-3);
+  std::vector<uint8_t> swept_flags;
+  std::vector<uint8_t> swept_slow_flags;
   int swept_hits = -1;
   int swept_slow_hits = -1;
   if (sweep) {
     const double long_margin = std::max(0.0, config_.stop_margin);
     const double lat_margin = std::max(0.0, config_.side_margin);
-    swept_hits = countSweptHits(pts, config_.footprint, cmd.linear_x, cmd.angular_z,
-                                config_.brake_decel, config_.heading_brake_decel,
-                                config_.reaction_time, config_.sweep_samples,
-                                config_.sweep_max_time, long_margin, lat_margin, 0.0);
+    computeSweptHits(pts, config_.footprint, cmd.linear_x, cmd.angular_z,
+                     config_.brake_decel, config_.heading_brake_decel,
+                     config_.reaction_time, config_.sweep_samples,
+                     config_.sweep_max_time, long_margin, lat_margin, 0.0,
+                     swept_flags);
     const double slow_extra = std::max(0.0, config_.slowdown_lookahead);
-    swept_slow_hits = countSweptHits(pts, config_.footprint, cmd.linear_x, cmd.angular_z,
-                                     config_.brake_decel, config_.heading_brake_decel,
-                                     config_.reaction_time, config_.sweep_samples,
-                                     config_.sweep_max_time + slow_extra, long_margin,
-                                     lat_margin, slow_extra);
+    computeSweptHits(pts, config_.footprint, cmd.linear_x, cmd.angular_z,
+                     config_.brake_decel, config_.heading_brake_decel,
+                     config_.reaction_time, config_.sweep_samples,
+                     config_.sweep_max_time + slow_extra, long_margin,
+                     lat_margin, slow_extra, swept_slow_flags);
+    swept_hits = 0;
+    swept_slow_hits = 0;
+    for (size_t i = 0; i < pts.size(); ++i) {
+      if (i < swept_flags.size() && swept_flags[i]) ++swept_hits;
+      if (i < swept_slow_flags.size() && swept_slow_flags[i]) ++swept_slow_hits;
+    }
   }
 
-  // nav2 VelocityPolygon 的语义: rotation 区只在"真的在转"时生效
-  // (|v| 小 **且** |w| 明显).
-  // ⚠ 2026-10-28: 以前**区选择**只看 |v|<0.05, 而半径分支才看 |w|, 于是
-  // "命令为 0(停车/等待/规划中)"时也按旋转区判定 —— 侧后方的墙会命中
-  // 旋转矩形并锁存 STOP, 2 s 后误判 blocked 触发 recovery, 最终 FAILED_SAFETY_STOP。
-  // 现在两处用同一个 predicate。
-  // v<0.05/w>0.05 会把"低速前进 + 小角度修正"误判成原地旋转, 套用侧向 ±0.55
-  // 的旋转停区: 走廊侧墙 0.55m 时每拍 STOP, 车被钉死 (实车 2026-11-03 21:56:
-  // cmd v=0.01 w=-0.07, 右侧墙 0.55m, 连续 STOP -> 反复 recovery/重规划).
-  // 只有"几乎不动且明显在转"才用旋转区; 慢速旋转由静态侧向余量逐拍覆盖.
   const bool rotating = std::fabs(cmd.linear_x) < 0.02 &&
                         std::fabs(cmd.angular_z) > 0.15;
 
-  // 2) 按运动状态选 STOP 区: 原地旋转 -> 旋转区; 后退 -> 后退区; 否则前进区.
   const std::vector<std::pair<double, double>> * stop_poly = &config_.stop_polygon;
   if (rotating && !config_.stop_polygon_rotation.empty()) {
     stop_poly = &config_.stop_polygon_rotation;
@@ -345,55 +389,75 @@ SafetyResult SafetyMonitor::filter(
   std::vector<std::pair<double, double>> dynamic_stop;
   std::vector<std::pair<double, double>> dynamic_slow;
   if (config_.dynamic_geometry && !rotating && config_.footprint.size() >= 3) {
-    // STOP 区只用很小的侧向余量: STOP 应该回答"沿行进方向会不会撞上", 侧向
-    // 平行墙交给 SLOWDOWN 区和激光限速. 侧向 0.12m 会把"离墙 0.43m、前角
-    // 离墙 0.18m"的墙角判成 STOP, 而且倒车也照样被钉死 (实车 2026-11-04
-    // 13:19:45 在 (-5.91,-3.83) 卡 40s, 只能靠 recovery).
     const double stop_side = std::min(std::max(0.0, config_.side_margin), 0.03);
     buildDynamicStopPolygon(cmd, config_.footprint, config_.brake_decel,
                             config_.reaction_time, config_.stop_margin,
-                            stop_side, config_.turn_margin,
-                            dynamic_stop);
+                            stop_side, config_.turn_margin, dynamic_stop);
     if (!dynamic_stop.empty()) stop_poly = &dynamic_stop;
-    // nav2 的 slowdown 区就是"同一个多边形的更大版本": 车头多算
-    // v*slowdown_lookahead 的行程, 侧向不变 (侧向不能靠时间放大, 否则窄口又算窄)
     buildDynamicStopPolygon(cmd, config_.footprint, config_.brake_decel,
                             config_.reaction_time, config_.stop_margin,
                             config_.side_margin, config_.turn_margin,
                             dynamic_slow, std::max(0.0, config_.slowdown_lookahead));
   }
-  // 诊断: 记录**实际生效**的 STOP 区 (动态几何下线 322 会把它换成动态多边形).
   last_stop_poly_ = *stop_poly;
   last_stop_dynamic_ = (stop_poly == &dynamic_stop);
   last_point_count_ = static_cast<int>(pts.size());
+  last_geometry_kind_ = last_stop_dynamic_ ? "dynamic_polygon" : "polygon";
 
   int stop_count = 0;
-  double stop_radius = config_.stop_radius;
-  if (rotating && config_.stop_radius_rotation > 0.0) {
-    stop_radius = config_.stop_radius_rotation;   // 原地转: 用扫掠圆
-  }
-  if (rotating || stop_radius <= 0.0) {
-    stop_count = countPointsInPolygon(pts, *stop_poly);
-  }
-  if (rotating && stop_radius > 0.0) {
-    // 只扫"角速度预测会转到的角度范围", 不是整圈: 窄走廊才有掉头空间.
-    const double angular_decel = 1.0;   // rad/s^2
-    const double sweep = std::fabs(cmd.angular_z) *
-      (std::max(0.0, config_.reaction_time) +
-       0.5 * std::fabs(cmd.angular_z) / angular_decel);
-    stop_count = countPointsInRotationSweep(
-      pts, stop_radius, sweep, cmd.angular_z >= 0.0 ? 1.0 : -1.0, config_.footprint);
-  }
-  if (swept_hits >= 0) {
-    stop_count = swept_hits;   // 可选: 更严格的扫掠区
+  if (!config_.stop_enabled) {
+    last_geometry_kind_ = "disabled";
+  } else {
+    double stop_radius = config_.stop_radius;
+    if (rotating && config_.stop_radius_rotation > 0.0) {
+      stop_radius = config_.stop_radius_rotation;
+    }
+    std::vector<uint8_t> base_flags(pts.size(), 0);
+    if (rotating && stop_radius > 0.0) {
+      const double aw = std::max(0.05, config_.heading_brake_decel > 0.0
+        ? config_.heading_brake_decel : config_.brake_decel);
+      const double sweep_angle = std::fabs(cmd.angular_z) *
+        (std::max(0.0, config_.reaction_time) +
+         0.5 * std::fabs(cmd.angular_z) / aw);
+      computeRotationSweepFlags(
+        pts, stop_radius, sweep_angle,
+        cmd.angular_z >= 0.0 ? 1.0 : -1.0, config_.footprint,
+        aw, config_.reaction_time, base_flags);
+      last_geometry_kind_ = "rotation_sweep";
+    } else if (stop_radius > 0.0) {
+      const double r2 = stop_radius * stop_radius;
+      for (size_t i = 0; i < pts.size(); ++i) {
+        const auto & p = pts[i];
+        if (std::isfinite(p.first) && std::isfinite(p.second) &&
+            p.first * p.first + p.second * p.second <= r2) {
+          base_flags[i] = 1;
+        }
+      }
+      last_geometry_kind_ = "circle";
+    } else {
+      for (size_t i = 0; i < pts.size(); ++i) {
+        const auto & p = pts[i];
+        if (std::isfinite(p.first) && std::isfinite(p.second) &&
+            pointInPolygon(p.first, p.second, *stop_poly)) {
+          base_flags[i] = 1;
+        }
+      }
+    }
+    if (sweep && swept_hits >= 0) {
+      for (size_t i = 0; i < pts.size(); ++i) {
+        if (i < swept_flags.size() && swept_flags[i]) base_flags[i] = 1;
+      }
+      last_geometry_kind_ += "+swept_union";
+    }
+    for (auto f : base_flags) stop_count += (f != 0) ? 1 : 0;
   }
   last_stop_count_ = stop_count;
 
   // 3) 滞回: 连续 trigger 帧才进入, 连续 release 帧才释放.
   const bool stop_hit = stop_count > config_.stop_max_points;
-  const bool stop_now = updateHysteresis(
+  const bool stop_now = new_observation ? updateHysteresis(
     stop_active_, stop_trigger_, stop_release_, stop_hit,
-    config_.stop_trigger_frames, config_.stop_release_frames);
+    config_.stop_trigger_frames, config_.stop_release_frames) : stop_active_;
   if (stop_now) {
     last_scale_ = 0.0;
     result.command = VelocityCommand{};
@@ -402,38 +466,46 @@ SafetyResult SafetyMonitor::filter(
     return result;
   }
 
-  // 4) SLOWDOWN 同样带滞回.
-  // 动态几何模式下不再用二值 slowdown_ratio (1.0<->0.5 硬切), 改由 approachScale
-  // 按 TTC 连续降速 + 下面的变化率限制; STOP 仍然立即生效.
-  bool slow_hit;
-  if (swept_slow_hits >= 0) {
-    slow_hit = swept_slow_hits > config_.slowdown_max_points;
-  } else if (!dynamic_slow.empty()) {
-    slow_hit = countPointsInPolygon(pts, dynamic_slow) > config_.slowdown_max_points;
-  } else {
-    slow_hit = countPointsInPolygon(pts, config_.slowdown_polygon) > config_.slowdown_max_points;
-  }
-  const bool slow_now = updateHysteresis(
-    slowdown_active_, slow_trigger_, slow_release_, slow_hit,
-    config_.slowdown_trigger_frames, config_.slowdown_release_frames);
-
+  // 4) Slowness limits never cancel a hard STOP.
   double scale = 1.0;
   std::string state = "PASS";
-  if (slow_now) {
-    scale = std::min(scale, config_.slowdown_ratio);
+  double slow_scale = 1.0;
+  if (config_.slowdown_enabled) {
+    bool slow_hit;
+    if (swept_slow_hits >= 0) {
+      slow_hit = swept_slow_hits > config_.slowdown_max_points;
+    } else if (!dynamic_slow.empty()) {
+      slow_hit = countPointsInPolygon(pts, dynamic_slow) > config_.slowdown_max_points;
+    } else {
+      slow_hit = countPointsInPolygon(pts, config_.slowdown_polygon) > config_.slowdown_max_points;
+    }
+    const bool slow_now = new_observation ? updateHysteresis(
+      slowdown_active_, slow_trigger_, slow_release_, slow_hit,
+      config_.slowdown_trigger_frames, config_.slowdown_release_frames) : slowdown_active_;
+
+    if (slow_now) {
+      slow_scale = std::min(slow_scale, config_.slowdown_ratio);
+      if (slow_scale > 0.0 && slow_scale < 1.0 && config_.slowdown_min_speed > 0.0) {
+        const double v_abs = std::fabs(cmd.linear_x);
+        if (v_abs > 1e-3) {
+          slow_scale = std::max(slow_scale,
+            std::min(1.0, config_.slowdown_min_speed / v_abs));
+        }
+      }
+    }
+  }
+  if (slow_scale < 1.0) {
+    scale = slow_scale;
     state = "SLOWDOWN";
   }
-
   if (config_.approach_enabled) {
-    const double approach = approachScale(
-      pts, cmd.linear_x, cmd.lateral_y, cmd.angular_z, config_.footprint,
-      config_.time_before_collision, config_.simulation_time_step);
+    const double approach = approachScale(pts, cmd.linear_x, cmd.lateral_y, cmd.angular_z,
+      config_.footprint, config_.time_before_collision, config_.simulation_time_step);
     if (approach < scale) {
       scale = approach;
       state = "APPROACH";
     }
   }
-
   if (scale <= 0.0) {
     last_scale_ = 0.0;
     result.command = VelocityCommand{};
@@ -441,9 +513,6 @@ SafetyResult SafetyMonitor::filter(
     result.state = "STOP";
     return result;
   }
-
-  // 减速比例变化率限制: 允许立即**降速**(安全优先), 只限制**回升**速度,
-  // 避免障碍消失后一帧从 0.5 跳回 1.0 造成"窜一下"。STOP 不受此限制。
   if (config_.scale_slew_rate > 0.0) {
     const double dt = std::max(1e-3, config_.scale_dt);
     const double max_delta = config_.scale_slew_rate * dt;
@@ -454,12 +523,6 @@ SafetyResult SafetyMonitor::filter(
   last_scale_ = scale;
 
   // 减速档不要把线速度压死: 控制器靠 v*e_y 做横向修正, v 太小只剩漂移
-  if (scale > 0.0 && scale < 1.0 && config_.slowdown_min_speed > 0.0) {
-    const double v_abs = std::fabs(cmd.linear_x);
-    if (v_abs > 1e-3) {
-      scale = std::max(scale, std::min(1.0, config_.slowdown_min_speed / v_abs));
-    }
-  }
   result.command.linear_x = cmd.linear_x * scale;
   result.command.lateral_y = cmd.lateral_y * scale;
   result.command.angular_z = cmd.angular_z * scale;

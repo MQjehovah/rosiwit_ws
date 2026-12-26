@@ -19,7 +19,7 @@ namespace
 {
 
 constexpr double kPi = 3.14159265358979323846;
-constexpr int kNX = 5;
+constexpr int kNX = 7;
 constexpr int kNU = 2;
 using Vec5 = Eigen::Matrix<double, kNX, 1>;
 using Vec2 = Eigen::Matrix<double, kNU, 1>;
@@ -119,6 +119,8 @@ void dynamics(const Vec5 & x, const Vec2 & u, double dt, double vmax, double wma
   (*xn)[2] = th;
   (*xn)[3] = v;
   (*xn)[4] = w;
+  (*xn)[5] = u[0];
+  (*xn)[6] = u[1];
 }
 
 void jacobians(const Vec5 & x, double dt, Mat5 * A, Mat25 * B)
@@ -132,6 +134,8 @@ void jacobians(const Vec5 & x, double dt, Mat5 * A, Mat25 * B)
   B->setZero();
   (*B)(3, 0) = dt;
   (*B)(4, 1) = dt;
+  (*A)(5,5) = (*A)(6,6) = 0;
+  (*B)(5,0) = (*B)(6,1) = 1;
 }
 
 /// Analytic gradient / Gauss-Newton Hessian of one stage cost.
@@ -190,6 +194,35 @@ double stageCost(
 
     d->luu(0, 0) = 2.0 * (p.weight_accel + p.weight_jerk);
     d->luu(1, 1) = 2.0 * p.weight_alpha;
+  }
+
+  if (p.tool_weight > 0 || p.lag_weight > 0) {
+    // Lateral error of the tool in the reference frame. The axial offset
+    // turns yaw error into cross-track motion even when the axle is on path.
+    const double ce = std::cos(e_theta), se = std::sin(e_theta);
+    const double tool = e_lat + p.tool_x*se + p.tool_y*(ce-1);
+    const double lag = c*dx + s*dy;
+    cost += p.tool_weight*tool*tool + p.lag_weight*lag*lag;
+    if (d) {
+      Vec5 jt = Vec5::Zero(), jl = Vec5::Zero();
+      jt[0] = -s; jt[1] = c; jt[2] = p.tool_x*ce - p.tool_y*se;
+      jl[0] = c; jl[1] = s;
+      d->lx += 2*(p.tool_weight*tool*jt + p.lag_weight*lag*jl);
+      d->lxx += 2*(p.tool_weight*jt*jt.transpose() + p.lag_weight*jl*jl.transpose());
+    }
+  }
+  // The two wheel jerk squares sum to 2*(j_v^2 + half_track^2*j_w^2).
+  for (int i = 0; i < 2 && p.wheel_jerk_weight > 0; ++i) {
+    const double weight = p.wheel_jerk_weight * (i == 0 ? 1. : p.half_track*p.half_track);
+    const double delta = u[i] - x[5+i];
+    cost += weight*delta*delta;
+    if (d) {
+      d->lu[i] += 2*weight*delta;
+      d->lx[5+i] -= 2*weight*delta;
+      d->luu(i,i) += 2*weight;
+      d->lxx(5+i,5+i) += 2*weight;
+      d->lxu(i,5+i) -= 2*weight;
+    }
   }
 
   // Soft obstacle barrier: w * max(0, d_safe - d_surface)^2.
@@ -262,6 +295,14 @@ bool NmpcController::initialize(const core::ControllerConfig & config)
   max_ax_ = config.max_accel_x > 0.0 ? config.max_accel_x : 0.5;
   max_aw_ = config.max_accel_theta > 0.0 ? config.max_accel_theta : 1.0;
   dt_ = config.control_dt > 1e-4 ? config.control_dt : 0.1;
+  if (!std::isfinite(config.tool_x) || !std::isfinite(config.tool_y) ||
+      (config.nmpc_wheel_jerk_weight > 0 && !(config.drive_track > 0))) return false;
+  params_.tool_x = config.tool_x;
+  params_.tool_y = config.tool_y;
+  params_.tool_weight = std::max(0., config.nmpc_tool_weight);
+  params_.half_track = config.drive_track * 0.5;
+  params_.wheel_jerk_weight = 2*std::max(0., config.nmpc_wheel_jerk_weight)/(dt_*dt_);
+  params_.lag_weight = config.nmpc_contouring ? params_.weight_path : 0;
   goal_tol_ = params_.goal_tolerance > 0.0 ? params_.goal_tolerance :
     (config.xy_goal_tolerance > 0.0 ? config.xy_goal_tolerance : 0.10);
 
@@ -305,6 +346,7 @@ void NmpcController::setPath(const core::Path & path)
   const bool old_has_progress = has_last_progress_;
   const std::vector<Control> old_u = u_seq_;
 
+  traj_ = {};
   path_ = in;
   rebuild();
 
@@ -440,7 +482,7 @@ void NmpcController::rebuildRefVelocity()
       size_t k = 0;
       for (size_t j = 0; j < n; ++j) {
         const double ts = s_[j] * scale;
-        while (k + 1 < tp.size() && tp[k].s < ts) { ++k; }
+        while (k + 1 < tp.size() && tp[k + 1].s < ts) { ++k; }
         if (k + 1 < tp.size()) {
           const double ds = tp[k + 1].s - tp[k].s;
           const double a = ds > 1e-9 ?
@@ -528,12 +570,12 @@ void NmpcController::updateProgress(const core::Pose2D & pose)
   if (!has_last_progress_) {
     // First cycle on a fresh path: allow a mid-path start, but do not scan the
     // whole path (a returning coverage endpoint can be spatially close).
-    idx_ = nearestPathIndex(pose, 0, pathWindowEnd(0, 1.5));
+    idx_ = nearestPathIndex(pose, 0, pathWindowEnd(0, cfg_.nmpc_contouring ? 0.35 : 1.5));
   } else {
     const double moved = pose.distanceTo(last_progress_pose_);
     const double window = std::clamp(moved * 2.5 + 0.08, 0.12, 0.60);
     const size_t begin = idx_ > 2 ? idx_ - 2 : 0;
-    const size_t end = pathWindowEnd(begin, window);
+    const size_t end = pathWindowEnd(idx_, window);
     idx_ = std::max(idx_, nearestPathIndex(pose, begin, end));
   }
   idx_ = std::min(idx_, n - 1);
@@ -712,12 +754,13 @@ bool NmpcController::solve(
 
   std::vector<NmpcReference> refs(static_cast<size_t>(N + 1));
   for (int k = 0; k <= N; ++k) {
-    const double s = s_cur_ + std::max(0.15, vmag * dt * static_cast<double>(k));
+    const double ds = std::max(vmag*dt, std::min(0.05, 0.5*amax*dt*dt));
+    const double s = s_cur_ + rate_*ds*static_cast<double>(k+1);
     NmpcReference & ref = refs[static_cast<size_t>(k)];
     refAt(s, &ref);
     const double sign = ref.v < 0.0 ? -1.0 : 1.0;
     const double mag = std::min(std::fabs(ref.v), ref.v_limit);
-    ref.v = sign * std::min(mag, stop_cap);
+    ref.v = sign * rate_ * std::min(mag, stop_cap);
   }
 
   // ---- warm start / feed-forward seed -----------------------------------
@@ -745,7 +788,7 @@ bool NmpcController::solve(
 
   // ---- iLQR -------------------------------------------------------------
   std::vector<Vec5> xs(static_cast<size_t>(N + 1));
-  const Vec5 x_start = (Vec5() << px, py, normAngle(theta), v0, w0).finished();
+  const Vec5 x_start = (Vec5() << px, py, normAngle(theta), v0, w0, last_a_, last_alpha_).finished();
   double cost = std::numeric_limits<double>::infinity();
   bool have_solution = false;
   std::vector<Control> best_us;
@@ -837,7 +880,7 @@ bool NmpcController::solve(
 
       Vx = Qx + Qux.transpose() * kff[static_cast<size_t>(k)];
       Vxx = Qxx + Qux.transpose() * Kff[static_cast<size_t>(k)];
-      Vxx = 0.5 * (Vxx + Vxx.transpose());
+      Vxx = (0.5 * (Vxx + Vxx.transpose())).eval();
       if (!Vx.allFinite() || !Vxx.allFinite()) {
         bwd_ok = false;
         break;
@@ -917,6 +960,7 @@ core::VelocityCommand NmpcController::computeVelocityCommand(
 {
   const auto t0 = std::chrono::steady_clock::now();
   last_solve_ms_ = 0.0;
+  hard_stop_ = true;
 
   if (!initialized_ || path_.points.size() < 2) { return {0.0, 0.0, 0.0}; }
   if (!std::isfinite(current_pose.x) || !std::isfinite(current_pose.y) ||
@@ -937,47 +981,56 @@ core::VelocityCommand NmpcController::computeVelocityCommand(
     return {0.0, 0.0, 0.0};
   }
 
-  // Measured velocity.  Odom/twist can lag or read 0; fall back to the last
-  // command so the acceleration state is not permanently pinned at zero.
-  double v_meas = current_velocity.linear_x;
-  double w_meas = current_velocity.angular_z;
-  if (!std::isfinite(v_meas)) { v_meas = last_output_v_; }
-  if (!std::isfinite(w_meas)) { w_meas = last_output_w_; }
-  double v0 = v_meas;
-  double w0 = w_meas;
-  if (std::fabs(v_meas) < 0.01 && std::fabs(last_output_v_) > 0.05) {
-    v0 = last_output_v_;
-  }
-  if (std::fabs(w_meas) < 0.01 && std::fabs(last_output_w_) > 0.05) {
-    w0 = last_output_w_;
+  // A measured stall must not be replaced by an old positive command.
+  const double v0 = current_velocity.linear_x, w0 = current_velocity.angular_z;
+  if (!std::isfinite(v0) || !std::isfinite(w0) ||
+      obstacleAhead(current_pose) || costmapAhead(current_pose)) {
+    warm_start_ = false;
+    return {};
+
   }
 
-  // Last-resort safety gates (independent of the optimizer).
-  if (obstacleAhead(current_pose) || costmapAhead(current_pose)) {
-    const double vstop = std::copysign(
-      std::max(0.0, std::fabs(v0) - max_ax_ * dt_), v0);
-    last_output_v_ = vstop;
-    last_output_w_ = 0.0;
-    last_a_ = 0.0;
-    last_alpha_ = 0.0;
-    last_solve_ms_ = std::chrono::duration<double, std::milli>(
-      std::chrono::steady_clock::now() - t0).count();
-    return {vstop, 0.0, 0.0};
+  // Finite-set contouring MPC. Each progress candidate starts from the same
+  // warm start; only the best feasible prediction survives. Real progress
+  // always comes from updateProgress(), never from a virtual trajectory.
+  double a0 = 0, alpha0 = 0;
+  const auto seed = u_seq_;
+  const bool seeded = warm_start_;
+  double best = std::numeric_limits<double>::infinity(), best_rate = 1;
+  std::vector<Control> winner;
+  const double delta = std::min(0.1, dt_*0.5);
+  const double rates[] = {selected_rate_, std::min(1., selected_rate_+delta),
+                          std::max(.5, selected_rate_-delta)};
+  for (int i=0; i<(cfg_.nmpc_contouring ? 3 : 1); ++i) {
+    const double rate = cfg_.nmpc_contouring ? rates[i] : 1.;
+    if (i && rate == rates[0]) continue;
+    rate_ = rate;
+    warm_start_ = seeded;
+    u_seq_ = seed;
+    double a, alpha;
+    if (!solve(current_pose.x, current_pose.y, current_pose.theta, v0, w0, &a, &alpha))
+      continue;
+    const double score = last_cost_ + params_.horizon * (
+        0.25*params_.weight_velocity*(1-rate)*(1-rate) +
+        0.05*(rate-selected_rate_)*(rate-selected_rate_));
+    if (score < best) {
+      best = score;
+      winner = u_seq_;
+      best_rate = rate;
+      a0 = a;
+      alpha0 = alpha;
+    }
   }
-
-  double a0 = 0.0;
-  double alpha0 = 0.0;
-  const bool ok = solve(
-    current_pose.x, current_pose.y, current_pose.theta, v0, w0, &a0, &alpha0);
-
-  if (!ok) {
-    // Keep the previous (finite) command; never emit NaN.
-    const double vfall = std::isfinite(last_output_v_) ? last_output_v_ : 0.0;
-    const double wfall = std::isfinite(last_output_w_) ? last_output_w_ : 0.0;
-    last_solve_ms_ = std::chrono::duration<double, std::milli>(
-      std::chrono::steady_clock::now() - t0).count();
-    return {vfall, 0.0, wfall};
+  last_solve_ms_ = std::chrono::duration<double, std::milli>(
+    std::chrono::steady_clock::now()-t0).count();
+  if (winner.empty() || (cfg_.nmpc_budget_ms > 0 && last_solve_ms_ > cfg_.nmpc_budget_ms)) {
+    warm_start_ = false;
+    return {};
   }
+  u_seq_ = std::move(winner);
+  warm_start_ = true;
+  selected_rate_ = best_rate;
+  last_cost_ = best;
 
   double v_cmd = std::clamp(v0 + a0 * dt_, -max_vx_, max_vx_);
   double w_cmd = std::clamp(w0 + alpha0 * dt_, -max_vw_, max_vw_);
@@ -994,16 +1047,10 @@ core::VelocityCommand NmpcController::computeVelocityCommand(
   // Moving-footprint check on the command arc: stop before a corner clips a
   // lethal cell (supportsFootprint() tells the node to send the raw layer).
   if (costmapArcBlocked(current_pose, v_cmd, w_cmd)) {
-    const double vstop = std::copysign(
-      std::max(0.0, std::fabs(v0) - max_ax_ * dt_), v0);
-    last_output_v_ = vstop;
-    last_output_w_ = 0.0;
-    last_a_ = 0.0;
-    last_alpha_ = 0.0;
-    last_solve_ms_ = std::chrono::duration<double, std::milli>(
-      std::chrono::steady_clock::now() - t0).count();
-    return {vstop, 0.0, 0.0};
+    warm_start_ = false;
+    return {};
   }
+  hard_stop_ = false;
 
   last_output_v_ = v_cmd;
   last_output_w_ = w_cmd;
@@ -1032,6 +1079,16 @@ double NmpcController::getProgress() const
   return std::clamp(s_cur_ / s_total_, 0.0, 1.0);
 }
 
+void NmpcController::appliedCommand(const core::VelocityCommand & cmd, double dt)
+{
+  if (!(dt > 1e-4)) return;
+  last_a_ = std::clamp((cmd.linear_x-applied_v_)/dt, -max_ax_, max_ax_);
+  last_alpha_ = std::clamp((cmd.angular_z-applied_w_)/dt, -max_aw_, max_aw_);
+  applied_v_ = cmd.linear_x;
+  applied_w_ = cmd.angular_z;
+  if (std::fabs(applied_v_) + std::fabs(applied_w_) < 1e-6) warm_start_ = false;
+}
+
 void NmpcController::reset()
 {
   path_ = core::Path();
@@ -1053,6 +1110,9 @@ void NmpcController::reset()
   last_alpha_ = 0.0;
   last_cost_ = 0.0;
   last_solve_ms_ = 0.0;
+  hard_stop_ = false;
+  applied_v_ = applied_w_ = 0;
+  rate_ = selected_rate_ = 1;
 }
 
 void NmpcController::setVelocityLimit(double linear_x, double angular_z)
@@ -1085,9 +1145,9 @@ std::string NmpcController::getDiagnostics() const
   std::snprintf(
     buf, sizeof(buf),
     "controller=nmpc out_v=%.3f out_w=%.3f idx=%zu/%zu s=%.2f/%.2f "
-    "cost=%.3f solve_ms=%.3f",
+    "cost=%.3f solve_ms=%.3f progress_rate=%.2f",
     last_output_v_, last_output_w_, idx_, path_.points.size(),
-    s_cur_, s_total_, last_cost_, last_solve_ms_);
+    s_cur_, s_total_, last_cost_, last_solve_ms_, selected_rate_);
   return std::string(buf);
 }
 

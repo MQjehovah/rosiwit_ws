@@ -23,6 +23,62 @@ double normalizeAngle(double a)
   while (a < -kPi) a += 2.0 * kPi;
   return a;
 }
+
+bool pointInPoly(double x, double y, const core::Footprint & poly)
+{
+  if (poly.size() < 3) return false;
+  bool inside = false;
+  const size_t n = poly.size();
+  for (size_t i = 0, j = n - 1; i < n; j = i++) {
+    const double xi = poly[i].first, yi = poly[i].second;
+    const double xj = poly[j].first, yj = poly[j].second;
+    if (((yi > y) != (yj > y)) &&
+        (x < (xj - xi) * (y - yi) / (yj - yi + 1e-12) + xi)) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
+bool segIntersect(double ax, double ay, double bx, double by,
+                  double cx, double cy, double dx, double dy)
+{
+  auto cross = [](double ox, double oy, double px, double py, double qx, double qy) {
+    return (px - ox) * (qy - oy) - (py - oy) * (qx - ox);
+  };
+  const double d1 = cross(ax, ay, bx, by, cx, cy);
+  const double d2 = cross(ax, ay, bx, by, dx, dy);
+  const double d3 = cross(cx, cy, dx, dy, ax, ay);
+  const double d4 = cross(cx, cy, dx, dy, bx, by);
+  if (((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) &&
+      ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))) return true;
+  return false;
+}
+
+bool polygonIntersectsRect(const core::Footprint & poly,
+                           double x0, double y0, double x1, double y1)
+{
+  if (poly.empty()) return false;
+  if (pointInPoly(0.5 * (x0 + x1), 0.5 * (y0 + y1), poly)) return true;
+  for (const auto & p : poly) {
+    if (p.first >= x0 && p.first <= x1 && p.second >= y0 && p.second <= y1) {
+      return true;
+    }
+  }
+  const double rx[4] = {x0, x1, x1, x0};
+  const double ry[4] = {y0, y0, y1, y1};
+  for (size_t i = 0; i < poly.size(); ++i) {
+    const auto & a = poly[i];
+    const auto & b = poly[(i + 1) % poly.size()];
+    for (int e = 0; e < 4; ++e) {
+      if (segIntersect(a.first, a.second, b.first, b.second,
+                       rx[e], ry[e], rx[(e + 1) % 4], ry[(e + 1) % 4])) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 }  // namespace
 
 HybridAStarPlanner::HybridAStarPlanner()
@@ -72,28 +128,49 @@ void HybridAStarPlanner::buildPrimitives()
 void HybridAStarPlanner::setCostmap(const core::Costmap & costmap)
 {
   costmap_ = std::make_shared<core::Costmap>(costmap);
-  if (!costmap_->grid) {
-    LOG_ERROR(logger_, "Invalid costmap");
+  const auto & info = costmap_->grid ? costmap_->grid->info : core::CostmapGridInfo{};
+  const size_t nx = info.width, ny = info.height;
+  const bool valid_geom = costmap_->grid && nx > 0 && ny > 0 &&
+    nx <= (std::numeric_limits<size_t>::max() / ny) &&
+    std::isfinite(info.resolution) && info.resolution > 0.0 &&
+    std::isfinite(info.origin.position.x) && std::isfinite(info.origin.position.y);
+  const size_t cells = valid_geom ? nx * ny : 0;
+  const bool valid_grid_data = valid_geom && costmap_->grid->data.size() == cells;
+  const bool data_ok = costmap_->data.empty() || costmap_->data.size() == cells;
+  if (!valid_geom || !valid_grid_data || !data_ok) {
+    LOG_ERROR(logger_, "Invalid costmap geometry/data");
+    costmap_.reset();
+    costmap_data_.clear();
+    nx_ = ny_ = 0;
     return;
   }
-  nx_ = costmap_->grid->info.width;
-  ny_ = costmap_->grid->info.height;
-  resolution_ = costmap_->grid->info.resolution;
-  origin_x_ = costmap_->grid->info.origin.position.x;
-  origin_y_ = costmap_->grid->info.origin.position.y;
+  nx_ = info.width;
+  ny_ = info.height;
+  resolution_ = info.resolution;
+  origin_x_ = info.origin.position.x;
+  origin_y_ = info.origin.position.y;
 
   costmap_data_.assign(static_cast<size_t>(nx_) * ny_, 0);
   // 全链路统一语义 (nav_msgs/OccupancyGrid): -1 unknown / 0..99 代价 / 100 lethal.
   // 不做换算: 层、Costmap、消息、planner 内部数组是同一套数值.
   const bool use_data = costmap_->data.size() == costmap_data_.size();
+  const bool use_grid = costmap_->grid->data.size() == costmap_data_.size();
   for (size_t i = 0; i < costmap_data_.size(); ++i) {
-    if (use_data) {
-      costmap_data_[i] = costmap_->data[i];
-    } else if (i < costmap_->grid->data.size()) {
-      costmap_data_[i] = costmap_->grid->data[i];
+    const int g = use_grid ? static_cast<int>(costmap_->grid->data[i]) : 0;
+    const int d = use_data ? static_cast<int>(costmap_->data[i]) : g;
+    if (g >= 100 || d >= 100) {
+      costmap_data_[i] = 100;
+    } else if (g < 0 || d < 0) {
+      costmap_data_[i] = -1;
+    } else {
+      costmap_data_[i] = static_cast<int8_t>(std::max(g, d));
     }
   }
 
+  // Keep the grid used by footprintCost and the merged semantic data identical.
+  costmap_->grid = std::make_shared<core::CostmapGrid>(*costmap_->grid);
+  costmap_->grid->data = costmap_data_;
+  costmap_->data = costmap_data_;
   step_length_ = std::max(0.25, 8.0 * resolution_);
   buildInflationField();
   LOG_INFO(logger_, "Costmap set: %ux%u res=%.3f step=%.3f",
@@ -144,7 +221,7 @@ void HybridAStarPlanner::buildInflationField()
   // unknown(-1) 是"阻断边界", 不是实体障碍; 只有真实占据(100)产生膨胀场.
   std::vector<uint8_t> lethal(n, 0);
   for (size_t i = 0; i < n; ++i) {
-    if (costmap_data_[i] >= core::kCostLethal) { lethal[i] = 1; }
+    if (costmap_data_[i] >= core::kCostLethal || costmap_data_[i] < 0) { lethal[i] = 1; }
   }
   const std::vector<float> dist = core::euclideanDistanceCells(
     lethal, static_cast<unsigned int>(nx_), static_cast<unsigned int>(ny_));
@@ -230,7 +307,7 @@ bool HybridAStarPlanner::snapGoalToFree(const core::Pose2D & goal,
       p.x = origin_x_ + (static_cast<double>(ix) + 0.5) * resolution_;
       p.y = origin_y_ + (static_cast<double>(iy) + 0.5) * resolution_;
       p.theta = goal.theta;
-      if (!checkPose(p)) continue;
+      if (!checkPoseExact(p)) continue;
       const int c = static_cast<int>(costAt(ix, iy));
       // 最近优先; 同距离时优先代价更低 (free 优先于 unknown=99) 的格
       if (d2 < best_d2 || (d2 == best_d2 && c < best_cost)) {
@@ -307,7 +384,7 @@ bool HybridAStarPlanner::checkPose(const core::Pose2D & pose) const
   if (circumscribed_radius_ > 0.0 && !obstacle_dist_m_.empty()) {
     const size_t didx = static_cast<size_t>(iy) * nx_ + ix;
     if (didx < obstacle_dist_m_.size() &&
-        obstacle_dist_m_[didx] >= static_cast<float>(circumscribed_radius_)) {
+        obstacle_dist_m_[didx] >= static_cast<float>(circumscribed_radius_ + 0.75 * resolution_)) {
       return true;
     }
   }
@@ -338,6 +415,48 @@ bool HybridAStarPlanner::checkPose(const core::Pose2D & pose) const
     for (int dx = -r; dx <= r; ++dx) {
       if (dx * dx + dy * dy > r * r) continue;
       if (isObstacle(ix + dx, iy + dy)) return false;
+    }
+  }
+  return true;
+}
+
+bool HybridAStarPlanner::checkPoseExact(const core::Pose2D & pose) const
+{
+  if (!costmap_ || !costmap_->grid || costmap_data_.empty()) return false;
+  if (footprint_.empty()) return checkPose(pose);
+  const double c = std::cos(pose.theta);
+  const double s = std::sin(pose.theta);
+  double min_x = 1e9, max_x = -1e9, min_y = 1e9, max_y = -1e9;
+  core::Footprint world;
+  world.reserve(footprint_.size());
+  for (const auto & p : footprint_) {
+    const double wx = pose.x + c * p.first - s * p.second;
+    const double wy = pose.y + s * p.first + c * p.second;
+    world.emplace_back(wx, wy);
+    min_x = std::min(min_x, wx); max_x = std::max(max_x, wx);
+    min_y = std::min(min_y, wy); max_y = std::max(max_y, wy);
+  }
+  const double res = resolution_;
+  const int x0 = std::max(0, static_cast<int>(std::floor((min_x - origin_x_) / res)));
+  const int y0 = std::max(0, static_cast<int>(std::floor((min_y - origin_y_) / res)));
+  const int x1 = std::min(static_cast<int>(nx_) - 1,
+    static_cast<int>(std::floor((max_x - origin_x_) / res)));
+  const int y1 = std::min(static_cast<int>(ny_) - 1,
+    static_cast<int>(std::floor((max_y - origin_y_) / res)));
+  for (int y = y0; y <= y1; ++y) {
+    for (int x = x0; x <= x1; ++x) {
+      const int8_t v = costAt(x, y);
+      if (!(v >= core::kCostLethal || v < 0)) continue;
+      const double cx0 = origin_x_ + x * res;
+      const double cy0 = origin_y_ + y * res;
+      if (polygonIntersectsRect(world, cx0, cy0, cx0 + res, cy0 + res)) {
+        if (start_relaxed_ && config_.start_relax_radius > 0.0 &&
+            std::hypot(pose.x - start_pose_.x, pose.y - start_pose_.y) <=
+              config_.start_relax_radius) {
+          return true;
+        }
+        return false;
+      }
     }
   }
   return true;
@@ -462,8 +581,9 @@ core::Result<core::Path> HybridAStarPlanner::plan(
       core::ErrorCode::NOT_INITIALIZED, "Costmap not set");
   }
 
+  const uint64_t my_token = ++request_token_;
+  cancel_flag_.store(false);
   planning_active_ = true;
-  cancel_requested_ = false;
   const auto begin = std::chrono::steady_clock::now();
   const int max_iterations = config_.max_iterations > 0 ? config_.max_iterations : 200000;
   const double timeout = config_.timeout > 0.0 ? config_.timeout : 2.0;
@@ -492,17 +612,17 @@ core::Result<core::Path> HybridAStarPlanner::plan(
   // escape would still be rejected a few centimetres from the start.
   // Normal planner sets start_relax_radius=0, so its behaviour is unchanged.
   start_relaxed_ = config_.start_relax_radius > 0.0;
-  if (!checkPose(start) && start_relaxed_) {
+  if (!checkPoseExact(start) && start_relaxed_) {
     LOG_WARN(logger_, "Start footprint overlaps costmap; recovery start clearance=%.2fm",
              config_.start_relax_radius);
   }
-  if (!checkPose(start)) {
+  if (!checkPoseExact(start)) {
     planning_active_ = false;
     return core::Result<core::Path>::error(
       core::ErrorCode::START_IN_OBSTACLE, "Start in obstacle");
   }
   core::Pose2D goal_used = goal;
-  if (isObstacle(gx, gy) || !checkPose(goal)) {
+  if (isObstacle(gx, gy) || !checkPoseExact(goal)) {
     // 目标点在障碍/膨胀区里: 与 nav2_navfn_planner 的 tolerance 一致,
     // 在 goal_tolerance 半径内找一个 footprint-free 的最近格作为实际目标.
     // 现场最常见的是清洁路径起点压在墙脚/未建图边上 -> 以前每帧都判
@@ -542,7 +662,7 @@ core::Result<core::Path> HybridAStarPlanner::plan(
   int goal_index = -1;
   int iterations = 0;
   while (!open.empty() && iterations++ < max_iterations) {
-    if (cancel_requested_) break;
+    if (cancel_flag_.load() || request_token_.load() != my_token) break;
     if ((iterations & 0x3f) == 0) {
       const double elapsed = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - begin).count();
@@ -619,7 +739,8 @@ core::Result<core::Path> HybridAStarPlanner::plan(
   if (goal_index < 0) {
     const double elapsed = std::chrono::duration<double>(
       std::chrono::steady_clock::now() - begin).count();
-    const char * why = cancel_requested_ ? "cancelled"
+    const bool cancelled = cancel_flag_.load() || request_token_.load() != my_token;
+    const char * why = cancelled ? "cancelled"
         : (elapsed > timeout ? "timeout"
         : (iterations >= max_iterations ? "max_iterations" : "exhausted"));
     // 这三种原因的处置完全不同: timeout/迭代上限 -> 加预算或换基元;
@@ -629,8 +750,8 @@ core::Result<core::Path> HybridAStarPlanner::plan(
     const std::string msg = std::string("No valid path (") + why + ", iter=" +
         std::to_string(iterations) + ", nodes=" + std::to_string(nodes.size()) + ")";
     return core::Result<core::Path>::error(
-      cancel_requested_ ? core::ErrorCode::PLANNING_FAILED : core::ErrorCode::NO_VALID_PATH,
-      cancel_requested_ ? "Planning cancelled" : msg);
+      cancelled ? core::ErrorCode::PLANNING_FAILED : core::ErrorCode::NO_VALID_PATH,
+      cancelled ? "Planning cancelled" : msg);
   }
 
   core::Path path = reconstruct(nodes, goal_index);
@@ -658,13 +779,14 @@ void HybridAStarPlanner::planAsync(
 
 void HybridAStarPlanner::cancel()
 {
-  cancel_requested_ = true;
+  cancel_flag_.store(true);
+  ++request_token_;
   planning_active_ = false;
 }
 
 void HybridAStarPlanner::reset()
 {
-  cancel_requested_ = false;
+  cancel_flag_.store(false);
   planning_active_ = false;
 }
 

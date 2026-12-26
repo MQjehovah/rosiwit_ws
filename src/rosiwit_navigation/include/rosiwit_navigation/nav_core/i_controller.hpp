@@ -46,7 +46,12 @@ public:
   /// 采样型控制器 (MPPI) 的加速度窗口以它为起点: 被安全层/限速压停后它必须是 0,
   /// 否则控制器按 0.8m/s 继续推演, 输出与现实脱节.
   virtual bool usesCommandedVelocity() const { return false; }
+  // Feedback after limiting and safety arbitration, never the unfiltered proposal.
+  virtual void appliedCommand(const VelocityCommand &, double) {}
   virtual std::string getDiagnostics() const { return {}; }
+  /// True when the controller detected an unavoidable hard collision and the
+  /// caller must issue an immediate zero command (not merely shape toward 0).
+  virtual bool hardStopRequested() const { return false; }
 };
 
 }  // namespace core

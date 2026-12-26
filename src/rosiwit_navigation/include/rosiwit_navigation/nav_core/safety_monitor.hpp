@@ -1,6 +1,7 @@
 #ifndef ROSIWIT_NAVIGATION__NAV_CORE__SAFETY_MONITOR_HPP_
 #define ROSIWIT_NAVIGATION__NAV_CORE__SAFETY_MONITOR_HPP_
 
+#include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
@@ -29,6 +30,10 @@ struct SafetyMonitorConfig
   /// SLOWDOWN 扫掠区比 STOP 多扫多久 (s): 一样的 footprint, 只是看得更远
   double slowdown_lookahead = 0.8;
   bool enabled = true;
+  /// Hard STOP enable.  When false the geometry may still be configured, but it is not applied.
+  bool stop_enabled = true;
+  /// Ordinary comfort slowdown / approach limiting.  Never cancels a hard STOP.
+  bool slowdown_enabled = true;
   std::vector<std::pair<double, double>> stop_polygon;
   double stop_radius = 0.0;  // >0: 用圆形安全区, 优先于 polygon
   int stop_max_points = 2;
@@ -126,10 +131,23 @@ public:
   int lastStopCount() const { return last_stop_count_; }
   int lastPointCount() const { return last_point_count_; }
   bool lastStopIsDynamic() const { return last_stop_dynamic_; }
+  const std::string & lastGeometryKind() const { return last_geometry_kind_; }
+  int lastThreshold() const { return config_.stop_max_points; }
+  uint64_t lastScanSeq() const { return last_scan_seq_; }
 
   SafetyResult filter(
     const VelocityCommand & cmd,
-    const std::vector<std::pair<double, double>> & points) const;
+    const std::vector<std::pair<double, double>> & points) const
+  {
+    return filterWithObservation(cmd, points, ++auto_observation_id_);
+  }
+
+  /// Geometry is re-evaluated every call, but hysteresis counters only advance
+  /// when a new observation id is supplied (repeated snapshots do not count twice).
+  SafetyResult filterWithObservation(
+    const VelocityCommand & cmd,
+    const std::vector<std::pair<double, double>> & points,
+    uint64_t observation_id) const;
 
 private:
   SafetyMonitorConfig config_;
@@ -146,6 +164,11 @@ private:
   mutable int last_stop_count_ = 0;
   mutable int last_point_count_ = 0;
   mutable bool last_stop_dynamic_ = false;
+  mutable std::string last_geometry_kind_ = "none";
+  mutable uint64_t last_scan_seq_ = 0;
+  mutable uint64_t auto_observation_id_ = 0;
+  mutable uint64_t last_observation_id_ = 0;
+  mutable bool has_observation_id_ = false;
 };
 
 bool pointInPolygon(

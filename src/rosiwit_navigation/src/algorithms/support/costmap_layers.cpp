@@ -2,6 +2,8 @@
 #include "rosiwit_navigation/nav_core/distance_field.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <memory>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -36,6 +38,11 @@ void StaticLayer::setOccupancy(const std::vector<int8_t> & data,
 void StaticLayer::stamp(const LayerConfig & cfg, std::vector<int8_t> & grid) const
 {
   if (!cfg.valid() || data_.empty()) { return; }
+  if (src_width_ == 0 || src_height_ == 0 ||
+      data_.size() != static_cast<size_t>(src_width_) * src_height_) {
+    for (auto & cell : grid) cell = kCostUnknown;
+    return;
+  }
   for (unsigned int y = 0; y < cfg.height; ++y) {
     const int my = cfg.window_y + static_cast<int>(y);
     if (my < 0 || my >= static_cast<int>(src_height_)) { continue; }
@@ -176,7 +183,9 @@ void KeepoutLayer::stamp(const LayerConfig & cfg, std::vector<int8_t> & grid) co
 // ---------------- SpeedLimitLayer ----------------
 bool SpeedLimitLayer::contains(double wx, double wy) const
 {
-  for (const auto & zone : zones_) {
+  auto zones = std::atomic_load(&zones_);
+  if (!zones) return false;
+  for (const auto & zone : *zones) {
     if (pointInPolygon(zone.polygon, wx, wy)) { return true; }
   }
   return false;
@@ -185,7 +194,9 @@ bool SpeedLimitLayer::contains(double wx, double wy) const
 double SpeedLimitLayer::maxLinearAt(double wx, double wy, double fallback) const
 {
   double limit = fallback;
-  for (const auto & zone : zones_) {
+  auto zones = std::atomic_load(&zones_);
+  if (!zones) return limit;
+  for (const auto & zone : *zones) {
     if (pointInPolygon(zone.polygon, wx, wy)) {
       limit = std::min(limit, zone.max_linear);
     }

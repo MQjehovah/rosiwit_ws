@@ -46,28 +46,11 @@ public:
   {
     const double step = (dt > 1e-4) ? dt : 0.1;
     VelocityCommand out;
-    out.linear_x = limit(cmd.linear_x, last_.linear_x, config_.max_acc_v * step, config_.max_v);
     out.lateral_y = cmd.lateral_y;
-    out.angular_z = limit(cmd.angular_z, last_.angular_z, config_.max_acc_w * step, config_.max_w);
-    // 加速度也做一阶爬坡 (jerk 限制): 转弯/直行切换时不会从 +a 瞬间跳到 -a.
-    if (config_.max_jerk_v > 0.0) {
-      const double a_des = (out.linear_x - last_.linear_x) / step;
-      acc_v_ = clampDelta(a_des, acc_v_, config_.max_jerk_v * step, config_.max_acc_v);
-      const double shaped = last_.linear_x + acc_v_ * step;
-      const double target = std::max(-config_.max_v, std::min(config_.max_v, cmd.linear_x));
-      out.linear_x = ((target - last_.linear_x) * (shaped - target) > 0.0) ? target : shaped;
-    } else {
-      acc_v_ = (out.linear_x - last_.linear_x) / step;
-    }
-    if (config_.max_jerk_w > 0.0) {
-      const double a_des = (out.angular_z - last_.angular_z) / step;
-      acc_w_ = clampDelta(a_des, acc_w_, config_.max_jerk_w * step, config_.max_acc_w);
-      const double shaped = last_.angular_z + acc_w_ * step;
-      const double target = std::max(-config_.max_w, std::min(config_.max_w, cmd.angular_z));
-      out.angular_z = ((target - last_.angular_z) * (shaped - target) > 0.0) ? target : shaped;
-    } else {
-      acc_w_ = (out.angular_z - last_.angular_z) / step;
-    }
+    out.linear_x = shapeAxis(cmd.linear_x, last_.linear_x, acc_v_, step,
+                             config_.max_v, config_.max_acc_v, config_.max_jerk_v);
+    out.angular_z = shapeAxis(cmd.angular_z, last_.angular_z, acc_w_, step,
+                              config_.max_w, config_.max_acc_w, config_.max_jerk_w);
     if (std::fabs(out.linear_x) < config_.deadband_v) { out.linear_x = 0.0; }
     if (std::fabs(out.angular_z) < config_.deadband_w) { out.angular_z = 0.0; }
     last_ = out;
@@ -83,23 +66,82 @@ public:
 
   const VelocityCommand & last() const { return last_; }
 
+  // A downstream limiter may have changed one or both axes. Never ramp
+  // from a speed that the base did not actually receive.
+  void reconcile(const VelocityCommand & applied)
+  {
+    if (std::fabs(applied.linear_x-last_.linear_x) > 1e-6) acc_v_=0;
+    if (std::fabs(applied.angular_z-last_.angular_z) > 1e-6) acc_w_=0;
+    last_=applied;
+  }
+
 private:
-  static double limit(double target, double current, double max_delta, double abs_max)
+  // Predictively limit acceleration so that ramping it back to zero at the
+  // configured jerk cannot carry velocity past the target (C05).
+  static double maxNoOvershootAccel(double remaining, double step, double jerk)
   {
-    target = std::max(-abs_max, std::min(abs_max, target));
-    const double lo = current - max_delta;
-    const double hi = current + max_delta;
-    return std::max(lo, std::min(hi, target));
+    if (remaining <= 0.0) return 0.0;
+    if (jerk <= 0.0) return remaining / step;
+    auto area = [&](double a) {
+      const double jstep = jerk * step;
+      const long n = std::max(0L, static_cast<long>(
+        std::ceil(a / jstep)) - 1L);
+      double sum = a * step;
+      if (n > 0) {
+        sum += (static_cast<double>(n) * a -
+                0.5 * jstep * static_cast<double>(n) * static_cast<double>(n + 1)) * step;
+      }
+      return sum;
+    };
+    double lo = 0.0;
+    double hi = remaining / step;
+    // Grow hi until the predicted ramp area exceeds the remaining gap.
+    int guard = 0;
+    while (area(hi) <= remaining && guard++ < 64) hi *= 2.0;
+    for (int i = 0; i < 60; ++i) {
+      const double mid = 0.5 * (lo + hi);
+      if (area(mid) <= remaining) lo = mid; else hi = mid;
+    }
+    return lo;
   }
 
-  static double clampDelta(double target, double current, double max_delta, double abs_max)
+  static double shapeAxis(
+    double target, double current, double & acc, double step,
+    double abs_max, double max_acc, double max_jerk)
   {
     target = std::max(-abs_max, std::min(abs_max, target));
-    const double lo = current - max_delta;
-    const double hi = current + max_delta;
-    return std::max(lo, std::min(hi, target));
+    const double remaining = target - current;
+    const double acc_limit = std::max(0.0, max_acc);
+    if (max_jerk <= 0.0) {
+      const double delta = acc_limit * step;
+      const double out = std::max(current - delta, std::min(current + delta, target));
+      acc = (out - current) / step;
+      acc = std::max(-acc_limit, std::min(acc_limit, acc));
+      return out;
+    }
+    const double jstep = max_jerk * step;
+    const double lo = std::max(-acc_limit, acc - jstep);
+    const double hi = std::min(acc_limit, acc + jstep);
+    double chosen = 0.0;
+    if (remaining > 1e-12) {
+      const double a_limit = maxNoOvershootAccel(remaining, step, max_jerk);
+      const double upper = std::min(hi, a_limit);
+      chosen = (upper >= lo) ? upper : lo;
+    } else if (remaining < -1e-12) {
+      const double a_limit = maxNoOvershootAccel(-remaining, step, max_jerk);
+      const double lower = std::max(lo, -a_limit);
+      chosen = (lower <= hi) ? lower : hi;
+    } else {
+      chosen = std::max(lo, std::min(hi, 0.0));
+    }
+    double out = current + chosen * step;
+    // Keep the absolute velocity bound and clamp tiny numerical residue.
+    out = std::max(-abs_max, std::min(abs_max, out));
+    if ((target - current) * (target - out) < 0.0) out = target;
+    acc = (out - current) / step;
+    acc = std::max(-acc_limit, std::min(acc_limit, acc));
+    return out;
   }
-
   VelocityShaperConfig config_;
   VelocityCommand last_;
   double acc_v_ = 0.0;

@@ -102,6 +102,7 @@ bool MppiController::initialize(const core::ControllerConfig& config) {
   path_weight_ = std::max(0.0, config.mppi_path_weight);
   heading_weight_ = std::max(0.0, config.mppi_heading_weight);
   obstacle_weight_ = std::max(0.0, config.mppi_obstacle_weight);
+  smooth_weight_ = std::max(0.0, config.mppi_smooth_weight);
   control_weight_ = std::max(0.0, config.mppi_control_weight);
   speed_weight_ = std::max(0.0, config.mppi_speed_weight);
   angular_weight_ = std::max(0.0, config.mppi_angular_weight);
@@ -114,6 +115,7 @@ bool MppiController::initialize(const core::ControllerConfig& config) {
   sample_cost_.assign(samples_, 0.0);
   sample_turn_.assign(samples_, 0.0);
   sample_len_.assign(samples_, 0);
+  sample_valid_.assign(samples_, 0);
   nominal_.assign(static_cast<size_t>(horizon_), Control{});
   resid_w_.assign(static_cast<size_t>(horizon_), 0.0);
   ref_v_.assign(static_cast<size_t>(horizon_), 0.0);
@@ -529,6 +531,10 @@ double MppiController::buildReference(const core::Pose2D & pose, double base_v) 
 core::VelocityCommand MppiController::computeVelocityCommand(
   const core::Pose2D& pose, const core::VelocityCommand& vel)
 {
+  hard_stop_requested_ = false;
+  last_validation_failed_ = false;
+  last_fallback_reason_.clear();
+  last_valid_samples_ = 0;
   if (!initialized_ || path_.points.empty()) return {0.0, 0.0, 0.0};
 
   const size_t np = path_.points.size();
@@ -680,9 +686,16 @@ core::VelocityCommand MppiController::computeVelocityCommand(
   const double ar_innov = std::sqrt(1.0 - kNoiseRho * kNoiseRho);
   const double v_sign = reverse_mode_ ? -1.0 : 1.0;
   const auto t_start = std::chrono::steady_clock::now();
+  bool currently_colliding = false;
+  const double current_clearance = clearanceAt(pose, &currently_colliding);
   double min_cost = std::numeric_limits<double>::max();
   double raw_cost_sum = 0.0;
   int used = 0;
+  int valid_count = 0;
+  int best_valid_sample = -1;
+  double best_valid_cost = std::numeric_limits<double>::max();
+  double best_valid_v0 = 0.0;
+  double best_valid_w0 = 0.0;
 
   for (int k = 0; k < K; ++k) {
     // 时间预算: 慢平台上宁可少采几条, 也不能拖垮控制拍.
@@ -704,6 +717,7 @@ core::VelocityCommand MppiController::computeVelocityCommand(
     const double brake = brake_family(rng_) ? 0.0 : std::fabs(noise_brake(rng_));
     core::Pose2D p = pose;
     double v_prev = base_v;
+    double dv_last = 0, dw_last = 0;
     double w_prev = base_w;
     size_t ni = idx_;
     double cost = 0.0;
@@ -714,6 +728,10 @@ core::VelocityCommand MppiController::computeVelocityCommand(
     for (int t = 0; t < H; ++t) {
       const size_t ti = static_cast<size_t>(t);
       double v = nominal_[ti].v - v_sign * brake + noise_v(rng_);
+      if (smooth_weight_ > 0) {
+        const double dv = std::clamp(v-v_prev, -dv_win, dv_win);
+        v = v_prev + 0.5*(dv_last + dv);
+      }
       v = std::clamp(v, std::max(vmin, v_prev - dv_win), std::min(vmax, v_prev + dv_win));
       ar = ar_keep * ar + ar_innov * noise_ar(rng_);
       // 角速度标称按**本样本自己的速度**调度 (w = kappa * v). 减速族样本若仍按
@@ -723,8 +741,20 @@ core::VelocityCommand MppiController::computeVelocityCommand(
       const double speed_scale = (v_ref_t > 0.05)
         ? std::clamp(std::fabs(v) / v_ref_t, 0.0, 1.5) : 1.0;
       double w = ref_w_[ti] * speed_scale + resid_w_[ti] + bias + ar;
+      if (smooth_weight_ > 0) {
+        const double dw = std::clamp(w-w_prev, -dw_win, dw_win);
+        w = w_prev + 0.5*(dw_last + dw);
+      }
       w = std::clamp(w, w_prev - dw_win, w_prev + dw_win);
       w = std::clamp(w, -max_vw_, max_vw_);
+      if (smooth_weight_ > 0) {
+        // Integrate correlated increments during rollout, score changes in acceleration.
+        const double dv = v-v_prev, dw = w-w_prev;
+        const double jv = (dv-dv_last)/dv_win, jw = (dw-dw_last)/dw_win;
+        cost += dt*smooth_weight_*(jv*jv+jw*jw);
+        dv_last = dv;
+        dw_last = dw;
+      }
       kv[t] = v;
       kw[t] = w;
       len = t + 1;
@@ -746,7 +776,7 @@ core::VelocityCommand MppiController::computeVelocityCommand(
 
       // ---- 障碍: 碰撞 + 间隙梯度 ----
       // 第 0 步就是当前位姿, 不判: 车体上的自回波/残点不该让所有样本同归于尽.
-      if (t > 0) {
+      if (t > 0 || !currently_colliding) {
         bool collide = false;
         const double dmin = clearanceAt(p, &collide);
         if (collide) {
@@ -807,9 +837,19 @@ core::VelocityCommand MppiController::computeVelocityCommand(
     sample_cost_[static_cast<size_t>(k)] = cost;
     sample_turn_[static_cast<size_t>(k)] = turn;
     sample_len_[static_cast<size_t>(k)] = len;
-    min_cost = std::min(min_cost, cost);
-    raw_cost_sum += cost;
+    sample_valid_[static_cast<size_t>(k)] = collided ? 0 : 1;
     ++used;
+    if (!collided) {
+      ++valid_count;
+      if (cost < best_valid_cost) {
+        best_valid_cost = cost;
+        best_valid_sample = k;
+        best_valid_v0 = kv[0];
+        best_valid_w0 = kw[0];
+      }
+      min_cost = std::min(min_cost, cost);
+      raw_cost_sum += cost;
+    }
   }
 
   last_output_v_ = 0.0;
@@ -823,6 +863,10 @@ core::VelocityCommand MppiController::computeVelocityCommand(
   double sum_w = 0.0;
   double sum_w2 = 0.0;
   for (int k = 0; k < used; ++k) {
+    if (sample_valid_[static_cast<size_t>(k)] == 0) {
+      sample_cost_[static_cast<size_t>(k)] = 0.0;
+      continue;
+    }
     const double wk = std::exp(-(sample_cost_[static_cast<size_t>(k)] - min_cost) / lambda_);
     sample_cost_[static_cast<size_t>(k)] = wk;
     sum_w += wk;
@@ -830,9 +874,13 @@ core::VelocityCommand MppiController::computeVelocityCommand(
   }
   last_ess_ = (sum_w > 0.0 && sum_w2 > 0.0) ? (sum_w * sum_w) / sum_w2 : 0.0;
   last_samples_used_ = used;
-  last_min_cost_ = std::min(min_cost, 1e12);
-  last_mean_cost_ = raw_cost_sum / static_cast<double>(used);
-  if (!(sum_w > 0.0)) return {0.0, 0.0, 0.0};
+  last_valid_samples_ = valid_count;
+  last_min_cost_ = valid_count > 0 ? std::min(min_cost, 1e12) : 0.0;
+  last_mean_cost_ = valid_count > 0 ? raw_cost_sum / static_cast<double>(valid_count) : 0.0;
+  if (!(sum_w > 0.0)) {
+    // No collision-free sample: fall through to deterministic brake / hard stop.
+    valid_count = 0;
+  }
 
   // ---- 选边 (对称障碍的左右平均 = 直行) ----
   // 障碍正对路径时, "左绕"和"右绕"两族样本代价相同, 权重各半, 加权平均
@@ -842,6 +890,7 @@ core::VelocityCommand MppiController::computeVelocityCommand(
   double mass_left = 0.0;
   double mass_right = 0.0;
   for (int k = 0; k < used; ++k) {
+    if (sample_valid_[static_cast<size_t>(k)] == 0) continue;
     const double a = sample_turn_[static_cast<size_t>(k)];
     if (a < -kTurnMin) mass_left += sample_cost_[static_cast<size_t>(k)];
     else if (a > kTurnMin) mass_right += sample_cost_[static_cast<size_t>(k)];
@@ -898,24 +947,117 @@ core::VelocityCommand MppiController::computeVelocityCommand(
     const size_t ti = static_cast<size_t>(t);
     resid_w_[ti] = nominal_[ti].w - ref_w_[ti];
   }
-  warm_ = true;
+  auto validateSequence = [&](const std::vector<Control> & seq,
+                              bool first_only, double & v0, double & w0) -> bool {
+    core::Pose2D p = pose;
+    double v_prev = base_v;
+    double w_prev = base_w;
+    const int steps = first_only ? 1 : H;
+    const int substeps = 2;
+    const double sub_dt = dt / static_cast<double>(substeps);
+    double first_clear = 1e9;
+    bool first_collide = false;
+    for (int t = 0; t < steps; ++t) {
+      const size_t ti = static_cast<size_t>(t);
+      double v = std::clamp(seq[ti].v, vmin, vmax);
+      v = std::clamp(v, v_prev - dv_win, v_prev + dv_win);
+      double w = std::clamp(seq[ti].w, -max_vw_, max_vw_);
+      w = std::clamp(w, w_prev - dw_win, w_prev + dw_win);
+      if (t == 0) { v0 = v; w0 = w; }
+      for (int s2 = 0; s2 < substeps; ++s2) {
+        p = integrate(p, v, w, sub_dt);
+        bool hit = false;
+        const double d = clearanceAt(p, &hit);
+        if (hit || d <= 1e-6) {
+          // Already in contact at the start of the tick: allow the first
+          // substep only as a monotone peel-off, but never a new contact.
+          if (t == 0 && currently_colliding && s2 == 0) {
+            first_collide = true;
+            continue;
+          }
+          return false;
+        }
+        if (t == 0) first_clear = std::min(first_clear, d);
+      }
+      v_prev = v;
+      w_prev = w;
+    }
+    if (currently_colliding && first_clear + 1e-6 < current_clearance) return false;
+    return true;
+  };
 
-  // 首步控制必须落在当前加速度窗口内 (选边平均可能越界).
-  last_output_v_ = std::clamp(nominal_.front().v, vmin, vmax);
-  last_output_v_ = std::clamp(last_output_v_, base_v - dv_win, base_v + dv_win);
-  last_output_w_ = std::clamp(nominal_.front().w, base_w - dw_win, base_w + dw_win);
-  last_output_w_ = std::clamp(last_output_w_, -max_vw_, max_vw_);
+  double out_v = 0.0;
+  double out_w = 0.0;
+  bool accepted = false;
+  if (valid_count > 0 && sum_w > 0.0) {
+    if (validateSequence(nominal_, false, out_v, out_w)) {
+      accepted = true;
+    } else {
+      last_validation_failed_ = true;
+      last_fallback_reason_ = "weighted_invalid";
+    }
+  } else {
+    last_validation_failed_ = true;
+    last_fallback_reason_ = "no_valid_sample";
+  }
+
+  if (!accepted && best_valid_sample >= 0) {
+    std::vector<Control> best_seq(static_cast<size_t>(H));
+    const size_t k0 = static_cast<size_t>(best_valid_sample) * H;
+    for (int t = 0; t < H; ++t) {
+      best_seq[static_cast<size_t>(t)] = {sample_v_[k0 + static_cast<size_t>(t)],
+                                          sample_w_[k0 + static_cast<size_t>(t)]};
+    }
+    double vb = 0.0, wb = 0.0;
+    if (validateSequence(best_seq, false, vb, wb)) {
+      out_v = vb; out_w = wb; accepted = true;
+      last_fallback_reason_ += "+best_sample";
+    }
+  }
+
+  if (!accepted) {
+    // Deterministic brake candidate: ramp velocity to zero within acceleration limits.
+    std::vector<Control> brake(static_cast<size_t>(H));
+    double vb = base_v;
+    double wb = base_w;
+    const double step_v = max_ax_ * dt;
+    const double step_w = max_aw_ * dt;
+    for (int t = 0; t < H; ++t) {
+      if (std::fabs(vb) <= step_v) vb = 0.0;
+      else vb -= (vb > 0.0 ? step_v : -step_v);
+      if (std::fabs(wb) <= step_w) wb = 0.0;
+      else wb -= (wb > 0.0 ? step_w : -step_w);
+      brake[static_cast<size_t>(t)] = {vb, wb};
+    }
+    double v_br = 0.0, w_br = 0.0;
+    if (validateSequence(brake, false, v_br, w_br)) {
+      out_v = v_br; out_w = w_br; accepted = true;
+      last_fallback_reason_ += "+brake";
+    }
+  }
+
+  if (!accepted) {
+    hard_stop_requested_ = true;
+    last_fallback_reason_ += "+hard_stop";
+    last_output_v_ = 0.0;
+    last_output_w_ = 0.0;
+    warm_ = false;
+    last_nearest_idx_ = nearestPathIndex(pose);
+    last_goal_error_ = pose.distanceTo(goal);
+    last_clearance_ = clearanceAt(pose, &last_in_collision_);
+    return {0.0, 0.0, 0.0};
+  }
+
+  warm_ = true;
+  nominal_.front() = {out_v, out_w};
+  last_output_v_ = out_v;
+  last_output_w_ = out_w;
   last_nearest_idx_ = nearestPathIndex(pose);
   last_goal_error_ = pose.distanceTo(goal);
   last_clearance_ = clearanceAt(pose, &last_in_collision_);
-  // 诊断: 最小代价样本 (权重最大者) 的首步控制
-  int best = 0;
-  for (int k = 1; k < used; ++k) {
-    if (sample_cost_[static_cast<size_t>(k)] > sample_cost_[static_cast<size_t>(best)]) best = k;
-  }
+  int best = best_valid_sample >= 0 ? best_valid_sample : 0;
   last_best_v_ = sample_v_[static_cast<size_t>(best) * H];
   last_best_w_ = sample_w_[static_cast<size_t>(best) * H];
-
   return {last_output_v_, 0.0, last_output_w_};
 }
 
@@ -988,14 +1130,16 @@ void MppiController::setLocalCostmap(const core::CostmapGrid& costmap) {
 }
 
 std::string MppiController::getDiagnostics() const {
-  char buf[400];
+  char buf[520];
   std::snprintf(buf, sizeof(buf),
     "controller=mppi out_v=%.3f out_w=%.3f best_v=%.3f best_w=%.3f "
     "min_cost=%.3f mean_cost=%.3f goal_err=%.2f idx=%zu ess=%.1f k_used=%d "
-    "clearance=%.2f side=%d",
+    "clearance=%.2f side=%d valid=%d validated=%d hard_stop=%d fallback=%s",
     last_output_v_, last_output_w_, last_best_v_, last_best_w_,
     last_min_cost_, last_mean_cost_, last_goal_error_, last_nearest_idx_, last_ess_,
-    last_samples_used_, last_clearance_, commit_side_);
+    last_samples_used_, last_clearance_, commit_side_, last_valid_samples_,
+    last_validation_failed_ ? 0 : 1, hard_stop_requested_ ? 1 : 0,
+    last_fallback_reason_.empty() ? "none" : last_fallback_reason_.c_str());
   return std::string(buf);
 }
 

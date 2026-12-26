@@ -53,6 +53,7 @@ public:
   bool supportsFootprint() const override { return true; }
   /// 见 IControllerStrategy::usesCommandedVelocity().
   bool usesCommandedVelocity() const override { return true; }
+  bool hardStopRequested() const override { return hard_stop_requested_; }
   std::string getDiagnostics() const override;
   /// 上一拍重要性权重的有效样本数 (Σw)²/Σw². 塌到个位数说明温度 lambda
   /// 相对代价量级过小, 加权平均已经退化成"取最小代价样本".
@@ -134,6 +135,7 @@ private:
   double path_weight_{2.0};
   double heading_weight_{0.4};
   double obstacle_weight_{0.03};
+  double smooth_weight_ = 0.0;
   double control_weight_{0.03};
   double speed_weight_{2.0};
   double angular_weight_{2.0};
@@ -151,7 +153,8 @@ private:
   std::vector<double> sample_w_;      // K*H
   std::vector<double> sample_cost_;   // K: 先放代价, 后放权重
   std::vector<double> sample_turn_;   // K: 相对前馈的净转向量 (rad), 选边用
-  std::vector<int> sample_len_;       // K: 每条样本的有效步数 (碰撞后截断)
+  std::vector<int> sample_len_;
+  std::vector<uint8_t> sample_valid_;       // K: 每条样本的有效步数 (碰撞后截断)
   std::mt19937 rng_{5489u};
   double last_min_cost_{0.0};
   double last_mean_cost_{0.0};
@@ -165,6 +168,10 @@ private:
   int last_samples_used_{0};
   double last_clearance_{0.0};
   bool last_in_collision_{false};
+  bool hard_stop_requested_{false};
+  bool last_validation_failed_{false};
+  int last_valid_samples_{0};
+  std::string last_fallback_reason_;
 };
 
 }  // namespace controllers

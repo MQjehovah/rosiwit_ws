@@ -47,6 +47,8 @@ public:
     std::string getName() const override;
     std::string getVersion() const override;
     void setObstacles(const core::ObstacleArray& obstacles) override;
+    void setTrajectory(const core::TimedTrajectory& trajectory) override;
+    std::string getDiagnostics() const override { return diagnostics_; }
 
 private:
     std::string controller_name_;
@@ -66,9 +68,17 @@ private:
     // 状态标志
     bool initialized_;
     bool goal_reached_;
+    core::TimedTrajectory trajectory_;
+    std::vector<double> s_;
+    double progress_s_ = 0.0;
+    std::string diagnostics_;
     
     // 内部方法
     size_t findLookaheadPoint(const core::Pose2D& current_pose);
+    void rebuildArcLength();
+    void projectToPath(const core::Pose2D& current_pose);
+    core::Pose2D pointAtArc(double s) const;
+    double eventArcAfter(double s_proj) const;
     double calculateLookaheadDistance(double current_speed) const;
     core::VelocityCommand purePursuitAlgorithm(
         const core::Pose2D& current_pose,

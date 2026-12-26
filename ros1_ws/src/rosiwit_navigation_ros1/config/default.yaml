@@ -267,7 +267,39 @@ voxel_inflation: 0.05
 # ---- 动态覆盖清洁 (navi_cmd=20) ----
 coverage_controller_name: "pure_pursuit"  # 覆盖模式单独控制器
 coverage_sweep_width: 0.5          # 清扫宽度 m
-coverage_max_speed: 0.4            # robot_vel<=0 时的覆盖速度 m/s
+coverage_max_speed: 0.4            # 覆盖默认值及上限 m/s
+# 偏心清洁选项。距离 m，坐标原点为驱动轴中心，x 前 y 左。先标定再启用。
+coverage_tool_x: 0.0
+coverage_tool_y: 0.0
+coverage_overlap: 0.0
+coverage_turn_radius: 0.0          # 半圆半径上限，0 禁用
+coverage_headland_width: 0.0
+coverage_skip_rows: false
+coverage_tool_weight: 0.0          # 仅 coverage_controller_name=nmpc
+coverage_contouring: false
+coverage_wheel_jerk_weight: 0.0    # 正值要求 drive_track
+coverage_nmpc_budget_ms: 0.0       # 0 不额外限制求解时间
+mppi_smooth_weight: 0.0            # 正值启用增量采样和加速度变化代价
+drive_track: 0.0                   # 标定后的有效轮距
+drive_wheel_limit: 0.0             # 单轮上限 m/s，0 禁用
+drive_left_m_per_tick: 0.0
+drive_right_m_per_tick: 0.0
+drive_gyro_scale: 0.0              # gyro_z 转 rad/s 的有符号系数
+drive_slip_yaw_limit: 0.0          # rad/s，0 禁用
+drive_brush_current_limit: 0.0     # CleanInfo.motor_current_brush 原始单位
+clean_feedback_required: false
+clean_feedback_timeout: 0.5        # s
+clean_brush_down: -1000            # 未标定，须配置实际下放枚举
+clean_bar_down: -1000
+coverage_recovery_width: 0.0       # 0 禁用收水估算
+coverage_recovery_x: 0.0
+coverage_recovery_y: 0.0
+coverage_quality_feedback: false
+coverage_resweep_dirt: false
+edge_cleaning_enabled: false
+edge_predictive: false
+edge_target_gap: 0.05              # 刷具外缘离墙距离
+edge_min_clearance: 0.04           # 车体最小间隙
 coverage_resolution: 0.05          # 与地图分辨率一致最好
 coverage_replan_period: 10.0       # 周期兜底；正常按“路径走完/2s 不动”重规划
 coverage_horizon: 2.5              # 每段执行长度 m

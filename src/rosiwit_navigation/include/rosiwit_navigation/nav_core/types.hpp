@@ -96,15 +96,15 @@ using Footprint = std::vector<std::pair<double, double>>;
 
 struct ControllerConfig
 {
-  double lookahead_distance;
-  double xy_goal_tolerance;
-  double slow_down_distance;
-  double max_lookahead_distance;
-  double min_lookahead_distance;
-  double lookahead_gain;
-  KinematicsLimits kinematics;
-  double max_linear_velocity;
-  double max_angular_velocity;
+  double lookahead_distance = 0.0;
+  double xy_goal_tolerance = 0.0;
+  double slow_down_distance = 0.0;
+  double max_lookahead_distance = 0.0;
+  double min_lookahead_distance = 0.0;
+  double lookahead_gain = 0.0;
+  KinematicsLimits kinematics{};
+  double max_linear_velocity = 0.0;
+  double max_angular_velocity = 0.0;
   double max_accel_x = 0.0;
   double max_accel_theta = 0.0;
   // 长方形车体: 控制器在候选轨迹上按这个多边形做碰撞/代价检查.
@@ -214,6 +214,13 @@ struct ControllerConfig
   double nmpc_weight_obstacle = 50.0;
   double nmpc_obstacle_dist = 0.35;
   double nmpc_goal_tolerance = 0.10;
+  double tool_x = 0.0, tool_y = 0.0; // relative to the drive axle (m)
+  double nmpc_tool_weight = 0.0;
+  double nmpc_wheel_jerk_weight = 0.0;
+  double drive_track = 0.0; // effective left-to-right contact spacing (m)
+  bool nmpc_contouring = false;
+  double nmpc_budget_ms = 0.0;
+  double mppi_smooth_weight = 0.0;
   // ---- DWA (ignored by other controllers) ----
   double dwa_sim_time = 1.0;
   int dwa_v_samples = 10;
@@ -251,9 +258,9 @@ struct ControllerConfig
 
 struct CostmapGridInfo
 {
-  unsigned int width;
-  unsigned int height;
-  double resolution;
+  unsigned int width{};
+  unsigned int height{};
+  double resolution{};
   struct
   {
     struct
@@ -261,7 +268,7 @@ struct CostmapGridInfo
       double x;
       double y;
     } position;
-  } origin;
+  } origin{};
 };
 
 struct CostmapGrid

@@ -278,3 +278,6 @@ clearance_stop_margin: 0.15
 final_yaw_from_next_point: true
 # Do not replace the goal yaw with the bearing-to-goal angle.
 plan_goal_yaw_from_bearing: false
+
+# Simulation uses /lio_odom without /slam/info localization health source.
+require_localization_source: false

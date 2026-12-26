@@ -190,6 +190,29 @@ TEST(SafetyMonitor, ScaleSlewLimitsRecovery)
 }
 
 
+TEST(SafetyMonitor, ApproachSurvivesComfortDisable)
+{
+  SafetyMonitorConfig cfg;
+  cfg.enabled = true;
+  cfg.slowdown_enabled = false;
+  cfg.stop_polygon = {{-0.1, -0.1}, {0.1, -0.1}, {0.1, 0.1}, {-0.1, 0.1}};
+  cfg.stop_max_points = 100;
+  cfg.slowdown_polygon = {{-0.1, -0.1}, {0.1, -0.1}, {0.1, 0.1}, {-0.1, 0.1}};
+  cfg.slowdown_max_points = 100;
+  cfg.footprint = {{-0.2, -0.2}, {0.2, -0.2}, {0.2, 0.2}, {-0.2, 0.2}};
+  cfg.approach_enabled = true;
+  cfg.time_before_collision = 2.0;
+  cfg.simulation_time_step = 0.1;
+
+  SafetyMonitor monitor;
+  monitor.configure(cfg);
+  const std::vector<Point> points{{0.5, 0.0}};
+  const auto result = monitor.filter(VelocityCommand(0.5, 0.0, 0.0), points);
+  EXPECT_EQ(result.state, "APPROACH");
+  EXPECT_GT(result.scale, 0.2);
+  EXPECT_LT(result.scale, 0.4);
+}
+
 TEST(SafetyMonitor, ApproachKeepsTimeMargin)
 {
   SafetyMonitorConfig cfg;
@@ -356,11 +379,12 @@ TEST(SafetyMonitor, StoppedCommandUsesForwardZoneNotRotationCircle)
   EXPECT_EQ(r.state, "PASS");
   // 同一个点, 真的在转 (w=0.6) -> 必须停
   monitor.reset();
-  auto r2 = monitor.filter(VelocityCommand(0.0, 0.0, 0.6), behind_side);
+  const std::vector<Point> swept_points{{0.43, 0.40}, {0.44, 0.40}, {0.45, 0.40}};
+  auto r2 = monitor.filter(VelocityCommand(0.0, 0.0, 0.6), swept_points);
   EXPECT_EQ(r2.state, "STOP");
 }
 
-TEST(SafetyMonitor, RotationCircleStillStopsRealObstacle)
+TEST(SafetyMonitor, RotationSweepStillStopsRealObstacle)
 {
   auto cfg = MakeConfig();
   cfg.stop_trigger_frames = 1;
@@ -369,7 +393,7 @@ TEST(SafetyMonitor, RotationCircleStillStopsRealObstacle)
   monitor.configure(cfg);
   // 0.61m 处的物体 (车身排除盒之外 x>0.57): 车体扫掠 (0.64) 会撞上 -> 必须停
   const std::vector<Point> close{{0.60, 0.10}, {0.61, 0.08}, {0.59, 0.12}};
-  auto r = monitor.filter(VelocityCommand(0.0, 0.0, 0.5), close);
+  auto r = monitor.filter(VelocityCommand(0.0, 0.0, -1.0), close);
   EXPECT_EQ(r.state, "STOP");
 }
 
@@ -574,4 +598,86 @@ int main(int argc, char ** argv)
 {
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
+}
+
+
+TEST(SafetyMonitor, SameObservationDoesNotAdvanceHysteresis)
+{
+  auto cfg = MakeConfig();
+  cfg.stop_trigger_frames = 2;
+  cfg.stop_release_frames = 2;
+  SafetyMonitor monitor;
+  monitor.configure(cfg);
+  const std::vector<Point> pts{{0.70, 0.0}, {0.72, 0.05}, {0.68, -0.05}};
+  EXPECT_EQ(monitor.filterWithObservation(VelocityCommand(0.3, 0.0, 0.0), pts, 10).state, "PASS");
+  // Reusing the same scan snapshot must not count as a second frame.
+  EXPECT_EQ(monitor.filterWithObservation(VelocityCommand(0.3, 0.0, 0.0), pts, 10).state, "PASS");
+  EXPECT_EQ(monitor.filterWithObservation(VelocityCommand(0.3, 0.0, 0.0), pts, 11).state, "STOP");
+}
+
+TEST(SafetyMonitor, TranslationStopRadiusCountsPointsAndHysteresis)
+{
+  SafetyMonitorConfig cfg;
+  cfg.enabled = true;
+  cfg.stop_radius = 0.25;
+  cfg.stop_max_points = 2;
+  cfg.approach_enabled = false;
+  cfg.slowdown_max_points = 100;
+  SafetyMonitor monitor;
+  monitor.configure(cfg);
+  const std::vector<Point> two{{0.22, 0.01}, {0.22, 0.0}};
+  const std::vector<Point> three{{0.22, 0.01}, {0.22, 0.0}, {0.22, -0.01}};
+  EXPECT_EQ(monitor.filter(VelocityCommand(0.2, 0.0, 0.0), two).state, "PASS");
+  EXPECT_EQ(monitor.filter(VelocityCommand(0.2, 0.0, 0.0), three).state, "STOP");
+  EXPECT_EQ(monitor.lastStopCount(), 3);
+}
+
+TEST(SafetyMonitor, RotationSweepChecksRealFootprintBothDirections)
+{
+  for (double d : {1.0, -1.0}) {
+    auto cfg = MakeConfig();
+    cfg.stop_radius_rotation = 0.74;
+    cfg.footprint = {{-0.25, -0.33}, {0.55, -0.33}, {0.55, 0.33}, {-0.25, 0.33}};
+    cfg.stop_trigger_frames = 1;
+    SafetyMonitor monitor;
+    monitor.configure(cfg);
+    const std::vector<Point> pts{{0.43, d * 0.40}, {0.44, d * 0.40}, {0.45, d * 0.40}};
+    const auto r = monitor.filter(VelocityCommand(0.0, 0.0, d * 0.6), pts);
+    EXPECT_EQ(r.state, "STOP") << "dir=" << d;
+  }
+}
+
+TEST(SafetyMonitor, RotationSweepDoesNotUseCircleOrSectorOnly)
+{
+  auto cfg = MakeConfig();
+  cfg.stop_radius_rotation = 0.74;
+  cfg.footprint = {{-0.25, -0.33}, {0.55, -0.33}, {0.55, 0.33}, {-0.25, 0.33}};
+  cfg.stop_trigger_frames = 1;
+  SafetyMonitor monitor;
+  monitor.configure(cfg);
+  const std::vector<Point> pts{{0.80, 0.0}, {0.80, 0.02}, {0.80, -0.02}};
+  const auto r = monitor.filter(VelocityCommand(0.0, 0.0, 0.3), pts);
+  EXPECT_EQ(r.state, "PASS");
+}
+
+TEST(SafetyMonitor, ApproachLimitIsNotRaisedByComfortMinimumSpeed)
+{
+  SafetyMonitorConfig cfg;
+  cfg.enabled = true;
+  cfg.stop_max_points = 100;
+  cfg.slowdown_max_points = 100;
+  cfg.stop_polygon.clear();
+  cfg.slowdown_polygon.clear();
+  cfg.footprint = {{-0.262, -0.338}, {0.644, -0.338}, {0.644, 0.338}, {-0.262, 0.338}};
+  cfg.approach_enabled = true;
+  cfg.time_before_collision = 2.0;
+  cfg.simulation_time_step = 0.1;
+  cfg.slowdown_min_speed = 0.15;
+  SafetyMonitor monitor;
+  monitor.configure(cfg);
+  const std::vector<Point> pts{{0.67, 0.0}};
+  const auto r = monitor.filter(VelocityCommand(0.2, 0.0, 0.0), pts);
+  EXPECT_EQ(r.state, "APPROACH");
+  EXPECT_LT(r.scale, 0.2);
+  EXPECT_LT(r.command.linear_x, 0.04);
 }

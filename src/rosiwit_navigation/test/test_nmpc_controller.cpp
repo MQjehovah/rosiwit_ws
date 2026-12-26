@@ -202,6 +202,56 @@ double maxAbs(const std::vector<double> & values)
   return m;
 }
 
+TEST(NmpcController, CleaningTurnComparison)
+{
+  const auto path = makeUTurnPath(.4);
+  auto offset = [](Pose2D p) {
+    p.x += .38*std::cos(p.theta);
+    p.y += .38*std::sin(p.theta);
+    return p;
+  };
+  auto tool_path = path;
+  for (auto & pt : tool_path.points) pt.pose = offset(pt.pose);
+  double baseline_jerk = 0;
+  for (int variant=0; variant<13; ++variant) {
+    auto cfg=makeConfig(.45,1.,.5,1.);
+    cfg.tool_x=.38;
+    cfg.drive_track=.467;
+    cfg.nmpc_tool_weight = variant ? 20. : 0.;
+    const double weights[] = {.001,.003,.01,.03,.1,.3};
+    cfg.nmpc_wheel_jerk_weight = variant ? weights[(variant-1)/2] : 0.;
+    cfg.nmpc_contouring = variant>0 && variant%2==0;
+    NmpcController ctrl;
+    ASSERT_TRUE(ctrl.initialize(cfg));
+    ctrl.setPath(path);
+    const auto sim=runClosedLoop(ctrl,path,Pose2D(0,0,0),60.);
+    ASSERT_TRUE(sim.reached);
+    Pose2D p(0,0,0);
+    std::vector<double> tool_error;
+    for (size_t i=0;i<sim.cmd_v.size();++i) {
+      tool_error.push_back(distanceToPath(tool_path,offset(p)));
+      for (int k=0;k<2;++k) {
+        p.x += .05*sim.cmd_v[i]*std::cos(p.theta);
+        p.y += .05*sim.cmd_v[i]*std::sin(p.theta);
+        p.theta = normAngle(p.theta+.05*sim.cmd_w[i]);
+      }
+    }
+    std::vector<double> jerk;
+    for (size_t i=2;i<sim.cmd_v.size();++i) {
+      const double dv=sim.cmd_v[i]-2*sim.cmd_v[i-1]+sim.cmd_v[i-2];
+      const double dw=sim.cmd_w[i]-2*sim.cmd_w[i-1]+sim.cmd_w[i-2];
+      jerk.push_back((std::fabs(dv)+cfg.drive_track*.5*std::fabs(dw))/.01);
+    }
+    std::cout << "[clean-turn] variant=" << variant << " steps=" << sim.steps
+              << " lateral_p95=" << percentile(sim.lateral,.95)
+              << " tool_p95=" << percentile(tool_error,.95)
+              << " wheel_jerk_p95=" << percentile(jerk,.95) << std::endl;
+    if (!variant) baseline_jerk = percentile(jerk,.95);
+    if (variant==7 || variant==8) EXPECT_LT(percentile(jerk,.95),baseline_jerk);
+    EXPECT_LT(percentile(sim.lateral,.95),.15);
+  }
+}
+
 TEST(NmpcController, Meta)
 {
   NmpcController controller;

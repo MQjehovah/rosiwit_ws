@@ -20,6 +20,13 @@ namespace
 
 constexpr double kEps = 1e-9;
 
+double normAngle(double a)
+{
+  while (a > M_PI) a -= 2.0 * M_PI;
+  while (a < -M_PI) a += 2.0 * M_PI;
+  return a;
+}
+
 }  // namespace
 
 bool CoverageGrid::initialize(const CostmapGridInfo & info,
@@ -34,12 +41,27 @@ bool CoverageGrid::initialize(const CostmapGridInfo & info,
   info_ = info;
   config_ = config;
   if (!(config_.sweep_width > 0.0)) { config_.sweep_width = 0.5; }
+  if (!(config_.tool_width > 0.0)) { config_.tool_width = config_.sweep_width; }
+  if (!std::isfinite(config_.tool_width) || !std::isfinite(config_.tool_offset_x) ||
+      !std::isfinite(config_.tool_offset_y) || !std::isfinite(config_.overlap) ||
+      config_.overlap < 0 || config_.overlap >= config_.tool_width ||
+      !std::isfinite(config_.recovery_width) || config_.recovery_width < 0 ||
+      !std::isfinite(config_.recovery_x) || !std::isfinite(config_.recovery_y)) {
+    return ready_ = false;
+  }
   if (!(config_.obstacle_dilation >= 0.0)) { config_.obstacle_dilation = 0.1; }
   polygon_ = polygon;
   const size_t n = static_cast<size_t>(info_.width) * info_.height;
   cells_.assign(n, CoverageCell::OUTSIDE);
+  quality_.assign(config_.quality_feedback || config_.recovery_width > 0 ? n : 0, 0);
+  previous_tools_ = {};
+  breakSweep();
   dynamic_.assign(n, 0);
   inset_.assign(n, 0);
+  obstacle_mask_.assign(n, 0);
+  unknown_mask_.assign(n, 0);
+  covered_history_.assign(n, 0);
+  blocked_history_.assign(n, 0);
   for (unsigned int my = 0; my < info_.height; ++my) {
     for (unsigned int mx = 0; mx < info_.width; ++mx) {
       const double x = info_.origin.position.x + (mx + 0.5) * info_.resolution;
@@ -112,9 +134,12 @@ bool CoverageGrid::cellInBounds(int mx, int my) const
 
 bool CoverageGrid::worldToCell(double x, double y, int & mx, int & my) const
 {
-  if (info_.resolution <= 0.0) { return false; }
-  mx = static_cast<int>(std::floor((x - info_.origin.position.x) / info_.resolution));
-  my = static_cast<int>(std::floor((y - info_.origin.position.y) / info_.resolution));
+  if (!(info_.resolution > 0.0)) return false;
+  const double gx = (x-info_.origin.position.x)/info_.resolution;
+  const double gy = (y-info_.origin.position.y)/info_.resolution;
+  if (!(gx>=0 && gy>=0 && gx<info_.width && gy<info_.height)) return false;
+  mx = static_cast<int>(gx);
+  my = static_cast<int>(gy);
   return cellInBounds(mx, my);
 }
 
@@ -164,9 +189,11 @@ void CoverageGrid::markDisk(double x, double y, double radius, CoverageCell stat
       if (only_uncovered && cells_[idx] != CoverageCell::UNCOVERED) { continue; }
       if (state == CoverageCell::OBSTACLE &&
           cells_[idx] == CoverageCell::COVERED) {
-        continue;  // 已经覆盖过的格子不再被静态障碍覆盖
+        continue;
       }
       cells_[idx] = state;
+      if (state == CoverageCell::COVERED) covered_history_[idx] = 1;
+      else if (state == CoverageCell::BLOCKED) blocked_history_[idx] = 1;
     }
   }
 }
@@ -174,23 +201,31 @@ void CoverageGrid::markDisk(double x, double y, double radius, CoverageCell stat
 void CoverageGrid::updateStaticObstacles(const std::vector<int8_t> & map_data)
 {
   if (!ready_ || map_data.size() < cells_.size()) { return; }
+  obstacle_mask_.assign(cells_.size(), 0);
+  unknown_mask_.assign(cells_.size(), 0);
   for (size_t i = 0; i < cells_.size(); ++i) {
-    const int v = map_data[i];
     if (cells_[i] == CoverageCell::OUTSIDE) { continue; }
-    if (v >= 100) {
-      // 已覆盖的格子不降级: 地图随建图/定位刷新时把 COVERED 改成 OBSTACLE 会让
-      // coverageRate() 反而下降, 并触发重复清扫同一条带。
-      if (cells_[i] != CoverageCell::COVERED) {
-        cells_[i] = CoverageCell::OBSTACLE;
-      }
-    } else if (v < 0) {
-      if (cells_[i] == CoverageCell::UNCOVERED) {
-        cells_[i] = CoverageCell::UNKNOWN;
-      }
+    const int v = map_data[i];
+    if (v >= 100) obstacle_mask_[i] = 1;
+    else if (v < 0) unknown_mask_[i] = 1;
+  }
+  for (size_t i = 0; i < cells_.size(); ++i) {
+    if (cells_[i] == CoverageCell::OUTSIDE) { continue; }
+    if (obstacle_mask_[i] != 0) {
+      cells_[i] = CoverageCell::OBSTACLE;
+      blocked_history_[i] = 0;
+    } else if (unknown_mask_[i] != 0) {
+      cells_[i] = CoverageCell::UNKNOWN;
+    } else if (covered_history_[i] != 0) {
+      cells_[i] = CoverageCell::COVERED;
+    } else if (blocked_history_[i] != 0) {
+      cells_[i] = CoverageCell::BLOCKED;
+    blocked_history_[i] = 1;
+    } else {
+      cells_[i] = CoverageCell::UNCOVERED;
     }
   }
-  // 静态障碍的车体半径 halo: 车体中心不能进到这里 (但清扫宽度能盖到).
-  // 不做这一步, 行会贴着墙选, 车根本站不下 -> 同一行反复规划到超时.
+  halo_.clear();
   if (config_.robot_inset > 0.0) {
     halo_.assign(cells_.size(), 0);
     const int hcells = std::max(1, static_cast<int>(
@@ -200,7 +235,7 @@ void CoverageGrid::updateStaticObstacles(const std::vector<int8_t> & map_data)
     for (unsigned int my = 0; my < info_.height; ++my) {
       for (unsigned int mx = 0; mx < info_.width; ++mx) {
         const int idx = index(static_cast<int>(mx), static_cast<int>(my));
-        if (cells_[idx] == CoverageCell::OBSTACLE) {
+        if (obstacle_mask_[idx] != 0) {
           dist[idx] = 0;
           queue.push({static_cast<int>(mx), static_cast<int>(my)});
         }
@@ -257,31 +292,118 @@ void CoverageGrid::updateDynamicObstacles(const std::vector<Pose2D> & points)
 
 void CoverageGrid::updateCovered(const Pose2D & pose)
 {
-  if (!ready_) { return; }
-  const double radius = config_.sweep_width * 0.5;
-  if (!has_last_pose_) {
-    markDisk(pose.x, pose.y, radius, CoverageCell::COVERED, true, true);
-    last_pose_ = pose;
-    has_last_pose_ = true;
+  updateTools(pose, {true, true, false, false});
+}
+
+void CoverageGrid::stampTools(const Pose2D & p, const ToolFeedback & f)
+{
+  const double c = std::cos(p.theta), s = std::sin(p.theta);
+  const double res = info_.resolution;
+  const auto visit = [&](double x, double y, double r, bool bar) {
+    const double wx = p.x + c*x - s*y, wy = p.y + s*x + c*y;
+    const double span = r + res;
+    const double gx = (wx - info_.origin.position.x) / res;
+    const double gy = (wy - info_.origin.position.y) / res;
+    const double pad = span / res;
+    if (gx + pad < 0 || gy + pad < 0 || gx - pad > info_.width || gy - pad > info_.height) return;
+    const int x0 = static_cast<int>(std::max(0., gx - pad));
+    const int y0 = static_cast<int>(std::max(0., gy - pad));
+    for (int my = y0; my < static_cast<int>(info_.height) && my <= gy + pad; ++my) {
+      for (int mx = x0; mx < static_cast<int>(info_.width) && mx <= gx + pad; ++mx) {
+        const double dx = (mx+0.5-gx)*res, dy = (my+0.5-gy)*res;
+        if (bar ? (std::fabs(c*dx+s*dy) > res*0.5 || std::fabs(c*dy-s*dx) > r)
+                : (dx*dx + dy*dy > r*r)) continue;
+        const int i = index(mx, my);
+        if (dynamic_[i] || (cells_[i] != CoverageCell::UNCOVERED &&
+                            cells_[i] != CoverageCell::COVERED)) continue;
+        if (bar) {
+          if (quality_[i] & Pending) quality_[i] = (quality_[i] & ~Pending) | Collected;
+        } else {
+          if (f.brushing) {
+            cells_[i] = CoverageCell::COVERED;
+            covered_history_[i] = 1;
+          }
+          if (f.spraying && config_.recovery_width > 0)
+            quality_[i] = (quality_[i] & ~Collected) | Pending;
+        }
+      }
+    }
+  };
+  // Collect first. Simultaneous new spray can never certify this cell as collected.
+  if (f.collecting && config_.recovery_width > 0)
+    visit(config_.recovery_x, config_.recovery_y, config_.recovery_width*0.5, true);
+  if (f.brushing || f.spraying)
+    visit(config_.tool_offset_x, config_.tool_offset_y, config_.tool_width*0.5, false);
+}
+
+void CoverageGrid::updateTools(const Pose2D & pose, const ToolFeedback & f)
+{
+  if (!ready_ || !f.valid || !std::isfinite(pose.x) || !std::isfinite(pose.y) ||
+      !std::isfinite(pose.theta)) {
+    breakSweep();
     return;
   }
-  const double dx = pose.x - last_pose_.x;
-  const double dy = pose.y - last_pose_.y;
-  const double distance = std::hypot(dx, dy);
-  const double step = std::max(info_.resolution * 0.5, 0.01);
-  const int count = std::max(1, static_cast<int>(std::ceil(distance / step)));
-  for (int i = 1; i <= count; ++i) {
-    const double ratio = static_cast<double>(i) / static_cast<double>(count);
-    markDisk(last_pose_.x + ratio * dx, last_pose_.y + ratio * dy,
-             radius, CoverageCell::COVERED, true, true);
+  // Only interpolate channels known active at both ends.
+  if (has_last_pose_) {
+    const ToolFeedback both{true, f.brushing && previous_tools_.brushing,
+      f.spraying && previous_tools_.spraying, f.collecting && previous_tools_.collecting};
+    const double radius = std::max(std::hypot(config_.tool_offset_x, config_.tool_offset_y),
+        std::hypot(config_.recovery_x, config_.recovery_y) + config_.recovery_width*0.5);
+    const double angle = std::remainder(pose.theta - last_pose_.theta, 2*M_PI);
+    const double travel = pose.distanceTo(last_pose_) + radius * std::fabs(angle);
+    const double steps = std::ceil(2*travel/info_.resolution);
+    if (steps > 1 && steps < 10000) {
+      for (int k = 1; k < static_cast<int>(steps); ++k) {
+        const double u = k/steps;
+        stampTools({last_pose_.x + u*(pose.x-last_pose_.x),
+                    last_pose_.y + u*(pose.y-last_pose_.y), last_pose_.theta+u*angle}, both);
+      }
+    }
   }
+  stampTools(pose, f);
   last_pose_ = pose;
+  previous_tools_ = f;
+  has_last_pose_ = true;
+}
+
+bool CoverageGrid::observeDefect(const Pose2D & point, bool water)
+{
+  int x, y;
+  if (!ready_ || quality_.empty() || !std::isfinite(point.x) || !std::isfinite(point.y) ||
+      !worldToCell(point.x, point.y, x, y)) return false;
+  const int i = index(x, y);
+  if (cells_[i] != CoverageCell::COVERED || dynamic_[i]) return false;
+  auto & q = quality_[i];
+  if (water) {
+    q = (q & ~Collected) | Wet | Pending;
+    return false;
+  }
+  q |= Dirt;
+  if (!config_.resweep_dirt || (q & (Retried | Pending | Wet))) return false;
+  q |= Retried;
+  cells_[i] = CoverageCell::UNCOVERED;
+  covered_history_[i] = 0;
+  return true;
+}
+
+CleaningStats CoverageGrid::cleaningStats() const
+{
+  CleaningStats stats;
+  for (const auto bits : quality_) {
+    stats.pending += !!(bits & Pending);
+    stats.collected += !!(bits & Collected);
+    stats.wet_alerts += !!(bits & Wet);
+    stats.dirt_alerts += !!(bits & Dirt);
+    stats.retries += !!(bits & Retried);
+  }
+  return stats;
 }
 
 void CoverageGrid::resetPose(const Pose2D & pose)
 {
   last_pose_ = pose;
   has_last_pose_ = true;
+  previous_tools_ = {true, true, false, false};
 }
 
 bool CoverageGrid::passable(int mx, int my, bool avoid_dynamic) const
@@ -516,7 +638,7 @@ bool CoverageGrid::nextCoverageSegment(const Pose2D & pose, double max_length,
   const int cols_lo = scan_vertical_ ? by0 : bx0;
   const int cols_hi = scan_vertical_ ? by1 : bx1;
   const int row_step = std::max(1, static_cast<int>(
-    std::lround(config_.sweep_width / info_.resolution)));
+    std::floor(config_.tool_width / info_.resolution + 1e-9)));
   // 行线不要贴着区域 bbox 边界: 贴边时机器人一路压线, 频繁触发"出界限速"
   // (实测平均速度只有 0.107 m/s, 预期 0.45). 内缩半个清扫宽度, 外圈由
   // sweep_width/2 的清扫盘覆盖, 不会漏.
@@ -531,7 +653,10 @@ bool CoverageGrid::nextCoverageSegment(const Pose2D & pose, double max_length,
   int best_row = -1;
   double best_score = 0.0;
   bool best_long = false;
-  for (int r = r_lo; r <= r_hi; r += row_step) {
+  const int anchor_row = scan_vertical_ ? sx : sy;
+  int phase = (anchor_row - r_lo) % row_step;
+  if (phase < 0) phase += row_step;
+  for (int r = r_lo + phase; r <= r_hi; r += row_step) {
     int lo_c = -1;
     int hi_c = -1;
     for (int c = cols_lo; c <= cols_hi; ++c) {
@@ -763,7 +888,10 @@ bool CoverageGrid::buildRoute(const Pose2D & pose, std::vector<Pose2D> & route) 
   std::vector<float> dist(cells_.size(), kInf);
   for (int y = by0; y <= by1; ++y) {
     for (int x = bx0; x <= bx1; ++x) {
-      if (cells_[index(x, y)] == CoverageCell::OUTSIDE) { dist[index(x, y)] = 0.0f; }
+      // When the polygon touches the map/bounding box, the first outside
+      // pixel can be absent from this transform. Seed that virtual neighbour.
+      if (cells_[index(x, y)] == CoverageCell::OUTSIDE) dist[index(x, y)] = 0.f;
+      else if (x == bx0 || y == by0 || x == bx1 || y == by1) dist[index(x, y)] = 1.f;
     }
   }
   for (int y = by0; y <= by1; ++y) {
@@ -823,7 +951,7 @@ bool CoverageGrid::buildRoute(const Pose2D & pose, std::vector<Pose2D> & route) 
           if (dist[index(nbx[k], nby[k])] < target) { crossing = true; }
         }
         if (!crossing) { continue; }
-        if (!passable(x, y, true)) { continue; }
+        if (!reach[i] || !passable(x, y, true)) { continue; }
         cand.push_back({x, y});
       }
     }
@@ -867,7 +995,6 @@ bool CoverageGrid::buildRoute(const Pose2D & pose, std::vector<Pose2D> & route) 
   // 沿扫掠方向切片; 可通行区间 1:1 延续 -> 同一单元; 分叉/合并/端点台阶 -> 切单元.
   // 每个单元内每条行线都是一整段, 这是"每行只取最长一段"那个 bug 的正解.
   const bool slice_along_x = !scan_vertical_;
-  const int sweep_cells = std::max(1, static_cast<int>(std::lround(config_.sweep_width / res)));
   const int doorway_cells = (config_.doorway_width > 0.0)
     ? std::max(1, static_cast<int>(std::lround(config_.doorway_width / res)))
     : 0;
@@ -1016,19 +1143,20 @@ bool CoverageGrid::buildRoute(const Pose2D & pose, std::vector<Pose2D> & route) 
     const int row_hi = row_range.second;
     const int lane_lo = lane_range.first;
     const int lane_hi = lane_range.second;
-    const int lane_edge_hi = along_x ? y1 : x1;
 
     std::vector<int> lanes;
-    // 第一条就直接放在"留边"上: 清扫盘半径 0.25 > 留边 0.15, 所以覆盖仍然到边界,
-    // 而车心不会贴边. (以前从 lane_lo + sweep/2 开始, 加上留边就双重内缩,
-    // 4x3 区域底部 0.15m 一条带扫不到, 覆盖率掉到 94.9%.)
-    for (int a = lane_lo; a <= lane_hi; a += sweep_cells) {
-      lanes.push_back(a);
-    }
-    // 收尾贴边: 上一条还没够到边界时补一条 (与上一条重叠 <= sweep/2, F2C allow_overlap)
-    if (lanes.empty() ||
-        (lanes.back() + sweep_cells / 2 < lane_edge_hi && lane_hi > lanes.back())) {
-      lanes.push_back(lane_hi);
+    const int max_lane_step = std::max(1, static_cast<int>(
+      std::floor((config_.tool_width - config_.overlap) / res + 1e-9)));
+    const int lane_span = lane_hi - lane_lo;
+    if (lane_span <= 0) {
+      lanes.push_back(lane_lo);
+    } else {
+      const int intervals = std::max(1, static_cast<int>(
+        std::ceil(static_cast<double>(lane_span) / static_cast<double>(max_lane_step))));
+      for (int i = 0; i <= intervals; ++i) {
+        lanes.push_back(static_cast<int>(std::lround(
+          lane_lo + static_cast<double>(i) * lane_span / intervals)));
+      }
     }
 
     std::vector<Swath> sws;
@@ -1067,8 +1195,20 @@ bool CoverageGrid::buildRoute(const Pose2D & pose, std::vector<Pose2D> & route) 
         const int sy1 = std::max(sw.my0, sw.my1);
         const int dx = (sx1 > sx0) ? 1 : 0;
         const int dy = (sy1 > sy0) ? 1 : 0;
-        for (int x = sx0, y = sy0; x <= sx1 && y <= sy1 && !need; x += dx, y += dy) {
-          if (cells_[index(x, y)] == CoverageCell::UNCOVERED) { need = true; }
+        const int half = static_cast<int>(std::floor(0.5*config_.tool_width/res));
+        for (int step = 0; step <= std::max(sx1-sx0,sy1-sy0) && !need; ++step) {
+          const int x = sx0+step*dx, y = sy0+step*dy;
+          if (cells_[index(x,y)] == CoverageCell::UNCOVERED) { need = true; break; }
+          if (!config_.resweep_dirt || quality_.empty()) continue;
+          for (int offset = -half; offset <= half; ++offset) {
+            const int xx = along_x ? x : x+offset, yy = along_x ? y+offset : y;
+            if (!cellInBounds(xx,yy)) continue;
+            const int ii = index(xx,yy);
+            if ((quality_[ii]&Retried) && cells_[ii] == CoverageCell::UNCOVERED) {
+              need = true;
+              break;
+            }
+          }
         }
         if (!need) { continue; }
         sws.push_back(sw);
@@ -1188,6 +1328,7 @@ bool CoverageGrid::buildRoute(const Pose2D & pose, std::vector<Pose2D> & route) 
     }
     return out.size() >= 2;
   };
+  bool disconnected = false;
   auto appendTransit = [&](const Pose2D & target) {
     if (std::hypot(target.x - prev.x, target.y - prev.y) <= res) { return; }
     if (lineClear(prev, target)) {
@@ -1196,7 +1337,8 @@ bool CoverageGrid::buildRoute(const Pose2D & pose, std::vector<Pose2D> & route) 
     }
     std::vector<Pose2D> pts;
     if (!gridPath(prev, target, pts)) {
-      appendTurnAndLine(target);
+      // A failed connector must never become a straight line through the obstacle.
+      disconnected = true;
       return;
     }
     // 起点原地对正, 其余折点直接走 (不插原地转标记, 否则每个折点都要停一下)
@@ -1217,9 +1359,17 @@ bool CoverageGrid::buildRoute(const Pose2D & pose, std::vector<Pose2D> & route) 
     if (seg.size() < 2) { continue; }
     const Pose2D r0 = cellToWorld(seg.front().first, seg.front().second);
     appendTransit(r0);
+    if (disconnected) { route.clear(); return false; }
     Pose2D cur_p = r0;
     for (size_t k = 1; k < seg.size(); ++k) {
       Pose2D p = cellToWorld(seg[k].first, seg[k].second);
+      if (!lineClear(cur_p,p)) {
+        prev = cur_p;
+        appendTransit(p);
+        if (disconnected) { route.clear(); return false; }
+        cur_p = p;
+        continue;
+      }
       prev_heading = std::atan2(p.y - cur_p.y, p.x - cur_p.x);
       p.theta = prev_heading;
       route.push_back(p);
@@ -1229,14 +1379,14 @@ bool CoverageGrid::buildRoute(const Pose2D & pose, std::vector<Pose2D> & route) 
   }
 
   auto appendArcTurn = [&](const Pose2D & from_pose, const Pose2D & to_pose,
-                           double h0) -> bool {
+                           double h0, bool probe = false) -> bool {
     const double r_max = config_.turn_radius;
     if (!(r_max > 0.0)) { return false; }
     const double dx = to_pose.x - from_pose.x;
     const double dy = to_pose.y - from_pose.y;
     const double along = dx * std::cos(h0) + dy * std::sin(h0);
     const double lat = -dx * std::sin(h0) + dy * std::cos(h0);   // 左正
-    if (std::fabs(along) > 0.30) { return false; }
+    if (std::fabs(along) > 0.5*res) { return false; }
     const double R = 0.5 * std::fabs(lat);
     if (R < 0.10 || R > r_max + 1e-6) { return false; }
     const double s = (lat > 0.0) ? 1.0 : -1.0;   // +1 左转(逆时针) / -1 右转
@@ -1255,6 +1405,7 @@ bool CoverageGrid::buildRoute(const Pose2D & pose, std::vector<Pose2D> & route) 
       if (!worldToCell(cx + R * std::cos(a), cy + R * std::sin(a), mx, my)) { return false; }
       if (!passable(mx, my, true)) { return false; }
     }
+    if (probe) return true;
     for (int i = 1; i <= steps; ++i) {
       const double t = static_cast<double>(i) / static_cast<double>(steps);
       const double a = a0 + sweep * t;
@@ -1300,6 +1451,39 @@ bool CoverageGrid::buildRoute(const Pose2D & pose, std::vector<Pose2D> & route) 
       std::reverse(strokes.begin(), strokes.end());
       for (auto & st : strokes) { std::swap(st.first, st.second); }
     }
+    // Compare only fully feasible, parallel half-circle connections. Never
+    // discard a swath or exchange endpoints without restoring its direction.
+    if (config_.skip_rows && config_.turn_radius > 0 && strokes.size() >= 3) {
+      auto alternate = strokes;
+      const size_t n = strokes.size();
+      size_t j = 0;
+      for (size_t i = 0; i < n; i += 2) alternate[j++] = strokes[i];
+      for (size_t i = n; i-- > 0;) if (i%2) alternate[j++] = strokes[i];
+      auto score = [&](auto & rows) {
+        double cost = 0;
+        for (size_t i = 1; i < n; ++i) {
+          const auto & a = rows[i-1];
+          auto & b = rows[i];
+          const double yaw = std::atan2(a.second.y-a.first.y, a.second.x-a.first.x);
+          if ((b.second.x-b.first.x)*std::cos(yaw) + (b.second.y-b.first.y)*std::sin(yaw) > 0)
+            std::swap(b.first,b.second);
+          if (!appendArcTurn(a.second,b.first,yaw,true)) return 1e12;
+          const double r = a.second.distanceTo(b.first)*0.5;
+          // Integrate curvature squared and add the outside strip missed by the bar.
+          const double side = std::copysign(1., (b.first.y-a.second.y)*std::cos(yaw)
+            - (b.first.x-a.second.x)*std::sin(yaw));
+          const double outer = std::hypot(config_.tool_offset_x, r-side*config_.tool_offset_y)
+            + config_.tool_width/2;
+          const double recovered = std::hypot(config_.recovery_x,
+            std::fabs(r-side*config_.recovery_y)+config_.recovery_width/2);
+          const double miss = config_.recovery_width > 0 ? std::max(0., outer-recovered) : 0.;
+          cost += M_PI*(r + config_.tool_width*config_.tool_width/r + 4*miss);
+        }
+        return cost;
+      };
+      auto adjacent = strokes;
+      if (score(alternate) < score(adjacent)) strokes.swap(alternate);
+    }
     for (const auto & st : strokes) {
       bool arc_done = false;
       if (std::hypot(st.first.x - prev.x, st.first.y - prev.y) > 0.5 * res) {
@@ -1307,8 +1491,12 @@ bool CoverageGrid::buildRoute(const Pose2D & pose, std::vector<Pose2D> & route) 
       }
       if (arc_done) {
         const Pose2D end = route.back();
+        prev_heading = end.theta;
+        prev = end;
         if (std::hypot(st.first.x - end.x, st.first.y - end.y) > 0.5 * res) {
           appendLine(end, st.first);
+          prev = st.first;
+          prev_heading = std::atan2(st.first.y - end.y, st.first.x - end.x);
         }
       } else {
         appendTransit(st.first);
@@ -1320,12 +1508,17 @@ bool CoverageGrid::buildRoute(const Pose2D & pose, std::vector<Pose2D> & route) 
         const double row_heading = std::atan2(st.second.y - st.first.y,
                                               st.second.x - st.first.x);
         if (std::fabs(std::remainder(row_heading - prev_heading, 2.0 * M_PI)) > 1.4) {
-          Pose2D turn = st.first;
-          turn.theta = row_heading;
-          route.push_back(turn);
-          prev_heading = row_heading;
+          const double at_row = std::hypot(st.first.x - prev.x, st.first.y - prev.y);
+          if (at_row > 0.5 * res) appendTransit(st.first);
+          if (std::fabs(std::remainder(row_heading - prev_heading, 2.0 * M_PI)) > 1.4) {
+            Pose2D turn = st.first;
+            turn.theta = row_heading;
+            route.push_back(turn);
+            prev_heading = row_heading;
+          }
         }
       }
+      if (disconnected) { route.clear(); return false; }
       appendLine(st.first, st.second);
       prev = st.second;
       prev_heading = std::atan2(st.second.y - st.first.y, st.second.x - st.first.x);
@@ -1402,6 +1595,7 @@ void CoverageGrid::markUnreachable(const Pose2D & pose)
   for (size_t i = 0; i < cells_.size(); ++i) {
     if (cells_[i] == CoverageCell::UNCOVERED && reachable[i] == 0) {
       cells_[i] = CoverageCell::BLOCKED;
+    blocked_history_[i] = 1;
     }
   }
 }
@@ -1415,6 +1609,7 @@ size_t CoverageGrid::markComponentBlocked(const Pose2D & seed)
   std::queue<std::pair<int, int>> queue;
   queue.push({sx, sy});
   cells_[index(sx, sy)] = CoverageCell::BLOCKED;
+    blocked_history_[index(sx, sy)] = 1;
   size_t count = 0;
   const int dx[4] = {-1, 0, 1, 0};
   const int dy[4] = {0, -1, 0, 1};
@@ -1429,6 +1624,7 @@ size_t CoverageGrid::markComponentBlocked(const Pose2D & seed)
       const int idx = index(nx, ny);
       if (cells_[idx] != CoverageCell::UNCOVERED) { continue; }
       cells_[idx] = CoverageCell::BLOCKED;
+      blocked_history_[idx] = 1;
       queue.push({nx, ny});
     }
   }
