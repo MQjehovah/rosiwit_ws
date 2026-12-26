@@ -1049,6 +1049,36 @@ struct LocalizationTestAccess {
         EXPECT_NE(o6.id.map_generation, o1.id.map_generation);
     }
 
+    // 计票单位的配置取值: 字符串 frame / view / session / day, 数字 0~3 也认 (以前数字被静默忽略)。
+    static void verifyUnitConfigParsing() {
+        const std::string root = wmMkRoot();
+        ASSERT_FALSE(root.empty());
+        struct Case {
+            const char* value;
+            view_voting::VoteUnit kind;
+        };
+        const Case cases[] = {
+            {"0", view_voting::VoteUnit::Frame},
+            {"frame", view_voting::VoteUnit::Frame},
+            {"1", view_voting::VoteUnit::View},
+            {"view", view_voting::VoteUnit::View},
+            {"2", view_voting::VoteUnit::Session},
+            {"session", view_voting::VoteUnit::Session},
+            {"3", view_voting::VoteUnit::Day},
+            {"day", view_voting::VoteUnit::Day},
+            {"fortnight", view_voting::VoteUnit::View},      // 未识别: 报出来, 回落到类默认
+        };
+        for (const Case& c : cases) {
+            const std::string config = root + "/unit.yaml";
+            wmWriteConfig(config, std::string("    persistency_unit: ") + c.value + "\n");
+            auto loc = wmPipe(config);
+            ASSERT_TRUE(loc) << c.value;
+            const PoseStamped a;
+            const auto o = loc->makeFrameObservation(a, 100.0, true);
+            EXPECT_EQ(o.unit.kind, c.kind) << "persistency_unit: " << c.value;
+        }
+    }
+
     // 光束表 -> 帧末车体系: 光心与端点走同一条路 (同一个去畸变模型); 高度带外的束作废。
     static void verifyBeamPreparation() {
         const std::string root = wmMkRoot();
@@ -1268,6 +1298,9 @@ TEST(LocalizationPipeline, WorkingMapFileProtectionRecoversAfterSwitch) {
 // ---- 观测身份、光束表与结算 (P2 后半, 2026-12-27) ----
 TEST(LocalizationPipeline, ObservationIdentityIsAssignedAtCapture) {
     LocalizationTestAccess::verifyObservationIdentity();
+}
+TEST(LocalizationPipeline, VoteUnitAcceptsNamesAndNumbers) {
+    LocalizationTestAccess::verifyUnitConfigParsing();
 }
 TEST(LocalizationPipeline, BeamsFollowTheSameDeskewAsTheScan) {
     LocalizationTestAccess::verifyBeamPreparation();

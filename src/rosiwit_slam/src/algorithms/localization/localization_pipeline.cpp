@@ -696,11 +696,23 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         m_maintainer_cfg.max_rmse = getv<double>(mtc, "max_rmse", m_maintainer_cfg.max_rmse);
         m_maintainer_cfg.write_min_fitness =
             getv<double>(mtc, "write_min_fitness", m_maintainer_cfg.write_min_fitness);
+        // 计票单位的取值: frame / view / session / day (MaintainerConfig 里是 0..3)。数字写法也认 ——
+        // 嵌入 YAML 的测试和旧配置里有写 0 的, 以前被静默忽略、落到类默认的 view (2026-12-27)。
         const std::string wu = getv<std::string>(mtc, "persistency_unit", "session");
-        if (wu == "frame")        m_maintainer_cfg.persistency_unit = 0;
-        else if (wu == "view")    m_maintainer_cfg.persistency_unit = 1;
-        else if (wu == "session") m_maintainer_cfg.persistency_unit = 2;
-        else if (wu == "day")     m_maintainer_cfg.persistency_unit = 3;
+        int unit = -1;
+        if (wu == "frame") unit = 0;
+        else if (wu == "view") unit = 1;
+        else if (wu == "session") unit = 2;
+        else if (wu == "day") unit = 3;
+        else if (wu.size() == 1 && wu[0] >= '0' && wu[0] <= '3') unit = wu[0] - '0';
+        if (unit >= 0) {
+            m_maintainer_cfg.persistency_unit = unit;
+        } else {
+            static const char* kUnitNames[] = {"frame", "view", "session", "day"};
+            const int d = m_maintainer_cfg.persistency_unit;
+            std::cerr << "[maintainer] persistency_unit 未识别: " << wu << " (应是 frame / view / session / day), 回落到 "
+                      << kUnitNames[(d >= 0 && d <= 3) ? d : 1] << std::endl;
+        }
         m_maintainer_cfg.persistency_hit_gain      = getv<double>(mtc, "persistency_hit_gain", m_maintainer_cfg.persistency_hit_gain);
         m_maintainer_cfg.persistency_sigma_hit  = getv<double>(mtc, "persistency_sigma_hit", m_maintainer_cfg.persistency_sigma_hit);
         m_maintainer_cfg.persistency_sigma_free = getv<double>(mtc, "persistency_sigma_free", m_maintainer_cfg.persistency_sigma_free);
