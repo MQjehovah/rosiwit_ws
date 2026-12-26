@@ -102,7 +102,7 @@ struct MatchResult {
     // 没有已学习的点、分母为零、或没有权重通道 (联合目标) 时都是 −1: 报告未知, 不能当作授权成功。
     double q_support = -1.0;
     double stable_coverage = -1.0;
-    // JtJ 6x6 Hessian 的特征分解 (order: [rot(3), trans(3)]): 供上层做
+    // ---- JtJ 6x6 Hessian 的特征分解 (order: [rot(3), trans(3)]): 供上层做
     // 退化方向的部分更新 (弱观测方向保留先验). 小配准器可能不填.
     bool   has_hessian = false;
     Eigen::Matrix<double, 6, 1> hess_eigvals = Eigen::Matrix<double, 6, 1>::Zero();
@@ -125,6 +125,13 @@ struct MatchResult {
     // 40m+ 远点) σ≈0.07°, 被近处物体包围的静止帧 (280 点, 3.6m 内) σ≈1° 且解沿"倾斜+高度"斜沟偏离真值。
     // 全 -1 = 求解器没有给出 (非 fast_gicp 引擎)。
     Eigen::Matrix2d tilt_cov = Eigen::Matrix2d::Constant(-1.0);
+};
+
+/// 匹配目标的旁算通道 (2026-12-27, 任务书 5.2; P3): 与目标的 w 数组同下标, 不参与配准, 只算诊断量。
+/// 由维护器在建目标时填写 (keepMatchable), 与 w 一起裁剪、过滤、交给配准器。
+struct TargetQual {
+    std::vector<float> q;         // Q = W·(1−V)², 未学习的点为 0 (不计入学习锚统计)
+    std::vector<uint8_t> anchor;  // 1 = 学习锚候选
 };
 
 // ==================== 配准器配置 ====================

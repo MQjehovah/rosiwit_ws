@@ -187,6 +187,76 @@ TEST(WChannel, CoverageUsesParallelW) {
     EXPECT_LT(no_w.w_support, 0.0);
 }
 
+// ---- 4b. 变化学习的旁算诊断 (2026-12-27, 任务书 5.2): q_support / stable_coverage 只认旁算通道;
+//          目标里没有已学习的点 (ΣQ = 0) 或没有通道时报未知 (-1), 不报 0 ----
+TEST(WChannel, CoverageReportsQAndStableCoverage) {
+    CloudType::Ptr target(new CloudType());
+    target->push_back(mkPt(0.0f, 0.0f));    // 学习锚, Q = 0.8
+    target->push_back(mkPt(10.0f, 0.0f));   // 可匹配但不是锚, Q = 0.2
+    pcl::KdTreeFLANN<PointType> kd;
+    kd.setInputCloud(target);
+    CloudType::Ptr scan(new CloudType());
+    scan->push_back(mkPt(0.0f, 0.0f));      // 配上锚点
+    scan->push_back(mkPt(10.0f, 5.0f));     // 配不上
+    std::vector<float> w{128.0f * kT, 128.0f * kT};
+    TargetQual qual;
+    qual.q = {0.8f, 0.2f};
+    qual.anchor = {1u, 0u};
+    const Eigen::Matrix4d T = Eigen::Matrix4d::Identity();
+
+    const CoverageStats with = evaluateCoverage(kd, *scan, T, 0.5, 3000, &w, &qual);
+    EXPECT_NEAR(with.q_support, 0.8, 1e-6);          // 0.8 / (0.8 + 0.2)
+    EXPECT_NEAR(with.stable_coverage, 0.5, 1e-6);    // 1 个内点落在锚上 / 2 个参与评估的扫描点
+    const CoverageStats no_qual = evaluateCoverage(kd, *scan, T, 0.5, 3000, &w, nullptr);
+    EXPECT_LT(no_qual.q_support, 0.0);
+    EXPECT_LT(no_qual.stable_coverage, 0.0);
+    TargetQual unlearned;                             // 没有已学习的点: ΣQ = 0
+    unlearned.q = {0.0f, 0.0f};
+    unlearned.anchor = {0u, 0u};
+    const CoverageStats none = evaluateCoverage(kd, *scan, T, 0.5, 3000, &w, &unlearned);
+    EXPECT_LT(none.q_support, 0.0);
+    EXPECT_LT(none.stable_coverage, 0.0);
+    EXPECT_NEAR(none.w_support, 0.5, 1e-6);           // 原 W 支撑率不受影响
+}
+
+// ---- 6. 资格下降 (2026-12-27, 任务书第 6 节): 退出匹配的点从局部地图里消失, 其余点的 w 下标不错位;
+//         同一体素里已有的点不重复插 ----
+TEST(WChannel, RemovedWorldPointLeavesTheLocalMap) {
+    auto model = std::make_shared<MapModel>();
+    model->push(mkPt(0.0f, 0.0f), VoxelMeta{0, 128.0f * kT, 0.5f});
+    model->push(mkPt(1.0f, 0.0f), VoxelMeta{0, 128.0f * kT, 0.5f});
+    KeyframeSubmapProvider provider;
+    LocalMapConfig cfg;
+    cfg.voxel_resolution = 0.0;
+    cfg.radius = 60.0;
+    cfg.max_keyframes = 5;
+    provider.configure(cfg);
+    provider.setModel("", model);
+    {
+        std::vector<float> w0;
+        provider.getLocalMap(mkPose(0.0, 0.0), w0);   // 兜底虚拟关键帧在第一次查询时才建; 之后才能往上加
+    }
+    provider.addWorldPoint(2.0f, 0.0f, 0.0f, 100.0f * kT);    // 升格的新结构
+    provider.addWorldPoint(2.05f, 0.0f, 0.0f, 100.0f * kT);   // 同一体素: 不重复插
+    std::vector<float> w;
+    auto local = provider.getLocalMap(mkPose(0.0, 0.0), w);
+    ASSERT_EQ(local->size(), 3u);
+    ASSERT_EQ(w.size(), 3u);
+    int n2 = 0;
+    for (const auto& p : local->points)
+        if (std::fabs(p.x - 2.0f) < 1e-3f) ++n2;
+    EXPECT_EQ(n2, 1);
+
+    provider.removeWorldPoint(2.0f, 0.0f, 0.0f, 0.3);        // 退出匹配
+    local = provider.getLocalMap(mkPose(0.0, 0.0), w);
+    ASSERT_EQ(local->size(), 2u);
+    ASSERT_EQ(w.size(), 2u);
+    for (size_t i = 0; i < local->size(); ++i) {
+        EXPECT_TRUE(std::fabs(local->points[i].x) < 1e-4f || std::fabs(local->points[i].x - 1.0f) < 1e-4f);
+        EXPECT_FLOAT_EQ(w[i], 128.0f * kT);
+    }
+}
+
 // ---- 5. 弱观测 != 丢定位 ----
 // 2026-12-04: 内点数不再参与健康判定. 一帧低分扫描只要被接收判据认可 (ICP 明显更优, 或预测
 // 位姿本身已被地图解释并通过新息检验), 就是可用证据; 点数只保留匹配器 "够不够解算" 的下限.

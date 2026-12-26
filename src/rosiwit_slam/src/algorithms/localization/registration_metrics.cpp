@@ -39,7 +39,8 @@ CoverageStats evaluateCoverage(const pcl::KdTreeFLANN<PointType>& kdtree,
                                const Eigen::Matrix4d& T,
                                double inlier_dist,
                                int max_points,
-                               const std::vector<float>* target_w) {
+                               const std::vector<float>* target_w,
+                               const TargetQual* qual) {
     CoverageStats s;
     const int n = static_cast<int>(scan.size());
     if (n == 0) return s;
@@ -54,7 +55,10 @@ CoverageStats evaluateCoverage(const pcl::KdTreeFLANN<PointType>& kdtree,
     // 这里不再从 point.intensity 猜 (intensity 保留反射率语义)。
     const CloudType::ConstPtr tcloud = kdtree.getInputCloud();
     const bool has_w = target_w && tcloud && target_w->size() == tcloud->size();
+    const bool has_q = has_w && qual && qual->q.size() == tcloud->size() && qual->anchor.size() == tcloud->size();
     double w_all = 0.0, w_in = 0.0;
+    double q_all = 0.0, q_in = 0.0;
+    int anchor_inl = 0;
     double sum = 0.0;
     int used = 0;
     for (int i = 0; i < n; i += step) {
@@ -65,13 +69,19 @@ CoverageStats evaluateCoverage(const pcl::KdTreeFLANN<PointType>& kdtree,
         qp.y = static_cast<float>(q.y());
         qp.z = static_cast<float>(q.z());
         if (kdtree.nearestKSearch(qp, 1, idx, sq) <= 0) continue;
-        const double tw = has_w ? (*target_w)[static_cast<size_t>(idx[0])] : 0.0;
+        const size_t ti = static_cast<size_t>(idx[0]);
+        const double tw = has_w ? (*target_w)[ti] : 0.0;
         w_all += tw;
+        if (has_q) q_all += qual->q[ti];
         ++used;
         if (sq[0] <= thr2) {
             ++s.inliers; sum += std::sqrt(sq[0]);
             w_in += tw;
             if (tw >= map_evidence::kDefaultAnchorW) ++s.inl128;   // 旧刻度的 128
+            if (has_q) {
+                q_in += qual->q[ti];
+                if (qual->anchor[ti]) ++anchor_inl;
+            }
         }
     }
     s.total = used;
@@ -79,6 +89,9 @@ CoverageStats evaluateCoverage(const pcl::KdTreeFLANN<PointType>& kdtree,
         s.coverage = static_cast<double>(s.inliers) / used;
         if (s.inliers > 0) s.mean_dist = sum / s.inliers;
         if (has_w && w_all > 0.0) s.w_support = w_in / w_all;   // 位姿被已确认结构支撑的比例
+        // 旁算 (任务书 5.2): 目标里没有已学习的点 (ΣQ = 0) 时报告未知, 不报 0。
+        if (has_q && q_all > 0.0) s.q_support = q_in / q_all;
+        if (has_q && q_all > 0.0) s.stable_coverage = static_cast<double>(anchor_inl) / used;
     }
     return s;
 }

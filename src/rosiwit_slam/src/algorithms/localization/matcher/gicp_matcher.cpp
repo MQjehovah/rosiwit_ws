@@ -63,8 +63,13 @@ void GicpMatcher::setTargetVoxelized(const CloudType::Ptr& target,
     setTargetImpl(target, true, &w);
 }
 
+void GicpMatcher::setTargetVoxelized(const CloudType::Ptr& target, const std::vector<float>& w,
+                                     const TargetQual& qual) {
+    setTargetImpl(target, true, &w, &qual);
+}
+
 void GicpMatcher::setTargetImpl(const CloudType::Ptr& target, bool voxelized,
-                                const std::vector<float>* w) {
+                                const std::vector<float>* w, const TargetQual* qual) {
     // 调用方声明目标已按同一分辨率体素化 -> 不再跑一遍 VoxelGrid (每次建目标省 ~30ms);
     // 已经是每体素一个点的云再降采样结果不变, 只省时间。
     m_target = voxelized ? target : downsampleCloud(target, m_cfg.targetVoxel());
@@ -72,10 +77,16 @@ void GicpMatcher::setTargetImpl(const CloudType::Ptr& target, bool voxelized,
     // w 与点同 index 才收 (voxelized 才能保证); 否则清空 = w_support 未填 (-1)。
     if (voxelized && w && w->size() == m_target->size()) m_target_w = *w;
     else                                                 m_target_w.clear();
+    // 旁算通道同理 (与 w 一起收、一起作废)。
+    m_target_qual = TargetQual{};
+    if (voxelized && w && w->size() == m_target->size() && qual && qual->q.size() == m_target->size() &&
+        qual->anchor.size() == m_target->size())
+        m_target_qual = *qual;
     // 退化目标守卫: 点数过少时 GICP 协方差估计无意义且会段错误, 置空让 match() 走拒绝分支
     if (m_target->size() < static_cast<size_t>(std::max(1, m_cfg.min_match_points)))
         m_target->clear();
     if (m_target_w.size() != m_target->size()) m_target_w.clear();   // 目标被清空/截断时权重同步作废
+    if (m_target_qual.q.size() != m_target->size()) m_target_qual = TargetQual{};
     if (!m_target->empty()) m_kdtree.setInputCloud(m_target);
     // 目标的全部预处理在 setTarget 里做完 (谁调 setTarget 谁付钱): 上面的 KD 树 + 这里交给 GICP
     // (PCL 的目标树 + 目标协方差, 9 万点约 200ms)。之前 setInputTarget 推迟到第一次 align 才调,
@@ -200,10 +211,13 @@ bool GicpMatcher::match(const CloudType::Ptr& scan, const PoseStamped& guess,
     }
     const auto t2 = std::chrono::steady_clock::now();
     const CoverageStats cs = ::rosiwit_slam::evaluateCoverage(m_kdtree, *src, T, m_cfg.inlier_dist, 3000,
-                                              m_target_w.empty() ? nullptr : &m_target_w);
+                                              m_target_w.empty() ? nullptr : &m_target_w,
+                                              m_target_qual.q.empty() ? nullptr : &m_target_qual);
     ms_eval = ms_since(t2);
     out.ms_eval = ms_eval;
     out.fitness = cs.coverage;
+    out.q_support = cs.q_support;            // 旁算诊断 (2026-12-27): 没有通道时是 −1
+    out.stable_coverage = cs.stable_coverage;
     // 退化扫描打折 (2026-11-23): 参与配准的点太少时 "覆盖率" 没有统计意义 ——
     // 被近处物体包围 (实车: 雷达四面 0.6~3.7m 全是遮挡, 降采样后仅 240 点) 时任何位姿
     // 都能拿 1.000, 节点据此判 "localized after 3 healthy frames" 并把位姿冻住.

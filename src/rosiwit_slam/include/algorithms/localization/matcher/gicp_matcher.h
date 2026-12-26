@@ -28,6 +28,9 @@ public:
     void setTarget(const CloudType::Ptr& target, const std::vector<float>& w) override;
     void setTargetVoxelized(const CloudType::Ptr& target,
                             const std::vector<float>& w) override;
+    /// 带旁算通道 (2026-12-27, P3): q 与 anchor 和 target 同 index, 只算 q_support / stable_coverage。
+    void setTargetVoxelized(const CloudType::Ptr& target, const std::vector<float>& w,
+                            const TargetQual& qual) override;
 
     // 目标协方差复用缓存 (进程内, 按点位置; 见 ScanMatcherConfig::target_cov_reuse)
     static void setTargetCovReuseEnabled(bool on);
@@ -40,7 +43,7 @@ public:
 
 protected:
     void setTargetImpl(const CloudType::Ptr& target, bool voxelized,
-                       const std::vector<float>* w = nullptr);
+                       const std::vector<float>* w = nullptr, const TargetQual* qual = nullptr);
     /// 求解核心: 从 guess_T 出发把 src 对齐到 m_target。返回 false = 未收敛/失败。
     /// GicpMatcher 用 GICP 引擎; LioMatcher 覆写为 iEKF 点到面。评分在 match() 中共用。
     virtual bool align(const CloudType::Ptr& src, const Eigen::Matrix4d& guess_T,
@@ -51,6 +54,8 @@ protected:
     CloudType::Ptr m_target;
     /// 与 m_target 同 index 的权重 (空 = 未提供; 此时 w_support 保持 -1)
     std::vector<float> m_target_w;
+    /// 与 m_target 同 index 的旁算通道 (空 = 未提供; q_support / stable_coverage 保持 -1)
+    TargetQual m_target_qual;
     pcl::KdTreeFLANN<PointType> m_kdtree;
     std::unique_ptr<pcl::Registration<PointType, PointType>> m_gicp;
     // 引擎是 fast_gicp 系 (FastGICP / FastVGICP, 都派生自 LsqRegistration) 时指向它, 否则为空:

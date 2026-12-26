@@ -209,6 +209,291 @@ struct LocalizationTestAccess {
         ASSERT_TRUE(loc.runGlobalRelocOnce());
     }
 
+    // ---- 资格的升降在流水线里的落点 (任务书第 6 节; 2026-12-27, P3) ----
+    // 帧边界: 升格的点进 provider, 降格的点从 provider 里删 (store 的删除交给帧尾)。
+    static void verifyEligibilityPropagation() {
+        const std::string root = wmMkRoot();
+        ASSERT_FALSE(root.empty());
+        const std::string folder = root + "/floor1";
+        ASSERT_EQ(::mkdir(folder.c_str(), 0700), 0);
+        const std::string config = root + "/test.yaml";
+        std::ofstream(config) << "localization:\n  pipeline:\n    relocalizer: none\n"
+                                 "    map_maintainer: overlay\n    motion_prior: constant_velocity\n"
+                                 "    matcher: pp_icp\n    local_map: keyframe_submap\n"
+                                 "  local_map:\n    use_map_keyframes: true\n    voxel_resolution: 0.3\n"
+                                 "  maintainer:\n    shadow: false\n";
+        auto loc = wmPipe(config);
+        ASSERT_TRUE(loc);
+        auto& cfg = loc->m_maintainer_cfg;
+        cfg.voxel = 0.3;
+        cfg.persistency_unit = 0;
+        cfg.persistency_hit_gain = 8 * kT;
+        cfg.persist_hits = 1;
+        cfg.novel_min_cluster = 1;
+        cfg.delta_min = 0.0;
+        cfg.base_voxel_w = 128 * kT;
+        cfg.match_w_min = 128 * kT;
+        loc->m_maintainer->configure(cfg);
+        MapData data;                              // 底图点不在观测射线上 (射线沿 y = 0)
+        data.meta.map_id = folder + "/map";
+        KeyFrame k;
+        k.cloud.reset(new CloudType);
+        PointType base{};
+        base.x = 1.1f;
+        base.y = 2.0f;
+        k.cloud->push_back(base);
+        data.keyframes.push_back(k);
+        ASSERT_TRUE(loc->setMapData(data));
+        const auto merge = [&](float x, float y, int n) {
+            for (int i = 0; i < n; ++i) {
+                PoseStamped pose;
+                pose.time = 3.0;
+                CloudType::Ptr c(new CloudType);
+                PointType q{};
+                q.x = x;
+                q.y = y;
+                c->push_back(q);
+                MapUpdateWorker::Job job{MapUpdateWorker::Kind::Merge, pose, c, {}};
+                job.gen = loc->m_map_gen.load();
+                loc->onMapUpdateJob(job);
+            }
+        };
+        const PoseStamped center;
+        const auto countNovel = [](const CloudType::Ptr& t) {
+            int n = 0;
+            if (t)
+                for (const auto& p : t->points)
+                    if (std::fabs(p.x - 4.1f) < 1e-3f && std::fabs(p.y) < 1e-3f) ++n;
+            return n;
+        };
+        const auto inTarget = [&] {
+            std::vector<float> w;
+            const CloudType::Ptr t = loc->buildAnchoredTarget(center, &w);
+            EXPECT_EQ(w.size(), t->size());
+            return countNovel(t);
+        };
+        const auto inProvider = [&] {
+            std::vector<float> w;
+            return countNovel(loc->m_local_map->getLocalMap(center, w));
+        };
+
+        merge(4.1f, 0.0f, 20);                   // 新结构 (4.1, 0, 0): 每帧一票, 160/255 >= 128: 升格
+        EXPECT_EQ(inProvider(), 0) << "升格的通知还没到帧边界";
+        EXPECT_EQ(inTarget(), 0);
+        loc->applyEligibilityChanges();
+        EXPECT_EQ(inProvider(), 1);
+        EXPECT_EQ(inTarget(), 1);
+
+        cfg.novel_min_cluster = 1000;            // 远处的端点不要当新结构
+        loc->m_maintainer->configure(cfg);
+        const uint64_t tgt0 = loc->m_maintainer->targetRevision();
+        merge(8.1f, 0.0f, 5);                    // 5 张穿透 (光束正中穿过): 160 -> 120 < 128: 退出匹配
+        EXPECT_GT(loc->m_maintainer->targetRevision(), tgt0);
+        EXPECT_EQ(inTarget(), 0) << "建目标时做有效性过滤: 不等帧边界";
+        EXPECT_EQ(inProvider(), 1) << "provider 里的点要等帧边界才删";
+        loc->applyEligibilityChanges();
+        EXPECT_EQ(inProvider(), 0);
+
+        merge(4.1f, 0.0f, 2);                    // 回升到 136: 恢复 (帧边界把点重新加进 provider)
+        loc->applyEligibilityChanges();
+        EXPECT_EQ(inTarget(), 1);
+        EXPECT_EQ(inProvider(), 1) << "重新升格只插一次, 没有重复点";
+        loc->applyEligibilityChanges();
+        merge(4.1f, 0.0f, 1);
+        loc->applyEligibilityChanges();
+        EXPECT_EQ(inProvider(), 1) << "已在目标里的点不重复通知";
+    }
+
+    // store 路径 (radius_submap): 降格的点由地图更新线程交给 store 删除增量, 帧尾删掉。
+    static void verifyStoreErasesDemotedPoints() {
+        const std::string root = wmMkRoot();
+        ASSERT_FALSE(root.empty());
+        const std::string folder = root + "/floor1";
+        ASSERT_EQ(::mkdir(folder.c_str(), 0700), 0);
+        const std::string config = root + "/test.yaml";
+        std::ofstream(config) << "localization:\n  map_store: pcd\n  pipeline:\n    relocalizer: none\n"
+                                 "    map_maintainer: overlay\n    motion_prior: constant_velocity\n"
+                                 "    matcher: pp_icp\n    local_map: radius_submap\n"
+                                 "  maintainer:\n    shadow: false\n";
+        auto loc = wmPipe(config);
+        ASSERT_TRUE(loc);
+        auto& cfg = loc->m_maintainer_cfg;
+        cfg.voxel = 0.3;
+        cfg.persistency_unit = 0;
+        cfg.persistency_hit_gain = 8 * kT;
+        cfg.persist_hits = 1;
+        cfg.novel_min_cluster = 1;
+        cfg.delta_min = 0.0;
+        cfg.base_voxel_w = 128 * kT;
+        cfg.match_w_min = 128 * kT;
+        loc->m_maintainer->configure(cfg);
+        MapData data;
+        data.meta.map_id = folder + "/map";
+        KeyFrame k;
+        k.cloud.reset(new CloudType);
+        PointType base{};
+        base.x = 1.1f;
+        base.y = 2.0f;
+        k.cloud->push_back(base);
+        data.keyframes.push_back(k);
+        ASSERT_TRUE(loc->setMapData(data));
+        const auto merge = [&](float x, int n) {
+            for (int i = 0; i < n; ++i) {
+                PoseStamped pose;
+                pose.time = 3.0;
+                CloudType::Ptr c(new CloudType);
+                PointType q{};
+                q.x = x;
+                c->push_back(q);
+                MapUpdateWorker::Job job{MapUpdateWorker::Kind::Merge, pose, c, {}};
+                job.gen = loc->m_map_gen.load();
+                loc->onMapUpdateJob(job);
+            }
+        };
+        const auto lifelong = [&] {
+            MapUpdateWorker::Job job{MapUpdateWorker::Kind::Lifelong, {}, {}, {}};
+            job.gen = loc->m_map_gen.load();
+            loc->onMapUpdateJob(job);
+        };
+        const auto inStore = [&] {
+            const CloudType::Ptr q = loc->m_store->queryRadius(Eigen::Vector3d(4.1, 0.0, 0.0), 0.05);
+            int n = 0;
+            if (q)
+                for (const auto& p : q->points)
+                    if (std::fabs(p.x - 4.1f) < 1e-3f) ++n;
+            return n;
+        };
+        const auto frameEnd = [&] {              // 帧尾: 跟踪线程把地图更新线程交来的增量交给 store
+            CloudType::Ptr d, e;
+            {
+                std::lock_guard<std::mutex> lk(loc->m_store_delta_mu);
+                d = std::move(loc->m_store_delta);
+                loc->m_store_delta.reset();
+                e = std::move(loc->m_store_erase);
+                loc->m_store_erase.reset();
+            }
+            if (e && !e->empty()) loc->m_store->erase(e);
+            if (d && !d->empty()) loc->m_store->insert(d);
+        };
+        ASSERT_TRUE(loc->m_store);
+        merge(4.1f, 20);
+        lifelong();
+        frameEnd();
+        EXPECT_EQ(inStore(), 1) << "升格的点进了 store";
+        cfg.novel_min_cluster = 1000;
+        loc->m_maintainer->configure(cfg);
+        merge(8.1f, 5);                          // 160 -> 120: 退出匹配
+        lifelong();
+        {
+            std::lock_guard<std::mutex> lk(loc->m_store_delta_mu);
+            EXPECT_TRUE(loc->m_store_erase && loc->m_store_erase->size() == 1u);
+        }
+        frameEnd();
+        EXPECT_EQ(inStore(), 0) << "降格的点从 store 里删掉";
+    }
+
+    // 配置: volatility_* 逐键校验, 一个键不合法只拒绝它自己。
+    static void verifyVolatilityConfig() {
+        const std::string root = wmMkRoot();
+        ASSERT_FALSE(root.empty());
+        const std::string config = root + "/test.yaml";
+        wmWriteConfig(config,
+                      "    volatility_mode: apply\n    volatility_half_life: 12.5\n    volatility_enter: 0.7\n"
+                      "    volatility_exit: 0.25\n    volatility_range: 20.0\n");
+        auto loc = wmPipe(config);
+        ASSERT_TRUE(loc);
+        const auto& cfg = loc->m_maintainer_cfg;
+        EXPECT_EQ(cfg.volatility_mode, 2);
+        EXPECT_DOUBLE_EQ(cfg.volatility_half_life, 12.5);
+        EXPECT_FLOAT_EQ(cfg.volatility_enter, 0.7f);
+        EXPECT_FLOAT_EQ(cfg.volatility_exit, 0.25f);
+        EXPECT_DOUBLE_EQ(cfg.volatility_range, 20.0);
+        EXPECT_EQ(loc->m_maintainer->volatilityStats().mode, rosiwit_slam::change_learning::Mode::Apply);
+
+        const std::string bad = root + "/bad.yaml";
+        wmWriteConfig(bad,
+                      "    volatility_mode: sometimes\n    volatility_half_life: 0\n    volatility_enter: 0.1\n"
+                      "    volatility_exit: 0.2\n    volatility_range: -1\n");
+        auto loc2 = wmPipe(bad);
+        ASSERT_TRUE(loc2);
+        const auto& c2 = loc2->m_maintainer_cfg;
+        EXPECT_EQ(c2.volatility_mode, 0) << "拼错的模式回落到 off";
+        EXPECT_DOUBLE_EQ(c2.volatility_half_life, rosiwit_slam::map_evidence::kVolatilityHalfLife);
+        EXPECT_FLOAT_EQ(c2.volatility_enter, rosiwit_slam::map_evidence::kVolatilityEnter) << "exit < enter 不成立: 拒绝 enter";
+        EXPECT_FLOAT_EQ(c2.volatility_exit, rosiwit_slam::map_evidence::kVolatilityExit);
+        EXPECT_DOUBLE_EQ(c2.volatility_range, rosiwit_slam::map_evidence::kVolatilityRangeM);
+        EXPECT_EQ(loc2->m_maintainer->volatilityStats().mode, rosiwit_slam::change_learning::Mode::Off);
+    }
+
+    // 存盘带完整 meta: apply 下学到的 V 与状态位写进文件, 读回与内存逐点相同; 只变 V 的一轮也能请求保存。
+    static void verifySaveCarriesVolatility() {
+        const std::string root = wmMkRoot();
+        ASSERT_FALSE(root.empty());
+        const std::string folder = root + "/floor1";
+        ASSERT_EQ(::mkdir(folder.c_str(), 0700), 0);
+        const std::string config = root + "/test.yaml";
+        wmWriteConfig(config, "    volatility_mode: apply\n");
+        auto loc = wmPipe(config);
+        ASSERT_TRUE(loc);
+        auto& cfg = loc->m_maintainer_cfg;
+        cfg.voxel = 0.3;
+        cfg.persistency_unit = 1;
+        cfg.view_min_trans = 2.0;
+        cfg.view_min_rot_deg = 180.0;
+        cfg.persistency_hit_gain = 8 * kT;
+        cfg.volatility_range = 0.5;
+        loc->m_maintainer->configure(cfg);
+        MapData data;
+        data.meta.map_id = folder + "/map";
+        KeyFrame k;
+        k.cloud.reset(new CloudType);
+        PointType base{};
+        base.x = 5.0f;
+        k.cloud->push_back(base);
+        data.keyframes.push_back(k);
+        ASSERT_TRUE(loc->setMapData(data));
+        // 一次访问 (块 (1, 0) 旁边两个相距 2 m 的视角, 走远 2.5 m 之外再走 2.5 m), 1 m/s
+        double t = 10.0;
+        double last_x = 4.6, last_y = 0.0;
+        const auto look = [&](double x, double y) {
+            t += std::hypot(x - last_x, y - last_y);   // 1 m/s: 不触发访问跟踪的中断检测
+            last_x = x;
+            last_y = y;
+            PoseStamped pose;
+            pose.rot = Eigen::Matrix3d::Identity();
+            pose.trans = Eigen::Vector3d(x, y, 0.0);
+            pose.time = t;
+            CloudType::Ptr c(new CloudType);
+            PointType q{};
+            q.x = 5.0f;                        // Merge 任务的点云是世界系: 端点正中底图点 (5, 0, 0)
+            q.y = 0.0f;
+            c->push_back(q);
+            MapUpdateWorker::Job job{MapUpdateWorker::Kind::Merge, pose, c, {}};
+            job.gen = loc->m_map_gen.load();
+            loc->onMapUpdateJob(job);
+        };
+        const auto visit = [&] {
+            look(4.6, 0.0);
+            look(6.6, 0.0);
+            look(6.6, -3.0);
+            look(6.6, -5.5);
+        };
+        visit();
+        visit();
+        const float learned = loc->m_model->meta[0].v;
+        ASSERT_NE(learned, 0.5f);
+        ASSERT_TRUE(wmDriveSave(*loc));
+        MapModel saved;
+        WorkingMapLoadResult info;
+        ASSERT_TRUE(saved.load(workingMapPath(folder + "/map"), &info));
+        ASSERT_EQ(saved.size(), loc->m_model->size());
+        for (size_t i = 0; i < saved.size(); ++i) {
+            EXPECT_FLOAT_EQ(saved.meta[i].v, loc->m_model->meta[i].v);
+            EXPECT_EQ(saved.meta[i].flags, loc->m_model->meta[i].flags);
+        }
+        EXPECT_EQ(rosiwit_slam::map_evidence::decodeState(saved.meta[0].flags), rosiwit_slam::map_evidence::OccState::Confirmed);
+    }
+
     static void verifyCommands() {
         LocalizationPipeline loc;
         runSearch(loc, [] {});
@@ -1301,6 +1586,18 @@ TEST(LocalizationPipeline, ObservationIdentityIsAssignedAtCapture) {
 }
 TEST(LocalizationPipeline, VoteUnitAcceptsNamesAndNumbers) {
     LocalizationTestAccess::verifyUnitConfigParsing();
+}
+TEST(LocalizationPipeline, EligibilityPropagationReachesProviderAndTarget) {
+    LocalizationTestAccess::verifyEligibilityPropagation();
+}
+TEST(LocalizationPipeline, StoreErasesDemotedPoints) {
+    LocalizationTestAccess::verifyStoreErasesDemotedPoints();
+}
+TEST(LocalizationPipeline, VolatilityConfigIsReadPerKey) {
+    LocalizationTestAccess::verifyVolatilityConfig();
+}
+TEST(LocalizationPipeline, SaveCarriesVolatility) {
+    LocalizationTestAccess::verifySaveCarriesVolatility();
 }
 TEST(LocalizationPipeline, BeamsFollowTheSameDeskewAsTheScan) {
     LocalizationTestAccess::verifyBeamPreparation();

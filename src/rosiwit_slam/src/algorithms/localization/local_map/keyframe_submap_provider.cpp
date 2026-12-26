@@ -123,7 +123,7 @@ void KeyframeSubmapProvider::buildFromMapFallback() {
         const auto& p = m_map->points[i];
         // 无模型时的旧路径: intensity 按旧刻度 (0~255) 承载 w, 换算到 0~1。
         const float w = use_meta ? m_model->meta[i].w : p.intensity * map_evidence::kTickUnit;
-        if (use_meta ? !mapPointMatchable(m_model->meta[i], commit_min_w)
+        if (use_meta ? !mapPointMatchable(m_model->meta[i], commit_min_w, m_cfg.isolate_volatile)
                      : !map_evidence::passesGate(w, map_evidence::kBaseMatchFloor)) continue;
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
         const long long cx = static_cast<long long>(std::floor(p.x / cell));
@@ -166,10 +166,38 @@ void KeyframeSubmapProvider::addWorldPoint(float x, float y, float z, float w) {
         const double d = dx * dx + dy * dy;
         if (d < bd) { bd = d; best = i; }
     }
+    // 同一体素里已经有它 (例如载图时 replayConfirmedCommits 补交过): 不重复插。
+    const double vox = m_cfg.voxel_resolution > 0 ? m_cfg.voxel_resolution : 0.3;
+    Kf& kf = m_kfs[best];
+    if (kf.w.size() == kf.world->size()) {
+        for (size_t j = 0; j < kf.world->size(); ++j) {
+            if (kf.w[j] <= 0.0f) continue;
+            const auto& p = kf.world->points[j];
+            if (std::fabs(p.x - x) < 0.5 * vox && std::fabs(p.y - y) < 0.5 * vox && std::fabs(p.z - z) < 0.5 * vox) return;
+        }
+    }
     pcl::PointXYZ qi;
     qi.x = x; qi.y = y; qi.z = z;
-    m_kfs[best].world->push_back(qi);
-    m_kfs[best].w.push_back(w);   // 已确认 (升格) 结构的 w 与点同步进目标
+    kf.world->push_back(qi);
+    kf.w.push_back(w);   // 已确认 (升格) 结构的 w 与点同步进目标
+}
+
+void KeyframeSubmapProvider::removeWorldPoint(float x, float y, float z, double voxel) {
+    if (m_kfs.empty()) return;
+    size_t best = 0; double bd = 1e18;
+    for (size_t i = 0; i < m_kfs.size(); ++i) {
+        const double dx = m_kfs[i].pose.trans.x() - x;
+        const double dy = m_kfs[i].pose.trans.y() - y;
+        const double d = dx * dx + dy * dy;
+        if (d < bd) { bd = d; best = i; }
+    }
+    Kf& kf = m_kfs[best];
+    if (kf.w.size() != kf.world->size()) return;
+    const double half = 0.5 * (voxel > 0 ? voxel : 0.3);
+    for (size_t j = 0; j < kf.world->size(); ++j) {
+        const auto& p = kf.world->points[j];
+        if (std::fabs(p.x - x) < half && std::fabs(p.y - y) < half && std::fabs(p.z - z) < half) kf.w[j] = 0.0f;
+    }
 }
 
 CloudType::Ptr KeyframeSubmapProvider::getLocalMap(const PoseStamped& pose) {
@@ -206,6 +234,7 @@ CloudType::Ptr KeyframeSubmapProvider::getLocalMap(const PoseStamped& pose,
         out->reserve(out->size() + wsrc->size());
         out_w.reserve(out_w.size() + wsrc->size());
         for (size_t j = 0; j < wsrc->points.size(); ++j) {
+            if (kf.w[j] <= 0.0f) continue;    // 退出匹配的点 (removeWorldPoint): 有效性过滤, 查询时跳过
             const auto& p = wsrc->points[j];
             PointType t;
             t.x = p.x; t.y = p.y; t.z = p.z;

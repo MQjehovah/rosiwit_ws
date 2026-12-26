@@ -731,6 +731,46 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
             m_view_tracker.configure(m_maintainer_cfg.view_min_trans, m_maintainer_cfg.view_min_rot_deg);
             m_unit_clock.configure(m_maintainer_cfg.persistency_session_hours);
         }
+        // 变化学习 (2026-12-27, 任务书 5.1、5.2; P3): 每个键单独校验 —— 不合法的回落到代码默认并报错指出
+        // 键名与取值, 其余键照常 (设计决议 5.3)。
+        {
+            const auto reject = [](const char* key, const std::string& val, const char* why) {
+                std::cerr << "[maintainer] 配置被拒绝, 使用默认值: localization.maintainer." << key << "=" << val
+                          << " (" << why << ")" << std::endl;
+            };
+            change_learning::Mode mode = static_cast<change_learning::Mode>(m_maintainer_cfg.volatility_mode);
+            const std::string vm = getv<std::string>(mtc, "volatility_mode", "");
+            if (!vm.empty()) {
+                if (change_learning::parseMode(vm, mode)) {
+                    m_maintainer_cfg.volatility_mode = static_cast<int>(mode);
+                } else {
+                    reject("volatility_mode", vm, "应是 off / observe / apply");
+                }
+            }
+            if (mtc["volatility_half_life"]) {
+                const double v = getv<double>(mtc, "volatility_half_life", -1.0);
+                if (std::isfinite(v) && v > 0.0) m_maintainer_cfg.volatility_half_life = v;
+                else reject("volatility_half_life", mtc["volatility_half_life"].as<std::string>(), "必须是大于 0 的数");
+            }
+            if (mtc["volatility_exit"]) {
+                const double v = getv<double>(mtc, "volatility_exit", -1.0);
+                if (std::isfinite(v) && v >= 0.0 && v < 1.0) m_maintainer_cfg.volatility_exit = static_cast<float>(v);
+                else reject("volatility_exit", mtc["volatility_exit"].as<std::string>(), "必须在 [0, 1) 内, 且小于 volatility_enter");
+            }
+            if (mtc["volatility_enter"]) {
+                const double v = getv<double>(mtc, "volatility_enter", -1.0);
+                if (std::isfinite(v) && v > 0.0 && v <= 1.0 && v > m_maintainer_cfg.volatility_exit)
+                    m_maintainer_cfg.volatility_enter = static_cast<float>(v);
+                else reject("volatility_enter", mtc["volatility_enter"].as<std::string>(), "必须在 (0, 1] 内, 且大于 volatility_exit");
+            }
+            if (mtc["volatility_range"]) {
+                const double v = getv<double>(mtc, "volatility_range", -1.0);
+                if (std::isfinite(v) && v > 0.0) m_maintainer_cfg.volatility_range = v;
+                else reject("volatility_range", mtc["volatility_range"].as<std::string>(), "必须是大于 0 的数 (米)");
+            }
+            m_isolate_volatile = (static_cast<change_learning::Mode>(m_maintainer_cfg.volatility_mode) ==
+                                  change_learning::Mode::Apply);
+        }
     }
     // ---- 动态点剔除 (experimental.dynamic_removal, 默认关) ----
     if (auto exp = loc["experimental"]) {
@@ -866,6 +906,8 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         // 重启后也不能凭"重启"进匹配目标 (与运行期"w 达到 match_w_min 才升格"是同一个门)。
         if (m_maintainer_name != "none" && m_maintainer_cfg.match_w_min > 0)
             m_local_map_cfg.w_min = m_maintainer_cfg.match_w_min;
+        // apply 下兜底分块与载图门隔离带 kVolatile 的点 (2026-12-27, P3): 与维护器同一个开关。
+        m_local_map_cfg.isolate_volatile = m_isolate_volatile;
         for (const auto& bad : m_policy.validate()) {
             std::cerr << "[map_policy] 配置自相矛盾: " << bad << std::endl;
         }
@@ -1282,7 +1324,7 @@ void LocalizationPipeline::submitBaseProbe(const CloudType::Ptr& scan, const Pos
     job.generation = m_global_generation.load();
     job.voxel = m_maintainer_cfg.voxel > 0.0 ? m_maintainer_cfg.voxel : 0.3;
     job.solve = m_on_submap;   // 只有桥接需要 GICP 探测/重锚; OPEN 只算覆盖率
-    if (m_maintainer) job.dead = m_maintainer->deadBaseSnapshot();
+    if (m_maintainer) job.dead = m_maintainer->unmatchableSnapshot();   // 判死 ∪ 退出匹配 (2026-12-27)
     if (m_executor) {
         rosiwit_common::JobOptions opt;
         opt.name = "fitness_base";
@@ -1806,7 +1848,7 @@ void LocalizationPipeline::buildStoreFromWorkingMap() {
     const auto& pts = m_model->points->points;
     size_t dropped = 0;
     for (size_t i = 0; i < n; ++i) {
-        if (!mapPointMatchable(m_model->meta[i], commit_min_w)) {
+        if (!mapPointMatchable(m_model->meta[i], commit_min_w, m_isolate_volatile)) {
             ++dropped;
             continue;
         }
@@ -1832,7 +1874,7 @@ void LocalizationPipeline::replayConfirmedCommits() {
         const auto& pts = m_model->points->points;
         for (size_t i = 0; i < m_model->size(); ++i) {
             const VoxelMeta& m = m_model->meta[i];
-            if ((m.flags & VoxelMeta::kNovel) == 0 || !mapPointMatchable(m, commit_min_w)) continue;
+            if ((m.flags & VoxelMeta::kNovel) == 0 || !mapPointMatchable(m, commit_min_w, m_isolate_volatile)) continue;
             m_local_map->addWorldPoint(pts[i].x, pts[i].y, pts[i].z, m.w);
             ++n;
         }
@@ -1897,6 +1939,27 @@ void LocalizationPipeline::noteSubmitResult(obs_ledger::SubmitResult r, bool set
     if (settled && r == obs_ledger::SubmitResult::Accepted) ++m_settle_accepted;
 }
 
+void LocalizationPipeline::applyEligibilityChanges() {
+    // 帧边界 (跟踪线程, 2026-12-27, P3; 任务书第 6 节: 升降级必须双向传播): 取走维护器在提交之后发布的
+    // 资格变化 —— 升格的点进 provider, 降格的点从 provider 里删。建目标时的有效性过滤不等这里 (立即生效);
+    // 这里管的是 provider 里那一份。store 的删除增量由地图更新线程在 Lifelong 任务里取走, 帧尾交给 store。
+    if (!m_maintainer || !m_local_map) return;
+    std::vector<EligibilityChange> changes;
+    if (!m_maintainer->popEligibilityChanges(changes)) return;
+    const uint64_t gen = m_map_gen.load();
+    const double vox = m_maintainer->voxelSize();
+    std::lock_guard<std::mutex> lk(m_local_map_mu);
+    for (const EligibilityChange& c : changes) {
+        if (c.map_generation != gen) continue;      // 旧图的通知: 不跨图发布
+        if (c.matchable)
+            m_local_map->addWorldPoint(static_cast<float>(c.point.x()), static_cast<float>(c.point.y()),
+                                       static_cast<float>(c.point.z()), c.w);
+        else
+            m_local_map->removeWorldPoint(static_cast<float>(c.point.x()), static_cast<float>(c.point.y()),
+                                          static_cast<float>(c.point.z()), vox);
+    }
+}
+
 void LocalizationPipeline::onMapUpdateJob(MapUpdateWorker::Job& job) {
     if (!m_maintainer || m_maintainer_cfg.shadow) return;
     // S1b: 换图前投递的任务绝不能落到新图上 (两张图的体素格式/坐标系可能不同。
@@ -1933,7 +1996,8 @@ void LocalizationPipeline::onMapUpdateJob(MapUpdateWorker::Job& job) {
             // 重定位器实现如果覆盖了 updateEnvironment, 须自己保证与 localizeTopK (跟踪线程) 的
             // 并发安全 (现用的 fpfh_ransac 没有实现它, 是空操作)。
             // 不能只比较点数: 等量替换或清空时点数不变, 但几何已经变了 (2026-12-25 问题 15)。
-            const CloudType::Ptr ov = m_maintainer->snapshotOverlay();
+            // 2026-12-27: 退出匹配资格的点不交给重定位器 (任务书第 6 节: 尚未更新的重定位库不得继续作为独立证据)。
+            const CloudType::Ptr ov = m_maintainer->filterUnmatchable(m_maintainer->snapshotOverlay());
             const uint64_t overlay_rev = m_maintainer->revision();
             if (overlay_rev != m_last_overlay_rev) {
                 m_last_overlay_rev = overlay_rev;
@@ -1956,6 +2020,17 @@ void LocalizationPipeline::onMapUpdateJob(MapUpdateWorker::Job& job) {
                     if (job.gen != m_map_gen.load()) return;
                     if (m_store_delta && !m_store_delta->empty()) *m_store_delta += *d;
                     else m_store_delta = std::move(d);
+                }
+            }
+            {
+                // 退出匹配资格的点 (2026-12-27): 同样交给跟踪线程在帧尾从 store 里删。
+                CloudType::Ptr e;
+                m_maintainer->popOverlayErase(e);
+                if (e && !e->empty()) {
+                    std::lock_guard<std::mutex> lk(m_store_delta_mu);
+                    if (job.gen != m_map_gen.load()) return;
+                    if (m_store_erase && !m_store_erase->empty()) *m_store_erase += *e;
+                    else m_store_erase = std::move(e);
                 }
             }
             break;
@@ -1988,9 +2063,10 @@ void LocalizationPipeline::targetBuildWorker() {
         double t_crop = 0.0, t_new = 0.0, t_set = 0.0;
         // 桥接联合目标 (底图∪子图) 也在这里建, 跟踪线程只做帧边界切换 (2026-11-29)。
         std::vector<float> target_w;
+        TargetQual target_qual;
         uint64_t joint_epoch = req_epoch;
         CloudType::Ptr target = joint ? buildJointTarget(center, &joint_epoch)
-                                      : buildAnchoredTarget(center, &target_w);
+                                      : buildAnchoredTarget(center, &target_w, &target_qual);
         t_crop = el();
         std::unique_ptr<IScanMatcher> fresh;
         const bool valid = target && !target->empty();
@@ -1999,9 +2075,9 @@ void LocalizationPipeline::targetBuildWorker() {
             fresh->configure(m_matcher_cfg);
             t_new = el();
             // buildAnchoredTarget 的返回值 = 局部地图提供者按 local_map.voxel_resolution 降采样过的裁剪, 再经
-            // 账本 filterDeadBase (只剔除)。只有 keyframe_submap 的 getLocalMap 保证降采样 (其它提供者不保证),
+            // 维护器的有效性过滤 (只剔除)。只有 keyframe_submap 的 getLocalMap 保证降采样 (其它提供者不保证),
             // 且分辨率与配准器一致时, 才告诉配准器别再降采样一遍。
-            applyTargetToMatcher(*fresh, target, target_w);   // 点 + w 一起交 (w 可空)
+            applyTargetToMatcher(*fresh, target, target_w, target_qual);   // 点 + w + 旁算通道一起交 (可空)
             t_set = el();
         }
         const double ms = el();
@@ -2019,6 +2095,7 @@ void LocalizationPipeline::targetBuildWorker() {
         m_matcher_spare = std::move(fresh);
         m_spare_target = target;
         m_spare_target_w = std::move(target_w);   // 与 target 同 index (可空)
+        m_spare_target_qual = std::move(target_qual);
         m_spare_center = center;
         // 裁剪之后发生的提交尚未进入这份目标，不能用建成时的版本冒充。
         m_spare_rev = rev;
@@ -2451,6 +2528,7 @@ void LocalizationPipeline::resetMapTrackingState() {
     {
         std::lock_guard<std::mutex> lk(m_store_delta_mu);
         m_store_delta.reset();
+        m_store_erase.reset();
     }
     m_last_overlay_rev = 0;
     m_fitness_base.store(-1.0);
@@ -2657,15 +2735,8 @@ bool LocalizationPipeline::setMap(const std::string& map_name) {
         m_maintainer->setBaseMap(map_name, m_model);   // 维护器与管道共享同一个模型
         m_maintainer->setObservationScope(m_map_gen.load(), m_obs_session);   // 观测身份的前两项
         GicpMatcher::clearTargetCovarianceCache();     // 换图: 目标协方差缓存按点位置索引, 位置相同不代表几何相同
-        // commit hook 与 setMapData 一致: 升格的新结构要进 keyframe_submap 的目标 (2026-12-02 A-7)
-        m_maintainer->setCommitHook([this](const Eigen::Vector3d& pt, float w) {
-            if (m_local_map) {
-                std::lock_guard<std::mutex> lk(m_local_map_mu);
-                m_local_map->addWorldPoint(
-                    static_cast<float>(pt.x()), static_cast<float>(pt.y()),
-                    static_cast<float>(pt.z()), w);
-            }
-        });
+        // 升格 / 降格的点由 applyEligibilityChanges 在帧边界转交 provider (2026-12-27; 以前是持有模型锁时
+        // 调用的 commit hook, 只有升格)。
     }
     if (local_lock.owns_lock()) local_lock.unlock();
     mark("maintainer");
@@ -2815,16 +2886,8 @@ bool LocalizationPipeline::setMapData(const MapData& data) {
         m_maintainer->setBaseMap(m_map_path, m_model);
         m_maintainer->setObservationScope(m_map_gen.load(), m_obs_session);   // 观测身份的前两项
         GicpMatcher::clearTargetCovarianceCache();     // 换图: 同上
-        // ★w-map: 升格回调 —— **已确认**的点 (w 首次 >= match_w_min) 进 provider 的分块缓存。
-        // 未确认的提交点不走这里 (2026-12-02; 原来提交即进 -> 下一帧对上自己刚写的点)。
-        m_maintainer->setCommitHook([this](const Eigen::Vector3d& pt, float w) {
-            if (m_local_map) {
-                std::lock_guard<std::mutex> lk(m_local_map_mu);
-                m_local_map->addWorldPoint(
-                    static_cast<float>(pt.x()), static_cast<float>(pt.y()),
-                    static_cast<float>(pt.z()), w);
-            }
-        });
+        // ★w-map: 已确认的点 (达到匹配资格) 进 provider 的分块缓存 —— 由 applyEligibilityChanges 在帧边界
+        // 转交 (2026-12-27)。未确认的提交点不进 (2026-12-02; 原来提交即进 -> 下一帧对上自己刚写的点)。
     }
     if (using_working_map) {
         // ★w-map (2026-11-25): 工作图就是图, 匹配目标直接从它分块生成
@@ -3575,7 +3638,7 @@ CloudType::Ptr LocalizationPipeline::buildJointTarget(const PoseStamped& pose,
         // ★2026-11-29: 与 OPEN 同口径, 底图 crop 也实时剔除判死点。
         //   (历史实现漏了这一步, 死点会一直留在桥接目标里。)
         const size_t pre = base_crop ? base_crop->size() : 0;
-        if (m_maintainer) base_crop = m_maintainer->filterDeadBase(base_crop);
+        if (m_maintainer) base_crop = m_maintainer->filterUnmatchable(base_crop);
         if (m_maintainer) {
             std::ostringstream tb;
             tb << "[TargetBuild] pre=" << pre
@@ -3598,33 +3661,43 @@ CloudType::Ptr LocalizationPipeline::buildJointTarget(const PoseStamped& pose,
 }
 
 CloudType::Ptr LocalizationPipeline::buildTarget(const PoseStamped& pose) {
-    return buildTarget(pose, nullptr);
+    return buildTarget(pose, nullptr, nullptr);
+}
+
+CloudType::Ptr LocalizationPipeline::buildTarget(const PoseStamped& pose, std::vector<float>* w) {
+    return buildTarget(pose, w, nullptr);
 }
 
 CloudType::Ptr LocalizationPipeline::buildTarget(const PoseStamped& pose,
-                                                 std::vector<float>* w) {
+                                                 std::vector<float>* w, TargetQual* qual) {
     // 走廊退化帧: 只用工作图 (底图 + 已提交的静态结构), **不把会话子图放进目标**。
     // 子图是"自己刚走过时写进去的点": 沿廊不可观测时, 它会把位姿往回对齐 (自证),
     // 表现为一直回撤。禁写 (block_map_write) 只挡了写, 挡不住读。
     const bool base_only = corridorBaseOnlyActive();
     if (!base_only && m_on_submap && m_status.load() == LOCALIZED) {
-        if (w) w->clear();          // 联合目标 (底图∪子图) 目前没有 w 通道
+        if (w) w->clear();          // 联合目标 (底图∪子图) 没有 w 通道, 也没有旁算通道: 诊断量报未知
+        if (qual) *qual = TargetQual{};
         return buildJointTarget(pose);
     }
-    return buildAnchoredTarget(pose, w);
+    return buildAnchoredTarget(pose, w, qual);
 }
 
 void LocalizationPipeline::applyTargetToMatcher(IScanMatcher& m, const CloudType::Ptr& target,
                                                 const std::vector<float>& w) {
+    applyTargetToMatcher(m, target, w, TargetQual{});
+}
+
+void LocalizationPipeline::applyTargetToMatcher(IScanMatcher& m, const CloudType::Ptr& target,
+                                                const std::vector<float>& w, const TargetQual& qual) {
     // buildAnchoredTarget 的返回值 = 局部地图提供者按 local_map.voxel_resolution 降采样过的裁剪,
-    // 再经账本 filterDeadBase (只剔除)。只有 keyframe_submap 的 getLocalMap 保证降采样
+    // 再经维护器的有效性过滤 (只剔除)。只有 keyframe_submap 的 getLocalMap 保证降采样
     // (其它提供者不保证), 且分辨率与配准器的**目标**分辨率一致时, 才告诉配准器别再降采样
-    // (也只有这时 w 与点同 index, 才能一起交给配准器)。0 = 原始点云, 也算一致。
+    // (也只有这时 w / 旁算通道与点同 index, 才能一起交给配准器)。0 = 原始点云, 也算一致。
     const bool voxelized = (m_local_map_name == "keyframe_submap" &&
                             std::fabs(m_local_map_cfg.voxel_resolution -
                                       m_matcher_cfg.targetVoxel()) < 1e-9);
     if (voxelized && target && w.size() == target->size())
-        m.setTargetVoxelized(target, w);
+        m.setTargetVoxelized(target, w, qual);
     else if (voxelized)
         m.setTargetVoxelized(target);
     else
@@ -3632,17 +3705,19 @@ void LocalizationPipeline::applyTargetToMatcher(IScanMatcher& m, const CloudType
 }
 
 CloudType::Ptr LocalizationPipeline::buildAnchoredTarget(const PoseStamped& pose) {
-    return buildAnchoredTarget(pose, nullptr);
+    return buildAnchoredTarget(pose, nullptr, nullptr);
+}
+
+CloudType::Ptr LocalizationPipeline::buildAnchoredTarget(const PoseStamped& pose, std::vector<float>* w) {
+    return buildAnchoredTarget(pose, w, nullptr);
 }
 
 CloudType::Ptr LocalizationPipeline::buildAnchoredTarget(const PoseStamped& pose,
-                                                         std::vector<float>* w) {
+                                                         std::vector<float>* w, TargetQual* qual) {
     CloudType::Ptr target;
-    std::vector<float> target_w;
     {
         std::lock_guard<std::mutex> lk(m_local_map_mu);
-        if (w) target = m_local_map->getLocalMap(pose, target_w);
-        else   target = m_local_map->getLocalMap(pose);
+        target = m_local_map->getLocalMap(pose);
     }
     // [LocProbe] 诊断: 局部地图到底取到多少点 (NO Effective Points 排查)
     {
@@ -3653,43 +3728,34 @@ CloudType::Ptr LocalizationPipeline::buildAnchoredTarget(const PoseStamped& pose
                       << " local_map_name=" << m_local_map_name << std::endl;
         }
     }
-    if (m_maintainer) {
-        // 统一工作图: 剔除 w 已降到 0 的底图点 (墙挪了/拆了, 射线证据判死)。
-        const size_t pre = target ? target->size() : 0;
-        // 2026-12-02: 关键帧局部地图 —— provider 给的是占位 w(128), 这里按"点所在体素"
-        // 从账本覆盖成真实 w。几何分辨率 (原始/0.1/0.3) 与 w 体素解耦, 但 w_support /
-        // match_w_min / anchorOk 的语义仍由账本裁决。目标构建在后台线程, 拿账本锁安全。
-        if (w && m_local_map_name == "keyframe_submap" && target &&
-            target_w.size() == target->size() && !target->empty()) {
-            m_maintainer->annotateCloudWithW(*target, target_w);
-        }
-        if (w && !target_w.empty() && target_w.size() == pre) {
-            // 带权重时: 点与 w 必须同步剔除, 否则下标错位 -> w_support 算到别的点上
-            auto snap = m_maintainer->deadBaseSnapshot();
-            const double vox = m_maintainer->voxelSize();
-            if (snap && !snap->empty() && vox > 0.0)
-                IMapMaintainer::filterDeadBaseWithW(*snap, target, target_w, vox);
-        } else {
-            target = m_maintainer->filterDeadBase(target);
-            target_w.clear();
-        }
-        // [TargetBuild] 每次建目标都打 (目标按 cache_move 重建半径滚动, 行驶中约 20s 一次):
-        //   这份裁剪里有多少点因账本判死而被剔除 —— "账本是否在侵蚀底图"在匹配目标上的直接度量
-        //   (tools/drive_report.py)。上面的 [LocProbe] 是每 50 次采样一条的裁剪点数, 不能和之后
-        //   某帧的 target_points 配对: 两个数常常来自不同位置的两份裁剪。
-        std::ostringstream tb;
-        tb << "[TargetBuild] pre=" << pre << " removed=" << (pre - (target ? target->size() : 0))
-           << " pose=(" << pose.trans.x() << ", " << pose.trans.y() << ")";
-        std::cout << tb.str() << std::endl;
-    }
+    if (w) w->clear();
+    if (qual) *qual = TargetQual{};
+    if (!m_maintainer) return target;
+    // 有效性过滤 (2026-12-27, 任务书第 6 节: 升降级必须双向传播): 每一条建目标的路径都在这里剔掉
+    // 不可匹配的点 —— 判死、跌破门限、apply 下被隔离的易变点 —— 不等 provider 更新 (W08: 退出匹配立即生效)。
+    // keepMatchable 顺带按账本写 w 与旁算通道 (observe 下用旁算的 V); 它返回 false (没有通道) 时按体素快照剔。
+    const size_t pre = target ? target->size() : 0;
+    std::vector<float> target_w;
+    TargetQual target_qual;
+    bool kept = false;
+    if (w && target && !target->empty())
+        kept = m_maintainer->keepMatchable(target, target_w, target_qual.q, target_qual.anchor);
+    if (!kept) target = m_maintainer->filterUnmatchable(target);
+    // [TargetBuild] 每次建目标都打 (目标按 cache_move 重建半径滚动, 行驶中约 20s 一次):
+    //   这份裁剪里有多少点因账本判死 / 退出匹配而被剔除 —— "账本是否在侵蚀底图"在匹配目标上的直接度量
+    //   (tools/drive_report.py)。上面的 [LocProbe] 是每 50 次采样一条的裁剪点数, 不能和之后
+    //   某帧的 target_points 配对: 两个数常常来自不同位置的两份裁剪。
+    std::ostringstream tb;
+    tb << "[TargetBuild] pre=" << pre << " removed=" << (pre - (target ? target->size() : 0))
+       << " pose=(" << pose.trans.x() << ", " << pose.trans.y() << ")";
+    std::cout << tb.str() << std::endl;
     // ★w-map (2026-11-26): 匹配目标 = 工作图本体, 不再有独立的 overlay 增量层。
-    // 2026-12-02: 提交的新结构只记账; w 首次 >= match_w_min 才经 commit sink 进 provider
-    // (maintainer promoteIfConfirmedLocked), 载图时的门同一个 (mapPointMatchable)。
+    // 提交的新结构只记账; 达到匹配资格才进 provider (维护器的资格通知), 载图时的门同一个 (mapPointMatchable)。
     // 配准锚定按 w 加权 (anchorOk 的 static_support 判据 + [quality] sup= 字段)。
-    // 2026-12-02: w 走并行数组 (与点同 index), 不占用 intensity。
-    if (w) {
-        if (target && target_w.size() == target->size()) *w = std::move(target_w);
-        else w->clear();
+    // w 走并行数组 (与点同 index), 不占用 intensity。
+    if (w && kept && target && target_w.size() == target->size()) {
+        *w = std::move(target_w);
+        if (qual) *qual = std::move(target_qual);
     }
     return target;
 }
@@ -3702,8 +3768,8 @@ bool LocalizationPipeline::tryBoundedRecovery(const CloudType::Ptr& scan) {
         std::lock_guard<std::mutex> lk(m_local_map_mu);
         target = m_local_map->getLocalMap(m_pose);
     }
-    if (m_maintainer) target = m_maintainer->filterDeadBase(target);
-    // w-map 模式: overlay 点已经通过 commit sink 并进工作图 (getLocalMap 里就有),
+    if (m_maintainer) target = m_maintainer->filterUnmatchable(target);
+    // w-map 模式: overlay 点已经通过资格通知并进工作图 (getLocalMap 里就有),
     // 不能再单独取一遍 —— getOverlay() 会拿维护器主锁, 而写账本实测 30~550ms;
     // 跟踪线程 (本函数) 在"判丢恢复"时最不能等这把锁.
     if (m_maintainer && !m_maintainer->baseEmbedded()) {
@@ -5226,6 +5292,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         if (!m_has_cached_target) m_cached_target_joint = false;
         const PoseStamped& target_center =
             (m_local_map_cfg.anchor_hold && m_have_submap_anchor) ? m_submap_anchor : guess;
+        // 帧边界: 先把维护器发布的资格变化落到 provider (升格进、降格出), 再读目标版本判失效。
+        applyEligibilityChanges();
         const uint64_t maint_rev = m_maintainer ? m_maintainer->targetRevision() : 0;
 
         // 1) 帧边界切换 (OPEN / BRIDGING 共用): 只接受与当前模式一致的目标。
@@ -5236,11 +5304,15 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         if (m_target_ready) {
             std::lock_guard<std::mutex> lk(m_target_mu);
             const bool epoch_ok = !m_spare_joint || m_spare_epoch == m_submap_epoch.load();
-            if (m_spare_valid && m_matcher_spare && m_spare_joint == m_on_submap && epoch_ok &&
+            // 目标与配套权重同版本交换 (2026-12-27): 建成之后又有资格变化 (版本落后) 的目标不交接,
+            // 丢掉重建 —— 后面的失效判定会用旧目标的版本再请求一次。
+            const bool rev_ok = m_spare_rev == maint_rev;
+            if (m_spare_valid && m_matcher_spare && m_spare_joint == m_on_submap && epoch_ok && rev_ok &&
                 !(base_only && m_spare_joint)) {
                 m_matcher.swap(m_matcher_spare);
                 m_cached_target = m_spare_target;
                 m_cached_target_w = std::move(m_spare_target_w);
+                m_cached_target_qual = std::move(m_spare_target_qual);
                 m_cached_target_pose = m_spare_center;
                 m_cached_target_rev = m_spare_rev;
                 m_has_cached_target = m_spare_valid;
@@ -5289,7 +5361,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         }
         if (!m_matcher->usesStore() && rebuild_target) {
             std::vector<float> target_w;
-            CloudType::Ptr target = buildTarget(target_center, &target_w);
+            TargetQual target_qual;
+            CloudType::Ptr target = buildTarget(target_center, &target_w, &target_qual);
             // **逸出保护 (fail fast)**: 局部地图为空 => 猜测位姿已经在图外(或该处无关键帧)。
             // 以前会拿空目标去匹配: 空 KD-tree 报错、ok=0、然后运动先验继续积分 ->
             // 位姿越漂越远(实机漂到 -96m), 从此永远匹配不上, 界面上角标彻底冻结。
@@ -5306,13 +5379,14 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             } else {
                 m_cached_target = target;
                 m_cached_target_w = std::move(target_w);
+                m_cached_target_qual = std::move(target_qual);
                 m_cached_target_pose = target_center;
                 m_cached_target_rev = m_maintainer ? m_maintainer->targetRevision() : 0;
                 m_has_cached_target = true;
                 m_cached_target_joint =
                     base_only ? false : (m_on_submap && m_status.load() == LOCALIZED);
                 m_cached_epoch = m_submap_epoch.load();
-                applyTargetToMatcher(*m_matcher, target, m_cached_target_w);
+                applyTargetToMatcher(*m_matcher, target, m_cached_target_w, m_cached_target_qual);
             }
         }
         if (target_empty) {
@@ -5796,6 +5870,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             m_handover_result.store(static_cast<int>(ElevatorHandoverOutcome::kTakenOver));
             m_handover_good = 0;
             m_elevator_lock.store(false, std::memory_order_relaxed);
+            if (m_maintainer && m_status != LOCALIZED) m_maintainer->noteTrackingInterrupted();   // 变化学习: 访问按重启处理
             m_status = LOCALIZED;
             out_pose = res.pose;
             out_pose.time = f.end_time;
@@ -6446,6 +6521,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                                 std::lock_guard<std::mutex> lk(m_session_map_mu);
                                 m_session_map.restore(m_reanchor_rollback.submap);
                             }
+                            if (m_maintainer) m_maintainer->noteTrackingInterrupted();   // 回滚: 位姿跳回去, 访问按重启处理
                             m_on_submap = m_reanchor_rollback.was_on_submap;
                             m_have_submap_anchor = false;
                             m_last_joint_target_req = -1.0e9;
@@ -7501,14 +7577,17 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         }
     }
     // 地图更新线程交来的存储底座增量 (见 onMapUpdateJob 的 Lifelong 分支): 地图存储没有内部锁,
-    // 只能由本线程 (唯一读它的人) 插入 —— 与旧实现同一个插入点。
+    // 只能由本线程 (唯一读它的人) 插入或删除 —— 与旧实现同一个插入点。
     if (m_store) {
-        CloudType::Ptr d;
+        CloudType::Ptr d, e;
         {
             std::lock_guard<std::mutex> lk(m_store_delta_mu);
             d = std::move(m_store_delta);
             m_store_delta.reset();
+            e = std::move(m_store_erase);
+            m_store_erase.reset();
         }
+        if (e && !e->empty()) m_store->erase(e);   // 退出匹配资格的点 (2026-12-27)
         if (d && !d->empty()) m_store->insert(d);
     }
 
@@ -7690,6 +7769,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             m_unhealthy_streak = 0;
             if (m_status != LOCALIZED) {
                 m_status = LOCALIZED;
+                if (m_maintainer) m_maintainer->noteTrackingInterrupted();   // 进入定位态 (启动 / 重定位 / 失锁恢复): 变化学习的访问按重启处理
                 m_ever_localized = true;   // 只有真正定位成功过, 才允许开会话地图
                 // 观察期要求每帧 fitness >= relocation_fitness, 弱证据锁定进不去; 弱证据的
                 // 持续性 (验证收支攒满 weak_lock_frames) 已经起了同样的复核作用.
@@ -8051,6 +8131,19 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                        << " mapupd_max=" << ms.max_ms << " mapupd_drop=" << ms.dropped
                        << " mapupd_fail=" << ms.failed << " mapupd_q=" << ms.queued;
                 }
+                // 变化学习 (2026-12-27, P3): 模式、已学习 / 易变 / 冲突的表面数、打开 / 已关闭的访问数、已删位置的记录数,
+                // 以及两个旁算诊断 (没有已学习的点或没有权重通道时 n/a)。observe 下前三个数是旁算的。
+                if (m_maintainer) {
+                    const auto vs = m_maintainer->volatilityStats();
+                    uint32_t v_open = 0, v_closed = 0, v_dropped = 0;
+                    m_maintainer->visitCounts(&v_open, &v_closed, &v_dropped);
+                    qs << " vol=" << change_learning::modeName(vs.mode)
+                       << " learned=" << vs.learned << " volatile=" << vs.volatile_n << " conflict=" << vs.conflicts;
+                    if (vs.tentative) qs << " (旁算)";
+                    qs << " visits=" << v_open << "/" << v_closed << " tomb=" << vs.tombstones;
+                    if (res.q_support >= 0.0) qs << " q_sup=" << res.q_support; else qs << " q_sup=n/a";
+                    if (res.stable_coverage >= 0.0) qs << " stab_cov=" << res.stable_coverage; else qs << " stab_cov=n/a";
+                }
                 std::cout << qs.str() << std::endl;
         }
     }
@@ -8166,6 +8259,8 @@ std::string LocalizationPipeline::debugStatsJson() {
     w.integer("correspondences", lm.correspondences);
     w.integer("inliers", lm.inliers);
     numOrNull("static_support", lm.w_support);                   // 位姿被已确认结构支撑的比例
+    numOrNull("q_support", lm.q_support);                         // 变化学习旁算 (2026-12-27): ΣQ(内点)/ΣQ; 没有已学习的点或没有通道时 null
+    numOrNull("stable_coverage", lm.stable_coverage);             // 落在学习锚上的内点 / 参与评估的扫描点; 同上
     w.boolean("degenerate", lm.degenerate);
     w.num("trans_ratio", lm.trans_ratio);                        // 平移可观测性, 越小越退化
     w.beginArray("trans_weak_dir");                              // 弱方向 (世界系 xy)

@@ -44,6 +44,8 @@ public:
     /// w-map: **已确认**的新结构进分块缓存 (维护器只在 w 首次 >= match_w_min 时经 commit sink
     /// 调这里; 默认无操作)
     virtual void addWorldPoint(float /*x*/, float /*y*/, float /*z*/, float /*w*/) {}
+    /// 资格下降 (2026-12-27, 任务书第 6 节: 升降级必须双向传播): 这个位置的点退出局部地图。
+    virtual void removeWorldPoint(float /*x*/, float /*y*/, float /*z*/, double /*voxel*/) {}
 
     virtual void configure(const LocalMapConfig& /*cfg*/) {}
 

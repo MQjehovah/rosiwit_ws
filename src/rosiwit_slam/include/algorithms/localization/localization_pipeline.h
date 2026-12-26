@@ -153,14 +153,20 @@ private:
     bool tryBoundedRecovery(const CloudType::Ptr& scan);   // 出口重锁(有界局部重定位)
     CloudType::Ptr buildTarget(const PoseStamped& pose);
     CloudType::Ptr buildTarget(const PoseStamped& pose, std::vector<float>* w);
+    /// 带旁算通道 (2026-12-27, P3)
+    CloudType::Ptr buildTarget(const PoseStamped& pose, std::vector<float>* w, TargetQual* qual);
     /// 锚定模式目标: 底图 crop + overlay (压制同区域旧点) —— 探测重锚/正常锚定用
     CloudType::Ptr buildAnchoredTarget(const PoseStamped& pose);   // 局部地图 + 叠加层(含压制)
     /// 带权重版本: 同时给出与点云同 index 的 w (来自 MapModel::meta)。
     /// w == nullptr 时不产出权重。子图/注入关键帧没有 meta 时 w 为空。
     CloudType::Ptr buildAnchoredTarget(const PoseStamped& pose, std::vector<float>* w);
+    /// 带权重与旁算通道 (2026-12-27, P3): qual 与点云同 index (q = W·(1−V)², 学习锚候选), 与 w 同生同灭。
+    CloudType::Ptr buildAnchoredTarget(const PoseStamped& pose, std::vector<float>* w, TargetQual* qual);
     /// 目标 + w 交给配准器: 只有"目标已按匹配器体素分辨率降采样"时才带 w (下标才对得上)
     void applyTargetToMatcher(IScanMatcher& m, const CloudType::Ptr& target,
                               const std::vector<float>& w);
+    void applyTargetToMatcher(IScanMatcher& m, const CloudType::Ptr& target, const std::vector<float>& w,
+                              const TargetQual& qual);
     /// 扫描预处理: 按给定帧末位姿去畸变 + 雷达->IMU + 高度带裁剪。
     /// 匹配用 guess 版本; 写地图必须用"匹配解 res.pose"再算一遍, 否则点云会被
     /// 转差 corr_deg 那几度, 同一面墙写两次就是两层(实车叠图根因之一)。
@@ -226,6 +232,7 @@ private:
     bool m_spare_joint = false;           // spare 是桥接联合目标 (底图∪子图)
     CloudType::Ptr m_spare_target;
     std::vector<float> m_spare_target_w;  // 与 m_spare_target 同 index 的 w (可空)
+    TargetQual m_spare_target_qual;       // 与 m_spare_target 同 index 的旁算通道 (可空)
     PoseStamped m_spare_center;
     uint64_t m_spare_rev = 0;
     // 当前跟踪目标是否含子图。桥接退出后到 base 目标切回来之前, 旧联合目标还在用:
@@ -298,6 +305,9 @@ private:
     //   声明在 m_maintainer 之后 (先于它析构); 析构函数体第一件事就是停它。
     std::unique_ptr<MapUpdateWorker>      m_map_update;
     void onMapUpdateJob(MapUpdateWorker::Job& job);   // 地图更新线程: 执行一个任务
+    /// 帧边界 (跟踪线程, 2026-12-27, P3): 取走维护器发布的资格变化 —— 升格的点进 provider, 降格的点从
+    /// provider 里删。store 的删除增量由地图更新线程在 Lifelong 任务里取走, 跟踪线程在帧尾交给 store。
+    void applyEligibilityChanges();
     void submitMapUpdate(MapUpdateWorker::Job job);   // 跟踪线程: 入队 (永不阻塞)
     // 载图: 按 mapPointMatchable 重建 map store (与匹配目标同一个门; meta.w 须已播种)
     void buildStoreFromWorkingMap();
@@ -756,6 +766,7 @@ private:
     // 局部地图缓存 (位姿小幅移动时复用, 避免每帧重建 KD-tree/体素)
     CloudType::Ptr m_cached_target;
     std::vector<float> m_cached_target_w;   // 与 m_cached_target 同 index 的 w (可空)
+    TargetQual m_cached_target_qual;        // 与 m_cached_target 同 index 的旁算通道 (可空)
     PoseStamped m_cached_target_pose;
     bool m_has_cached_target = false;
     /// setInitPose 后首帧必须通过 global.relocation_fitness；失败仍留在 INIT，
@@ -839,7 +850,10 @@ private:
     uint64_t m_last_overlay_rev = 0;
     // 地图更新线程 -> 跟踪线程: 存储底座增量 (地图存储没有内部锁, 只能跟踪线程写)
     CloudType::Ptr m_store_delta;
+    CloudType::Ptr m_store_erase;           // 退出匹配资格的点 (2026-12-27): 帧尾交给 store 删除
     std::mutex m_store_delta_mu;
+    // volatility_mode = apply 时兜底分块与载图门隔离带 kVolatile 的点 (与维护器同一个开关)
+    bool m_isolate_volatile = false;
 
     // 过桥(coasting)计数
     int m_coast_count = 0;

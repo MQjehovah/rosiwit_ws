@@ -36,6 +36,12 @@ public:
                                     const std::vector<float>& w) {
         setTarget(target, w);
     }
+    /// 带权重与旁算通道的目标 (2026-12-27, P3): qual 与 target 同 index, 只用来算 q_support / stable_coverage。
+    /// 不支持的匹配器丢弃它 (两个诊断量保持 −1)。
+    virtual void setTargetVoxelized(const CloudType::Ptr& target, const std::vector<float>& w,
+                                    const TargetQual& /*qual*/) {
+        setTargetVoxelized(target, w);
+    }
 
     /// 设置统一存储底座 (可选): 支持时匹配器直接从 store 取近邻/统计, 与存储解耦
     virtual void setStore(IMapStore* /*store*/) {}

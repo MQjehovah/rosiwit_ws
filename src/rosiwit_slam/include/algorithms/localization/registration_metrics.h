@@ -4,6 +4,7 @@
 #include <Eigen/Eigen>
 #include <pcl/kdtree/kdtree_flann.h>
 #include "slam_core/slam_types.h"
+#include "slam_core/localization_stage_types.h"   // TargetQual (旁算通道)
 #include "slam_core/i_map_store.h"
 
 namespace rosiwit_slam {
@@ -23,16 +24,23 @@ struct CoverageStats {
     // 没传权重时保持 -1 = "未填" (锚定判据跳过), 而不是 0 (会把写图门永久卡死)。
     double w_support = -1.0;
     int    inl128 = 0;        // 内点中落在 w>=128 (高可信) 体素上的个数
+    // ---- 变化学习的旁算诊断 (2026-12-27, 任务书 5.2; P3) ----
+    // q_support = Σ Q(内点) / Σ Q(全部目标点), Q = W·(1−V)²; stable_coverage = 落在学习锚上的内点 / 参与评估的扫描点。
+    // 目标里没有已学习的点、或没有旁算通道时都是 −1 (未知)。
+    double q_support = -1.0;
+    double stable_coverage = -1.0;
 };
 
 /// 将 scan 按 T 变换后, 统计到 target 的 1-NN 覆盖率.
 /// target_w: 与 kdtree 输入点云**同 index** 的权重 (可空; 空=不计算 w_support).
+/// qual: 与 target_w 同 index 的旁算通道 (可空; 空=q_support / stable_coverage 保持 −1).
 CoverageStats evaluateCoverage(const pcl::KdTreeFLANN<PointType>& kdtree,
                                const CloudType& scan,
                                const Eigen::Matrix4d& T,
                                double inlier_dist,
                                int max_points = 3000,
-                               const std::vector<float>* target_w = nullptr);
+                               const std::vector<float>* target_w = nullptr,
+                               const TargetQual* qual = nullptr);
 
 /// 点到面平均残差(m): 对每个源点取 5-NN 拟合局部平面, 返回平均 |n·(p-c)|.
 /// 点数不足返回 -1.
