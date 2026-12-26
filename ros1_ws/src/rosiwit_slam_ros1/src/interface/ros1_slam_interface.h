@@ -428,7 +428,6 @@ private:
     ros::Publisher overlay_map_puber_;        // debug/overlay_map  地图自更新叠加层 (latched, 1Hz)
     ros::Publisher debug_state_puber_;         // /slam/debug/state  调试状态 JSON (1Hz, 见 debug_state.h)
     ros::Publisher session_map_puber_;        // debug/session_map  会话地图       (latched, 1Hz)
-    double overlay_anchor_ = 128.0;           // maintainer.persistency_anchor (只用于日志统计)
     ros::Time last_aux_map_pub_;           // global_grid_map   OccupancyGrid 1 latch (/map 兼容别名, debug 才发一帧)
     ros::Publisher realtime_grid_map_puber_;  // /map              OccupancyGrid 10
     ros::Publisher pointcloud_puber_;         // curr_scan_point   PointCloud2  10
