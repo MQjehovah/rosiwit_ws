@@ -32,6 +32,52 @@ core::Costmap makeMap(int w, int h, double res)
   cm.data.assign(static_cast<size_t>(w) * h, 0);
   return cm;
 }
+
+TEST(HybridAStar, ThinWallRejectsGoalShiftedByOneCentimeter)
+{
+  for (double gx : {4.50, 4.51}) {
+    auto planner = nav_core::NavigationFactory::createPlanner("hybrid_astar");
+    ASSERT_NE(planner, nullptr);
+    core::PlannerConfig cfg;
+    cfg.name = "hybrid_astar";
+    cfg.resolution = 0.05;
+    cfg.max_iterations = 50000;
+    cfg.timeout = 2.0;
+    cfg.goal_tolerance = 0.0;
+    ASSERT_TRUE(planner->initialize(cfg));
+    auto cm = makeMap(200, 200, 0.05);
+    const int wall_x = 100;
+    for (int y = 0; y < 200; ++y) {
+      cm.grid->data[static_cast<size_t>(y) * 200 + wall_x] = 100;
+      cm.data[static_cast<size_t>(y) * 200 + wall_x] = 100;
+    }
+    planner->setCostmap(cm);
+    planner->setRobotRadius(0.20);
+    planner->setRobotFootprint(realFootprint());
+    const auto result = planner->plan({1.0, 5.0, 0.0}, {gx, 5.0, 0.0});
+    EXPECT_TRUE(result.is_error()) << "goal_x=" << gx;
+    if (result.is_error()) {
+      EXPECT_EQ(result.error_code(), core::ErrorCode::GOAL_IN_OBSTACLE) << "goal_x=" << gx;
+    }
+  }
+}
+
+
+TEST(HybridAStar, MalformedMapIsRejectedNotTreatedAsFree)
+{
+  auto planner = nav_core::NavigationFactory::createPlanner("hybrid_astar");
+  ASSERT_NE(planner, nullptr);
+  core::PlannerConfig cfg;
+  cfg.name = "hybrid_astar";
+  cfg.resolution = 0.05;
+  ASSERT_TRUE(planner->initialize(cfg));
+  auto cm = makeMap(50, 50, 0.05);
+  cm.grid->data.resize(10);  // short array
+  planner->setCostmap(cm);
+  const auto result = planner->plan({0.5, 0.5, 0.0}, {1.5, 1.5, 0.0});
+  EXPECT_TRUE(result.is_error());
+}
+
 }  // namespace
 
 TEST(HybridAStar, OpenSpacePlan)

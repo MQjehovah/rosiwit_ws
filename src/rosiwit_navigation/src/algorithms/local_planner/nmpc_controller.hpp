@@ -1,13 +1,8 @@
 // NMPC (nonlinear MPC) differential-drive path tracker.
 //
-// State   x = [px, py, theta, v, w]   (5)
-// Control u = [a, alpha]              (2)
-// Model   (Euler, dt = ControllerConfig::control_dt):
-//   px += v*cos(theta)*dt   py += v*sin(theta)*dt   theta += w*dt
-//   v  += a*dt              w  += alpha*dt
-//
-// Solver: iLQR (Gauss-Newton) with analytic dynamics Jacobians (A: 5x5,
-// B: 5x2) and analytic cost gradient/Hessian.  No third-party solver.
+// State: axle pose, v, w, previous linear and angular acceleration.
+// Controls: linear and angular acceleration. Optional contouring searches
+// bounded virtual progress rates using the same iLQR model.
 #ifndef ROSIWIT_NAVIGATION__CONTROLLERS__NMPC_CONTROLLER_HPP_
 #define ROSIWIT_NAVIGATION__CONTROLLERS__NMPC_CONTROLLER_HPP_
 
@@ -41,6 +36,8 @@ struct NmpcParams
   double weight_obstacle = 50.0;
   double obstacle_dist = 0.35;
   double goal_tolerance = 0.10;
+  double tool_x = 0, tool_y = 0, tool_weight = 0;
+  double half_track = 0, wheel_jerk_weight = 0, lag_weight = 0;
 };
 
 /// Internally used reference sample (exposed only so the free cost helpers in
@@ -79,8 +76,9 @@ public:
   bool supportsMultiDirection() const override { return false; }
   bool supportsInPlaceRotation() const override { return false; }
   std::string getDiagnostics() const override;
+  bool hardStopRequested() const override { return hard_stop_; }
+  void appliedCommand(const core::VelocityCommand & cmd, double dt) override;
 
-  /// External tuning hook (core::ControllerConfig has no NMPC fields).
   void setParams(const NmpcParams & params);
 
 private:
@@ -117,6 +115,9 @@ private:
       double * a0, double * alpha0);
 
   std::string name_{"nmpc"};
+  bool hard_stop_ = false;
+  double rate_ = 1.0, selected_rate_ = 1.0;
+  double applied_v_ = 0, applied_w_ = 0;
   NmpcParams params_;
   core::ControllerConfig cfg_;
   core::Path path_;

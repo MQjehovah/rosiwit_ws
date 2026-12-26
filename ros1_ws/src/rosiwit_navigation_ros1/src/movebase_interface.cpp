@@ -124,68 +124,89 @@ void Interface::configure(const GoalCallback & on_goal, const CancelCallback & o
 void Interface::goalCallback(GoalHandle handle)
 {
   if (!enabled_) { return; }
-
-  // 新 goal 覆盖旧 goal: 照旧包"新目标先 preempt 旧目标"的行为.
-  if (has_goal_ && isGoalPending(current_goal_)) {
+  const auto msg = handle.getGoal();
+  if (!msg) return;
+  constexpr size_t kMaxGoalPathPoints = 20000;
+  const size_t incoming_points = msg->tracking_path.size();
+  bool invalid = incoming_points > kMaxGoalPathPoints || !std::isfinite(msg->robot_vel);
+  Goal goal;
+  if (!invalid) {
+    goal.navi_cmd = msg->navi_cmd;
+    goal.robot_vel = msg->robot_vel;
+    goal.path_index = msg->path_index;
+    goal.path_segment_index = msg->path_segment_index;
+    goal.backing_dist = msg->backing_dist;
+    goal.tracking_path.reserve(incoming_points);
+    for (size_t i = 0; i < incoming_points; ++i) {
+      const auto & pose = msg->tracking_path[i];
+      if (!std::isfinite(pose.x) || !std::isfinite(pose.y) ||
+          !std::isfinite(pose.theta)) { invalid = true; break; }
+      goal.tracking_path.emplace_back(pose.x, pose.y, pose.theta);
+    }
+    goal.file_path = msg->file_path;
+  }
+  GoalHandle old_goal;
+  bool cancel_old = false;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (has_goal_ && isGoalPending(current_goal_)) {
+      old_goal = current_goal_;
+      cancel_old = true;
+    }
+    current_goal_ = handle;
+    current_goal_.setAccepted();
+    has_goal_ = true;
+  }
+  if (cancel_old) {
     Server::Result canceled;
-    current_goal_.setCanceled(canceled);
-    has_goal_ = false;
+    old_goal.setCanceled(canceled);
     if (on_cancel_) { on_cancel_(); }
   }
-
-  current_goal_ = handle;
-  current_goal_.setAccepted();
-  has_goal_ = true;
-
+  if (invalid) {
+    ROS_ERROR("[movebase_iface] reject invalid/oversized goal: points=%zu max=%zu",
+              incoming_points, kMaxGoalPathPoints);
+    Outcome outcome;
+    outcome.tracking_path_result = RESULT_POSE_ERROR;
+    succeed(outcome);
+    return;
+  }
   if (!on_goal_) {
-    ROS_ERROR("[movebase_iface] 未注册 goal 回调, 拒绝 navi_cmd=%d", handle.getGoal()->navi_cmd);
     Outcome outcome;
     outcome.tracking_path_result = RESULT_PLAN_FAILED;
     succeed(outcome);
     return;
   }
-
-  const auto msg = handle.getGoal();
-  Goal goal;
-  goal.navi_cmd = msg->navi_cmd;
-  goal.robot_vel = msg->robot_vel;
-  goal.path_index = msg->path_index;
-  goal.path_segment_index = msg->path_segment_index;
-  // 现场 xzrobot_ros_dependency 版本没有 set_navi_mode 字段
-  // (robot_movebase 源码里的 .action 比现场消息包新), 不能访问它.
-  goal.backing_dist = msg->backing_dist;
-  // A malformed/very large tracking_path would otherwise be copied several
-  // times (action message -> Goal -> action_goal_ -> Decoded::path) and can
-  // exhaust the 7.7GB robot.  Keep a hard bound on what this node accepts.
-  constexpr size_t kMaxGoalPathPoints = 20000;
-  const size_t incoming_points = msg->tracking_path.size();
-  if (incoming_points > kMaxGoalPathPoints) {
-    ROS_ERROR("[movebase_iface] tracking_path has %zu points (max %zu); truncating",
-              incoming_points, kMaxGoalPathPoints);
-  }
-  const size_t copy_points = std::min(incoming_points, kMaxGoalPathPoints);
-  goal.tracking_path.reserve(copy_points);
-  for (size_t i = 0; i < copy_points; ++i) {
-    const auto & pose = msg->tracking_path[i];
-    goal.tracking_path.emplace_back(pose.x, pose.y, pose.theta);
-  }
-  goal.file_path = msg->file_path;
-
-  // goal 回调在 ros::spin 线程里; on_goal_ 只做解码/启动, 不阻塞.
   on_goal_(goal);
 }
 
-void Interface::cancelCallback(GoalHandle /*handle*/)
+void Interface::cancelCallback(GoalHandle handle)
 {
   if (!enabled_) { return; }
-  ROS_INFO("[movebase_iface] 收到 cancel, 停止当前导航");
-  if (on_cancel_) { on_cancel_(); }
-  Server::Result canceled;
-  if (isGoalPending(current_goal_)) {
-    current_goal_.setCanceled(canceled);
+  bool matches = false;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!has_goal_) return;
+    if (handle.isValid() && current_goal_.isValid()) {
+      matches = handle.getGoalStatus().goal_id.id ==
+                current_goal_.getGoalStatus().goal_id.id;
+    } else {
+      matches = !handle.isValid();
+    }
   }
-  has_goal_ = false;
-  current_goal_ = GoalHandle();
+  if (!matches) {
+    ROS_WARN("[movebase_iface] ignore stale cancel for old goal");
+    return;
+  }
+  if (on_cancel_) { on_cancel_(); }
+  GoalHandle old_goal;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    old_goal = current_goal_;
+    has_goal_ = false;
+    current_goal_ = GoalHandle();
+  }
+  Server::Result canceled;
+  if (isGoalPending(old_goal)) { old_goal.setCanceled(canceled); }
 }
 
 void Interface::publishCmdVel(const geometry_msgs::Twist & cmd)
@@ -303,6 +324,7 @@ void Interface::publishCoverageStatus(const std::string & json)
 
 void Interface::publishFeedback(const Feedback & feedback)
 {
+  std::lock_guard<std::mutex> lk(mu_);
   if (!enabled_ || !has_goal_ || !isGoalActive(current_goal_)) {
     return;
   }
@@ -322,10 +344,6 @@ void Interface::publishFeedback(const Feedback & feedback)
 void Interface::succeed(const Outcome & outcome)
 {
   if (!enabled_ || !server_) { return; }
-  if (!has_goal_) {
-    ROS_WARN("[movebase_iface] 无活动 goal, 丢弃结果码 %d", outcome.tracking_path_result);
-    return;
-  }
   Server::Result msg;
   msg.tracking_path_result = static_cast<int8_t>(outcome.tracking_path_result);
   msg.execution_percent = static_cast<float>(clampPercent(outcome.execution_percent));
@@ -333,27 +351,37 @@ void Interface::succeed(const Outcome & outcome)
   msg.execution_path_segment_index = outcome.execution_path_segment_index;
   msg.execution_path = toRosPose2DArray(outcome.execution_path);
   msg.clean_area = static_cast<float>(outcome.clean_area);
-  has_goal_ = false;
-  if (isGoalActive(current_goal_)) {
-    // 旧实现对成功和失败都调用 setSucceeded, 失败信息只在 tracking_path_result 里.
-    current_goal_.setSucceeded(msg);
+  GoalHandle goal;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!has_goal_) {
+      ROS_WARN("[movebase_iface] no active goal, drop result %d",
+               outcome.tracking_path_result);
+      return;
+    }
+    goal = current_goal_;
+    has_goal_ = false;
+    current_goal_ = GoalHandle();
   }
-  // GoalHandle may retain the complete goal message (including a huge
-  // FOLLOW_PATH tracking_path) after the result.  Release it explicitly.
-  current_goal_ = GoalHandle();
-  ROS_INFO("[movebase_iface] 导航结束: result=%d percent=%.2f",
+  if (isGoalActive(goal)) {
+    goal.setSucceeded(msg);
+  }
+  ROS_INFO("[movebase_iface] result=%d percent=%.2f",
            outcome.tracking_path_result, outcome.execution_percent);
 }
 
 void Interface::preempted()
 {
   if (!enabled_ || !server_) { return; }
-  Server::Result canceled;
-  if (isGoalPending(current_goal_)) {
-    current_goal_.setCanceled(canceled);
+  GoalHandle goal;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    goal = current_goal_;
+    has_goal_ = false;
+    current_goal_ = GoalHandle();
   }
-  has_goal_ = false;
-  current_goal_ = GoalHandle();
+  Server::Result canceled;
+  if (isGoalPending(goal)) { goal.setCanceled(canceled); }
 }
 
 void Interface::publishDockingPathOnce()

@@ -96,6 +96,7 @@ private:
   int8_t inflationCostAt(int ix, int iy) const;
   void buildInflationField();
   bool checkPose(const core::Pose2D & pose) const;
+  bool checkPoseExact(const core::Pose2D & pose) const;
   /// footprint 覆盖区的最大膨胀代价 (0..255), 供 g 代价使用
   int8_t footprintInflationCost(const core::Pose2D & pose) const;
   bool checkArc(const core::Pose2D & from, const MotionPrimitive & motion,
@@ -137,8 +138,9 @@ private:
   core::Pose2D start_pose_;
   bool start_relaxed_ = false;
   std::vector<MotionPrimitive> primitives_;
-  std::atomic<bool> planning_active_{false};   // cancel() 与 plan() 跨线程
-  bool cancel_requested_ = false;
+  std::atomic<bool> planning_active_{false};
+  std::atomic<uint64_t> request_token_{0};
+  std::atomic<bool> cancel_flag_{false};   // cancel() 与 plan() 跨线程
 };
 
 }  // namespace planners

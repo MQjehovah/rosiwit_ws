@@ -7,7 +7,9 @@
 // ============================================================================
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
+#include <map>
 #include <vector>
 
 #include "rosiwit_navigation/nav_core/coverage_grid.hpp"
@@ -60,6 +62,89 @@ CoverageConfig config(double sweep = 0.5, double dilation = 0.1)
   c.sweep_width = sweep;
   c.obstacle_dilation = dilation;
   return c;
+}
+
+
+TEST(CoverageGrid, ToolOffsetWidthMarksActualToolSweep)
+{
+  CoverageGrid grid;
+  const auto info = makeInfo();
+  CoverageConfig c = config(0.5);
+  c.tool_width = 0.2;
+  c.tool_offset_x = 0.5;
+  c.tool_offset_y = 0.0;
+  ASSERT_TRUE(grid.initialize(info, rect(-2, -2, 2, 2), c));
+  grid.updateStaticObstacles(makeMap(info));
+  grid.updateCovered({0.0, 0.0, 0.0});
+  const auto enc = grid.encode();
+  auto cellAt = [&](double x, double y) {
+    const int mx = static_cast<int>(std::floor((x - info.origin.position.x) / info.resolution));
+    const int my = static_cast<int>(std::floor((y - info.origin.position.y) / info.resolution));
+    return enc[static_cast<size_t>(my) * info.width + mx];
+  };
+  EXPECT_EQ(cellAt(0.5, 0.0), 50);
+  EXPECT_EQ(cellAt(0.0, 0.0), 0);   // origin itself is outside the offset 0.1m-radius tool
+}
+
+TEST(CoverageGrid, NewStaticWallOverridesHistoricalCoverageAndRemovalRestores)
+{
+  CoverageGrid grid;
+  const auto info = makeInfo();
+  ASSERT_TRUE(grid.initialize(info, rect(-1, -1, 1, 1), config(0.5)));
+  auto map = makeMap(info);
+  grid.updateStaticObstacles(map);
+  grid.updateCovered({0.0, 0.0, 0.0});
+  ASSERT_GT(grid.stats().covered, 0u);
+  // New wall inside already-cleaned region must become obstacle, not remain covered.
+  setCell(map, info, 0.0, 0.0, 100);
+  grid.updateStaticObstacles(map);
+  const auto with_wall = grid.stats();
+  EXPECT_GT(with_wall.obstacle, 0u);
+  const auto enc_wall = grid.encode();
+  const int cx = static_cast<int>(std::floor((0.0 - info.origin.position.x) / info.resolution));
+  const int cy = static_cast<int>(std::floor((0.0 - info.origin.position.y) / info.resolution));
+  EXPECT_EQ(enc_wall[static_cast<size_t>(cy) * info.width + cx], 100);
+  // Removing the wall restores the cell to historical covered state.
+  map.assign(static_cast<size_t>(info.width) * info.height, 0);
+  grid.updateStaticObstacles(map);
+  EXPECT_EQ(grid.stats().obstacle, 0u);
+  const auto enc_removed = grid.encode();
+  EXPECT_EQ(enc_removed[static_cast<size_t>(cy) * info.width + cx], 50);
+}
+
+TEST(CoverageGrid, BuildRouteUsesFloorToolSpacingBalancedLanes)
+{
+  CoverageGrid grid;
+  const auto info = makeInfo();
+  CoverageConfig c;
+  c.sweep_width = 0.46;
+  c.obstacle_dilation = 0.0;
+  ASSERT_TRUE(grid.initialize(info, rect(-2, -2, 2, 2), c));
+  grid.updateStaticObstacles(makeMap(info));
+  grid.updateCovered({-1.5, 0.0, 0.0});
+  std::vector<Pose2D> route;
+  ASSERT_TRUE(grid.buildRoute({-1.5, 0.0, 0.0}, route));
+  // Gather y values of long horizontal strokes; adjacent lane spacing must
+  // not exceed sweep_width and should be balanced rather than a tiny last lane.
+  std::map<int, int> freq;
+  for (const auto & p : route) {
+    const int key = static_cast<int>(std::lround(p.y * 1000.0));
+    freq[key]++;
+  }
+  std::vector<double> ys;
+  for (const auto & kv : freq) {
+    if (kv.second >= 15) ys.push_back(kv.first / 1000.0);
+  }
+  ASSERT_GE(ys.size(), 3u);
+  double max_gap = 0.0;
+  double min_gap = 1e9;
+  for (size_t i = 1; i < ys.size(); ++i) {
+    const double gap = ys[i] - ys[i - 1];
+    max_gap = std::max(max_gap, gap);
+    min_gap = std::min(min_gap, gap);
+  }
+  EXPECT_LE(max_gap, 0.46 + 1e-6);
+  EXPECT_GT(min_gap, 0.25);
 }
 
 }  // namespace

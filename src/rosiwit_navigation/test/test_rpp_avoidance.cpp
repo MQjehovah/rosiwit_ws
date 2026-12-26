@@ -110,6 +110,26 @@ TEST(RppAvoidance, PassesTwoAlternatingObstacles)
   EXPECT_LT(y_at_3, -0.15) << "did not swerve left for first obstacle";
   EXPECT_GT(y_at_6, 0.15) << "did not switch to right for second obstacle";
 }
+
+TEST(RppAvoidance, FirstStepCollisionHardStopsWithoutMinimumSpeed)
+{
+  ControllerConfig cfg = makeConfig();
+  cfg.path_avoidance = false;
+  cfg.use_collision_detection = true;
+  cfg.regulated_linear_scaling_min_speed = 0.20;
+  cfg.footprint = {{-0.30, -0.30}, {0.30, -0.30}, {0.30, 0.30}, {-0.30, 0.30}};
+  RppController c;
+  ASSERT_TRUE(c.initialize(cfg));
+  c.setPath(straightPath(4.0));
+  CostmapGrid grid = makeGrid();
+  addObstacle(grid, 0.52, 0.0, 0.20);
+  c.setLocalCostmap(grid);
+  const auto cmd = c.computeVelocityCommand(Pose2D(0, 0, 0), VelocityCommand(0, 0, 0));
+  EXPECT_TRUE(c.hardStopRequested());
+  EXPECT_DOUBLE_EQ(cmd.linear_x, 0.0);
+  EXPECT_DOUBLE_EQ(cmd.angular_z, 0.0);
+}
+
 }  // namespace
 
 int main(int argc, char ** argv)

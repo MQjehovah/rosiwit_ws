@@ -91,6 +91,10 @@ target_link_libraries(rosiwit_navigation_ros1_node
     ${catkin_LIBRARIES}
     teb_local_planner
     rosiwit_navigation)                # 核心库 (规划器/控制器/路径平滑/任务状态机)
+add_executable(rear_inspection_node src/rear_inspection_node.cpp)
+target_include_directories(rear_inspection_node PRIVATE ${catkin_INCLUDE_DIRS})
+target_link_libraries(rear_inspection_node ${catkin_LIBRARIES} rosiwit_navigation)
+install(TARGETS rear_inspection_node RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 # movebase_interface.h 直接 include 了 xzrobot_ros_dependency 生成的头文件
 # (action: NaviCmdActionAction.h). 没有下面这行时, 并行构建 (-j) 不保证
 # "先由 xzrobot_ros_dependency 生成头文件、再编译本节点", 干净构建会偶发

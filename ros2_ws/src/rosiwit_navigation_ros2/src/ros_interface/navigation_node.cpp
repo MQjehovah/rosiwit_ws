@@ -365,7 +365,7 @@ void NavigationNode::loadParameters()
   declareIfNeeded("recovery_duration", 1.2);
   declareIfNeeded("recovery_linear_velocity", -0.10);
   declareIfNeeded("recovery_angular_velocity", 0.60);
-  declareIfNeeded("recovery_bypass_safety", true);
+  declareIfNeeded("recovery_bypass_safety", false);
   declareIfNeeded("tracking_enabled", true);
   declareIfNeeded("tracking_horizon", 0.5);
   declareIfNeeded("tracking_cluster_distance", 0.35);
@@ -429,6 +429,11 @@ void NavigationNode::loadParameters()
   get_parameter("recovery_linear_velocity", recovery_linear_velocity_);
   get_parameter("recovery_angular_velocity", recovery_angular_velocity_);
   get_parameter("recovery_bypass_safety", recovery_bypass_safety_);
+  if (recovery_bypass_safety_) {
+    RCLCPP_WARN(get_logger(),
+      "recovery_bypass_safety=true is deprecated and disabled; recovery uses the normal safety output");
+    recovery_bypass_safety_ = false;
+  }
   get_parameter("tracking_enabled", tracking_enabled_);
   get_parameter("tracking_horizon", tracking_horizon_);
   get_parameter("tracking_cluster_distance", tracking_cluster_distance_);
@@ -521,6 +526,7 @@ void NavigationNode::loadSafetyParameters()
   cfg.enabled = safety_enabled_;
   const bool stop_enabled =
     this->get_parameter("safety_stop_enabled").as_bool();
+  cfg.stop_enabled = stop_enabled;
   cfg.stop_polygon = stop_enabled ? to_polygon(
     this->get_parameter("safety_stop_polygon").as_double_array()) :
     std::vector<std::pair<double, double>>{};
@@ -529,6 +535,7 @@ void NavigationNode::loadSafetyParameters()
     static_cast<int>(this->get_parameter("safety_stop_max_points").as_int());
   const bool slowdown_enabled =
     this->get_parameter("safety_slowdown_enabled").as_bool();
+  cfg.slowdown_enabled = slowdown_enabled;
   cfg.slowdown_polygon = slowdown_enabled ? to_polygon(
     this->get_parameter("safety_slowdown_polygon").as_double_array()) :
     std::vector<std::pair<double, double>>{};
@@ -614,6 +621,7 @@ void NavigationNode::safetyPointCloudCallback(
   safety_points_ = std::move(points);
   safety_have_cloud_ = true;
   safety_last_cloud_sec_ = now().seconds();
+  ++safety_cloud_seq_;
 
   // 同步投影到 map 系, 供局部 costmap 和 DWA 障碍层使用.
   safety_points_map_.clear();
@@ -1330,14 +1338,9 @@ void NavigationNode::controlLoop()
 
   // 安全层 STOP 持续 > 1s: 原地旋转寻找脱困方向 (安全层不再继续拦截
   // 这个明确的逃逸动作, 避免安全层和 DWA 互相卡死).
-  if (safety_stop_active_ && !recovery_active_ &&
-    now().seconds() - safety_stop_since_sec_ >= 1.0) {
-    recovery_active_ = true;
-    recovery_until_sec_ = now().seconds() + recovery_duration_;
-    safety_stop_active_ = false;
-    stall_cycles_ = 0;
-    RCLCPP_WARN(get_logger(), "Safety STOP held; recovery rotation");
-  }
+  // A latched safety STOP is never cleared by starting recovery; recovery
+  // is reserved for motion stall, so the robot holds until the STOP clears.
+
 
   // DWA 无可行轨迹/贴着障碍时, 短暂旋转恢复
   if (recovery_active_) {
@@ -1348,17 +1351,19 @@ void NavigationNode::controlLoop()
       // 恢复不能盲倒车: 后向小矩形内有 LiDAR 点就只原地旋转.
       const std::vector<std::pair<double, double>> rear_box = {
         {-0.65, -0.35}, {0.0, -0.35}, {0.0, 0.35}, {-0.65, 0.35}};
-      if (recovery_cmd.linear.x < 0.0 &&
-          core::countPointsInPolygon(safety_points_, rear_box) > 0)
-      {
-        recovery_cmd.linear.x = 0.0;
+      // Empty/no-observation rear is UNKNOWN, not clear.  Reverse is only
+      // allowed with fresh observation data and a clear rear box.
+      const bool rear_fresh = !safety_points_.empty() &&
+        safety_have_cloud_ && safety_last_cloud_sec_ > 0.0 &&
+        (now().seconds() - safety_last_cloud_sec_) <= safety_source_timeout_;
+      if (recovery_cmd.linear.x < 0.0) {
+        if (!rear_fresh ||
+            core::countPointsInPolygon(safety_points_, rear_box) > 0) {
+          recovery_cmd.linear.x = 0.0;
+        }
       }
-      if (recovery_bypass_safety_) {
-        cmd_vel_pub_->publish(recovery_cmd);
-        last_published_cmd_ = recovery_cmd;
-      } else {
-        publishVelocityCommand(recovery_cmd);
-      }
+      // Recovery never bypasses the single safety output path.
+      publishVelocityCommand(recovery_cmd);
       return;
     }
     recovery_active_ = false;
@@ -1784,7 +1789,7 @@ void NavigationNode::publishVelocityCommand(const geometry_msgs::msg::Twist & cm
       const core::VelocityCommand core_cmd(
         cmd_vel.linear.x, cmd_vel.linear.y, cmd_vel.angular.z);
       const core::SafetyResult result =
-        safety_monitor_.filter(core_cmd, safety_points_);
+        safety_monitor_.filterWithObservation(core_cmd, safety_points_, safety_cloud_seq_);
       out.linear.x = result.command.linear_x;
       out.linear.y = result.command.lateral_y;
       out.angular.z = result.command.angular_z;

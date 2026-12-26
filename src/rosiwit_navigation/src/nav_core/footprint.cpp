@@ -40,9 +40,10 @@ std::vector<std::pair<double, double>> sampleFootprint(const Footprint & footpri
 int costAt(const CostmapGrid & costmap, double x, double y)
 {
   const auto & info = costmap.info;
-  if (info.width == 0 || info.height == 0 || info.resolution <= 0.0 ||
-      costmap.data.size() < static_cast<size_t>(info.width) * info.height) {
-    return 0;
+  const size_t expected = static_cast<size_t>(info.width) * info.height;
+  if (info.width == 0 || info.height == 0 || !std::isfinite(info.resolution) ||
+      info.resolution <= 0.0 || costmap.data.size() != expected) {
+    return 100;   // malformed/short map is blocked, never free
   }
   const int mx = static_cast<int>(std::floor((x - info.origin.position.x) / info.resolution));
   const int my = static_cast<int>(std::floor((y - info.origin.position.y) / info.resolution));

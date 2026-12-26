@@ -10,7 +10,9 @@
 #ifndef ROSIWIT_NAVIGATION__NAV_CORE_COSTMAP_LAYERS_HPP_
 #define ROSIWIT_NAVIGATION__NAV_CORE_COSTMAP_LAYERS_HPP_
 
+#include <atomic>
 #include <cstddef>
+#include <memory>
 #include <limits>
 #include <string>
 #include <utility>
@@ -124,9 +126,17 @@ public:
     double max_linear = std::numeric_limits<double>::max();
   };
 
-  void setZones(const std::vector<Zone> & zones) { zones_ = zones; }
-  void clear() { zones_.clear(); }
-  size_t size() const { return zones_.size(); }
+  void setZones(const std::vector<Zone> & zones)
+  {
+    auto next = std::make_shared<const std::vector<Zone>>(zones);
+    std::atomic_store(&zones_, std::move(next));
+  }
+  void clear() { setZones({}); }
+  size_t size() const
+  {
+    auto p = std::atomic_load(&zones_);
+    return p ? p->size() : 0;
+  }
 
   /// 返回该点的线速度上限; 不在任何区内返回 fallback.
   double maxLinearAt(double wx, double wy, double fallback) const;
@@ -136,7 +146,7 @@ public:
   static bool parseRectZone(const std::string & spec, Zone & zone, double fallback_v = 0.0);
 
 private:
-  std::vector<Zone> zones_;
+  std::shared_ptr<const std::vector<Zone>> zones_;
 };
 
 /// 多边形内测试 (射线法, 边界不保证, 栅格用途足够).

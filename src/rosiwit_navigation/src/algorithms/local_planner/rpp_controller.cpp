@@ -102,8 +102,9 @@ bool RppController::initialize(const core::ControllerConfig & config)
 }
 
 double RppController::arcClearanceScale(
-    const core::Pose2D & pose, double v, double w) const
+    const core::Pose2D & pose, double v, double w, bool * blocked) const
 {
+  if (blocked) *blocked = false;
   std::shared_ptr<const core::CostmapGrid> map;
   {
     std::lock_guard<std::mutex> lk(map_mu_);
@@ -140,6 +141,10 @@ double RppController::arcClearanceScale(
       // 只认真实障碍 (kCostLethal). raw 层没有 99 膨胀环 —— 用膨胀环判定会让
       // 0.8m 门洞里 0.66m 的车体永远"被挡"。
       if (map->data[static_cast<size_t>(gy) * gw + gx] >= core::kCostLethal) {
+        if (s <= 1) {
+          if (blocked) *blocked = true;
+          return 0.0;
+        }
         return static_cast<double>(s - 1) / static_cast<double>(steps);
       }
     }
@@ -479,6 +484,7 @@ core::VelocityCommand RppController::computeVelocityCommand(
     const core::Pose2D & pose, const core::VelocityCommand & current_velocity)
 {
   (void)current_velocity;
+  collision_blocked_ = false;
   if (path_.points.size() < 2) return {0.0, 0.0, 0.0};
   updateProgress(pose);
 
@@ -726,11 +732,16 @@ core::VelocityCommand RppController::computeVelocityCommand(
 
   // 碰撞检测调速 (nav2 use_collision_detection): 沿指令弧 max_allowed_time_to_collision
   // 内会撞到真实障碍就按"弧上可安全行程比例"减速。(v,w) 同时缩放 -> 曲率不变。
-  const double clr = arcClearanceScale(cp, v, w);
+  bool hard_blocked = false;
+  const double clr = arcClearanceScale(cp, v, w, &hard_blocked);
+  if (cfg_.use_collision_detection && hard_blocked) {
+    collision_blocked_ = true;
+    last_v_ = 0.0;
+    last_w_ = 0.0;
+    return {0.0, 0.0, 0.0};
+  }
   if (cfg_.use_collision_detection && clr < 1.0) {
-    double k = std::max(0.0, clr);
-    if (std::fabs(v) > 1e-6) { k = std::max(k, min_speed / std::fabs(v)); }
-    k = std::min(1.0, k);
+    const double k = std::max(0.0, std::min(1.0, clr));
     v *= k;
     w *= k;
   }

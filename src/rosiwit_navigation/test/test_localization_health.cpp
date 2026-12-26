@@ -6,6 +6,8 @@ namespace
 {
 using rosiwit_navigation::core::localizationSpeedScale;
 using rosiwit_navigation::core::SlamMode;
+using rosiwit_navigation::core::LocalizationHealth;
+using rosiwit_navigation::core::evaluateLocalizationHealth;
 
 // 生产改动会让这些测试失败的情形:
 //   * 去掉 "mapping/unknown + matching<=0 -> 1.0" 守卫 -> MappingZeroMatchingIsNotDegraded 失败
@@ -52,6 +54,27 @@ TEST(LocalizationHealth, GoodMatchingFullSpeed)
   // 实车当前状态: matching_degree ≈ 0.97
   EXPECT_DOUBLE_EQ(
     localizationSpeedScale(true, 0.97, 0.65, 0.5, SlamMode::Localization), 1.0);
+}
+
+
+TEST(LocalizationHealth, StateGateFourModes)
+{
+  EXPECT_EQ(evaluateLocalizationHealth(false, false, 1, SlamMode::Localization,
+    0.0, 0.65, false, true), LocalizationHealth::HOLD);
+  EXPECT_EQ(evaluateLocalizationHealth(true, false, 0, SlamMode::Localization,
+    0.9, 0.65, false, true), LocalizationHealth::HOLD);
+  EXPECT_EQ(evaluateLocalizationHealth(true, true, 2, SlamMode::Localization,
+    0.0, 0.65, false, true), LocalizationHealth::LOST);
+  EXPECT_EQ(evaluateLocalizationHealth(true, true, 1, SlamMode::Localization,
+    0.9, 0.65, false, true), LocalizationHealth::HOLD);
+  EXPECT_EQ(evaluateLocalizationHealth(true, true, 0, SlamMode::Localization,
+    0.4, 0.65, false, true), LocalizationHealth::LIMITED);
+  EXPECT_EQ(evaluateLocalizationHealth(true, true, 0, SlamMode::Localization,
+    0.9, 0.65, false, true), LocalizationHealth::READY);
+  EXPECT_EQ(evaluateLocalizationHealth(true, true, 0, SlamMode::Localization,
+    0.9, 0.65, true, true), LocalizationHealth::HOLD);
+  EXPECT_EQ(evaluateLocalizationHealth(false, false, 1, SlamMode::Localization,
+    0.0, 0.65, false, false), LocalizationHealth::READY);
 }
 
 }  // namespace

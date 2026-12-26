@@ -18,6 +18,7 @@
 #define ROSIWIT_NAVIGATION_ROS1__MOVEBASE_INTERFACE_H_
 
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -84,7 +85,7 @@ public:
   void configure(const GoalCallback & on_goal, const CancelCallback & on_cancel);
 
   bool enabled() const { return enabled_; }
-  bool hasGoal() const { return has_goal_; }
+  bool hasGoal() const { std::lock_guard<std::mutex> lk(mu_); return has_goal_; }
 
   // ---- 输出 (未启用时全部是空操作) ----
   void publishCmdVel(const geometry_msgs::Twist & cmd);
@@ -112,6 +113,7 @@ private:
   void cancelCallback(GoalHandle handle);
   void publishDockingPathOnce();
 
+  mutable std::mutex mu_;
   ros::NodeHandle nh_;
   ros::NodeHandle pnh_;
   bool enabled_ = true;

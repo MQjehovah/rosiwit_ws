@@ -406,6 +406,7 @@ private:
   bool safety_enabled_ = true;
   bool safety_have_cloud_ = false;
   double safety_last_cloud_sec_ = 0.0;
+  uint64_t safety_cloud_seq_ = 0;
   double safety_source_timeout_ = 2.0;
   bool safety_fail_safe_on_timeout_ = false;
   double safety_min_height_ = 0.05;

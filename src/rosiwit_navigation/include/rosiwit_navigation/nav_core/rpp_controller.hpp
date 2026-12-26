@@ -42,6 +42,7 @@ public:
   bool avoidNoSolution() const { return avoid_no_solution_; }
   bool supportsMultiDirection() const override { return true; }
   bool supportsInPlaceRotation() const override { return true; }
+  bool hardStopRequested() const override { return collision_blocked_; }
 
 private:
   void rebuild();
@@ -55,7 +56,7 @@ private:
 
   /// 沿指令弧的 footprint 扫掠检查。返回 [0,1]: 弧上能安全走完的比例
   /// (1 = 整段无碰撞, 0 = 起步就撞)。只用未膨胀障碍层判定。
-  double arcClearanceScale(const core::Pose2D & pose, double v, double w) const;
+  double arcClearanceScale(const core::Pose2D & pose, double v, double w, bool * blocked = nullptr) const;
 
   /// 前方 dist 米、带上横向 offset 的路径, 车体扫掠是否被 lethal 挡住.
   bool pathBlockedAhead(double dist, double offset) const;
@@ -98,7 +99,8 @@ private:
   bool avoid_active_ = false;    // 是否正在绕障
   double avoid_hold_ = 0.0;      // 通过障碍后保持偏移的时间 (s)
   int avoid_clear_cycles_ = 0;   // 中心线连续可通行拍数 (回线滞回)
-  bool avoid_no_solution_ = false;  // 左右都无可行偏移 (交给上层重规划/安全层)
+  bool avoid_no_solution_ = false;
+  bool collision_blocked_ = false;  // 左右都无可行偏移 (交给上层重规划/安全层)
 };
 
 }  // namespace controllers

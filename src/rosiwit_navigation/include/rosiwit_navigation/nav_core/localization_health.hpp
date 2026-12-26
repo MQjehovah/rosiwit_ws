@@ -48,6 +48,37 @@ inline double localizationSpeedScale(bool info_fresh, double matching,
   return 1.0;
 }
 
+
+enum class LocalizationHealth
+{
+  READY = 0,
+  LIMITED = 1,
+  HOLD = 2,
+  LOST = 3,
+};
+
+/// Decision-level localization gate (N08).  `slam_status`: 0=LOCALIZED,
+/// 1=INIT, 2=LOST.  Missing/stale source is HOLD when required, never READY.
+inline LocalizationHealth evaluateLocalizationHealth(
+  bool received, bool fresh, int slam_status, SlamMode mode,
+  double matching, double degrade_matching, bool pose_jump,
+  bool require_source = true)
+{
+  if (!require_source) { return LocalizationHealth::READY; }
+  if (mode == SlamMode::Mapping) {
+    return slam_status == 2 ? LocalizationHealth::LOST : LocalizationHealth::READY;
+  }
+  if (!received || !fresh) { return LocalizationHealth::HOLD; }
+  if (slam_status == 2 || mode == SlamMode::Error) { return LocalizationHealth::LOST; }
+  if (slam_status == 1) { return LocalizationHealth::HOLD; }
+  if (pose_jump) { return LocalizationHealth::HOLD; }
+  if (mode == SlamMode::Localization) {
+    if (!(matching > 0.0)) { return LocalizationHealth::HOLD; }
+    if (matching < degrade_matching) { return LocalizationHealth::LIMITED; }
+  }
+  return LocalizationHealth::READY;
+}
+
 }  // namespace core
 }  // namespace rosiwit_navigation
 

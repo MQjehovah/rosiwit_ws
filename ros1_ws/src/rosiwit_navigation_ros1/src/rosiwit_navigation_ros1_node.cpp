@@ -33,6 +33,9 @@
 #include <sensor_msgs/point_cloud2_iterator.h>
 #include <visualization_msgs/MarkerArray.h>
 #include <std_msgs/String.h>
+#include <xzrobot_ros_dependency/CleanInfo.h>
+#include <xzrobot_ros_dependency/RobotInfo.h>
+#include "rosiwit_navigation/nav_core/cleaning_motion.hpp"
 #include <std_srvs/Trigger.h>
 
 #include <tf2_ros/buffer.h>
@@ -71,6 +74,7 @@
 #include "rosiwit_navigation/nav_core/cbf_safety_filter.hpp"
 #include "rosiwit_navigation/nav_core/footprint.hpp"
 #include "rosiwit_navigation/nav_core/localization_health.hpp"
+#include "rosiwit_navigation/nav_core/edge_cleaning.hpp"
 #include "rosiwit_navigation/nav_core/path_centering.hpp"
 #include <xzrobot_ros_dependency/SlamInfo.h>
 #include <xzrobot_ros_dependency/VirtualObstacles.h>
@@ -532,6 +536,28 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     // ---- 动态覆盖清洁 (navi_cmd=20) ----
     pnh_.param<double>("coverage_sweep_width", coverage_sweep_width_, 0.5);
     pnh_.param<double>("coverage_max_speed", coverage_max_speed_, 0.4);
+    coverage_config_.tool_width = coverage_sweep_width_;
+    pnh_.param("coverage_tool_x", coverage_config_.tool_offset_x, 0.0);
+    pnh_.param("coverage_tool_y", coverage_config_.tool_offset_y, 0.0);
+    pnh_.param("coverage_overlap", coverage_config_.overlap, 0.0);
+    pnh_.param("coverage_skip_rows", coverage_config_.skip_rows, false);
+    pnh_.param("coverage_recovery_x", coverage_config_.recovery_x, 0.0);
+    pnh_.param("coverage_recovery_y", coverage_config_.recovery_y, 0.0);
+    pnh_.param("coverage_recovery_width", coverage_config_.recovery_width, 0.0);
+    pnh_.param("coverage_quality_feedback", coverage_config_.quality_feedback, false);
+    pnh_.param("coverage_resweep_dirt", coverage_config_.resweep_dirt, false);
+    pnh_.param("clean_feedback_required", clean_required_, false);
+    pnh_.param("clean_brush_down", brush_down_, -1000);
+    pnh_.param("clean_bar_down", bar_down_, -1000);
+    pnh_.param("clean_feedback_timeout", clean_timeout_, 0.5);
+    pnh_.param("drive_track", track_, 0.0);
+    pnh_.param("drive_wheel_limit", wheel_limit_, 0.0);
+    pnh_.param("drive_left_m_per_tick", left_scale_, 0.0);
+    pnh_.param("drive_right_m_per_tick", right_scale_, 0.0);
+    pnh_.param("drive_gyro_scale", gyro_scale_, 0.0);
+    pnh_.param("drive_slip_yaw_limit", slip_limit_, 0.0);
+    pnh_.param("drive_brush_current_limit", load_limit_, 0.0);
+    pnh_.param("mppi_smooth_weight", smooth_weight_, 0.0);
     pnh_.param<double>("coverage_resolution", coverage_resolution_, 0.05);
     pnh_.param<double>("coverage_replan_period", coverage_replan_period_, 10.0);
     pnh_.param<double>("coverage_horizon", coverage_horizon_, 2.5);
@@ -668,6 +694,20 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     pnh_.param<double>("nav_no_progress_timeout", no_progress_timeout_, 8.0);
     pnh_.param<double>("nav_safety_stop_timeout", safety_stop_timeout_, 2.0);
     pnh_.param<double>("slam_info_timeout", slam_info_timeout_, 2.0);
+  pnh_.param<bool>("require_localization_source", require_localization_source_, true);
+  pnh_.param<int>("localization_init_policy", localization_init_policy_, 1);
+  pnh_.param<int>("localization_no_score_policy", localization_no_score_policy_, 1);
+  pnh_.param<bool>("localization_teleop_bypass", localization_teleop_bypass_, true);
+  pnh_.param<bool>("edge_cleaning_enabled", edge_cleaning_enabled_, false);
+    edge_config_.body = configured_footprint_;
+    pnh_.param("edge_predictive", edge_config_.predictive, false);
+    edge_config_.tool_x = coverage_config_.tool_offset_x;
+    edge_config_.tool_y = coverage_config_.tool_offset_y;
+    edge_config_.tool_radius = coverage_sweep_width_*0.5;
+    pnh_.param("edge_target_gap", edge_config_.target_gap, 0.05);
+    pnh_.param("edge_min_clearance", edge_config_.min_clearance, 0.04);
+    if (edge_config_.body.size() < 3 || edge_config_.min_clearance < 0 ||
+        edge_config_.target_gap < 0 || !(coverage_sweep_width_ > 0)) edge_cleaning_enabled_ = false;
   // odom 看门狗: 超过它就判 STOPPED_ODOM 结束任务。SLAM 后端做 Ceres 优化 /
   // 重建栅格时 /lio_odom 会短暂停顿, 0.6s 会误杀目标(实测 7m 目标中途偶发),
   // 仿真里放宽到 2.0s。
@@ -933,7 +973,19 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
       ccfg.footprint = configured_footprint_;
       ccfg.footprint_sample_spacing = footprint_sample_spacing_;
       applyMppiParams(ccfg);
-      coverage_controller_->initialize(ccfg);
+      applyNmpcParams(ccfg);
+      ccfg.control_dt = 1.0/std::max(1., controller_frequency_);
+      ccfg.tool_x = coverage_config_.tool_offset_x;
+      ccfg.tool_y = coverage_config_.tool_offset_y;
+      ccfg.drive_track = track_;
+      pnh_.param("coverage_tool_weight", ccfg.nmpc_tool_weight, 0.);
+      pnh_.param("coverage_wheel_jerk_weight", ccfg.nmpc_wheel_jerk_weight, 0.);
+      pnh_.param("coverage_contouring", ccfg.nmpc_contouring, false);
+      pnh_.param("coverage_nmpc_budget_ms", ccfg.nmpc_budget_ms, 0.);
+      if (!coverage_controller_->initialize(ccfg)) {
+        ROS_ERROR("[coverage] invalid controller configuration");
+        coverage_controller_.reset();
+      }
     } else {
       ROS_WARN("[coverage] controller '%s' not found", cov_ctrl.c_str());
     }
@@ -958,6 +1010,7 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     c.mppi_path_weight = mppi_path_weight_;
     c.mppi_heading_weight = mppi_heading_weight_;
     c.mppi_obstacle_weight = mppi_obstacle_weight_;
+    c.mppi_smooth_weight = smooth_weight_;
     c.mppi_control_weight = mppi_control_weight_;
     c.mppi_speed_weight = mppi_speed_weight_;
     c.mppi_goal_weight = mppi_goal_weight_;
@@ -1263,6 +1316,112 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     return true;
   }
 
+  void cleanInfoCallback(const xzrobot_ros_dependency::CleanInfo::ConstPtr & m)
+  {
+    std::lock_guard<std::recursive_mutex> lock(state_mu_);
+    clean_received_ = ros::Time::now();
+    tools_.valid = !m->clean_error;
+    tools_.brushing = m->motor_position_brush == brush_down_ && m->motor_speed_brush != 0;
+    tools_.spraying = m->motor_speed_spray != 0;
+    tools_.collecting = m->motor_position_scratcher == bar_down_ && m->motor_speed_suction != 0;
+    if (!tools_.valid || !tools_.brushing) coverage_grid_.breakSweep();
+    if (load_limit_ > 0 && tools_.valid)
+      load_monitor_.observe(clean_received_.toSec(), 0, 0, m->motor_current_brush, 0, load_limit_);
+  }
+
+  void driveCallback(const xzrobot_ros_dependency::RobotInfo::ConstPtr & m)
+  {
+    std::lock_guard<std::recursive_mutex> lock(state_mu_);
+    const double now = ros::Time::now().toSec(), dt = now-last_ticks_time_;
+    if (last_ticks_time_ > 0 && dt > 0.001 && dt < 0.25 && !m->drv_error) {
+      const double left = core::CleaningMotion::ticks(m->drv_wheel_encoder_left, left_ticks_)*left_scale_;
+      const double right = core::CleaningMotion::ticks(m->drv_wheel_encoder_right, right_ticks_)*right_scale_;
+      slip_monitor_.observe(now, (right-left)/(track_*dt), m->gyro_z*gyro_scale_, 0, slip_limit_, 0);
+    }
+    left_ticks_ = m->drv_wheel_encoder_left;
+    right_ticks_ = m->drv_wheel_encoder_right;
+    last_ticks_time_ = m->drv_error ? 0 : now;
+  }
+
+  void qualityCallback(const geometry_msgs::PointStamped::ConstPtr & m)
+  {
+    std::lock_guard<std::recursive_mutex> lock(state_mu_);
+    const double age = (ros::Time::now()-m->header.stamp).toSec();
+    if (!coverage_active_ || m->header.frame_id != global_frame_ ||
+        m->header.stamp <= quality_epoch_ || age < 0 || age > clean_timeout_ ||
+        (m->point.z != 1 && m->point.z != 2) || pose_jump_pending_.load() ||
+        localizationHealthState() == core::LocalizationHealth::LOST ||
+        localizationHealthState() == core::LocalizationHealth::HOLD) return;
+    if (coverage_grid_.observeDefect({m->point.x, m->point.y, 0}, m->point.z == 2)) {
+      retry_pending_ = true;
+    }
+  }
+
+  void edgeCleaningCallback(const std_msgs::String::ConstPtr & msg)
+  {
+    if (!edge_cleaning_enabled_) return;
+    std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
+    const std::string cmd = msg->data;
+    const int side = cmd == "left" ? 1 : (cmd == "right" ? -1 : 0);
+    if (!side) {
+      if (edge_side_) { edge_side_ = 0; publishHardStop(); setGoalStatus("STOPPED"); }
+      return;
+    }
+    if (task_active_ || is_navigating_ || planning_active_ || coverage_active_ ||
+        recovery_stage_ != RecoveryStage::NONE || teleopActive()) return;
+    publishHardStop();
+    edge_state_ = {};
+    edge_side_ = side;
+    setGoalStatus("EDGE_CLEANING");
+  }
+
+  void edgeCleaningTimer(const ros::TimerEvent &)
+  {
+    std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
+    if (!edge_cleaning_enabled_ || edge_side_ == 0 || is_navigating_ ||
+        task_active_ || planning_active_ || is_paused_ || coverage_active_ ||
+        recovery_stage_ != RecoveryStage::NONE) {
+      return;
+    }
+    control_tick_gen_ = motion_generation_.load();
+    std::string status;
+    int result_code = 0;
+    const auto now = ros::Time::now();
+    if (pose_jump_pending_.load() || !updateCurrentPose() ||
+        current_pose_.header.frame_id != global_frame_ ||
+        last_odom_stamp_.isZero() || now < last_odom_stamp_ ||
+        (now-last_odom_stamp_).toSec() > odom_timeout_ ||
+        !sensorFailSafe(status, result_code)) {
+      publishHardStop();
+      return;
+    }
+    std::vector<geometry_msgs::Point> pts_map;
+    {
+      std::lock_guard<std::mutex> dk(data_mu_);
+      if (!last_scan_msg_stamp_.isZero() && last_scan_msg_stamp_ <= now &&
+          (now-last_scan_msg_stamp_).toSec() <= scan_timeout_) pts_map = laser_points_;
+    }
+    const core::Pose2D pose = toCorePose(current_pose_);
+    const double cy = std::cos(pose.theta), sy = std::sin(pose.theta);
+    std::vector<std::pair<double, double>> base_pts;
+    base_pts.reserve(pts_map.size());
+    for (const auto & p : pts_map) {
+      if (!std::isfinite(p.x) || !std::isfinite(p.y)) continue;
+      const double dx = p.x - pose.x, dy = p.y - pose.y;
+      const double bx = cy * dx + sy * dy;
+      const double by = -sy * dx + cy * dy;
+      if (bx < -0.5 || bx > 1.5) continue;
+      if (edge_side_ > 0 && (by < 0.03 || by > 1.2)) continue;
+      if (edge_side_ < 0 && (by > -0.03 || by < -1.2)) continue;
+      base_pts.emplace_back(bx, by);
+    }
+    const double t = ros::Time::now().toSec();
+    const auto out = core::computeEdgeCommand(
+      pose, edge_side_, base_pts, t, edge_config_, edge_state_);
+    if (!out.tracking) { publishHardStop(); return; }
+    publishCommand(toRosTwist(out.command));
+  }
+
   void profileCallback(const std_msgs::String::ConstPtr & msg)
   {
     std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
@@ -1309,6 +1468,18 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     // 运行时切换运动 profile / 控制器: std_msgs/String "clean|free[,controller]"
     profile_sub_ = nh_.subscribe("/set_motion_profile", 1,
                                  &RosiwitNavigationRos1Node::profileCallback, this);
+    if (clean_required_ || load_limit_ > 0)
+      clean_sub_ = nh_.subscribe("clean_info", 1, &RosiwitNavigationRos1Node::cleanInfoCallback, this);
+    if (slip_limit_ > 0 && track_ > 0 && left_scale_ && right_scale_ && gyro_scale_)
+      drive_sub_ = nh_.subscribe("robot_info", 1, &RosiwitNavigationRos1Node::driveCallback, this);
+    if (coverage_config_.quality_feedback)
+      quality_sub_ = nh_.subscribe("cleaning_defect", 16, &RosiwitNavigationRos1Node::qualityCallback, this);
+    if (edge_cleaning_enabled_) {
+      edge_cmd_sub_ = nh_.subscribe("/edge_cleaning_cmd", 1,
+                                    &RosiwitNavigationRos1Node::edgeCleaningCallback, this);
+      edge_timer_ = nh_.createTimer(ros::Duration(0.1),
+                                    &RosiwitNavigationRos1Node::edgeCleaningTimer, this);
+    }
     if (voxel_enabled_ && !voxel_cloud_topic_.empty()) {
       voxel_sub_ = nh_.subscribe(voxel_cloud_topic_, 1,
                                  &RosiwitNavigationRos1Node::voxelCallback, this);
@@ -1335,8 +1506,9 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
       ros::Duration(1.0), &RosiwitNavigationRos1Node::diagnosticsCallback, this);
     // 死手: 20Hz 检查"还有没有指令在流", 超时就平滑回零
     // (nav2 velocity_smoother 的 velocity_timeout; 以前节点卡死底盘会一直跑最后一条指令)
-    command_watchdog_timer_ = control_nh.createTimer(
-      ros::Duration(0.05), &RosiwitNavigationRos1Node::commandWatchdog, this);
+    command_watchdog_stop_.store(false);
+    command_watchdog_thread_ = std::thread(
+      &RosiwitNavigationRos1Node::commandWatchdogLoop, this);
     if (!teleop_topic_.empty()) {
       teleop_sub_ = nh_.subscribe(teleop_topic_, 5,
                                   &RosiwitNavigationRos1Node::teleopCallback, this);
@@ -1361,6 +1533,8 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
 public:
   ~RosiwitNavigationRos1Node()
   {
+    command_watchdog_stop_.store(true);
+    if (command_watchdog_thread_.joinable()) command_watchdog_thread_.join();
     costmap_worker_stop_ = true;
     costmap_worker_cv_.notify_all();
     if (costmap_worker_.joinable()) costmap_worker_.join();
@@ -1434,7 +1608,11 @@ private:
   void odomCallback(const nav_msgs::Odometry::ConstPtr & msg)
   {
     std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
-    last_odom_stamp_ = ros::Time::now();
+    const auto now = ros::Time::now();
+    if (!std::isfinite(msg->twist.twist.linear.x) || !std::isfinite(msg->twist.twist.angular.z) ||
+        msg->header.stamp.isZero() || msg->header.stamp > now ||
+        msg->header.stamp <= last_odom_stamp_ || (now-msg->header.stamp).toSec() > odom_timeout_) return;
+    last_odom_stamp_ = msg->header.stamp;
     current_velocity_ = msg->twist.twist;
     // /odom 是 odom 系: 原样收在 odom_pose_ 里 (里程/打滑/诊断用)。
     // 不能写进 current_pose_: 那个变量的所有消费者 (规划起点/代价地图/
@@ -1446,20 +1624,46 @@ private:
 
   void mapCallback(const nav_msgs::OccupancyGrid::ConstPtr & msg)
   {
+    const unsigned int w = msg->info.width;
+    const unsigned int h = msg->info.height;
+    const double res = msg->info.resolution;
+    const size_t expected = static_cast<size_t>(w) * static_cast<size_t>(h);
+    if (w == 0 || h == 0 || expected / w != h ||
+        !std::isfinite(res) || res <= 0.0 ||
+        !std::isfinite(msg->info.origin.position.x) ||
+        !std::isfinite(msg->info.origin.position.y) ||
+        msg->data.size() != expected) {
+      ROS_ERROR("[rosiwit_navigation_ros1] reject malformed map: %ux%u res=%.3f data=%zu",
+                w, h, res, msg->data.size());
+      return;
+    }
+    const double oyaw = 2.0 * std::atan2(msg->info.origin.orientation.z,
+                                         msg->info.origin.orientation.w);
+    if (std::fabs(std::remainder(oyaw, 2.0 * M_PI)) > 0.02) {
+      ROS_ERROR("[rosiwit_navigation_ros1] reject rotated map origin yaw=%.3f", oyaw);
+      return;
+    }
+    if (!msg->header.frame_id.empty() && msg->header.frame_id != map_frame_ &&
+        msg->header.frame_id != global_frame_) {
+      ROS_ERROR("[rosiwit_navigation_ros1] reject map frame '%s'",
+                msg->header.frame_id.c_str());
+      return;
+    }
+    // Build an immutable snapshot before publishing it to concurrent readers.
+    const nav_msgs::OccupancyGrid::ConstPtr snapshot = msg;
     {
       std::lock_guard<std::mutex> mp(map_ptr_mu_);
-      current_map_ = msg;
-      ++map_seq_;   // 静态层只在有新地图时才需要整图拷贝
+      current_map_ = snapshot;
+      ++map_seq_;
     }
     last_map_stamp_ = ros::Time::now();
     if (coverage_active_ && coverage_grid_.ready()) {
-      coverage_grid_.updateStaticObstacles(msg->data);
+      coverage_map_dirty_.store(true);
     }
     last_global_costmap_update_ = ros::Time(0);
     wakeCostmapWorker();
     ROS_INFO("[rosiwit_navigation_ros1] map received: %d x %d, res=%.3f",
-             static_cast<int>(msg->info.width), static_cast<int>(msg->info.height),
-             msg->info.resolution);
+             static_cast<int>(w), static_cast<int>(h), res);
   }
 
   void virtualObstaclesCallback(
@@ -1524,20 +1728,27 @@ private:
     std::vector<core::SpeedLimitLayer::Zone> zones;
     std::stringstream ss(msg->data);
     std::string item;
+    bool malformed = false;
     while (std::getline(ss, item, ';')) {
       if (item.empty()) { continue; }
       core::SpeedLimitLayer::Zone zone;
       if (core::SpeedLimitLayer::parseRectZone(item, zone, max_velocity_x_)) {
         zones.push_back(zone);
       } else {
-        ROS_WARN("[rosiwit_navigation_ros1] bad speed limit zone: %s", item.c_str());
+        ROS_WARN("[rosiwit_navigation_ros1] bad speed limit zone (drop message): %s",
+                 item.c_str());
+        malformed = true;
       }
     }
+    if (malformed) return;
     speed_limit_layer_.setZones(zones);
     ROS_INFO("[rosiwit_navigation_ros1] speed limit zones -> %zu", zones.size());
   }
 
   void scanCallback(const sensor_msgs::LaserScan::ConstPtr & msg)  {
+    if (msg->header.stamp.isZero() || msg->header.frame_id.empty() ||
+        !(msg->range_max > msg->range_min) || !std::isfinite(msg->angle_min) ||
+        !std::isfinite(msg->angle_increment) || msg->angle_increment == 0) return;
     geometry_msgs::TransformStamped tf;
     try {
       tf = tf_buffer_.lookupTransform(map_frame_, msg->header.frame_id,
@@ -1548,7 +1759,7 @@ private:
     // 只有成功转换到 map 的扫描才算 fresh; 否则 safety/局部 costmap
     // 会误以为仍有实时数据.
     // 注意: 时间戳必须在**整帧处理成功之后**再更新。以前在这里先更新、
-    // 下面 base_tf 失败却直接 return, 结果 laser_points_ 还是上一帧的旧点,
+    // 下面 base_tf 失败却直接 return, 结果 new_scan_points 还是上一帧的旧点,
     // 安全层却用"新位姿 + 旧点"变换 -> 幻影障碍 -> 随机停车。
     // (时间戳更新移到 base_tf 成功之后)
     // 一次性自检: 停止区阈值是**绝对点数**, 但每束雷达在 0.95m 处能采到的点数
@@ -1591,9 +1802,22 @@ private:
     }
     // 整帧确认可用后才更新时间戳 (见上方注释)
     // unique_lock: 处理完就放锁, 不让 worker 在本线程发布 marker 时干等.
-    std::unique_lock<std::mutex> data_lk(data_mu_);
-    last_scan_stamp_ = ros::Time::now();
-    last_scan_msg_stamp_ = msg->header.stamp;
+    // Validate source timestamp without holding data_mu_ during heavy filtering.
+    {
+      std::lock_guard<std::mutex> lk(data_mu_);
+      const ros::Time recv_now = ros::Time::now();
+      if (!msg->header.stamp.isZero()) {
+        if (!last_scan_source_stamp_.isZero() &&
+            msg->header.stamp <= last_scan_source_stamp_) {
+          return;
+        }
+        if (msg->header.stamp > recv_now) return;
+        if (recv_now - msg->header.stamp >
+            ros::Duration(std::max(scan_timeout_, safety_source_timeout_))) {
+          return;
+        }
+      }
+    }
 
     const double tyaw = yawFromQuat(tf.transform.rotation);
     const double tx = tf.transform.translation.x;
@@ -1605,22 +1829,21 @@ private:
     // 只清元素不释放容量，一次异常大帧就会把容量永久撑到数 GB。这里做
     // 上限 + stride 抽样，并在容量异常时真正 shrink.
     constexpr size_t kMaxScanPoints = 4000;
-    laser_points_.clear();
-    tracker_points_.clear();
-    if (laser_points_.capacity() > kMaxScanPoints * 4) {
-      laser_points_.shrink_to_fit();
-    }
-    if (tracker_points_.capacity() > kMaxScanPoints * 4) {
-      tracker_points_.shrink_to_fit();
-    }
+    std::vector<geometry_msgs::Point> new_scan_points;
+    new_scan_points.reserve(1024);
+    new_scan_points.clear();
     const size_t total_ranges = msg->ranges.size();
     const size_t scan_stride = total_ranges > kMaxScanPoints ?
       std::max<size_t>(1, total_ranges / kMaxScanPoints) : 1;
     double angle = msg->angle_min;
+    size_t finite_ranges = 0;
+    size_t self_filtered = 0;
     for (size_t i = 0; i < total_ranges; i += scan_stride,
          angle += msg->angle_increment * static_cast<double>(scan_stride)) {
       const float r = msg->ranges[i];
-      if (r < msg->range_min || r > msg->range_max) { continue; }
+      if (!std::isfinite(r)) { continue; }
+      if (r < msg->range_min || r > msg->range_max || r <= 0) continue;
+      ++finite_ranges;
       const double lx = r * std::cos(angle);
       const double ly = r * std::sin(angle);
       if (scan_self_filter_enabled_) {
@@ -1639,58 +1862,83 @@ private:
           is_self = (bp.point.x >= scan_self_x_min_ && bp.point.x <= scan_self_x_max_ &&
                      bp.point.y >= scan_self_y_min_ && bp.point.y <= scan_self_y_max_);
         }
-        if (is_self) { continue; }
+        if (is_self) { ++self_filtered; continue; }
       }
       geometry_msgs::Point p;
       p.x = tx + lx * cy - ly * sy;
       p.y = ty + lx * sy + ly * cy;
       p.z = 0.0;
-      laser_points_.push_back(p);
+      new_scan_points.push_back(p);
     }
     // 孤立点滤波: 真实障碍在相邻扫描束上会有邻居; 单点噪声/反光点没有.
-    if (laser_filter_enabled_ && laser_points_.size() >= 3) {
+    if (laser_filter_enabled_ && new_scan_points.size() >= 3) {
       std::vector<geometry_msgs::Point> filtered;
-      filtered.reserve(laser_points_.size());
+      filtered.reserve(new_scan_points.size());
       const int window = std::max(1, laser_filter_window_);
       const int min_neighbors = std::max(1, laser_filter_min_neighbors_);
       const double radius2 = laser_filter_radius_ * laser_filter_radius_;
-      for (size_t i = 0; i < laser_points_.size(); ++i) {
+      for (size_t i = 0; i < new_scan_points.size(); ++i) {
         int neighbors = 0;
         for (int k = -window; k <= window && neighbors < min_neighbors; ++k) {
           if (k == 0) { continue; }
           const long j = static_cast<long>(i) + k;
-          if (j < 0 || j >= static_cast<long>(laser_points_.size())) { continue; }
-          const double dx = laser_points_[i].x - laser_points_[j].x;
-          const double dy = laser_points_[i].y - laser_points_[j].y;
+          if (j < 0 || j >= static_cast<long>(new_scan_points.size())) { continue; }
+          const double dx = new_scan_points[i].x - new_scan_points[j].x;
+          const double dy = new_scan_points[i].y - new_scan_points[j].y;
           if (dx * dx + dy * dy <= radius2) { ++neighbors; }
         }
-        if (neighbors >= min_neighbors) { filtered.push_back(laser_points_[i]); }
+        if (neighbors >= min_neighbors) { filtered.push_back(new_scan_points[i]); }
       }
-      laser_points_.swap(filtered);
+      new_scan_points.swap(filtered);
     }
-    if (tracking_enabled_) {
-      tracker_points_.clear();
-      tracker_points_.reserve(laser_points_.size());
-      for (const auto & p : laser_points_) {
-        core::Point2D tp; tp.x = p.x; tp.y = p.y;
-        tracker_points_.push_back(tp);
+    {
+      std::unique_lock<std::mutex> data_lk(data_mu_);
+      if (!msg->header.stamp.isZero() && !last_scan_source_stamp_.isZero() &&
+          msg->header.stamp <= last_scan_source_stamp_) {
+        return;
       }
-      tracker_.update(tracker_points_, msg->header.stamp.toSec());
-      tracker_points_.clear();
+      if (!finite_ranges || (self_filtered && new_scan_points.empty())) return;
+      {
+        new_scan_points.swap(laser_points_);
+        last_scan_stamp_ = msg->header.stamp;
+        last_scan_msg_stamp_ = msg->header.stamp;
+        last_scan_source_stamp_ = msg->header.stamp;
+        ++scan_observation_seq_;
+      }
+      if (tracking_enabled_) {
+        tracker_points_.clear();
+        tracker_points_.reserve(laser_points_.size());
+        for (const auto & p : laser_points_) {
+          core::Point2D tp; tp.x = p.x; tp.y = p.y;
+          tracker_points_.push_back(tp);
+        }
+        tracker_.update(tracker_points_, msg->header.stamp.toSec());
+        tracker_points_.clear();
+      }
       data_lk.unlock();
-      publishTrackedObstacles();
     }
+    if (tracking_enabled_) publishTrackedObstacles();
   }
 
   void voxelCallback(const sensor_msgs::PointCloud2::ConstPtr & msg)
   {
     if (!voxel_enabled_) return;
-    bool has_xyz = false;
+    const auto stamp = msg->header.stamp;
+    const auto now = ros::Time::now();
+    if (stamp.isZero() || stamp > now || (now-stamp).toSec() > cloud_timeout_ ||
+        msg->header.frame_id.empty() || msg->is_bigendian || msg->point_step < 12 ||
+        !msg->width || !msg->height ||
+        size_t(msg->point_step)*msg->width != msg->row_step ||
+        size_t(msg->row_step)*msg->height != msg->data.size()) return;
+    unsigned int fields = 0;
     for (const auto & f : msg->fields) {
-      if (f.name == "x") has_xyz = true;
+      const unsigned int bit = f.name=="x" ? 1 : f.name=="y" ? 2 : f.name=="z" ? 4 : 0;
+      if (!bit) continue;
+      if ((fields & bit) || f.datatype != sensor_msgs::PointField::FLOAT32 || f.count != 1 ||
+          f.offset > msg->point_step-4) return;
+      fields |= bit;
     }
-    if (!has_xyz) return;
-    last_cloud_stamp_ = ros::Time::now();
+    if (fields != 7) return;
 
     double tx = 0.0, ty = 0.0, tz = 0.0;
     double qx = 0.0, qy = 0.0, qz = 0.0, qw = 1.0;
@@ -1742,12 +1990,13 @@ private:
       p.x = xx * px + xy * py + xz * pz + tx;
       p.y = yx * px + yy * py + yz * pz + ty;
       p.z = zx * px + zy * py + zz * pz + tz;
-      points.push_back(p);
+      if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z)) points.push_back(p);
     }
-    {
-      std::lock_guard<std::mutex> lk(layers_mu_);
-      voxel_layer_.update(points, msg->header.stamp.toSec());
-    }
+    if (points.empty()) return;
+    std::lock_guard<std::mutex> lock(layers_mu_);
+    if (stamp <= last_cloud_stamp_) return;
+    voxel_layer_.update(points, stamp.toSec());
+    last_cloud_stamp_ = stamp;
   }
 
   bool transformGoalToMap(geometry_msgs::PoseStamped & goal, const char * source)
@@ -1793,12 +2042,21 @@ private:
       return false;
     }
     goal_pose_ = goal;
+    has_effective_goal_ = false;
+    effective_goal_pose_ = geometry_msgs::PoseStamped();
+    goal_snapped_ = false;
+    final_rotate_since_ = ros::Time();
     if (!current_path_.poses.empty()) {
       current_path_.poses.clear();
       global_path_pub_.publish(current_path_);
     }
     setGoalStatus("ACCEPTED");
     startPlanning(goal_pose_, allow_initial_rotate, /*restart=*/true, start_override);
+    if (task_active_) {
+      effective_goal_pose_ = goal;
+      has_effective_goal_ = true;
+      goal_snapped_ = false;
+    }
     return true;
   }
 
@@ -1908,16 +2166,32 @@ private:
 
   void publishCommand(const geometry_msgs::Twist & cmd_in)
   {
-    // 指令唯一出口, 顺序对齐 nav2:
-    //   限速区 -> 遥控仲裁(twist_mux) -> 整形(velocity_smoother) -> 安全层(collision_monitor)
-    // 安全层放在最后: 它是硬闸, 不能被加速度限幅拖慢.
+    const uint64_t gen = control_tick_gen_;
     const ros::Time now = ros::Time::now();
     geometry_msgs::Twist cmd = applySpeedLimit(cmd_in);
     if (teleopActive()) {
-      cmd = applySpeedLimit(teleop_cmd_);   // 遥控优先 (nav2 twist_mux 的 priority)
+      cmd = applySpeedLimit(teleop_cmd_);
     }
-    const double dt = last_cmd_stamp_.isZero()
-      ? 0.1 : std::max(1e-3, std::min(0.5, (now - last_cmd_stamp_).toSec()));
+    if (!teleopActive() && (slip_monitor_.limited() || load_monitor_.limited())) {
+      cmd.linear.x *= 0.6;
+      cmd.angular.z *= 0.6;
+    }
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::lock_guard<std::mutex> olk(output_mu_);
+    if (gen != motion_generation_.load()) {
+      // Watchdog/stop advanced the motion epoch after this old computation began.
+      geometry_msgs::Twist zero;
+      cmd_vel_pub_.publish(zero);
+      if (mb_) { mb_->publishCmdVel(zero); }
+      last_published_cmd_ = zero;
+      last_published_nonzero_ = false;
+      return;
+    }
+    const int64_t prev_ms = last_cmd_steady_ms_.load();
+    const double dt = prev_ms > 0
+      ? std::max(1e-3, std::min(0.5, static_cast<double>(now_ms - prev_ms) / 1000.0))
+      : 0.1;
     last_cmd_stamp_ = now;
     const core::VelocityCommand shaped =
       velocity_shaper_.shape(toCoreVelocity(cmd), dt);
@@ -1930,17 +2204,22 @@ private:
         cm = cbf_costmap_;
         obs = cbf_obstacles_;
       }
-      // 首次使用/局部图还没准备好时不要用空图过滤 (会全判不可行 -> 刹停).
       if (!cm.data.empty()) {
         std::lock_guard<std::mutex> fl(cbf_filter_mu_);
         safe_cmd = cbf_filter_.filter(toCorePose(current_pose_), shaped, cm, obs, dt);
       }
     }
-    const geometry_msgs::Twist shaped_ros = toRosTwist(safe_cmd);
-    const geometry_msgs::Twist out = applySafety(shaped_ros);
+    // Partition speed limits are checked again after shaping: smoother history
+    // must not carry a higher speed into a newly entered slow zone.
+    geometry_msgs::Twist shaped_ros = applySpeedLimit(toRosTwist(safe_cmd));
+    core::limitWheels(track_, wheel_limit_, shaped_ros.linear.x, shaped_ros.angular.z);
+    const geometry_msgs::Twist out = applySafety(shaped_ros, teleopActive());
+    if (last_safety_hard_stop_) { velocity_shaper_.reset(); }
+    else velocity_shaper_.reconcile(toCoreVelocity(out));
     cmd_vel_pub_.publish(out);
     if (mb_) { mb_->publishCmdVel(out); }
     last_published_cmd_ = out;
+    if (auto * controller = activeController()) controller->appliedCommand(toCoreVelocity(out), dt);
     if (motion_metrics_enabled_) {
       core::MotionSample sample;
       sample.t = now.toSec();
@@ -1956,30 +2235,37 @@ private:
     }
     last_published_nonzero_ = (std::fabs(out.linear.x) > 1e-4 ||
                                std::fabs(out.angular.z) > 1e-4);
-    // 输入命令本来就是零 (停车/等待/规划中) 时, 安全层的 0 不算"被挡住"
     last_cmd_input_zero_ = (std::fabs(cmd_in.linear.x) < 1e-3 &&
                             std::fabs(cmd_in.angular.z) < 1e-3);
-    // 安全层刚做过硬停: 重建整形器状态, 否则恢复时会从"停前速度"继续斜坡
-    if (last_safety_hard_stop_) { velocity_shaper_.reset(); }
+    last_cmd_steady_ms_.store(now_ms);
   }
 
-  // 死手 (nav2 velocity_smoother 的 velocity_timeout): 一段时间没有任何指令 -> 平滑回零.
-  // 以前节点卡死/线程饿死时, 底盘会一直执行最后一条非零 cmd_vel.
-  void commandWatchdog(const ros::TimerEvent &)
+  // Independent steady-clock watchdog: never waits for state_mu_, planner,
+  // map locks, TF or disk.  A single short output critical section publishes
+  // zero and advances the motion epoch so late old commands cannot revive.
+  void commandWatchdogLoop()
   {
-    std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
-    if (velocity_timeout_ <= 0.0 || last_cmd_stamp_.isZero()) { return; }
-    const double idle = (ros::Time::now() - last_cmd_stamp_).toSec();
-    if (idle < velocity_timeout_) { return; }
-    if (!last_published_nonzero_) { return; }
-    const double dt = std::min(0.2, std::max(0.02, idle));
-    const core::VelocityCommand z = velocity_shaper_.shape(core::VelocityCommand(), dt);
-    const geometry_msgs::Twist out = toRosTwist(z);
-    cmd_vel_pub_.publish(out);
-    if (mb_) { mb_->publishCmdVel(out); }
-    last_published_cmd_ = out;
-    if (std::fabs(z.linear_x) < 1e-3 && std::fabs(z.angular_z) < 1e-3) {
+    while (!command_watchdog_stop_.load()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      if (velocity_timeout_ <= 0.0) { continue; }
+      const int64_t last_ms = last_cmd_steady_ms_.load();
+      if (last_ms <= 0) { continue; }
+      const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+      if (static_cast<double>(now_ms - last_ms) / 1000.0 < velocity_timeout_) continue;
+      std::lock_guard<std::mutex> olk(output_mu_);
+      if (!last_published_nonzero_) continue;
+      const int64_t last_ms2 = last_cmd_steady_ms_.load();
+      if (static_cast<double>(now_ms - last_ms2) / 1000.0 < velocity_timeout_) continue;
+      ++motion_generation_;
+      velocity_shaper_.reset();
+      geometry_msgs::Twist zero;
+      cmd_vel_pub_.publish(zero);
+      if (mb_) { mb_->publishCmdVel(zero); }
+      last_published_cmd_ = zero;
       last_published_nonzero_ = false;
+      last_cmd_input_zero_ = true;
+      last_safety_hard_stop_ = true;
     }
   }
 
@@ -2019,6 +2305,8 @@ private:
   {
     core::SafetyMonitorConfig cfg;
     cfg.enabled = safety_enabled_;
+    cfg.stop_enabled = safety_enabled_;
+    cfg.slowdown_enabled = safety_slowdown_enabled_;
     cfg.body_polygon = body_polygon_;
     cfg.stop_polygon = toPolygon(safety_stop_poly_);
     cfg.stop_polygon_backward = toPolygon(safety_back_poly_);
@@ -2506,10 +2794,10 @@ private:
           }
           // 与 legacy 一致: 保方向下限定 0.12, 倒车段末端的参考航向才不会被翻 180°.
           const double sign = orig > 0.0 ? 1.0 : -1.0;
-          const double v = std::max(std::fabs(prof.points[i].v), 0.12);
+          const double v = std::fabs(prof.points[i].v);
           path.points[i].velocity_x = sign * v;
           tp.v = sign * v;
-          tp.w = tp.v * prof.points[i].kappa;
+          tp.w = sign * v * prof.points[i].kappa;
         }
         traj.duration = prof.duration;
         traj.valid = true;
@@ -2590,7 +2878,14 @@ private:
         cc.max_shift = path_centering_max_shift_;
         core::Path centered = core_path;
         if (core::centerPathAlongClearance(&centered, esdf, planner_footprint_, cc)) {
-          core_path = centered;
+          std::string c_why;
+          size_t c_bad = 0;
+          if (pathFootprintClear(centered, &c_why, &c_bad)) {
+            core_path = centered;
+          } else {
+            ROS_WARN("[movebase_iface] centered path rejected: %s @%zu",
+                     c_why.c_str(), c_bad);
+          }
         }
       }
     }
@@ -2598,9 +2893,10 @@ private:
       std::string why;
       size_t bad = 0;
       if (!pathFootprintClear(core_path, &why, &bad)) {
-        ROS_WARN("[movebase_iface] FOLLOW_PATH 足迹复核不通过: %s @%zu/%zu "
-                 "(仍继续, 由安全层兜底)",
-                 why.c_str(), bad, core_path.points.size());
+        ROS_ERROR("[movebase_iface] FOLLOW_PATH footprint check failed: %s @%zu/%zu",
+                  why.c_str(), bad, core_path.points.size());
+        failTask(movebase::RESULT_PLAN_FAILED, "FAILED_PATH_FOOTPRINT");
+        return;
       }
     }
 
@@ -2913,9 +3209,13 @@ private:
   {
     if (!coverage_controller_) { return geometry_msgs::Twist(); }
     // worker 会并发给这个实例注入局部代价地图.
+    auto velocity = toCoreVelocity(current_velocity_);
+    if (coverage_controller_->usesCommandedVelocity()) {
+      std::lock_guard<std::mutex> out_lock(output_mu_);
+      velocity = toCoreVelocity(last_published_cmd_);
+    }
     std::lock_guard<std::mutex> cl(controller_mu_);
-    return toRosTwist(coverage_controller_->computeVelocityCommand(
-      toCorePose(current_pose_), toCoreVelocity(current_velocity_)));
+    return toRosTwist(coverage_controller_->computeVelocityCommand(toCorePose(current_pose_), velocity));
   }
 
   double actionProgress() const
@@ -3156,6 +3456,13 @@ private:
   // ==========================================================================
   void startActionCoverage()
   {
+    if (!coverage_controller_ || !(coverage_max_speed_ > 0) ||
+        !(coverage_sweep_width_ > 0) || !(clean_timeout_ > 0) ||
+        (coverage_config_.recovery_width > 0 && (!clean_required_ || bar_down_ == -1000)) ||
+        (clean_required_ && brush_down_ == -1000)) {
+      failTask(movebase::RESULT_POSE_ERROR, "FAILED_COVERAGE_CONFIG");
+      return;
+    }
     if (!current_map_) {
       failTask(movebase::RESULT_GLOBAL_MAP_ERROR, "FAILED_MAP");
       return;
@@ -3197,15 +3504,6 @@ private:
       }
       if (half_width <= 0.01) { half_width = robot_radius_ * 0.85; }
       coverage_config_.robot_inset = half_width;
-      // 清扫宽度必须 >= 2*内缩: 否则墙边那条 (2*inset - sweep) 宽的带永远标记不到,
-      // 覆盖率天花板 = 1 - (周长*带宽)/面积 (5x5m 房间约 93%), coverage_complete_rate
-      // 设 0.99 永远到不了, 只能靠 retry 超时收场。
-      const double need = 2.0 * coverage_config_.robot_inset;
-      if (coverage_config_.sweep_width < need) {
-        ROS_WARN("[coverage] sweep_width=%.2f < 2*robot_inset=%.2f -> raise to %.2f",
-                 coverage_config_.sweep_width, need, need);
-        coverage_config_.sweep_width = need;
-      }
       ROS_INFO("[coverage] robot_inset=%.2f m, sweep_width=%.2f m (footprint half-width)",
                coverage_config_.robot_inset, coverage_config_.sweep_width);
     }
@@ -3229,7 +3527,12 @@ private:
       failTask(movebase::RESULT_PLAN_FAILED, "FAILED_COVERAGE_START");
       return;
     }
-    coverage_grid_.resetPose(pose);
+    coverage_grid_.breakSweep();
+    quality_epoch_ = ros::Time::now();
+    last_sweep_time_ = {};
+    retry_pending_ = false;
+    coverage_partial_ = false;
+    coverage_completion_reason_.clear();
 
     coverage_route_.clear();
     coverage_active_ = true;
@@ -3246,7 +3549,7 @@ private:
     last_clean_area_ = 0.0;
 
     action_speed_ = action_cmd_.speed > 0.01 ? action_cmd_.speed : coverage_max_speed_;
-    action_speed_ = std::min(action_speed_, max_velocity_x_);
+    action_speed_ = std::min({action_speed_, coverage_max_speed_, max_velocity_x_});
     if (coverage_controller_) {
       coverage_controller_->setVelocityLimit(action_speed_, max_velocity_theta_);
       coverage_controller_->reset();
@@ -3269,8 +3572,34 @@ private:
     if (!coverage_active_) { return; }
     const ros::Time now = ros::Time::now();
     const core::Pose2D pose = toCorePose(current_pose_);
+    if (coverage_map_dirty_.exchange(false) && current_map_) {
+      coverage_grid_.updateStaticObstacles(current_map_->data);
+    }
 
-    coverage_grid_.updateCovered(pose);
+    const double elapsed = (now-last_sweep_time_).toSec();
+    if (last_sweep_time_.isZero() || elapsed <= 0 || elapsed > clean_timeout_ ||
+        pose.distanceTo(last_sweep_pose_) > max_velocity_x_*elapsed + .10 ||
+        std::fabs(normalizeAngle(pose.theta-last_sweep_pose_.theta)) >
+          max_velocity_theta_*elapsed + .15) coverage_grid_.breakSweep();
+    last_sweep_pose_ = pose;
+    last_sweep_time_ = now;
+    if (clean_required_) {
+      if (clean_received_ <= quality_epoch_ || now < clean_received_ ||
+          (now-clean_received_).toSec() > clean_timeout_ || !tools_.valid) {
+        coverage_grid_.breakSweep();
+        publishHardStop();
+        coverage_state_ = "WAIT_CLEAN_FEEDBACK";
+        if ((now-std::max(clean_received_, quality_epoch_)).toSec() > coverage_retry_timeout_ ||
+            (!tools_.valid && clean_received_ > quality_epoch_))
+          failTask(movebase::RESULT_PERCEPTION_TIMEOUT, "FAILED_CLEAN_FEEDBACK");
+        return;
+      }
+      coverage_grid_.updateTools(pose, tools_);
+    } else {
+      coverage_grid_.updateCovered(pose);
+    }
+    if (!coverage_route_.empty())
+      coverage_cursor_ = core::obstructionIndex(coverage_route_, pose, coverage_cursor_, 0);
     recordActionTraveled();
 
     if (coverage_last_dynamic_.isZero() ||
@@ -3318,7 +3647,7 @@ private:
 
     // 最后几个格子可能永远在边界/盲区里打转; 达到完成阈值就收尾,
     // 把剩余未覆盖标成不可达并写进报告.
-    if (stats.coverageRate() >= coverage_complete_rate_ &&
+    if (!retry_pending_ && stats.coverageRate() >= coverage_complete_rate_ &&
         stats.uncovered > 0) {
       coverage_grid_.markAllUncoveredBlocked();
       finishCoverage();
@@ -3429,6 +3758,12 @@ private:
 
       coverage_state_ = "COVERING";
       geometry_msgs::Twist cmd = coverageCommand();
+      if (coverage_controller_ && coverage_controller_->hardStopRequested()) {
+        coverage_state_ = "BLOCKED";
+        publishHardStop();
+        publishActionOutputs();
+        return;
+      }
       // 预测一步: 如果车体中心会跑出区域/撞进障碍, 停线速度 (保留转向).
       // 预测时域 0.1s 太短 (0.3m/s 只有 3cm), 控制超调后车体早已出界;
       // 而且原来只在 `contains(pose)` 成立时才守 —— 一旦出界就完全不守了
@@ -3446,10 +3781,13 @@ private:
           const double tx = coverage_target_.x - pose.x;
           const double ty = coverage_target_.y - pose.y;
           const double err = normalizeAngle(std::atan2(ty, tx) - pose.theta);
-          cmd.linear.x = (std::fabs(err) < 0.6) ? 0.12 : 0.0;
-          cmd.angular.z = (err >= 0.0 ? 1.0 : -1.0) *
-            std::min(max_velocity_theta_, std::max(0.25, 1.5 * std::fabs(err)));
+          cmd.linear.x = (std::fabs(err) < 0.6) ? std::min(0.12, action_speed_) : 0.0;
+          cmd.angular.z = std::max(-max_velocity_theta_,
+            std::min(max_velocity_theta_, 1.5 * err));
           coverage_state_ = "OUT_OF_AREA";
+        } else if (!inside_next) {
+          cmd.linear.x *= 0.5;
+          if (std::fabs(cmd.angular.z) < 1e-4) cmd.angular.z = 0.0;
         }
         // 注意: 以前这里还有 "下一步出界就停 v" 的 BOUNDARY 分支 —— 它是死锁源:
         // 机器人正好压在边界上、路径是直线 (w≈0) 时会被冻结在边界上.
@@ -3472,6 +3810,24 @@ private:
   // 于是"停->转->走"被它抹成弧线 (实测轨迹里的小环). 差速轮可以原地转
   // (R=0), 长方形车体的限制由安全层的 footprint 保证. 这里显式执行旋转:
   // 到点 -> 停线速度 -> 按锁存方向转到位 -> 交回跟踪.
+  // Do not let a virtual progress candidate see beyond a mandatory pivot.
+  void loadCoverageLeg(size_t first)
+  {
+    const auto & points = coverage_path_core_.points;
+    if (first >= points.size()) return;
+    size_t end = first+1;
+    while (end < points.size() && !core::turnEvent(points[end-1].pose, points[end].pose)) ++end;
+    core::Path leg;
+    leg.points.assign(points.begin()+first, points.begin()+end);
+    if (leg.points.size() < 2) return; // initial coincident pivot is consumed first
+    leg.points.front().velocity_x = 1.0;
+    const auto traj = applySpeedProfile(leg, action_speed_);
+    coverage_controller_->reset();
+    coverage_controller_->setPath(leg);
+    if (traj.valid && traj.points.size()==leg.points.size())
+      coverage_controller_->setTrajectory(traj);
+  }
+
   bool executeCoverageRotation(const core::Pose2D & pose, double & w_out)
   {
     const auto & pts = coverage_path_core_.points;
@@ -3487,11 +3843,15 @@ private:
         cov_rot_engaged_ = false;
         cov_rot_dir_ = 0;
         cov_rot_done_ = cov_rot_idx_ + 1;
+        if (coverage_controller_->getName()=="nmpc") loadCoverageLeg(cov_rot_idx_);
         return false;
       }
+      if (cov_rot_dir_ != 0 && err * static_cast<double>(cov_rot_dir_) < 0.0) {
+        cov_rot_dir_ = err > 0.0 ? 1 : -1;
+      }
       if (cov_rot_dir_ == 0) { cov_rot_dir_ = err > 0.0 ? 1 : -1; }
-      w_out = cov_rot_dir_ * std::min(max_velocity_theta_,
-                                      std::max(0.20, 2.0 * std::fabs(err)));
+      const double brake = std::sqrt(2.0 * std::max(0.2, max_accel_theta_) * std::fabs(err));
+      w_out = cov_rot_dir_ * std::min(max_velocity_theta_, std::max(0.20, brake));
       return true;
     }
 
@@ -3499,11 +3859,13 @@ private:
     // 全局最近点会被后面某段转场/别的行端点劫持, 目标朝向在两个旋转点之间来回跳.
     size_t nearest = pts.size();
     for (size_t i = cov_rot_done_; i < pts.size(); ++i) {
-      if (std::fabs(pts[i].velocity_x) > 0.1) continue;
-      if (std::hypot(pts[i].pose.x - pose.x, pts[i].pose.y - pose.y) <= 0.30) {
+      if (i == 0 || !core::turnEvent(pts[i-1].pose, pts[i].pose)) continue;
+      const double d = std::hypot(pts[i].pose.x - pose.x, pts[i].pose.y - pose.y);
+      const double capture = coverage_controller_->getName()=="nmpc" ? 0.12 : 0.25;
+      if (d <= capture && std::fabs(current_velocity_.linear.x) < 0.12) {
         nearest = i;
-        break;
       }
+      break;
     }
     if (nearest >= pts.size()) return false;
 
@@ -3512,13 +3874,14 @@ private:
     const auto & base = pts[nearest].pose;
     while (end + 1 < pts.size()) {
       const auto & q = pts[end + 1].pose;
-      if (std::hypot(q.x - base.x, q.y - base.y) > 0.03) break;
+      if (q.distanceTo(base) >= 1e-3) break;
       ++end;
     }
     const double target = pts[end].pose.theta;
     const double err = normalizeAngle(target - pose.theta);
     if (std::fabs(err) < 0.06) {
       cov_rot_done_ = end + 1;   // 已经对正, 这段不用转
+      if (coverage_controller_->getName()=="nmpc") loadCoverageLeg(end);
       cov_rot_hold_until_ = ros::Time::now() + ros::Duration(cov_rot_hold_time_);
       return false;
     }
@@ -3561,7 +3924,7 @@ private:
       if (!finished && best <= 0.8) {
         // 路线还在, 但已经完全没进展 -> 只把"前方那一条带"标 blocked, 下次重建绕开它
         if ((now - coverage_last_progress_).toSec() > coverage_retry_timeout_) {
-          const size_t ahead = std::min(coverage_route_.size() - 1, static_cast<size_t>(20));
+          const size_t ahead = core::obstructionIndex(coverage_route_, pose, coverage_cursor_, 0.5);
           ROS_WARN("[coverage] no progress for %.1fs -> mark strip ahead (%.2f,%.2f) blocked",
                    (now - coverage_last_progress_).toSec(),
                    coverage_route_[ahead].x, coverage_route_[ahead].y);
@@ -3601,6 +3964,7 @@ private:
     }
 
     core::Path path;
+    if (core::turnEvent(pose, route.front())) route.insert(route.begin(), pose);
     path.points.reserve(route.size());
     core::Pose2D prev = pose;
     for (const auto & p : route) {
@@ -3619,6 +3983,7 @@ private:
     }
 
     coverage_last_plan_ = now;
+    coverage_cursor_ = 0;
     coverage_route_ = route;
     coverage_path_core_ = path;
     cov_rot_engaged_ = false;
@@ -3630,12 +3995,20 @@ private:
     cov_rot_hold_until_ = ros::Time(0);
     coverage_target_ = route.back();
     coverage_has_target_ = true;
+    const core::TimedTrajectory cov_profile = applySpeedProfile(path, action_speed_);
     current_path_ = toRosPath(path, map_frame_, now);
-    coverage_controller_->setPath(path);
+    // Keep the original event geometry independent of the timed velocity profile.
+    if (coverage_controller_->getName()=="nmpc") {
+      loadCoverageLeg(0);
+    } else {
+      coverage_controller_->setPath(path);
+      if (cov_profile.valid && cov_profile.points.size() == path.points.size())
+        coverage_controller_->setTrajectory(cov_profile);
+    }
     coverage_state_ = "COVERING";
     ROS_INFO("[coverage] route: %zu pts (turns=%zu), target=(%.2f,%.2f)", path.points.size(),
              static_cast<size_t>(std::count_if(path.points.begin(), path.points.end(),
-               [](const core::PathPoint & p) { return p.velocity_x < 0.5; })),
+          [](const core::PathPoint & p) { return std::fabs(p.velocity_x) < 1e-6; })),
              coverage_target_.x, coverage_target_.y);
   }
 
@@ -3658,15 +4031,30 @@ private:
     mb_->publishCoverageMap(map_msg);
     mb_->publishCoveredArea(last_clean_area_);
 
+    const auto quality = coverage_grid_.cleaningStats();
     std::ostringstream os;
     os << "{\"state\":\"" << coverage_state_ << "\","
        << "\"coverage_rate\":" << stats.coverageRate() << ","
+       << "\"reachable_rate\":" << (stats.covered + stats.uncovered > 0
+         ? static_cast<double>(stats.covered) /
+           static_cast<double>(stats.covered + stats.uncovered) : 1.0) << ","
        << "\"covered_area\":" << last_clean_area_ << ","
        << "\"total_area\":" << stats.total * res * res << ","
        << "\"uncovered_area\":" << stats.uncovered * res * res << ","
        << "\"blocked_area\":" << stats.blocked * res * res << ","
        << "\"obstacle_area\":" << stats.obstacle * res * res << ","
        << "\"dynamic_cells\":" << coverage_grid_.dynamicCount() << ","
+       << "\"feedback_required\":" << (clean_required_ ? "true" : "false") << ","
+       << "\"pending_recovery_m2\":" << quality.pending*res*res << ","
+       << "\"collected_pass_m2\":" << quality.collected*res*res << ","
+       << "\"wet_alert_cells\":" << quality.wet_alerts << ","
+       << "\"dirt_alert_cells\":" << quality.dirt_alerts << ","
+       << "\"retry_cells\":" << quality.retries << ","
+       << "\"slip_limited\":" << (slip_monitor_.limited() ? "true" : "false") << ","
+       << "\"load_limited\":" << (load_monitor_.limited() ? "true" : "false") << ","
+       << "\"partial\":" << (coverage_partial_ ? "true" : "false") << ","
+       << "\"completion_reason\":\"" << coverage_completion_reason_ << "\","
+       << "\"dynamic_area\":" << coverage_grid_.dynamicCount() * res * res << ","
        << "\"unreachable\":[";
     const auto regions = coverage_grid_.blockedRegions(1);
     for (size_t r = 0; r < regions.size(); ++r) {
@@ -3694,23 +4082,34 @@ private:
     if (!coverage_active_) { return; }
     const core::Pose2D pose = toCorePose(current_pose_);
     coverage_grid_.markUnreachable(pose);
+    const auto reachable_stats = coverage_grid_.stats();
+    const double reachable_cells = static_cast<double>(
+      reachable_stats.covered + reachable_stats.uncovered);
+    const double reachable_rate = reachable_cells > 0.0
+      ? static_cast<double>(reachable_stats.covered) / reachable_cells : 1.0;
     if (coverage_grid_.hasAnyUncovered()) {
       coverage_grid_.markAllUncoveredBlocked();
     }
-    coverage_state_ = "DONE";
+    const auto final_stats = coverage_grid_.stats();
+    const auto quality = coverage_grid_.cleaningStats();
+    const bool check_water = quality.pending || quality.wet_alerts;
+    const bool partial = check_water || final_stats.coverageRate() < coverage_complete_rate_ ||
+      (retry_pending_ && final_stats.blocked > 0);
+    coverage_partial_ = partial;
+    coverage_completion_reason_ = check_water ? "recovery_unverified" :
+      (partial ? "uncovered_remaining_or_timeout" : "threshold_reached");
+    coverage_state_ = partial ? "PARTIAL" : "DONE";
     publishCoverageOutputs(ros::Time::now(), true);
-    const auto stats = coverage_grid_.stats();
     coverage_active_ = false;
     coverage_has_target_ = false;
     current_path_.poses.clear();
     if (coverage_controller_) { coverage_controller_->reset(); }
-    setGoalStatus("SUCCEEDED");
-    finishTask(movebase::RESULT_SUCCESS);
+    finishTask(movebase::RESULT_SUCCESS, partial ? "PARTIAL" : "SUCCEEDED");
     const double res = current_map_ ? current_map_->info.resolution : 0.05;
-    ROS_INFO("[coverage] done: rate=%.3f covered=%.2f m2 blocked=%.2f m2",
-             stats.coverageRate(),
-             static_cast<double>(stats.covered) * res * res,
-             static_cast<double>(stats.blocked) * res * res);
+    ROS_INFO("[coverage] %s: rate=%.3f reachable_rate=%.3f covered=%.2f m2 blocked=%.2f m2",
+             partial ? "partial" : "done", final_stats.coverageRate(), reachable_rate,
+             static_cast<double>(final_stats.covered) * res * res,
+             static_cast<double>(final_stats.blocked) * res * res);
   }
 
   void stopCoverageInternal()
@@ -3798,6 +4197,34 @@ private:
     footprint_pub_.publish(msg);
   }
 
+  std::string controlTimingJson() const
+  {
+    std::vector<double> v;
+    {
+      std::lock_guard<std::mutex> lk(timing_mu_);
+      v.assign(control_ms_window_.begin(), control_ms_window_.end());
+    }
+    if (v.empty()) return "{\"samples\":0}";
+    std::sort(v.begin(), v.end());
+    auto pct = [&](double p) {
+      const double s = p * static_cast<double>(v.size() - 1);
+      const size_t lo = static_cast<size_t>(std::floor(s));
+      const size_t hi = std::min(v.size() - 1, static_cast<size_t>(std::ceil(s)));
+      const double f = s - static_cast<double>(lo);
+      return v[lo] * (1.0 - f) + v[hi] * f;
+    };
+    int over100 = 0;
+    for (double x : v) if (x > 100.0) ++over100;
+    std::ostringstream os;
+    os << "{\"samples\":" << v.size()
+       << ",\"p50_ms\":" << pct(0.50)
+       << ",\"p95_ms\":" << pct(0.95)
+       << ",\"p99_ms\":" << pct(0.99)
+       << ",\"max_ms\":" << v.back()
+       << ",\"over_100ms\":" << over100 << "}";
+    return os.str();
+  }
+
   void diagnosticsCallback(const ros::TimerEvent &)
   {
     std::lock_guard<std::recursive_mutex> state_lk(state_mu_);    // footprint 与任务状态无关: 1Hz 直发 (体积极小), RViz 在 idle 时也能看到车体轮廓
@@ -3836,6 +4263,7 @@ private:
        << ",\"keepout\":" << (keepout_layer_ ? keepout_layer_->polygonCount() : 0)
        << ",\"speed_zones\":" << speed_limit_layer_.size()
        << ",\"loc_health\":" << static_cast<int>(last_slam_status_)
+       << ",\"loc_gate\":" << static_cast<int>(localizationHealthState())
        << ",\"loc_state\":" << (last_slam_info_stamp_.isZero() ? 0 : 1)
        << ",\"scan_pts\":" << laser_points_.size()
        << ",\"scan_cap\":" << laser_points_.capacity()
@@ -3851,6 +4279,7 @@ private:
        << ",\"y\":" << odom_pose_.pose.position.y
        << ",\"yaw\":" << (yawFromQuat(odom_pose_.pose.orientation) * 57.2957795) << "}"
        << ",\"metrics\":" << motion_metrics_.toJsonSummary()
+       << ",\"control_timing\":" << controlTimingJson()
        << "}";
     std_msgs::String msg;
     msg.data = os.str();
@@ -4118,8 +4547,8 @@ private:
 
     const double win_width = 6.0;
     const int win_half = static_cast<int>(std::ceil(win_width * 0.5 / res));
-    const int cx = static_cast<int>((rx - ox) / res);
-    const int cy = static_cast<int>((ry - oy) / res);
+    const int cx = static_cast<int>(std::floor((rx - ox) / res));
+    const int cy = static_cast<int>(std::floor((ry - oy) / res));
 
     // /scan 停止后不能把最后一帧点云永久当成实时障碍; safety 会停车,
     // 局部 costmap/聚类也不能继续使用陈旧点.
@@ -4237,6 +4666,7 @@ private:
     {
       std::lock_guard<std::mutex> cl(controller_mu_);
       controller_strategy_->setObstacles(obstacles);
+      if (coverage_controller_) coverage_controller_->setObstacles(obstacles);
     }
   }
 
@@ -4287,8 +4717,8 @@ private:
 
     const double win_width = 6.0;
     const int win_half = static_cast<int>(std::ceil(win_width * 0.5 / res));
-    const int cx = static_cast<int>((rx - ox) / res);
-    const int cy = static_cast<int>((ry - oy) / res);
+    const int cx = static_cast<int>(std::floor((rx - ox) / res));
+    const int cy = static_cast<int>(std::floor((ry - oy) / res));
 
     // 与 updateCostmap 一致: 超时的 /scan 不再写入实时障碍.
     const bool scan_fresh = !scan_stamp.isZero() &&
@@ -4302,8 +4732,8 @@ private:
     local_costmap.info.resolution = res;
     local_costmap.info.width = lw;
     local_costmap.info.height = lw;
-    local_costmap.info.origin.position.x = rx - (win_half + 0.5) * res;
-    local_costmap.info.origin.position.y = ry - (win_half + 0.5) * res;
+    local_costmap.info.origin.position.x = ox + (cx - win_half) * res;
+    local_costmap.info.origin.position.y = oy + (cy - win_half) * res;
     local_costmap.info.origin.orientation.w = 1.0;
 
     // B2: 控制视图 = Static(window) + Scan + Tracked + Voxel + Keepout, 不膨胀.
@@ -4440,7 +4870,9 @@ private:
       std::lock_guard<std::mutex> cl(controller_mu_);
       controller_strategy_->setLocalCostmap(grid);
       // 覆盖率执行用的是另一个控制器实例, 同一份局部代价地图也要给它
-      if (coverage_controller_ && coverage_active_) {
+      if (coverage_controller_) {
+        if (coverage_controller_->supportsFootprint()) grid.data.assign(raw.begin(),raw.end());
+        else grid.data = local_costmap.data;
         coverage_controller_->setLocalCostmap(grid);
       }
     }
@@ -4497,6 +4929,7 @@ private:
       }
     }
     active_plan_generation_ = plan_generation_;
+    const uint64_t cancel_epoch = plan_cancel_epoch_.load();
     // 按值捕获 planner 与名字: 之后即使 async_planner_ 被替换/析构, 本任务仍持有对象。
     auto planner = async_planner_;
     auto fallback = fallback_planner_;
@@ -4515,13 +4948,18 @@ private:
     const double a_star_inner = robot_radius_;
     async_plan_future_ = std::async(std::launch::async,
       [this, planner, fallback, pname, start, goal, tight_fp, full_fp,
-       a_star_circum, a_star_inner]() {
+       a_star_circum, a_star_inner, cancel_epoch]() {
       ROS_WARN("[plan-dbg] lambda begin");
+      auto cancelled = [&]() { return plan_cancel_epoch_.load() != cancel_epoch; };
       if (!planner) {
         return core::Result<core::Path>::error(
           core::ErrorCode::PLANNING_FAILED, "planner gone");
       }
       auto primary = planner->plan(start, goal);
+      if (cancelled()) {
+        return core::Result<core::Path>::error(
+          core::ErrorCode::PLANNING_FAILED, "planning cancelled");
+      }
       if (primary.is_ok()) {
         last_plan_used_fallback_.store(false);
         return primary;
@@ -4533,6 +4971,10 @@ private:
         planner->setRobotFootprint(tight_fp);
         auto retry = planner->plan(start, goal);
         planner->setRobotFootprint(full_fp);   // 复原, 不影响下一次
+        if (cancelled()) {
+          return core::Result<core::Path>::error(
+            core::ErrorCode::PLANNING_FAILED, "planning cancelled");
+        }
         if (retry.is_ok()) {
           last_plan_used_fallback_.store(false);
           return retry;
@@ -4547,8 +4989,16 @@ private:
       // (任何朝向都安全, 但需要 ~1.45m 通道, 正常 hybrid 早就成功了).
       // 以前先试外接圆: 0.727m 的 A* 在 1.2m 通道里必然无解, 白跑一遍超时,
       // 而且日志里 "safety=15 cells (robot=0.73m)" 会让人误判成配置错误.
+      if (cancelled()) {
+        return core::Result<core::Path>::error(
+          core::ErrorCode::PLANNING_FAILED, "planning cancelled");
+      }
       fallback->setRobotRadius(a_star_inner);
       auto inner = fallback->plan(start, goal);
+      if (cancelled()) {
+        return core::Result<core::Path>::error(
+          core::ErrorCode::PLANNING_FAILED, "planning cancelled");
+      }
       if (inner.is_ok()) {
         ROS_WARN("[plan] %s failed (%s), fallback to A* r=%.3f (内切圆, 需轮廓校验)",
                  pname.c_str(), primary.error_message().c_str(), a_star_inner);
@@ -4556,8 +5006,16 @@ private:
         return inner;
       }
       if (a_star_circum > 1e-3) {
+        if (cancelled()) {
+          return core::Result<core::Path>::error(
+            core::ErrorCode::PLANNING_FAILED, "planning cancelled");
+        }
         fallback->setRobotRadius(a_star_circum);
         auto safe = fallback->plan(start, goal);
+        if (cancelled()) {
+          return core::Result<core::Path>::error(
+            core::ErrorCode::PLANNING_FAILED, "planning cancelled");
+        }
         if (safe.is_ok()) {
           ROS_WARN("[plan] %s failed (%s), fallback to A* r=%.3f (外接圆: 任何朝向都安全)",
                    pname.c_str(), primary.error_message().c_str(), a_star_circum);
@@ -4586,7 +5044,13 @@ private:
     if (planning_is_replan_) ++replan_count_;
     plan_start_time_ = ros::Time::now().toSec();
     if (restart) {
-      stopNavigation();   // ⚠ 它会清 pending_has_start_override_, 所以 override 必须在它之后写
+      const geometry_msgs::PoseStamped saved_effective = effective_goal_pose_;
+      const bool saved_has_effective = has_effective_goal_;
+      const bool saved_goal_snapped = goal_snapped_;
+      stopNavigation();
+      effective_goal_pose_ = saved_effective;
+      has_effective_goal_ = saved_has_effective;
+      goal_snapped_ = saved_goal_snapped;   // ⚠ 它会清 pending_has_start_override_, 所以 override 必须在它之后写
       current_path_.poses.clear();
       global_path_pub_.publish(current_path_);
       last_motion_stamp_ = ros::Time::now();
@@ -4648,7 +5112,8 @@ private:
         // 连接规划还没落地就被作废 (切图/取消/位姿跳变): 段队列已经没有意义.
         segment_connection_active_ = false;
         if (task_active_) { failTask(movebase::RESULT_POSE_ERROR, "FAILED_SEGMENT_PLAN"); }
-      } else if (is_navigating_ && !pending_goal_.header.frame_id.empty()) {
+      } else if (!pending_goal_.header.frame_id.empty() &&
+                 (is_navigating_ || task_active_ || planning_active_)) {
         planning_active_ = true;
         launchPlan();
       }
@@ -4874,7 +5339,14 @@ private:
         cc.max_shift = path_centering_max_shift_;
         core::Path centered = planned;
         if (core::centerPathAlongClearance(&centered, esdf, planner_footprint_, cc)) {
-          planned = centered;
+          std::string c_why;
+          size_t c_bad = 0;
+          if (pathFootprintClear(centered, &c_why, &c_bad)) {
+            planned = centered;
+          } else {
+            ROS_WARN("[plan] centering rejected by final footprint check: %s @%zu",
+                     c_why.c_str(), c_bad);
+          }
         }
       }
     }
@@ -4895,15 +5367,16 @@ private:
       // 截断时 (plan_truncated_) 末端只是"清白前段"的末点, 把 goal_pose_ 挪过去
       // 会让车走 0.5m 就报到达, 然后按 App 路径直接朝墙开。
       if (!plan_truncated_ && gd <= planner_goal_tolerance_ + 0.25 &&
-          gd > std::max(0.15, goal_tolerance_xy_)) {
-        ROS_WARN("[plan] goal snapped %.2fm: (%.2f,%.2f) -> (%.2f,%.2f); "
-                 "arrival check follows snapped goal",
+          gd > 0.02) {
+        ROS_WARN("[plan] effective goal differs from requested by %.2fm: "
+                 "requested=(%.2f,%.2f) effective=(%.2f,%.2f)",
                  gd, goal_pose_.pose.position.x, goal_pose_.pose.position.y,
                  end.x, end.y);
-        goal_pose_.pose.position.x = end.x;
-        goal_pose_.pose.position.y = end.y;
-        goal_pose_.pose.orientation = quatFromYaw(end.theta);
-        pending_goal_ = goal_pose_;
+        effective_goal_pose_ = goal_pose_;
+        effective_goal_pose_.pose.position.x = end.x;
+        effective_goal_pose_.pose.position.y = end.y;
+        effective_goal_pose_.pose.orientation = quatFromYaw(end.theta);
+        goal_snapped_ = true;
       }
     }
     current_core_path_ = planned;   // 旋转段执行器读取 velocity_x==0 标记
@@ -4982,31 +5455,52 @@ private:
   bool pathBlocked() const
   {
     std::lock_guard<std::mutex> map_lk(map_mu_);
-    const core::Costmap & cm =
-      last_planning_costmap_.data.empty() ? planner_costmap_ : last_planning_costmap_;
+    const core::Costmap & cm = planner_costmap_;
     if (current_path_.poses.empty() || cm.data.empty() || cm.resolution <= 0.0) {
       return false;
     }
-    const int width = static_cast<int>(cm.width);
-    const int height = static_cast<int>(cm.height);
-    const double rx = current_pose_.pose.position.x;
-    const double ry = current_pose_.pose.position.y;
-    // 只检查机器人前方 [skip, lookahead] 一段: 身后/已走过的点没有意义,
-    // 也避免定位小跳变让旧路径段落进障碍 -> 误判 blocked 每分钟重规划。
-    for (size_t i = 0; i < current_path_.poses.size(); i += 1) {
+    const ros::Time now = ros::Time::now();
+    const bool live_fresh = !live_grid_stamp_.isZero() &&
+      (now - live_grid_stamp_).toSec() <= 0.5;
+    const core::Pose2D robot_pose = toCorePose(current_pose_);
+    // Find the closest path point, then only inspect the forward remaining
+    // arc.  Euclidean radius alone could skip a loop returning near the start.
+    size_t nearest = 0;
+    double best = 1e30;
+    for (size_t i = 0; i < current_path_.poses.size(); ++i) {
       const auto & p = current_path_.poses[i].pose.position;
-      const double d = std::hypot(p.x - rx, p.y - ry);
-      if (d < replan_skip_distance_) { continue; }
-      if (d > replan_lookahead_) { continue; }
-      const int mx = static_cast<int>(std::floor(
-        (p.x - cm.origin_x) / cm.resolution));
-      const int my = static_cast<int>(std::floor(
-        (p.y - cm.origin_y) / cm.resolution));
-      if (mx < 0 || my < 0 || mx >= width || my >= height) { return true; }
-      const int8_t c = cm.data[static_cast<size_t>(my) * width + mx];
-      // unknown(-1) 在 allow_unknown 时已被折成高代价(默认99), 这里只把
-      // 真正的 lethal(>=100) 当 blocked; 否则未知区会每 1s 触发一次重规划。
-      if (c >= 100) { return true; }
+      const double d = std::hypot(p.x - robot_pose.x, p.y - robot_pose.y);
+      if (d < best) { best = d; nearest = i; }
+    }
+    double arc = 0.0;
+    geometry_msgs::Point prev = current_path_.poses[nearest].pose.position;
+    for (size_t i = nearest; i < current_path_.poses.size(); ++i) {
+      const auto & p = current_path_.poses[i].pose.position;
+      if (i > nearest) {
+        arc += std::hypot(p.x - prev.x, p.y - prev.y);
+        prev = p;
+      }
+      if (arc < replan_skip_distance_) continue;
+      if (arc > replan_lookahead_) break;
+      const int mx = static_cast<int>(std::floor((p.x - cm.origin_x) / cm.resolution));
+      const int my = static_cast<int>(std::floor((p.y - cm.origin_y) / cm.resolution));
+      if (mx < 0 || my < 0 || mx >= static_cast<int>(cm.width) ||
+          my >= static_cast<int>(cm.height)) return true;
+      const int8_t c = cm.data[static_cast<size_t>(my) * cm.width + mx];
+      if (c >= 100) return true;
+      if (live_fresh && live_grid_.info.resolution > 1e-6) {
+        const double lres = live_grid_.info.resolution;
+        const int lx = static_cast<int>(std::floor(
+          (p.x - live_grid_.info.origin.position.x) / lres));
+        const int ly = static_cast<int>(std::floor(
+          (p.y - live_grid_.info.origin.position.y) / lres));
+        const int lw = static_cast<int>(live_grid_.info.width);
+        const int lh = static_cast<int>(live_grid_.info.height);
+        if (lx >= 0 && ly >= 0 && lx < lw && ly < lh &&
+            live_grid_.data[static_cast<size_t>(ly) * lw + lx] >= 100) {
+          return true;
+        }
+      }
     }
     return false;
   }
@@ -5097,81 +5591,125 @@ private:
   bool pathFootprintClear(const core::Path & path, std::string * why = nullptr,
                           size_t * fail_index = nullptr) const
   {
-    // 用**规划时那一份**代价地图复核, 而不是"当前最新的" planner_costmap_:
-    //   * 地图 1Hz 刷新, 规划耗时 1~2.5s, 期间可能出现新的 scan/体素点 ->
-    //     用新图复核会把规划器当时判定可行的路径否掉 (2026-11-01 仿真 3/3
-    //     FAILED_PATH_FOOTPRINT, 6m 目标, plan_ms 1.2~2.4s);
-    //   * planner 用的是"起点清障后"的图 (buildStartClearedCostmap), 复核用未清障
-    //     的原图会在起点附近自己否自己。
-    // 两者都指向同一件事: 复核必须和规划用同一张图。
-    // 与 launchPlan 的写入互斥 (spinner_threads>1 时规划回调与控制定时器会并发;
-    // 默认单 spinner 下是潜在问题, 见评审 finding 6)。锁必须在取引用之前。
     std::lock_guard<std::mutex> map_lk(map_mu_);
     const core::Costmap & snapshot =
       last_planning_costmap_.data.empty() ? planner_costmap_ : last_planning_costmap_;
-    if (path.points.size() < 2 || configured_footprint_.size() < 3 ||
-        snapshot.data.empty() || snapshot.resolution <= 0.0) {
-      return true;   // 缺数据时保持旧行为, 不额外拦
+    if (path.points.size() < 2) {
+      if (why) *why = "invalid_path_geometry";
+      return false;
     }
-    const auto & cm = snapshot;
+    if (configured_footprint_.size() < 3) {
+      if (why) *why = "invalid_footprint";
+      return false;
+    }
+    if (snapshot.data.empty() || snapshot.resolution <= 0.0 ||
+        snapshot.data.size() != static_cast<size_t>(snapshot.width) * snapshot.height) {
+      if (why) *why = "map_missing";
+      return false;
+    }
+    const core::Costmap & cm = snapshot;
     const double res = cm.resolution;
-    // 采样粒度按"路径来源"区分:
-    //   hybrid 路径: 规划器自己已按 planner_footprint_ + 0.20m 粗采样验证过可行性,
-    //     这里用同样的粒度复核即可。以前统一用 0.05m 细采样, 等于比规划器更严,
-    //     会把 hybrid 明明可行的路径否掉 (实测 2026-10-31: 第 35 点(距起点 136cm)
-    //     cost=100 -> 恢复 -> FAILED_PATH_FOOTPRINT, "走一半停了")。
-    //   A* 回退路径: 只有圆模型, 必须细采样兜住切角。
     const bool from_fallback = last_plan_used_fallback_.load();
-    const double sample_step = from_fallback ? 0.05 : 0.20;
+    const double sample_step = 0.05;
     const core::Footprint & check_fp =
       (from_fallback || planner_footprint_.size() < 3) ? configured_footprint_ : planner_footprint_;
-    // 容差只给 hybrid 路径 (规划器已按整条足迹验证过), 且最多 2cm:
-    // A* 回退路径用的是**真实车体**轮廓, 大分辨率地图 (res=0.2) 下半格=10cm
-    // 会放行"车头切角"的路径 (评审 finding 4)。
     const double fp_tol = from_fallback ? 0.0 : std::min(0.02, 0.5 * res);
     const core::Footprint check_fp_tol = insetFootprint(check_fp, fp_tol);
     const std::vector<std::pair<double, double>> samples =
       core::sampleFootprint(check_fp_tol, sample_step);
-    if (samples.empty()) { return true; }
-    // 起点邻域豁免: 机器人可能正贴着墙/门框, 它**自身**的足迹本来就压在 100 上;
-    // 规划器已经用"起点清障盒"把这一小片清成 free 并验证过起点可达, 这里若再拿
-    // 未清障的图去判, 就会"起步即被自己否掉"(实测 2026-10-31: 第 0 点 cost=100 ->
-    // 恢复 -> FAILED_PATH_FOOTPRINT)。起点附近 skip 距离内跳过轮廓检查。
+    if (samples.empty()) {
+      if (why) *why = "empty_footprint_samples";
+      return false;
+    }
     const double skip = std::max(0.0, path_footprint_check_skip_);
-    const core::Pose2D & p_start = path.points.front().pose;
-    for (size_t i = 0; i < path.points.size(); ++i) {
-      const core::Pose2D & p = path.points[i].pose;
-      const double from_start = std::hypot(p.x - p_start.x, p.y - p_start.y);
-      // 起点自身也算在内: 车贴墙/贴门框时, 起点足迹本来就压在 100 上, 而规划器
-      // 已用"起点清障盒"验证过起点可达 (否则会在起点处永远失败)。
-      if (skip > 0.0 && from_start < skip) { continue; }
-      const double c = std::cos(p.theta), s = std::sin(p.theta);
-      for (const auto & q : samples) {
-        const double wx = p.x + c * q.first - s * q.second;
-        const double wy = p.y + s * q.first + c * q.second;
-        const int gx = static_cast<int>(std::floor((wx - cm.origin_x) / res));
-        const int gy = static_cast<int>(std::floor((wy - cm.origin_y) / res));
-        if (gx < 0 || gy < 0 || gx >= static_cast<int>(cm.width) ||
-            gy >= static_cast<int>(cm.height)) {
-          continue;
-        }
-        const int v = cm.data[static_cast<size_t>(gy) * cm.width + gx];
-        // 100=真实障碍; 负数=unknown(规划和本检查同一套数值, 已按 allow_unknown 折成代价)。
-        if (v >= 100 || v < 0) {
-          if (why != nullptr) {
-            // ASCII-only: 日志文件是 C locale, 中文会被写成 '?' (现场无法定位)
-            *why = "pt " + std::to_string(i) + " d_start=" +
-                   std::to_string(static_cast<int>(from_start * 100)) +
-                   "cm cost=" + std::to_string(v) +
-                   (from_fallback ? " (fallback)" : " (hybrid)");
+    double prefix_arc = 0.0;
+    for (size_t i = 1; i < path.points.size(); ++i) {
+      const core::Pose2D & a = path.points[i - 1].pose;
+      const core::Pose2D & b = path.points[i].pose;
+      const double dx = b.x - a.x, dy = b.y - a.y;
+      const double seg_len = std::hypot(dx, dy);
+      const double dtheta = normalizeAngle(b.theta - a.theta);
+      const int steps = std::max(1, static_cast<int>(std::ceil(std::max(
+        seg_len / 0.08, std::fabs(dtheta) / 0.08))));
+      for (int k = 0; k <= steps; ++k) {
+        const double t = static_cast<double>(k) / static_cast<double>(steps);
+        const double arc = prefix_arc + t * seg_len;
+        // Start exception only for the continuous leading prefix.
+        if (skip > 0.0 && arc <= skip) continue;
+        core::Pose2D p;
+        p.x = a.x + t * dx;
+        p.y = a.y + t * dy;
+        p.theta = normalizeAngle(a.theta + t * dtheta);
+        const double c = std::cos(p.theta), sn = std::sin(p.theta);
+        // Also test occupied-cell centers inside the footprint polygon.  A thin
+        // wall can pass through the polygon interior without touching any
+        // boundary sample point.
+        {
+          double min_lx = 1e9, max_lx = -1e9, min_ly = 1e9, max_ly = -1e9;
+          for (const auto & q : check_fp_tol) {
+            min_lx = std::min(min_lx, q.first); max_lx = std::max(max_lx, q.first);
+            min_ly = std::min(min_ly, q.second); max_ly = std::max(max_ly, q.second);
           }
-          if (fail_index != nullptr) { *fail_index = i; }
-          return false;
+          const int cx0 = static_cast<int>(std::floor(
+            (p.x + c * min_lx - sn * max_ly - cm.origin_x) / res)) - 1;
+          const int cx1 = static_cast<int>(std::floor(
+            (p.x + c * max_lx - sn * min_ly - cm.origin_x) / res)) + 1;
+          const int cy0 = static_cast<int>(std::floor(
+            (p.y + sn * min_lx + c * min_ly - cm.origin_y) / res)) - 1;
+          const int cy1 = static_cast<int>(std::floor(
+            (p.y + sn * max_lx + c * max_ly - cm.origin_y) / res)) + 1;
+          for (int iy = std::max(0, cy0); iy <= std::min(static_cast<int>(cm.height) - 1, cy1); ++iy) {
+            for (int ix = std::max(0, cx0); ix <= std::min(static_cast<int>(cm.width) - 1, cx1); ++ix) {
+              const int v = cm.data[static_cast<size_t>(iy) * cm.width + ix];
+              if (v < 100 && v >= 0) continue;
+              const double wx = cm.origin_x + (ix + 0.5) * res;
+              const double wy = cm.origin_y + (iy + 0.5) * res;
+              const double dx = wx - p.x, dy = wy - p.y;
+              const double lx = c * dx + sn * dy;
+              const double ly = -sn * dx + c * dy;
+              if (pointInPolygon(lx, ly, check_fp_tol)) {
+                if (why) {
+                  *why = "cell-center pt " + std::to_string(i) +
+                         " cell=" + std::to_string(ix) + "," + std::to_string(iy) +
+                         " cost=" + std::to_string(v);
+                }
+                if (fail_index) *fail_index = i;
+                return false;
+              }
+            }
+          }
+        }
+        for (const auto & q : samples) {
+          const double wx = p.x + c * q.first - sn * q.second;
+          const double wy = p.y + sn * q.first + c * q.second;
+          const int gx = static_cast<int>(std::floor((wx - cm.origin_x) / res));
+          const int gy = static_cast<int>(std::floor((wy - cm.origin_y) / res));
+          if (gx < 0 || gy < 0 || gx >= static_cast<int>(cm.width) ||
+              gy >= static_cast<int>(cm.height)) {
+            if (why) {
+              *why = "oob pt " + std::to_string(i) + " xy=(" +
+                     std::to_string(wx) + "," + std::to_string(wy) + ")";
+            }
+            if (fail_index) *fail_index = i;
+            return false;
+          }
+          const int v = cm.data[static_cast<size_t>(gy) * cm.width + gx];
+          if (v >= 100 || v < 0) {
+            if (why) {
+              *why = "pt " + std::to_string(i) + " d_start=" + std::to_string(arc) +
+                     " cell=" + std::to_string(gx) + "," + std::to_string(gy) +
+                     " cost=" + std::to_string(v);
+            }
+            if (fail_index) *fail_index = i;
+            return false;
+          }
         }
       }
+      prefix_arc += seg_len;
     }
     return true;
   }
+
 
   core::Costmap buildStartClearedCostmap(const core::Pose2D & pose,
                                          double margin,
@@ -5296,7 +5834,22 @@ private:
       double planning_budget)
   {
     RecoveryPlanOutcome out;
-    recovery_planner_->setCostmap(costmap);
+    auto planner = nav_core::NavigationFactory::createPlanner("hybrid_astar");
+    if (!planner) { out.error = "no recovery planner"; return out; }
+    core::PlannerConfig rcfg;
+    rcfg.name = "hybrid_astar";
+    rcfg.resolution = 0.05;
+    rcfg.max_iterations = planner_max_iterations_;
+    rcfg.timeout = planner_timeout_ > 0.0 ? std::min(planner_timeout_, 2.0) : 2.0;
+    rcfg.allow_reverse = true;
+    rcfg.reverse_only = true;
+    rcfg.start_relax_radius = recovery_start_relax_radius_;
+    rcfg.goal_tolerance = planner_goal_tolerance_;
+    if (!planner->initialize(rcfg)) { out.error = "recovery planner init failed"; return out; }
+    planner->setInflationRadius(inflation_radius_);
+    planner->setRobotRadius(robot_radius_);
+    planner->setRobotFootprint(configured_footprint_);
+    planner->setCostmap(costmap);
     auto target_free = [&](const core::Pose2D & target) {
       if (footprint_samples.empty() || !costmap.grid) { return true; }
       return core::footprintCost(*costmap.grid, target, footprint_samples) < 100;
@@ -5310,7 +5863,7 @@ private:
         break;
       }
       if (!target_free(targets[i])) { continue; }
-      const auto result = recovery_planner_->plan(pose, targets[i]);
+      const auto result = planner->plan(pose, targets[i]);
       if (!result.is_ok()) {
         out.error = result.error_message();
         ROS_WARN("[rosiwit_navigation_ros1] reverse escape candidate=%zu failed: %s",
@@ -5348,6 +5901,7 @@ private:
     recovery_start_pose_ = toCorePose(current_pose_);
     planning_active_ = false;
     ++plan_generation_;
+    ++plan_cancel_epoch_;
     if (async_planner_) { async_planner_->cancel(); }
     is_navigating_ = true;
     m_need_initial_rotate_ = false;
@@ -5378,7 +5932,7 @@ private:
     {
       std::lock_guard<std::mutex> dk(data_mu_);
       tracker_.clear();
-      laser_points_.clear();
+      // Raw safety scan is never cleared by recovery.
     }
     {
       std::lock_guard<std::mutex> lk(layers_mu_);
@@ -5393,23 +5947,36 @@ private:
   // 倒车前用实时点云校验倒车走廊 (nav2 BackUp 的 simulate_ahead_time 思路).
   bool rearClearForBackoff(double dist)
   {
-    if (laser_points_.empty()) { return true; }
+    std::vector<geometry_msgs::Point> pts;
+    ros::Time stamp;
+    {
+      std::lock_guard<std::mutex> dk(data_mu_);
+      pts = laser_points_;
+      stamp = last_scan_stamp_;
+    }
+    if (pts.empty() || stamp.isZero() ||
+        (ros::Time::now() - stamp).toSec() > safety_source_timeout_) {
+      return false;
+    }
     const double yaw = yawFromQuat(current_pose_.pose.orientation);
     const double cy = std::cos(yaw);
     const double sy = std::sin(yaw);
     const double x_far = -(dist + 0.10);
     const double x_near = -0.28;
     int hits = 0;
-    for (const auto & p : laser_points_) {
+    int observed = 0;
+    for (const auto & p : pts) {
+      if (!std::isfinite(p.x) || !std::isfinite(p.y)) continue;
       const double dx = p.x - current_pose_.pose.position.x;
       const double dy = p.y - current_pose_.pose.position.y;
       const double bx = cy * dx + sy * dy;
       const double by = -sy * dx + cy * dy;
+      if (bx <= -0.20 && std::fabs(by) <= 0.55) ++observed;
       if (bx <= x_near && bx >= x_far && std::fabs(by) <= 0.40) {
         if (++hits > 3) { return false; }
       }
     }
-    return true;
+    return observed > 2;
   }
 
   bool launchReverseEscape()
@@ -5461,7 +6028,7 @@ private:
       targets.push_back(behind(back * 2.0, wide));
       targets.push_back(behind(back * 2.0, -wide));
 
-      if (!rearClearForBackoff(back)) {
+      if (!rearClearForBackoff(back * 2.0)) {
         ROS_WARN("[recovery] 倒车走廊被实时点云挡住 (%.2fm), 放弃反向逃逸", back);
         return false;
       }
@@ -5517,12 +6084,18 @@ private:
       pt.velocity_x = 0.0;
       path.points.push_back(pt);
     }
+    std::string fp_why;
+    size_t fp_bad = 0;
+    if (!pathFootprintClear(path, &fp_why, &fp_bad)) {
+      ROS_WARN("[recovery] straight-reverse fallback footprint check failed: %s @%zu",
+               fp_why.c_str(), fp_bad);
+      return false;
+    }
     discardRecoveryPlan();
     recovery_core_path_ = path;
     current_path_ = toRosPath(recovery_core_path_, map_frame_, ros::Time::now());
     recovery_controller_->setPath(recovery_core_path_);
     recovery_stage_ = RecoveryStage::FOLLOW;
-    recovery_started_ = ros::Time::now();
     ROS_WARN("[recovery] %s -> straight-reverse fallback %.2fm (%zu pts)", why, dist,
              current_path_.poses.size());
     return true;
@@ -5546,14 +6119,8 @@ private:
     action_task_.noteMotion(now_pose, ros::Time::now().toSec());
     // 预算只在"真的换了个位置"时清零: 逃逸本身是 0.4 m, 所以 >=0.5 m 才算进展。
     // 否则原地打转 (恢复->判卡死->恢复) 会无限循环而不是如实报失败。
-    const double moved = std::hypot(now_pose.x - recovery_start_pose_.x,
-                                    now_pose.y - recovery_start_pose_.y);
-    // 逃逸动作本身是 recovery_back_distance_ (仿真实测 0.4m): 只有明显超过它才算
-    // "真的换了位置"。阈值跟着配置走, 不再写死 0.5 (仿真 0.4 时永远清不了零)。
-    const double progress_needed = std::max(0.30, 1.25 * recovery_back_distance_);
-    if (!recovery_started_.isZero() && moved >= progress_needed) {
-      recovery_attempts_ = 0;
-    }
+    // Recovery attempts are a continuous budget from task entry; escape
+    // displacement alone must not reset it (only a new task does).
     resetRecovery();
     if (task_active_ && kind == core::ActionKind::FOLLOW_PATH) {
       startActionFollowPath();
@@ -5592,6 +6159,17 @@ private:
     }
     if (recovery_stage_ == RecoveryStage::CLEAR) {
       if (recovery_clear_costmaps_) { clearRecoveryCostmaps(); }
+      bool fresh_after_entry = false;
+      {
+        std::lock_guard<std::mutex> dk(data_mu_);
+        fresh_after_entry = !last_scan_stamp_.isZero() &&
+          last_scan_stamp_ > recovery_started_ &&
+          (ros::Time::now() - last_scan_stamp_).toSec() <= safety_source_timeout_;
+      }
+      if (!fresh_after_entry) {
+        publishCommand(geometry_msgs::Twist());
+        return;
+      }
       recovery_spin_target_ = normalizeAngle(
         toCorePose(current_pose_).theta + recovery_spin_angle_);
       recovery_phase_since_ = now;
@@ -5677,7 +6255,6 @@ private:
       if (recovery_controller_) { recovery_controller_->setPath(recovery_core_path_); }
       recovery_stage_ = RecoveryStage::FOLLOW;
       // 规划耗时不算在执行超时里
-      recovery_started_ = now;
       ROS_WARN("[rosiwit_navigation_ros1] recovery %d/%d: planned reverse escape "
                "candidate=%zu target_distance=%.2fm (%zu pts)",
                recovery_attempts_, recovery_max_attempts_, out.candidate + 1,
@@ -5698,6 +6275,10 @@ private:
       }
       const auto core_cmd = recovery_controller_->computeVelocityCommand(
         pose, toCoreVelocity(current_velocity_));
+      if (recovery_controller_->hardStopRequested()) {
+        publishHardStop();
+        return;
+      }
       publishCommand(toRosTwist(core_cmd));
       recordActionTraveled();
       if (task_active_) publishActionOutputs();
@@ -5721,16 +6302,16 @@ private:
       result_code = movebase::RESULT_GLOBAL_MAP_ERROR;
       return false;
     }
-    if (require_scan_ &&
-        (last_scan_stamp_.isZero() ||
-         (now - last_scan_stamp_).toSec() > scan_timeout_)) {
+    ros::Time scan, cloud;
+    { std::lock_guard<std::mutex> lock(data_mu_); scan = last_scan_stamp_; }
+    { std::lock_guard<std::mutex> lock(layers_mu_); cloud = last_cloud_stamp_; }
+    if (require_scan_ && (scan.isZero() || scan > now || (now-scan).toSec() > scan_timeout_)) {
       status = "STOPPED_SCAN";
       result_code = movebase::RESULT_PERCEPTION_TIMEOUT;
       return false;
     }
     if (voxel_enabled_ && require_cloud_ &&
-        (last_cloud_stamp_.isZero() ||
-         (now - last_cloud_stamp_).toSec() > cloud_timeout_)) {
+        (cloud.isZero() || cloud > now || (now-cloud).toSec() > cloud_timeout_)) {
       status = "STOPPED_CLOUD";
       result_code = movebase::RESULT_PERCEPTION_TIMEOUT;
       return false;
@@ -5792,21 +6373,73 @@ private:
     if (planning_active_ || async_plan_future_.valid()) {
       planning_active_ = false;
       ++plan_generation_;
+      ++plan_cancel_epoch_;
       if (async_planner_) { async_planner_->cancel(); }
     }
     // 2) 清计划/跟踪状态, 控制器从当前位姿重新起算 (避免旧 crosstrack 积分)
+    ++path_seq_;
     current_core_path_.points.clear();
     current_path_.poses.clear();
     if (controller_strategy_) { controller_strategy_->reset(); }
+    {
+      std::lock_guard<std::mutex> hist_lk(pose_hist_mu_);
+      pose_hist_.clear();
+    }
+    edge_side_ = 0;
+    if (coverage_active_) {
+      coverage_grid_.breakSweep();
+      coverage_route_.clear();
+      quality_epoch_ = ros::Time::now();
+      if (why == "map_switched") failTask(movebase::RESULT_POSE_ERROR, "FAILED_MAP_CHANGED");
+    }
+    if (pose_ekf_enabled_) {
+      geometry_msgs::Twist last_cmd_copy;
+      {
+        std::lock_guard<std::mutex> olk(output_mu_);
+        last_cmd_copy = last_published_cmd_;
+      }
+      pose_ekf_.reset(toCorePose(current_pose_), ros::Time::now().toSec(),
+                      toCoreVelocity(last_cmd_copy));
+      last_ekf_t_ = ros::Time::now().toSec();
+    }
     resetRecovery();
     safety_monitor_.reset();
     replan_blocked_count_ = 0;
     // 3) 先停车: 不能让跳变前一拍算出的指令继续推机器人
     geometry_msgs::Twist stop_cmd;
-    publishCommand(stop_cmd);
+    publishHardStop();
     // 4) 下一拍立刻重规划 (replanningCheck 看 since_plan)
     last_plan_time_ = ros::Time();
     last_pose_jump_ = ros::Time::now();
+  }
+
+  core::LocalizationHealth localizationHealthState() const
+  {
+    const bool received = !last_slam_info_stamp_.isZero();
+    const bool fresh = received &&
+      (ros::Time::now() - last_slam_info_stamp_).toSec() <= slam_info_timeout_;
+    core::SlamMode mode = core::SlamMode::Unknown;
+    if (last_slam_pipeline_mode_ == 0) mode = core::SlamMode::Mapping;
+    else if (last_slam_pipeline_mode_ == 1) mode = core::SlamMode::Localization;
+    else if (last_slam_pipeline_mode_ == 2) mode = core::SlamMode::Error;
+    auto state = core::evaluateLocalizationHealth(
+      received, fresh, static_cast<int>(last_slam_status_), mode,
+      last_slam_matching_, slam_degrade_matching_,
+      pose_jump_pending_.load(), require_localization_source_);
+    if (state == core::LocalizationHealth::HOLD) {
+      const bool init = static_cast<int>(last_slam_status_) == 1;
+      const bool no_score = mode == core::SlamMode::Localization &&
+        !(last_slam_matching_ > 0.0);
+      if ((init && localization_init_policy_ == 1) ||
+          (no_score && localization_no_score_policy_ == 1)) {
+        return core::LocalizationHealth::LIMITED;
+      }
+      if ((init && localization_init_policy_ == 2) ||
+          (no_score && localization_no_score_policy_ == 2)) {
+        return core::LocalizationHealth::READY;
+      }
+    }
+    return state;
   }
 
   bool slamHealthLost() const
@@ -6207,9 +6840,31 @@ private:
     beginFollowPath(r.stitched, is_last, false);
   }
 
+  void recordControlMs(double ms)
+  {
+    std::lock_guard<std::mutex> lk(timing_mu_);
+    control_ms_window_.push_back(ms);
+    while (control_ms_window_.size() > 500) control_ms_window_.pop_front();
+  }
+  struct ControlTickGuard
+  {
+    RosiwitNavigationRos1Node * node;
+    std::chrono::steady_clock::time_point t0;
+    explicit ControlTickGuard(RosiwitNavigationRos1Node * n)
+    : node(n), t0(std::chrono::steady_clock::now()) {}
+    ~ControlTickGuard()
+    {
+      const double ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+      node->recordControlMs(ms);
+    }
+  };
+
   void controlLoop(const ros::TimerEvent &)
   {
+    ControlTickGuard tick_guard(this);
     std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
+    control_tick_gen_ = motion_generation_.load();
     // 单线程 spinner: 代价地图/规划/存图与看门狗共用一条回调队列, 某次回调超时
     // 时看门狗也一起被饿死, 底盘会继续执行最后一条指令。这里在**恢复的第一拍**
     // 立刻补一条硬停, 把"被拖住的这段时间"造成的风险限制在一拍内。
@@ -6218,10 +6873,16 @@ private:
       if (!last_control_tick_.isZero()) {
         const double gap = (t0 - last_control_tick_).toSec();
         const double period = 1.0 / std::max(1.0, controller_frequency_);
-        if (gap > std::max(0.5, 3.0 * period) && last_published_nonzero_) {
+        bool published_nonzero = false;
+        {
+          std::lock_guard<std::mutex> olk(output_mu_);
+          published_nonzero = last_published_nonzero_;
+        }
+        if (gap > std::max(0.5, 3.0 * period) && published_nonzero) {
           ROS_WARN_THROTTLE(1.0,
             "[nav] control tick late by %.2fs (spinner blocked?); force zero", gap);
           publishHardStop();
+          return;
         }
       }
       last_control_tick_ = t0;
@@ -6231,7 +6892,7 @@ private:
                  pending_jump_reason_.load() == 1 ? std::string("map_switched")
                                                  : std::string("relocalized"));
     }
-    if (planning_active_) pollPlanning();
+    if (planning_active_ || async_plan_future_.valid()) pollPlanning();
     // 丢弃已完成但已过期的恢复规划结果 (resetRecovery 不销毁在途 future)
     if (recovery_stage_ == RecoveryStage::NONE && recovery_plan_future_.valid() &&
         recovery_plan_future_.wait_for(std::chrono::seconds(0)) ==
@@ -6239,6 +6900,13 @@ private:
       try { (void)recovery_plan_future_.get(); } catch (...) {}
     }
     if (!is_navigating_ || is_paused_) { return; }
+    if (require_localization_source_ && !teleopActive() &&
+        (task_active_ || is_navigating_) &&
+        localizationHealthState() == core::LocalizationHealth::HOLD) {
+      publishCommand(geometry_msgs::Twist());
+      setGoalStatus("WAITING_LOC");
+      return;
+    }
     if (last_odom_stamp_.isZero() ||
         (ros::Time::now() - last_odom_stamp_).toSec() > odom_timeout_) {
       if (task_active_) {
@@ -6467,6 +7135,10 @@ private:
     // 末端完全交给 MPPI: 不再用 <0.6m 的独立 P 控制器切换
     // (会造成前进/停/转反复, 且与 MPPI 的速度/加速度约束不一致)。
     auto cmd = computeVelocityCommand();
+    if (controller_strategy_ && controller_strategy_->hardStopRequested()) {
+      publishHardStop();
+      return;
+    }
     // 旋转段: 先原地转到位, 再交回 MPPI 跟踪前进段 (控制器自带原地旋转能力时
     // 由控制器自己执行)
     if (!(controller_strategy_ && controller_strategy_->supportsInPlaceRotation())) {
@@ -6495,11 +7167,6 @@ private:
                  current_core_path_.points.size());
       }
     }
-    const double health_scale = slamHealthScale();
-    if (health_scale < 1.0) {
-      cmd.linear.x *= health_scale;
-      cmd.angular.z *= health_scale;
-    }
     publishCommand(cmd);
     recordActionTraveled();
     if (task_active_) { publishActionOutputs(); }
@@ -6519,7 +7186,12 @@ private:
       if (pose_ekf_enabled_) {
         const double t = (tf.header.stamp.isZero() ? ros::Time::now() : tf.header.stamp).toSec();
         const core::Pose2D raw{px, py, pyaw};
-        const core::VelocityCommand cmd = toCoreVelocity(last_published_cmd_);
+        geometry_msgs::Twist last_cmd_copy;
+        {
+          std::lock_guard<std::mutex> olk(output_mu_);
+          last_cmd_copy = last_published_cmd_;
+        }
+        const core::VelocityCommand cmd = toCoreVelocity(last_cmd_copy);
         if (!pose_ekf_.initialized()) {
           pose_ekf_.reset(raw, t, cmd);
         } else {
@@ -6561,19 +7233,20 @@ private:
     // "没到" -> 60s 后 FAILED_STUCK (2026-11-01 评审 finding 2)。
     const bool navigate_task =
       !task_active_ || action_task_.kind() == core::ActionKind::NAVIGATE;
-    if (navigate_task && !goal_pose_.header.frame_id.empty()) {
-      const double dx = goal_pose_.pose.position.x - current_pose_.pose.position.x;
-      const double dy = goal_pose_.pose.position.y - current_pose_.pose.position.y;
+    const auto & check_goal = has_effective_goal_ ? effective_goal_pose_ : goal_pose_;
+    if (navigate_task && !check_goal.header.frame_id.empty()) {
+      const double dx = check_goal.pose.position.x - current_pose_.pose.position.x;
+      const double dy = check_goal.pose.position.y - current_pose_.pose.position.y;
       if (std::hypot(dx, dy) > std::max(0.02, goal_tolerance_xy_)) { return false; }
     }
     if (controller_strategy_) {
       return controller_strategy_->isGoalReached(toCorePose(current_pose_));
     }
-    const double dx = goal_pose_.pose.position.x - current_pose_.pose.position.x;
-    const double dy = goal_pose_.pose.position.y - current_pose_.pose.position.y;
+    const double dx = check_goal.pose.position.x - current_pose_.pose.position.x;
+    const double dy = check_goal.pose.position.y - current_pose_.pose.position.y;
     const double distance = std::sqrt(dx * dx + dy * dy);
     const double angle_diff = std::abs(normalizeAngle(
-      yawFromQuat(goal_pose_.pose.orientation) - yawFromQuat(current_pose_.pose.orientation)));
+      yawFromQuat(check_goal.pose.orientation) - yawFromQuat(current_pose_.pose.orientation)));
     return distance < goal_tolerance_xy_ && angle_diff < goal_tolerance_yaw_;
   }
 
@@ -6663,7 +7336,12 @@ private:
       // MPPI 却按 0.8m/s 推演, 全部样本撞上, 输出每拍在左右之间随机跳).
       // 其它控制器保持用里程计 (RPP 已按里程计调好, 不动).
       const bool feed_cmd = controller_strategy_->usesCommandedVelocity();
-      const auto core_vel = toCoreVelocity(feed_cmd ? last_published_cmd_ : current_velocity_);
+      geometry_msgs::Twist last_cmd_copy;
+      {
+        std::lock_guard<std::mutex> olk(output_mu_);
+        last_cmd_copy = last_published_cmd_;
+      }
+      const auto core_vel = toCoreVelocity(feed_cmd ? last_cmd_copy : current_velocity_);
       std::lock_guard<std::mutex> cl(controller_mu_);
       // 安全层上一拍给的减速比例 -> 控制器速度上限 (它据此重算 omega)
       // action_speed_ = app 请求的速度 (navi_cmd=1 是 0.8, 沿路径是默认值),
@@ -6684,6 +7362,7 @@ private:
         teb->setTrackedObstacles(core::ObstaclePredictor::fromTracked(tracked_now));
       }
       const auto cmd = controller_strategy_->computeVelocityCommand(core_pose, core_vel);
+      if (controller_strategy_->hardStopRequested()) return geometry_msgs::Twist();
       return applyClearanceSpeedLimit(toRosTwist(cmd));
     }
 
@@ -6713,47 +7392,66 @@ private:
     return out;
   }
 
-  geometry_msgs::Twist applySafety(const geometry_msgs::Twist & cmd)
+  geometry_msgs::Twist applySafety(const geometry_msgs::Twist & cmd_in,
+                                    bool allow_hold_bypass = false)
   {
-    if (!safety_enabled_) return cmd;
-    // 位姿还没建立 (启动/切图瞬间) 时不能用默认 (0,0) 去变换扫描点,
-    // 否则会把真实障碍映射到错误位置并锁存 STOP。控制环在无位姿时本来就会
-    // 走 stopNavigation, 这里直接放行由上层兜底。
-    if (current_pose_.header.frame_id != global_frame_) return cmd;
-    // 零速指令没有运动风险, 不走 STOP/SLOWDOWN 判定: 否则停车/规划等待时
-    // 会被近处点云锁存 STOP, 诊断长期显示 safety=STOP, 下一次起步还要等释放。
+    geometry_msgs::Twist cmd = cmd_in;
+    auto zero_with_state = [&](const char * state) {
+      last_safety_state_ = state;
+      last_safety_scale_ = 0.0;
+      last_safety_hard_stop_ = true;
+      return geometry_msgs::Twist();
+    };
+    if (!std::isfinite(cmd.linear.x) || !std::isfinite(cmd.linear.y) ||
+        !std::isfinite(cmd.angular.z)) {
+      return zero_with_state("INVALID");
+    }
+    if (current_pose_.header.frame_id != global_frame_) {
+      return zero_with_state("NO_POSE");
+    }
+    const core::LocalizationHealth loc = localizationHealthState();
+    if (loc == core::LocalizationHealth::HOLD) {
+      if (allow_hold_bypass && localization_teleop_bypass_) { /* teleop may move */ }
+      else { return zero_with_state("LOC_HOLD"); }
+    }
+    if (loc == core::LocalizationHealth::LOST) {
+      return zero_with_state("LOC_LOST");
+    }
+    if (loc == core::LocalizationHealth::LIMITED) {
+      const double s = slamHealthScale();
+      cmd.linear.x *= s;
+      cmd.angular.z *= s;
+    }
+    if (!safety_enabled_) { return cmd; }
     if (std::fabs(cmd.linear.x) < 1e-4 && std::fabs(cmd.angular.z) < 1e-4) {
       last_safety_state_ = "PASS";
       last_safety_scale_ = 1.0;
       last_safety_hard_stop_ = false;
       return cmd;
     }
-    if (safety_fail_safe_on_timeout_ && !last_scan_stamp_.isZero() &&
-        (ros::Time::now() - last_scan_stamp_).toSec() > safety_source_timeout_) {
-      ROS_WARN_THROTTLE(1.0, "[safety] STALE scan age=%.2fs (timeout %.2fs)",
-                        (ros::Time::now() - last_scan_stamp_).toSec(), safety_source_timeout_);
-      last_safety_state_ = "STALE";
-      last_safety_scale_ = 0.0;
-      return geometry_msgs::Twist();
+    const ros::Time now = ros::Time::now();
+    std::vector<geometry_msgs::Point> scan_snapshot;
+    uint64_t scan_obs_seq = 0;
+    {
+      std::lock_guard<std::mutex> dk(data_mu_);
+      if (safety_fail_safe_on_timeout_ && (last_scan_stamp_.isZero() ||
+          last_scan_stamp_ > now || (now-last_scan_stamp_).toSec() > safety_source_timeout_))
+        return zero_with_state("STALE");
+      scan_snapshot = laser_points_;
+      scan_obs_seq = scan_observation_seq_;
     }
-
-    // 点云是 map 系、比控制拍早 50~150ms: 必须用**扫描时刻**的位姿换到 base 系。
-    // 用最新位姿会在转弯/旋转时把整个安全区相对点云转偏 (0.8rad/s × 100ms ≈ 4.6°,
-    // 在 0.95m 处 ≈ 7.6cm, 而前向停止区的横向余量只有 1.5cm)。
-    double px = current_pose_.pose.position.x;
-    double py = current_pose_.pose.position.y;
-    double pyaw = yawFromQuat(current_pose_.pose.orientation);
-    const ros::Time scan_t =
-      !last_scan_msg_stamp_.isZero() ? last_scan_msg_stamp_ : last_scan_stamp_;
-    if (!scan_t.isZero()) {
-      double sx = 0.0, sy2 = 0.0, syaw = 0.0;
-      if (poseAt(scan_t, sx, sy2, syaw)) { px = sx; py = sy2; pyaw = syaw; }
-    }
+    // Scan points are already in the map frame.  Transform them with the
+    // decision-time pose so robot motion between acquisition and command is
+    // compensated instead of leaving them in the scan-time base frame.
+    const double px = current_pose_.pose.position.x;
+    const double py = current_pose_.pose.position.y;
+    const double pyaw = yawFromQuat(current_pose_.pose.orientation);
     const double yaw = pyaw;
     const double cy = std::cos(yaw), sy = std::sin(yaw);
     std::vector<std::pair<double, double>> points;
-    points.reserve(laser_points_.size());
-    for (const auto & p : laser_points_) {
+    points.reserve(scan_snapshot.size());
+    for (const auto & p : scan_snapshot) {
+      if (!std::isfinite(p.x) || !std::isfinite(p.y)) continue;
       const double dx = p.x - px;
       const double dy = p.y - py;
       const double bx = cy * dx + sy * dy;
@@ -6762,60 +7460,37 @@ private:
       points.emplace_back(bx, by);
     }
 
-    const core::SafetyResult result = safety_monitor_.filter(toCoreVelocity(cmd), points);
-    if (result.scale <= 0.0 && result.state == "STOP") {
-      // 诊断: 打印落入 STOP 区的前几个点 (base 系), 确认是自身回波还是真障碍。
-      // **必须**用 monitor 实际生效的那个区: 动态几何模式下它是动态多边形,
-      // 用 cfg.stop_polygon 会打出 0 个命中, 把真正的命中点藏起来。
+    const core::SafetyResult result = safety_monitor_.filterWithObservation(
+      toCoreVelocity(cmd), points, scan_obs_seq);
+    last_safety_state_ = result.state;
+    last_safety_scale_ = result.scale;
+    last_safety_hard_stop_ = (result.scale <= 0.0);
+
+    if (result.scale <= 0.0) {
       const auto & zone = safety_monitor_.lastStopPolygon();
       std::ostringstream os;
       int n = 0;
       for (const auto & pt : points) {
         if (core::pointInPolygon(pt.first, pt.second, zone)) {
-          // base 系 + 反算回 map 系, 判断是"刚性挂在车上"还是"换算偏移"
-          const double wx = current_pose_.pose.position.x + (cy * pt.first - sy * pt.second);
-          const double wy = current_pose_.pose.position.y + (sy * pt.first + cy * pt.second);
-          os << " b(" << pt.first << "," << pt.second << ") w(" << wx << "," << wy << ")";
-          if (++n >= 3) { break; }
+          os << " b(" << pt.first << "," << pt.second << ")";
+          if (++n >= 3) break;
         }
       }
       ROS_WARN_THROTTLE(1.0,
-                        "[safety] STOP hits%s pose=(%.2f,%.2f,%.1fdeg) pts=%d/%zu "
-                        "dynamic=%d zone=[%.2f..%.2f]x[%.2f..%.2f]",
-                        os.str().c_str(), current_pose_.pose.position.x,
-                        current_pose_.pose.position.y, yaw * 180.0 / M_PI,
-                        safety_monitor_.lastStopCount(), points.size(),
-                        static_cast<int>(safety_monitor_.lastStopIsDynamic()),
-                        zone.empty() ? 0.0 : zone[0].first,
-                        zone.empty() ? 0.0 : zone[1].first,
-                        zone.empty() ? 0.0 : zone[1].second,
-                        zone.empty() ? 0.0 : zone[3].second);
+        "[safety] STOP hits%s pose=(%.2f,%.2f,%.1fdeg) pts=%d/%zu kind=%s "
+        "dynamic=%d zone=[%.2f..%.2f]x[%.2f..%.2f]",
+        os.str().c_str(), current_pose_.pose.position.x, current_pose_.pose.position.y,
+        yaw * 180.0 / M_PI, safety_monitor_.lastStopCount(), points.size(),
+        safety_monitor_.lastGeometryKind().c_str(),
+        static_cast<int>(safety_monitor_.lastStopIsDynamic()),
+        zone.empty() ? 0.0 : zone[0].first, zone.empty() ? 0.0 : zone[1].first,
+        zone.empty() ? 0.0 : zone[0].second, zone.empty() ? 0.0 : zone[2].second);
+      return geometry_msgs::Twist();
     }
-    last_safety_hard_stop_ = (result.scale <= 0.0);
-    if (result.scale <= 0.0) {
-      ROS_WARN_THROTTLE(1.0, "[safety] %s: pts=%zu cmd(v=%.2f w=%.2f) -> zero",
-                        result.state.c_str(), points.size(),
-                        cmd.linear.x, cmd.angular.z);
-    }
-    last_safety_state_ = result.state;
-    last_safety_scale_ = result.scale;
+
     core::VelocityCommand out = result.command;
-    if (!safety_slowdown_enabled_) {
-      // 单源限速模式: 安全层只保留 STOP, 平滑减速交给 clearance/CBF.
-      out = toCoreVelocity(cmd);
-      safety_speed_scale_ = 1.0;
-    } else if (result.scale > 1e-3 && result.scale < 0.999) {
-      // 减速档: 不在输出端乘 (v,w) —— 那会破坏控制器内部 (v,w) 的曲率一致性
-      // (实测: 横漂 0.9m, min_clearance 0)。改为把这个比例反馈给控制器,
-      // 下一拍它用 v_max*scale 重新算 omega。
-      const double floor_scale = std::max(0.15, result.scale);
-      safety_speed_scale_ = floor_scale;
-      // 当拍就要压住线速度 (带 0.15 下限), omega 保持控制器原值:
-      // 否则 STOP 判定用当前指令、减速却要等下一拍 -> "停"比"减"先到, 门前一拍被锁死。
-      out = toCoreVelocity(cmd);
-      const double v_lim = max_velocity_x_ * floor_scale;
-      out.linear_x = (cmd.linear.x >= 0.0) ? std::min(cmd.linear.x, v_lim)
-                                           : std::max(cmd.linear.x, -v_lim);
+    if (result.scale < 0.999) {
+      safety_speed_scale_ = std::max(0.05, std::min(1.0, result.scale));
     } else {
       safety_speed_scale_ = 1.0;
     }
@@ -6857,9 +7532,15 @@ private:
     // 被取消的目标。必须同时清掉"待执行目标"。
     pending_goal_ = geometry_msgs::PoseStamped();
     pending_has_start_override_ = false;
+    has_effective_goal_ = false;
+    effective_goal_pose_ = geometry_msgs::PoseStamped();
+    goal_snapped_ = false;
+    final_rotate_since_ = ros::Time();
+    edge_side_ = 0;
     if (planning_active_ || async_plan_future_.valid()) {
       planning_active_ = false;
       ++plan_generation_;
+      ++plan_cancel_epoch_;
       if (async_planner_) { async_planner_->cancel(); }
     }
     publishHardStop();
@@ -6870,6 +7551,8 @@ private:
   /// 合计约 1.3s / 0.75m 才真停。这里直接把 0 发给底盘。
   void publishHardStop()
   {
+    std::lock_guard<std::mutex> olk(output_mu_);
+    ++motion_generation_;
     velocity_shaper_.reset();
     geometry_msgs::Twist z;
     cmd_vel_pub_.publish(z);
@@ -6877,6 +7560,8 @@ private:
     last_published_cmd_ = z;
     last_published_nonzero_ = false;
     last_cmd_stamp_ = ros::Time::now();
+    last_cmd_steady_ms_.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count());
     last_safety_scale_ = 1.0;
     last_safety_hard_stop_ = false;
   }
@@ -7100,16 +7785,46 @@ private:
   geometry_msgs::Twist teleop_cmd_;
   ros::Time teleop_stamp_;
   ros::Subscriber teleop_sub_;
+  ros::Subscriber clean_sub_, drive_sub_, quality_sub_;
+  core::ToolFeedback tools_;
+  core::CleaningMotion slip_monitor_, load_monitor_;
+  ros::Time clean_received_, quality_epoch_, last_sweep_time_;
+  core::Pose2D last_sweep_pose_;
+  int brush_down_ = -1000, bar_down_ = -1000;
+  bool clean_required_ = false, retry_pending_ = false;
+  double clean_timeout_ = 0.5, track_ = 0, wheel_limit_ = 0, smooth_weight_ = 0;
+  double left_scale_ = 0, right_scale_ = 0, gyro_scale_ = 0, slip_limit_ = 0, load_limit_ = 0;
+  double last_ticks_time_ = 0;
+  uint32_t left_ticks_ = 0, right_ticks_ = 0;
+  size_t coverage_cursor_ = 0;
+  ros::Subscriber edge_cmd_sub_;
+  ros::Timer edge_timer_;
+  bool edge_cleaning_enabled_ = false;
+  int edge_side_ = 0;
+  core::EdgeCleaningConfig edge_config_;
+  core::EdgeCleaningState edge_state_;
   bool strict_config_ = false;
   geometry_msgs::Twist last_published_cmd_;
   bool last_published_nonzero_ = false;
   ros::Timer command_watchdog_timer_;
+  std::thread command_watchdog_thread_;
+  std::atomic<bool> command_watchdog_stop_{false};
+  std::mutex output_mu_;
+  std::atomic<uint64_t> motion_generation_{0};
+  uint64_t control_tick_gen_ = 0;
+  std::atomic<int64_t> last_cmd_steady_ms_{0};
 
   bool scan_self_filter_enabled_ = true;
   double scan_self_x_min_ = -0.45;
   double scan_self_x_max_ = 0.75;
   double scan_self_y_min_ = -0.55;
   double scan_self_y_max_ = 0.55;
+  bool require_localization_source_ = true;
+  int localization_init_policy_ = 1;      // 0=HOLD, 1=LIMITED, 2=ALLOW
+  int localization_no_score_policy_ = 1;  // 0=HOLD, 1=LIMITED, 2=ALLOW
+  bool localization_teleop_bypass_ = true;
+  mutable std::mutex timing_mu_;
+  std::deque<double> control_ms_window_;
   bool safety_fail_safe_on_timeout_ = true;
   double safety_source_timeout_ = 0.5;
   double safety_slowdown_ratio_ = 0.5;
@@ -7249,6 +7964,7 @@ private:
   bool planning_active_ = false;
   uint64_t plan_generation_ = 0;
   uint64_t active_plan_generation_ = 0;
+  std::atomic<uint64_t> plan_cancel_epoch_{0};
 
   // 恢复规划在后台线程执行; 控制环只 poll, 不再被 plan() 阻塞
   std::future<RecoveryPlanOutcome> recovery_plan_future_;
@@ -7315,6 +8031,8 @@ private:
   std::string goal_status_ = "IDLE";
   ros::Time last_odom_stamp_;
   ros::Time last_scan_stamp_;
+  ros::Time last_scan_source_stamp_;
+  uint64_t scan_observation_seq_ = 0;
   ros::Time last_map_stamp_;
   ros::Time last_cloud_stamp_;
   ros::Time last_plan_time_;
@@ -7342,6 +8060,9 @@ private:
   geometry_msgs::PoseStamped odom_pose_;
   geometry_msgs::Twist current_velocity_;
   geometry_msgs::PoseStamped goal_pose_;
+  geometry_msgs::PoseStamped effective_goal_pose_;
+  bool has_effective_goal_ = false;
+  bool goal_snapped_ = false;
   nav_msgs::Path current_path_;
   std::vector<geometry_msgs::Point> laser_points_;
 
@@ -7423,6 +8144,9 @@ private:
 
   // ---- 动态覆盖清洁 ----
   bool coverage_active_ = false;
+  std::atomic<bool> coverage_map_dirty_{false};
+  bool coverage_partial_ = false;
+  std::string coverage_completion_reason_ = "running";
   core::CoverageGrid coverage_grid_;
   core::CoverageConfig coverage_config_;
   ros::Time coverage_last_plan_;
@@ -7498,7 +8222,7 @@ private:
   bool segment_connection_relaunch_ = false;  // 取消旧 future 后要立刻重发连接规划
   int segment_connection_retries_ = 0;
   bool pending_has_start_override_ = false;
-  bool last_cmd_input_zero_ = false;      // 上一条"输入"命令是否为零
+  std::atomic<bool> last_cmd_input_zero_{false};
   bool last_safety_hard_stop_ = false;    // 上一条命令是否被安全层硬停
   ros::Time recovery_rot_blocked_since_;  // 恢复旋转被安全层按住的起始时刻
   core::Pose2D pending_start_override_;
