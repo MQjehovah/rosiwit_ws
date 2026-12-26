@@ -15,6 +15,7 @@
 #include <pcl/point_types.h>
 
 #include <cstdio>
+#include <cstddef>
 #include <string>
 
 #include "slam_core/map_model.h"
@@ -125,6 +126,70 @@ TEST(MapModel, RefusesUnalignedSave) {
     m.points->push_back(mkPoint(1.0f, 1.0f));
     m.meta.resize(1);
     EXPECT_FALSE(m.save(tmpPath("unaligned")));
+}
+
+// ---- 变化率 v 与占空状态位（任务书 2.1）。字段顺序是 flags、w、v（用户定）：状态位在前，
+// 分数依次排在后面，以后再增加分数直接追加到末尾 ----
+TEST(MapModel, VoxelDefaultsAndAggregateOrder) {
+    using rosiwit_slam::VoxelMeta;
+    VoxelMeta m;
+    EXPECT_EQ(m.flags, 0);
+    EXPECT_FLOAT_EQ(m.w, 0.0f);     // 未播种占位；可信底图由 seedFreshMap 显式初始化
+    EXPECT_FLOAT_EQ(m.v, 0.5f);     // 是否已知由 flags 的状态位判断，值本身是 0.5
+
+    const VoxelMeta a{VoxelMeta::kNovel, 0.5f, 0.25f};   // 带值的聚合初始化按 flags、w、v 解释
+    EXPECT_EQ(a.flags, VoxelMeta::kNovel);
+    EXPECT_FLOAT_EQ(a.w, 0.5f);
+    EXPECT_FLOAT_EQ(a.v, 0.25f);
+
+    // 状态位在最前，两个分数紧挨着排在它后面
+    EXPECT_LT(offsetof(VoxelMeta, flags), offsetof(VoxelMeta, w));
+    EXPECT_EQ(offsetof(VoxelMeta, v), offsetof(VoxelMeta, w) + sizeof(float));
+
+    EXPECT_EQ(VoxelMeta::kOccUnknown, 0x00);
+    EXPECT_EQ(VoxelMeta::kOccEmpty, 0x10);
+    EXPECT_EQ(VoxelMeta::kOccOccupied, 0x20);
+    EXPECT_EQ(VoxelMeta::kOccConfirmed, 0x30);
+    EXPECT_EQ(VoxelMeta::kOccStateMask, 0x30);
+    EXPECT_EQ(VoxelMeta::kVolatile, 0x40);
+    // 新位不与原有位重叠
+    const uint8_t legacy = VoxelMeta::kStatic | VoxelMeta::kDead | VoxelMeta::kDynamic | VoxelMeta::kNovel |
+                           VoxelMeta::kDrop;
+    EXPECT_EQ(static_cast<uint8_t>((VoxelMeta::kOccStateMask | VoxelMeta::kVolatile) & legacy), 0);
+}
+
+TEST(MapModel, CloneDownsampleSuppressCarryV) {
+    using rosiwit_slam::VoxelMeta;
+    rosiwit_slam::MapModel m;
+    m.push(mkPoint(0.0f, 1.0f), 128.0f);
+    m.push(mkPoint(0.01f, 1.0f), 8.0f);      // 与上一点同体素（相差 0.01 m）
+    m.push(mkPoint(2.0f, 1.0f), 64.0f);
+    m.meta[0].v = 0.25f;
+    m.meta[0].flags = VoxelMeta::kOccConfirmed;
+    m.meta[1].v = 0.75f;
+    m.meta[2].v = 0.125f;
+    m.meta[2].flags = static_cast<uint8_t>(VoxelMeta::kVolatile | VoxelMeta::kOccEmpty);
+
+    const auto c = m.clone();
+    ASSERT_EQ(c->size(), 3u);
+    EXPECT_FLOAT_EQ(c->meta[0].v, 0.25f);
+    EXPECT_EQ(c->meta[0].flags, VoxelMeta::kOccConfirmed);
+    EXPECT_FLOAT_EQ(c->meta[1].v, 0.75f);
+    EXPECT_FLOAT_EQ(c->meta[2].v, 0.125f);
+    EXPECT_EQ(c->meta[2].flags, static_cast<uint8_t>(VoxelMeta::kVolatile | VoxelMeta::kOccEmpty));
+
+    const auto d = m.downsampleVoxel(0.3f);
+    ASSERT_EQ(d->size(), 2u);               // 同体素只留第一个点，带着它的 v
+    EXPECT_FLOAT_EQ(d->meta[0].v, 0.25f);
+    EXPECT_EQ(d->meta[0].flags, VoxelMeta::kOccConfirmed);
+    EXPECT_FLOAT_EQ(d->meta[1].v, 0.125f);
+
+    rosiwit_slam::CloudType overlay;        // 压掉 x = 2 的点
+    overlay.push_back(mkPoint(2.0f, 1.0f));
+    m.suppressNear(overlay, 0.1);
+    ASSERT_EQ(m.size(), 2u);
+    EXPECT_TRUE(m.aligned());
+    EXPECT_FLOAT_EQ(m.meta[1].v, 0.75f);    // 点与元数据同序搬迁
 }
 
 int main(int argc, char** argv) {

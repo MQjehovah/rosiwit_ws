@@ -10,15 +10,29 @@
 namespace rosiwit_slam {
 
 /// 工作图元数据: 与点下标一一对齐 (meta[i] ↔ points[i])
+///
+/// 字段顺序: 状态位在前, 分数依次排在后面 (持久度 w、变化率 v)。以后再增加分数直接追加到末尾。
+/// 注意带值的聚合初始化按这个顺序解释, 写 VoxelMeta{...} 时要写全。
 struct VoxelMeta {
-    float   w = 0.0f;   // 持久度 (float: 不把 0~255 的量化塞进语义)
     uint8_t flags = 0;  // 状态位, 见下面常量
+    float   w = 0.0f;   // 持久度 (float: 不把 0~255 的量化塞进语义); 0 = 未播种占位
+    // 变化率 (0~1): 同一位置在相邻可信访问之间有多容易改变占空状态 (任务书 2.1、5.1)。
+    // 是否已知由 flags 的占空状态位判断, 所以默认的 0.5 不表示"已知有一半会变"。
+    float   v = 0.5f;
 
     // ---- flags 位 ----
     static constexpr uint8_t kStatic  = 0x01;   // 已确认静态结构 (w >= persistency_anchor)
     static constexpr uint8_t kDead    = 0x02;   // 判死 (w 降到 0, 射线穿过)
     static constexpr uint8_t kDynamic = 0x04;   // 瞬态 (未攒够计票)
     static constexpr uint8_t kNovel   = 0x08;   // 本会话新提交
+    // 上次可信占空状态 (两位): 未知 / 上次为空 / 占据待复核 / 连续占据。
+    // 进入 V 更新前, 后两态都解释为占据; 从待复核到已复核不算翻转。
+    static constexpr uint8_t kOccStateMask = 0x30;
+    static constexpr uint8_t kOccUnknown   = 0x00;
+    static constexpr uint8_t kOccEmpty     = 0x10;
+    static constexpr uint8_t kOccOccupied  = 0x20;
+    static constexpr uint8_t kOccConfirmed = 0x30;
+    static constexpr uint8_t kVolatile = 0x40;  // 确认易变 (带滞回), 与 kDynamic 分开
     static constexpr uint8_t kDrop    = 0x80;   // 落盘压缩标记: 该点不写进工作图 (临时态)
 };
 
@@ -44,7 +58,7 @@ struct MapModel;
 using MapModelPtr = std::shared_ptr<MapModel>;
 
 /// 统一地图模型 (2026-11-30):///   points[i]  —— 几何 + intensity(反射率) + 法向/曲率   (标准 pcl 点类型, 生态不变)
-///   meta[i]    —— w(持久度, float) + flags(状态位)      (与 points 下标一一对齐)
+///   meta[i]    —— w(持久度, float) + flags(状态位) + v(变化率, float)   (与 points 下标一一对齐)
 ///
 /// 为什么不下沉到点类型里: 扫描帧/关键帧只需要 xyz(+法向), 让它们背 8 字节的 w 是浪费;
 /// 而地图点需要 w 且必须与点同序。所以 w 放在平行数组里, 只在"地图"这一层存在。
