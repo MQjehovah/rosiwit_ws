@@ -968,6 +968,120 @@ TEST(SiteConfig, FactoryConfigsUseAlignedMappingPlanarKeys) {
     }
 }
 
+// ---- W 的单位 (2026-12-26, 任务书 2.3): 现场覆盖里的 W 键按现场那一层自己的单位换算, 再叠到出厂默认上 ----
+// 旧设备上的现场文件没有 weight_scale, 里面的值是旧的 0~255 刻度; 新出厂默认已经是 0~1。
+// 不按层换算的话, 现场的 8 会被当成 8.0 (越界) 或者把门槛放大 255 倍。
+
+TEST(SiteConfigWeightUnits, LegacySiteLayerIsConvertedBeforeMerge) {
+    Fixture fx;
+    writeFile(fx.factory,
+        "localization:\n"
+        "  maintainer:\n"
+        "    weight_scale: unit\n"
+        "    persistency_hit_gain: 0.03137254901960784\n"     // 8/255
+        "    match_w_min: 0.5019607843137255\n"                 // 128/255
+        "    base_voxel_w: 0.5019607843137255\n");
+    writeFile(fx.dir + "/config.yaml",
+        "localization:\n"
+        "  maintainer:\n"
+        "    persistency_hit_gain: 8\n"                        // 旧刻度, 没有 weight_scale
+        "    match_w_min: 64\n");
+    const Loaded l = load(fx, fx.dir);
+    ASSERT_TRUE(l.ok);
+    EXPECT_EQ(l.report.state, SiteConfigReport::State::Applied);
+    EXPECT_TRUE(l.report.rejected.empty());
+    const YAML::Node mt = l.node["localization"]["maintainer"];
+    ASSERT_TRUE(mt);
+    EXPECT_NEAR(mt["persistency_hit_gain"].as<double>(), 8.0 / 255.0, 1e-12);
+    EXPECT_NEAR(mt["match_w_min"].as<double>(), 64.0 / 255.0, 1e-12);
+    EXPECT_NEAR(mt["base_voxel_w"].as<double>(), 128.0 / 255.0, 1e-12);   // 没覆盖的键保持出厂值
+    EXPECT_EQ(mt["weight_scale"].as<std::string>(), "unit");
+}
+
+TEST(SiteConfigWeightUnits, InvalidSiteWeightIsRejectedAndFactoryKept) {
+    Fixture fx;
+    writeFile(fx.factory,
+        "localization:\n"
+        "  maintainer:\n"
+        "    weight_scale: unit\n"
+        "    persistency_hit_gain: 0.03137254901960784\n"
+        "    match_w_min: 0.5019607843137255\n");
+    writeFile(fx.dir + "/config.yaml",
+        "localization:\n"
+        "  maintainer:\n"
+        "    weight_scale: unit\n"                             // 自称新单位, 却写着旧刻度的值
+        "    persistency_hit_gain: 8\n"
+        "    match_w_min: 64\n");                              // 64 也不在 0~1 之间
+    const Loaded l = load(fx, fx.dir);
+    ASSERT_TRUE(l.ok);
+    EXPECT_EQ(l.report.state, SiteConfigReport::State::Applied);        // 节点照常启动
+    EXPECT_EQ(l.report.rejected.size(), 2u);
+    bool gain_listed = false, match_listed = false;
+    for (const auto& s : l.report.rejected) {
+        if (s.find("persistency_hit_gain") != std::string::npos) gain_listed = true;
+        if (s.find("match_w_min") != std::string::npos) match_listed = true;
+    }
+    EXPECT_TRUE(gain_listed);
+    EXPECT_TRUE(match_listed);
+    const YAML::Node mt = l.node["localization"]["maintainer"];
+    EXPECT_NEAR(mt["persistency_hit_gain"].as<double>(), 8.0 / 255.0, 1e-12);   // 出厂值保留
+    EXPECT_NEAR(mt["match_w_min"].as<double>(), 128.0 / 255.0, 1e-12);
+}
+
+TEST(SiteConfigWeightUnits, SiteFileWithoutWeightKeysIsNotTouched) {
+    // 现场文件只调了别的键: 不能因为单位处理而多出键或多算"已应用"的数量
+    Fixture fx;
+    writeFile(fx.factory,
+        "localization:\n"
+        "  maintainer:\n"
+        "    weight_scale: unit\n"
+        "    match_w_min: 0.5019607843137255\n"
+        "    radius: 60.0\n");
+    writeFile(fx.dir + "/config.yaml",
+        "localization:\n"
+        "  maintainer:\n"
+        "    radius: 30.0\n");
+    const Loaded l = load(fx, fx.dir);
+    ASSERT_TRUE(l.ok);
+    EXPECT_TRUE(l.report.rejected.empty());
+    EXPECT_EQ(l.report.applied, 1);
+    EXPECT_TRUE(l.report.unknownKeys.empty());
+    const YAML::Node mt = l.node["localization"]["maintainer"];
+    EXPECT_DOUBLE_EQ(mt["radius"].as<double>(), 30.0);
+    EXPECT_EQ(mt["weight_scale"].as<std::string>(), "unit");
+}
+
+TEST(SiteConfigWeightUnits, SimulationKeepsExplicitOneMeaning) {
+    // 仿真配置里显式写的 1 表示 1/255 (便于观察), 不能被换算两次
+    const std::string sim = std::string(ROSIWIT_ROS1_CONFIG_DIR) + "/simulation.yaml";
+    const YAML::Node n = YAML::LoadFile(sim);
+    ASSERT_TRUE(n["localization"] && n["localization"]["maintainer"]);
+    const YAML::Node mt = n["localization"]["maintainer"];
+    ASSERT_TRUE(mt["weight_scale"]) << "simulation.yaml 必须标明单位";
+    EXPECT_EQ(mt["weight_scale"].as<std::string>(), "legacy255");
+    EXPECT_DOUBLE_EQ(mt["persistency_hit_gain"].as<double>(), 1.0);
+    EXPECT_DOUBLE_EQ(mt["persistency_anchor"].as<double>(), 1.0);
+
+    // 出厂默认标明的是新单位, W 键都在 0~1 之间
+    const std::string def = std::string(ROSIWIT_ROS1_CONFIG_DIR) + "/default.yaml";
+    const YAML::Node d = YAML::LoadFile(def);
+    ASSERT_TRUE(d["localization"] && d["localization"]["maintainer"]);
+    const YAML::Node dm = d["localization"]["maintainer"];
+    ASSERT_TRUE(dm["weight_scale"]) << "default.yaml 必须标明单位";
+    EXPECT_EQ(dm["weight_scale"].as<std::string>(), "unit");
+    for (const char* key : {"base_voxel_w", "persistency_anchor", "match_w_min", "persistency_hit_gain", "target_w_min"}) {
+        ASSERT_TRUE(dm[key]) << key;
+        const double v = dm[key].as<double>();
+        EXPECT_GE(v, 0.0) << key;
+        EXPECT_LE(v, 1.0) << key;
+    }
+    EXPECT_NEAR(dm["persistency_hit_gain"].as<double>(), 8.0 / 255.0, 1e-12);
+    EXPECT_NEAR(dm["match_w_min"].as<double>(), 128.0 / 255.0, 1e-12);
+    EXPECT_NEAR(dm["base_voxel_w"].as<double>(), 128.0 / 255.0, 1e-12);
+    EXPECT_NEAR(dm["persistency_anchor"].as<double>(), 128.0 / 255.0, 1e-12);
+    EXPECT_NEAR(dm["target_w_min"].as<double>(), 16.0 / 255.0, 1e-12);
+}
+
 int main(int argc, char** argv) {
     testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

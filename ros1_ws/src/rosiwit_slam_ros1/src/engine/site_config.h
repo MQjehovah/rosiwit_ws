@@ -35,6 +35,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include "sensor_height.h"   // 同目录 (src/engine/)
+#include "slam_core/map_weight_config.h"   // 核心里唯一的一份 W 单位换算
 
 namespace rosiwit_slam_ros1 {
 
@@ -181,6 +182,36 @@ inline void overlay(YAML::Node& def, const YAML::Node& ov, const std::string& pa
 
 }  // namespace site_config_detail
 
+namespace site_config_detail {
+
+/// 现场这一层的 localization.maintainer 里若有 W 键, 按它自己的 weight_scale (缺失 = 旧的 0~255 刻度)
+/// 换算成 0~1, 再叠到出厂默认上 (2026-12-26, 任务书 2.3)。旧设备上的现场文件没有 weight_scale,
+/// 里面的 8 是旧刻度; 不先换算, 新出厂默认 (0~1) 会把它当成 8.0。
+/// 校验不过的键从现场层移除 (出厂值保留), 与类型不相容的键一样记进 rejected。
+/// 只在真的带了 W 键时才动; 现场没有声明单位时不替它声明 (出厂默认的 unit 留着)。
+inline void normalizeSiteWeights(YAML::Node& ov, SiteConfigReport& r) {
+    const YAML::Node& view = ov;                         // 只读视图: 查缺失的键不会顺手创建
+    // 逐级确认再往下取: yaml-cpp 0.5 在"缺失键返回的无效节点"上再取下标会抛异常。
+    const YAML::Node loc = view["localization"];
+    if (!loc || !loc.IsMap()) return;
+    const YAML::Node mt = loc["maintainer"];
+    if (!mt || !mt.IsMap()) return;
+    namespace mwc = rosiwit_slam::map_weight_config;
+    const bool declared_scale = static_cast<bool>(mt[mwc::kScaleKey]);
+    bool has_weight_key = declared_scale;
+    for (const char* key : mwc::kWeightKeys) {
+        if (static_cast<bool>(mt[key])) { has_weight_key = true; break; }
+    }
+    if (!has_weight_key) return;
+    YAML::Node layer = ov["localization"]["maintainer"];  // 指向现场层的同一个节点
+    const auto res = mwc::normalizeLayer(layer);
+    for (const auto& rej : res.rejected)
+        r.rejected.push_back(std::string("localization.maintainer.") + rej + " (出厂值保留)");
+    if (!declared_scale) layer.remove(std::string(mwc::kScaleKey));
+}
+
+}  // namespace site_config_detail
+
 /// 读出厂默认 + 现场覆盖, 深合并到 merged。不抛异常。
 ///   pathOrDir 为空 / 找不到文件: state=None, merged=出厂默认, 返回 true
 ///   现场文件解析失败等:        state=Invalid, merged=出厂默认, 返回 true
@@ -198,7 +229,7 @@ inline bool loadEffectiveConfig(const std::string& factoryPath, const std::strin
     if (site.empty()) return true;
     report.path = site;
     try {
-        const YAML::Node ov = YAML::LoadFile(site);
+        YAML::Node ov = YAML::LoadFile(site);
         if (!ov || !ov.IsMap()) {
             report.state = SiteConfigReport::State::Invalid;
             report.error = "site config root must be an object, got " +
@@ -206,6 +237,8 @@ inline bool loadEffectiveConfig(const std::string& factoryPath, const std::strin
             merged = YAML::LoadFile(factoryPath);      // overlay 可能已经改了一半: 重新读
             return true;
         }
+        // W 的单位按层换算 (2026-12-26): 现场文件里的 maintainer.W 键先按现场自己的单位换成 0~1。
+        site_config_detail::normalizeSiteWeights(ov, report);
         site_config_detail::overlay(merged, ov, "", report);
         report.state = SiteConfigReport::State::Applied;
     } catch (const std::exception& e) {

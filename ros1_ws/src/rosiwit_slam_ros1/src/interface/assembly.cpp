@@ -90,13 +90,6 @@ Ros1SlamInterface::Ros1SlamInterface(ros::NodeHandle& nh, ros::NodeHandle& pnh,
         if (grid && grid["realtime_resolution"]) {
             realtime_grid_resolution_ = grid["realtime_resolution"].as<double>();
         }
-        // overlay 调试: 只显示 w >= anchor 的"已确认"变化结构 -> 阈值跟配置走,
-        // 避免 convert.cpp 的上色刻度和 maintainer 的判据不一致.
-        const YAML::Node mt = (yc["localization"] && yc["localization"]["maintainer"])
-                                  ? yc["localization"]["maintainer"] : YAML::Node();
-        if (mt && mt["persistency_anchor"]) {
-            overlay_anchor_ = mt["persistency_anchor"].as<double>();
-        }
         // /scan_f_map 高度带: 按 base_footprint 系过滤 (不是地图系常量地面), 可配置。
         // 2026-11-28 现场要求: 0.15 ~ 2.5 m, 坡道/俯仰时跟着车体走。
         // 2026-12-09: 配置位置 global.output.scan_f_map (配置随版本走; 旧顶层位置不再读)。
