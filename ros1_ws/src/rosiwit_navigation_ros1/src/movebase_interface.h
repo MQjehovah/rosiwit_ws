@@ -76,7 +76,7 @@ public:
   using Server = actionlib::ActionServer<xzrobot_ros_dependency::NaviCmdActionAction>;
   using GoalHandle = Server::GoalHandle;
   using GoalCallback = boost::function<void(const Goal &)>;
-  using CancelCallback = boost::function<void()>;
+  using CancelCallback = boost::function<void(const std::string &)>;
 
   Interface(ros::NodeHandle & nh, ros::NodeHandle & pnh);
   ~Interface();
@@ -85,7 +85,10 @@ public:
   void configure(const GoalCallback & on_goal, const CancelCallback & on_cancel);
 
   bool enabled() const { return enabled_; }
-  bool hasGoal() const { std::lock_guard<std::mutex> lk(mu_); return has_goal_; }
+  bool hasGoal(const std::string & id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return has_goal_ && id == current_id_;
+  }
 
   // ---- 输出 (未启用时全部是空操作) ----
   void publishCmdVel(const geometry_msgs::Twist & cmd);
@@ -104,9 +107,9 @@ public:
   void publishCoverageStatus(const std::string & json);
 
   // ---- action 生命周期 ----
-  void publishFeedback(const Feedback & feedback);
-  void succeed(const Outcome & outcome);   // 旧实现成功/失败都用 setSucceeded + 结果码
-  void preempted();                        // 对应旧实现 preemptCB 的 setPreempted()
+  void publishFeedback(const std::string & id, const Feedback & feedback);
+  void succeed(const std::string & id, const Outcome & outcome);
+  void preempted(const std::string & id);
 
 private:
   void goalCallback(GoalHandle handle);
@@ -125,6 +128,7 @@ private:
   std::string map_frame_ = "map";
 
   std::unique_ptr<Server> server_;
+  std::string current_id_;
   GoalHandle current_goal_;
   GoalCallback on_goal_;
   CancelCallback on_cancel_;

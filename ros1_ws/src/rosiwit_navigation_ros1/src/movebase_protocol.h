@@ -70,6 +70,7 @@ struct Goal
   std::string file_path;
   // cmd=1 且 tracking_path 有 >=2 点时, 用最后一点当目标 (见 decodeGoal 注释)
   bool single_point_use_last_pose = false;
+  std::string request_id;
 };
 
 struct Decoded

@@ -753,14 +753,45 @@ bool NmpcController::solve(
   vmag = std::min(vmag, stop_cap);
 
   std::vector<NmpcReference> refs(static_cast<size_t>(N + 1));
+  // Alternate the virtual progress subproblem with the physical iLQR
+  // subproblem. Predict from the shifted warm start, then solve each scalar
+  // bounded quadratic in travel distance. Never advance the measured cursor.
+  Vec5 prediction = (Vec5() << px, py, normAngle(theta), v0, w0, last_a_, last_alpha_).finished();
+  double station = s_cur_;
+  double previous_speed = std::fabs(v0);
   for (int k = 0; k <= N; ++k) {
     const double ds = std::max(vmag*dt, std::min(0.05, 0.5*amax*dt*dt));
-    const double s = s_cur_ + rate_*ds*static_cast<double>(k+1);
+    double s = s_cur_ + rate_*ds*static_cast<double>(k+1);
+    double local_rate = rate_;
+    if (cfg_.nmpc_continuous_progress) {
+      NmpcReference anchor;
+      refAt(station, &anchor);
+      Control u{};
+      if (warm_start_ && static_cast<int>(u_seq_.size()) == N)
+        u = u_seq_[std::min(k+1,N-1)];
+      Vec5 predicted;
+      dynamics(prediction, Vec2(u.a,u.alpha), dt, vmax, wmax, &predicted);
+      prediction = predicted;
+      const double direction = anchor.v < 0 ? -1. : 1.;
+      const double lag = direction*((prediction[0]-anchor.x)*std::cos(anchor.theta) +
+                                    (prediction[1]-anchor.y)*std::sin(anchor.theta));
+      // Squared lag, lost progress and speed change with weights 2:2:1.
+      const double free_speed = (2*lag/dt + 2*ds/dt + previous_speed)/5;
+      const double cap = std::min({vmax, anchor.v_limit, stop_cap, ds/dt,
+                                   previous_speed+amax*dt, (s_total_-station)/dt});
+      const double speed = std::max(0.,std::min(cap,
+        std::max(previous_speed-amax*dt,free_speed)));
+      station = std::min(s_total_,station+speed*dt);
+      s = station;
+      previous_speed = speed;
+      local_rate = speed*dt/ds;
+      if (!k) rate_ = local_rate;
+    }
     NmpcReference & ref = refs[static_cast<size_t>(k)];
     refAt(s, &ref);
     const double sign = ref.v < 0.0 ? -1.0 : 1.0;
     const double mag = std::min(std::fabs(ref.v), ref.v_limit);
-    ref.v = sign * rate_ * std::min(mag, stop_cap);
+    ref.v = sign * local_rate * std::min(mag, stop_cap);
   }
 
   // ---- warm start / feed-forward seed -----------------------------------
@@ -1001,8 +1032,9 @@ core::VelocityCommand NmpcController::computeVelocityCommand(
   const double delta = std::min(0.1, dt_*0.5);
   const double rates[] = {selected_rate_, std::min(1., selected_rate_+delta),
                           std::max(.5, selected_rate_-delta)};
-  for (int i=0; i<(cfg_.nmpc_contouring ? 3 : 1); ++i) {
-    const double rate = cfg_.nmpc_contouring ? rates[i] : 1.;
+  const bool discrete = cfg_.nmpc_contouring && !cfg_.nmpc_continuous_progress;
+  for (int i=0; i<(discrete ? 3 : 1); ++i) {
+    const double rate = discrete ? rates[i] : 1.;
     if (i && rate == rates[0]) continue;
     rate_ = rate;
     warm_start_ = seeded;
@@ -1016,7 +1048,7 @@ core::VelocityCommand NmpcController::computeVelocityCommand(
     if (score < best) {
       best = score;
       winner = u_seq_;
-      best_rate = rate;
+      best_rate = rate_;
       a0 = a;
       alpha0 = alpha;
     }

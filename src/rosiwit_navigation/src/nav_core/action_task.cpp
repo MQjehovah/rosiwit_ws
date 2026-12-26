@@ -170,7 +170,11 @@ double ActionTask::progress() const
 double ActionTask::rotationCommand(const Pose2D & pose) const
 {
   if (!rotating_) { return 0.0; }
-  const double error = angleError(rotation_target_, pose.theta);
+  double error = angleError(rotation_target_, pose.theta);
+  // At exactly half a turn either direction is shortest. Roundoff after
+  // wrapping must not flip an explicitly requested rotation.
+  if (command_.kind == ActionKind::ROTATE && std::fabs(std::fabs(error)-kPi) < 1e-8)
+    error = std::copysign(kPi,command_.rotate_angle);
   if (std::fabs(error) < config_.rotate_tolerance) { return 0.0; }
   const double limit = std::max(0.05, config_.rotate_speed);
   return std::max(-limit, std::min(limit, 1.5 * error));

@@ -28,7 +28,10 @@ max_accel_theta: 0.8
 #       代价 = 路径/航向(封顶) + 碰撞(1000/步) + 间隙梯度 + 速度/角速度跟踪 + 延误.
 mppi_horizon: 30          # 预测步数 (30 x 0.1s = 3s; 2s 时绕行轨迹在时域内完不成)
 mppi_samples: 300
-mppi_dt: 0.0              # 0 = 1/controller_frequency
+mppi_dt: 0.0              # 0 跟随异步采样频率，同步时跟随控制频率
+mppi_async_hz: 0.0         # 正值启用独立采样，0 保持同步
+mppi_command_ttl: 0.2      # s，从快照采集算起，最大 0.5
+mppi_increment_sampling: false
 mppi_lambda: 0.2          # 温度: 与代价量级匹配. 0.5 时障碍项上千, 权重塌到单样本
 mppi_sigma_v: 0.25        # 减速族尺度 (m/s): 一半样本贴剖面, 一半按半正态减速
 mppi_sigma_w: 0.12        # 角速度噪声 (rad/s): 全程偏置 + AR(1) 平滑噪声
@@ -228,7 +231,7 @@ safety_scale_dt: 0.1         # s
 nav_safety_stop_timeout: 4.0 # s; 持续被挡多久才进入后退恢复 (原 2.0 偏激进)
 
 # ---- 指令整形 / 死手 / 遥控仲裁 (nav2 velocity_smoother + twist_mux) ----
-velocity_timeout: 0.6          # 无指令超时后平滑回零 (0=关闭)
+velocity_timeout: 0.6          # 单调时钟超时立即停车，0 关闭
 deadband_velocity_v: 0.0
 deadband_velocity_w: 0.0
 teleop_topic: ""               # 例如 /cmd_vel_teleop; 空=关闭
@@ -272,20 +275,31 @@ coverage_max_speed: 0.4            # 覆盖默认值及上限 m/s
 coverage_tool_x: 0.0
 coverage_tool_y: 0.0
 coverage_overlap: 0.0
-coverage_turn_radius: 0.0          # 半圆半径上限，0 禁用
+coverage_turn_radius: 0.0          # 换行横向间距的一半上限，0 禁用弧形换行
 coverage_headland_width: 0.0
 coverage_skip_rows: false
+coverage_async_plan: false
+coverage_smooth_turns: false
+coverage_max_turn_curvature: 0.0   # 1/m，0 不额外约束
+coverage_optimize_order: false
+coverage_compensate_tool: false
+coverage_edge_side: 0              # 边界环，+1 左，-1 右，0 由路径控制器执行
 coverage_tool_weight: 0.0          # 仅 coverage_controller_name=nmpc
 coverage_contouring: false
+coverage_continuous_progress: false # NMPC 连续进度，优先于离散档位
 coverage_wheel_jerk_weight: 0.0    # 正值要求 drive_track
 coverage_nmpc_budget_ms: 0.0       # 0 不额外限制求解时间
 mppi_smooth_weight: 0.0            # 正值启用增量采样和加速度变化代价
 drive_track: 0.0                   # 标定后的有效轮距
 drive_wheel_limit: 0.0             # 单轮上限 m/s，0 禁用
+drive_wheel_dynamics: false        # 需标定轮距、轮速上限
+drive_wheel_accel: 0.6             # m/s²
+drive_wheel_jerk: 2.0              # m/s³，0 禁用 jerk 限制
 drive_left_m_per_tick: 0.0
 drive_right_m_per_tick: 0.0
 drive_gyro_scale: 0.0              # gyro_z 转 rad/s 的有符号系数
 drive_slip_yaw_limit: 0.0          # rad/s，0 禁用
+drive_slip_linear_limit: 0.0       # m/s，需独立 ground_velocity
 drive_brush_current_limit: 0.0     # CleanInfo.motor_current_brush 原始单位
 clean_feedback_required: false
 clean_feedback_timeout: 0.5        # s
@@ -294,8 +308,15 @@ clean_bar_down: -1000
 coverage_recovery_width: 0.0       # 0 禁用收水估算
 coverage_recovery_x: 0.0
 coverage_recovery_y: 0.0
+coverage_recovery_arm: 0.0         # m，铰点至水扒中心
+coverage_swing_feedback: false
 coverage_quality_feedback: false
 coverage_resweep_dirt: false
+coverage_confirm_candidates: false
+coverage_verify_clean: false
+coverage_retry_cells: 100
+coverage_retry_seconds: 60.0
+edge_supervision: false
 edge_cleaning_enabled: false
 edge_predictive: false
 edge_target_gap: 0.05              # 刷具外缘离墙距离
@@ -400,7 +421,7 @@ final_yaw_from_next_point: true
 # Do not replace the goal yaw with the bearing-to-goal angle.
 plan_goal_yaw_from_bearing: true
 
-final_rotate_timeout: 3.0  # 末端对齐超时: 窄处转不动时按位置到达收尾
+final_rotate_timeout: 3.0  # 末端对齐连续无进展超时，未对齐返回失败
 
 # ---- 沿清洁路径跟踪 (navi_cmd=3) ----
 # 折返处理: true=沿原线倒车 (推荐: 车长 0.906m, 原地转需 1.45m, 走廊只有 1.5m)

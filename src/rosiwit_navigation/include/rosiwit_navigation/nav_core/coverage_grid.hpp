@@ -42,6 +42,12 @@ struct CoverageConfig
   double recovery_width = 0.0;    // zero disables water tracking
   double recovery_x = 0.0, recovery_y = 0.0;
   bool skip_rows = false;         // compare adjacent and odd/even connections
+  bool smooth_turns = false, optimize_order = false, compensate_tool = false;
+  double max_turn_curvature = 0;
+  // Conservative axle-frame box containing the chassis footprint.
+  double front = 0, rear = 0, half_width = 0;
+  size_t retry_limit = 100;
+  double recovery_arm = 0;
   bool quality_feedback = false;
   bool resweep_dirt = false;
   double obstacle_dilation = 0.10;  // 动态障碍点膨胀半径
@@ -73,11 +79,13 @@ struct CoverageConfig
 struct ToolFeedback
 {
   bool valid = false, brushing = false, spraying = false, collecting = false;
+  double swing = 0;
 };
 
 struct CleaningStats
 {
   size_t pending = 0, collected = 0, wet_alerts = 0, dirt_alerts = 0, retries = 0;
+  size_t verified = 0, unresolved = 0;
 };
 
 struct CoverageStats
@@ -85,6 +93,7 @@ struct CoverageStats
   size_t total = 0;      // covered + uncovered + blocked
   size_t covered = 0;
   size_t uncovered = 0;
+  size_t retry_uncovered = 0;
   size_t blocked = 0;
   size_t obstacle = 0;
   size_t unknown = 0;
@@ -99,6 +108,8 @@ struct CoverageStats
     return static_cast<double>(covered) * resolution * resolution;
   }
 };
+
+enum class CleaningLeg { Transit, Edge, Sweep, Turn };
 
 class CoverageGrid
 {
@@ -119,6 +130,8 @@ public:
   void breakSweep() { has_last_pose_ = false; }
   // Independent observations are in map coordinates. Only dirt may reopen a cell, once.
   bool observeDefect(const Pose2D & point, bool water);
+  bool confirmClean(const Pose2D & point);
+  bool sweptClear(const Pose2D & a, const Pose2D & b) const;
   CleaningStats cleaningStats() const;
 
   void resetPose(const Pose2D & pose);
@@ -155,7 +168,8 @@ public:
   /// 对齐 fields2cover 的 SwathGenerator + Route / opennav_coverage 的
   /// "一次出完整 route, 再交给控制器" 架构.
   /// 返回 false = 没有剩余需要扫的行段.
-  bool buildRoute(const Pose2D & pose, std::vector<Pose2D> & route) const;
+  bool buildRoute(const Pose2D & pose, std::vector<Pose2D> & route,
+                  std::vector<CleaningLeg> * legs = nullptr) const;
   // 把 seed 所在的未覆盖连通块整体标成 BLOCKED (A* 规划失败时用).
   size_t markComponentBlocked(const Pose2D & seed);
 
@@ -177,7 +191,9 @@ public:
   size_t dynamicCount() const;
 
 private:
-  enum Quality : uint8_t { Pending = 1, Collected = 2, Wet = 4, Dirt = 8, Retried = 16 };
+  enum Quality : uint8_t { Pending = 1, Collected = 2, Wet = 4, Dirt = 8,
+                           Retried = 16, Verified = 32 };
+  size_t retries_ = 0;
   std::vector<uint8_t> quality_;
   ToolFeedback previous_tools_;
   void stampTools(const Pose2D & pose, const ToolFeedback & feedback);

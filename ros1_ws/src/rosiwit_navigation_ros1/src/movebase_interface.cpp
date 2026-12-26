@@ -145,66 +145,52 @@ void Interface::goalCallback(GoalHandle handle)
     }
     goal.file_path = msg->file_path;
   }
+  goal.request_id = handle.getGoalStatus().goal_id.id;
+  if (invalid || !std::isfinite(goal.backing_dist) || goal.request_id.empty() || !on_goal_) {
+    Server::Result error;
+    error.tracking_path_result = RESULT_POSE_ERROR;
+    handle.setRejected(error);
+    return;
+  }
+  handle.setAccepted();
   GoalHandle old_goal;
-  bool cancel_old = false;
+  std::string old_id;
   {
     std::lock_guard<std::mutex> lk(mu_);
-    if (has_goal_ && isGoalPending(current_goal_)) {
+    if (has_goal_) {
       old_goal = current_goal_;
-      cancel_old = true;
+      old_id = current_id_;
     }
     current_goal_ = handle;
-    current_goal_.setAccepted();
+    current_id_ = goal.request_id;
     has_goal_ = true;
   }
-  if (cancel_old) {
+  if (!old_id.empty()) {
     Server::Result canceled;
-    old_goal.setCanceled(canceled);
-    if (on_cancel_) { on_cancel_(); }
+    if (isGoalPending(old_goal)) old_goal.setCanceled(canceled);
+    if (on_cancel_) on_cancel_(old_id);
   }
-  if (invalid) {
-    ROS_ERROR("[movebase_iface] reject invalid/oversized goal: points=%zu max=%zu",
-              incoming_points, kMaxGoalPathPoints);
-    Outcome outcome;
-    outcome.tracking_path_result = RESULT_POSE_ERROR;
-    succeed(outcome);
-    return;
-  }
-  if (!on_goal_) {
-    Outcome outcome;
-    outcome.tracking_path_result = RESULT_PLAN_FAILED;
-    succeed(outcome);
-    return;
-  }
+  if (!hasGoal(goal.request_id)) return;
+  // A cancel may already have changed status while the accepted handle
+  // was being installed, before cancelCallback could see its token.
+  if (!isGoalActive(handle)) { cancelCallback(handle); return; }
   on_goal_(goal);
 }
 
 void Interface::cancelCallback(GoalHandle handle)
 {
   if (!enabled_) { return; }
-  bool matches = false;
-  {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (!has_goal_) return;
-    if (handle.isValid() && current_goal_.isValid()) {
-      matches = handle.getGoalStatus().goal_id.id ==
-                current_goal_.getGoalStatus().goal_id.id;
-    } else {
-      matches = !handle.isValid();
-    }
-  }
-  if (!matches) {
-    ROS_WARN("[movebase_iface] ignore stale cancel for old goal");
-    return;
-  }
-  if (on_cancel_) { on_cancel_(); }
+  if (!handle.isValid()) return;
+  const auto id = handle.getGoalStatus().goal_id.id;
   GoalHandle old_goal;
   {
     std::lock_guard<std::mutex> lk(mu_);
+    if (!has_goal_ || id != current_id_) return;
     old_goal = current_goal_;
     has_goal_ = false;
     current_goal_ = GoalHandle();
   }
+  if (on_cancel_) on_cancel_(id);
   Server::Result canceled;
   if (isGoalPending(old_goal)) { old_goal.setCanceled(canceled); }
 }
@@ -322,11 +308,13 @@ void Interface::publishCoverageStatus(const std::string & json)
   clean_part_status_pub_.publish(msg);
 }
 
-void Interface::publishFeedback(const Feedback & feedback)
+void Interface::publishFeedback(const std::string & id, const Feedback & feedback)
 {
-  std::lock_guard<std::mutex> lk(mu_);
-  if (!enabled_ || !has_goal_ || !isGoalActive(current_goal_)) {
-    return;
+  GoalHandle goal;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!enabled_ || !has_goal_ || id != current_id_) return;
+    goal = current_goal_;
   }
   Server::Feedback msg;
   msg.execution_percent = static_cast<float>(clampPercent(feedback.execution_percent));
@@ -338,10 +326,10 @@ void Interface::publishFeedback(const Feedback & feedback)
   // 现场消息包的清洁/闸机字段: 本包没有清洁业务, 回中性值.
   msg.clean_area = static_cast<float>(feedback.clean_area);
   msg.access_turnstile_id.clear();
-  current_goal_.publishFeedback(msg);
+  if (isGoalActive(goal)) goal.publishFeedback(msg);
 }
 
-void Interface::succeed(const Outcome & outcome)
+void Interface::succeed(const std::string & id, const Outcome & outcome)
 {
   if (!enabled_ || !server_) { return; }
   Server::Result msg;
@@ -354,7 +342,7 @@ void Interface::succeed(const Outcome & outcome)
   GoalHandle goal;
   {
     std::lock_guard<std::mutex> lk(mu_);
-    if (!has_goal_) {
+    if (!has_goal_ || id != current_id_) {
       ROS_WARN("[movebase_iface] no active goal, drop result %d",
                outcome.tracking_path_result);
       return;
@@ -365,17 +353,21 @@ void Interface::succeed(const Outcome & outcome)
   }
   if (isGoalActive(goal)) {
     goal.setSucceeded(msg);
+  } else if (isGoalPending(goal)) {
+    // The cancel callback can no longer take this handle after removal.
+    goal.setCanceled(msg);
   }
   ROS_INFO("[movebase_iface] result=%d percent=%.2f",
            outcome.tracking_path_result, outcome.execution_percent);
 }
 
-void Interface::preempted()
+void Interface::preempted(const std::string & id)
 {
   if (!enabled_ || !server_) { return; }
   GoalHandle goal;
   {
     std::lock_guard<std::mutex> lk(mu_);
+    if (!has_goal_ || id != current_id_) return;
     goal = current_goal_;
     has_goal_ = false;
     current_goal_ = GoalHandle();

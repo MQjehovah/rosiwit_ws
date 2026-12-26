@@ -1,5 +1,7 @@
 # 清洁导航复审、进阶功能与实机验证说明
 
+> 下文保留第一轮实现与对照实验记录。后续对任务隔离、双频控制、连续进度、换行、贴边和复检的实现、默认值与验收边界，见[分项开关与验证记录](navigation-cleaning-switches-and-verification.md)。第一轮的 U 弯数据不代表新增开关的实测效果。
+
 当前工作区以 GLM 导航分支 `c4099076` 相对 `71d010f0` 的九个提交为起点。原分支保持不变。本文用于交接 [三种模式设计](navigation-cleaning-offset-drive-design.md)、[进阶技术选型](navigation-cleaning-advanced-techniques.md) 和 [整改任务书](navigation-remediation-implementation.md) 的实现。范围为共享 C++ 核心、ROS1 任务接线与 ROS2 兼容构建。ROS2 没有增加 ROS1 专用清洁消息或任务入口。
 
 ## 1. 复审结果
