@@ -2,6 +2,8 @@
 //   covcache_bench <map.overlay.pcd> <scan.pcd> [threads=4]
 // 1) 数值: 命中的协方差 vs 现算, 最大差;  2) 配准: 同一帧扫描, 缓存版 vs 全量版的位姿差;
 // 3) 耗时: 冷/热 setInputTarget;           4) clearTargetCovarianceCache 之后确实全部未命中。
+// 输入只取几何 (x / y / z); intensity 在这里是反射率, 不是持久度 w (L1 起 w 是独立字段,
+// L0 才把 w 放在 intensity 里)。PCL 按字段名读取, 所以三代工作图 (点长 32 / 37 / 42) 都能读。
 #include <fast_gicp/gicp/fast_gicp.hpp>
 #include <pcl/io/pcd_io.h>
 #include <pcl/filters/voxel_grid.h>

@@ -1,151 +1,200 @@
 // src/tools/map_convert.cpp
 //
-// 工作图格式迁移工具 (2026-11-30)
-//   旧: map.overlay.pcd 用 intensity 存持久度 w (float 0..255)
-//   新: intensity = 反射率; w / flags 作为独立字段
+// 工作图格式迁移工具（2026-11-30 建立；2026-12-26 改为复用核心的读写，任务书 3.1）。
+//
+//   读：核心的 loadWorkingMap 认三代格式 ——
+//       L0  intensity 当 W（0～255）；L1  float w（0～255）+ flags；U2  w + v + flags + wm_version（0～1）。
+//   写：核心的 saveWorkingMap，只写 U2。
+// 以前这个工具自带一份点类型和字段注册，把任何输入都当成最旧的一代：喂给它 L1 或 U2 的文件，
+// 会把反射率写进 w、把标志清零。现在编解码只有核心里那一份。
 //
 // 用法:
-//   map_convert --old map.overlay.pcd --base map.pcd --out map.new.pcd
-//   (--base 可选: 用于按体素回填反射率; 未命中的点 intensity 置 0)
+//   map_convert --old <overlay.pcd> --out <new.pcd> [--base <map.pcd>] [--leaf 0.3]
+//   （--old 也可写成 --in。--base 可选，只对 L0 生效：按体素用底图回填反射率，未命中的点 intensity 置 0。）
 //
-// 回填口径: 把 map.pcd 按 leaf(默认 0.3m) 建体素索引 -> 反射率,
-//           overlay 每个点用自身体素 key 查一次; 命中即用底图的值。
+// 退出码: 0 成功；1 读不了或文件非法（不会写出任何文件）；2 用法错误；
+//         3 输入已经是 U2，不需要迁移（原样保留，不做无损转存）。
 
 #include <pcl/io/pcd_io.h>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
+#include <cstdlib>
 #include <iostream>
 #include <string>
 #include <unordered_map>
+#include <vector>
+
+#include "algorithms/map_store/working_map_io.h"
+#include "slam_core/map_evidence.h"
 
 namespace {
 
-// 新格式点: 标准字段 + w + flags
-struct EIGEN_ALIGN16 MapPointW {
-  PCL_ADD_POINT4D;
-  float intensity = 0.0f;
-  float normal_x = 0.0f;
-  float normal_y = 0.0f;
-  float normal_z = 0.0f;
-  float curvature = 0.0f;
-  float w = 0.0f;
-  std::uint8_t flags = 0;
-  EIGEN_MAKE_ALIGNED_OPERATOR_NEW
-};
+using rosiwit_slam::CloudType;
+using rosiwit_slam::PointType;
+using rosiwit_slam::VoxelMeta;
+using rosiwit_slam::WorkingMapFormat;
+using rosiwit_slam::WorkingMapLoadResult;
+using rosiwit_slam::WorkingMapStatus;
 
-}  // namespace
+constexpr int kExitIo = 1;
+constexpr int kExitUsage = 2;
+constexpr int kExitAlreadyU2 = 3;
 
-POINT_CLOUD_REGISTER_POINT_STRUCT(
-    MapPointW, (float, x, x)(float, y, y)(float, z, z)(float, intensity, intensity)
-                   (float, normal_x, normal_x)(float, normal_y, normal_y)
-                       (float, normal_z, normal_z)(float, curvature, curvature)
-                           (float, w, w)(std::uint8_t, flags, flags))
+const char* formatName(WorkingMapFormat f) {
+    switch (f) {
+        case WorkingMapFormat::IntensityWeight: return "L0 (intensity 当 W, 0~255)";
+        case WorkingMapFormat::FloatW: return "L1 (float w, 0~255)";
+        case WorkingMapFormat::U2: return "U2 (w + v + flags + wm_version, 0~1)";
+        default: return "认不出";
+    }
+}
 
-namespace {
+const char* statusName(WorkingMapStatus s) {
+    switch (s) {
+        case WorkingMapStatus::Ok: return "Ok";
+        case WorkingMapStatus::NotFound: return "文件不存在";
+        case WorkingMapStatus::Unreadable: return "读不了";
+        case WorkingMapStatus::Unsupported: return "格式认不出";
+        case WorkingMapStatus::Invalid: return "内容非法";
+        case WorkingMapStatus::Empty: return "没有有效的点";
+        default: return "?";
+    }
+}
 
 std::int64_t voxelKey(float x, float y, float z, double leaf) {
-  const double v = leaf > 0 ? leaf : 0.3;
-  const std::int64_t ix = static_cast<std::int64_t>(std::floor(x / v)) & 0x1FFFFF;
-  const std::int64_t iy = static_cast<std::int64_t>(std::floor(y / v)) & 0x1FFFFF;
-  const std::int64_t iz = static_cast<std::int64_t>(std::floor(z / v)) & 0x1FFFFF;
-  return (ix << 42) | (iy << 21) | iz;
+    const double v = leaf > 0 ? leaf : 0.3;
+    const std::int64_t ix = static_cast<std::int64_t>(std::floor(x / v)) & 0x1FFFFF;
+    const std::int64_t iy = static_cast<std::int64_t>(std::floor(y / v)) & 0x1FFFFF;
+    const std::int64_t iz = static_cast<std::int64_t>(std::floor(z / v)) & 0x1FFFFF;
+    return (ix << 42) | (iy << 21) | iz;
+}
+
+/// 底图的反射率索引（按体素；同体素多个点时第一个胜出，与此前一致）。读不了返回空表。
+std::unordered_map<std::int64_t, float> loadBaseReflectance(const std::string& base_path, double leaf,
+                                                            std::size_t& base_pts) {
+    std::unordered_map<std::int64_t, float> index;
+    base_pts = 0;
+    pcl::PointCloud<pcl::PointXYZINormal> base;
+    if (pcl::io::loadPCDFile(base_path, base) != 0 || base.empty()) {
+        std::cerr << "[map_convert] base unreadable, reflectance left 0\n";
+        return index;
+    }
+    base_pts = base.size();
+    index.reserve(base.size() * 2);
+    for (const auto& p : base.points) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+        index.emplace(voxelKey(p.x, p.y, p.z, leaf), p.intensity);
+    }
+    return index;
 }
 
 int usage() {
-  std::cerr << "usage: map_convert --old <overlay.pcd> --out <new.pcd> "
-               "[--base <map.pcd>] [--leaf 0.3]\n";
-  return 2;
+    std::cerr << "usage: map_convert --old <overlay.pcd> --out <new.pcd> "
+                 "[--base <map.pcd>] [--leaf 0.3]\n"
+                 "  读三代工作图 (L0 / L1 / U2), 写出 U2。已经是 U2 的输入不迁移 (退出码 3)。\n"
+                 "  --base 只对 L0 生效: 按体素回填反射率, 未命中置 0。\n";
+    return kExitUsage;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string old_path, base_path, out_path;
-  double leaf = 0.3;
-  for (int i = 1; i < argc; ++i) {
-    const std::string a = argv[i];
-    auto next = [&](std::string& dst) {
-      if (i + 1 >= argc) return false;
-      dst = argv[++i];
-      return true;
-    };
-    if (a == "--old") { if (!next(old_path)) return usage(); }
-    else if (a == "--base") { if (!next(base_path)) return usage(); }
-    else if (a == "--out") { if (!next(out_path)) return usage(); }
-    else if (a == "--leaf") {
-      std::string v; if (!next(v)) return usage();
-      leaf = std::atof(v.c_str());
-    } else return usage();
-  }
-  if (old_path.empty() || out_path.empty()) return usage();
-
-  pcl::PointCloud<pcl::PointXYZINormal> old_cloud;
-  if (pcl::io::loadPCDFile(old_path, old_cloud) != 0 || old_cloud.empty()) {
-    std::cerr << "[map_convert] cannot read " << old_path << "\n";
-    return 1;
-  }
-  std::cout << "[map_convert] old: " << old_cloud.size() << " pts ("
-            << old_path << ")\n";
-
-  // 底图反射率索引 (按体素)
-  std::unordered_map<std::int64_t, float> base_intensity;
-  if (!base_path.empty()) {
-    pcl::PointCloud<pcl::PointXYZINormal> base;
-    if (pcl::io::loadPCDFile(base_path, base) == 0 && !base.empty()) {
-      base_intensity.reserve(base.size() * 2);
-      for (const auto& p : base.points) {
-        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
-        base_intensity.emplace(voxelKey(p.x, p.y, p.z, leaf), p.intensity);
-      }
-      std::cout << "[map_convert] base: " << base.size() << " pts, "
-                << base_intensity.size() << " voxels (" << base_path << ")\n";
-    } else {
-      std::cerr << "[map_convert] base unreadable, reflectance left 0\n";
+    std::string in_path, base_path, out_path;
+    double leaf = 0.3;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto next = [&](std::string& dst) {
+            if (i + 1 >= argc) return false;
+            dst = argv[++i];
+            return true;
+        };
+        if (a == "--old" || a == "--in") {
+            if (!next(in_path)) return usage();
+        } else if (a == "--base") {
+            if (!next(base_path)) return usage();
+        } else if (a == "--out") {
+            if (!next(out_path)) return usage();
+        } else if (a == "--leaf") {
+            std::string v;
+            if (!next(v)) return usage();
+            leaf = std::atof(v.c_str());
+        } else {
+            return usage();
+        }
     }
-  }
+    if (in_path.empty() || out_path.empty()) return usage();
 
-  pcl::PointCloud<MapPointW> out;
-  out.reserve(old_cloud.size());
-  std::size_t hit = 0, finite = 0;
-  double w_sum = 0.0, w_min = 1e9, w_max = -1e9;
-  for (const auto& p : old_cloud.points) {
-    MapPointW q;
-    q.x = p.x; q.y = p.y; q.z = p.z;
-    q.normal_x = p.normal_x; q.normal_y = p.normal_y; q.normal_z = p.normal_z;
-    q.curvature = p.curvature;
-    // 旧格式: intensity 就是持久度 w
-    q.w = p.intensity;
-    q.flags = 0;
-    if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z)) {
-      ++finite;
-      auto it = base_intensity.find(voxelKey(p.x, p.y, p.z, leaf));
-      if (it != base_intensity.end()) { q.intensity = it->second; ++hit; }
-      else { q.intensity = 0.0f; }
-    } else {
-      q.intensity = 0.0f;
+    // ---- 读：交给核心，三代格式它认 ----
+    CloudType points;
+    std::vector<VoxelMeta> meta;
+    WorkingMapLoadResult info;
+    if (!rosiwit_slam::loadWorkingMap(in_path, points, meta, &info)) {
+        std::cerr << "[map_convert] cannot read " << in_path << ": " << info.detail
+                  << " (" << statusName(info.status) << ")\n";
+        return kExitIo;   // 认不出的文件不动：不写出任何东西
     }
-    if (q.w > 0.0f) { w_sum += q.w; if (q.w < w_min) w_min = q.w; if (q.w > w_max) w_max = q.w; }
-    out.push_back(q);
-  }
-  out.width = static_cast<std::uint32_t>(out.size());
-  out.height = 1;
-  out.is_dense = false;
+    const std::size_t culled = info.points - info.kept;
+    std::cout << "[map_convert] input: " << in_path << "\n"
+              << "  format: " << formatName(info.format) << "\n"
+              << "  points: " << info.points << " read, " << info.kept << " kept"
+              << (culled ? " (" + std::to_string(culled) + " dead / non-finite records culled)" : "")
+              << ", finite=" << info.finite << ", bad_v=" << info.bad_v << "\n";
+    if (info.format == WorkingMapFormat::U2) {
+        std::cerr << "[map_convert] input is already U2: nothing to migrate, output not written\n";
+        return kExitAlreadyU2;
+    }
 
-  if (pcl::io::savePCDFileBinary(out_path, out) != 0) {
-    std::cerr << "[map_convert] cannot write " << out_path << "\n";
-    return 1;
-  }
+    // ---- 反射率回填：只对 L0（L1 起文件自带反射率）----
+    if (!base_path.empty()) {
+        if (info.format == WorkingMapFormat::IntensityWeight) {
+            std::size_t base_pts = 0;
+            const auto index = loadBaseReflectance(base_path, leaf, base_pts);
+            std::size_t hit = 0, finite = 0;
+            for (auto& p : points.points) {
+                if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+                ++finite;
+                const auto it = index.find(voxelKey(p.x, p.y, p.z, leaf));
+                if (it != index.end()) {
+                    p.intensity = it->second;
+                    ++hit;
+                } else {
+                    p.intensity = 0.0f;
+                }
+            }
+            std::cout << "[map_convert] base: " << base_pts << " pts, " << index.size() << " voxels ("
+                      << base_path << ")\n"
+                      << "[map_convert] reflectance backfill: " << hit << "/" << finite << " ("
+                      << (finite ? 100.0 * hit / finite : 0.0) << "%)\n";
+        } else {
+            std::cout << "[map_convert] --base ignored: input keeps its own reflectance\n";
+        }
+    }
 
-  std::cout << "[map_convert] wrote " << out.size() << " pts -> " << out_path << "\n"
-            << "[map_convert] reflectance backfill: " << hit << "/" << finite
-            << " (" << (finite ? 100.0 * hit / finite : 0.0) << "%)\n"
-            << "[map_convert] w>0: mean="
-            << (w_max >= 0 ? w_sum / std::max<std::size_t>(1, out.size()) : 0.0)
-            << " min=" << (w_max >= 0 ? w_min : 0.0)
-            << " max=" << (w_max >= 0 ? w_max : 0.0) << "\n";
-  return 0;
+    // ---- 统计（格数 0~255；内存里的 w 是 0~1）----
+    double sum_ticks = 0.0;
+    int min_ticks = 255, max_ticks = 0, alive = 0;
+    for (const auto& m : meta) {
+        if (!(m.w > 0.0f)) continue;
+        const int t = rosiwit_slam::map_evidence::wToTicks(m.w);
+        sum_ticks += t;
+        min_ticks = std::min(min_ticks, t);
+        max_ticks = std::max(max_ticks, t);
+        ++alive;
+    }
+    std::cout << "[map_convert] w (ticks of 255): alive=" << alive
+              << " mean=" << (alive ? sum_ticks / alive : 0.0) << " min=" << (alive ? min_ticks : 0)
+              << " max=" << (alive ? max_ticks : 0) << "\n";
+
+    // ---- 写：只写 U2 ----
+    std::string err;
+    if (!rosiwit_slam::saveWorkingMap(out_path, points, meta, &err)) {
+        std::cerr << "[map_convert] cannot write " << out_path << ": " << err << "\n";
+        return kExitIo;
+    }
+    std::cout << "[map_convert] wrote " << points.size() << " pts -> " << out_path << " (U2)\n";
+    return 0;
 }
