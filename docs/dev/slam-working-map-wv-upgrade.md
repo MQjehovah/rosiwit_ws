@@ -1,6 +1,6 @@
-# 定位工作图 W/V 升级说明（P1：单位与文件格式）
+# 定位工作图 W/V 升级说明（P1：单位与文件格式；P2：证据链）
 
-状态：P1 已实现，待实车回放验证。基线 `c7943705`，本批提交 `54286b01`～`c6e0f32e`。
+状态：P1、P2 已实现，待实车回放验证。P1 基线 `c7943705`，提交 `54286b01`～`c6e0f32e`；P2 见文件后半部分。
 设计决议：[2026-12-26-slam-working-map-wv-design.md](../superpowers/specs/2026-12-26-slam-working-map-wv-design.md)。
 基线记录：[slam-working-map-wv-baseline.md](slam-working-map-wv-baseline.md)。
 
@@ -166,3 +166,112 @@ map_convert --old <overlay.pcd> --out <new.pcd> [--base <map.pcd>] [--leaf 0.3]
 | 解耦检查 | 把 W 赋给 intensity 的只剩 4 处调试导出，每处都乘调试刻度常量；核心里没有旧刻度的整数运算，维护器不再有自己的证据公式副本；新逻辑在新文件里（证据内核 100 行、单位换算 150 行），流水线增加 63 行、维护器增加 20 行，都是接线 |
 
 没有执行：实车数据回放、设备上的性能测量、ROS2 的建图与定位冒烟。
+
+---
+
+# P2：证据链（2026-12-27）
+
+状态：已实现，核心、ROS1、ROS2 的编译与测试结果见 P2.10，待实车回放验证。基线 `8766ae24`（P1 的最后一个提交）；前半（离线模块）提交 `7ccccc9a`、`1bace82b`～`fe5a5b93`，后半（接线）`5c62dd96`～`0704a06e`。
+设计决议与任务书同 P1。
+
+## P2.1 一句话
+
+同一扫描只记一次；被货物挡住的墙不扣分；连续可见三个视角的新结构才进工作图；一个视角内的证据先汇总再结算，结果不随帧率和到达顺序变。
+
+## P2.2 行为变化（需要现场知晓；一直生效，没有开关）
+
+1. **每一帧扫描有唯一身份。** 流水线在采集时分配（地图代号、会话号、传感器、扫描序号）和计票单位；实时写入与子图结算带的是同一个身份，维护器只保留一个入口，同一扫描提交两次时第二次是重复。
+2. **视角号在采集时生成。** 每移动 2 m 或旋转 30° 进入新视角（阈值不变）；重锚修正和回滚不算运动，历史帧出队也不推进视角。
+3. **证据按精确距离判定。** 命中来自扫描端点，穿透来自写图用的射线（光束表，见 P2.4），不再按 0.10 m 步进采样。贴着旧点 4 cm 过去的光束现在每次都能扣到（以前只有采样点恰好落近时才扣；离线对比：沿束 3.05 m 处一格不扣）。
+4. **只有端点所在的那一层表面得命中。** 端点后面 0.3 m 内的另一层表面不再被加分（以前两层互相加票）。
+5. **回波后面的点是被遮挡，不扣分。** 3 m 的货挡住 8 m 的墙时墙的 W 不变；货搬走后同一束光给旧货位置穿透、给墙命中。
+6. **一个视角内的证据先汇总，视角关闭时才结算穿透。** 这个视角对该表面有过可信命中就不扣，哪怕命中量化为 0 格。所以同一视角内先穿透后命中、先命中后穿透结果相同。直接结果：穿透比以前晚一个视角生效（鬼影要多走 2 m 才删掉）；机器人停下 60 s 后最后一个视角的穿透才生效。命中仍然即时生效。
+7. **新结构要连续 3 个独立视角才入账**（`persist_hits`，出厂 3），第 3 个视角只给一次首票。同一视角里被挡又露出不加票。原地来回旋转对同一个面至多再确认一次。
+8. **采集时没过写图门的帧，它的关键帧日后结算时不再入账。** 以前会入账，这是桥接段绕过逐帧准入的来源。结算只补交被队列丢弃过的、采集时受信的观测。
+9. **有观测被队列丢弃的视角不扣分**（缺帧的单位不接受孤立的负票），命中照常。
+10. **判死的点不再挡住原位重建。** 以前判死的旧点还留在候选去重索引里。同一体素里再现的点是新的表面，W 从首票开始。
+11. **端点离活着的旧面 0.30～0.50 m 的新点记为替换候选**，旧面还在就不入账，也不覆盖旧面。
+12. **重锚观察窗内（最多 15 s）不写工作图、不结算。** 修正后的位姿确认后恢复；这段时间的地图证据不要了。
+13. **`match_w_min = 0` 只关闭新点的附加门。** 新提交的点仍要达到底图的基础门（64/255）才进匹配目标，与重启后的载图门一致。旧行为（入账即进匹配目标）要用开关 `legacy_match_w_min_zero_immediate`，默认关。
+
+## P2.3 配置
+
+只有一个新键，写在 `localization.maintainer` 下：
+
+| 键 | 代码默认 | `default.yaml` | 含义 |
+| --- | --- | --- | --- |
+| `legacy_match_w_min_zero_immediate` | `false` | `false`（显式写出） | 打开后 `match_w_min = 0` 恢复旧行为：入账即进匹配目标。只影响 `match_w_min = 0` 的配置 |
+
+其余键和数值不变。ROS2 的 `default.yaml` 没有这些键，不需要改。
+
+## P2.4 写图用的光束表（接口层的新增开销）
+
+写图用的射线现在来自接口层：在抽稀和过滤**之前**，从整帧点云里取每束光的最近回波，做成一张紧凑的表随 `LidarFrame` 传给核心。只给写图用，定位跟踪照旧用抽稀后的点云（输入一个点都不变）。
+
+- **需要消息里有 `ring`（线号）字段。** 没有线号时无法证明回波是首回波，写图只支持命中，不出自由证据——**已消失的结构不会被清除**。设备的点云消息带 `ring`，不受影响。
+- **需要逐点时间。** 没有时按方位角和扫描周期推导（与跟踪点云同一套）；连推导也做不了的束不出自由证据。
+- **最近回波被自车盒或量程过滤删掉的束整束作废**，不让后面的远点顶替成首回波。
+- 光心与扫描端点走同一条去畸变路径（同一个按时间插值的模型）。端点落在高度带外的束（地面、天花板）整束作废。
+- 开销（x86、WSL 上测的，不代表设备）：整帧 57,600 点（32 线 × 1800 方位）建表约 41～52 ms。
+
+## P2.5 文件与工具
+
+工作图文件格式不变（仍是 P1 的 U2），`map_convert` 与 `tools/wmap_diff.py` 不用改。回退 P2 不需要动任何文件。
+
+## P2.6 日志
+
+- `[maint] ... replace=N`：`[maint]` 那行多一项替换候选的个数。
+- `[session_map] settle(...) N kfs -> w ledger`：结算带的是关键帧采集时的身份，重复的不会再记。
+- 观察窗内丢弃的受信观测数、推迟的结算次数在诊断计数里（`m_window_dropped`、`m_settle_deferred`），还没接进每秒的状态输出。
+
+## P2.7 回退步骤
+
+| 要退回到 | 做法 |
+| --- | --- |
+| P2 之前的行为 | 还原 P2 的提交。工作图格式与 P1 相同，不需要动文件，也不需要改配置（新键删不删都可以） |
+
+## P2.8 已知的未覆盖路径与未执行的验证
+
+- 实车数据回放（旧版本、P1、P2 的同输入对比）：没有做。
+- 设备上的耗时与内存峰值：没有做。新增的开销在接口层（建光束表）和维护器（每束光的精确判定）。
+- 光束表在 ROS2 上只做到能编译、能测提取逻辑，没有上机。
+- 没有光束表的输入（直接调用旧入口 `onLocalized`、`mergeChunk` 的调用方）只支持命中，不出自由证据；这两个旧入口会用扫描端点合成射线，所以行为与以前一致。
+- 回滚观察窗内受信的观测直接丢弃，不留待确认。
+- ROS1 接口层的光束表只在合成点云上测了字段提取，没有接整条链路。
+
+## P2.9 任务书 T08～T11 的状态与 W01～W07 的落点
+
+以上都是单元与集成级的合成数据验证，未经实车验证。
+
+| 编号 | 状态 | 落点与说明 |
+| --- | --- | --- |
+| T08 重复与乱序 | 部分通过 | 重复结算、采集时不可信、旧地图代号、回滚观察窗、队列丢弃回执与补交、缺帧单位不扣分都有用例；静止重启在 P3（重启不创建有效比较）；流水线层面的乱序回放没有用例 |
+| T09 货挡墙 | 已通过 | `OverlayWEvidence.OccludedWallIsNotEroded`、`RaySurface.PointBehindTheReturnIsOccludedNotFree`、`EveryVanishedLayerBeforeTheReturnGetsFree` |
+| T10 移位与复现 | 部分通过 | 替换候选、原位复现、前移只遮挡后移才穿透、距离不随格界变化有用例；邻格擦边、玻璃、近点被滤掉没有单独用例；V 的部分在 P3 |
+| T11 三视角与顺序 | 已通过 | 连续 3 个合格视角入账、原地闪烁不加票、同一单位内两种顺序同结果、5/10/15 Hz 视角边界相同（视角跟踪层）；没有在整条流水线上按不同帧率回放 |
+
+| 问题 | 落点 |
+| --- | --- |
+| W01 连续可见只有 1 票、闪烁凑票 | 候选按独立视角计数；`NewSurfaceNeedsThreeQualifyingViews`、`InPlaceFlickerDoesNotAccumulateVotes` |
+| W02 采样漏票 | 光束到代表点的精确距离；`RaySurface.LateralDistanceGivesSixFourTwoOneZeroTicks`、`ExactDistanceDoesNotDependOnSamplingOrVoxelEdges` |
+| W03 判死点挡住重建 | 候选查询只看账本里活着的表面；`DeadPointDoesNotBlockRebirth` |
+| W04 邻层互相加票 | 只有端点层得命中；`RaySurface.HitGoesOnlyToTheNearestDepthLayer` |
+| W05 重复记账、历史位姿推进视角、结算绕过准入 | 观测身份、唯一入口、采集时的单位；`SettledKeyframesAreCountedOnce`、`UnitComesFromCaptureNotFromJobPose`、`UntrustedObservationIsNotWritten`、`SettlementCarriesTheCaptureTimeIdentity` |
+| W06 射线不可靠 | 光束表；`HitOnlyWhenNoBeams`、`FilteredBeamContributesNothing`、`BeamsFollowTheSameDeskewAsTheScan`、ROS1/ROS2 的 `BeamExtract` |
+| W07 结果取决于到达顺序 | 按单位聚合后结算；`FreeAndHitOrderInsideAViewDoesNotMatter`、`OrderInsideAUnitDoesNotMatter` |
+
+## P2.10 验证记录（2026-12-27）
+
+环境同 P1：核心在 WSL `Ubuntu-22.04` 独立构建；ROS1 在 `Ubuntu-18.04`（melodic），构建树在 WSL 文件系统内；ROS2 在 `Ubuntu-22.04`（humble）。
+
+| 范围 | 结果 |
+| --- | --- |
+| 核心：证据链相关目标 | 全部通过。`test_overlay_map_maintainer` 60、`test_slam_pipeline` 26、`test_map_update_worker` 16、`test_session_map` 28、`test_lidar_beams` 10、`test_ray_surface` 13、`test_view_voting` 11、`test_unit_settlement` 10、`test_observation_ledger` 10；`test_working_map_io` 20、`test_map_model` 8、`test_w_channel` 7、`test_map_files` 7、`test_localization_debug_state` 5、`test_map_policy`、`test_map_store` 与 P1 相同 |
+| 核心：全量套件 | 74 个目标（P1 的 69 个加 5 个新模块测试），59 个通过；未通过的 10 个与 P0 基线逐个相同（3 个既有失败，7 个缺 Sophus 头文件编不过）。全量跑在流水线提交 `7bcfd136` 上；之后的 `0ee335f5`（配置取值解析）只影响读 `persistency_unit` 的路径，受影响的 `test_slam_pipeline` 重跑通过 |
+| ROS1 melodic | 库编译通过。证据链相关 19 组全部通过：`test_overlay_map_maintainer` 60、`test_site_config` 57、`test_slam_pipeline` 26、`test_working_map_io` 20、`test_map_evidence` 19、`test_map_update_worker` 16、`test_ray_surface` 13、`test_view_voting` 11、`test_lidar_beams` 10、`test_unit_settlement` 10、`test_observation_ledger` 10、`test_session_map` 28、`test_map_model` 8、`test_w_channel` 7、`test_map_policy` 6、`test_fitness_base_background` 4、`test_map_switch_rules` 4、`test_beam_extract` 4、`test_working_map_save` 1（真实帧驱动整条流水线，连续三次落盘） |
+| ROS2 humble | `rosiwit_slam_ros2` 编译通过；`test_frame_utils` 3/3、`test_extrinsic_override` 32/32、`test_beam_extract` 3/3。未上机 |
+| 解耦检查 | 通过：把 W 赋给 intensity 的仍只有 4 处调试导出；没有旧刻度的整数运算。相对 P0 基线，`localization_pipeline.cpp` 增加 241 行、`overlay_map_maintainer.cpp` 增加 169 行，其余新逻辑都在新文件里 |
+
+**关于 `test_working_map_save`。** 这是唯一一个用真实帧驱动整条流水线的用例（ROS1 没有手动触发工作图保存的入口）。它的配置写的是 `persistency_unit: 0`，以前被解析器静默忽略、实际按视角计票，靠旧的“隔帧出现也算一票”的规则通过。现在数字取值被正确识别（按帧计票），柱子在第 3 次出现时提交；写错的取值会在启动时报出来。
+
+没有执行：实车数据回放、设备上的性能测量、ROS2 的建图与定位冒烟、光束表在真实点云上的端到端验证。
