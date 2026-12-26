@@ -116,6 +116,16 @@ if(BUILD_TESTING)
         target_compile_definitions(test_extrinsic_override PRIVATE
             ROSIWIT_SLAM_ROS2_CONFIG_DIR="${CMAKE_CURRENT_SOURCE_DIR}/config")
     endif()
+
+    # 2026-12-27: 写图用的光束表 —— 接口层在抽稀之前从 PointCloud2 取坐标、线号、时间 (RosUtils::buildBeams)。
+    # RosUtils 直接编进节点, 没有独立的库, 所以测试把它一起编进来。
+    ament_add_gtest(test_beam_extract test/test_beam_extract.cpp src/ros_interface/ros_utils.cpp)
+    if(TARGET test_beam_extract)
+        target_include_directories(test_beam_extract PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_link_libraries(test_beam_extract rosiwit_slam)
+        ament_target_dependencies(test_beam_extract sensor_msgs pcl_conversions)
+    endif()
 endif()
 
 # ==================== 导出 ====================

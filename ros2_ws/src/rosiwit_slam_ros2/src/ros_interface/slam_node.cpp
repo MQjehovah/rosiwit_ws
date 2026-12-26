@@ -703,6 +703,12 @@ void SlamNode::imuCB(const sensor_msgs::msg::Imu::SharedPtr msg) {
     m_algo->onImu(s);
 }
 
+bool SlamNode::inSelfBox(const Eigen::Vector3d& q) const {
+    return q.x() >= m_cfg.self_x_min && q.x() <= m_cfg.self_x_max &&
+           q.y() >= m_cfg.self_y_min && q.y() <= m_cfg.self_y_max &&
+           q.z() >= m_cfg.self_z_min && q.z() <= m_cfg.self_z_max;
+}
+
 void SlamNode::applySelfFilter(rosiwit_slam::CloudType& cloud) {
     if (!m_cfg.self_filter_enabled || cloud.empty()) return;
     RigidTransform base_lidar;
@@ -723,10 +729,7 @@ void SlamNode::applySelfFilter(rosiwit_slam::CloudType& cloud) {
     for (const auto& p : cloud.points) {
         const Eigen::Vector3d q =
             base_lidar.R * Eigen::Vector3d(p.x, p.y, p.z) + base_lidar.t;
-        const bool in_body = q.x() >= m_cfg.self_x_min && q.x() <= m_cfg.self_x_max &&
-                             q.y() >= m_cfg.self_y_min && q.y() <= m_cfg.self_y_max &&
-                             q.z() >= m_cfg.self_z_min && q.z() <= m_cfg.self_z_max;
-        if (in_body) { ++removed; continue; }
+        if (inSelfBox(q)) { ++removed; continue; }
         out.push_back(p);
     }
     cloud.swap(out);
@@ -744,6 +747,26 @@ void SlamNode::lidarCB(const sensor_msgs::msg::PointCloud2::SharedPtr msg) {
     const int filter_num = m_cfg.disable_prefilter ? 1 : m_cfg.lidar_filter_num;
     const double min_range = m_cfg.disable_prefilter ? 0.0 : m_cfg.lidar_min_range;
     const double max_range = m_cfg.disable_prefilter ? 1e6 : m_cfg.lidar_max_range;
+    // 写图用的光束表 (2026-12-27): 在抽稀和过滤之前从整帧取, 只给写图用; 跟踪照旧用抽稀后的 f.cloud。
+    // 自车盒的判据与 applySelfFilter 相同。
+    if (m_cfg.self_filter_enabled) {
+        RigidTransform base_lidar;
+        {
+            std::lock_guard<std::mutex> lk(m_mount_mu);
+            base_lidar = m_base_lidar;
+        }
+        if (base_lidar.valid) {
+            f.beams = std::make_shared<const rosiwit_slam::BeamTable>(RosUtils::buildBeams(
+                *msg, min_range, max_range, m_cfg.scan_period_ms,
+                [this, base_lidar](const rosiwit_slam::RawPoint& p) {
+                    return inSelfBox(base_lidar.R * Eigen::Vector3d(p.x, p.y, p.z) + base_lidar.t);
+                }));
+        }
+    }
+    if (!f.beams) {
+        f.beams = std::make_shared<const rosiwit_slam::BeamTable>(
+            RosUtils::buildBeams(*msg, min_range, max_range, m_cfg.scan_period_ms));
+    }
     f.cloud = RosUtils::ros2PCL(msg, filter_num, min_range, max_range, m_cfg.scan_period_ms);
     applySelfFilter(*f.cloud);
     if (f.cloud->empty()) return;

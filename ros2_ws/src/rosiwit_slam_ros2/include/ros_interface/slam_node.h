@@ -123,6 +123,8 @@ private:
     void imageCB(const sensor_msgs::msg::Image::SharedPtr msg);
     void compressedImageCB(const sensor_msgs::msg::CompressedImage::SharedPtr msg);
     void applySelfFilter(rosiwit_slam::CloudType& cloud);
+    /// 这个 base_link 坐标在不在本机机身盒里 (自车过滤与写图用的光束表共用同一判据)。
+    bool inSelfBox(const Eigen::Vector3d& q) const;
     void voCB(const nav_msgs::msg::Odometry::SharedPtr msg);   // 视觉里程计 (可选)
     void odomCB(const nav_msgs::msg::Odometry::SharedPtr msg); // 轮式里程计 (可选)
     void absoluteCB(const geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr msg);  // 绝对约束 (可选)
