@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "slam_core/slam_types.h"
+#include "slam_core/map_evidence.h"
 
 namespace rosiwit_slam {
 
@@ -36,19 +37,16 @@ struct VoxelMeta {
     static constexpr uint8_t kDrop    = 0x80;   // 落盘压缩标记: 该点不写进工作图 (临时态)
 };
 
-/// 历史口径 (2026-11-25): w 低于此值视为已侵蚀 / 旧版未确认, 载图后不进匹配目标。
-constexpr float kMapMatchFloorW = 64.0f;
-
 /// 这个点载图后能不能进匹配目标 (provider 兜底关键帧与 map store 共用这一个判据;
 /// 与运行期"w 首次 >= match_w_min 才经 commit sink 交给 provider"是同一个门):
-///   - w < kMapMatchFloorW: 侵蚀掉或旧版未确认的点, 不进 (底图点也一样);
+///   - w < map_evidence::kBaseMatchFloor (旧 64/255): 侵蚀掉或旧版未确认的点, 不进 (底图点也一样);
 ///   - 提交点 (kNovel) 且 w < commit_min_w: 上次会话提交后没确认完, 不进 —— 等它在
 ///     账本里涨到 commit_min_w 再升格;
 ///   - 底图点 (没有 kNovel) 不受 commit_min_w 约束: 它们本来就是已确认的持久结构,
-///     偶尔挨一两张自由票 (w=127) 不该因为重启就掉出目标。
-/// commit_min_w <= 0: 提交点也只按历史口径。
+///     偶尔挨一两张自由票 (w 少 1 格) 不该因为重启就掉出目标。
+/// 两个量都是 0～1 刻度。commit_min_w <= 0: 提交点也只按历史口径。
 inline bool mapPointMatchable(const VoxelMeta& m, float commit_min_w) {
-    if (!(m.w >= kMapMatchFloorW)) return false;
+    if (!map_evidence::passesGate(m.w, map_evidence::kBaseMatchFloor)) return false;
     if ((m.flags & VoxelMeta::kDrop) != 0) return false;
     if (commit_min_w > 0.0f && (m.flags & VoxelMeta::kNovel) != 0 && m.w < commit_min_w) return false;
     return true;

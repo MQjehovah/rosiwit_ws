@@ -18,10 +18,14 @@
 #include <cstddef>
 #include <string>
 
+#include "slam_core/map_evidence.h"
 #include "slam_core/map_model.h"
 #include "algorithms/map_store/working_map_io.h"
 
 namespace {
+
+// W 的公开刻度是 0～1；下面写的是格数（旧刻度），乘一格换算。期望值里的格数与归一化之前完全相同。
+constexpr float kT = rosiwit_slam::map_evidence::kTickUnit;
 
 std::string tmpPath(const char* name) {
     return std::string("/tmp/rosiwit_model_") + name + ".pcd";
@@ -42,13 +46,13 @@ rosiwit_slam::PointType mkPoint(float x, float intensity) {
 
 TEST(MapModel, PushKeepsAlignment) {
     rosiwit_slam::MapModel m;
-    m.push(mkPoint(0.0f, 30.0f), 128.0f);
-    m.push(mkPoint(1.0f, 40.0f), 64.0f);
+    m.push(mkPoint(0.0f, 30.0f), 128.0f * kT);
+    m.push(mkPoint(1.0f, 40.0f), 64.0f * kT);
     EXPECT_EQ(m.size(), 2u);
     EXPECT_TRUE(m.aligned());
     EXPECT_FLOAT_EQ(m.points->points[0].intensity, 30.0f);   // 反射率没被 w 覆盖
-    EXPECT_FLOAT_EQ(m.meta[0].w, 128.0f);
-    EXPECT_FLOAT_EQ(m.meta[1].w, 64.0f);
+    EXPECT_FLOAT_EQ(m.meta[0].w, 128.0f * kT);
+    EXPECT_FLOAT_EQ(m.meta[1].w, 64.0f * kT);
 }
 
 TEST(MapModel, SyncMetaPadsAndTruncates) {
@@ -72,7 +76,7 @@ TEST(MapModel, SyncMetaPadsAndTruncates) {
 
 TEST(MapModel, WeightedCloudIsDerivedView) {
     rosiwit_slam::MapModel m;
-    m.push(mkPoint(0.0f, 30.0f), 128.0f);
+    m.push(mkPoint(0.0f, 30.0f), 128.0f * kT);
     m.push(mkPoint(1.0f, 40.0f), 0.0f);
 
     rosiwit_slam::CloudType::Ptr view = m.toWeightedCloud();
@@ -81,14 +85,14 @@ TEST(MapModel, WeightedCloudIsDerivedView) {
     EXPECT_FLOAT_EQ(view->points[1].intensity, 0.0f);
     // 本模型不动: 反射率还在, w 还在
     EXPECT_FLOAT_EQ(m.points->points[0].intensity, 30.0f);
-    EXPECT_FLOAT_EQ(m.meta[0].w, 128.0f);
+    EXPECT_FLOAT_EQ(m.meta[0].w, 128.0f * kT);
 }
 
 TEST(MapModel, SaveLoadRoundTrip) {
     rosiwit_slam::MapModel m;
-    m.push(mkPoint(0.0f, 30.0f), 128.5f);
-    m.push(mkPoint(1.0f, 41.25f), 12.0f);
-    m.push(mkPoint(2.0f, 0.0f), 255.0f);
+    m.push(mkPoint(0.0f, 30.0f), 128.5f * kT);
+    m.push(mkPoint(1.0f, 41.25f), 12.0f * kT);
+    m.push(mkPoint(2.0f, 0.0f), 255.0f * kT);
     m.meta[2].flags = 3;
 
     const std::string path = tmpPath("roundtrip");
@@ -101,22 +105,22 @@ TEST(MapModel, SaveLoadRoundTrip) {
     ASSERT_EQ(back.size(), 3u);
     EXPECT_TRUE(back.aligned());
     EXPECT_FLOAT_EQ(back.points->points[1].intensity, 41.25f);   // 反射率
-    EXPECT_FLOAT_EQ(back.meta[1].w, 12.0f);                      // w 是 float, 不掉精度
-    EXPECT_FLOAT_EQ(back.meta[0].w, 128.5f);
+    EXPECT_FLOAT_EQ(back.meta[1].w, 12.0f * kT);                      // w 是 float, 不掉精度
+    EXPECT_FLOAT_EQ(back.meta[0].w, 128.5f * kT);
     EXPECT_EQ(back.meta[2].flags, 3);
     std::remove(path.c_str());
 }
 
 TEST(MapModel, FilterMinWeight) {
     rosiwit_slam::MapModel m;
-    m.push(mkPoint(0.0f, 1.0f), 8.0f);
-    m.push(mkPoint(1.0f, 1.0f), 64.0f);
-    m.push(mkPoint(2.0f, 1.0f), 128.0f);
+    m.push(mkPoint(0.0f, 1.0f), 8.0f * kT);
+    m.push(mkPoint(1.0f, 1.0f), 64.0f * kT);
+    m.push(mkPoint(2.0f, 1.0f), 128.0f * kT);
 
-    auto kept = m.filterMinWeight(64.0f);
+    auto kept = m.filterMinWeight(64.0f * kT);
     ASSERT_EQ(kept->size(), 2u);
-    EXPECT_FLOAT_EQ(kept->meta[0].w, 64.0f);
-    EXPECT_FLOAT_EQ(kept->meta[1].w, 128.0f);
+    EXPECT_FLOAT_EQ(kept->meta[0].w, 64.0f * kT);
+    EXPECT_FLOAT_EQ(kept->meta[1].w, 128.0f * kT);
     EXPECT_EQ(m.size(), 3u);   // 原模型不动
 }
 
@@ -161,9 +165,9 @@ TEST(MapModel, VoxelDefaultsAndAggregateOrder) {
 TEST(MapModel, CloneDownsampleSuppressCarryV) {
     using rosiwit_slam::VoxelMeta;
     rosiwit_slam::MapModel m;
-    m.push(mkPoint(0.0f, 1.0f), 128.0f);
-    m.push(mkPoint(0.01f, 1.0f), 8.0f);      // 与上一点同体素（相差 0.01 m）
-    m.push(mkPoint(2.0f, 1.0f), 64.0f);
+    m.push(mkPoint(0.0f, 1.0f), 128.0f * kT);
+    m.push(mkPoint(0.01f, 1.0f), 8.0f * kT);      // 与上一点同体素（相差 0.01 m）
+    m.push(mkPoint(2.0f, 1.0f), 64.0f * kT);
     m.meta[0].v = 0.25f;
     m.meta[0].flags = VoxelMeta::kOccConfirmed;
     m.meta[1].v = 0.75f;

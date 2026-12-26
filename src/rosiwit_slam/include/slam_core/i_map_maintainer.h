@@ -68,9 +68,9 @@ public:
 
     /// 按"点所在体素"批量把账本 w 写进 w (与 cloud 同 index)。
     /// 用于任意分辨率的配准目标 (关键帧原始点云): 几何分辨率与 w 体素解耦,
-    /// w 仍由账本按体素裁决。默认实现: 视为已确认 (128)。
+    /// w 仍由账本按体素裁决。默认实现: 视为已确认 (类默认 128/255)。
     virtual void annotateCloudWithW(const CloudType& cloud, std::vector<float>& w) const {
-        w.assign(cloud.points.size(), 128.0f);
+        w.assign(cloud.points.size(), map_evidence::kDefaultBaseW);
     }
 
     /// 动态体素快照 (写时复制): 只看叠加层里"连续被 free 证据穿过"的体素,

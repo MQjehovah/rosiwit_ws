@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <Eigen/Eigen>
 #include "slam_core/slam_types.h"
+#include "slam_core/map_evidence.h"
 #include "algorithms/descriptor/triangle_descriptor.h"
 
 namespace rosiwit_slam {
@@ -228,8 +229,8 @@ struct LocalMapConfig {
     // 兜底虚拟关键帧 (工作图按 10m 分块) 的**提交点确认门**: 带 kNovel 标记的点 (维护器提交的
     // 新结构) w 低于它不进目标; 底图点不受它约束 (只按历史口径 w >= 64, 见 mapPointMatchable)。
     // 管道在有维护器时把它设成 maintainer.match_w_min; 这里的 64 只是无维护器时的历史值。
-    // 0 = 提交点也只按历史口径。
-    int    w_min = 64;
+    // 0 = 提交点也只按历史口径。刻度是 0～1 (2026-12-26), 这里的 64/255 是无维护器时的历史值。
+    double w_min = map_evidence::kBaseMatchFloor;
     double cache_move = 0.5;         // 位姿移动小于该值时复用上一帧局部地图(m)
     // ---- 子图窗口锚 (2026-11-25 实验后默认关闭) ----
     // 想法: 只有"已验证帧"才把窗口中心吸附到匹配位姿, 弱帧保持旧锚点, 防止弱匹配
@@ -637,12 +638,14 @@ struct MaintainerConfig {
     // w 是每个 overlay 体素的"高可信几何"权重: 被观测为占据 +8, 被自由空间雕刻 -8,
     // 0 时删除该体素。**参与决策**: 匹配目标按 target_w_min 过滤 (T2), 低 w 的
     // 动态/未确认结构不参与匹配。
-    int    persistency_anchor = 128;
+    // ---- W (持久度) 的公开刻度是 0～1 (2026-12-26, 任务书 2.2)。255 格的整数运算只在 map_evidence.h 里。
+    // 下面的类默认就是旧刻度的 128/255 与 1/255; YAML 里的旧值由 map_weight_config 按层换算。
+    double persistency_anchor = map_evidence::kDefaultAnchorW;     // 旧 128
     // ---- w 的计票单位 (同一个体素在每个单位内最多 +1) ----
     // 0=frame(每帧) 1=view(每次重新进入视野) 2=session(每个任务会话) 3=day(每个自然日)
     // frame 与扫描频率耦合, 只用于 A/B; 2026-11-25 起一律 view: w ≈ "重新进入视野几次确认过".
     int    persistency_unit = 1;
-    int    persistency_hit_gain = 1;        // 每个单位加多少 (= 满强度一票: 观测正好落在地图点上)
+    double persistency_hit_gain = map_evidence::kOneTickGain;      // 旧 1: 每个单位加多少 (= 满强度一票: 观测正好落在地图点上)
     // ---- view (计票单位 1) 的定义 (2026-12-02) ----
     // 位姿相对上一个视角位移 >= view_min_trans (m) 或旋转 >= view_min_rot_deg 才算新视角;
     // 原来硬编码 0.2m/2°: 走廊里 0.5m/s 每秒就是 2~3 个"视角", 同一个错位姿 6s 就能把
@@ -674,13 +677,13 @@ struct MaintainerConfig {
     double max_rmse = 0.20;          // 2026-11-25 实测校准: 0.3 体素 rmse 地板 ~0.14, 0.06 全拒
     // 参与匹配的最低可信度: w < 此值的 overlay 点只当"虚影", 不进匹配目标。
     // 默认 = persistency_anchor(128): 只有被反复确认(≈16 个 view)的结构才参与定位。
-    int    match_w_min = 128;
+    double match_w_min = map_evidence::kDefaultMatchWMin;   // 旧 128
     bool   override_base = false;    // 叠加层压制同位置的原图点(处理"结构被移除/被替换")
     double delta_min = 0.3;          // 只沉淀"离原图 > 该距离(m)"的新结构(变化增量)
     int    novel_min_cluster = 3;    // 新结构最小簇(26 邻域内本帧新颖体素数, 含自身)
     int    carve_stride = 20;        // 自由空间雕刻时扫描点抽样步长
-    int    base_voxel_w = 128;       // 统一工作图 Phase A: 底图体素初始 w (射线穿过可递减)
-    int    target_w_min = 16;        // 匹配目标里 overlay 点的最低 w(0=不过滤):
+    double base_voxel_w = map_evidence::kDefaultBaseW;       // 旧 128: 统一工作图 Phase A: 底图体素初始 w (射线穿过可递减)
+    double target_w_min = map_evidence::kDefaultTargetWMin;  // 旧 16: 匹配目标里 overlay 点的最低 w(0=不过滤):
                                      // 只让确认结构(固定物体)参与/压制, 动态与未确认忽略
                                      // (ELite 式4 的离散化; w 单位=hit_gain, 16=2 个计票单位)
     // ---- L13 位姿图维护 (可选) ----

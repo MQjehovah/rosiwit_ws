@@ -16,6 +16,8 @@
 #include "algorithms/map_store/map_store_factory.h"
 #include "algorithms/map_store/grid_map_io.h"
 #include "algorithms/grid_map/grid_map_factory.h"
+#include "slam_core/map_evidence.h"
+#include "slam_core/map_weight_config.h"
 #include <unordered_map>
 
 
@@ -646,8 +648,17 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         m_accept_cfg.escape_max_jump       = getv<double>(ac, "escape_max_jump", m_accept_cfg.escape_max_jump);
         m_accept_cfg.escape_cooldown_s     = getv<double>(ac, "escape_cooldown_s", m_accept_cfg.escape_cooldown_s);
     }
-    auto mtc = loc["maintainer"];
-    if (mtc) {
+    auto mtc_raw = loc["maintainer"];
+    if (mtc_raw) {
+        // W 的单位换算只在这里做一次 (任务书 2.3, map_weight_config): 这一层 YAML 按它自己的
+        // weight_scale 换算成 0~1; 校验不过的键被移除, 下面读不到就落到代码默认值。
+        // ROS1 把现场覆盖文件叠到出厂默认上之前, 对每一层调的是同一个函数。
+        YAML::Node mtc = YAML::Clone(mtc_raw);
+        const auto wres = map_weight_config::normalizeLayer(mtc);
+        for (const auto& rej : wres.rejected)
+            std::cerr << "[maintainer] 配置被拒绝, 使用默认值: " << rej << std::endl;
+        for (const auto& note : wres.notices)
+            std::cout << "[maintainer] 配置: " << note << std::endl;
         m_maintainer_cfg.fitness_trigger  = getv<double>(mtc, "fitness_trigger", m_maintainer_cfg.fitness_trigger);
         m_maintainer_cfg.min_keyframe_dist = getv<double>(mtc, "min_keyframe_dist", m_maintainer_cfg.min_keyframe_dist);
         m_maintainer_cfg.min_confirm      = getv<int>(mtc, "min_confirm", m_maintainer_cfg.min_confirm);
@@ -661,17 +672,17 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         m_maintainer_cfg.delta_min        = getv<double>(mtc, "delta_min", m_maintainer_cfg.delta_min);
         m_maintainer_cfg.novel_min_cluster = getv<int>(mtc, "novel_min_cluster", m_maintainer_cfg.novel_min_cluster);
         m_maintainer_cfg.carve_stride     = getv<int>(mtc, "carve_stride", m_maintainer_cfg.carve_stride);
-        m_maintainer_cfg.target_w_min     = getv<int>(mtc, "target_w_min", m_maintainer_cfg.target_w_min);
-        m_maintainer_cfg.base_voxel_w     = getv<int>(mtc, "base_voxel_w", m_maintainer_cfg.base_voxel_w);
+        m_maintainer_cfg.target_w_min     = getv<double>(mtc, "target_w_min", m_maintainer_cfg.target_w_min);
+        m_maintainer_cfg.base_voxel_w     = getv<double>(mtc, "base_voxel_w", m_maintainer_cfg.base_voxel_w);
         m_maintainer_cfg.pose_graph       = getv<bool>(mtc, "pose_graph", m_maintainer_cfg.pose_graph);
         m_maintainer_cfg.pg_min_keyframes = getv<int>(mtc, "pg_min_keyframes", m_maintainer_cfg.pg_min_keyframes);
         m_maintainer_cfg.max_voxels       = getv<int>(mtc, "max_voxels", m_maintainer_cfg.max_voxels);
         m_maintainer_cfg.max_insert_divergence =
             getv<double>(mtc, "max_insert_divergence", m_maintainer_cfg.max_insert_divergence);
         // A 阶段: 体素可信度 w (影子: 只统计, 不参与决策)
-        m_maintainer_cfg.persistency_anchor = getv<int>(mtc, "persistency_anchor", m_maintainer_cfg.persistency_anchor);
+        m_maintainer_cfg.persistency_anchor = getv<double>(mtc, "persistency_anchor", m_maintainer_cfg.persistency_anchor);
         m_maintainer_cfg.shadow   = getv<bool>(mtc, "shadow", m_maintainer_cfg.shadow);
-        m_maintainer_cfg.match_w_min = getv<int>(mtc, "match_w_min", m_maintainer_cfg.match_w_min);
+        m_maintainer_cfg.match_w_min = getv<double>(mtc, "match_w_min", m_maintainer_cfg.match_w_min);
         // view 计票单位 = 位姿位移/旋转超过这两个阈值才算新视角 (2026-12-02, 原硬编码 0.2m/2°)
         m_maintainer_cfg.view_min_trans =
             getv<double>(mtc, "view_min_trans", m_maintainer_cfg.view_min_trans);
@@ -685,7 +696,7 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         else if (wu == "view")    m_maintainer_cfg.persistency_unit = 1;
         else if (wu == "session") m_maintainer_cfg.persistency_unit = 2;
         else if (wu == "day")     m_maintainer_cfg.persistency_unit = 3;
-        m_maintainer_cfg.persistency_hit_gain      = getv<int>(mtc, "persistency_hit_gain", m_maintainer_cfg.persistency_hit_gain);
+        m_maintainer_cfg.persistency_hit_gain      = getv<double>(mtc, "persistency_hit_gain", m_maintainer_cfg.persistency_hit_gain);
         m_maintainer_cfg.persistency_sigma_hit  = getv<double>(mtc, "persistency_sigma_hit", m_maintainer_cfg.persistency_sigma_hit);
         m_maintainer_cfg.persistency_sigma_free = getv<double>(mtc, "persistency_sigma_free", m_maintainer_cfg.persistency_sigma_free);
         m_maintainer_cfg.persistency_miss_confirm  = getv<int>(mtc, "persistency_miss_confirm", m_maintainer_cfg.persistency_miss_confirm);
@@ -997,10 +1008,15 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
             warn("阈值链乱序: 必须 lost_fitness < degraded_fitness < credible_fitness");
         if (m_matcher_cfg.max_correspondence_dist < m_matcher_cfg.dynamic_dist * 2.0)
             warn("max_correspondence_dist < 2*dynamic_dist -> 动态滤波剪切大于匹配捕获范围");
-        // 2026-12-02: 提交点的确认门。w 封顶 255, 门比它高 = 新结构永远确认不了 (只记账、永不进目标)。
-        if (m_maintainer_cfg.match_w_min > 255)
-            warn("maintainer.match_w_min(" + std::to_string(m_maintainer_cfg.match_w_min) +
-                 ") > 255 -> 提交点永远升格不了, 自更新只记账不进目标");
+        // 生效值 (一次性日志, 任务书 2.3): W 的公开刻度是 0~1; 满票同时给出换算后的格数。
+        // 越界的值已在解析时被拒绝并回落到默认值, 这里不再有 "门比上限高" 的情形。
+        std::cout << "[maintainer] w unit=1 (0~1): base_voxel_w=" << m_maintainer_cfg.base_voxel_w
+                  << " persistency_anchor=" << m_maintainer_cfg.persistency_anchor
+                  << " match_w_min=" << m_maintainer_cfg.match_w_min
+                  << " target_w_min=" << m_maintainer_cfg.target_w_min
+                  << " persistency_hit_gain=" << m_maintainer_cfg.persistency_hit_gain
+                  << " (" << map_evidence::gainTicks(m_maintainer_cfg.persistency_hit_gain)
+                  << "/255 格)" << std::endl;
     }
     m_planar.configure(m_planar_cfg);
     if (m_base_r_valid) m_planar.setMountExtrinsic(m_base_r);
@@ -1527,7 +1543,7 @@ void LocalizationPipeline::mapSaveWorker() {
                         if (!(m.w > 0.0f)) continue;
                         // suppressNear 会删掉快照中原有的同一点，补回时必须保留提交点身份。
                         m.flags = VoxelMeta::kNovel;
-                        if (m.w >= 128.0f) m.flags |= VoxelMeta::kStatic;
+                        if (m.w >= map_evidence::kStaticMarkW) m.flags |= VoxelMeta::kStatic;
                         base_snap->push(ov->points[i], m);
                     }
                 }
@@ -2383,12 +2399,14 @@ void LocalizationPipeline::resetMapTrackingState() {
 }
 
 // 原始点云没有持久化权重。当前维护器仍持有上一张地图，不能向它查询同坐标旧票。
-static void seedFreshMap(MapModel& model, int configured_weight) {
-    const float w = static_cast<float>(configured_weight > 0 ? std::min(255, configured_weight) : 128);
+// W 的刻度是 0~1; configured_weight <= 0 时用类默认 (128/255)。
+static void seedFreshMap(MapModel& model, double configured_weight) {
+    const float w = static_cast<float>(configured_weight > 0 ? configured_weight
+                                                             : map_evidence::kDefaultBaseW);
     model.syncMeta();
     for (auto& m : model.meta) {
         m.w = w;
-        m.flags = w >= 128.0f ? VoxelMeta::kStatic : 0;
+        m.flags = w >= map_evidence::kStaticMarkW ? VoxelMeta::kStatic : 0;
     }
 }
 
@@ -2773,7 +2791,7 @@ bool LocalizationPipeline::getWorkingMapCloud(CloudType& out) {
     if (n == 0) return false;
     if (model.meta.size() < n) model.meta.resize(n);
     for (size_t i = 0; i < n; ++i) {
-        model.points->points[i].intensity = model.meta[i].w;   // 调试话题按 w 上色
+        model.points->points[i].intensity = model.meta[i].w * map_evidence::kLegacyScale;   // 调试话题按 w 上色 (0~255)
     }
     out = std::move(*model.points);
     return !out.empty();
@@ -2830,7 +2848,7 @@ bool LocalizationPipeline::getWorkingMapCloudXI(pcl::PointCloud<pcl::PointXYZI>&
         if (!seen.insert(key).second) continue;
         pcl::PointXYZI q;
         q.x = p.x; q.y = p.y; q.z = p.z;
-        q.intensity = (i < meta.size()) ? meta[i].w : 0.0f;
+        q.intensity = (i < meta.size()) ? meta[i].w * map_evidence::kLegacyScale : 0.0f;
         out.push_back(q);
     }
     out.width = static_cast<uint32_t>(out.size());

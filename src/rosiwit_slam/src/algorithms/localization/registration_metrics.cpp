@@ -1,5 +1,6 @@
 // src/algorithms/localization/registration_metrics.cpp
 #include "algorithms/localization/registration_metrics.h"
+#include "slam_core/map_evidence.h"
 #include <cmath>
 #include <algorithm>
 
@@ -70,7 +71,7 @@ CoverageStats evaluateCoverage(const pcl::KdTreeFLANN<PointType>& kdtree,
         if (sq[0] <= thr2) {
             ++s.inliers; sum += std::sqrt(sq[0]);
             w_in += tw;
-            if (tw >= 128.0f) ++s.inl128;
+            if (tw >= map_evidence::kDefaultAnchorW) ++s.inl128;   // 旧刻度的 128
         }
     }
     s.total = used;

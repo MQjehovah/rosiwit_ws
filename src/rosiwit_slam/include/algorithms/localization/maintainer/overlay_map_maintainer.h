@@ -9,6 +9,7 @@
 #include <cmath>
 #include <pcl/kdtree/kdtree_flann.h>
 #include "slam_core/i_map_maintainer.h"
+#include "slam_core/map_evidence.h"
 #include <mutex>
 #include <atomic>
 #include <memory>
@@ -25,7 +26,12 @@ class OverlayMapMaintainer : public IMapMaintainer {
 public:
     using DeadSet = std::unordered_set<int64_t>;   // 判死体素集 (底图里 w 降到 0 的体素)
     std::string name() const override { return "overlay"; }
-    void configure(const MaintainerConfig& cfg) override { m_cfg = cfg; resolveSigmas(); }
+    void configure(const MaintainerConfig& cfg) override {
+        m_cfg = cfg;
+        // 满票换算成格数只在这里做一次 (0 = 用类默认的一格); 计票时不再碰浮点的配置值。
+        m_gain_ticks = m_cfg.persistency_hit_gain > 0 ? map_evidence::gainTicks(m_cfg.persistency_hit_gain) : 1;
+        resolveSigmas();
+    }
     void setBaseMap(const std::string& map_path, const MapModelPtr& base) override;
     void onLocalized(const PoseStamped& pose, const CloudType::Ptr& scan_body,
                      const MatchResult& match, bool pose_confident) override {
@@ -74,8 +80,10 @@ public:
     /// 开始一个新会话(任务): w 按 session 计票时, 每个会话最多 +1。
     /// 由 /start_task (或换图/节点启动) 调用; 超过 persistency_session_hours 也会自动换。
     void beginPersistencySession();
-    /// 诊断/测试: 某点所在体素的权重, 不存在返回 -1
-    int persistencyAt(const Eigen::Vector3d& p) const;
+    /// 诊断/测试: 某点所在体素的权重, 换成格数 (255 格); 不存在返回 -1。不加锁 (与此前一致)。
+    int persistencyTicksAt(const Eigen::Vector3d& p) const;
+    /// 诊断/测试: 某点所在体素的权重, 0～1 刻度; 不存在返回 false。
+    bool persistencyWAt(const Eigen::Vector3d& p, float& w) const;
     /// 批量: 按体素把账本 w 写进 w (与 cloud 同 index); 判死体素写 0。
     /// 几何分辨率 (0.3/0.1/原始) 与 w 体素解耦, 但语义仍由账本裁决。
     void annotateCloudWithW(const CloudType& cloud, std::vector<float>& w) const override;
@@ -299,6 +307,7 @@ private:
     /// 帧龄衰减兜底 (decay_frames > 0 时): 只扫 m_cells (叠加几何), 按 last_frame 判死
     void decayStaleOverlayLocked();
     double m_sigma_hit = 0.25, m_sigma_free = 0.05, m_r_hit = 0.3, m_r_free = 0.06;
+    int m_gain_ticks = 1;   ///< 满强度一票的格数 (configure 时由 persistency_hit_gain 换算)
     /// 底图云是否已是"工作图"(intensity = w, 已烘焙之前的 overlay)
     std::atomic<bool> m_base_embedded{false};
     /// 工作图里 w 衰减到 0 的体素集合 (底图点 + 后来升格进工作图的提交点):

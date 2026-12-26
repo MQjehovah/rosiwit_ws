@@ -1,5 +1,6 @@
 // src/algorithms/map_store/map_model.cpp
 #include "slam_core/map_model.h"
+#include "slam_core/map_evidence.h"
 
 #include "algorithms/map_store/working_map_io.h"
 
@@ -43,7 +44,8 @@ CloudType::Ptr MapModel::toWeightedCloud() const {
     out->reserve(size());
     for (size_t i = 0; i < size(); ++i) {
         PointType q = points->points[i];
-        q.intensity = (i < meta.size()) ? meta[i].w : 0.0f;
+        // 调试视图: intensity 承载 0~255 刻度的 W (现场按这个范围配色); 模型里的 W 是 0~1。
+        q.intensity = (i < meta.size()) ? meta[i].w * map_evidence::kLegacyScale : 0.0f;
         out->push_back(q);
     }
     return out;
