@@ -37,19 +37,22 @@ struct VoxelMeta {
     static constexpr uint8_t kDrop    = 0x80;   // 落盘压缩标记: 该点不写进工作图 (临时态)
 };
 
-/// 这个点载图后能不能进匹配目标 (provider 兜底关键帧与 map store 共用这一个判据;
-/// 与运行期"w 首次 >= match_w_min 才经 commit sink 交给 provider"是同一个门):
+// 状态位的取值只有一份: 证据内核的常量与这里逐位相同 (编解码、资格谓词都在内核里)。
+static_assert(VoxelMeta::kOccStateMask == map_evidence::kOccStateMask && VoxelMeta::kOccEmpty == map_evidence::kOccEmpty &&
+              VoxelMeta::kOccOccupied == map_evidence::kOccOccupied && VoxelMeta::kOccConfirmed == map_evidence::kOccConfirmed &&
+              VoxelMeta::kVolatile == map_evidence::kVolatileFlag && VoxelMeta::kNovel == map_evidence::kNovelFlag &&
+              VoxelMeta::kDead == map_evidence::kDeadFlag && VoxelMeta::kDrop == map_evidence::kDropFlag,
+              "VoxelMeta 与 map_evidence 的状态位取值必须相同");
+
+/// 这个点现在能不能进匹配目标 (载图、运行期、重建、导出共用这一个判据, 任务书 5.2):
 ///   - w < map_evidence::kBaseMatchFloor (旧 64/255): 侵蚀掉或旧版未确认的点, 不进 (底图点也一样);
-///   - 提交点 (kNovel) 且 w < commit_min_w: 上次会话提交后没确认完, 不进 —— 等它在
-///     账本里涨到 commit_min_w 再升格;
-///   - 底图点 (没有 kNovel) 不受 commit_min_w 约束: 它们本来就是已确认的持久结构,
-///     偶尔挨一两张自由票 (w 少 1 格) 不该因为重启就掉出目标。
+///   - 提交点 (kNovel) 且 w < commit_min_w: 没确认完, 不进;
+///   - isolate_volatile (volatility_mode = apply) 时带 kVolatile 的点不进。
 /// 两个量都是 0～1 刻度。commit_min_w <= 0: 提交点也只按历史口径。
-inline bool mapPointMatchable(const VoxelMeta& m, float commit_min_w) {
-    if (!map_evidence::passesGate(m.w, map_evidence::kBaseMatchFloor)) return false;
-    if ((m.flags & VoxelMeta::kDrop) != 0) return false;
-    if (commit_min_w > 0.0f && (m.flags & VoxelMeta::kNovel) != 0 && m.w < commit_min_w) return false;
-    return true;
+/// 在线与重启后是同一个门 (W08): 运行期跌破门限的点同样退出, 见 OverlayMapMaintainer::refreshEligibilityLocked。
+inline bool mapPointMatchable(const VoxelMeta& m, float commit_min_w, bool isolate_volatile = false) {
+    return map_evidence::classify(m.flags, m.w, m.v, commit_min_w, map_evidence::kDefaultAnchorW,
+                                  map_evidence::VParams{}, isolate_volatile, false) >= map_evidence::Eligibility::Matchable;
 }
 
 struct MapModel;

@@ -208,6 +208,24 @@ TEST(MapModel, CloneDownsampleSuppressCarryV) {
     EXPECT_FLOAT_EQ(m.meta[1].v, 0.75f);    // 点与元数据同序搬迁
 }
 
+// 载图门的第三档（任务书 5.2；P3）：apply 下带 kVolatile 的点不进匹配目标，off / observe 下照旧。
+// 判据本身在证据内核里（test_map_evidence 的 MapEligibility.*），这里只钉住 MapModel 这一层透传了开关。
+TEST(MapModel, MatchableHonoursVolatileIsolation) {
+    using rosiwit_slam::VoxelMeta;
+    VoxelMeta base;
+    base.w = 128.0f * kT;
+    base.flags = static_cast<uint8_t>(VoxelMeta::kStatic | VoxelMeta::kVolatile);
+    EXPECT_TRUE(rosiwit_slam::mapPointMatchable(base, 128.0f * kT));
+    EXPECT_TRUE(rosiwit_slam::mapPointMatchable(base, 128.0f * kT, false));
+    EXPECT_FALSE(rosiwit_slam::mapPointMatchable(base, 128.0f * kT, true));
+
+    VoxelMeta novel;
+    novel.w = 120.0f * kT;
+    novel.flags = VoxelMeta::kNovel;
+    EXPECT_FALSE(rosiwit_slam::mapPointMatchable(novel, 128.0f * kT, true));
+    EXPECT_TRUE(rosiwit_slam::mapPointMatchable(novel, 0.0f, true));
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

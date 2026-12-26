@@ -96,6 +96,12 @@ struct MatchResult {
     double smallest_eig_ratio = 1.0; // 最小/最大特征值比 (可观测性)
     // P4: 位姿被"已确认结构(w>=128)"支撑的比例 [0,1] —— 加权锚定判据 (2026-11-26)
     double w_support = -1.0;       // <0 = 配准器未填
+    // 变化学习 (2026-12-27, 任务书 5.2; P3) 的两个旁算诊断, 不参与配准和写门:
+    //   q_support      = Σ Q(内点) / Σ Q(全部目标点), Q = W·(1−V)², 未学习的点 Q = 0;
+    //   stable_coverage = 落在学习锚候选 (可匹配、W >= 锚门、V <= exit、连续占据、非易变、无冲突) 上的内点 / 参与评估的扫描点数。
+    // 没有已学习的点、分母为零、或没有权重通道 (联合目标) 时都是 −1: 报告未知, 不能当作授权成功。
+    double q_support = -1.0;
+    double stable_coverage = -1.0;
     // JtJ 6x6 Hessian 的特征分解 (order: [rot(3), trans(3)]): 供上层做
     // 退化方向的部分更新 (弱观测方向保留先验). 小配准器可能不填.
     bool   has_hessian = false;
@@ -231,6 +237,9 @@ struct LocalMapConfig {
     // 管道在有维护器时把它设成 maintainer.match_w_min; 这里的 64 只是无维护器时的历史值。
     // 0 = 提交点也只按历史口径。刻度是 0～1 (2026-12-26), 这里的 64/255 是无维护器时的历史值。
     double w_min = map_evidence::kBaseMatchFloor;
+    // 兜底虚拟关键帧建块时, 带 kVolatile 的点算不算可匹配 (2026-12-27, P3): volatility_mode = apply 时为真,
+    // 与载图门 mapPointMatchable 的第三个参数同一含义。在线与重启后是同一个门。
+    bool   isolate_volatile = false;
     double cache_move = 0.5;         // 位姿移动小于该值时复用上一帧局部地图(m)
     // ---- 子图窗口锚 (2026-11-25 实验后默认关闭) ----
     // 想法: 只有"已验证帧"才把窗口中心吸附到匹配位姿, 弱帧保持旧锚点, 防止弱匹配
@@ -682,6 +691,14 @@ struct MaintainerConfig {
     // 新提交的点仍要达到底图的基础门 (64/255) 才进匹配目标, 与重启后的载图门一致。
     // 打开后恢复旧行为: match_w_min = 0 时入账即进匹配目标。
     bool   legacy_match_w_min_zero_immediate = false;
+    // ---- 变化学习 (2026-12-27, 任务书 5.1、5.2; P3) ----
+    // 三档: 0 = off (代码默认: 保留已存的 V, 不学习, 不用 V 调整匹配) / 1 = observe (内存里旁算,
+    // 不提交) / 2 = apply (发布 V 与资格, 易变结构退出匹配和锚资格)。
+    int    volatility_mode = 0;
+    double volatility_half_life = map_evidence::kVolatilityHalfLife;   // 有效比较次数的半衰期 (任务书 5.1: 8)
+    float  volatility_enter = map_evidence::kVolatilityEnter;          // V 到这里确认易变 (0.6)
+    float  volatility_exit = map_evidence::kVolatilityExit;            // V 回到这里解除易变 (0.2)
+    double volatility_range = map_evidence::kVolatilityRangeM;         // 学习半径 (m): 只统计这个距离内的证据
     bool   override_base = false;    // 叠加层压制同位置的原图点(处理"结构被移除/被替换")
     double delta_min = 0.3;          // 只沉淀"离原图 > 该距离(m)"的新结构(变化增量)
     int    novel_min_cluster = 3;    // 新结构最小簇(26 邻域内本帧新颖体素数, 含自身)

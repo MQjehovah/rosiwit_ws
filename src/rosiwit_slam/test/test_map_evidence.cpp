@@ -282,6 +282,187 @@ TEST(MapWeightConfig, LegacyLayerValueBelowOneTickGetsANotice) {
     EXPECT_NEAR(wOf(m, "base_voxel_w"), 128.0 / 255.0, 1e-12);
 }
 
+// ---- 变化率 V、占空状态、资格（任务书 5.1、5.2；T06、T07 的递推部分；2026-12-27，P3）----
+
+namespace {
+// 从未知开始：第一格建立参照（不改 V），之后每一格是一次可信比较。1 = 占据，0 = 空。
+VStep runStates(const std::vector<int>& states, const VParams& p = VParams{}) {
+    uint8_t flags = 0;
+    float v = 0.5f;
+    VStep s;
+    s.v = v;
+    for (int st : states) {
+        s = stepVolatility(flags, v, st ? OccState::Occupied : OccState::Empty, true, p);
+        flags = static_cast<uint8_t>((flags & ~kOccStateMask) | encodeState(s.state));
+        flags = static_cast<uint8_t>((flags & ~kVolatileFlag) | (s.volatile_flag ? kVolatileFlag : 0));
+        v = s.v;
+    }
+    return s;
+}
+}  // namespace
+
+// T06：首次结论只建立参照，V 保持 0.5。
+TEST(MapVolatility, FirstConclusionKeepsHalfAndSetsTheReference) {
+    const VStep occ = runStates({1});
+    EXPECT_FLOAT_EQ(occ.v, 0.5f);
+    EXPECT_EQ(occ.state, OccState::Occupied);
+    EXPECT_FALSE(occ.volatile_flag);
+    EXPECT_TRUE(occ.changed);
+    const VStep empty = runStates({0});
+    EXPECT_FLOAT_EQ(empty.v, 0.5f);
+    EXPECT_EQ(empty.state, OccState::Empty);
+}
+
+// T06：首次占据后再 8 次同态比较 → 0.25（0.5·2^(−8/8)）。
+TEST(MapVolatility, EightSameStateComparisonsHalve) {
+    const VStep s = runStates({1, 1, 1, 1, 1, 1, 1, 1, 1});
+    EXPECT_NEAR(s.v, 0.25, 1e-6);
+    EXPECT_EQ(s.state, OccState::Confirmed);
+}
+
+// T06：8 次交替（每次都是翻转）→ 0.75（0.25 + 0.5）。末态是序列的最后一格；从空回到占据是待复核，不是连续占据。
+TEST(MapVolatility, EightFlipsReachThreeQuarters) {
+    const VStep s = runStates({1, 0, 1, 0, 1, 0, 1, 0, 1});
+    EXPECT_NEAR(s.v, 0.75, 1e-6);
+    EXPECT_EQ(s.state, OccState::Occupied);
+}
+
+// T06：互补序列 00001111 与 11110000（首格是参照）→ 都是 0.5·r⁷ + (1−r)·r³ ≈ 0.336625，末态相反。
+TEST(MapVolatility, ComplementarySequencesAgree) {
+    const VStep a = runStates({0, 0, 0, 0, 1, 1, 1, 1});
+    const VStep b = runStates({1, 1, 1, 1, 0, 0, 0, 0});
+    EXPECT_NEAR(a.v, 0.336625, 1e-5);
+    EXPECT_NEAR(b.v, 0.336625, 1e-5);
+    EXPECT_NEAR(a.v, b.v, 1e-6);
+    EXPECT_TRUE(stateOccupied(a.state));
+    EXPECT_FALSE(stateOccupied(b.state));
+}
+
+// T07：11 次同态比较后 0.5·2^(−11/8) ≈ 0.1928。
+TEST(MapVolatility, ElevenSameStateComparisonsReach0_1928) {
+    const VStep s = runStates({1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1});
+    EXPECT_NEAR(s.v, 0.192776, 2e-5);
+    EXPECT_EQ(s.state, OccState::Confirmed);
+}
+
+// T06：复核状态的切换（待复核 → 连续占据）不是翻转，只走一步同态衰减。
+TEST(MapVolatility, ReviewIsNotAFlip) {
+    const VStep s = runStates({1, 1});
+    EXPECT_EQ(s.state, OccState::Confirmed);
+    EXPECT_NEAR(s.v, 0.5 * std::exp2(-1.0 / 8.0), 1e-6);
+}
+
+TEST(MapVolatility, HysteresisNeedsConsistencyToClear) {
+    const VParams p;
+    uint8_t flags = 0;
+    float v = 0.5f;
+    const auto step = [&](int st, bool consistent) {
+        const VStep s = stepVolatility(flags, v, st ? OccState::Occupied : OccState::Empty, consistent, p);
+        flags = static_cast<uint8_t>((flags & ~kOccStateMask) | encodeState(s.state));
+        flags = static_cast<uint8_t>((flags & ~kVolatileFlag) | (s.volatile_flag ? kVolatileFlag : 0));
+        v = s.v;
+        return s;
+    };
+    step(1, true);
+    for (int i = 0; i < 8; ++i) step(i % 2, true);            // 8 次翻转 → 0.75
+    EXPECT_NEAR(v, 0.75, 1e-6);
+    EXPECT_NE(flags & kVolatileFlag, 0);                      // >= 0.6：确认易变
+    int n = 0;
+    while (v > p.exit && n < 100) {
+        step(1, false);                                       // 同态衰减，但这次访问多方向不一致
+        ++n;
+    }
+    EXPECT_LE(v, p.exit);
+    EXPECT_NE(flags & kVolatileFlag, 0);                      // 到了 exit 之下也不解除
+    EXPECT_EQ(step(1, true).volatile_flag, false);            // 一致的结论才解除
+}
+
+TEST(MapVolatility, InvalidInputChangesNothing) {
+    const VParams p;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    VStep s = stepVolatility(kOccOccupied, nan, OccState::Empty, true, p);
+    EXPECT_FALSE(s.changed);
+    EXPECT_TRUE(std::isnan(s.v));
+    EXPECT_EQ(s.state, OccState::Occupied);
+    EXPECT_FALSE(stepVolatility(kOccOccupied, 0.5f, OccState::Unknown, true, p).changed);
+    EXPECT_FALSE(stepVolatility(kOccOccupied, 0.5f, OccState::Confirmed, true, p).changed);
+    VParams bad;
+    bad.half_life = 0.0;
+    EXPECT_FALSE(bad.valid());
+    EXPECT_FALSE(stepVolatility(kOccOccupied, 0.5f, OccState::Empty, true, bad).changed);
+    const VStep kept = stepVolatility(static_cast<uint8_t>(kOccOccupied | kVolatileFlag), 0.5f, OccState::Empty, true, p);
+    EXPECT_TRUE(kept.volatile_flag);                           // V 还在 exit 之上: 易变位保持
+}
+
+TEST(MapVolatility, StateBitsRoundTripAndMaskedWriteKeepsTheRest) {
+    const OccState all[] = {OccState::Unknown, OccState::Empty, OccState::Occupied, OccState::Confirmed};
+    for (OccState st : all) {
+        uint8_t flags = kNovelFlag | kVolatileFlag | 0x01;    // kStatic
+        flags = static_cast<uint8_t>((flags & ~kOccStateMask) | encodeState(st));
+        EXPECT_EQ(decodeState(flags), st);
+        EXPECT_EQ(flags & (kNovelFlag | kVolatileFlag | 0x01), kNovelFlag | kVolatileFlag | 0x01);
+    }
+    EXPECT_EQ(decodeState(0x30 & ~kOccConfirmed), OccState::Unknown);   // 掩码外没有状态位
+    EXPECT_EQ(decodeState(0xFF), OccState::Confirmed);
+}
+
+// ---- 资格与 Q（任务书 5.2）----
+
+TEST(MapEligibility, BelowFloorOrCommitGateIsUnmatchable) {
+    const VParams p;
+    const float cmw = 128 * kT, amw = 128 * kT;
+    EXPECT_EQ(classify(0, 56 * kT, 0.5f, cmw, amw, p, false, false), Eligibility::Unmatchable);   // 底图跌破 64/255
+    EXPECT_EQ(classify(0, 64 * kT, 0.5f, cmw, amw, p, false, false), Eligibility::Matchable);
+    EXPECT_EQ(classify(kNovelFlag, 120 * kT, 0.5f, cmw, amw, p, false, false), Eligibility::Unmatchable);   // 新点跌破 match_w_min
+    EXPECT_EQ(classify(kNovelFlag, 128 * kT, 0.5f, cmw, amw, p, false, false), Eligibility::Matchable);
+    EXPECT_EQ(classify(kNovelFlag, 64 * kT, 0.5f, 0.0f, amw, p, false, false), Eligibility::Matchable);     // commit_min_w = 0
+    EXPECT_EQ(classify(kDropFlag, 128 * kT, 0.5f, cmw, amw, p, false, false), Eligibility::Dead);
+    EXPECT_EQ(classify(kDeadFlag, 128 * kT, 0.5f, cmw, amw, p, false, false), Eligibility::Dead);
+    EXPECT_EQ(classify(0, 0.0f, 0.5f, cmw, amw, p, false, false), Eligibility::Dead);
+    EXPECT_EQ(classify(0, std::numeric_limits<float>::quiet_NaN(), 0.5f, cmw, amw, p, false, false), Eligibility::Dead);
+}
+
+TEST(MapEligibility, VolatileIsIsolatedOnlyWhenAsked) {
+    const VParams p;
+    const uint8_t f = static_cast<uint8_t>(kOccConfirmed | kVolatileFlag);
+    EXPECT_EQ(classify(f, 1.0f, 0.9f, 128 * kT, 128 * kT, p, false, false), Eligibility::Matchable);   // off / observe
+    EXPECT_EQ(classify(f, 1.0f, 0.9f, 128 * kT, 128 * kT, p, true, false), Eligibility::Unmatchable);  // apply
+}
+
+TEST(MapEligibility, AnchorNeedsConfirmedLowVAndAnchorWeight) {
+    const VParams p;
+    const float gate = 128 * kT;
+    EXPECT_EQ(classify(kOccConfirmed, gate, 0.2f, gate, gate, p, false, false), Eligibility::Anchor);
+    EXPECT_EQ(classify(kOccEmpty, gate, 0.0f, gate, gate, p, false, false), Eligibility::Matchable);      // 为空: V 再低也不是锚
+    EXPECT_EQ(classify(kOccOccupied, gate, 0.2f, gate, gate, p, false, false), Eligibility::Matchable);   // 待复核
+    EXPECT_EQ(classify(0, gate, 0.2f, gate, gate, p, false, false), Eligibility::Matchable);              // 未知
+    EXPECT_EQ(classify(kOccConfirmed, gate, 0.25f, gate, gate, p, false, false), Eligibility::Matchable); // V > exit
+    EXPECT_EQ(classify(kOccConfirmed, 100 * kT, 0.2f, gate, gate, p, false, false), Eligibility::Matchable); // W < 锚门
+    EXPECT_EQ(classify(static_cast<uint8_t>(kOccConfirmed | kVolatileFlag), gate, 0.0f, gate, gate, p, false, false),
+              Eligibility::Matchable);                                                                      // 易变点不是锚
+}
+
+TEST(MapEligibility, ConflictRemovesAnchorOnly) {
+    const VParams p;
+    const float gate = 128 * kT;
+    EXPECT_EQ(classify(kOccConfirmed, gate, 0.2f, gate, gate, p, false, true), Eligibility::Matchable);
+}
+
+TEST(MapEligibility, QIsWeightTimesOneMinusVSquared) {
+    EXPECT_NEAR(anchorQ(0.8f, kOccConfirmed, 0.5f), 0.8f * 0.25f, 1e-7);
+    EXPECT_FLOAT_EQ(anchorQ(1.0f, kOccConfirmed, 0.0f), 1.0f);
+    EXPECT_FLOAT_EQ(anchorQ(1.0f, kOccOccupied, 0.1f), 0.0f);   // 未学习: 不计入学习锚统计
+    EXPECT_FLOAT_EQ(anchorQ(1.0f, kOccEmpty, 0.0f), 0.0f);
+    EXPECT_FLOAT_EQ(anchorQ(std::numeric_limits<float>::quiet_NaN(), kOccConfirmed, 0.1f), 0.0f);
+}
+
+TEST(MapVolatility, ConstantsAreTheTaskBookValues) {
+    EXPECT_DOUBLE_EQ(kVolatilityHalfLife, 8.0);
+    EXPECT_FLOAT_EQ(kVolatilityEnter, 0.6f);
+    EXPECT_FLOAT_EQ(kVolatilityExit, 0.2f);
+    EXPECT_TRUE(VParams{}.valid());
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
