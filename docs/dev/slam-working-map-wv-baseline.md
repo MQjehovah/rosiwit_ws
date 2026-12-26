@@ -10,7 +10,7 @@
 | --- | --- |
 | 核心 | WSL `Ubuntu-22.04`，独立构建树 `src/rosiwit_slam/build`，C++17。新增测试文件后要重新配置 CMake（按 `test/test_*.cpp` 通配，配置期生效） |
 | ROS1 | WSL `Ubuntu-18.04`（melodic，GCC 7，PCL 1.8，gtest 1.8）。`catkin_make -j3` 构建库；catkin 的 gtest 目标不在默认构建里，要 `make -C build <目标>` 单独构建 |
-| ROS2 | 编译不了。`Ubuntu-24.04` 里没有安装 ROS2（`/opt/ros` 不存在），仓库用的 Docker 构建方式在这台机器上也不可用 |
+| ROS2 | （2026-12-26 更正）`Ubuntu-22.04` 里装有 ROS2 humble 与 colcon。`rosiwit_slam_ros2` 用 WSL 文件系统内的独立构建目录编译并运行它自己的测试。此前只查了 `Ubuntu-24.04`（那里确实没有 ROS2，也没有 Docker）就写下“编译不了”，是错的 |
 | 实车数据 | 没有。仓库里没有旧格式的工作图文件，也没有录包包 |
 
 ## 2. 核心套件结果
