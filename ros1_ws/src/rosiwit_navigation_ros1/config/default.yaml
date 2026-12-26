@@ -282,11 +282,14 @@ coverage_async_plan: false
 coverage_smooth_turns: false
 coverage_max_turn_curvature: 0.0   # 1/m，0 不额外约束
 coverage_optimize_order: false
+coverage_joint_order: false        # 跨分区方向、行序和换行联合搜索
+coverage_order_budget_ms: 20.0     # 仅计候选搜索，超时回退原行序
 coverage_compensate_tool: false
 coverage_edge_side: 0              # 边界环，+1 左，-1 右，0 由路径控制器执行
 coverage_tool_weight: 0.0          # 仅 coverage_controller_name=nmpc
 coverage_contouring: false
 coverage_continuous_progress: false # NMPC 连续进度，优先于离散档位
+coverage_joint_progress: false     # NMPC 联合优化，优先于分步和离散进度
 coverage_wheel_jerk_weight: 0.0    # 正值要求 drive_track
 coverage_nmpc_budget_ms: 0.0       # 0 不额外限制求解时间
 mppi_smooth_weight: 0.0            # 正值启用增量采样和加速度变化代价
@@ -301,6 +304,7 @@ drive_gyro_scale: 0.0              # gyro_z 转 rad/s 的有符号系数
 drive_slip_yaw_limit: 0.0          # rad/s，0 禁用
 drive_slip_linear_limit: 0.0       # m/s，需独立 ground_velocity
 drive_brush_current_limit: 0.0     # CleanInfo.motor_current_brush 原始单位
+drive_adaptive_limits: false       # 使用已标定的偏航、地速或电流反馈
 clean_feedback_required: false
 clean_feedback_timeout: 0.5        # s
 clean_brush_down: -1000            # 未标定，须配置实际下放枚举
@@ -314,11 +318,13 @@ coverage_quality_feedback: false
 coverage_resweep_dirt: false
 coverage_confirm_candidates: false
 coverage_verify_clean: false
+coverage_post_pass_inspection: false # 需工具反馈、quality_feedback 与 verify_clean
 coverage_retry_cells: 100
 coverage_retry_seconds: 60.0
 edge_supervision: false
 edge_cleaning_enabled: false
 edge_predictive: false
+edge_boundary_transitions: false   # 按当前扫描处理拐角、门洞和局部绕行
 edge_target_gap: 0.05              # 刷具外缘离墙距离
 edge_min_clearance: 0.04           # 车体最小间隙
 coverage_resolution: 0.05          # 与地图分辨率一致最好

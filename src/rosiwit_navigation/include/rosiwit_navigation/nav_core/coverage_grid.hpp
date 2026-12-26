@@ -14,8 +14,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#include <unordered_map>
 
 #include "rosiwit_navigation/nav_core/types.hpp"
+#include "rosiwit_navigation/nav_core/coverage_order.hpp"
 
 namespace rosiwit_navigation
 {
@@ -43,12 +45,15 @@ struct CoverageConfig
   double recovery_x = 0.0, recovery_y = 0.0;
   bool skip_rows = false;         // compare adjacent and odd/even connections
   bool smooth_turns = false, optimize_order = false, compensate_tool = false;
+  bool joint_order = false;
+  double order_budget_ms = 20.;
   double max_turn_curvature = 0;
   // Conservative axle-frame box containing the chassis footprint.
   double front = 0, rear = 0, half_width = 0;
   size_t retry_limit = 100;
   double recovery_arm = 0;
   bool quality_feedback = false;
+  bool post_pass_inspection = false;
   bool resweep_dirt = false;
   double obstacle_dilation = 0.10;  // 动态障碍点膨胀半径
   // 车体中心相对区域边界的内缩量. 设成 sweep_width/2 时, 清扫边缘由
@@ -80,6 +85,8 @@ struct ToolFeedback
 {
   bool valid = false, brushing = false, spraying = false, collecting = false;
   double swing = 0;
+  double stamp = 0;  // task clock, at the measured tool pose
+  double feedback_stamp = 0;  // zero for tools sampled together with pose
 };
 
 struct CleaningStats
@@ -129,8 +136,8 @@ public:
   void updateTools(const Pose2D & pose, const ToolFeedback & feedback);
   void breakSweep() { has_last_pose_ = false; }
   // Independent observations are in map coordinates. Only dirt may reopen a cell, once.
-  bool observeDefect(const Pose2D & point, bool water);
-  bool confirmClean(const Pose2D & point);
+  bool observeDefect(const Pose2D & point, bool water, double stamp = 0);
+  bool confirmClean(const Pose2D & point, double stamp = 0);
   bool sweptClear(const Pose2D & a, const Pose2D & b) const;
   CleaningStats cleaningStats() const;
 
@@ -169,7 +176,7 @@ public:
   /// "一次出完整 route, 再交给控制器" 架构.
   /// 返回 false = 没有剩余需要扫的行段.
   bool buildRoute(const Pose2D & pose, std::vector<Pose2D> & route,
-                  std::vector<CleaningLeg> * legs = nullptr) const;
+                  std::vector<CleaningLeg> * legs = nullptr, OrderReport * report = nullptr) const;
   // 把 seed 所在的未覆盖连通块整体标成 BLOCKED (A* 规划失败时用).
   size_t markComponentBlocked(const Pose2D & seed);
 
@@ -191,10 +198,16 @@ public:
   size_t dynamicCount() const;
 
 private:
+  bool buildRouteImpl(const Pose2D &, std::vector<Pose2D> &,
+                      std::vector<CleaningLeg> *, bool, OrderReport &) const;
   enum Quality : uint8_t { Pending = 1, Collected = 2, Wet = 4, Dirt = 8,
-                           Retried = 16, Verified = 32 };
+                           Retried = 16, Verified = 32, NeedsInspection = 64,
+                           AwaitingBrush = 128 };
   size_t retries_ = 0;
   std::vector<uint8_t> quality_;
+  std::vector<double> inspected_after_;
+  std::unordered_map<int,double> first_clean_;
+  void requireInspection(int i, double stamp);
   ToolFeedback previous_tools_;
   void stampTools(const Pose2D & pose, const ToolFeedback & feedback);
   int index(int mx, int my) const { return my * static_cast<int>(info_.width) + mx; }

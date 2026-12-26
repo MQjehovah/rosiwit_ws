@@ -16,6 +16,8 @@ class RearInspection
   std::string frame_, map_;
   double pitch_, front_;
   int contrast_, area_;
+  bool semantic_ = false;
+  int tile_ = 1;
   ros::Time last_;
 public:
   explicit RearInspection(ros::NodeHandle & nh) {
@@ -24,17 +26,37 @@ public:
     p.param<std::string>("map_frame",map_,"map");
     p.param("contrast",contrast_,35);
     p.param("min_area_px",area_,12);
+    p.param("semantic_bev",semantic_,false);
+    p.param("label_tile_px",tile_,8);
     if (!p.getParam("pixel_m",pitch_) || !p.getParam("front_x_m",front_) ||
-        !(pitch_>0 && pitch_<1) || !std::isfinite(front_) || front_>=0 || area_<=0)
+        !(pitch_>0 && pitch_<1) || !std::isfinite(front_) || front_>=0 || area_<=0 || tile_<1 || tile_>256)
       throw std::runtime_error("Calibrate pixel_m and front_x_m on the rectified rear crop first");
-    candidates_=nh.advertise<geometry_msgs::PointStamped>("cleaning_candidate",16);
-    image_=nh.subscribe("rear_floor_bev",1,&RearInspection::inspect,this);
+    candidates_=nh.advertise<geometry_msgs::PointStamped>(
+      semantic_ ? "cleaning_defect" : "cleaning_candidate",semantic_ ? 256 : 16);
+    image_=nh.subscribe(semantic_ ? "rear_floor_labels" : "rear_floor_bev",
+                        1,&RearInspection::inspect,this);
   }
   void inspect(const sensor_msgs::Image::ConstPtr & image) {
     if (image->encoding!="mono8" || image->header.stamp<=last_ || image->header.frame_id!=frame_) return;
+    if (image->header.stamp>ros::Time::now()) return;
     last_=image->header.stamp;
-    const auto points=rosiwit_navigation::core::inspectFloor(image->data,image->width,
-        image->height,image->step,contrast_,area_);
+    namespace core = rosiwit_navigation::core;
+    std::vector<core::FloorLabel> points;
+    if (semantic_) {
+      // Bound ROS message fan-out. Reject an undersized tile instead of
+      // silently dropping the last part of a frame.
+      const auto cols = (uint64_t(image->width)+tile_-1)/tile_;
+      const auto rows = (uint64_t(image->height)+tile_-1)/tile_;
+      if (cols>128 || rows>128 || cols*rows>128) {
+        ROS_WARN_THROTTLE(2,"rear_floor_labels exceeds 128 tiles, increase label_tile_px");
+        return;
+      }
+      points=core::sampleFloorLabels(image->data,image->width,image->height,image->step,tile_);
+    } else {
+      for (const auto & p : core::inspectFloor(image->data,image->width,
+           image->height,image->step,contrast_,area_))
+        points.push_back({p.column,p.row,p.streak ? 2 : 1});
+    }
     if (points.empty()) return;
     try {
       const auto tf=buffer_.lookupTransform(map_,frame_,last_,ros::Duration(.05));
@@ -45,7 +67,7 @@ public:
         local.point.y=(.5*image->width-p.column-.5)*pitch_;
         tf2::doTransform(local,out,tf);
         out.header.stamp=last_;
-        out.point.z=p.streak ? 2 : 1;
+        out.point.z=p.code;
         candidates_.publish(out);
       }
     } catch (const tf2::TransformException & e) {

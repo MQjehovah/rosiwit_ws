@@ -724,6 +724,121 @@ bool NmpcController::costmapArcBlocked(
   return false;
 }
 
+// Direct shooting with move blocking. Every candidate integrates both the
+// axle and the virtual station. Only the observed pose can advance s_cur_.
+bool NmpcController::solveJoint(const core::Pose2D & pose, double v0, double w0,
+                                double * a0, double * alpha0)
+{
+  const auto started = std::chrono::steady_clock::now();
+  const int n = params_.horizon;
+  const double dt = dt_;
+  auto expired = [&] {
+    return cfg_.nmpc_budget_ms > 0 && std::chrono::duration<double,std::milli>(
+      std::chrono::steady_clock::now()-started).count() > cfg_.nmpc_budget_ms;
+  };
+  NmpcParams weights = params_;
+  weights.lag_weight = std::max(1., weights.weight_path);
+  const double progress_weight = std::max(1., weights.weight_velocity);
+  auto cap = [&](const NmpcReference & r, double s) {
+    return std::min({max_vx_, std::fabs(r.v), r.v_limit,
+                     .5*std::max(0.,s_total_-s)});
+  };
+  NmpcReference start;
+  refAt(s_cur_, &start);
+  const double desired = cap(start,s_cur_);
+  std::vector<Control> best(n);
+  if (warm_start_ && static_cast<int>(u_seq_.size()) == n) {
+    for (int k=0; k<n; ++k) best[k] = u_seq_[std::min(n-1,k+1)];
+  } else {
+    const double curvature = idx_ < kappa_.size() ? kappa_[idx_] : 0.;
+    for (auto & u : best) {
+      u.a = std::clamp((std::copysign(desired,start.v)-v0)/(n*dt), -max_ax_, max_ax_);
+      u.alpha = std::clamp((desired*curvature-w0)/(n*dt), -max_aw_, max_aw_);
+      u.progress_speed = desired;
+    }
+  }
+  auto rollout = [&](const std::vector<Control> & seq, double * first) {
+    Vec5 x;
+    x << pose.x,pose.y,normAngle(pose.theta),v0,w0,last_a_,last_alpha_;
+    double station = s_cur_, speed = std::fabs(v0), cost = 0.;
+    NmpcReference ref = start;
+    for (int k=0; k<n; ++k) {
+      const auto & u = seq[k];
+      const double target = cap(ref,station);
+      const double next = std::min(target,std::clamp(u.progress_speed,
+        std::max(0.,speed-max_ax_*dt),speed+max_ax_*dt));
+      if (!k && first) *first = next;
+      station = std::min(s_total_,station+dt*next);
+      refAt(station,&ref);
+      auto tracking = ref;
+      tracking.v = std::copysign(next,ref.v);
+      const Vec2 input(u.a,u.alpha);
+      Vec5 predicted;
+      dynamics(x,input,dt,max_vx_,max_vw_,&predicted);
+      // Apply the command for the first interval, as in the output arc check.
+      predicted[0] += dt*(predicted[3]-x[3])*std::cos(x[2]);
+      predicted[1] += dt*(predicted[3]-x[3])*std::sin(x[2]);
+      predicted[2] = normAngle(x[2]+dt*predicted[4]);
+      predicted[5] = x[5];
+      predicted[6] = x[6];
+      cost += stageCost(predicted,input,x[5],tracking,weights,obstacles_,nullptr);
+      cost += progress_weight*((target-next)*(target-next) + .25*(speed-next)*(speed-next));
+      speed = next;
+      x = predicted;
+      x[5] = u.a;
+      x[6] = u.alpha;
+    }
+    return cost + terminalCost(x,ref,weights,nullptr);
+  };
+  double value = rollout(best,nullptr);
+  // Overlap triangular control increments so shifting the horizon does not
+  // inject a whole block's acceleration change into a single wheel sample.
+  // Coupled acceleration/progress probes also allow departure from rest.
+  const int block = (n+4)/5;
+  for (int it=0; it<params_.iterations; ++it) {
+    const double step = std::ldexp(1.,-it);
+    for (int j=0; j<n; j+=block) {
+      for (int axis=0; axis<4; ++axis) {
+        if (expired()) return false;
+        const auto base = best;
+        const double center = value;
+        auto probe = [&](double sign) {
+          auto candidate = base;
+          for (int k=j; k<std::min(n,j+2*block-1); ++k) {
+            const double delta = sign*step*(1.-std::fabs(k-j+1.-block)/block);
+            auto & u = candidate[k];
+            if (axis==0 || axis==3)
+              u.a = std::clamp(u.a + delta*max_ax_,-max_ax_,max_ax_);
+            if (axis==1)
+              u.alpha = std::clamp(u.alpha + delta*max_aw_,-max_aw_,max_aw_);
+            if (axis>=2)
+              u.progress_speed = std::clamp(u.progress_speed + delta*max_vx_,0.,max_vx_);
+          }
+          const double score = rollout(candidate,nullptr);
+          if (score < value) { value = score; best.swap(candidate); }
+          return score;
+        };
+        const double minus=probe(-1.), plus=probe(1.);
+        // Refine between the probes. Coarse discrete steps alone leave the
+        // steering stuck inside a dead band and cause wheel jerk at its edge.
+        const double curvature = plus+minus-2*center;
+        if (curvature>1e-9 && std::isfinite(curvature)) {
+          const double optimum = .5*(minus-plus)/curvature;
+          if (std::fabs(optimum)<1. && std::fabs(optimum)>1e-6) probe(optimum);
+        }
+      }
+    }
+  }
+  if (!std::isfinite(value) || expired()) return false;
+  double first = 0;
+  last_cost_ = rollout(best,&first);
+  rate_ = desired > 0 ? first/desired : 0.;
+  *a0 = best.front().a;
+  *alpha0 = best.front().alpha;
+  u_seq_.swap(best);
+  return true;
+}
+
 bool NmpcController::solve(
   double px, double py, double theta, double v0, double w0,
   double * a0, double * alpha0)
@@ -1032,7 +1147,7 @@ core::VelocityCommand NmpcController::computeVelocityCommand(
   const double delta = std::min(0.1, dt_*0.5);
   const double rates[] = {selected_rate_, std::min(1., selected_rate_+delta),
                           std::max(.5, selected_rate_-delta)};
-  const bool discrete = cfg_.nmpc_contouring && !cfg_.nmpc_continuous_progress;
+  const bool discrete = !cfg_.nmpc_joint_progress && cfg_.nmpc_contouring && !cfg_.nmpc_continuous_progress;
   for (int i=0; i<(discrete ? 3 : 1); ++i) {
     const double rate = discrete ? rates[i] : 1.;
     if (i && rate == rates[0]) continue;
@@ -1040,7 +1155,10 @@ core::VelocityCommand NmpcController::computeVelocityCommand(
     warm_start_ = seeded;
     u_seq_ = seed;
     double a, alpha;
-    if (!solve(current_pose.x, current_pose.y, current_pose.theta, v0, w0, &a, &alpha))
+    const bool solved = cfg_.nmpc_joint_progress
+      ? solveJoint(current_pose,v0,w0,&a,&alpha)
+      : solve(current_pose.x, current_pose.y, current_pose.theta, v0, w0, &a, &alpha);
+    if (!solved)
       continue;
     const double score = last_cost_ + params_.horizon * (
         0.25*params_.weight_velocity*(1-rate)*(1-rate) +
@@ -1177,9 +1295,9 @@ std::string NmpcController::getDiagnostics() const
   std::snprintf(
     buf, sizeof(buf),
     "controller=nmpc out_v=%.3f out_w=%.3f idx=%zu/%zu s=%.2f/%.2f "
-    "cost=%.3f solve_ms=%.3f progress_rate=%.2f",
+    "cost=%.3f solve_ms=%.3f progress_rate=%.2f joint=%d",
     last_output_v_, last_output_w_, idx_, path_.points.size(),
-    s_cur_, s_total_, last_cost_, last_solve_ms_, selected_rate_);
+    s_cur_, s_total_, last_cost_, last_solve_ms_, selected_rate_,int(cfg_.nmpc_joint_progress));
   return std::string(buf);
 }
 

@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <array>
+#include <map>
 #include <queue>
 #include <utility>
 
@@ -59,6 +61,9 @@ bool CoverageGrid::initialize(const CostmapGridInfo & info,
   const size_t n = static_cast<size_t>(info_.width) * info_.height;
   cells_.assign(n, CoverageCell::OUTSIDE);
   quality_.assign(config_.quality_feedback || config_.recovery_width > 0 ? n : 0, 0);
+  if (config_.post_pass_inspection && !config_.quality_feedback) return ready_ = false;
+  inspected_after_.assign(config_.post_pass_inspection ? n : 0,0.);
+  first_clean_.clear();
   previous_tools_ = {};
   breakSweep();
   dynamic_.assign(n, 0);
@@ -321,15 +326,33 @@ void CoverageGrid::stampTools(const Pose2D & p, const ToolFeedback & f)
         const int i = index(mx, my);
         if (dynamic_[i] || (cells_[i] != CoverageCell::UNCOVERED &&
                             cells_[i] != CoverageCell::COVERED)) continue;
+        if (!inspected_after_.empty()) {
+          const double feedback = f.feedback_stamp == 0 ? f.stamp : f.feedback_stamp;
+          if (!std::isfinite(f.stamp) || !std::isfinite(feedback) ||
+              f.stamp <= 0 || feedback <= 0 || feedback > f.stamp) continue;
+          if ((quality_[i] & (AwaitingBrush | Wet)) && feedback <= inspected_after_[i])
+            continue;  // no stale tool state may acknowledge a newer defect
+        }
         if (bar) {
-          if (quality_[i] & Pending) quality_[i] = (quality_[i] & ~Pending) | Collected;
+          if (quality_[i] & Pending) {
+            quality_[i] = (quality_[i] & ~Pending) | Collected;
+            requireInspection(i,f.stamp);
+          }
         } else {
           if (f.brushing) {
+            if (!inspected_after_.empty() && (quality_[i] & AwaitingBrush)) {
+              quality_[i] &= ~AwaitingBrush;
+              requireInspection(i,f.stamp);
+            } else if (cells_[i] == CoverageCell::UNCOVERED) {
+              requireInspection(i,f.stamp);
+            }
             cells_[i] = CoverageCell::COVERED;
             covered_history_[i] = 1;
           }
-          if (f.spraying && config_.recovery_width > 0)
+          if (f.spraying && config_.recovery_width > 0) {
+            requireInspection(i,f.stamp);
             quality_[i] = (quality_[i] & ~Collected) | Pending;
+          }
         }
       }
     }
@@ -354,6 +377,8 @@ void CoverageGrid::updateTools(const Pose2D & pose, const ToolFeedback & f)
   if (has_last_pose_) {
     ToolFeedback both{true, f.brushing && previous_tools_.brushing,
       f.spraying && previous_tools_.spraying, f.collecting && previous_tools_.collecting};
+    both.stamp = f.stamp;
+    both.feedback_stamp = f.feedback_stamp;
     const double radius = std::max(std::hypot(config_.tool_offset_x, config_.tool_offset_y),
         std::hypot(config_.recovery_x, config_.recovery_y) + config_.recovery_width*0.5);
     const double angle = std::remainder(pose.theta - last_pose_.theta, 2*M_PI);
@@ -377,7 +402,16 @@ void CoverageGrid::updateTools(const Pose2D & pose, const ToolFeedback & f)
   has_last_pose_ = true;
 }
 
-bool CoverageGrid::observeDefect(const Pose2D & point, bool water)
+void CoverageGrid::requireInspection(int i, double stamp)
+{
+  if (inspected_after_.empty()) return;
+  quality_[i] = (quality_[i] & ~Verified) | NeedsInspection;
+  first_clean_.erase(i);
+  if (std::isfinite(stamp) && stamp>0)
+    inspected_after_[i] = std::max(inspected_after_[i],stamp);
+}
+
+bool CoverageGrid::observeDefect(const Pose2D & point, bool water, double stamp)
 {
   int x, y;
   if (!ready_ || !config_.quality_feedback || quality_.empty() ||
@@ -386,18 +420,23 @@ bool CoverageGrid::observeDefect(const Pose2D & point, bool water)
   const int i = index(x, y);
   if (dynamic_[i]) return false;
   auto & q = quality_[i];
+  if (!inspected_after_.empty() &&
+      (!std::isfinite(stamp) || stamp<=0 || stamp<inspected_after_[i])) return false;
   if (water && (q & Retried) && cells_[i] == CoverageCell::UNCOVERED) {
     // A later wet observation vetoes an already scheduled dirt retry.
     cells_[i] = CoverageCell::COVERED;
     covered_history_[i] = 1;
   }
   if (cells_[i] != CoverageCell::COVERED) return false;
+  requireInspection(i,stamp);
   q &= ~Verified;
   if (water) {
     q = (q & ~Collected) | Wet | Pending;
     return false;
   }
   q |= Dirt;
+  // A pair of clean frames cannot close an unserviced or over-budget defect.
+  if (!inspected_after_.empty()) q |= AwaitingBrush;
   if (!config_.resweep_dirt || (q & (Retried | Pending | Wet))) return false;
   if (retries_ >= config_.retry_limit) return false;
   ++retries_;
@@ -407,16 +446,25 @@ bool CoverageGrid::observeDefect(const Pose2D & point, bool water)
   return true;
 }
 
-bool CoverageGrid::confirmClean(const Pose2D & p)
+bool CoverageGrid::confirmClean(const Pose2D & p, double stamp)
 {
   int x, y;
   if (!ready_ || quality_.empty() || !std::isfinite(p.x+p.y) ||
       !worldToCell(p.x,p.y,x,y)) return false;
   const int i = index(x,y);
   auto & q = quality_[i];
-  if (dynamic_[i] || cells_[i] != CoverageCell::COVERED ||
-      !(q & (Wet|Dirt)) || (q & Pending)) return false;
-  q = (q & ~(Wet|Dirt)) | Verified;
+  if (dynamic_[i] || cells_[i] != CoverageCell::COVERED || (q & Pending)) return false;
+  if (!inspected_after_.empty()) {
+    if (!(q & NeedsInspection) || (q & AwaitingBrush) || !std::isfinite(stamp) ||
+        inspected_after_[i]<=0 ||
+        stamp <= inspected_after_[i]) return false;
+    auto & first=first_clean_[i];
+    if (first==0 || stamp-first>1.) { first=stamp; return false; }
+    if (stamp-first<.08) return false;
+    first_clean_.erase(i);
+    inspected_after_[i]=stamp;
+  } else if (!(q & (Wet|Dirt))) return false;
+  q = (q & ~(Wet|Dirt|NeedsInspection)) | Verified;
   return true;
 }
 
@@ -430,7 +478,7 @@ CleaningStats CoverageGrid::cleaningStats() const
     stats.dirt_alerts += !!(bits & Dirt);
     stats.retries += !!(bits & Retried);
     stats.verified += !!(bits & Verified);
-    stats.unresolved += !!(bits & (Wet|Dirt));
+    stats.unresolved += !!(bits & (Wet|Dirt|NeedsInspection));
   }
   return stats;
 }
@@ -899,7 +947,23 @@ bool CoverageGrid::sweptClear(const Pose2D & a, const Pose2D & b) const
 }
 
 bool CoverageGrid::buildRoute(const Pose2D & pose, std::vector<Pose2D> & route,
-                              std::vector<CleaningLeg> * legs) const
+                              std::vector<CleaningLeg> * legs, OrderReport * report) const
+{
+  OrderReport result;
+  bool ok = buildRouteImpl(pose,route,legs,config_.joint_order,result);
+  if (!ok && result.selected) {
+    // Never keep a cheaper ordering that failed the full swept body check.
+    result.selected = false;
+    result.fallback = true;
+    ok = buildRouteImpl(pose,route,legs,false,result);
+  }
+  if (report) *report = result;
+  return ok;
+}
+
+bool CoverageGrid::buildRouteImpl(const Pose2D & pose, std::vector<Pose2D> & route,
+                                  std::vector<CleaningLeg> * legs, bool optimize,
+                                  OrderReport & report) const
 {
   route.clear();
   if (legs) legs->clear();
@@ -1349,6 +1413,15 @@ bool CoverageGrid::buildRoute(const Pose2D & pose, std::vector<Pose2D> & route,
     }
     return true;
   };
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point deadline;
+  bool costing = false;
+  auto expired = [&] { return costing && Clock::now() >= deadline; };
+  // Query all destinations of a traversal from one incrementally expanded
+  // BFS tree. Only one tree lives at a time, even for a large grid.
+  std::vector<int> parent;
+  std::queue<int> q;
+  int tree_root = -1;
   auto gridPath = [&](const Pose2D & a, const Pose2D & b, std::vector<Pose2D> & out) {
     int ax = 0;
     int ay = 0;
@@ -1356,16 +1429,20 @@ bool CoverageGrid::buildRoute(const Pose2D & pose, std::vector<Pose2D> & route,
     int by = 0;
     if (!worldToCell(a.x, a.y, ax, ay) || !worldToCell(b.x, b.y, bx, by)) { return false; }
     if (!cellPassable(ax, ay) || !cellPassable(bx, by)) { return false; }
-    std::vector<int> parent(cells_.size(), -1);
-    std::queue<int> q;
     const int start = index(ax, ay);
     const int goal = index(bx, by);
-    parent[start] = start;
-    q.push(start);
-    bool found = (start == goal);
+    if (!costing || tree_root != start) {
+      parent.assign(cells_.size(),-1);
+      q = {};
+      tree_root = start;
+      parent[start] = start;
+      q.push(start);
+    }
     const int ddx[4] = {-1, 1, 0, 0};
     const int ddy[4] = {0, 0, -1, 1};
-    while (!q.empty() && !found) {
+    unsigned expanded = 0;
+    while (!q.empty() && parent[goal]<0) {
+      if (costing && !(expanded++ % 64) && expired()) return false;
       const int cur = q.front();
       q.pop();
       const int cx = cur % W;
@@ -1378,14 +1455,10 @@ bool CoverageGrid::buildRoute(const Pose2D & pose, std::vector<Pose2D> & route,
         if (parent[ni] >= 0) { continue; }
         if (!passable(nx, ny, true)) { continue; }
         parent[ni] = cur;
-        if (ni == goal) {
-          found = true;
-          break;
-        }
         q.push(ni);
       }
     }
-    if (!found) { return false; }
+    if (parent[goal]<0) { return false; }
     std::vector<Pose2D> raw;
     for (int c = goal; c != start; c = parent[c]) {
       raw.push_back(cellToWorld(c % W, c / W));
@@ -1397,6 +1470,7 @@ bool CoverageGrid::buildRoute(const Pose2D & pose, std::vector<Pose2D> & route,
     out.push_back(raw.front());
     size_t i = 0;
     while (i + 1 < raw.size()) {
+      if (expired()) return false;
       size_t j = i + 1;
       for (size_t k = raw.size() - 1; k > i + 1; --k) {
         if (lineClear(raw[i], raw[k])) {
@@ -1532,104 +1606,196 @@ bool CoverageGrid::buildRoute(const Pose2D & pose, std::vector<Pose2D> & route,
   for (size_t i = 0; i < cell_swaths.size(); ++i) {
     if (!cell_swaths[i].empty()) { pending.push_back(i); }
   }
-  while (!pending.empty()) {
-    size_t pick = pending.size();
-    double best = std::numeric_limits<double>::max();
-    bool reversed = false;
-    for (size_t k = 0; k < pending.size(); ++k) {
-      const auto & sws = cell_swaths[pending[k]];
-      const double d_forward = prev.distanceTo(
-        cellToWorld(sws.front().mx0, sws.front().my0));
-      const double d_backward = prev.distanceTo(
-        cellToWorld(sws.back().mx1, sws.back().my1));
-      if (std::min(d_forward, d_backward) < best) {
-        best = std::min(d_forward, d_backward);
-        pick = k;
-        reversed = (d_backward < d_forward);
+  using Stroke = std::pair<Pose2D,Pose2D>;
+  auto prepare = [&](Stroke row) {
+    const double h = std::atan2(row.second.y-row.first.y,row.second.x-row.first.x);
+    row.first.theta = row.second.theta = h;
+    if (config_.compensate_tool) {
+      const double c=std::cos(h), s=std::sin(h);
+      auto shifted = row;
+      for (auto * p : {&shifted.first,&shifted.second}) {
+        p->x -= c*config_.tool_offset_x-s*config_.tool_offset_y;
+        p->y -= s*config_.tool_offset_x+c*config_.tool_offset_y;
       }
+      if (lineClear(shifted.first,shifted.second)) return shifted;
     }
-    if (pick >= pending.size()) { break; }
-    const size_t cid = pending[pick];
-    pending.erase(pending.begin() + static_cast<long>(pick));
-
-    std::vector<std::pair<Pose2D, Pose2D>> strokes;
-    for (const auto & sw : cell_swaths[cid]) {
-      strokes.push_back(std::make_pair(cellToWorld(sw.mx0, sw.my0),
-                                       cellToWorld(sw.mx1, sw.my1)));
-    }
-    if (reversed) {
-      std::reverse(strokes.begin(), strokes.end());
-      for (auto & st : strokes) { std::swap(st.first, st.second); }
-    }
-    // Compare only fully feasible, parallel half-circle connections. Never
-    // discard a swath or exchange endpoints without restoring its direction.
-    if ((config_.skip_rows || config_.optimize_order) &&
-        config_.turn_radius > 0 && strokes.size() >= 3) {
-      auto alternate = strokes;
-      const size_t n = strokes.size();
-      size_t j = 0;
-      for (size_t i = 0; i < n; i += 2) alternate[j++] = strokes[i];
-      for (size_t i = n; i-- > 0;) if (i%2) alternate[j++] = strokes[i];
-      auto score = [&](auto & rows) {
-        double cost = 0;
-        for (size_t i = 1; i < n; ++i) {
-          const auto & a = rows[i-1];
-          auto & b = rows[i];
-          const double yaw = std::atan2(a.second.y-a.first.y, a.second.x-a.first.x);
-          if ((b.second.x-b.first.x)*std::cos(yaw) + (b.second.y-b.first.y)*std::sin(yaw) > 0)
-            std::swap(b.first,b.second);
-          if (!appendArcTurn(a.second,b.first,yaw,true)) return 1e12;
-          const double r = a.second.distanceTo(b.first)*0.5;
-          // Integrate curvature squared and add the outside strip missed by the bar.
-          const double side = std::copysign(1., (b.first.y-a.second.y)*std::cos(yaw)
-            - (b.first.x-a.second.x)*std::sin(yaw));
-          const double outer = std::hypot(config_.tool_offset_x, r-side*config_.tool_offset_y)
-            + config_.tool_width/2;
-          const double recovered = std::hypot(config_.recovery_x,
-            std::fabs(r-side*config_.recovery_y)+config_.recovery_width/2);
-          const double miss = config_.recovery_width > 0 ? std::max(0., outer-recovered) : 0.;
-          cost += M_PI*(r + config_.tool_width*config_.tool_width/r + 4*miss);
-        }
-        return cost;
-      };
-      auto adjacent = strokes;
-      double best_cost = score(adjacent);
-      if (config_.skip_rows) {
-        const double cost = score(alternate);
-        if (cost < best_cost) { best_cost = cost; strokes.swap(alternate); }
+    return row;
+  };
+  std::vector<Stroke> joint;
+  if (optimize && !pending.empty()) {
+    const auto start = Clock::now();
+    report.partitions = pending.size();
+    costing = true;
+    const double ms = std::isfinite(config_.order_budget_ms)
+      ? std::clamp(config_.order_budget_ms,0.,1000.) : 0.;
+    deadline = start+std::chrono::microseconds(static_cast<int64_t>(1000*ms));
+    const double inf = std::numeric_limits<double>::infinity();
+    auto connectionCost = [&](const Pose2D & a, const Pose2D & b) {
+      if (expired()) return inf;
+      const double turn = std::fabs(std::remainder(b.theta-a.theta,2*M_PI));
+      if (turn > M_PI-.05 && appendArcTurn(a,b,a.theta,true)) {
+        const double r = .5*a.distanceTo(b);
+        const double side = std::copysign(1.,(b.y-a.y)*std::cos(a.theta)-(b.x-a.x)*std::sin(a.theta));
+        const double brush = std::hypot(config_.tool_offset_x,r-side*config_.tool_offset_y)+config_.tool_width/2;
+        const double bar = std::hypot(config_.recovery_x,
+          std::fabs(r-side*config_.recovery_y)+config_.recovery_width/2);
+        const double miss = config_.recovery_width>0 ? std::max(0.,brush-bar) : 0.;
+        return M_PI*(r+config_.tool_width*config_.tool_width/r+4*miss);
       }
-      if (config_.optimize_order) {
-        // Evaluate full traversals with different lane strides. Alternate
-        // directions between groups so the last lane never wraps to row 0.
-        const auto original = adjacent;
-        for (size_t stride=2; stride<=std::min<size_t>(8,n-1); ++stride) {
-          auto candidate = original;
-          size_t pos = 0;
-          for (size_t k=0; k<stride; ++k) {
-            const size_t count = 1+(n-1-k)/stride;
-            for (size_t j=0; j<count; ++j)
-              candidate[pos++] = original[k+stride*(k%2 ? count-1-j : j)];
+      const double pivot = std::max(.1,config_.half_width) +
+        std::hypot(config_.tool_offset_x,config_.tool_offset_y);
+      if (a.distanceTo(b)<=res) return pivot*turn;
+      std::vector<Pose2D> path;
+      if (lineClear(a,b)) path = {a,b};
+      else if (!gridPath(a,b,path)) return inf;
+      double cost=0, yaw=a.theta;
+      for (size_t k=1;k<path.size();++k) {
+        const double h=std::atan2(path[k].y-path[k-1].y,path[k].x-path[k-1].x);
+        cost += path[k-1].distanceTo(path[k])+pivot*std::fabs(std::remainder(h-yaw,2*M_PI));
+        yaw=h;
+      }
+      return cost+pivot*std::fabs(std::remainder(b.theta-yaw,2*M_PI));
+    };
+    std::vector<Traversal> options;
+    if (pending.size()<=9) {
+      for (size_t g=0;g<pending.size() && !expired();++g) {
+        const auto & sws=cell_swaths[pending[g]];
+        const size_t n=sws.size();
+        for (size_t stride=1;stride<=std::min<size_t>(3,n) && !expired();++stride) {
+          std::vector<size_t> order;
+          for (size_t k=0;k<stride;++k) {
+            const size_t count=1+(n-1-k)/stride;
+            for (size_t j=0;j<count;++j) order.push_back(k+stride*(k%2?count-1-j:j));
           }
-          const double cost = score(candidate);
-          if (cost < best_cost) { best_cost = cost; strokes.swap(candidate); }
+          for (int mode=0;mode<(n==1?2:4) && !expired();++mode) {
+            Traversal t{g,{},0};
+            for (size_t i=0;i<n && !expired();++i) {
+              const auto & sw=sws[order[(mode&2)?n-1-i:i]];
+              Stroke row{cellToWorld(sw.mx0,sw.my0),cellToWorld(sw.mx1,sw.my1)};
+              const bool reverse = i ? std::cos(t.rows.back().second.theta-
+                std::atan2(row.second.y-row.first.y,row.second.x-row.first.x))>0 : (mode&1);
+              if (reverse) std::swap(row.first,row.second);
+              row=prepare(row);
+              if (i) t.internal += connectionCost(t.rows.back().second,row.first);
+              if (!std::isfinite(t.internal)) break;
+              t.rows.push_back(row);
+            }
+            if (t.rows.size()==n) options.push_back(std::move(t));
+          }
+        }
+      }
+    }
+    // Different strides can share directed endpoints. Reuse their BFS and
+    // turn costs only for this immutable grid and this planning request.
+    std::map<std::array<double,6>,double> cache;
+    auto link = [&](const Pose2D & a, const Pose2D & b) {
+      const std::array<double,6> key{a.x,a.y,a.theta,b.x,b.y,b.theta};
+      auto entry = cache.emplace(key,inf);
+      if (entry.second) entry.first->second = connectionCost(a,b);
+      return entry.first->second;
+    };
+    const auto order=chooseTraversals(prev,pending.size(),options,link,expired,report.cost);
+    for (auto i : order) joint.insert(joint.end(),options[i].rows.begin(),options[i].rows.end());
+    report.timeout=expired();
+    costing=false;
+    report.elapsed_ms=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+    if (report.timeout) joint.clear();
+    report.selected=!joint.empty();
+    report.fallback=!report.selected;
+    if (report.selected) pending.clear();
+  }
+  while (!pending.empty() || !joint.empty()) {
+    std::vector<Stroke> strokes;
+    if (!joint.empty()) {
+      strokes.swap(joint);
+    } else {
+      size_t pick = pending.size();
+      double best = std::numeric_limits<double>::max();
+      bool reversed = false;
+      for (size_t k = 0; k < pending.size(); ++k) {
+        const auto & sws = cell_swaths[pending[k]];
+        const double d_forward = prev.distanceTo(
+          cellToWorld(sws.front().mx0, sws.front().my0));
+        const double d_backward = prev.distanceTo(
+          cellToWorld(sws.back().mx1, sws.back().my1));
+        if (std::min(d_forward, d_backward) < best) {
+          best = std::min(d_forward, d_backward);
+          pick = k;
+          reversed = (d_backward < d_forward);
+        }
+      }
+      if (pick >= pending.size()) { break; }
+      const size_t cid = pending[pick];
+      pending.erase(pending.begin() + static_cast<long>(pick));
+
+      for (const auto & sw : cell_swaths[cid]) {
+        strokes.push_back(std::make_pair(cellToWorld(sw.mx0, sw.my0),
+                                         cellToWorld(sw.mx1, sw.my1)));
+      }
+      if (reversed) {
+        std::reverse(strokes.begin(), strokes.end());
+        for (auto & st : strokes) { std::swap(st.first, st.second); }
+      }
+      // Compare only fully feasible, parallel half-circle connections. Never
+      // discard a swath or exchange endpoints without restoring its direction.
+      if ((config_.skip_rows || config_.optimize_order) &&
+          config_.turn_radius > 0 && strokes.size() >= 3) {
+        auto alternate = strokes;
+        const size_t n = strokes.size();
+        size_t j = 0;
+        for (size_t i = 0; i < n; i += 2) alternate[j++] = strokes[i];
+        for (size_t i = n; i-- > 0;) if (i%2) alternate[j++] = strokes[i];
+        auto score = [&](auto & rows) {
+          double cost = 0;
+          for (size_t i = 1; i < n; ++i) {
+            const auto & a = rows[i-1];
+            auto & b = rows[i];
+            const double yaw = std::atan2(a.second.y-a.first.y, a.second.x-a.first.x);
+            if ((b.second.x-b.first.x)*std::cos(yaw) + (b.second.y-b.first.y)*std::sin(yaw) > 0)
+              std::swap(b.first,b.second);
+            if (!appendArcTurn(a.second,b.first,yaw,true)) return 1e12;
+            const double r = a.second.distanceTo(b.first)*0.5;
+            // Integrate curvature squared and add the outside strip missed by the bar.
+            const double side = std::copysign(1., (b.first.y-a.second.y)*std::cos(yaw)
+              - (b.first.x-a.second.x)*std::sin(yaw));
+            const double outer = std::hypot(config_.tool_offset_x, r-side*config_.tool_offset_y)
+              + config_.tool_width/2;
+            const double recovered = std::hypot(config_.recovery_x,
+              std::fabs(r-side*config_.recovery_y)+config_.recovery_width/2);
+            const double miss = config_.recovery_width > 0 ? std::max(0., outer-recovered) : 0.;
+            cost += M_PI*(r + config_.tool_width*config_.tool_width/r + 4*miss);
+          }
+          return cost;
+        };
+        auto adjacent = strokes;
+        double best_cost = score(adjacent);
+        if (config_.skip_rows) {
+          const double cost = score(alternate);
+          if (cost < best_cost) { best_cost = cost; strokes.swap(alternate); }
+        }
+        if (config_.optimize_order) {
+          // Evaluate full traversals with different lane strides. Alternate
+          // directions between groups so the last lane never wraps to row 0.
+          const auto original = adjacent;
+          for (size_t stride=2; stride<=std::min<size_t>(8,n-1); ++stride) {
+            auto candidate = original;
+            size_t pos = 0;
+            for (size_t k=0; k<stride; ++k) {
+              const size_t count = 1+(n-1-k)/stride;
+              for (size_t j=0; j<count; ++j)
+                candidate[pos++] = original[k+stride*(k%2 ? count-1-j : j)];
+            }
+            const double cost = score(candidate);
+            if (cost < best_cost) { best_cost = cost; strokes.swap(candidate); }
+          }
         }
       }
     }
     for (auto st : strokes) {
-      if (config_.compensate_tool) {
-        const double h = std::atan2(st.second.y-st.first.y, st.second.x-st.first.x);
-        const double c = std::cos(h), s = std::sin(h);
-        auto shift = [&](Pose2D p) {
-          p.x -= c*config_.tool_offset_x-s*config_.tool_offset_y;
-          p.y -= s*config_.tool_offset_x+c*config_.tool_offset_y;
-          return p;
-        };
-        const auto a = shift(st.first), b = shift(st.second);
-        if (lineClear(a,b)) st = {a,b};
-      }
+      if (!report.selected && config_.compensate_tool) st=prepare(st);
       bool arc_done = false;
       if (std::hypot(st.first.x - prev.x, st.first.y - prev.y) > 0.5 * res) {
-        arc_done = appendArcTurn(prev, st.first, prev_heading);
+        arc_done = (!report.selected || std::cos(st.first.theta-prev_heading)<-.9988) && appendArcTurn(prev, st.first, prev_heading);
       }
       if (arc_done) {
         const Pose2D end = route.back();

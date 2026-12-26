@@ -121,6 +121,13 @@ if kill -0 "$NODE_PID" 2>/dev/null; then
         2>&1 | tee "$ROS_HOME/driver.log"
     rc=${PIPESTATUS[0]}
 fi
+if [ "$rc" = 0 ] && [ "${NAV_TEST_REAR:-0}" = 1 ]; then
+    # Driver has stopped publishing /clock. Use wall time for the isolated TF test.
+    rosparam set /use_sim_time false || exit 2
+    timeout -k 3s 20s python -u "$here/../test/rear_labels_smoke.py" \
+        2>&1 | tee "$ROS_HOME/rear.log"
+    rc=${PIPESTATUS[0]}
+fi
 echo "driver_exit=$rc" >>"$ROS_HOME/status"
 stop_node || rc=1
 if [ "$rc" -ne 0 ]; then tail -60 "$ROS_HOME/movebase_smoke_node.log"; fi

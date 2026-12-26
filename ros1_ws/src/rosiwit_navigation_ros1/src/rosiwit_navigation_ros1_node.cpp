@@ -77,6 +77,7 @@
 #include "rosiwit_navigation/nav_core/footprint.hpp"
 #include "rosiwit_navigation/nav_core/localization_health.hpp"
 #include "rosiwit_navigation/nav_core/edge_cleaning.hpp"
+#include "rosiwit_navigation/nav_core/edge_transitions.hpp"
 #include "rosiwit_navigation/nav_core/path_centering.hpp"
 #include <xzrobot_ros_dependency/SlamInfo.h>
 #include <xzrobot_ros_dependency/VirtualObstacles.h>
@@ -561,10 +562,13 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     pnh_.param("coverage_smooth_turns", coverage_config_.smooth_turns, false);
     pnh_.param("coverage_max_turn_curvature", coverage_config_.max_turn_curvature, 0.);
     pnh_.param("coverage_optimize_order", coverage_config_.optimize_order, false);
+    pnh_.param("coverage_joint_order", coverage_config_.joint_order, false);
+    pnh_.param("coverage_order_budget_ms", coverage_config_.order_budget_ms, 20.);
     pnh_.param("coverage_compensate_tool", coverage_config_.compensate_tool, false);
     pnh_.param("coverage_async_plan", coverage_async_, false);
     pnh_.param("coverage_edge_side", coverage_edge_side_, 0);
     pnh_.param("edge_supervision", edge_supervision_, false);
+    pnh_.param("edge_boundary_transitions", edge_transitions_, false);
     pnh_.param("coverage_swing_feedback", swing_feedback_, false);
     pnh_.param("coverage_recovery_arm", coverage_config_.recovery_arm, 0.);
     pnh_.param("coverage_confirm_candidates", confirm_candidates_, false);
@@ -576,6 +580,7 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     pnh_.param("coverage_recovery_y", coverage_config_.recovery_y, 0.0);
     pnh_.param("coverage_recovery_width", coverage_config_.recovery_width, 0.0);
     pnh_.param("coverage_quality_feedback", coverage_config_.quality_feedback, false);
+    pnh_.param("coverage_post_pass_inspection", coverage_config_.post_pass_inspection, false);
     pnh_.param("coverage_resweep_dirt", coverage_config_.resweep_dirt, false);
     pnh_.param("clean_feedback_required", clean_required_, false);
     pnh_.param("clean_brush_down", brush_down_, -1000);
@@ -591,6 +596,7 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     pnh_.param("drive_gyro_scale", gyro_scale_, 0.0);
     pnh_.param("drive_slip_yaw_limit", slip_limit_, 0.0);
     pnh_.param("drive_brush_current_limit", load_limit_, 0.0);
+    pnh_.param("drive_adaptive_limits", adaptive_enabled_, false);
     pnh_.param("mppi_smooth_weight", smooth_weight_, 0.0);
     pnh_.param("mppi_increment_sampling", increment_sampling_, false);
     pnh_.param<double>("coverage_resolution", coverage_resolution_, 0.05);
@@ -1017,6 +1023,7 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
       pnh_.param("coverage_wheel_jerk_weight", ccfg.nmpc_wheel_jerk_weight, 0.);
       pnh_.param("coverage_contouring", ccfg.nmpc_contouring, false);
       pnh_.param("coverage_continuous_progress", ccfg.nmpc_continuous_progress, false);
+      pnh_.param("coverage_joint_progress", ccfg.nmpc_joint_progress, false);
       pnh_.param("coverage_nmpc_budget_ms", ccfg.nmpc_budget_ms, 0.);
       if (!coverage_controller_->initialize(ccfg)) {
         ROS_ERROR("[coverage] invalid controller configuration");
@@ -1421,6 +1428,7 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
   {
     std::lock_guard<std::recursive_mutex> lock(state_mu_);
     const auto received = ros::Time::now();
+    if (candidate && m->point.z==0) return;  // a shadow detector cannot confirm clean
     if (m->header.stamp > received || m->header.stamp <= quality_epoch_) return;
     const double age = (received-m->header.stamp).toSec();
     if (!coverage_active_ || m->header.frame_id != global_frame_ ||
@@ -1431,13 +1439,15 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     core::Pose2D p(m->point.x,m->point.y,0);
     if (candidate && !votes_.observe(p,static_cast<int>(m->point.z),
         m->header.stamp.toSec(),coverage_grid_.info().resolution)) return;
-    if (m->header.stamp < last_defect_) return;
+    const bool per_cell = coverage_config_.post_pass_inspection;
+    if (!per_cell && m->header.stamp < last_defect_) return;
     if (m->point.z == 0) {
-      if (m->header.stamp > last_defect_) coverage_grid_.confirmClean(p);
+      if (per_cell || m->header.stamp > last_defect_)
+        coverage_grid_.confirmClean(p,m->header.stamp.toSec());
       return;
     }
     last_defect_ = std::max(last_defect_,m->header.stamp);
-    if (coverage_grid_.observeDefect(p,m->point.z == 2)) {
+    if (coverage_grid_.observeDefect(p,m->point.z == 2,m->header.stamp.toSec())) {
       retry_pending_ = true;
     }
   }
@@ -1506,15 +1516,20 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
       const double dx = p.x - pose.x, dy = p.y - pose.y;
       const double bx = cy * dx + sy * dy;
       const double by = -sy * dx + cy * dy;
+      if (edge_transitions_) {
+        if (std::fabs(bx)<=1.8 && std::fabs(by)<=1.5) base_pts.emplace_back(bx,by);
+        continue;
+      }
       if (bx < -0.5 || bx > 1.5) continue;
       if (side > 0 && (by < 0.03 || by > 1.2)) continue;
       if (side < 0 && (by > -0.03 || by < -1.2)) continue;
       base_pts.emplace_back(bx, by);
     }
     const double t = ros::Time::now().toSec();
-    const auto out = core::computeEdgeCommand(
-      pose, side, base_pts, t, edge_config_, state);
-    if (supervise && !guard.update(t,tick_scan_stamp_.toSec(),out.tracking,
+    const auto out = edge_transitions_
+      ? core::followBoundary(pose,side,base_pts,t,edge_config_,state)
+      : core::computeEdgeCommand(pose,side,base_pts,t,edge_config_,state);
+    if ((supervise || edge_transitions_) && !guard.update(t,tick_scan_stamp_.toSec(),out.tracking,
           std::atan2(state.line.tangent_y,state.line.tangent_x),edge_config_.lost_timeout))
       return false;
     command = out.command;
@@ -1579,7 +1594,7 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
         (slip_limit_ > 0 && track_ > 0 && gyro_scale_)))
       drive_sub_ = nh_.subscribe("robot_info", 1, &RosiwitNavigationRos1Node::driveCallback, this);
     if (coverage_config_.quality_feedback)
-      quality_sub_ = nh_.subscribe("cleaning_defect", 16, &RosiwitNavigationRos1Node::qualityCallback, this);
+      quality_sub_ = nh_.subscribe("cleaning_defect", coverage_config_.post_pass_inspection ? 256 : 16, &RosiwitNavigationRos1Node::qualityCallback, this);
     if (edge_cleaning_enabled_) {
       edge_cmd_sub_ = nh_.subscribe("/edge_cleaning_cmd", 1,
                                     &RosiwitNavigationRos1Node::edgeCleaningCallback, this);
@@ -2374,24 +2389,38 @@ private:
     if (teleopActive()) {
       cmd = applySpeedLimit(teleop_cmd_);
     }
-    if (!teleopActive() && (linear_monitor_.limited() || slip_monitor_.limited() || load_monitor_.limited())) {
+    adaptive_ = {};
+    if (!teleopActive() && adaptive_enabled_) {
+      if (slip_limit_>0) adaptive_.include(slip_monitor_,now.toSec());
+      if (linear_slip_limit_>0) adaptive_.include(linear_monitor_,now.toSec());
+      if (load_limit_>0) adaptive_.include(load_monitor_,now.toSec());
+      cmd.linear.x *= adaptive_.speed;
+      cmd.angular.z *= adaptive_.turn;
+    } else if (!teleopActive() &&
+               (linear_monitor_.limited() || slip_monitor_.limited() || load_monitor_.limited())) {
       cmd.linear.x *= 0.6;
       cmd.angular.z *= 0.6;
     }
     const int64_t now_ms = steadyMs();
     core::VelocityShaper next;
     core::WheelEnvelope wheels;
+    geometry_msgs::Twist previous_output;
     {
       std::lock_guard<std::mutex> lk(output_mu_);
       if (gen != motion_generation_.load()) return;
       next = velocity_shaper_;
       wheels = wheels_;
+      previous_output = last_published_cmd_;
     }
     const int64_t prev_ms = last_cmd_steady_ms_.load();
     const double dt = prev_ms > 0
       ? std::max(1e-3, std::min(0.5, static_cast<double>(now_ms - prev_ms) / 1000.0))
       : 0.1;
     last_cmd_stamp_ = now;
+    if (adaptive_.severity>0) {
+      cmd.linear.x = adaptive_.ramp(cmd.linear.x,previous_output.linear.x,max_accel_x_,dt);
+      cmd.angular.z = adaptive_.ramp(cmd.angular.z,previous_output.angular.z,max_accel_theta_,dt);
+    }
     core::VelocityCommand shaped =
       next.shape(toCoreVelocity(cmd), dt);
     if (wheel_dynamics_) {
@@ -2399,6 +2428,12 @@ private:
       wheels.project(track_, wheel_limit_, wheel_accel_, wheel_jerk_, dt,
                      request.linear.x, request.angular.z);
       shaped = toCoreVelocity(applySpeedLimit(request));
+    }
+    if (adaptive_.severity>0) {
+      const double v = max_velocity_x_*adaptive_.speed;
+      const double w = max_velocity_theta_*adaptive_.turn;
+      shaped.linear_x = std::clamp(shaped.linear_x,-v,v);
+      shaped.angular_z = std::clamp(shaped.angular_z,-w,w);
     }
     core::VelocityCommand safe_cmd = shaped;
     if (ensureCbfInitialized()) {
@@ -3761,6 +3796,8 @@ private:
           edge_config_.body.size() < 3 || !(coverage_headland_width_ > 0))) ||
         ((verify_clean_ || confirm_candidates_ || coverage_config_.resweep_dirt) &&
          !coverage_config_.quality_feedback) ||
+        (coverage_config_.post_pass_inspection &&
+          (!clean_required_ || !verify_clean_ || !coverage_config_.quality_feedback)) ||
         (coverage_config_.resweep_dirt && !(retry_seconds_ > 0)) ||
         (coverage_config_.recovery_width > 0 && (!clean_required_ || bar_down_ == -1000)) ||
         (clean_required_ && brush_down_ == -1000)) {
@@ -3843,6 +3880,8 @@ private:
     }
     coverage_grid_.breakSweep();
     quality_epoch_ = ros::Time::now();
+    order_report_ = {};
+    inspection_wait_ = {};
     votes_ = {};
     last_defect_ = quality_epoch_;
     first_retry_ = ros::Time();
@@ -3929,6 +3968,8 @@ private:
           failTask(movebase::RESULT_PERCEPTION_TIMEOUT,"FAILED_SQUEEGEE");
         return;
       }
+      tools_.stamp = now.toSec();
+      tools_.feedback_stamp = clean_received_.toSec();
       coverage_grid_.updateTools(pose, tools_);
     } else {
       coverage_grid_.updateCovered(pose);
@@ -3985,6 +4026,10 @@ private:
     // Budget only additional cleaning time, never abort primary coverage
     // simply because the first defect was seen early in a long job.
     retry_pending_ = stats.retry_uncovered != 0;
+    if (!inspection_wait_.isZero()) {
+      if (retry_pending_) inspection_wait_ = {};
+      else { finishCoverage(); return; }
+    }
     if (retry_pending_ && stats.retry_uncovered == stats.uncovered) {
       if (first_retry_.isZero()) first_retry_ = now;
       if ((now-first_retry_).toSec() >= retry_seconds_) {
@@ -4017,7 +4062,7 @@ private:
       no_motion;
     if (path_done || replan_due) {
       coveragePlanTick();
-      if (!coverage_active_) { return; }
+      if (!coverage_active_ || !inspection_wait_.isZero()) { return; }
     }
     if (coverage_future_.valid() && coverage_route_.empty()) {
       publishHardStop();
@@ -4316,7 +4361,7 @@ private:
     std::vector<core::CleaningLeg> legs;
     bool have_route = false;
     if (!coverage_async_) {
-      have_route = coverage_grid_.buildRoute(pose,route,&legs) && route.size() >= 2;
+      have_route = coverage_grid_.buildRoute(pose,route,&legs,&order_report_) && route.size() >= 2;
     } else if (!coverage_future_.valid()) {
       const auto epoch = coverage_epoch_;
       const auto revision = layout_revision_.load();
@@ -4328,7 +4373,7 @@ private:
             plan.start = pose;
             plan.epoch = epoch;
             plan.revision = revision;
-            plan.ok = grid.buildRoute(pose,plan.route,&plan.legs);
+            plan.ok = grid.buildRoute(pose,plan.route,&plan.legs,&plan.order);
             return plan;
           });
       } catch (...) {
@@ -4343,6 +4388,7 @@ private:
       if (plan.epoch != coverage_epoch_ || plan.revision != layout_revision_.load() ||
           pose.distanceTo(plan.start) > .05 ||
           std::fabs(normalizeAngle(pose.theta-plan.start.theta)) > .1) return;
+      order_report_ = plan.order;
       route.swap(plan.route);
       legs.swap(plan.legs);
       have_route = plan.ok && route.size() >= 2;
@@ -4470,6 +4516,12 @@ private:
        << "\"retry_cells\":" << quality.retries << ","
        << "\"verified_cells\":" << quality.verified << ","
        << "\"unresolved_cells\":" << quality.unresolved << ","
+       << "\"order_groups\":" << order_report_.partitions << ","
+       << "\"order_ms\":" << order_report_.elapsed_ms << ","
+       << "\"order_cost\":" << order_report_.cost << ","
+       << "\"order_selected\":" << (order_report_.selected ? "true" : "false") << ","
+       << "\"order_timeout\":" << (order_report_.timeout ? "true" : "false") << ","
+       << "\"order_fallback\":" << (order_report_.fallback ? "true" : "false") << ","
        << "\"linear_slip_limited\":" << (linear_monitor_.limited() ? "true" : "false") << ","
        << "\"slip_limited\":" << (slip_monitor_.limited() ? "true" : "false") << ","
        << "\"load_limited\":" << (load_monitor_.limited() ? "true" : "false") << ","
@@ -4502,6 +4554,15 @@ private:
   {
     if (!coverage_active_) { return; }
     publishHardStop();
+    if (coverage_config_.post_pass_inspection && !retry_pending_ &&
+        coverage_grid_.cleaningStats().unresolved) {
+      const auto now=ros::Time::now();
+      if (inspection_wait_.isZero()) inspection_wait_=now;
+      if ((now-inspection_wait_).toSec()<1.) {
+        coverage_state_="WAIT_INSPECTION";
+        return;
+      }
+    }
     const core::Pose2D pose = toCorePose(current_pose_);
     coverage_grid_.markUnreachable(pose);
     const auto reachable_stats = coverage_grid_.stats();
@@ -4724,6 +4785,13 @@ private:
        << ",\"x\":" << odom_pose_.pose.position.x
        << ",\"y\":" << odom_pose_.pose.position.y
        << ",\"yaw\":" << (yawFromQuat(odom_pose_.pose.orientation) * 57.2957795) << "}"
+       << ",\"drive_severity\":" << adaptive_.severity
+       << ",\"drive_confidence\":" << adaptive_.confidence
+       << ",\"drive_speed_scale\":" << adaptive_.speed
+       << ",\"drive_turn_scale\":" << adaptive_.turn
+       << ",\"drive_accel_scale\":" << adaptive_.acceleration
+       << ",\"edge_observation\":\"" << (coverage_active_ ? coverage_edge_state_.reason :
+                                              edge_state_.reason) << "\""
        << ",\"metrics\":" << motion_metrics_.toJsonSummary()
        << ",\"control_timing\":" << controlTimingJson()
        << "}";
@@ -8253,11 +8321,16 @@ private:
   bool confirm_candidates_ = false, verify_clean_ = false, swing_feedback_ = false;
   core::InspectionVotes votes_;
   core::CleaningMotion linear_monitor_;
+  core::AdaptiveLimits adaptive_;
+  bool adaptive_enabled_ = false, edge_transitions_ = false;
+  ros::Time inspection_wait_;
+  core::OrderReport order_report_;
   bool edge_supervision_ = false, in_edge_leg_ = false;
   int coverage_edge_side_ = 0;
   core::EdgeSupervisor edge_guard_, coverage_edge_guard_;
   core::EdgeCleaningState coverage_edge_state_;
   struct CoveragePlan {
+    core::OrderReport order;
     core::Pose2D start;
     uint64_t epoch = 0, revision = 0;
     bool ok = false;

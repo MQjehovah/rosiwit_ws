@@ -17,7 +17,15 @@ public:
   {
     if (!std::isfinite(t) || !std::isfinite(wheel_yaw) || !std::isfinite(gyro) ||
         !std::isfinite(current) || t <= last_) return;
-    if (t-last_ > 0.5) { bad_ = good_ = 0; }
+    const double dt = std::min(.5,t-last_);
+    if (t-last_ > .5) { bad_ = good_ = samples_ = 0; }
+    samples_ = std::min(samples_+1,10);
+    const double ratio = std::max(yaw_limit>0 ? std::fabs(wheel_yaw-gyro)/yaw_limit : 0.,
+                                  current_limit>0 ? std::fabs(current)/current_limit : 0.);
+    // Fast attack, slow release. Preserve the last restriction across dropouts.
+    const double target = std::clamp((ratio-.75)/1.5,0.,1.);
+    const double tau = target>severity_ ? .12 : 1.5;
+    severity_ += (target-severity_)*(1.-std::exp(-dt/tau));
     last_ = t;
     const bool high = (yaw_limit > 0 && std::fabs(wheel_yaw-gyro) > yaw_limit) ||
                       (current_limit > 0 && std::fabs(current) > current_limit);
@@ -30,14 +38,42 @@ public:
     }
   }
   bool limited() const { return limited_; }
+  double confidence(double now) const {
+    if (!samples_ || !std::isfinite(now) || now<last_) return 0.;
+    return std::min(1., samples_/5.)*std::clamp((.5-(now-last_))/.3,0.,1.);
+  }
+  double severity() const { return severity_; }
   static int64_t ticks(uint32_t now, uint32_t prev) {
     const uint32_t delta = now-prev;
     return delta <= 0x7fffffffU ? int64_t(delta) : int64_t(delta)-4294967296LL;
   }
 private:
+  int samples_ = 0;
+  double severity_ = 0.;
   double last_ = -1;
   int bad_ = 0, good_ = 0;
   bool limited_ = false;
+};
+
+struct AdaptiveLimits {
+  double severity = 0, confidence = 1, speed = 1, turn = 1, acceleration = 1;
+  void include(const CleaningMotion & channel, double now) {
+    const double c = channel.confidence(now);
+    confidence = std::min(confidence,c);
+    // Missing evidence must never release a restriction. New channels with
+    // no samples start conservatively until fresh feedback is established.
+    severity = std::max({severity,channel.severity(),.6*(1.-c),
+                         channel.limited() ? .6 : 0.});
+    speed = 1.-.67*severity;
+    turn = 1.-.72*severity;
+    acceleration = 1.-.8*severity;
+  }
+  // Bound acceleration away from zero only. Never delay a braking request.
+  double ramp(double requested, double applied, double limit, double dt) const {
+    const double initial = applied*requested>0 ? std::fabs(applied) : 0.;
+    return std::copysign(std::min(std::fabs(requested),
+      initial+std::max(0.,limit*dt)*acceleration), requested);
+  }
 };
 
 // Preserve direction/curvature when a wheel reaches its linear speed bound.

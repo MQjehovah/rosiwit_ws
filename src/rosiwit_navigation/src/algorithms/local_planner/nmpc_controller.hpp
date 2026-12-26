@@ -86,6 +86,7 @@ private:
   {
     double a = 0.0;
     double alpha = 0.0;
+    double progress_speed = 0.0;
   };
 
   /// Re-sample path, build arc length / curvature / reference speed tables.
@@ -110,6 +111,8 @@ private:
   bool costmapArcBlocked(const core::Pose2D & pose, double v, double w) const;
 
   /// Runs iLQR.  Returns false on NaN / divergence; outputs stay untouched.
+  bool solveJoint(const core::Pose2D & pose, double v0, double w0,
+                  double * a0, double * alpha0);
   bool solve(
       double px, double py, double theta, double v0, double w0,
       double * a0, double * alpha0);

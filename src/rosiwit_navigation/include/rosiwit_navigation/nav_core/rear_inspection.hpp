@@ -7,6 +7,33 @@
 
 namespace rosiwit_navigation { namespace core {
 
+// Semantic BEV input only. A zero-filled, ambiguous or occluded tile must
+// never authorize a clean confirmation. Prefer water over a dirt retry.
+struct FloorLabel { double column, row; int code; };
+
+inline std::vector<FloorLabel> sampleFloorLabels(const std::vector<uint8_t> & pixels,
+    size_t width, size_t height, size_t stride, size_t tile)
+{
+  std::vector<FloorLabel> labels;
+  if (!width || !height || width>4096 || height>4096 || !tile || tile>256 ||
+      stride<width || pixels.size()/stride<height) return labels;
+  for (size_t y=0; y<height; y+=tile) {
+    for (size_t x=0; x<width; x+=tile) {
+      const size_t y1=std::min(height,y+tile), x1=std::min(width,x+tile);
+      size_t count[4]{};
+      for (size_t r=y;r<y1;++r) for (size_t c=x;c<x1;++c) {
+        const auto p=pixels[r*stride+c];
+        ++count[p<=3 ? p : 0];
+      }
+      const size_t area=(x1-x)*(y1-y);
+      const int code = count[2]*2>=area ? 2 :
+        (!count[2] && count[1]*2>area ? 1 : count[3]==area ? 0 : -1);
+      if (code>=0) labels.push_back({.5*(x+x1-1),.5*(y+y1-1),code});
+    }
+  }
+  return labels;
+}
+
 // Candidates only. Input is a calibrated, bird's-eye mono8 crop behind the
 // recovery blade, with image rows parallel to the direction of travel.
 struct FloorCandidate {
