@@ -15,6 +15,7 @@
 #include "slam_core/map_evidence.h"
 #include "slam_core/map_model.h"
 #include "algorithms/localization/maintainer/observation_ledger.h"
+#include "algorithms/localization/maintainer/change_learning.h"
 #include "algorithms/localization/maintainer/ray_surface.h"
 #include "algorithms/localization/maintainer/view_voting.h"
 
@@ -53,6 +54,20 @@ public:
         m_unit_kind = static_cast<view_voting::VoteUnit>(k);
         m_legacy_view.configure(m_cfg.view_min_trans, m_cfg.view_min_rot_deg);
         m_legacy_clock.configure(m_cfg.persistency_session_hours);
+        // 变化学习 (2026-12-27, P3): 三档模式、半衰期与滞回、学习半径。参数非法时模块回落到代码默认。
+        change_learning::Mode mode = static_cast<change_learning::Mode>(
+            m_cfg.volatility_mode < 0 ? 0 : (m_cfg.volatility_mode > 2 ? 2 : m_cfg.volatility_mode));
+        map_evidence::VParams vp;
+        vp.half_life = m_cfg.volatility_half_life;
+        vp.enter = m_cfg.volatility_enter;
+        vp.exit = m_cfg.volatility_exit;
+        m_learn.configure(mode, vp);
+        m_isolate_volatile = (mode == change_learning::Mode::Apply);
+        m_visits.configure(m_cfg.volatility_range, m_cfg.view_min_trans);
+        {
+            std::lock_guard<std::mutex> lk(m_diag_mu);
+            m_vol_cache = m_learn.stats();     // 诊断缓存从配置起就是对的, 不必等第一次写入
+        }
     }
     void setBaseMap(const std::string& map_path, const MapModelPtr& base) override;
 
@@ -75,6 +90,7 @@ public:
         m_ledger_gen = map_generation;
         m_ledger_session = session_id;
         m_ledger.reset(map_generation, session_id);
+        m_elig_gen.store(map_generation);     // 资格通知属于哪张图
     }
     /// 队列丢弃的回执 (任意线程): 观测记为"已作废-被丢弃", 受信的可以补交一次。
     void noteDropped(const obs_ledger::ObservationId& id) override { m_ledger.noteDropped(id); }
@@ -197,9 +213,45 @@ public:
         mergeChunkLocked(pose, world);
         refreshDiagLocked(pose);
     }
-    /// 提交钩子: 新结构达到匹配资格时回调 (管道用它把点插进工作图分块缓存)
-    void setCommitHook(std::function<void(const Eigen::Vector3d&, float)> hook) {
-        m_commit_sink = std::move(hook);
+    // ---- 资格的升降 (任务书第 6 节: 升降级必须双向传播; 2026-12-27, P3) ----
+    // 写线程在提交之后把变化放进队列 (发布时不持模型锁, 回调也不在锁里跑), 跟踪线程在帧边界取走。
+    // 以前只有升格回调, 而且是在持有模型锁时调用的。
+    bool popEligibilityChanges(std::vector<EligibilityChange>& out) override {
+        std::lock_guard<std::mutex> lk(m_elig_mu);
+        out.clear();
+        const uint64_t gen = m_elig_gen.load();
+        for (const EligibilityChange& c : m_elig_pending)
+            if (c.map_generation == gen) out.push_back(c);     // 旧图的通知丢弃, 不跨图发布
+        m_elig_pending.clear();
+        return !out.empty();
+    }
+    void popOverlayErase(CloudType::Ptr& out) override {
+        std::lock_guard<std::recursive_mutex> lk(m_mu);
+        out = m_pending_erase;
+        m_pending_erase.reset();
+    }
+    std::shared_ptr<const DeadSet> unmatchableSnapshot() const override {
+        std::lock_guard<std::mutex> lk(m_dead_mu);
+        return m_excl_snap;
+    }
+    CloudType::Ptr filterUnmatchable(const CloudType::Ptr& cloud) const override {
+        return filterDeadBaseWith(unmatchableSnapshot(), cloud, m_voxel);
+    }
+    bool keepMatchable(CloudType::Ptr& cloud, std::vector<float>& w, std::vector<float>& q,
+                       std::vector<uint8_t>& anchor) const override;
+    void setVolatilityMode(change_learning::Mode mode) override;
+    change_learning::Learner::Stats volatilityStats() const override {
+        std::lock_guard<std::mutex> lk(m_diag_mu);        // 每次写入之后缓存的拷贝 (读方不拿主锁)
+        return m_vol_cache;
+    }
+    /// 跟踪中断 (任意线程): 下一个观测到来时打开的访问全部丢弃 (不算空闲), 恢复处所在的块按重启处理。
+    void noteTrackingInterrupted() override { m_visit_interrupt.store(true); }
+    /// 诊断: 打开的访问数、已关闭的访问数、丢弃的访问数 (缓存, 与 volatilityStats 同时刷新)。
+    void visitCounts(uint32_t* open, uint32_t* closed, uint32_t* dropped) const override {
+        std::lock_guard<std::mutex> lk(m_diag_mu);
+        if (open) *open = m_visits_open_cache;
+        if (closed) *closed = m_visits_closed_cache;
+        if (dropped) *dropped = m_visits_dropped_cache;
     }
     uint64_t revision() const override { return m_revision.load(); }   // 原子量: 工作图点集版本 (读方不加锁)
     uint64_t targetRevision() const override { return m_target_rev.load(); }   // 原子量: 目标缓存判失效在定位线程上
@@ -350,8 +402,11 @@ private:
 
     // ---- w 证据模型 (ELite 式 5/6, 见 .cpp 顶部说明) ----
     void resolveSigmas();
-    /// 升格: 点达到匹配资格后经 commit sink 交给匹配目标 (+ store 增量)。调用方持 m_mu; 幂等。
-    void promoteIfConfirmedLocked(PersistencyVoxel& v);
+    /// 资格刷新 (调用方持 m_mu): 这个表面的匹配资格变了就记一笔 —— 升格推 store 增量, 降格推 store 删除增量,
+    /// 两种都发布一条资格变化 (提交之后、不持锁地被取走), 并让目标缓存失效。幂等。
+    void refreshEligibilityLocked(int64_t vk, PersistencyVoxel& v);
+    /// 全部账本条目重算一遍资格 (切换 volatility_mode 之后)。
+    void refreshAllEligibilityLocked();
     /// 代表点 (世界系) 的读写: 体素内偏移 (mm)
     void setRep(PersistencyVoxel& v, const Eigen::Vector3d& p, int vx, int vy, int vz) const;
     Eigen::Vector3d repPoint(const PersistencyVoxel& v, int vx, int vy, int vz) const;
@@ -390,6 +445,7 @@ private:
     struct UnitInfo {
         bool opened = false;
         double first_stamp = 0.0;     // 这个单位的第一个观测的采集时间 (超时封存的基准)
+        Eigen::Vector2f first_pose = Eigen::Vector2f::Zero();   // 第一个观测的平面位置 (访问证据的范围与基线)
         uint32_t min_seq = 0xFFFFFFFFu;
         uint32_t max_seq = 0;
         double last_stamp = 0.0;
@@ -402,6 +458,31 @@ private:
     void markIncomplete(const view_voting::UnitKey& u);
     bool unitIncompleteLocked(const view_voting::UnitKey& u);
     void pruneIncompleteLocked();
+    // ---- 变化学习 (2026-12-27, 任务书 5.1、5.2; P3) ----
+    change_learning::Learner m_learn;             // 只在地图更新线程上使用
+    visit_tracker::VisitTracker m_visits;         // 只在地图更新线程上使用
+    std::atomic<bool> m_visit_interrupt{false};   // 跟踪线程置位, 写线程消费
+    bool m_isolate_volatile = false;              // apply: 带 kVolatile 的点不进匹配目标
+    /// 每个可信观测到来时: 离开已证的块核对水位后关闭, 结论交给学习器 (apply 下写回 meta)。
+    void closeDueVisitsLocked();
+    void commitVisitLocked(const visit_tracker::ClosedBlock& cb);
+    /// 封存的单位结果 -> 访问证据 (只用封存后的结果: 同一单位不能同时生效)。
+    void feedVisitsLocked(const view_voting::UnitResult& r);
+    change_learning::SurfaceState stateOfLocked(const PersistencyVoxel& v) const;
+    void writeStateLocked(PersistencyVoxel& v, const change_learning::SurfaceState& st);
+    void publishEligibilityLocked(const EligibilityChange& c) {
+        std::lock_guard<std::mutex> lk(m_elig_mu);
+        m_elig_pending.push_back(c);
+    }
+    std::mutex m_elig_mu;                         // 只保护通知队列 (叶子锁)
+    std::vector<EligibilityChange> m_elig_pending;
+    std::atomic<uint64_t> m_elig_gen{0};          // 通知属于哪张图 (setObservationScope 给出)
+    CloudType::Ptr m_pending_erase;               // 退出匹配资格的代表点 (流水线 Lifelong 任务取走交给 store)
+    std::shared_ptr<const DeadSet> m_excl_snap;   // 判死 ∪ 退出匹配 的体素键快照 (写时复制)
+    bool m_excl_dirty = true;
+    change_learning::Learner::Stats m_vol_cache;  // 诊断缓存 (m_diag_mu)
+    uint32_t m_visits_open_cache = 0, m_visits_closed_cache = 0, m_visits_dropped_cache = 0;
+    bool m_visits_started = false;              // 第一个观测 (或中断后的第一个) 重启访问跟踪
     uint32_t m_newest_unit_value[4] = {0u, 0u, 0u, 0u};   // 每种单位已见过的最大值
     view_voting::UnitKey m_cur_unit;                      // 正在处理的观测的单位
     uint32_t m_cur_seq = 0;                               // 它的扫描序号
@@ -450,6 +531,23 @@ private:
             std::lock_guard<std::mutex> lk(m_dead_mu);
             m_dead_snap.swap(fresh);
         }
+        // 退出匹配的体素快照 (判死 ∪ 跌破门限 ∪ 被隔离的易变点): 建目标的无锁路径与纯底图探测用它。
+        if (m_excl_dirty && (m_persistency.size() < 4096 || (m_frame % 8) == 0)) {
+            m_excl_dirty = false;
+            auto fresh = std::make_shared<DeadSet>(m_dead_base);
+            for (const auto& kv : m_persistency)
+                if (!kv.second.promoted) fresh->insert(kv.first);
+            std::shared_ptr<const DeadSet> cfresh = fresh;
+            std::lock_guard<std::mutex> lk(m_dead_mu);
+            m_excl_snap.swap(cfresh);
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_diag_mu);
+            m_vol_cache = m_learn.stats();
+            m_visits_open_cache = static_cast<uint32_t>(m_visits.openBlocks());
+            m_visits_closed_cache = m_visits.closedCount();
+            m_visits_dropped_cache = m_visits.dropped();
+        }
         if (m_cfg.dynamic_enabled && m_dynamic_dirty) {
             m_dynamic_dirty = false;
             buildDynamicSnapshotLocked();
@@ -472,7 +570,6 @@ private:
     mutable std::mutex m_mem_mu;          // 只保护 m_mem_cache (内存诊断缓存)
     mutable std::string m_mem_cache;
     mutable std::recursive_mutex m_mu;   // 全对象递归锁 (见公开入口说明)
-    std::function<void(const Eigen::Vector3d&, float)> m_commit_sink;
     CloudType::Ptr m_last_world;   // 最近一次可信帧的扫描点(世界系, 按体素去重, 供 persistencyCoverage)
     std::unordered_map<int64_t, CloudType::Ptr> m_cells;  // 粗分块索引
     /// 已删除点 (voxel key -> 该体素内被删的点) 的待回收清单: w 降到 0 时登记,

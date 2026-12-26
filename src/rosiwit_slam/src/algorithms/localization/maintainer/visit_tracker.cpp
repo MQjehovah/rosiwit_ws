@@ -30,6 +30,7 @@ double VisitTracker::distToBlock(double x, double y, BlockKey b) {
 
 void VisitTracker::restart(double x, double y) {
     for (const auto& kv : open_) unproven_.insert(kv.first);
+    dropped_ += static_cast<uint32_t>(open_.size());     // 丢弃的访问不算空闲
     open_.clear();
     order_.clear();
     closing_.clear();

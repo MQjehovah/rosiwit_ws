@@ -1640,16 +1640,27 @@ TEST(OverlayWUnits, ViewAdvancesOnlyOnViewpointChange)
     EXPECT_EQ(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), 128 + 24) << "转角 >= 30° 应是新视角";
 }
 
+// 资格变化 (2026-12-27, P3; 任务书第 6 节: 升降级必须双向传播): 升格的通知替代了以前的 commit hook
+// (它在持有模型锁时被调用; 现在是提交之后发布、帧边界取走)。取走自上次以来的通知, 数升格的条数。
+static int takePromotions(OverlayMapMaintainer& m, std::vector<Eigen::Vector3d>* pts = nullptr,
+                          float* wmax = nullptr) {
+    std::vector<EligibilityChange> ch;
+    m.popEligibilityChanges(ch);
+    int n = 0;
+    for (const EligibilityChange& c : ch) {
+        if (!c.matchable) continue;
+        ++n;
+        if (pts) pts->push_back(c.point);
+        if (wmax) *wmax = std::max(*wmax, c.w);
+    }
+    return n;
+}
+
 TEST(OverlayPromotion, CommittedPointReachesMatcherOnlyWhenConfirmed)
 {
     OverlayMapMaintainer m;
     m.configure(promoteCfg(64));      // 提交 w=64; 一个新视角 +64 -> 128
-    int sink_calls = 0;
-    float sink_wmax = -1.0f;
-    m.setCommitHook([&](const Eigen::Vector3d&, float w) {
-        ++sink_calls;
-        sink_wmax = std::max(sink_wmax, w);
-    });
+    float promoted_wmax = -1.0f;
     m.setBaseMap("", mkModel(mkFloorBase()));
     const uint64_t geo0 = m.revision();       // 工作图点集版本
     const uint64_t tgt0 = m.targetRevision(); // 匹配目标内容版本 (目标缓存失效判据)
@@ -1657,7 +1668,7 @@ TEST(OverlayPromotion, CommittedPointReachesMatcherOnlyWhenConfirmed)
     // 提交 (persist_hits=1): 进账本/工作图, 但 w=64 < match_w_min -> 不进匹配目标
     m.onLocalized(mkPose(0.0), mkBoxEndpointsBody(0.0), confidentMatch(), true);
     ASSERT_EQ(m.overlaySize(), 27u);
-    EXPECT_EQ(sink_calls, 0) << "刚提交的点 (未确认) 不能进匹配目标";
+    EXPECT_EQ(takePromotions(m), 0) << "刚提交的点 (未确认) 不能进匹配目标";
     EXPECT_EQ(boxW(m, 0, 0, 0), 64) << "点本身要记账 (可落盘 / 可继续确认)";
     EXPECT_GT(m.revision(), geo0) << "工作图点集变了 (提交即写入工作图)";
     EXPECT_EQ(m.targetRevision(), tgt0) << "目标没变: 别让每次未确认的提交都触发目标重建";
@@ -1670,15 +1681,15 @@ TEST(OverlayPromotion, CommittedPointReachesMatcherOnlyWhenConfirmed)
     // 同一视角里再看多少帧都不涨
     m.onLocalized(mkPose(0.0), mkBoxEndpointsBody(0.0), confidentMatch(), true);
     m.onLocalized(mkPose(0.0), mkBoxEndpointsBody(0.0), confidentMatch(), true);
-    EXPECT_EQ(sink_calls, 0) << "位姿没换视角, w 不该涨到 match_w_min";
+    EXPECT_EQ(takePromotions(m), 0) << "位姿没换视角, w 不该涨到 match_w_min";
     EXPECT_EQ(boxW(m, 2, 1, 2), 64);
 
     // 换视角 (位移 2m): w 达到 128 -> 每个体素恰好交一次
     m.onLocalized(mkPose(-2.0), mkBoxEndpointsBody(-2.0), confidentMatch(), true);
     EXPECT_EQ(boxW(m, 2, 1, 2), 128);
-    EXPECT_EQ(sink_calls, static_cast<int>(m.overlaySize()))
+    EXPECT_EQ(takePromotions(m, nullptr, &promoted_wmax), static_cast<int>(m.overlaySize()))
         << "w 首次达到 match_w_min 时才交给匹配目标";
-    EXPECT_GE(sink_wmax, 128.0f * kT);
+    EXPECT_GE(promoted_wmax, 128.0f * kT);
     EXPECT_GT(m.targetRevision(), tgt0) << "目标里多了点: 目标缓存要失效";
     {
         CloudType::Ptr d;
@@ -1692,7 +1703,7 @@ TEST(OverlayPromotion, CommittedPointReachesMatcherOnlyWhenConfirmed)
 
     // 之后再确认也不重复交
     m.onLocalized(mkPose(4.0), mkBoxEndpointsBody(4.0), confidentMatch(), true);
-    EXPECT_EQ(sink_calls, static_cast<int>(m.overlaySize())) << "已交给匹配目标的点不重复交";
+    EXPECT_EQ(takePromotions(m), 0) << "已交给匹配目标的点不重复交";
 }
 
 // 旧 (MatchWMinZeroKeepsImmediateCommit): match_w_min = 0 时提交即进匹配目标 (“关闭过滤 = 旧行为”),
@@ -1707,14 +1718,12 @@ TEST(OverlayPromotion, MatchWMinZeroKeepsTheBaseFloor)
         c.match_w_min = 0 * kT;
         c.legacy_match_w_min_zero_immediate = legacy;
         m.configure(c);
-        int sink_calls = 0;
-        m.setCommitHook([&](const Eigen::Vector3d&, float) { ++sink_calls; });
         m.setBaseMap("", mkModel(mkFloorBase()));
 
         m.onLocalized(mkPose(0.0), mkScanWithNovelBox(), confidentMatch(), true);
         ASSERT_GT(m.overlaySize(), 0u) << "legacy=" << legacy;
-        if (legacy) EXPECT_EQ(sink_calls, static_cast<int>(m.overlaySize()));   // 旧行为: 入账即进匹配目标
-        else EXPECT_EQ(sink_calls, 0) << "8/255 还没到 64/255 的基础门";
+        if (legacy) EXPECT_EQ(takePromotions(m), static_cast<int>(m.overlaySize()));   // 旧行为: 入账即进匹配目标
+        else EXPECT_EQ(takePromotions(m), 0) << "8/255 还没到 64/255 的基础门";
     }
 }
 
@@ -1727,14 +1736,12 @@ TEST(OverlayWEvidence, StrongestHitWinsAcrossScanVoxelGroups)
     OverlayMapMaintainer m;
     MaintainerConfig c = promoteCfg(64);
     c.novel_min_cluster = 3;
-    int promoted = 0;
-    m.setCommitHook([&](const Eigen::Vector3d&, float) { ++promoted; });
     m.configure(c);
     m.setBaseMap("", mkModel(mkFloorBase()));
 
     m.onLocalized(mkPose(0.0), mkScanWithNovelBox(), confidentMatch(), true);   // 0.3m 间距, 27 个体素
     ASSERT_EQ(m.overlaySize(), 27u);
-    EXPECT_EQ(promoted, 0);
+    EXPECT_EQ(takePromotions(m), 0);
 
     // 新视角 (位移 2m): 27 个端点各自落在自己的代表点上
     const CloudType::Ptr box = mkScanWithNovelBox();
@@ -1749,7 +1756,7 @@ TEST(OverlayWEvidence, StrongestHitWinsAcrossScanVoxelGroups)
     scan->height = 1;
     m.onLocalized(mkPose(-2.0), scan, confidentMatch(), true);
 
-    EXPECT_EQ(promoted, 27) << "邻组的弱证据占掉了本视角唯一的一票, 自己端点的满强度被挡";
+    EXPECT_EQ(takePromotions(m), 27) << "邻组的弱证据占掉了本视角唯一的一票, 自己端点的满强度被挡";
 }
 
 // 重启路径: 上次会话的工作图里, 底图点 (无 kNovel) 与提交点 (kNovel, 随文件落盘) 混在一起。
@@ -1773,9 +1780,6 @@ TEST(OverlayPromotion, RestartPathLoadsThroughTheSameGate)
     }
     OverlayMapMaintainer m;
     m.configure(promoteCfg(64));          // 满强度一票 +64
-    int sink_calls = 0;
-    float sink_y = -1.0f;
-    m.setCommitHook([&](const Eigen::Vector3d& p, float) { ++sink_calls; sink_y = static_cast<float>(p.y()); });
     m.setBaseEmbeddedWeights(true);       // 工作图自带 w
     m.setBaseMap("", model);
     for (int k = 0; k < 5; ++k) {
@@ -1795,13 +1799,17 @@ TEST(OverlayPromotion, RestartPathLoadsThroughTheSameGate)
     frame(0);
     // A(底图 64->128): 载入时就在目标里 (底图只按 64 卡), 不交; B/D 同理不交;
     // C(提交点 64->128): 刚过门 -> 交一次; E(提交点 8->72): 没过门
-    EXPECT_EQ(sink_calls, 1);
-    EXPECT_FLOAT_EQ(sink_y, 2.0f);
+    std::vector<Eigen::Vector3d> promoted;
+    EXPECT_EQ(takePromotions(m, &promoted), 1);
+    ASSERT_EQ(promoted.size(), 1u);
+    EXPECT_FLOAT_EQ(static_cast<float>(promoted[0].y()), 2.0f);
+    promoted.clear();
     frame(1);
-    EXPECT_EQ(sink_calls, 2) << "E(提交点 72->136) 在第二个视角过门 -> 交一次";
-    EXPECT_FLOAT_EQ(sink_y, 4.0f);
+    EXPECT_EQ(takePromotions(m, &promoted), 1) << "E(提交点 72->136) 在第二个视角过门 -> 交一次";
+    ASSERT_EQ(promoted.size(), 1u);
+    EXPECT_FLOAT_EQ(static_cast<float>(promoted[0].y()), 4.0f);
     frame(2);
-    EXPECT_EQ(sink_calls, 2) << "已交过的不重复";
+    EXPECT_EQ(takePromotions(m), 0) << "已交过的不重复";
 }
 
 // 生产的视角间距 (2m/30°) 下, 删除侧的节拍: 一个已经不存在的底图点, 射线每个视角都贴着它穿过
@@ -2282,4 +2290,343 @@ TEST(OverlayWEvidence, CarvingCostOnADenseSyntheticFrame)
     std::cout << "[bench] submitObservation: " << rays.rays.size() << " beams, carve_stride " << cfg.carve_stride
               << ", " << scan->size() << " endpoints: " << ms << " ms/frame (x86 WSL, 不代表设备)" << std::endl;
     EXPECT_LT(ms, 2000.0);
+}
+
+// ---- 变化学习与资格 (任务书 5.1、5.2; 2026-12-27, P3) ----
+static int takeDemotions(OverlayMapMaintainer& m) {
+    std::vector<EligibilityChange> ch;
+    m.popEligibilityChanges(ch);
+    int n = 0;
+    for (const EligibilityChange& c : ch)
+        if (!c.matchable) ++n;
+    return n;
+}
+
+
+// 一个已入图的新提交点 (kNovel, w = 128/255) 跌破 match_w_min: 退出匹配 (不是判死), 回升后恢复, 各只通知一次。
+TEST(OverlayEligibility, DemotedWhenWeightDropsBelowTheGate)
+{
+    auto model = std::make_shared<MapModel>();
+    model->push(mkPt(5.0f, 0.0f, 0.0f), VoxelMeta{VoxelMeta::kNovel, 128.0f * kT, 0.5f});
+    OverlayMapMaintainer m;
+    MaintainerConfig cfg = eliteCfg();
+    m.configure(cfg);
+    m.setBaseEmbeddedWeights(true);
+    m.setBaseMap("", model);
+    EXPECT_EQ(takePromotions(m), 0);                 // 载图不发通知: 流水线载图时整体重建
+    const uint64_t tgt0 = m.targetRevision();
+    float w = -1.0f;
+    const V3D at(5.0, 0.0, 0.0);
+
+    feed(m, poseAt(0.0, 10.0), {{8.0, 0, 0}});       // 视角 1: 光束正中穿过, 穿透等单位关闭
+    feed(m, poseAt(2.0, 11.0), {{-1.0, 0.5, 0}});    // 视角 2: 换了视角, 视角 1 关闭 -> 128 -> 120
+    ASSERT_TRUE(m.persistencyWAt(at, w));
+    EXPECT_FLOAT_EQ(w, 120.0f * kT);
+    EXPECT_EQ(takeDemotions(m), 1);                  // 退出匹配: 一条通知
+    EXPECT_EQ(takePromotions(m), 0);
+    EXPECT_GT(m.targetRevision(), tgt0);
+    {
+        CloudType::Ptr erase;
+        m.popOverlayErase(erase);
+        ASSERT_TRUE(erase && erase->size() == 1u);   // store 要删的点
+        EXPECT_FLOAT_EQ(erase->points[0].x, 5.0f);
+        CloudType::Ptr again;
+        m.popOverlayErase(again);
+        EXPECT_TRUE(!again || again->empty());
+    }
+    CloudType::Ptr kept = m.filterUnmatchable(mkCloud({{5.0, 0, 0}, {1.0, 0, 0}}));
+    ASSERT_EQ(kept->size(), 1u);
+    EXPECT_FLOAT_EQ(kept->points[0].x, 1.0f);
+    {
+        const MapModelPtr snap = m.snapshotBaseModel();   // 退出不是判死: 点还在, 没有 kDrop
+        ASSERT_EQ(snap->size(), 1u);
+        EXPECT_FLOAT_EQ(snap->meta[0].w, 120.0f * kT);
+        EXPECT_EQ(snap->meta[0].flags & VoxelMeta::kDrop, 0);
+        EXPECT_TRUE(!m.deadBaseVoxels() || m.deadBaseVoxels()->empty());
+        EXPECT_TRUE(m.unmatchableSnapshot() && m.unmatchableSnapshot()->count(m.voxelKeyOf(16, 0, 0)) != 0);
+    }
+
+    const uint64_t tgt1 = m.targetRevision();
+    feed(m, poseAt(4.0, 12.0), {{1.0, 0, 0}});      // 视角 3: 端点正中, +8 -> 128: 恢复
+    ASSERT_TRUE(m.persistencyWAt(at, w));
+    EXPECT_FLOAT_EQ(w, 128.0f * kT);
+    EXPECT_EQ(takePromotions(m), 1);
+    EXPECT_EQ(takeDemotions(m), 0);
+    EXPECT_GT(m.targetRevision(), tgt1);
+    EXPECT_EQ(m.filterUnmatchable(mkCloud({{5.0, 0, 0}}))->size(), 1u);
+    feed(m, poseAt(6.0, 13.0), {{-1.0, 0, 0}});     // 视角 4: 再命中, 已在目标里: 不重复通知
+    EXPECT_EQ(takePromotions(m), 0);
+}
+
+// 底图点跌破基础门 64/255 (没有 kNovel): 同样退出匹配; 判死快照与退出快照是两份。
+TEST(OverlayEligibility, BasePointBelowFloorLeavesTheTarget)
+{
+    auto model = std::make_shared<MapModel>();
+    model->push(mkPt(5.0f, 0.0f, 0.0f), VoxelMeta{VoxelMeta::kStatic, 64.0f * kT, 0.5f});
+    OverlayMapMaintainer m;
+    m.configure(eliteCfg());
+    m.setBaseEmbeddedWeights(true);
+    m.setBaseMap("", model);
+    float w = -1.0f;
+    feed(m, poseAt(0.0, 10.0), {{8.0, 0, 0}});
+    feed(m, poseAt(2.0, 11.0), {{-1.0, 0.5, 0}});
+    ASSERT_TRUE(m.persistencyWAt(V3D(5.0, 0.0, 0.0), w));
+    EXPECT_FLOAT_EQ(w, 56.0f * kT);
+    EXPECT_EQ(takeDemotions(m), 1);
+    EXPECT_EQ(m.filterUnmatchable(mkCloud({{5.0, 0, 0}}))->size(), 0u);
+    EXPECT_TRUE(!m.deadBaseVoxels() || m.deadBaseVoxels()->empty());
+    EXPECT_TRUE(m.unmatchableSnapshot() && m.unmatchableSnapshot()->count(m.voxelKeyOf(16, 0, 0)) != 0);
+}
+
+// ---- 变化学习 (任务书 5.1、5.2; 2026-12-27, P3) ----
+
+// 一次访问的走法 (学习半径 0.5 m, 块 (1, 0) 是 x∈[5,10] y∈[0,5]): 在块旁边两个相距 2 m 的位置各看一眼
+// (两个独立视角的命中), 走到离块 2.5 m 之外, 再走 2.5 m (离开已证, 这一帧维护器关闭这个块的访问)。
+// 1 m/s, 不触发访问跟踪的中断检测。
+struct VisitDriver {
+    OverlayMapMaintainer& m;
+    double t = 10.0;
+    Eigen::Vector2d last{0.0, 0.0};
+    bool has = false;
+    PoseStamped at(double x, double y) {
+        if (has) t += std::hypot(x - last.x(), y - last.y());
+        last = Eigen::Vector2d(x, y);
+        has = true;
+        PoseStamped p = mkPose(x, y);
+        p.time = t;
+        return p;
+    }
+    void look(double x, double y, const V3D& world) {   // 端点正中 world 点
+        const PoseStamped p = at(x, y);
+        feed(m, p, {{world.x() - p.trans.x(), world.y() - p.trans.y(), world.z() - p.trans.z()}});
+    }
+    void visit(const V3D& world) {
+        look(4.6, 0.0, world);
+        look(6.6, 0.0, world);
+        look(6.6, -3.0, world);
+        look(6.6, -5.5, world);     // 离开已证: 块 (1, 0) 的访问在这一帧关闭
+    }
+    static MaintainerConfig cfg(int mode) {
+        MaintainerConfig c = eliteCfg();
+        c.volatility_mode = mode;
+        c.volatility_range = 0.5;
+        c.view_min_trans = 2.0;
+        c.view_min_rot_deg = 180.0;
+        return c;
+    }
+};
+
+using rosiwit_slam::map_evidence::OccState;
+
+static VoxelMeta metaAt(const OverlayMapMaintainer& m, size_t i) { return m.snapshotBaseModel()->meta[i]; }
+static OccState stateOf(const VoxelMeta& mm) { return rosiwit_slam::map_evidence::decodeState(mm.flags); }
+
+// apply: 相邻两次可信访问同态 -> V 衰减一步、状态连续占据; 只变 V 也推进落盘版本。
+TEST(OverlayVolatility, ApplyLearnsAcrossVisits)
+{
+    OverlayMapMaintainer m;
+    m.configure(VisitDriver::cfg(2));
+    m.setBaseEmbeddedWeights(false);
+    m.setBaseMap("", mkModel(mkCloud({{5.0, 0, 0}})));
+    VisitDriver d{m};
+    const V3D pt(5.0, 0.0, 0.0);
+    d.visit(pt);                                     // 访问 1: 启动时机器人不在块 (1, 0) 旁 -> 有离开证明
+    VoxelMeta mm = metaAt(m, 0);
+    EXPECT_FLOAT_EQ(mm.v, 0.5f);                     // 首次只建立参照
+    EXPECT_EQ(stateOf(mm), OccState::Occupied);
+    EXPECT_TRUE(m.volatilityStats().learned == 1u);
+    EXPECT_FALSE(m.volatilityStats().tentative);
+    const rosiwit_slam::MapVersion v1 = m.version();
+    d.visit(pt);                                     // 访问 2: 同态
+    mm = metaAt(m, 0);
+    EXPECT_NEAR(mm.v, 0.5 * std::exp2(-1.0 / 8.0), 1e-6);
+    EXPECT_EQ(stateOf(mm), OccState::Confirmed);
+    EXPECT_TRUE(m.version().anyChanged(v1));         // 只变 V 也可保存
+    EXPECT_FLOAT_EQ(mm.w, 192.0f * kT);              // W 照常: 每次访问四个相距 >= 2 m 的视角各一票 (128 + 64)
+}
+
+// T12: W 已饱和的表面再来一次可信访问: 命中不改 W (饱和), 但访问结论改 V, 落盘版本照样推进。
+TEST(OverlayVolatility, SaturatedWeightStillRecordsTheVisit)
+{
+    OverlayMapMaintainer m;
+    m.configure(VisitDriver::cfg(2));
+    m.setBaseEmbeddedWeights(false);
+    m.setBaseMap("", mkModel(mkCloud({{5.0, 0, 0}})));
+    VisitDriver d{m};
+    const V3D pt(5.0, 0.0, 0.0);
+    d.visit(pt);                                     // 参照 (W 128 -> 160)
+    for (int i = 0; i < 20; ++i) d.look(4.6 - 2.0 * i, 0.0, pt);   // 20 个新视角的命中 -> W 饱和
+    ASSERT_FLOAT_EQ(metaAt(m, 0).w, 1.0f);
+    const rosiwit_slam::MapVersion v1 = m.version();
+    d.visit(pt);                                     // 再来一次: 四个命中 (W 不动), 访问结论同态 -> V 衰减
+    const VoxelMeta mm = metaAt(m, 0);
+    EXPECT_FLOAT_EQ(mm.w, 1.0f);                     // 饱和: W 不动
+    EXPECT_NEAR(mm.v, 0.5 * std::exp2(-1.0 / 8.0), 1e-6);
+    EXPECT_EQ(stateOf(mm), OccState::Confirmed);
+    EXPECT_GT(m.version().weight, v1.weight);        // 只变 V 也推进落盘版本
+    EXPECT_EQ(m.version().geo, v1.geo);
+}
+
+// off: 保留已存的 V、状态位与易变标记, 不学习, 也不用 V 调整匹配。
+TEST(OverlayVolatility, OffKeepsStoredVAndNeverLearns)
+{
+    auto model = std::make_shared<MapModel>();
+    model->push(mkPt(5.0f, 0.0f, 0.0f),
+                VoxelMeta{static_cast<uint8_t>(VoxelMeta::kStatic | VoxelMeta::kOccConfirmed | VoxelMeta::kVolatile),
+                          128.0f * kT, 0.25f});
+    OverlayMapMaintainer m;
+    m.configure(VisitDriver::cfg(0));
+    m.setBaseEmbeddedWeights(true);
+    m.setBaseMap("", model);
+    VisitDriver d{m};
+    const V3D pt(5.0, 0.0, 0.0);
+    for (int i = 0; i < 3; ++i) d.visit(pt);
+    const VoxelMeta mm = metaAt(m, 0);
+    EXPECT_FLOAT_EQ(mm.v, 0.25f);
+    EXPECT_EQ(mm.flags, static_cast<uint8_t>(VoxelMeta::kStatic | VoxelMeta::kOccConfirmed | VoxelMeta::kVolatile));
+    EXPECT_EQ(m.volatilityStats().learned, 0u);
+    EXPECT_EQ(m.filterUnmatchable(mkCloud({{5.0, 0, 0}}))->size(), 1u);   // off 不隔离易变点
+}
+
+// observe: 旁算 V 和资格 (诊断能看到), meta 一个字节不动, 也不隔离。
+TEST(OverlayVolatility, ObserveLeavesMetaAloneAndReportsTentative)
+{
+    OverlayMapMaintainer m;
+    m.configure(VisitDriver::cfg(1));
+    m.setBaseEmbeddedWeights(false);
+    m.setBaseMap("", mkModel(mkCloud({{5.0, 0, 0}})));
+    VisitDriver d{m};
+    const V3D pt(5.0, 0.0, 0.0);
+    d.visit(pt);
+    d.visit(pt);
+    const VoxelMeta mm = metaAt(m, 0);
+    EXPECT_FLOAT_EQ(mm.v, 0.5f);
+    EXPECT_EQ(stateOf(mm), OccState::Unknown);
+    EXPECT_TRUE(m.volatilityStats().tentative);
+    EXPECT_EQ(m.volatilityStats().learned, 1u);
+    EXPECT_EQ(m.filterUnmatchable(mkCloud({{5.0, 0, 0}}))->size(), 1u);
+}
+
+// apply 下带 kVolatile 的点被隔离: 载图时就不在匹配目标里; 从 off 切到 apply 时发降格通知。
+TEST(OverlayVolatility, ApplyIsolatesVolatileAndPublishesIt)
+{
+    auto model = std::make_shared<MapModel>();
+    model->push(mkPt(5.0f, 0.0f, 0.0f),
+                VoxelMeta{static_cast<uint8_t>(VoxelMeta::kStatic | VoxelMeta::kOccConfirmed | VoxelMeta::kVolatile),
+                          128.0f * kT, 0.9f});
+    OverlayMapMaintainer m;
+    m.configure(VisitDriver::cfg(2));
+    m.setBaseEmbeddedWeights(true);
+    m.setBaseMap("", model);
+    EXPECT_EQ(m.filterUnmatchable(mkCloud({{5.0, 0, 0}}))->size(), 0u);   // 载图门同一个: 隔离
+    EXPECT_EQ(takeDemotions(m), 0);                                       // 载图不发通知
+
+    OverlayMapMaintainer m2;
+    m2.configure(VisitDriver::cfg(0));
+    m2.setBaseEmbeddedWeights(true);
+    m2.setBaseMap("", model);
+    EXPECT_EQ(m2.filterUnmatchable(mkCloud({{5.0, 0, 0}}))->size(), 1u);
+    const uint64_t tgt0 = m2.targetRevision();
+    m2.setVolatilityMode(rosiwit_slam::change_learning::Mode::Apply);
+    EXPECT_EQ(takeDemotions(m2), 1);
+    EXPECT_GT(m2.targetRevision(), tgt0);
+    EXPECT_EQ(m2.filterUnmatchable(mkCloud({{5.0, 0, 0}}))->size(), 0u);
+    m2.setVolatilityMode(rosiwit_slam::change_learning::Mode::Off);
+    EXPECT_EQ(takePromotions(m2), 1);
+    EXPECT_EQ(m2.filterUnmatchable(mkCloud({{5.0, 0, 0}}))->size(), 1u);
+}
+
+// T13: 判死的位置同层复现时继承 V (状态写成待复核), 偏 0.2 m 的另一层不继承; 换图后记录清空。
+TEST(OverlayVolatility, RebirthInheritsVolatilityFromTheSameLayer)
+{
+    MaintainerConfig cfg = VisitDriver::cfg(2);
+    cfg.persist_hits = 1;
+    cfg.novel_min_cluster = 1;
+    OverlayMapMaintainer m;
+    m.configure(cfg);
+    m.setBaseEmbeddedWeights(false);
+    m.setBaseMap("", mkModel(mkCloud({{5.0, 0, 0}})));
+    VisitDriver d{m};
+    const V3D pt(5.0, 0.0, 0.0);
+    d.visit(pt);
+    d.visit(pt);
+    const float learned = metaAt(m, 0).v;
+    ASSERT_NE(learned, 0.5f);
+    // 判死: 24 个新视角 (在 (0,3) 与 (2,3) 之间来回, 每步 2 m) 各一张穿透票 —— 回波在它后面 (同一条直线上),
+    // 192 -> 0。两个位置来回走每次都有 2 m 基线, 每次都计。远处的端点不当新结构 (簇门限调高)。
+    const auto kill = [&](VisitDriver& dd, OverlayMapMaintainer& mm_) {
+        MaintainerConfig kc = cfg;
+        kc.novel_min_cluster = 1000;
+        mm_.configure(kc);
+        for (int i = 0; i < 24; ++i) {
+            const PoseStamped p = dd.at(i % 2 ? 2.0 : 0.0, 3.0);
+            const V3D dir(5.0 - p.trans.x(), -3.0, 0.0);            // 位姿 -> 旧面
+            feed(mm_, p, {{1.5 * dir.x(), 1.5 * dir.y(), 0.0}});   // 世界系 = (5, 0, 0) + 0.5·dir
+        }
+        dd.look(0.0, 0.0, V3D(0.0, 0.0, 0.0));   // 再来一帧: 关掉最后一个视角
+        mm_.configure(cfg);                       // 恢复: 复现时新结构入账
+    };
+    kill(d, m);
+    EXPECT_EQ(m.volatilityStats().tombstones, 1u);
+    float w = -1.0f;
+    EXPECT_FALSE(m.persistencyWAt(pt, w));
+    d.look(4.6, 0.0, pt);                    // 原位复现
+    ASSERT_EQ(m.overlaySize(), 1u);
+    EXPECT_EQ(m.volatilityStats().tombstones, 0u);
+    const MapModelPtr snap = m.snapshotBaseModel();
+    ASSERT_EQ(snap->size(), 2u);
+    EXPECT_NEAR(snap->meta[1].v, learned, 1e-7);
+    EXPECT_EQ(stateOf(snap->meta[1]), OccState::Occupied);
+    EXPECT_FLOAT_EQ(snap->meta[1].w, 8.0f * kT);   // W 从首票开始
+
+    // 另一层: 偏 0.2 m (同体素) 不继承
+    OverlayMapMaintainer m2;
+    m2.configure(cfg);
+    m2.setBaseEmbeddedWeights(false);
+    m2.setBaseMap("", mkModel(mkCloud({{5.0, 0, 0}})));
+    VisitDriver d2{m2};
+    d2.visit(pt);
+    d2.visit(pt);
+    kill(d2, m2);
+    ASSERT_EQ(m2.volatilityStats().tombstones, 1u);
+    d2.look(4.6, 0.0, V3D(5.0, 0.2, 0.0));
+    const MapModelPtr snap2 = m2.snapshotBaseModel();
+    ASSERT_EQ(snap2->size(), 2u);
+    EXPECT_FLOAT_EQ(snap2->meta[1].v, 0.5f);
+    EXPECT_EQ(stateOf(snap2->meta[1]), OccState::Unknown);
+    EXPECT_EQ(m2.volatilityStats().tombstones, 1u);   // 记录留着
+
+    // 换图: 记录、旁算、访问、未取走的通知全部清空
+    d.look(6.6, 0.0, pt);
+    m.setBaseMap("", mkModel(mkCloud({{15.0, 0, 0}})));
+    EXPECT_EQ(m.volatilityStats().tombstones, 0u);
+    EXPECT_EQ(m.volatilityStats().learned, 0u);
+    uint32_t open = 1, closed = 0, dropped = 0;
+    m.visitCounts(&open, &closed, &dropped);
+    EXPECT_EQ(open, 0u);
+    EXPECT_EQ(takePromotions(m), 0);
+    EXPECT_EQ(takeDemotions(m), 0);
+}
+
+// 跟踪中断: 打开的访问丢弃 (不算空闲), 恢复处所在的块要等一次可信离开。
+TEST(OverlayVolatility, TrackingInterruptedDiscardsOpenVisits)
+{
+    OverlayMapMaintainer m;
+    m.configure(VisitDriver::cfg(2));
+    m.setBaseEmbeddedWeights(false);
+    m.setBaseMap("", mkModel(mkCloud({{5.0, 0, 0}})));
+    VisitDriver d{m};
+    const V3D pt(5.0, 0.0, 0.0);
+    d.look(4.6, 0.0, pt);
+    d.look(6.6, 0.0, pt);
+    m.noteTrackingInterrupted();
+    d.look(6.6, -3.0, pt);
+    d.look(6.6, -5.5, pt);
+    uint32_t open = 0, closed = 1, dropped = 0;
+    m.visitCounts(&open, &closed, &dropped);
+    EXPECT_EQ(closed, 0u);
+    EXPECT_GE(dropped, 1u);
+    const VoxelMeta mm = metaAt(m, 0);
+    EXPECT_FLOAT_EQ(mm.v, 0.5f);
+    EXPECT_EQ(stateOf(mm), OccState::Unknown);
 }

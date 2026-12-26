@@ -11,10 +11,23 @@
 #include "slam_core/map_model.h"
 #include "slam_core/map_version.h"
 #include "algorithms/localization/maintainer/observation_ledger.h"
+#include "algorithms/localization/maintainer/change_learning.h"
 
 #include <functional>
 
 namespace rosiwit_slam {
+
+/// 一个表面的匹配资格变了 (任务书第 6 节: 升降级必须双向传播; 2026-12-27, P3)。
+/// 维护器在写线程提交之后发布 (不持模型锁), 跟踪线程在帧边界取走: matchable 为真是升格 (把点加进
+/// provider), 为假是降格 (从 provider 和 store 里删掉)。map_generation 不符的通知属于旧图, 丢弃。
+struct EligibilityChange {
+    uint64_t map_generation = 0;
+    int64_t voxel = 0;
+    uint32_t surface = 0;                 // 表面代号
+    Eigen::Vector3d point = Eigen::Vector3d::Zero();   // 代表点 (世界系)
+    float w = 0.0f;
+    bool matchable = false;
+};
 
 /// 地图维护阶段 (第6阶段): 长期运行时吸收环境变化.
 /// 采用"非破坏性叠加": 原始地图保持冻结, 检测到的变化以叠加层(overlay)形式累积;
@@ -244,8 +257,32 @@ public:
     virtual std::string memStatsJson() const { return "{}"; }
     /// 回收已删除体素的点 (落盘时刻调用一次, 批量压缩)。
     virtual void reclaim() {}
-    /// w-map: 新结构升格回调 (管道用它同步分块缓存; 默认无操作)
-    virtual void setCommitHook(std::function<void(const Eigen::Vector3d&, float)>) {}
+    // ---- 资格的升降 (任务书第 6 节; 2026-12-27, P3) ----
+    /// 取走自上次以来发布的资格变化 (任意线程; 实现方自己加小锁, 不拿模型锁)。没有维护器时返回 false。
+    virtual bool popEligibilityChanges(std::vector<EligibilityChange>& out) { out.clear(); return false; }
+    /// 取走自上次以来退出匹配资格的代表点 (给 store 删)。
+    virtual void popOverlayErase(CloudType::Ptr& out) { out.reset(); }
+    /// 剔除不可匹配的点 (判死、跌破门限、apply 下被隔离的易变点)。按体素键快照, 读方不拿模型锁。
+    virtual CloudType::Ptr filterUnmatchable(const CloudType::Ptr& cloud) const { return cloud; }
+    /// 判死 ∪ 退出匹配 的体素键快照 (写时复制); 没有维护器时为空。
+    virtual std::shared_ptr<const DeadSet> unmatchableSnapshot() const { return nullptr; }
+    /// 给目标写 w 和旁算通道 (q = W·(1−V)², anchor = 1 学习锚候选), 并原地删掉不可匹配的点。
+    /// 返回 false = 没有维护器或没有通道 (调用方把 w 清空)。
+    virtual bool keepMatchable(CloudType::Ptr& cloud, std::vector<float>& w, std::vector<float>& q,
+                               std::vector<uint8_t>& anchor) const {
+        (void)cloud;
+        w.clear();
+        q.clear();
+        anchor.clear();
+        return false;
+    }
+    /// 变化学习的三档模式 (任务书 5.2)。切换时作废旁算结果。
+    virtual void setVolatilityMode(change_learning::Mode /*mode*/) {}
+    virtual change_learning::Learner::Stats volatilityStats() const { return change_learning::Learner::Stats{}; }
+    /// 诊断: 打开的访问数、已关闭的访问数、丢弃的访问数 (缓存)。
+    virtual void visitCounts(uint32_t* /*open*/, uint32_t* /*closed*/, uint32_t* /*dropped*/) const {}
+    /// 跟踪中断 (失锁后恢复、回滚): 打开的访问全部丢弃, 不当作空闲。
+    virtual void noteTrackingInterrupted() {}
     /// w-map 段级融合: 走出子图覆盖的关键帧一次性「命中+雕刻+新结构」记账
     virtual void mergeChunk(const PoseStamped& /*pose*/, const CloudType::Ptr& /*world*/) {}
 
