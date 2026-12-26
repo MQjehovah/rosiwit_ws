@@ -267,10 +267,10 @@ map_convert --old <overlay.pcd> --out <new.pcd> [--base <map.pcd>] [--leaf 0.3]
 | 范围 | 结果 |
 | --- | --- |
 | 核心：证据链相关目标 | 全部通过。`test_overlay_map_maintainer` 60、`test_slam_pipeline` 26、`test_map_update_worker` 16、`test_session_map` 28、`test_lidar_beams` 10、`test_ray_surface` 13、`test_view_voting` 11、`test_unit_settlement` 10、`test_observation_ledger` 10；`test_working_map_io` 20、`test_map_model` 8、`test_w_channel` 7、`test_map_files` 7、`test_localization_debug_state` 5、`test_map_policy`、`test_map_store` 与 P1 相同 |
-| 核心：全量套件 | 74 个目标（P1 的 69 个加 5 个新模块测试），59 个通过；未通过的 10 个与 P0 基线逐个相同（3 个既有失败，7 个缺 Sophus 头文件编不过）。全量跑在流水线提交 `7bcfd136` 上；之后的 `0ee335f5`（配置取值解析）只影响读 `persistency_unit` 的路径，受影响的 `test_slam_pipeline` 重跑通过 |
+| 核心：全量套件 | 74 个目标（P1 的 69 个加 5 个新模块测试），59 个通过；未通过的 10 个与 P0 基线逐个相同（3 个既有失败，7 个缺 Sophus 头文件编不过）。最后一次全量在最终提交上重跑，结果相同 |
 | ROS1 melodic | 库编译通过。证据链相关 19 组全部通过：`test_overlay_map_maintainer` 60、`test_site_config` 57、`test_slam_pipeline` 26、`test_working_map_io` 20、`test_map_evidence` 19、`test_map_update_worker` 16、`test_ray_surface` 13、`test_view_voting` 11、`test_lidar_beams` 10、`test_unit_settlement` 10、`test_observation_ledger` 10、`test_session_map` 28、`test_map_model` 8、`test_w_channel` 7、`test_map_policy` 6、`test_fitness_base_background` 4、`test_map_switch_rules` 4、`test_beam_extract` 4、`test_working_map_save` 1（真实帧驱动整条流水线，连续三次落盘） |
 | ROS2 humble | `rosiwit_slam_ros2` 编译通过；`test_frame_utils` 3/3、`test_extrinsic_override` 32/32、`test_beam_extract` 3/3。未上机 |
-| 解耦检查 | 通过：把 W 赋给 intensity 的仍只有 4 处调试导出；没有旧刻度的整数运算。相对 P0 基线，`localization_pipeline.cpp` 增加 241 行、`overlay_map_maintainer.cpp` 增加 169 行，其余新逻辑都在新文件里 |
+| 解耦检查 | 通过：把 W 赋给 intensity 的仍只有 4 处调试导出；没有旧刻度的整数运算。相对 P0 基线，`localization_pipeline.cpp` 增加 253 行、`overlay_map_maintainer.cpp` 增加 169 行，其余新逻辑都在新文件里 |
 
 **关于 `test_working_map_save`。** 这是唯一一个用真实帧驱动整条流水线的用例（ROS1 没有手动触发工作图保存的入口）。它的配置写的是 `persistency_unit: 0`，以前被解析器静默忽略、实际按视角计票，靠旧的“隔帧出现也算一票”的规则通过。现在数字取值被正确识别（按帧计票），柱子在第 3 次出现时提交；写错的取值会在启动时报出来。
 
