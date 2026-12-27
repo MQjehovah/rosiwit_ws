@@ -154,6 +154,7 @@ import { transformPoint } from '../ros/coords'
 import {
   applyTransform,
   GridMapLayer,
+  NavDebugLayer,
   PathLayer,
   PointCloudLayer,
   RobotLayer,
@@ -175,6 +176,7 @@ let floorGrid: THREE.GridHelper | null = null
 const robotLayer = new RobotLayer()
 const tfLayer = new TfLayer()
 const trailLayer = new TrailLayer(0x38bdf8)
+const navDebugLayer = new NavDebugLayer()
 
 interface DynamicLayer {
   renderer: string
@@ -867,6 +869,7 @@ function setupScene(): void {
     trailLayer.object,
     robotLayer.object,
     tfLayer.object,
+    navDebugLayer.object,
     pendingGroup,
     measureGroup,
     probeGroup,
@@ -1182,6 +1185,32 @@ function screenshot(): void {
   a.click()
 }
 
+// ---------------------------------------------------------------- nav debug overlay
+
+let navDebugAppliedStamp = -1
+let navDebugAppliedVisible = false
+let navDebugCheckedAt = 0
+
+function syncNavDebugLayer(force = false): void {
+  const pluginOn = state.plugins.some((p) => p.id === 'plugin-nav' && p.enabled)
+  const data = state.navDebug
+  const fresh = !!data && state.navDebugTime > 0 && Date.now() - state.navDebugTime < 6000
+  const visible = pluginOn && fresh
+  if (!visible) {
+    if (navDebugAppliedVisible || navDebugLayer.object.visible) {
+      navDebugLayer.update(null, false)
+      navDebugAppliedVisible = false
+      navDebugAppliedStamp = -1
+    }
+    return
+  }
+  if (force || state.navDebugTime !== navDebugAppliedStamp) {
+    navDebugLayer.update(data, true)
+    navDebugAppliedStamp = state.navDebugTime
+    navDebugAppliedVisible = true
+  }
+}
+
 // ---------------------------------------------------------------- animate
 
 function animate(): void {
@@ -1195,6 +1224,10 @@ function animate(): void {
   }
 
   const now = performance.now()
+  if (now - navDebugCheckedAt > 500) {
+    navDebugCheckedAt = now
+    syncNavDebugLayer()
+  }
   frameCounter++
   if (now - fpsTime > 500) {
     state.fps = (frameCounter * 1000) / (now - fpsTime)
@@ -1302,6 +1335,11 @@ watch(
 )
 
 watch(
+  () => [state.navDebugTime, state.plugins.find((p) => p.id === 'plugin-nav')?.enabled],
+  () => syncNavDebugLayer(true),
+)
+
+watch(
   () =>
     state.displays.map((d) => [
       d.id,
@@ -1406,6 +1444,7 @@ onBeforeUnmount(() => {
   for (const unsub of unsubs) unsub()
   window.removeEventListener('keydown', onKeyDown)
   for (const topic of [...dynamicLayers.keys()]) disposeDynamic(topic)
+  navDebugLayer.update(null, false)
   controls?.dispose()
   renderer?.dispose()
   renderer?.domElement.remove()

@@ -40,6 +40,9 @@
     <div v-else-if="(plugin.kind === 'slamstate' || plugin.kind === 'match' || plugin.kind === 'slam') && !state.slamState" class="pc-empty">
       等待 {{ plugin.topic }}…
     </div>
+    <div v-else-if="plugin.kind === 'nav' && !state.navDebug" class="pc-empty">
+      等待 {{ plugin.topic }}…
+    </div>
 
     <div v-else-if="plugin.kind === 'status'" class="pc-body">
       <div class="badges">
@@ -93,6 +96,7 @@
     <CombinedSlamBody v-else-if="plugin.kind === 'slam'" />
     <SlamStateBody v-else-if="plugin.kind === 'slamstate'" />
     <MatchProbeBody v-else-if="plugin.kind === 'match'" />
+    <NavDebugBody v-else-if="plugin.kind === 'nav'" />
 
     <div v-else class="pc-body">
       <div class="badges">
@@ -167,6 +171,7 @@ import { robotStateLabel } from '../../ros/robotShadow'
 import SlamStateBody from './SlamStateBody.vue'
 import CombinedSlamBody from './CombinedSlamBody.vue'
 import MatchProbeBody from './MatchProbeBody.vue'
+import NavDebugBody from './NavDebugBody.vue'
 import ResourceMonitorBody from './ResourceMonitorBody.vue'
 
 const props = defineProps<{ plugin: PluginItem; mode: 'sidebar' | 'canvas' }>()

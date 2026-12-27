@@ -21,6 +21,7 @@ import type { LoadedMap } from './mapFile'
 import { limitCloud, parseMapFile } from './mapFile'
 import { deleteDisplayMapCache, loadDisplayMapCache, saveDisplayMapCache } from './mapCache'
 import { parseSlamState, type SlamState } from './slamState'
+import { parseNavDebug, type NavDebugState } from './navDebug'
 import { quatToRpy, TfTree } from './tf'
 import { TopicRateTracker, computeTopicTtl, isTopicActive } from './topicStats'
 import { mergeRobotShadow } from './robotShadow'
@@ -52,7 +53,7 @@ export type LayerKey = 'tf' | 'logs' | 'trail'
 export type RendererKind = 'points' | 'grid' | 'laser' | 'path' | 'polygon' | 'json' | 'status' | 'image'
 
 /** 插件 = 绑定一个话题的可视化卡片；系统本身不自动订阅它。 */
-export type PluginKind = 'status' | 'device' | 'slamstate' | 'match' | 'resources' | 'slam'
+export type PluginKind = 'status' | 'device' | 'slamstate' | 'match' | 'resources' | 'slam' | 'nav'
 export type PluginDock = 'left' | 'canvas'
 
 export interface PluginItem {
@@ -214,6 +215,10 @@ export const state = reactive({
   slamState: null as SlamState | null,
   slamStateTime: 0,
   slamStateRaw: '',
+  /** /nav/debug/state 解析后的导航调试状态 (2Hz) */
+  navDebug: null as NavDebugState | null,
+  navDebugTime: 0,
+  navDebugRaw: '',
   /** 调试状态里的匹配度, 1Hz 一点, 保留最近 180 点 (~3 分钟); null = 那一秒没有值 */
   slamFitnessHistory: [] as Array<number | null>,
 
@@ -701,6 +706,18 @@ const PLUGIN_DEFS: PluginItem[] = [
     h: 520,
   },
   {
+    id: 'plugin-nav',
+    kind: 'nav',
+    title: '导航状态',
+    topic: '/nav/debug/state',
+    enabled: false,
+    dock: 'left',
+    x: 24,
+    y: 360,
+    w: 340,
+    h: 520,
+  },
+  {
     id: 'plugin-resources',
     kind: 'resources',
     title: '资源监控',
@@ -771,7 +788,7 @@ function applyPluginSubscription(p: PluginItem): void {
     return
   }
   if (p.enabled) {
-    bridge.setSubscription(p.topic, { rate: 1, voxel: 0, max: 0 })
+    bridge.setSubscription(p.topic, { rate: p.kind === 'nav' ? 2 : 1, voxel: 0, max: 0 })
   } else {
     // 多个插件可能共享同一话题（如 /slam/debug/state），还有别的启用插件时不退订
     const shared = state.plugins.some(
@@ -990,6 +1007,7 @@ export function emitTopicGrid(topic: string, grid: GridData): void {
 const TOPIC_CATALOG: Record<string, string> = {
   '/slam/info': 'xzrobot_ros_dependency/SlamInfo',
   '/slam/debug/state': 'std_msgs/String',
+  '/nav/debug/state': 'std_msgs/String',
   '/slam_warning_code': 'std_msgs/String',
   '/curr_localization_pose': 'geometry_msgs/PoseStamped',
   '/curr_scan_point': 'sensor_msgs/PointCloud2',
@@ -1297,6 +1315,24 @@ function registerHandlers(): void {
     }
     state.slamTime = Date.now()
     if (!state.maps.length && !state.mapsLoading) void refreshMaps()
+  })
+
+  // 导航调试状态 (/nav/debug/state, std_msgs/String): 插件 + 画布叠加层共用
+  let lastNavDebugWarn = 0
+  ros.onTopic('/nav/debug/state', (msg) => {
+    const raw = typeof msg?.data === 'string' ? msg.data : ''
+    const parsed = parseNavDebug(raw)
+    if (!parsed) {
+      const now = performance.now()
+      if (now - lastNavDebugWarn > 5000) {
+        lastNavDebugWarn = now
+        pushLog('warn', '/nav/debug/state 内容无法解析（导航节点版本可能不带这个话题）')
+      }
+      return
+    }
+    state.navDebug = parsed
+    state.navDebugTime = Date.now()
+    state.navDebugRaw = raw
   })
 
   ros.onTopic('/rosout_agg', (msg) => {

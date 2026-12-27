@@ -128,6 +128,18 @@ sudo systemctl restart xzrobot
 
 同样受 SLAM 节点 `global.debug_publish` 控制（仓库默认开）；节点版本不带这个话题时卡片一直显示“等待”。
 
+## 导航调试状态与画布叠加
+
+`/nav/debug/state`（`std_msgs/String`，默认 2 Hz；节点参数 `nav_debug_state_topic` / `nav_debug_state_rate`）是导航节点发的带几何 JSON：
+任务/规划状态、定位健康、当前路径（map 系点列）、footprint（base 系多边形）、
+安全监控状态与动态 STOP/SLOWDOWN 区（map 系多边形）、覆盖清洁进度、贴边状态。
+
+用法：
+- 左栏「插件」→「导航状态」（`/nav/debug/state`）点「订阅」查看状态卡片（规划器/控制器/速度/定位健康/安全计数/覆盖进度/贴边）。
+- 订阅后画布自动叠加：青色路径与路径 footprint、当前 footprint、目标点环、红色 STOP 区、黄色 SLOWDOWN/APPROACH 区。
+- 停订后叠加层隐藏；数据 6 秒无更新自动隐藏，不保留假旧图。
+- 离线可视化样例与 JSON 几何见 `../artifacts/nav_visual_20261227/`。
+
 ## 本地地图（PCD / xzmap）
 
 点云显示项（`PointCloud2` / `PointCloud`）的数据源可以切换成「本地 PCD / xzmap」，

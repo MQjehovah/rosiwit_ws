@@ -24,7 +24,9 @@ trap 'rm -rf "$out"' EXIT
 ./node_modules/.bin/esbuild src/ros/bridge.ts --bundle --format=esm --outfile="$out/bridge.mjs" >/dev/null
 ./node_modules/.bin/esbuild src/ros/debugRos.ts --bundle --format=esm --outfile="$out/debugRos.mjs" >/dev/null
 ./node_modules/.bin/esbuild src/ros/slamState.ts --bundle --format=esm --outfile="$out/slamState.mjs" >/dev/null
-cp tests/ros.test.mjs tests/pcd.test.mjs tests/xzmap.test.mjs tests/navgoal.test.mjs tests/slamstate.test.mjs tests/reconnect.test.mjs "$out/"
+./node_modules/.bin/esbuild src/ros/navDebug.ts --bundle --format=esm --outfile="$out/navDebug.mjs" >/dev/null
+./node_modules/.bin/esbuild src/three/layers.ts --bundle --format=esm --outfile="$out/layers.mjs" >/dev/null
+cp tests/ros.test.mjs tests/pcd.test.mjs tests/xzmap.test.mjs tests/navgoal.test.mjs tests/slamstate.test.mjs tests/navdebug.test.mjs tests/navdebuglayer.test.mjs tests/reconnect.test.mjs "$out/"
 cp -r tests/fixtures "$out/" 2>/dev/null || true
 node "$out/ros.test.mjs"
 node "$out/pcd.test.mjs"
@@ -33,5 +35,8 @@ node "$out/xzmap.test.mjs"
 node "$out/navgoal.test.mjs"
 # /slam/debug/state 解析 (2026-12-06)
 node "$out/slamstate.test.mjs"
+# /nav/debug/state 解析 (2026-12-27)
+node "$out/navdebug.test.mjs"
+node "$out/navdebuglayer.test.mjs"
 # 断开再连接后恢复订阅
 node "$out/reconnect.test.mjs"

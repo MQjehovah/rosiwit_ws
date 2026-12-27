@@ -2,6 +2,7 @@ import * as THREE from 'three'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import type { GridData } from '../ros/decode'
 import type { TfTransform } from '../ros/tf'
+import type { NavDebugState, NavPoint } from '../ros/navDebug'
 import { gridToImage } from './gridImage'
 
 export function applyTransform(object: THREE.Object3D, tf: TfTransform): void {
@@ -532,5 +533,272 @@ export class TrailLayer {
 
   setVisible(visible: boolean): void {
     this.object.visible = visible
+  }
+}
+
+// ------------------------------------------------------------------ nav debug overlay
+
+type NavWorldPoint = { x: number; y: number }
+
+function navFootprintAt(
+  footprint: NavPoint[],
+  x: number,
+  y: number,
+  yaw: number,
+): NavWorldPoint[] {
+  const c = Math.cos(yaw)
+  const s = Math.sin(yaw)
+  return footprint.map((q) => ({
+    x: x + c * q.x - s * q.y,
+    y: y + s * q.x + c * q.y,
+  }))
+}
+
+/**
+ * 导航调试叠加层：/nav/debug/state 的路径、路径 footprint、当前 footprint、
+ * 目标点、STOP/SLOWDOWN 安全区，画在 map 坐标系（z 略高于栅格）。
+ * 数据由节点发世界坐标多边形，2Hz 重建开销很小。
+ */
+export class NavDebugLayer {
+  readonly object = new THREE.Group()
+
+  constructor() {
+    this.object.visible = false
+  }
+
+  private add(obj: THREE.Object3D): void {
+    this.object.add(obj)
+  }
+
+  private disposeContent(): void {
+    for (const child of [...this.object.children]) {
+      this.object.remove(child)
+      const mesh = child as THREE.Mesh
+      mesh.geometry?.dispose?.()
+      const material = mesh.material as THREE.Material | THREE.Material[] | undefined
+      if (Array.isArray(material)) material.forEach((m) => m.dispose())
+      else material?.dispose?.()
+    }
+  }
+
+  private addPolyline(
+    points: NavWorldPoint[],
+    color: number,
+    opacity: number,
+    z: number,
+    closed = false,
+  ): void {
+    if (points.length < 2) return
+    const n = points.length + (closed ? 1 : 0)
+    const positions = new Float32Array(n * 3)
+    for (let i = 0; i < n; i++) {
+      const p = points[i % points.length]
+      positions[i * 3] = p.x
+      positions[i * 3 + 1] = p.y
+      positions[i * 3 + 2] = z
+    }
+    const geom = new THREE.BufferGeometry()
+    geom.setAttribute('position', new THREE.BufferAttribute(positions, 3))
+    geom.computeBoundingSphere()
+    const line = new THREE.Line(
+      geom,
+      new THREE.LineBasicMaterial({ color, transparent: opacity < 1, opacity, depthWrite: false }),
+    )
+    line.frustumCulled = false
+    line.renderOrder = 6
+    this.add(line)
+  }
+
+  private addZone(
+    points: NavWorldPoint[],
+    color: number,
+    fillOpacity: number,
+    lineOpacity: number,
+    z: number,
+  ): void {
+    if (points.length < 3) return
+    const shape = new THREE.Shape()
+    shape.moveTo(points[0].x, points[0].y)
+    for (let i = 1; i < points.length; i++) shape.lineTo(points[i].x, points[i].y)
+    shape.closePath()
+    const fill = new THREE.Mesh(
+      new THREE.ShapeGeometry(shape),
+      new THREE.MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity: fillOpacity,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      }),
+    )
+    fill.position.z = z
+    fill.renderOrder = 3
+    this.add(fill)
+
+    const n = points.length + 1
+    const positions = new Float32Array(n * 3)
+    for (let i = 0; i < n; i++) {
+      const p = points[i % points.length]
+      positions[i * 3] = p.x
+      positions[i * 3 + 1] = p.y
+      positions[i * 3 + 2] = z + 0.01
+    }
+    const geom = new THREE.BufferGeometry()
+    geom.setAttribute('position', new THREE.BufferAttribute(positions, 3))
+    geom.computeBoundingSphere()
+    const line = new THREE.Line(
+      geom,
+      new THREE.LineBasicMaterial({ color, transparent: true, opacity: lineOpacity, depthWrite: false }),
+    )
+    line.frustumCulled = false
+    line.renderOrder = 5
+    this.add(line)
+  }
+
+  private addPathRibbon(points: NavWorldPoint[], width: number, color: number, opacity: number, z: number): void {
+    const pts: NavWorldPoint[] = []
+    for (const p of points) {
+      const prev = pts[pts.length - 1]
+      if (!prev || Math.hypot(p.x - prev.x, p.y - prev.y) > 1e-4) pts.push(p)
+    }
+    if (pts.length < 2) return
+    const n = pts.length
+    const half = width / 2
+    const positions = new Float32Array(n * 6)
+    const indices: number[] = []
+    for (let i = 0; i < n; i++) {
+      const prev = pts[Math.max(0, i - 1)]
+      const next = pts[Math.min(n - 1, i + 1)]
+      const dx = next.x - prev.x
+      const dy = next.y - prev.y
+      const len = Math.hypot(dx, dy) || 1
+      const nx = -dy / len
+      const ny = dx / len
+      const p = pts[i]
+      positions[i * 6 + 0] = p.x + nx * half
+      positions[i * 6 + 1] = p.y + ny * half
+      positions[i * 6 + 2] = z
+      positions[i * 6 + 3] = p.x - nx * half
+      positions[i * 6 + 4] = p.y - ny * half
+      positions[i * 6 + 5] = z
+      if (i < n - 1) {
+        const a = i * 2
+        indices.push(a, a + 1, a + 2, a + 1, a + 3, a + 2)
+      }
+    }
+    const geom = new THREE.BufferGeometry()
+    geom.setAttribute('position', new THREE.BufferAttribute(positions, 3))
+    geom.setIndex(indices)
+    geom.computeBoundingSphere()
+    const ribbon = new THREE.Mesh(
+      geom,
+      new THREE.MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      }),
+    )
+    ribbon.renderOrder = 4
+    this.add(ribbon)
+  }
+
+  private addPathFootprints(path: NavDebugState['path'], footprint: NavPoint[]): void {
+    if (footprint.length < 3 || path.length < 2) return
+    const segs: number[] = []
+    let acc = 0
+    let last = -1e9
+    for (let i = 0; i < path.length; i++) {
+      if (i > 0) {
+        acc += Math.hypot(path[i].x - path[i - 1].x, path[i].y - path[i - 1].y)
+      }
+      if (i === 0 || acc - last >= 2.0) {
+        const world = navFootprintAt(footprint, path[i].x, path[i].y, path[i].yaw)
+        for (let k = 0; k < world.length; k++) {
+          const a = world[k]
+          const b = world[(k + 1) % world.length]
+          segs.push(a.x, a.y, 0.065, b.x, b.y, 0.065)
+        }
+        last = acc
+      }
+    }
+    if (!segs.length) return
+    const geom = new THREE.BufferGeometry()
+    geom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(segs), 3))
+    geom.computeBoundingSphere()
+    const lines = new THREE.LineSegments(
+      geom,
+      new THREE.LineBasicMaterial({ color: 0x7dd3fc, transparent: true, opacity: 0.5, depthWrite: false }),
+    )
+    lines.frustumCulled = false
+    lines.renderOrder = 5
+    this.add(lines)
+  }
+
+  private addGoalMarker(x: number, y: number, yaw: number): void {
+    const ring = new THREE.Mesh(
+      new THREE.RingGeometry(0.18, 0.25, 28),
+      new THREE.MeshBasicMaterial({
+        color: 0xf59e0b,
+        transparent: true,
+        opacity: 0.95,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      }),
+    )
+    ring.position.set(x, y, 0.08)
+    ring.renderOrder = 6
+    this.add(ring)
+    this.addPolyline(
+      [
+        { x, y },
+        { x: x + Math.cos(yaw) * 0.45, y: y + Math.sin(yaw) * 0.45 },
+      ],
+      0xfbbf24,
+      0.95,
+      0.085,
+    )
+  }
+
+  update(data: NavDebugState | null, visible: boolean): void {
+    this.disposeContent()
+    if (!data || !visible || !data.pose.valid || data.pose.x === null || data.pose.y === null) {
+      this.object.visible = false
+      return
+    }
+    this.object.visible = true
+
+    // safety zones (map frame polygons from nav node)
+    if (data.safety.slowdownEnabled) {
+      this.addZone(data.safety.slowPolygon, 0xfbbf24, 0.12, 0.75, 0.035)
+    }
+    this.addZone(data.safety.stopPolygon, 0xf87171, 0.22, 1.0, 0.042)
+
+    if (data.path.length >= 2) {
+      const pathPoints = data.path.map((p) => ({ x: p.x, y: p.y }))
+      this.addPathRibbon(pathPoints, 0.14, 0x38bdf8, 0.55, 0.05)
+      this.addPolyline(pathPoints, 0x7dd3fc, 0.95, 0.06)
+      this.addPathFootprints(data.path, data.footprint)
+    }
+
+    const pose = data.pose
+    if (pose.x !== null && pose.y !== null && data.footprint.length >= 3) {
+      const fpWorld = navFootprintAt(data.footprint, pose.x, pose.y, pose.yaw ?? 0)
+      const stopping =
+        data.safety.hardStop || data.safety.state === 'STOP' || data.safety.state === 'STALE'
+      this.addZone(
+        fpWorld,
+        stopping ? 0xf87171 : 0x38bdf8,
+        stopping ? 0.22 : 0.16,
+        1,
+        0.055,
+      )
+      this.addPolyline(fpWorld, stopping ? 0xfca5a5 : 0x7dd3fc, 1, 0.072, true)
+    }
+
+    if (data.goal.valid && data.goal.x !== null && data.goal.y !== null) {
+      this.addGoalMarker(data.goal.x, data.goal.y, data.goal.yaw ?? 0)
+    }
   }
 }
