@@ -31,8 +31,10 @@
 | apply | 本批 | `volatility_mode: apply` | 提交 |
 | 桥接 | 本批 | `localization.bridge.enabled: true`，`new_write_gate: false` | P4 第一遍 |
 | 桥接 + 注入 | 本批 | 同上，加第 5 节的错位注入 | P4 故障注入 |
+| 遮挡过滤 | 本批 | 与桥接组相同，仅开 `bridge.beam_visibility`，使用 FastGICP 和最近回波表 | 记录屏蔽点数、匹配耗时及独立评分 |
+| 累计运动对照 | 本批 | 与桥接组相同，仅开 `bridge.independent_motion`，保留原始轮速、IMU 和机体竖轴标定 | 复核打滑、断样、长段累积偏差 |
 
-新写门只在“桥接”与“桥接 + 注入”两组都通过之后，才单独再开一组验证（`new_write_gate: true`），不要与别的变量同时改。
+每组都要记录起始 U2 的锚点来源、W/V、`volatility_mode` 和其他开关。桥接组和错位注入组都通过后，再沿用同一份已学习且有可信锚点的地图，单独切换 `new_write_gate`。核对授权单元内外的命中、穿透、候选与重载结果。无学习锚时即使联合分为 1 也不能通过新写门。
 
 **降级限制**：旧二进制读不了 U2 工作图（会把单位分数当低分旧点）。“旧版本”那一组要从 L0 / L1 的副本开始；本批各组从 U2 副本开始。用 `tools/wmap_diff.py` 认代、跨代比较。
 
@@ -109,7 +111,7 @@ bag 文件名与哈希、地图目录副本的哈希（回放前 / 后）、配�
 
 **桥接 + 注入（T14 第二例）**：人工注入一排货架的恒定错位——在进入变化区前把初始位姿沿货架行平移一个柱距（`/initpose` 或 `setInitPose`），让子图按错位姿注册、联合分数接近 1.0。期望：`[bridge]` 的 `stable=0`（`alias≥1`、`margin` 接近 0）、`cand=0`、`unv=` 一直涨，到 `6.7 m`（或配置的上限）时 `isolated reason=over_budget`；这一段没有写入（`novel_commits=0`，工作图版本不变）；回锚之后 W / V 与进入前相同。
 
-**没有的故障注入钩子**：底图探测停更、延迟返回、来回跨阈值（桥接设计第 5 节第四行）现在只能靠给设备加 CPU 压力让后台探测饿死来近似，没有可控的注入开关。这一项在补钩子之前只能定性看（`[bridge] … base=` 的更新间隔）。
+**探测异常复核**可先运行 `BridgeProbeAgeAndFloorAreHonoured`、`ProbeIsConsumedOnceAndFrozenTimeDoesNotHideMotion` 和 `StaleBaseProbeIsUnknown`，覆盖探测过期、跨段、重复计数及时间冻结。再用 `NewWriteGateWritesDuringBridgingWithProvenAnchors` 检查纠偏超时隔离。以上是离线确定性测试。没有面向运行中设备的故障注入开关，现场回放另记探测时间、序号与隔离原因。
 
 ## 6. 记录表（每组一行）
 
