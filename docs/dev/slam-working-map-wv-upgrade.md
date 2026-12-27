@@ -1,6 +1,6 @@
-# 定位工作图 W/V 升级说明（P1：单位与文件格式；P2：证据链）
+# 定位工作图 W/V 升级说明（P1：单位与文件格式；P2：证据链；P3：变化学习）
 
-状态：P1、P2 已实现，待实车回放验证。P1 基线 `c7943705`，提交 `54286b01`～`c6e0f32e`；P2 见文件后半部分。
+状态：P1、P2、P3 已实现，待实车回放验证。P1 基线 `c7943705`，提交 `54286b01`～`c6e0f32e`；P2、P3 见文件后半部分。
 设计决议：[2026-12-26-slam-working-map-wv-design.md](../superpowers/specs/2026-12-26-slam-working-map-wv-design.md)。
 基线记录：[slam-working-map-wv-baseline.md](slam-working-map-wv-baseline.md)。
 
@@ -278,3 +278,118 @@ map_convert --old <overlay.pcd> --out <new.pcd> [--base <map.pcd>] [--leaf 0.3]
 没有执行：实车数据回放、设备上的性能测量、ROS2 的建图与定位冒烟、光束表在真实点云上的端到端验证。
 
 **评审修复（2026-12-27，整批评审之后）。** 修了 8 处：视角持续 60 s 的超时封存以前永远不触发（基准写错成最后一次观测）；单位首尾那一帧被队列丢弃时漏判（完整性只看收到的序号区间）；同一视角里更强的命中把原地旋转的那次额外确认提前用掉；唯一入口的拒绝以前是静默的（现在按原因计数并打 `[maint] submit` 行，结算日志区分投递数与入账数）；`session` 模式下穿透要等下一个会话而 ROS2 出厂配置正好落在 `session`（ROS2 显式写 `persistency_unit: view`）；没有逐点时间时接口层不再推导时间（回到用户裁定，束只支持命中）；雕刻与建表的开销（见 P2.4）。验证：核心 13 个相关目标全部通过（`test_overlay_map_maintainer` 65、`test_slam_pipeline` 26、`test_map_update_worker` 16、`test_lidar_beams` 11 等）；ROS2 编译通过，42 个用例全过。ROS1 的验证与 P3 一并做（接口层的改动只有 ROS1 的 `beam_extract.h` 一处，与 ROS2 同样的改法）。
+
+
+---
+
+# P3：变化学习（2026-12-27）
+
+状态：已实现，核心、ROS1、ROS2 的编译与测试结果见 P3.10，待实车回放验证。基线 `cedd8450`；本批提交 `ac8a3776`、`e2e633c8`、`9b63589c`，评审修复 `5347a6e5`、`e9cbdc39`（接口层的登记与配置文件另有提交）。
+设计决议与任务书同 P1。
+
+## P3.1 一句话
+
+工作图学出每个表面的变化率 V：只在两次可信访问之间比较，一个视角一票；由 V 和 W 决定匹配资格与锚资格，资格的升降双向传到匹配目标；只变 V 也能存盘，重启后与在线一致。
+
+“传到匹配目标”分三层，时间上不一样：**新建的目标立即生效**（建的时候就剔掉不可匹配的点）；**局部图里的那一份在帧边界更新**（升格进、降格出，之后建的目标才带得上 / 少得了）；**正在用的缓存目标要等后台重建并交接**（最多落后一次构建，持续有变化时也是）。直接读存储底座的匹配器（`usesStore`）要等地图更新线程的 Lifelong 任务把删除增量交过来，最长 300 帧。
+
+## P3.2 行为变化
+
+**一直生效、没有开关（资格的升降双向传播）：**
+
+1. **已入图的点在 W 跌破门限后退出匹配和锚资格，回升后恢复。** 以前只有升格：一个点进过目标就一直在，重启后却按载图门被挡掉，前后不一致。底图点跌破 64/255、新提交点跌破 `match_w_min` 都算退出；退出不是判死，点仍写在工作图里。
+2. **每一条建匹配目标的路径都做有效性过滤**：同步建的目标、后台建的目标、联合目标里的底图部分、纯底图探测、有界恢复。以前这些路径只剔判死的点。重定位器收到的环境点云不再包含升过又退出的点；从未达到匹配资格的新结构照旧交（P2 的行为）。
+3. **后台建好的目标只要不比手里的旧就交接**；交接后发现版本落后会再请求一次，最多落后一次构建。
+4. **判死的点退出时也发通知**（以前只让目标缓存失效，局部图和存储里的点要等下次重建才少）。
+
+**由 `volatility_mode` 控制（任务书 5.2）：**
+
+| 档 | 含义 |
+| --- | --- |
+| `off`（代码默认） | 不学、不用 V 调整匹配；文件里已有的 V、状态位、易变标记原样保留 |
+| `observe`（出厂） | 在内存里旁算 V 和资格，不提交，不改定位和写门；诊断里能看到（数字后面带 `(旁算)`） |
+| `apply` | V、状态位、易变标记写进工作图；易变结构退出匹配和锚资格；重启后同样隔离 |
+
+## P3.3 V 是怎么学的（现场需要知道的）
+
+- **访问**：地图按 5 m 分块。机器人到块边界的距离超过学习半径 + 2 m、再沿连续里程行驶 2 m，这个块的一次访问才结束；下次再来另算一次。原地不动、边界抖动、掉帧、跨日都不产生新的访问。
+- **证据**：一个访问里每个表面只用已经封存的视角结论（命中 / 穿透）；一个结论要至少 2 个有基线（≥ `view_min_trans`）的视角支持同一结果。只被一个视角看到的表面学不到 V。
+- **比较**：只在相邻两次可信访问之间；第一次只建立参照，不改 V。两个方向都有强证据（≥ 2 个视角说有、≥ 2 个说没有）算冲突：暂时撤下锚资格，不改 V。
+- **衰减**：半衰期 8 次比较。同态 8 次后 V 从 0.5 降到 0.25，翻转 8 次后升到 0.75。V ≥ 0.6 确认易变；V ≤ 0.2 且结论一致才解除。
+- **学习锚**：可匹配、W ≥ `persistency_anchor`、V ≤ 0.2、状态是连续占据、不是易变点、没有冲突。一个新结构至少要 11 次同态访问才能当锚。
+- **判死位置的记录**：最后一次穿透把 W 扣到 0 时，这个位置的 V 和状态转交一条内存记录（最多 4096 条）。同一体素、同一层（离旧代表点 ≤ 0.15 m）复现时继承，W 从首票开始，复核前不作锚。记录不落盘：重启、换图后按未知重新学。
+- **跟踪中断**（失锁后恢复、回滚）：打开的访问丢弃，不当作空闲；恢复处所在的块要等一次可信离开再比较。
+
+## P3.4 配置
+
+都写在 `localization.maintainer` 下：
+
+| 键 | 代码默认 | `default.yaml` | 含义 |
+| --- | --- | --- | --- |
+| `volatility_mode` | `off` | `observe` | `off` / `observe` / `apply`；拼错时报错并回落到 `off` |
+| `volatility_half_life` | 8 | 8 | V 的半衰期，单位是有效比较次数；必须 > 0 |
+| `volatility_enter` | 0.6 | 0.6 | V 到这里确认易变 |
+| `volatility_exit` | 0.2 | 0.2 | V 回到这里（且结论一致）解除易变；也是学习锚的上限；要求 exit < enter |
+| `volatility_range` | 15 | 15 | 学习半径（m）：只统计这个距离内的证据；任务书要求随现场量程标定 |
+
+每个键单独校验：不合法的键回落到代码默认并报错指出键名和取值，其余键照常。ROS2 的 `default.yaml` 没有这些键，按代码默认 `off`。
+
+## P3.5 诊断
+
+- `[quality]` 行末尾：`vol=<off|observe|apply> learned=<n> volatile=<n> conflict=<n> visits=<open>/<closed> tomb=<n> q_sup=<x|n/a> stab_cov=<x|n/a>`。`observe` 下 `learned / volatile / conflict` 三个数后面带 `(旁算)`。
+- `q_sup`：对每个参与评估的扫描点取最近的目标点，内点落点的 Q 之和 / 全部落点的 Q 之和（与 `sup=` 的 W 支撑率同口径），Q = W·(1−V)²，未学习的点 Q = 0。`stab_cov`：落在学习锚上的内点 / 参与评估的扫描点。目标里没有已学习的点、或者目标没有权重通道（联合目标）时都是 `n/a`（JSON 里是 `null`）：报告未知，不能当作授权成功。两者只旁算，不改配准、不改写门。
+- 调试状态 JSON（ROS1 `/slam/debug/state`）：`match.q_support`、`match.stable_coverage`；`memory.maintainer` 里多一个 `volatility{mode, tentative, learned, volatile, conflicts, tombstones, visits_open, visits_closed, visits_dropped, range_m}` 和 `unmatchable`。
+- `[maint]` 行（每 100 帧）：多一项 `unmatchable=N`（退出匹配的账本体素数）和 `vol= learned= volatile= conflict= visits= tomb=`。
+
+## P3.6 文件与工具
+
+工作图文件格式不变（仍是 U2）。`apply` 下写出的 V、状态位、易变标记，P1、P2 的程序照常读，只是不用它们。`map_convert` 与 `tools/wmap_diff.py` 不用改。
+
+## P3.7 回退步骤
+
+| 要退回到 | 做法 |
+| --- | --- |
+| 不用 V（但保留升降级传播） | `volatility_mode: off`。已写入的 V 保留在文件里，不参与匹配 |
+| P2 的行为（没有升降级传播） | 还原 P3 的提交。工作图格式不变，不需要动文件；`apply` 期间写入的易变标记留在文件里，P2 的程序不认它，等同于不隔离 |
+
+## P3.8 已知的未覆盖路径与未执行的验证
+
+- 实车数据回放、设备上的耗时与内存、ROS2 的建图定位冒烟：没有做。
+- **帧边界更新局部图的耗时没有在设备上测**：新结构成片升格时，跟踪线程每帧要多做若干次“找最近关键帧 + 追加一个点”（成片降格时每个点多一次整帧线性扫描）。x86 上测不出，设备上要看跟踪 P95。
+- 直接读存储底座的匹配器：退出匹配的点要等 Lifelong 任务（最长 300 帧）之后才从存储里删掉，期间它们参与这类匹配器的近邻查询。
+- **全局重定位的库和精配目标不按资格过滤**（既有行为）：易变点、跌破门限的点仍参与全局重定位的粗匹配与精配。
+- 学习半径 15 m、半衰期 8、进 0.6 / 出 0.2 都是任务书的建议值或首版取值，未经现场标定。
+- `volatility_mode` 只在启动时读，运行中不能切换。
+- 块的访问结论依赖机器人离开后再回来；一直在同一片区域里巡逻时 V 不会变（诊断里 `visits` 的第一个数一直不降）。
+- 冲突标记只在内存里，重启后忘掉。
+- `session` / `day` 计票单位下访问证据照常（访问与 W 的计票单位无关），但没有单独的集成用例。
+
+## P3.9 任务书 T06、T07、T12、T13 的状态
+
+以上都是单元与集成级的合成数据验证，未经实车验证。
+
+| 编号 | 状态 | 落点与说明 |
+| --- | --- | --- |
+| T06 半衰期与序列 | 已通过 | `test_map_evidence` 的 `MapVolatility.*`：`EightSameStateComparisonsHalve`（0.25）、`EightFlipsReachThreeQuarters`（0.75）、`ComplementarySequencesAgree`（0.336625）、`ReviewIsNotAFlip`、`HysteresisNeedsConsistencyToClear` |
+| T07 稳定占据、持续为空、遮挡、同次访问内反复 | 已通过 | 递推：`ElevenSameStateComparisonsReach0_1928`、`MapEligibility.AnchorNeedsConfirmedLowVAndAnchorWeight`（状态为空的点永不当锚）。场景：`test_working_map_visits` 的 `OcclusionOnlyIsUnobserved`、`ToggleInsideOneVisitIsConflict`、`OneOccludedViewDoesNotVetoTwoTrusted`、`JitterDropsAndStillnessDoNotClose` |
+| T12 W 饱和只变 V、跌破门限、再升格、重启一致 | 已通过（合成数据） | `test_overlay_map_maintainer`：`OverlayEligibility.DemotedWhenWeightDropsBelowTheGate`、`BasePointBelowFloorLeavesTheTarget`、`OverlayVolatility.SaturatedWeightStillRecordsTheVisit`、`OverlaySnapshot.OverlayMetaCarriesVolatilityAndState`；`test_slam_pipeline`：`EligibilityPropagationReachesProviderAndTarget`（升格 / 降格 / 恢复到 provider 与目标，各只一次）、`StoreErasesDemotedPoints`、`RestartMatchesTheOnlineEligibility`（同一份带易变点的工作图，在线与重启后目标相同）、`SaveCarriesVolatility`、`BackgroundTargetIsSwappedOnlyWhenNotOlder` |
+| T13 已删位置复现、重启复现、保存时换图 | 部分通过 | `OverlayVolatility.RebirthInheritsVolatilityFromTheSameLayer`（同层继承、另一层不继承、换图清空）、`ChangeLearning.TombstoneIsInheritedOnlyByTheSameLayer`。重启后“无点历史未知”由记录不落盘保证，没有端到端用例；替换代表点沿用 P1 的 `RebornVoxelDropsOldDeadGeometry`；写入失败后重试沿用 P1 的 `WorkingMapRetryAndFloorIsolation`，没有针对 V 的单独用例 |
+
+## P3.10 验证记录（2026-12-27）
+
+环境同 P1、P2。
+
+| 范围 | 结果 |
+| --- | --- |
+| 核心：P3 相关目标 | 全部通过。`test_overlay_map_maintainer` 75（P2 的 65 加 10 个新用例）、`test_slam_pipeline` 33（加 7 个）、`test_w_channel` 9（加 2 个）、`test_map_evidence` 34（加 15 个）、`test_working_map_visits` 15（新）、`test_change_learning` 10（新）；`test_map_update_worker` 16、`test_session_map` 28、`test_map_model` 9、`test_working_map_io` 20、`test_map_policy` 6、`test_map_store` 8、`test_map_files` 7、`test_localization_debug_state` 5、`test_lidar_beams` 11、`test_ray_surface` 13、`test_view_voting` 11、`test_unit_settlement` 10、`test_observation_ledger` 10 与 P2 相同 |
+| 核心：全量套件 | 76 个目标（P2 的 74 个加 2 个新模块测试），未通过的 10 个与 P0 基线逐个相同（3 个既有失败，7 个缺 Sophus 头文件编不过） |
+| ROS1 melodic | 库编译通过（`beam_extract.h` 改过，近全量重编 936 s）。14 组全部通过：`test_overlay_map_maintainer` 75、`test_slam_pipeline` 33、`test_map_evidence` 34、`test_map_update_worker` 16、`test_session_map` 28、`test_working_map_io` 20、`test_working_map_visits` 15（新登记）、`test_map_model` 9、`test_change_learning` 10（新登记）、`test_w_channel` 9、`test_map_policy` 6、`test_fitness_base_background` 4、`test_beam_extract` 4、`test_working_map_save` 1 |
+| ROS2 humble | `rosiwit_slam_ros2` 编译通过；42 个用例全过（跑了两次）。未上机 |
+| 解耦检查 | 通过：把 W 赋给 intensity 的仍只有 4 处调试导出；没有旧刻度的整数运算；变化学习的公式都在 `change_learning.cpp` 里，维护器与流水线只找候选、调模块、写账本 |
+
+**第一次统一测试抓到并修掉的问题。** 真缺陷 2 个：穿透扣分之后没有重算资格（命中、入账、判死处都加了，漏了穿透这一处，跌破门限的点退不出目标）；P2 留下的一处——表面代号到体素键的映射在关单位时被删，同一个表面的穿透在更新的单位里还挂着时，它最后一次被看到的负票会丢（离开视野前的最后 2 m）。测试写错 4 处：把 Merge 任务的世界系点云填成了车体系；判死阶段的远处端点被当成新结构提交；把“恢复”写成了不等帧边界（设计是退出立即生效、恢复在帧边界）；提供者的兜底分块在第一次查询时才建，之前的加点被丢掉。
+
+**评审修复（2026-12-27，整批评审之后）。** 修了 6 处：证据不完整（队列丢帧）的单位的穿透以前只被 W 拒绝、V 照收，现在 V 也不收；`volatility_*` 的取值不是标量时不再让异常冒出启动，只写大 `volatility_exit` 时会报错而不是静默整组回落；后台建好的目标改成“只要不比手里的旧就交接”（以前要求版本完全相等，变化密集时手里的目标一直是旧的）；升格时不再在跟踪线程上做整帧线性去重；没有任何证据的单位以前永远留在等待关闭的表里（P2 时只是漏内存，现在会卡住访问的水位核对），现在照常关掉；重定位器不再收到升过又退出的点，降格也会触发它的刷新。补了 6 个用例（重启后目标与在线一致、重定位器不收退出匹配的点、备用目标的交接规则、叠加层 meta 透传 V 与状态位、提出关闭后再提出、迟到观测不动参照）。
+
+没有执行：实车数据回放、设备上的耗时与内存、ROS2 的建图与定位冒烟、`apply` 模式在任何真实点云上的运行。`apply` 的行为只在合成数据上验证过，出厂配置是 `observe`。
+

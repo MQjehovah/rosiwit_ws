@@ -1274,6 +1274,27 @@ localization:
     # 匹配目标, 与重启后的载图门一致; 旧行为是入账即进目标、重启后却要 64/255, 前后不一致。
     # 打开: 恢复旧行为 (match_w_min = 0 时入账即进匹配目标)。只影响 match_w_min = 0 的配置。
     legacy_match_w_min_zero_immediate: false
+    # ---- 变化学习 (2026-12-27, 任务书 5.1、5.2): 每个表面的变化率 V 与由它决定的资格 ----
+    # volatility_mode 三档。off (代码默认): 保留已存的 V, 不学习, 不用 V 调整匹配。
+    # observe (出厂): 只在内存里旁算 V 和资格, 不提交, 不改定位和写门; [quality] 行里 vol= 后面就是它。
+    # apply: 发布 V、状态位与易变标记, 易变结构 (V >= volatility_enter) 退出匹配和锚资格。
+    # 调整: 从 observe 改 apply 前先看 [quality] 里 volatile 的数 —— 它就是 apply 后会退出匹配的表面数。
+    volatility_mode: observe
+    # volatility_half_life: V 的半衰期, 单位是有效比较次数 (相邻两次可信访问之间各比较一次)。
+    # 默认 8: 同态 8 次后 V 减半 (0.5 -> 0.25), 翻转 8 次后升到 0.75。必须 > 0; 非法时回落到 8 并报错。
+    # 调小: 学得快, 偶尔几次变化就把结构判成易变; 调大: 学得慢, 真正易变的结构要更多次访问才退出匹配。
+    volatility_half_life: 8.0
+    # volatility_enter: V 到这里确认易变 (0~1, 必须大于 volatility_exit)。默认 0.6: 连续翻转约 3 次确认。
+    # volatility_exit: V 回到这里、且这次结论一致时解除易变 (0~1, 必须小于 volatility_enter)。默认 0.2:
+    # 同态约 11 次解除, 也是学习锚的上限 (V <= exit 才能当锚)。调低 exit: 更少结构能当锚, 解除更慢。
+    # 非法 (越界, 或 exit >= enter) 时拒绝显式写出的那个键, 回落到 0.6 / 0.2 并报错。
+    volatility_enter: 0.6
+    volatility_exit: 0.2
+    # volatility_range: 学习半径 (m)。只统计离机器人这么远的表面的证据; 机器人离开一个 5 m 块
+    # 超过 学习半径 + 2 m、再行驶 2 m 才算一次访问结束。任务书要求随现场量程标定, 初值 15。
+    # 调大: 远处的墙也能学到, 但离开更难判定 (要走得更远), 访问次数变少; 调小: 只学近处, 访问更频繁。
+    # 必须 > 0; 非法时回落到 15 并报错。
+    volatility_range: 15.0
     # 写图要求匹配残差(平均最近邻,m) <= 此值; 0=关闭。
     # 2026-11-25 实测校准: 0.3 体素地图完美匹配的 rmse 地板 ~0.14 ([InsProbe] 实测
     # 0.13~0.14), 0.06 物理上达不到 -> 写图门 stable=0 每帧被拒 (novel 恒 0 的真因)。

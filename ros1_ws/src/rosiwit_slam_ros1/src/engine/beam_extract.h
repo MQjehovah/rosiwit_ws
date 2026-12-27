@@ -4,8 +4,7 @@
 //   交给核心的 buildBeamTable (那一份实现是纯函数, 这里只做字段提取)。
 //   跟踪用的点云不受影响。
 // 时间字段的判据与 pointCloud2ToCore 相同: 名为 timestamp 的 FLOAT64 (相对帧首的秒数);
-// 没有时按方位角和 scan_period_ms 推导 (与 pointCloud2ToCore 一致); 连推导也做不了时给 NaN
-// (这样的束不出自由证据)。
+// 没有时给 NaN, 不推导 (前半的裁定: 驱动没有填逐点时间 → 不出自由证据)。
 #pragma once
 #include <sensor_msgs/PointCloud2.h>
 
@@ -30,8 +29,12 @@ inline bool hasXyzFields(const sensor_msgs::PointCloud2& msg) {
 }
 
 /// 取出全部点的坐标、线号和采样时间 (ms, 相对帧首)。
+/// 没有逐点时间字段时不推导 (2026-12-27 评审): 前半的裁定是“驱动没有填逐点时间 → 不出自由证据”，
+/// 所以这些束带 kBeamNoTime, 只支持命中。跟踪点云的去畸变照旧按方位角推导 (pointCloud2ToCore 自己的事)。
+/// scan_period_ms 参数保留给调用方签名, 这里不用。
 inline bool extractRawPoints(const sensor_msgs::PointCloud2& msg, double scan_period_ms,
                              std::vector<rosiwit_slam::RawPoint>& out) {
+    (void)scan_period_ms;
     if (!hasXyzFields(msg)) return false;
     const size_t n = static_cast<size_t>(msg.width) * msg.height;
     const int ps = static_cast<int>(msg.point_step);
@@ -50,7 +53,6 @@ inline bool extractRawPoints(const sensor_msgs::PointCloud2& msg, double scan_pe
             o_time = static_cast<int>(f.offset);
         }
     }
-    const bool synth_time = (o_time < 0) && scan_period_ms > 1e-6;
     out.clear();
     out.reserve(n);
     for (size_t i = 0; i < n; ++i) {
@@ -76,11 +78,8 @@ inline bool extractRawPoints(const sensor_msgs::PointCloud2& msg, double scan_pe
             double t = 0.0;
             std::memcpy(&t, base + o_time, 8);
             p.t_ms = static_cast<float>(t * 1000.0);
-        } else if (synth_time) {
-            const double az = std::atan2(static_cast<double>(p.y), static_cast<double>(p.x));
-            p.t_ms = static_cast<float>((az + M_PI) / (2.0 * M_PI) * scan_period_ms);
         }
-        // 都没有: t_ms 保持 NaN (RawPoint 的默认值), 这样的束只支持命中
+        // 没有逐点时间: t_ms 保持 NaN (RawPoint 的默认值), 这样的束只支持命中
         out.push_back(p);
     }
     return true;

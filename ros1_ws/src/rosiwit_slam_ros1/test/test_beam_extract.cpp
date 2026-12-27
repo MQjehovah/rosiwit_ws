@@ -103,16 +103,20 @@ TEST(BeamExtract, MissingRingOrTimeIsReportedNotInvented) {
     EXPECT_EQ(table.carveable, 0u);
 }
 
-// 没有 timestamp 但给了扫描周期 (仿真 Gazebo 插件): 按方位角推导逐点时间, 与跟踪点云同一套。
-TEST(BeamExtract, SynthesizesTimeFromAzimuthWhenScanPeriodIsGiven) {
+// 没有 timestamp 时不推导逐点时间, 即使给了扫描周期 (2026-12-27 评审: 回到前半的裁定 —— 驱动没有填
+// 逐点时间 → 不出自由证据)。束带 kBeamNoTime, 只支持命中; 跟踪点云的去畸变不受影响 (它自己按方位角推导)。
+// 旧行为: 按方位角和周期推导出时间, 这样的束也能出自由证据。
+TEST(BeamExtract, MissingTimeIsNotSynthesizedEvenWithScanPeriod) {
     const std::vector<P> pts = {{1.f, 0.f, 0.f, 1.f, 0, 0.0}, {0.f, 1.f, 0.f, 2.f, 0, 0.0}};
     std::vector<rosiwit_slam::RawPoint> raw;
     ASSERT_TRUE(rosiwit_slam_ros1::extractRawPoints(makeCloud(pts, true, false), 100.0, raw));
     ASSERT_EQ(raw.size(), 2u);
-    EXPECT_NEAR(raw[0].t_ms, 50.0, 0.05);     // 方位角 0
-    EXPECT_NEAR(raw[1].t_ms, 75.0, 0.05);     // 方位角 90°
+    EXPECT_TRUE(std::isnan(raw[0].t_ms));
+    EXPECT_TRUE(std::isnan(raw[1].t_ms));
     const rosiwit_slam::BeamTable table = rosiwit_slam::buildBeamTable(raw.data(), raw.size(), kKeepAll);
-    EXPECT_EQ(table.carveable, 2u);
+    ASSERT_EQ(table.beams.size(), 2u);
+    for (const auto& b : table.beams) EXPECT_TRUE((b.flags & rosiwit_slam::kBeamNoTime) && (b.flags & rosiwit_slam::kBeamValid));
+    EXPECT_EQ(table.carveable, 0u);
 }
 
 // 坐标不是标准的 FLOAT32 x/y/z: 取不了 (返回 false), 调用方就不带光束表。
