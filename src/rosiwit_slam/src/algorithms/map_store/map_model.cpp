@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <array>
 #include <iostream>
 #include <unordered_set>
 
@@ -73,8 +74,14 @@ std::shared_ptr<MapModel> MapModel::filterMinWeight(float min_w) const {
 MapModelPtr MapModel::downsampleVoxel(float voxel) const {
     auto out = std::make_shared<MapModel>();
     if (!points) return out;
-    const float inv = 1.0f / std::max(0.05f, voxel);
-    std::unordered_set<uint64_t> seen;
+    const double leaf = std::max(0.05, static_cast<double>(voxel));
+    using Cell = std::array<int64_t, 3>;
+    struct Hash {
+        size_t operator()(const Cell& p) const {
+            return uint64_t(p[0]) * 73856093ull ^ uint64_t(p[1]) * 19349663ull ^ uint64_t(p[2]) * 83492791ull;
+        }
+    };
+    std::unordered_set<Cell, Hash> seen;
     seen.reserve(size() / 4 + 8);
     out->reserve(size() / 4 + 8);
     for (size_t i = 0; i < size(); ++i) {
@@ -82,14 +89,9 @@ MapModelPtr MapModel::downsampleVoxel(float voxel) const {
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
         // A retired representative must not claim the voxel before a live replacement.
         if (i < meta.size() && (meta[i].flags & (VoxelMeta::kDrop | VoxelMeta::kDead))) continue;
-        const int32_t ix = static_cast<int32_t>(std::floor(p.x * inv));
-        const int32_t iy = static_cast<int32_t>(std::floor(p.y * inv));
-        const int32_t iz = static_cast<int32_t>(std::floor(p.z * inv));
-        // 与 localization_pipeline.cpp 里既有的 voxelDownsample 同一套哈希:
-        // 换哈希会改变工作图内容 (切图/落盘的点集), 不做"顺手优化"。
-        const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(ix)) * 73856093ull) ^
-                             (static_cast<uint64_t>(static_cast<uint32_t>(iy)) * 19349663ull) ^
-                             (static_cast<uint64_t>(static_cast<uint32_t>(iz)) * 83492791ull);
+        const Cell key{{static_cast<int64_t>(std::floor(p.x / leaf)),
+                        static_cast<int64_t>(std::floor(p.y / leaf)),
+                        static_cast<int64_t>(std::floor(p.z / leaf))}};
         if (!seen.insert(key).second) continue;
         out->push(p, (i < meta.size()) ? meta[i] : VoxelMeta{});
     }

@@ -60,7 +60,7 @@ bool loadWorkingMap(const std::string& path, CloudType& points, std::vector<Voxe
                     WorkingMapLoadResult* info = nullptr);
 
 /// 写工作图（U2）。空的、点与 meta 数量不符的、坐标或 W 非法的模型拒绝写出，不留半截文件。
-/// meta 里 V 非法的点按未知写出（0.5，撤销状态位与易变标记）。
+/// meta 里 V 非法的点按未知写出（0.5，清除占空状态，保留易变隔离）。
 bool saveWorkingMap(const std::string& path, const CloudType& points,
                     const std::vector<VoxelMeta>& meta, std::string* error = nullptr);
 

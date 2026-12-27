@@ -1,6 +1,7 @@
 // src/algorithms/localization/bridge_controller.cpp
 #include "algorithms/localization/bridge_controller.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace rosiwit_slam {
@@ -31,6 +32,9 @@ void BridgeController::reset() {
     forbidden_ = Forbidden{};
     weak_time_ = recover_time_ = prepare_time_ = 0.0;
     weak_frames_ = valid_frames_ = verified_streak_ = 0;
+    last_probe_ = 0;
+    last_probe_stamp_ = 0.;
+    local_valid_ = false;
     pending_step_m_ = pending_dt_ = 0.0;
 }
 
@@ -116,6 +120,17 @@ Stage BridgeController::beginFrame(const Facts& f) {
 
     const bool weak = f.localized && f.fitness_joint >= 0.0 && f.fitness_joint < p_.weak_fitness;
     const bool valid_frame = f.localized && f.motion_consistent && f.fitness_joint >= p_.local_min_fitness;
+    local_valid_ = valid_frame && f.accepted && !forbidden_.any();
+    const bool base_fresh = f.fitness_base >= 0.0 && f.fitness_base_age_s >= 0.0 &&
+                            f.fitness_base_age_s <= p_.probe_stale_s;
+    const bool sample = fresh_ && base_fresh && (!f.probe_id || f.probe_id > last_probe_);
+    double sample_dt = dt;
+    if (sample && f.probe_id) {
+        if (last_probe_ && f.stamp > last_probe_stamp_)
+            sample_dt = std::min(p_.probe_stale_s, f.stamp - last_probe_stamp_);
+        last_probe_ = f.probe_id;
+        last_probe_stamp_ = f.stamp;
+    }
 
     switch (stage_) {
         case Stage::Trusted: {
@@ -151,11 +166,14 @@ Stage BridgeController::beginFrame(const Facts& f) {
                 if (valid_frame) ++valid_frames_;
                 else valid_frames_ = 0;
                 // 分数回升看的是底图：联合目标的分数是自证的，换到联合目标之后只有新鲜的底图探测能证明回升。
-                const bool base_recovered = f.fitness_base >= 0.0 && f.fitness_base_age_s <= p_.probe_stale_s
-                                                ? f.fitness_base >= p_.weak_fitness
-                                                : (!f.on_joint_target && f.fitness_joint >= p_.weak_fitness);
-                if (base_recovered) addTime(recover_time_, dt);
-                else recover_time_ = 0.0;
+                if (sample) {
+                    if (f.fitness_base >= p_.weak_fitness) addTime(recover_time_, sample_dt);
+                    else recover_time_ = 0.;
+                } else if (!base_fresh) {
+                    if (!f.on_joint_target && valid_frame && f.fitness_joint >= p_.weak_fitness)
+                        addTime(recover_time_, dt);
+                    else recover_time_ = 0.;
+                }
             }
             d_.valid_frames = valid_frames_;
             if (recover_time_ >= p_.weak_s) {
@@ -179,18 +197,18 @@ Stage BridgeController::beginFrame(const Facts& f) {
             }
             if (fresh_) {
                 // 局部健康：匹配被接受且联合分数够；否则累计，一次高分只清自己这个计数。
-                const bool local_bad = !f.accepted || f.fitness_joint < p_.local_min_fitness;
+                const bool local_bad = !f.motion_consistent || !f.accepted || f.fitness_joint < p_.local_min_fitness;
                 if (local_bad) addTime(d_.local_bad_s, dt);
                 else d_.local_bad_s = 0.0;
                 // 全局不确定度：底图探测新鲜且低于判丢线；停更的探测是未知，既不计也不清。
-                const bool base_fresh = f.fitness_base >= 0.0 && f.fitness_base_age_s <= p_.probe_stale_s;
-                if (base_fresh && f.fitness_base < p_.lost_fitness) addTime(d_.global_bad_s, dt);
-                else if (base_fresh) d_.global_bad_s = 0.0;
+                if (sample && f.fitness_base < p_.lost_fitness) addTime(d_.global_bad_s, sample_dt);
+                else if (sample) d_.global_bad_s = 0.0;
                 // 预算里按里程增长的那一部分；时长与刷新在 finishFrame（要知道这一帧的验证结论）。
                 pending_step_m_ = std::max(0.0, f.step_m);
                 pending_dt_ = dt;
             } else {
-                pending_step_m_ = 0.0;
+                // A frozen sensor clock must not hide motion or renew trust.
+                pending_step_m_ = std::max(0.0, f.step_m);
                 pending_dt_ = 0.0;
             }
             if (d_.local_bad_s >= p_.local_lost_s) {
@@ -213,24 +231,19 @@ Stage BridgeController::beginFrame(const Facts& f) {
 
 const Decision& BridgeController::finishFrame(bool stable_checked, bool stable_verified, bool stable_proven) {
     if (stage_ == Stage::LocalBridging) {
-        // 连续验证通过的帧数：只数新帧；验证不通过、没验证或重复时间戳都清零。
-        if (fresh_ && stable_checked && stable_verified) ++verified_streak_;
-        else verified_streak_ = 0;
-        d_.verified_streak = verified_streak_;
-        if (stable_checked && stable_verified) {
-            // 独立验证通过 = 这一帧的全局位置有独立支撑: 刷新预算, 也清全局不确定度 (底图低分是环境变化造成的,
-            // 不是位置错了; 桥接设计第 4 节 “支持远长于固定秒数的变化区”)。
-            d_.unverified_m = 0.0;
-            d_.unverified_s = 0.0;
-            d_.global_bad_s = 0.0;
-        } else {
-            d_.unverified_m += pending_step_m_;
-            addTime(d_.unverified_s, pending_dt_);
-        }
+        // Check the complete step before permitting reacquisition. A single
+        // match at the far end of a jump cannot make that jump trustworthy.
+        d_.unverified_m += pending_step_m_;
+        addTime(d_.unverified_s, pending_dt_);
         const double rate = p_.budget_odom_rate + std::sin(p_.budget_yaw_bias_deg * kPi / 180.0);
         d_.err_est_m = p_.budget_start_err_m + d_.unverified_m * rate;
         d_.over_budget = d_.err_est_m > p_.budget_tolerance_m || d_.unverified_m > p_.max_unverified_m ||
                          d_.unverified_s > p_.max_unverified_s;
+        const bool support = fresh_ && local_valid_ && stable_checked && stable_verified && !d_.over_budget;
+        if (support) noteGlobalSupport();
+        if (support && stable_proven) verified_streak_ = std::min(p_.verified_frames, verified_streak_ + 1);
+        else verified_streak_ = 0;
+        d_.verified_streak = verified_streak_;
         if (d_.over_budget) enter(Stage::Isolated, "over_budget");
         else if (d_.global_bad_s >= p_.global_lost_s) enter(Stage::Isolated, "global_uncertain");
         else {

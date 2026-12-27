@@ -347,6 +347,14 @@ Result verifyStableStructure(const FrozenStable& stable, const CloudType& scan_b
     r.constrained = r.sectors >= p.min_sectors && r.normal_resultant <= p.max_normal_resultant &&
                     r.span_xy >= p.min_span_xy && r.mean_residual >= 0.0 &&
                     r.mean_residual <= p.max_mean_residual && margin_ok;
+    if (r.constrained && stable.from_learning_anchors) {
+        auto area = std::make_shared<VerifiedArea>();
+        for (const auto i : matched) {
+            const auto& p = stable.points->points[i];
+            area->add(p.x, p.y, p.z);
+        }
+        r.area = area;
+    }
     return r;
 }
 

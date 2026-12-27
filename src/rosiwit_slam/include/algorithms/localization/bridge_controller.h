@@ -77,6 +77,7 @@ struct Facts {
     double fitness_base = -1.0;        // 后台纯底图探测（−1 = 没有）
     double fitness_base_age_s = 1e9;   //   距现在多久
     bool motion_consistent = true;     // 短窗运动一致
+    uint64_t probe_id = 0;            // 0 = direct caller supplying a new sample on each frame
     bool stable_checked = false;       // 本帧算过独立稳定结构验证
     bool stable_verified = false;      //   结论
     bool stable_proven = false;        //   验证用的点集有来源证明（学习锚）；onFrame 把它带给 finishFrame
@@ -140,6 +141,9 @@ private:
     bool fresh_ = false;               // beginFrame 判定: 这一帧的时间戳是不是新的
     bool localized_ = false;           // beginFrame 记下的事实, finishFrame 要用
     Forbidden forbidden_;
+    bool local_valid_ = false;
+    uint64_t last_probe_ = 0;
+    double last_probe_stamp_ = 0.;
     double pending_step_m_ = 0.0;      // 这一帧的位移与时长: finishFrame 按验证结论决定计入预算还是刷新
     double pending_dt_ = 0.0;
     double weak_time_ = 0.0;           // Trusted：底图分数偏弱累计

@@ -8,6 +8,16 @@
 #include <algorithm>
 
 namespace rosiwit_slam {
+namespace {
+std::array<int8_t, 3> packNormal(const PointType& p) {
+    Eigen::Vector3f n(p.normal_x, p.normal_y, p.normal_z);
+    if (!n.allFinite() || n.squaredNorm() < 1e-8f) return {};
+    n.normalize();
+    return {{static_cast<int8_t>(std::lround(127 * n.x())),
+             static_cast<int8_t>(std::lround(127 * n.y())),
+             static_cast<int8_t>(std::lround(127 * n.z()))}};
+}
+}
 
 void KeyframeSubmapProvider::setMap(const std::string& map_path, const CloudType::Ptr& global_map) {
     (void)map_path;
@@ -35,7 +45,7 @@ std::string KeyframeSubmapProvider::memStatsJson() const {
     os.precision(1);
     os << "{\"kfs\":" << m_kfs.size()
        << ",\"kf_pts\":" << kf_pts
-       << ",\"kf_mb\":" << static_cast<double>(kf_pts * 20) / MB   // PointXYZ(16B) + w(4B)
+       << ",\"kf_mb\":" << static_cast<double>(kf_pts * 23) / MB
        << "}";
     return os.str();
 }
@@ -55,6 +65,7 @@ void KeyframeSubmapProvider::setKeyframes(const std::vector<LocalKeyframe>& keyf
             w.x = static_cast<float>(q.x());
             w.y = static_cast<float>(q.y());
             w.z = static_cast<float>(q.z());
+            w.getNormalVector3fMap() = kf.pose.rot.cast<float>() * p.getNormalVector3fMap();
             tmp->push_back(w);
         }
         // 先按 voxel 降采样再存: 1607 个关键帧原样存世界系副本会吃掉 ~2GB,
@@ -67,10 +78,12 @@ void KeyframeSubmapProvider::setKeyframes(const std::vector<LocalKeyframe>& keyf
         k.world.reset(new pcl::PointCloud<pcl::PointXYZ>());
         k.world->reserve(tmp->size());
         k.w.assign(tmp->size(), map_evidence::kDefaultBaseW);   // 旧刻度的 128
+        k.normals.reserve(tmp->size());
         for (const auto& p : tmp->points) {
             pcl::PointXYZ q;
             q.x = p.x; q.y = p.y; q.z = p.z;
             k.world->push_back(q);
+            k.normals.push_back(packNormal(p));
         }
         m_kfs.push_back(std::move(k));
     }
@@ -146,10 +159,12 @@ void KeyframeSubmapProvider::buildFromMapFallback() {
         k.pose.rot = M3D::Identity();
         k.world.reset(new pcl::PointCloud<pcl::PointXYZ>());
         k.world->reserve(a.cloud->size());
+        k.normals.reserve(a.cloud->size());
         for (const auto& p : a.cloud->points) {
             pcl::PointXYZ q;
             q.x = p.x; q.y = p.y; q.z = p.z;
             k.world->push_back(q);
+            k.normals.push_back(packNormal(p));
         }
         k.w = std::move(a.w);     // 与 k.world 同 index / 同顺序
         m_kfs.push_back(std::move(k));
@@ -172,6 +187,7 @@ void KeyframeSubmapProvider::addWorldPoint(float x, float y, float z, float w) {
     qi.x = x; qi.y = y; qi.z = z;
     m_kfs[best].world->push_back(qi);
     m_kfs[best].w.push_back(w);   // 已确认 (升格) 结构的 w 与点同步进目标
+    m_kfs[best].normals.push_back({});
 }
 
 void KeyframeSubmapProvider::removeWorldPoint(float x, float y, float z, double voxel) {
@@ -185,10 +201,11 @@ void KeyframeSubmapProvider::removeWorldPoint(float x, float y, float z, double 
     }
     Kf& kf = m_kfs[best];
     if (kf.w.size() != kf.world->size()) return;
-    const double half = 0.5 * (voxel > 0 ? voxel : 0.3);
+    const double leaf = voxel > 0 ? voxel : 0.3;
+    const auto bin = [leaf](float v) { return std::floor(v / leaf); };
     for (size_t j = 0; j < kf.world->size(); ++j) {
         const auto& p = kf.world->points[j];
-        if (std::fabs(p.x - x) < half && std::fabs(p.y - y) < half && std::fabs(p.z - z) < half) kf.w[j] = 0.0f;
+        if (bin(p.x) == bin(x) && bin(p.y) == bin(y) && bin(p.z) == bin(z)) kf.w[j] = 0.f;
     }
 }
 
@@ -230,6 +247,12 @@ CloudType::Ptr KeyframeSubmapProvider::getLocalMap(const PoseStamped& pose,
             const auto& p = wsrc->points[j];
             PointType t;
             t.x = p.x; t.y = p.y; t.z = p.z;
+            if (j < kf.normals.size()) {
+                const auto& n = kf.normals[j];
+                t.normal_x = n[0] / 127.f;
+                t.normal_y = n[1] / 127.f;
+                t.normal_z = n[2] / 127.f;
+            }
             out->push_back(t);          // 注意: intensity 保持 0 (反射率), w 在 out_w
             out_w.push_back(kf.w[j]);
         }

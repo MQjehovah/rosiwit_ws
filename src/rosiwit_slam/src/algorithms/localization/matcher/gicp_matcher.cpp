@@ -1,4 +1,5 @@
 // src/algorithms/localization/matcher/gicp_matcher.cpp
+#include "algorithms/localization/local_map/beam_visibility.h"
 #include "algorithms/localization/matcher/gicp_matcher.h"
 #include "algorithms/localization/localization_utils.h"
 #include "algorithms/localization/registration_metrics.h"
@@ -43,6 +44,30 @@ void GicpMatcher::clearTargetCovarianceCache() {
 
 void GicpMatcher::targetCovReuseStats(size_t& hits, size_t& miss, size_t& redo, size_t& entries) {
     fast_gicp::targetCovCacheStats<PointType>(hits, miss, entries, &redo);
+}
+
+size_t GicpMatcher::setFrameVisibility(const BeamRays* world,
+        const std::shared_ptr<const IMapMaintainer::DeadSet>& excluded, double voxel) {
+    auto* fg = dynamic_cast<fast_gicp::FastGICP<PointType,PointType>*>(m_gicp.get());
+    if (!fg) return 0;
+    const bool check = excluded && !excluded->empty() && voxel > 0;
+    if (!m_target || (!world && !check)) { fg->setTargetMask({}); return 0; }
+    const BeamRays empty;
+    BeamVisibility visible(world ? *world : empty);
+    std::vector<uint8_t> mask(m_target->size(), 0);
+    size_t hidden = 0;
+    for (size_t i = 0; i < mask.size(); ++i) {
+        const auto& p = m_target->points[i];
+        if ((check && excluded->count(IMapMaintainer::voxelKeyOf(int(std::floor(p.x/voxel)),
+                int(std::floor(p.y/voxel)), int(std::floor(p.z/voxel))))) ||
+                (world && visible.hidden(p.getVector3fMap()))) {
+            mask[i] = 1;
+            ++hidden;
+        }
+    }
+    if (!hidden) mask.clear();
+    fg->setTargetMask(std::move(mask));
+    return hidden;
 }
 
 void GicpMatcher::setTarget(const CloudType::Ptr& target) { setTargetImpl(target, false); }
@@ -114,6 +139,8 @@ bool GicpMatcher::align(const CloudType::Ptr& src, const Eigen::Matrix4d& guess_
     // 单帧求解时间预算 (0=off): 到点停止外层迭代, 第一轮总会执行。
     if (m_gicp_lsq) m_gicp_lsq->setTimeLimitMs(m_cfg.time_limit_ms);
     m_gicp->align(aligned, g);
+    if (auto* fg = dynamic_cast<fast_gicp::FastGICP<PointType,PointType>*>(m_gicp.get()))
+        if (!fg->enoughVisibleCorrespondences(std::max(3, m_cfg.min_match_points))) return false;
     iterations = m_gicp->getMaximumIterations();
     // fast_gicp: iterations = 实际执行的外层迭代次数 (收敛了还是跑满上限 —— 求解器成本的主项)
     if (m_name == "fast_gicp" && m_gicp_lsq) iterations = m_gicp_lsq->performedIterations();

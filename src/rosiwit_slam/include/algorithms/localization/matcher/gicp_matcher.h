@@ -4,6 +4,8 @@
 #include <pcl/kdtree/kdtree_flann.h>
 #include <memory>
 #include "slam_core/i_scan_matcher.h"
+#include "slam_core/lidar_beams.h"
+#include "slam_core/i_map_maintainer.h"
 
 namespace fast_gicp {
 template <typename PointSource, typename PointTarget> class LsqRegistration;
@@ -22,6 +24,9 @@ public:
     std::string name() const override { return m_name; }
     void configure(const ScanMatcherConfig& cfg) override;
     void setTarget(const CloudType::Ptr& target) override;
+    // Refresh on every tracking frame. The independent score tree stays unmasked.
+    size_t setFrameVisibility(const BeamRays* world,
+        const std::shared_ptr<const IMapMaintainer::DeadSet>& excluded, double voxel);
     void setTargetVoxelized(const CloudType::Ptr& target) override;
     /// 带权重的目标 (w 与 target 同 index; w 的唯一真源是 MapModel::meta)。
     /// 只有"目标已按同一体素降采样"时才收 —— 否则降采样会打乱下标, 权重宁可不填。

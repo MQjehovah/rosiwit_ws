@@ -16,6 +16,7 @@
 #include <functional>
 #include <memory>
 
+#include "slam_core/verified_area.h"
 #include "algorithms/localization/maintainer/view_voting.h"
 
 namespace rosiwit_slam {
@@ -50,6 +51,7 @@ struct ObservationRef {
     double stamp = 0;            // 采集时间（帧末）
     view_voting::UnitKey unit;   // 采集时的计票单位，不因结算重新编号
     bool trusted = false;        // 采集时的准入结论：全局可信且过了写图门
+    VerifiedAreaPtr area;        // 空指针为原写门，桥接授权必须携带非空的已核验区域
 };
 
 enum class ObsState : uint8_t { Unknown, Enqueued, Aggregated, Committed, VoidDropped };

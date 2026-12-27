@@ -44,6 +44,18 @@ rosiwit_slam::PointType mkPoint(float x, float intensity) {
 
 }  // namespace
 
+TEST(MapModel, SpatialHashIsNotVoxelIdentity) {
+    rosiwit_slam::MapModel m;
+    auto p = mkPoint(58.95f, 1.f);
+    p.y = 4.95f; p.z = .45f;
+    m.push(p, 1.f);
+    p.x = 57.15f; p.y = 1.65f; p.z = .75f;
+    m.push(p, .5f);
+    auto ds = m.downsampleVoxel(.3f);
+    ASSERT_EQ(ds->size(), 2u);
+    EXPECT_EQ(ds->meta[1].w, .5f);
+}
+
 TEST(MapModel, PushKeepsAlignment) {
     rosiwit_slam::MapModel m;
     m.push(mkPoint(0.0f, 30.0f), 128.0f * kT);

@@ -406,7 +406,7 @@ TEST(WorkingMapIoU2, IllegalWeightRejectsTheWholeFile) {
     std::remove(tmpPath("fx_badw").c_str());
 }
 
-// U2 里 V 非法：只把这个点降级成未知（0.5、状态位和易变标记清零），其余点不受影响。
+// 无效 V 撤销占空结论，不解除已有隔离。
 TEST(WorkingMapIoU2, IllegalVIsALocalDowngrade) {
     std::vector<Pt> pts(3);
     pts[0].x = 1; pts[0].w = 0.5f; pts[0].v = kNaN;
@@ -424,7 +424,8 @@ TEST(WorkingMapIoU2, IllegalVIsALocalDowngrade) {
     EXPECT_EQ(l.info.bad_v, 2u);
     ASSERT_EQ(l.meta.size(), 3u);
     EXPECT_FLOAT_EQ(l.meta[0].v, 0.5f);
-    EXPECT_EQ(l.meta[0].flags, VoxelMeta::kNovel);       // 易变与状态位撤销，来源保留
+    EXPECT_EQ(l.meta[0].flags, VoxelMeta::kNovel | VoxelMeta::kVolatile);
+    EXPECT_FALSE(rosiwit_slam::mapPointMatchable(l.meta[0], .25f, true));
     EXPECT_FLOAT_EQ(l.meta[1].v, 0.25f);
     EXPECT_EQ(l.meta[1].flags, static_cast<std::uint8_t>(VoxelMeta::kNovel | VoxelMeta::kVolatile));
     EXPECT_FLOAT_EQ(l.meta[2].v, 0.5f);

@@ -220,6 +220,25 @@ TEST(WChannel, CoverageReportsQAndStableCoverage) {
 }
 
 // ---- 6. 资格下降 (2026-12-27, 任务书第 6 节): 退出匹配的点从局部地图里消失, 其余点的 w 下标不错位 ----
+TEST(WChannel, KeyframeProviderKeepsNormalsAndDoesNotEraseAcrossVoxelBoundaries) {
+    auto model = std::make_shared<MapModel>();
+    auto a = mkPt(1.19f, .2f), b = mkPt(1.21f, .2f);
+    a.normal_x = b.normal_y = 1.f;
+    model->push(a, 1.f);
+    model->push(b, 1.f);
+    KeyframeSubmapProvider provider;
+    LocalMapConfig cfg;
+    cfg.voxel_resolution = .3;
+    provider.configure(cfg);
+    provider.setModel("", model);
+    auto cloud = provider.getLocalMap(mkPose(0, 0));
+    ASSERT_EQ(cloud->size(), 2u);
+    provider.removeWorldPoint(a.x, a.y, a.z, .3);
+    cloud = provider.getLocalMap(mkPose(0, 0));
+    ASSERT_EQ(cloud->size(), 1u);
+    EXPECT_NEAR(cloud->front().normal_y, 1.f, .01f);
+}
+
 TEST(WChannel, RemovedWorldPointLeavesTheLocalMap) {
     auto model = std::make_shared<MapModel>();
     model->push(mkPt(0.0f, 0.0f), VoxelMeta{0, 128.0f * kT, 0.5f});

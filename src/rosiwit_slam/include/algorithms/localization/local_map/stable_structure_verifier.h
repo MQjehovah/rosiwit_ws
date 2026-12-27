@@ -18,6 +18,7 @@
 #include <pcl/kdtree/kdtree_flann.h>
 #include <pcl/point_cloud.h>
 
+#include "slam_core/verified_area.h"
 #include "slam_core/slam_types.h"
 
 namespace rosiwit_slam {
@@ -78,6 +79,7 @@ struct FrozenStable {
 };
 
 struct Result {
+    VerifiedAreaPtr area;
     bool valid = false;              // 输入不足（没有稳定点 / 扫描为空 / 参数非法）时为 false，下面都不看
     int effective = 0;               // 落在稳定点 inlier_dist 内的扫描点数
     int evaluated = 0;               // 参与评估的扫描点数（抽样后）

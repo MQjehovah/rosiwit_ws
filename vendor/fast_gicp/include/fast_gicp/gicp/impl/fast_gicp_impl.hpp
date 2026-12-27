@@ -48,6 +48,7 @@ void FastGICP<PointSource, PointTarget, SearchMethodSource, SearchMethodTarget>:
 
 template <typename PointSource, typename PointTarget, typename SearchMethodSource, typename SearchMethodTarget>
 void FastGICP<PointSource, PointTarget, SearchMethodSource, SearchMethodTarget>::swapSourceAndTarget() {
+  target_mask_.clear();
   input_.swap(target_);
   search_source_.swap(search_target_);
   source_covs_.swap(target_covs_);
@@ -64,6 +65,7 @@ void FastGICP<PointSource, PointTarget, SearchMethodSource, SearchMethodTarget>:
 
 template <typename PointSource, typename PointTarget, typename SearchMethodSource, typename SearchMethodTarget>
 void FastGICP<PointSource, PointTarget, SearchMethodSource, SearchMethodTarget>::clearTarget() {
+  target_mask_.clear();
   target_.reset();
   target_covs_.clear();
 }
@@ -84,6 +86,7 @@ void FastGICP<PointSource, PointTarget, SearchMethodSource, SearchMethodTarget>:
   if (target_ == cloud) {
     return;
   }
+  target_mask_.clear();
   pcl::Registration<PointSource, PointTarget, Scalar>::setInputTarget(cloud);
   search_target_->setInputCloud(cloud);
   target_covs_.clear();
@@ -142,10 +145,24 @@ void FastGICP<PointSource, PointTarget, SearchMethodSource, SearchMethodTarget>:
     PointTarget pt;
     pt.getVector4fMap() = trans_f * input_->at(i).getVector4fMap();
 
-    search_target_->nearestKSearch(pt, 1, k_indices, k_sq_dists);
-
-    sq_distances_[i] = k_sq_dists[0];
-    correspondences_[i] = k_sq_dists[0] < corr_dist_threshold_ * corr_dist_threshold_ ? k_indices[0] : -1;
+    int k = 1;
+    correspondences_[i] = -1;
+    sq_distances_[i] = std::numeric_limits<float>::infinity();
+    const double limit = corr_dist_threshold_ * corr_dist_threshold_;
+    while (true) {
+      const int found = search_target_->nearestKSearch(pt, k, k_indices, k_sq_dists);
+      for (int j = 0; j < found && k_sq_dists[j] < limit; ++j) {
+        if (!target_mask_.empty() && target_mask_[k_indices[j]]) continue;
+        correspondences_[i] = k_indices[j];
+        sq_distances_[i] = k_sq_dists[j];
+        break;
+      }
+      if (correspondences_[i] >= 0 || found < k || k_sq_dists[found-1] >= limit ||
+          k >= static_cast<int>(target_->size())) break;
+      k = std::min(k * 4, static_cast<int>(target_->size()));
+      k_indices.resize(k);
+      k_sq_dists.resize(k);
+    }
 
     if (correspondences_[i] < 0) {
       continue;

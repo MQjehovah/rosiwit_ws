@@ -11,10 +11,43 @@
 #include <vector>
 
 #include "algorithms/localization/bridge_controller.h"
+#include "algorithms/localization/bridge_motion.h"
 
 using namespace rosiwit_slam::bridge;
 
 namespace {
+
+TEST(BridgeMotion, AccumulatedDriftGapAndTiltedGyro) {
+    using namespace rosiwit_slam;
+    MotionCheck check;
+    PoseStamped odom, pose;
+    IMUSample gyro;
+    const V3D up = V3D::UnitY(), bias(0., .2, 0.);
+    auto sample = [&](double t, bool anchor) {
+        gyro.time = odom.time = t;
+        gyro.gyro = up + bias;
+        odom.trans.x() = t;
+        check.onImu(gyro);
+        check.onOdom(odom);
+        pose.rot = Eigen::AngleAxisd(t, V3D::UnitZ()).toRotationMatrix();
+        return check.evaluate(t, pose, up, bias, anchor);
+    };
+    EXPECT_FALSE(sample(0.,false).available);
+    EXPECT_TRUE(sample(0.,true).consistent);
+    for (int i = 1; i <= 20; ++i) {
+        pose.trans.x() = .05*i;
+        EXPECT_TRUE(sample(.05*i,false).consistent);
+    }
+    pose.trans.x() += .45;
+    EXPECT_FALSE(sample(1.05,false).consistent);
+    EXPECT_FALSE(sample(2.,false).available);
+    EXPECT_TRUE(sample(2.,true).consistent);
+    pose.rot.setIdentity();
+    EXPECT_FALSE(check.evaluate(2.,pose,up,bias,false).consistent);
+    EXPECT_FALSE(check.evaluate(2.5,pose,up,bias,false).available);
+    check.reset();
+    EXPECT_FALSE(sample(2.6,false).available);
+}
 
 Facts good(double t, double fitness = 0.95) {
     Facts f;
@@ -630,6 +663,42 @@ TEST(BridgeController, NoteGlobalSupportRefreshesBudgetWithoutChangingStage) {
     ASSERT_EQ(d.stage(), Stage::Prepare);
     d.noteGlobalSupport();
     EXPECT_EQ(d.stage(), Stage::Prepare);
+}
+
+TEST(BridgeController, InvalidMotionOrRejectedFrameCannotRefreshOrAuthorize) {
+    for (int reason = 0; reason < 3; ++reason) {
+        BridgeController c;
+        double t;
+        driveToBridging(c, t);
+        for (int i = 0; i < 4; ++i) {
+            Facts f = good(t += .1, .98);
+            f.stable_checked = f.stable_verified = f.stable_proven = true;
+            f.motion_consistent = reason != 0;
+            f.accepted = reason != 1;
+            f.step_m = reason == 2 ? 7. : .2;
+            EXPECT_FALSE(c.onFrame(f).candidate_write);
+        }
+        EXPECT_GT(c.last().unverified_m, 0.);
+        if (reason == 2) EXPECT_EQ(c.stage(), Stage::Isolated);
+    }
+}
+
+TEST(BridgeController, ProbeIsConsumedOnceAndFrozenTimeDoesNotHideMotion) {
+    BridgeController c;
+    double t;
+    driveToBridging(c, t);
+    auto f = good(t, .98);
+    f.fitness_base = .4;
+    f.probe_id = 1;
+    for (int i = 0; i < 25; ++i) {
+        f.stamp += .1;
+        f.fitness_base_age_s = i * .1;
+        c.onFrame(f);
+    }
+    EXPECT_NEAR(c.last().global_bad_s, .1, 1e-6);
+    f.step_m = .5;
+    for (int i = 0; i < 20; ++i) c.onFrame(f);
+    EXPECT_EQ(c.stage(), Stage::Isolated);
 }
 
 int main(int argc, char** argv) {

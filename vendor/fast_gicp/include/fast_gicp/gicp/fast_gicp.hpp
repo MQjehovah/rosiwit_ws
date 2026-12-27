@@ -6,6 +6,8 @@
 #include <Eigen/Geometry>
 
 #include <atomic>
+#include <algorithm>
+#include <limits>
 #include <cmath>
 #include <cstdint>
 #include <mutex>
@@ -130,6 +132,15 @@ public:
   FastGICP();
   virtual ~FastGICP() override;
 
+  bool enoughVisibleCorrespondences(int minimum) const {
+    return target_mask_.empty() || std::count_if(correspondences_.begin(), correspondences_.end(),
+        [](int i) { return i >= 0; }) >= minimum;
+  }
+  // Read-only during align. A masked nearest neighbor must not hide the next visible one.
+  void setTargetMask(std::vector<uint8_t> mask) {
+    if (!target_ || mask.size() != target_->size()) mask.clear();
+    target_mask_.swap(mask);
+  }
   void setNumThreads(int n);
   void setCorrespondenceRandomness(int k);
   void setRegularizationMethod(RegularizationMethod method);
@@ -169,6 +180,7 @@ protected:
   static Eigen::Matrix3d compute_point_covariance(const typename pcl::PointCloud<PointT>::ConstPtr& cloud, pcl::search::Search<PointT>& kdtree, int k, RegularizationMethod method, int i, float* d_k_sq = nullptr);
 
 protected:
+  std::vector<uint8_t> target_mask_;
   int num_threads_;
   int k_correspondences_;
 

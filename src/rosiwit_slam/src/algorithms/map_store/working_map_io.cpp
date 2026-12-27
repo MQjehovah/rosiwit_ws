@@ -369,7 +369,7 @@ bool loadWorkingMap(const std::string& path, CloudType& points, std::vector<Voxe
     for (auto& m : meta) {
         if (isUnitW(m.v)) continue;
         m.v = 0.5f;
-        m.flags = static_cast<std::uint8_t>(m.flags & kLegacyFlagsMask);
+        m.flags = static_cast<std::uint8_t>(m.flags & ~VoxelMeta::kOccStateMask);
         ++r.bad_v;
     }
     // 剔除：坐标非有限、w<=0、带 kDead 或 kDrop 的记录不进内存。
@@ -426,9 +426,9 @@ bool saveWorkingMap(const std::string& path, const CloudType& points,
             q.v = meta[i].v;
             q.flags = meta[i].flags;
         } else {
-            // 不把非法的 V 写进文件：按未知写出，撤销状态位与易变标记。
+            // Unknown occupancy cannot lift an existing volatile quarantine.
             q.v = 0.5f;
-            q.flags = static_cast<std::uint8_t>(meta[i].flags & kLegacyFlagsMask);
+            q.flags = static_cast<std::uint8_t>(meta[i].flags & ~VoxelMeta::kOccStateMask);
         }
         out.push_back(q);
     }
@@ -438,6 +438,13 @@ bool saveWorkingMap(const std::string& path, const CloudType& points,
     // 必须二进制: w、v 是 float, ASCII 往返会有精度损失
     if (pcl::io::savePCDFileBinary(path, out) != 0)
         return refuse(std::string("cannot write ") + path);
+    PcdHeaderInfo header;
+    struct stat sb{};
+    if (!readPcdHeader(path, header).empty() || !header.has_header || !header.binary ||
+        header.points != out.size() || !header.point_step || ::stat(path.c_str(), &sb) != 0 ||
+        static_cast<uint64_t>(sb.st_size) < header.data_offset ||
+        (static_cast<uint64_t>(sb.st_size) - header.data_offset) / header.point_step < header.points)
+        return refuse("incomplete binary PCD after write");
     return true;
 }
 
