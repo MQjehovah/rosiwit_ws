@@ -117,6 +117,17 @@ TEST(MapPolicy, CanWriteFrameCombinesGroups)
     EXPECT_FALSE(p.canWriteFrame(true, true, true, 0.59));
 }
 
+// 大变化区的新写门 (2026-12-27, P4; 任务书 5.2): 独立分支, 四项缺一不可; 不看联合目标的覆盖率。
+TEST(MapPolicy, CanWriteVerifiedFrameNeedsAllFour)
+{
+    MapPolicy p; p.c = baseCfg();
+    EXPECT_TRUE(p.canWriteVerifiedFrame(true, true, true, true));
+    EXPECT_FALSE(p.canWriteVerifiedFrame(false, true, true, true)) << "禁写条件触发";
+    EXPECT_FALSE(p.canWriteVerifiedFrame(true, false, true, true)) << "独立验证没通过";
+    EXPECT_FALSE(p.canWriteVerifiedFrame(true, true, false, true)) << "误差预算超限";
+    EXPECT_FALSE(p.canWriteVerifiedFrame(true, true, true, false)) << "位姿不稳 / 没被接受";
+}
+
 int main(int argc, char** argv)
 {
     testing::InitGoogleTest(&argc, argv);

@@ -32,6 +32,8 @@
 #include "algorithms/localization/localization_consensus.h"
 #include "algorithms/localization/base_reanchor_arbiter.h"
 #include "algorithms/localization/submap_step_policy.h"
+#include "algorithms/localization/bridge_controller.h"
+#include "algorithms/localization/local_map/stable_structure_verifier.h"
 #include "algorithms/localization/dynamic/voxel_visibility_filter.h"
 #include "algorithms/localization/landmark/landmark_axis_tracker.h"
 #include "algorithms/localization/landmark/intensity_landmark_map.h"
@@ -313,6 +315,33 @@ private:
     /// 帧边界 (跟踪线程, 2026-12-27, P3): 取走维护器发布的资格变化 —— 升格的点进 provider, 降格的点从
     /// provider 里删。store 的删除增量由地图更新线程在 Lifelong 任务里取走, 跟踪线程在帧尾交给 store。
     void applyEligibilityChanges();
+
+    // ---- 大变化区 (2026-12-27, P4; 任务书 5.2; 桥接设计第 3 节) ----
+    /// 每帧一次 (写图门之前): 把事实交给桥接状态机, 处于准备 / 局部桥接时对冻结的稳定点集做独立验证,
+    /// 开关打开时按决策改 m_on_submap 等; 开关关着时只旁算。决策留在 m_bridge_last 供写图门与诊断用。
+    void runBridge(const MatchResult& res, bool accepted, const CloudType::Ptr& scan_body,
+                   const PoseStamped& out_pose, double stamp, bool corridor_weak_hold);
+    bool m_bridge_enabled = false;              // localization.bridge.enabled (默认关)
+    bool m_new_write_gate_enabled = false;      // localization.bridge.new_write_gate (默认关)
+    bridge::BridgeController m_bridge;          // 只在跟踪线程上使用
+    bridge::Decision m_bridge_last;
+    stable_verify::Result m_bridge_stable;        // 本帧的独立稳定结构验证结果 (诊断)
+    bool m_bridge_last_write = false;             // 本帧是不是经新写门放行的 (诊断 / 测试)
+    bool m_bridge_motion_ok = true;               // 本帧的短窗运动一致 (子图临时层的准入要用)
+    bool m_bridge_forced_kf = false;              // 本次进入准备后是否已强制存过临时层进入帧 (最多一帧)
+    /// 新写门的授权 (两个开关都开 + 冻结点集邻域内 + 状态机候选授权)。
+    bool newWriteGateOk(const PoseStamped& out_pose) const;
+    /// 换图、位姿注入、重锁: 桥接状态机回到可信跟踪, 冻结点集与决策清空。
+    void resetBridgeState();
+    /// 大变化区隔离: 作废手里的匹配目标 (含自证的联合目标) 与在途的构建结果。
+    void dropCachedTarget();
+    stable_verify::FrozenStable m_frozen_stable;   // 进入准备时冻结的稳定点集
+    bridge::Params m_bridge_cfg;                   // 装配后的参数 (monitor / accept + 现场配置的预算)
+    Eigen::Vector2d m_bridge_pred_step = Eigen::Vector2d::Zero();   // 运动先验在匹配前给出的这一帧位移
+    double m_bridge_pred_dyaw = 0.0;
+    PoseStamped m_prev_out_pose;
+    bool m_have_prev_out = false;
+    double m_bridge_last_log = -1.0e9;          // [bridge] 日志节流
     void submitMapUpdate(MapUpdateWorker::Job job);   // 跟踪线程: 入队 (永不阻塞)
     // 载图: 按 mapPointMatchable 重建 map store (与匹配目标同一个门; meta.w 须已播种)
     void buildStoreFromWorkingMap();

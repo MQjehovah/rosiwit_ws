@@ -247,6 +247,7 @@ TEST(BridgeController, ForbiddenConditionsAlwaysBlockWrite) {
 // 两个计数器各自清零：局部好、全局坏累计 3 s → 隔离；反过来也隔离；一次高分只清自己那一个。
 TEST(BridgeController, TwoCountersAreIndependent) {
     {
+        // 独立验证不通过时: 局部好 (联合分数高) 不清全局不确定度 —— 底图探测一直说不好, 3 s 后隔离。
         BridgeController c;
         double t = 0.0;
         driveToBridging(c, t);
@@ -255,12 +256,48 @@ TEST(BridgeController, TwoCountersAreIndependent) {
             f.fitness_base = 0.50;
             f.fitness_base_age_s = 0.0;
             f.stable_checked = true;
-            f.stable_verified = true;      // 稳定结构还在，但底图探测一直说不好
+            f.stable_verified = false;     // 稳定结构验证不了 (或没通过): 底图又一直说不好
             const Decision& d = c.onFrame(f);
             ASSERT_DOUBLE_EQ(d.local_bad_s, 0.0);
         }
         ASSERT_EQ(c.stage(), Stage::Isolated);
         EXPECT_EQ(c.reason(), std::string("global_uncertain"));
+    }
+    {
+        // 独立验证通过 = 有独立的全局支撑 (任务书 5.2: 没有独立支撑时才只允许有界桥接): 全局不确定度与预算
+        // 一起刷新, 底图一直低分也不隔离 —— 变化区可以远长于固定秒数 (桥接设计第 4 节)。
+        BridgeController c;
+        double t = 0.0;
+        driveToBridging(c, t);
+        for (int i = 0; i < 100; ++i) {
+            Facts f = good(t += 0.1, 0.97);
+            f.fitness_base = 0.50;
+            f.fitness_base_age_s = 0.0;
+            f.stable_checked = f.stable_verified = true;
+            const Decision& d = c.onFrame(f);
+            ASSERT_EQ(c.stage(), Stage::LocalBridging) << "第 " << i << " 帧";
+            ASSERT_DOUBLE_EQ(d.global_bad_s, 0.0);
+            ASSERT_DOUBLE_EQ(d.unverified_s, 0.0);
+        }
+    }
+    {
+        // 验证断断续续: 没验证的帧照常累计, 验证通过的那一帧清掉。
+        BridgeController c;
+        double t = 0.0;
+        driveToBridging(c, t);
+        for (int i = 0; i < 25; ++i) {
+            Facts f = good(t += 0.1, 0.97);
+            f.fitness_base = 0.50;
+            f.fitness_base_age_s = 0.0;
+            c.onFrame(f);
+        }
+        EXPECT_NEAR(c.last().global_bad_s, 2.5, 1e-6);
+        Facts f = good(t += 0.1, 0.97);
+        f.fitness_base = 0.50;
+        f.fitness_base_age_s = 0.0;
+        f.stable_checked = f.stable_verified = true;
+        c.onFrame(f);
+        EXPECT_DOUBLE_EQ(c.last().global_bad_s, 0.0);
     }
     {
         BridgeController c;
@@ -294,6 +331,7 @@ TEST(BridgeController, TwoCountersAreIndependent) {
 }
 
 // 底图探测停更（后台忙）：既不计全局不确定度，也不清已有的累计——不把旧结果当成新证据。
+// (没有独立支撑的帧: 独立验证通过会清计数, 见 TwoCountersAreIndependent)
 TEST(BridgeController, StaleBaseProbeIsUnknown) {
     BridgeController c;
     double t = 0.0;
@@ -302,7 +340,6 @@ TEST(BridgeController, StaleBaseProbeIsUnknown) {
         Facts f = good(t += 0.1, 0.97);
         f.fitness_base = 0.50;
         f.fitness_base_age_s = 0.0;
-        f.stable_checked = f.stable_verified = true;
         c.onFrame(f);
     }
     EXPECT_NEAR(c.last().global_bad_s, 2.0, 1e-9);
@@ -310,7 +347,6 @@ TEST(BridgeController, StaleBaseProbeIsUnknown) {
         Facts f = good(t += 0.1, 0.97);
         f.fitness_base = 0.50;
         f.fitness_base_age_s = 10.0;
-        f.stable_checked = f.stable_verified = true;
         c.onFrame(f);
     }
     EXPECT_NEAR(c.last().global_bad_s, 2.0, 1e-9) << "停更: 不计也不清";
@@ -318,7 +354,6 @@ TEST(BridgeController, StaleBaseProbeIsUnknown) {
     Facts f = good(t += 0.1, 0.97);               // 新鲜且好: 清
     f.fitness_base = 0.90;
     f.fitness_base_age_s = 0.0;
-    f.stable_checked = f.stable_verified = true;
     EXPECT_DOUBLE_EQ(c.onFrame(f).global_bad_s, 0.0);
 }
 
@@ -337,6 +372,36 @@ TEST(BridgeController, ReanchorReturnsToTrustedAndClearsBudget) {
     // 回到可信跟踪后分数仍弱: 重新按时间进入准备
     for (int i = 0; i < 6; ++i) c.onFrame(good(t += 0.1, 0.45));
     EXPECT_EQ(c.stage(), Stage::Prepare);
+}
+
+// 准备阶段不要求被全局接受: 运动一致、联合目标能解释扫描就算有效帧 (能不能信任由后面的独立验证与预算决定);
+// 这么久还没凑够有效帧 (联合目标迟迟建不好) → 隔离, 走原保护。
+TEST(BridgeController, PrepareTakesLocallyValidFramesAndTimesOut) {
+    {
+        BridgeController c;
+        double t = 0.0;
+        for (int i = 0; i < 10; ++i) c.onFrame(good(t += 0.1, 0.90));
+        c.onFrame(good(t += 0.1, 0.45));
+        ASSERT_EQ(c.stage(), Stage::Prepare);
+        for (int i = 0; i < 3; ++i) {
+            Facts f = good(t += 0.1, 0.95);
+            f.accepted = false;            // 全局没被接受 (Mahalanobis 等), 但运动一致、分数够
+            f.on_joint_target = true;
+            c.onFrame(f);
+        }
+        EXPECT_EQ(c.stage(), Stage::LocalBridging) << "3 个局部有效的帧";
+    }
+    {
+        BridgeController c;
+        double t = 0.0;
+        for (int i = 0; i < 10; ++i) c.onFrame(good(t += 0.1, 0.90));
+        c.onFrame(good(t += 0.1, 0.45));
+        ASSERT_EQ(c.stage(), Stage::Prepare);
+        for (int i = 0; i < 40 && c.stage() == Stage::Prepare; ++i) c.onFrame(good(t += 0.1, 0.45));
+        ASSERT_EQ(c.stage(), Stage::Isolated);
+        EXPECT_EQ(c.reason(), std::string("no_valid_candidate"));
+        EXPECT_GT(t - 1.1, c.params().prepare_s - 0.2) << "按时长 (3 s) 超时";
+    }
 }
 
 TEST(BridgeController, InvalidParamsFallBackToDefaults) {

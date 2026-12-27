@@ -49,6 +49,14 @@ double coverageAt(const pcl::KdTreeFLANN<PointType>& kd, const CloudType& scan, 
 
 }  // namespace
 
+const std::shared_ptr<pcl::KdTreeFLANN<PointType>>& FrozenStable::index() const {
+    if (!kd && !empty()) {
+        kd = std::make_shared<pcl::KdTreeFLANN<PointType>>();
+        kd->setInputCloud(points);
+    }
+    return kd;
+}
+
 FrozenStable freezeStablePoints(const CloudType::Ptr& target, const std::vector<float>* w,
                                 const std::vector<uint8_t>* anchor, float min_w,
                                 const Eigen::Vector3d& center, double range) {
@@ -96,8 +104,7 @@ Result verifyStableStructure(const FrozenStable& stable, const CloudType& scan_b
                              const Eigen::Matrix4d& T, const Params& p) {
     Result r;
     if (stable.empty() || scan_body.empty() || !(p.inlier_dist > 0.0) || !(p.max_points > 0)) return r;
-    pcl::KdTreeFLANN<PointType> kd;
-    kd.setInputCloud(stable.points);
+    const pcl::KdTreeFLANN<PointType>& kd = *stable.index();
     const Eigen::Vector3d sensor = T.block<3, 1>(0, 3);
     // 可见的稳定点：传感器量程内（被挡住的也算可见——它是不是反证由扫描点决定，这里只数“应该看得到多少”）。
     const double sr2 = p.sensor_range * p.sensor_range;

@@ -814,6 +814,70 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
                                   change_learning::Mode::Apply);
         }
     }
+    // ---- 大变化区 (2026-12-27, P4; 任务书 5.2; 设计决议 5.2 / 5.3): 两个开关默认关 ----
+    // enabled: 桥接决策流程 (逐帧准备联合目标、局部健康与全局不确定度分开计数、独立检查通过且误差在预算内时
+    //          继续局部跟踪并报降级、矛盾或超预算时隔离)。关着时行为与以前完全相同, 只逐帧旁算候选决策并节流记录。
+    // new_write_gate: 大变化分支的写图授权, 独立开关; 参数未标定时保持关闭。逐键校验, 不合法的回落到默认并报错。
+    {
+        const YAML::Node br = loc["bridge"];
+        m_bridge_cfg = bridge::Params{};
+        m_bridge_cfg.weak_fitness = m_monitor_cfg.degraded_fitness;
+        m_bridge_cfg.sharp_drop_fitness = m_accept_cfg.min_coverage;
+        m_bridge_cfg.local_min_fitness = m_accept_cfg.min_coverage;
+        m_bridge_cfg.lost_fitness = m_monitor_cfg.lost_fitness;
+        const auto reject = [](const char* key, const std::string& val, const char* why) {
+            std::cerr << "[bridge] 配置被拒绝, 使用默认值: localization.bridge." << key << "=" << val
+                      << " (" << why << ")" << std::endl;
+        };
+        const auto yamlText = [](const YAML::Node& n) {
+            try {
+                return n.as<std::string>();
+            } catch (...) {
+                return std::string("<非标量>");
+            }
+        };
+        if (br && br["enabled"]) {
+            bool v = false;
+            try {
+                v = br["enabled"].as<bool>();
+            } catch (...) {
+            }
+            m_bridge_enabled = v;
+        }
+        if (br && br["new_write_gate"]) {
+            bool v = false;
+            try {
+                v = br["new_write_gate"].as<bool>();
+            } catch (...) {
+            }
+            m_new_write_gate_enabled = v;
+        }
+        bool budget_rejected = false;
+        const auto readPositive = [&](const char* key, double& into) {
+            if (!br || !br[key]) return;
+            double v = -1.0;
+            try {
+                v = br[key].as<double>();
+            } catch (...) {
+            }
+            if (std::isfinite(v) && v > 0.0) into = v;
+            else {
+                budget_rejected = true;
+                reject(key, yamlText(br[key]), "必须是大于 0 的数");
+            }
+        };
+        readPositive("budget_tolerance_m", m_bridge_cfg.budget_tolerance_m);
+        readPositive("max_unverified_m", m_bridge_cfg.max_unverified_m);
+        readPositive("max_unverified_s", m_bridge_cfg.max_unverified_s);
+        // 新写门开着、但现场给的预算参数里有被拒绝的键: 参数未标定, 门保持关闭 (设计决议 5.2)。
+        // 桥接开关本身不受影响 (它只用默认值或合法值的预算做隔离判定)。
+        if (m_new_write_gate_enabled && (budget_rejected || !m_bridge_cfg.valid())) {
+            std::cerr << "[bridge] 配置被拒绝: localization.bridge.new_write_gate=true 但误差预算的参数"
+                         "有被拒绝或不合法的键, 新写门保持关闭 (参数未标定时保持关闭)" << std::endl;
+            m_new_write_gate_enabled = false;
+        }
+        m_bridge.configure(m_bridge_cfg);
+    }
     // ---- 动态点剔除 (experimental.dynamic_removal, 默认关) ----
     if (auto exp = loc["experimental"]) {
         if (auto dr = exp["dynamic_removal"]) {
@@ -927,6 +991,14 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         m_settle_keep_kfs = std::max(
             1, getv<int>(smc, "settle_keep_kfs", m_settle_keep_kfs));
         m_consistency_period = std::max(1, getv<int>(smc, "consistency_period_s", m_consistency_period));
+    }
+    // 大变化区 (2026-12-27, P4): 桥接靠联合目标 (底图 ∪ 子图)。子图关着时没有可切的目标, 进入准备后只会有界等待
+    // 然后隔离 —— 等于白开。与“参数未标定时保持关闭”同一口径: 拒绝打开并报错, 行为回到与开关关着时完全相同。
+    if (m_bridge_enabled && !m_session_map_enabled) {
+        std::cerr << "[bridge] 配置被拒绝: localization.bridge.enabled=true 但子图 (session_map.enabled) 关着, "
+                     "没有联合目标可切; 桥接开关保持关闭" << std::endl;
+        m_bridge_enabled = false;
+        m_new_write_gate_enabled = false;
     }
     // ---- 写图判据集中装配 (2026-12-01) ----
     // 阈值只从这里来; onLidar 里不再出现裸数字。
@@ -2002,6 +2074,173 @@ void LocalizationPipeline::applyEligibilityChanges() {
     }
 }
 
+namespace {
+constexpr double kBridgePi = 3.14159265358979323846;
+constexpr double kBridgeFrozenRangeM = 30.0;    // 冻结稳定点集的范围 (传感器量程内)
+constexpr double kBridgeWriteRadiusM = 10.0;    // 新写门: 机器人离冻结点集中心不超过它才授权 (位姿由它附近的稳定结构验证)
+constexpr double kBridgeMotionFloorM = 0.3;     // 短窗运动一致: |匹配位移 − 预测位移| <= max(下限, 比例 × 预测位移)
+constexpr double kBridgeMotionRel = 0.2;
+constexpr double kBridgeMotionYawDeg = 5.0;
+constexpr double kBridgeLogS = 5.0;             // [bridge] 日志节流 (阶段变化即时)
+double bridgeYaw(const M3D& R) { return std::atan2(R(1, 0), R(0, 0)); }
+double bridgeWrap(double a) {
+    while (a > kBridgePi) a -= 2.0 * kBridgePi;
+    while (a < -kBridgePi) a += 2.0 * kBridgePi;
+    return a;
+}
+}  // namespace
+
+void LocalizationPipeline::dropCachedTarget() {
+    // 作废手里的匹配目标与在途 / 建好未交接的构建结果 (大变化区隔离时用, 2026-12-27, P4)。联合目标含按当前位姿注册的
+    // 子图, 是自证的: 隔离 (清子图) 之后还用它, 下一帧的恢复匹配会直接对上它、原地重锁。下一帧按当前模式同步建一次
+    // 纯底图目标 (逸出保护那条路径)。与 resetMapTrackingState 里对目标做的事相同, 不碰换图的那些状态。
+    {
+        std::lock_guard<std::mutex> lk(m_target_mu);
+        m_target_ready = false;
+        m_target_retry = false;
+        if (m_target_req) m_target_building = false;
+        m_target_req = false;
+    }
+    m_has_cached_target = false;
+    m_cached_target_joint = false;
+}
+
+void LocalizationPipeline::resetBridgeState() {
+    m_bridge.reset();
+    m_frozen_stable = stable_verify::FrozenStable{};
+    m_bridge_last = bridge::Decision{};
+    m_bridge_stable = stable_verify::Result{};
+    m_bridge_last_write = false;
+    m_bridge_motion_ok = true;
+    m_bridge_forced_kf = false;
+    m_have_prev_out = false;
+}
+
+bool LocalizationPipeline::newWriteGateOk(const PoseStamped& out_pose) const {
+    // 大变化区的新写门 (2026-12-27, P4; 任务书 5.2): 两个开关都开、机器人还在冻结点集的邻域 (位姿由它附近的
+    // 稳定结构验证)、状态机给出候选授权 (独立验证通过 + 预算内 + 无禁写条件) 时为真。只开新写门不开桥接开关
+    // 永远为假: 状态机在旁算, 它的决策不能改行为。
+    return m_bridge_enabled && m_new_write_gate_enabled && m_bridge_last.candidate_write && !m_frozen_stable.empty() &&
+           (out_pose.trans - m_frozen_stable.center).head<3>().norm() <= kBridgeWriteRadiusM;
+}
+
+void LocalizationPipeline::runBridge(const MatchResult& res, bool accepted, const CloudType::Ptr& scan_body,
+                                     const PoseStamped& out_pose, double stamp, bool corridor_weak_hold) {
+    // 每帧一次 (写图门之前, 跟踪线程; 2026-12-27, P4)。开关关着时只旁算: 除诊断外什么都不改。
+    bridge::Facts fa;
+    fa.stamp = stamp;
+    fa.localized = (m_status.load() == LOCALIZED);
+    fa.accepted = accepted;
+    fa.on_joint_target = m_cached_target_joint;
+    fa.fitness_joint = res.fitness;
+    const double fb = m_fitness_base.load();
+    fa.fitness_base = fb;
+    fa.fitness_base_age_s = 1e9;
+    if (fb >= 0.0 && m_fitness_base_t.load() > 0.0) {
+        // m_fitness_base_t 是稳态钟的纳秒计数 (见上面的探测线程), 年龄算法与周期结算那里相同。
+        const double age_s = std::chrono::duration<double>(
+            std::chrono::steady_clock::now().time_since_epoch() -
+            std::chrono::steady_clock::duration(static_cast<int64_t>(m_fitness_base_t.load()))).count();
+        fa.fitness_base_age_s = std::max(0.0, age_s);
+    }
+    // 短窗运动一致: 这一帧的匹配位移 vs 运动先验在匹配前给出的位移 (首版不做从锚点另积的原始轮速 / 陀螺链)。
+    fa.motion_consistent = true;
+    if (m_have_prev_out) {
+        const Eigen::Vector2d actual = out_pose.trans.head<2>() - m_prev_out_pose.trans.head<2>();
+        fa.step_m = actual.norm();
+        const Eigen::Vector2d diff = actual - m_bridge_pred_step;
+        const double tol = std::max(kBridgeMotionFloorM, kBridgeMotionRel * m_bridge_pred_step.norm());
+        const double dyaw =
+            bridgeWrap(bridgeYaw(out_pose.rot) - bridgeYaw(m_prev_out_pose.rot)) - m_bridge_pred_dyaw;
+        fa.motion_consistent = diff.norm() <= tol && std::fabs(dyaw) <= kBridgeMotionYawDeg * kBridgePi / 180.0;
+    }
+    m_bridge_motion_ok = fa.motion_consistent;
+    fa.forbidden.shadow = m_maintainer_cfg.shadow;
+    fa.forbidden.rollback_window = m_reanchor_rollback.valid;
+    fa.forbidden.elevator = m_elevator_2d_primary.load() || m_elevator_lock.load();
+    fa.forbidden.corridor_degenerate = corridor_weak_hold;     // 走廊态 != Normal 或多假设 belief 激活
+    fa.forbidden.lost = (m_status.load() == LOST);
+    fa.forbidden.false_lock = m_hyp.ambiguous();
+
+    const bridge::Stage before = m_bridge.stage();
+    const bridge::Stage stage = m_bridge.beginFrame(fa);
+    m_bridge_stable = stable_verify::Result{};
+    bool checked = false, verified = false;
+    if (stage == bridge::Stage::Prepare || stage == bridge::Stage::LocalBridging) {
+        if (m_frozen_stable.empty() || before == bridge::Stage::Trusted || before == bridge::Stage::Isolated) {
+            // 刚进入准备: 冻结进入变化区前的稳定点集 (优先学习锚; 没有时取 W >= 锚门的点)。
+            m_bridge_forced_kf = false;
+            std::vector<float> w;
+            TargetQual qual;
+            const CloudType::Ptr target = buildAnchoredTarget(out_pose, &w, &qual);
+            m_frozen_stable = stable_verify::freezeStablePoints(
+                target, &w, &qual.anchor, static_cast<float>(m_maintainer_cfg.persistency_anchor), out_pose.trans,
+                kBridgeFrozenRangeM);
+            std::cout << "[bridge] frozen stable points: " << m_frozen_stable.size()
+                      << " (target " << (target ? target->size() : 0) << ", learning anchors "
+                      << (qual.anchor.size() - static_cast<size_t>(std::count(qual.anchor.begin(), qual.anchor.end(), 0u)))
+                      << ") center=(" << out_pose.trans.x() << ", " << out_pose.trans.y() << ")" << std::endl;
+        }
+        if (!m_frozen_stable.empty() && scan_body && !scan_body->empty()) {
+            Eigen::Matrix4d T = Eigen::Matrix4d::Identity();
+            T.block<3, 3>(0, 0) = out_pose.rot;
+            T.block<3, 1>(0, 3) = out_pose.trans;
+            stable_verify::Params vp;     // 内点距离跟随匹配器的 inlier_dist (算“配上”的口径一致), 其余用模块默认
+            vp.inlier_dist = m_matcher_cfg.inlier_dist > 0.0 ? m_matcher_cfg.inlier_dist : 0.3;
+            m_bridge_stable = stable_verify::verifyStableStructure(m_frozen_stable, *scan_body, T, vp);
+            checked = m_bridge_stable.valid;
+            verified = m_bridge_stable.valid && m_bridge_stable.constrained;
+        }
+    } else if (!m_frozen_stable.empty()) {
+        m_frozen_stable = stable_verify::FrozenStable{};   // 回到可信跟踪 / 隔离: 点集清空
+    }
+    const bridge::Decision& d = m_bridge.finishFrame(checked, verified);
+    m_bridge_last = d;
+    m_prev_out_pose = out_pose;
+    m_have_prev_out = true;
+
+    if (d.stage != before || stamp - m_bridge_last_log >= kBridgeLogS) {
+        m_bridge_last_log = stamp;
+        std::cout << "[bridge] " << (m_bridge_enabled ? "" : "shadow ")
+                  << "stage=" << bridge::stageName(d.stage) << " reason=" << d.reason
+                  << " fit=" << res.fitness << " base=" << fb
+                  << " stable=" << (checked ? (verified ? 1 : 0) : -1)
+                  << " eff=" << m_bridge_stable.effective << " cov=" << m_bridge_stable.coverage
+                  << " sectors=" << m_bridge_stable.sectors << " margin=" << m_bridge_stable.margin
+                  << " err=" << d.err_est_m << " unv=" << d.unverified_m << "m/" << d.unverified_s << "s"
+                  << " local_bad=" << d.local_bad_s << " global_bad=" << d.global_bad_s
+                  << " write=" << (d.candidate_write ? 1 : 0)
+                  << " on_submap=" << m_on_submap << std::endl;
+    }
+    if (!m_bridge_enabled) return;     // 旁算: 以下什么都不改
+
+    // 进入准备或局部桥接: 切到联合目标 (工作图 ∪ 子图)。准备阶段就切 —— 新货物不在底图目标里, 不切的话
+    // “有效帧”永远凑不够; 准备阶段不写长期图 (写图门的 mode_ok 要求 !m_on_submap), 新点只进子图的临时层。
+    if ((stage == bridge::Stage::Prepare || stage == bridge::Stage::LocalBridging) && !m_on_submap &&
+        m_session_map_enabled && m_status.load() != LOST) {
+        m_on_submap = true;
+        m_fitness_base.store(-1.0);        // 与 1 Hz 入口的副作用相同 (2026-12-02 C-I4: 进桥接时作废旧口径的探测值)
+        m_fitness_base_after.store(-1.0);
+        m_reanchor_arbiter.reset();
+        m_base_credible_streak = 0;
+        clearReanchorRollback();
+        m_last_joint_target_req = -1.0e9;  // 下一帧立刻请求联合目标
+        {
+            std::lock_guard<std::mutex> lk(m_reanchor_mu);
+            m_reanchor_valid = false;
+        }
+        m_have_submap_anchor = false;
+        std::cout << "[submap_state] OPEN->BRIDGING cause=bridge_controller(" << bridge::stageName(stage)
+                  << ") pts=" << m_session_map.sizeCached() << std::endl;
+    } else if (stage == bridge::Stage::Trusted && m_on_submap) {
+        m_on_submap = false;
+        m_have_submap_anchor = false;
+        requestTargetBuild(out_pose, false);
+        std::cout << "[submap_state] BRIDGING->OPEN cause=bridge_controller" << std::endl;
+    }
+    // 隔离 (d.isolate) 由下面的健康判定走既有的判丢路径 (清子图、INIT、重定位)。
+}
+
 void LocalizationPipeline::onMapUpdateJob(MapUpdateWorker::Job& job) {
     if (!m_maintainer || m_maintainer_cfg.shadow) return;
     // S1b: 换图前投递的任务绝不能落到新图上 (两张图的体素格式/坐标系可能不同。
@@ -2561,6 +2800,7 @@ void LocalizationPipeline::setMountExtrinsic(const Eigen::Matrix3d& r_base_lidar
 
 // 两种地图入口均持有 m_state_mu。换层保留 2D 主模式，但观测、锁和候选都属于旧地图。
 void LocalizationPipeline::resetMapTrackingState() {
+    resetBridgeState();   // 大变化区: 换图后桥接状态机回到可信跟踪
     {
         std::lock_guard<std::mutex> lk(m_target_mu);
         ++m_map_gen;
@@ -4319,6 +4559,7 @@ void LocalizationPipeline::adoptPoseRelock(const PoseStamped& pose, const char* 
     m_last_accepted = pose;
     m_have_last_accepted = true;
     m_coast_count = 0;
+    resetBridgeState();   // 大变化区: 位姿参考换了, 桥接状态机回到可信跟踪
     m_escape_cnt = 0;
     m_escape_prev_valid = false;
     m_has_cached_target = false;
@@ -4996,6 +5237,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             m_reanchor_arbiter.reset();
             m_base_credible_streak = 0;
             clearReanchorRollback();
+            resetBridgeState();   // 大变化区: 位姿注入后桥接状态机回到可信跟踪
             // 注入位姿后的门限放行 (见 acceptMatch): 让被 reset 掉的先验偏置重新学回来.
             m_maha_bypass_frames = 5;
             m_strong_anchor_frames = 0;
@@ -5119,6 +5361,12 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         //   (写图稳定性门 corr_deg<=1°, 子图重锚 corr_deg>1.5°, 子图锚点, 滞后诊断, 扫描预处理/去畸变 ...)。
         //   只有输出也带倾斜 (tilt_output) 时 guess 才带; 默认 (只进猜测) 的倾斜在交给匹配器时才加 (见 match 调用处)。
         if (!m_lock_roll_pitch && m_tilt_output) guess.rot = m_map_tilt * guess.rot;
+    }
+    // 大变化区 (2026-12-27, P4): 记下运动先验在匹配前给出的这一帧位移, 写图门前与匹配位移比较 (短窗运动一致)。
+    // 此时 m_pose 还是上一帧的输出位姿。
+    if (m_have_prev_out) {
+        m_bridge_pred_step = guess.trans.head<2>() - m_prev_out_pose.trans.head<2>();
+        m_bridge_pred_dyaw = bridgeWrap(bridgeYaw(guess.rot) - bridgeYaw(m_prev_out_pose.rot));
     }
     // 2D 主模式 (电梯/换层): 让 3D 影子从 2D 位姿出发; 输出和健康判定不跟 3D.
     if (have_elevator_pose) guess = elevator_pose;
@@ -6599,8 +6847,12 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             // ★无修正退出 (2026-12-24): 当前位姿本身已被纯底图连续支撑时, 不需要
             //   先制造一次"修正"才能退出桥接. 否则位姿已经正确但收益不足的机器人
             //   会永远留在 BRIDGING, 写图门一直关闭.
-            const bool credible_now =
-                baseSupportCredible(ob, m_monitor_cfg.credible_fitness);
+            // 大变化区 (2026-12-27, P4): 桥接开关打开时, 这里仍是局部桥接回到可信跟踪的出口 (纯底图连续支撑 =
+            //   独立的全局支持确认), 但下限不低于进入准备的弱线: 否则底图分数在两者之间时状态机会被反复拉回。
+            const double credible_bar =
+                m_bridge_enabled ? std::max(m_monitor_cfg.credible_fitness, m_bridge.params().weak_fitness)
+                                 : m_monitor_cfg.credible_fitness;
+            const bool credible_now = baseSupportCredible(ob, credible_bar);
             if (credible_now) {
                 ++m_base_credible_streak;
             } else {
@@ -6612,6 +6864,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 m_have_submap_anchor = false;
                 m_base_credible_streak = 0;
                 m_reanchor_arbiter.reset();
+                m_bridge.onReanchored();   // 大变化区: 纯底图连续支撑 = 独立的全局支持确认
                 requestTargetBuild(out_pose, false);
                 std::cout << "[submap_state] BRIDGING->OPEN cause=base_credible_streak base_before="
                           << ob.base_before << " base_after=" << ob.base_after << std::endl;
@@ -6688,6 +6941,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                         m_on_submap = false;
                         m_have_submap_anchor = false;
                         m_reanchor_arbiter.reset();
+                        m_bridge.onReanchored();   // 大变化区: 探测重锚落地 = 独立的全局支持确认
                         requestTargetBuild(out_pose, false);
                         std::cout << "[submap_state] BRIDGING->OPEN cause=probe_reanchor base_before="
                                   << ob.base_before << " base_after=" << ob.base_after
@@ -7508,6 +7762,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     const CloudType::Ptr& scan_map =
         (scan_write && !scan_write->empty()) ? scan_write : scan;
 
+    // 大变化区 (2026-12-27, P4): 桥接状态机 (开关关着时只旁算)。要在写图门之前: 新写门与判丢都读它的决策。
+    if (m_maintainer) runBridge(res, accepted, scan_map, out_pose, f.end_time, corridor_weak_hold);
+
     m_frame_perf->mark(4);     // post 子阶段: 写图点云二次去畸变 之后
     if (m_maintainer) {
         const FusionDiag fd = fusionDiag();
@@ -7538,7 +7795,18 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         // 4) 覆盖率: 唯一一个下限, 用**诚实覆盖率** (动态滤除前的可见点做分母),
         //    原来 anchor_min_ratio 的防"动态剔除选择偏差"作用由它承担。
         const double cov_honest = (res.fitness_all >= 0.0) ? res.fitness_all : res.fitness;
-        const bool wg_pass = m_policy.canWriteFrame(mode_ok, quality_ok, evidence_ok, cov_honest);
+        // 5) 大变化区的新写门 (2026-12-27, P4; 任务书 5.2): 独立开关、独立分支, 原写门保持原义。
+        //    桥接期间的帧只有在原有禁写条件均未触发、独立稳定结构验证通过、误差预算未超限、位姿稳定时才放行;
+        //    证据来自冻结的稳定点集, 不用联合目标的分数 (它是自证的)。回滚窗口的约束在下面放行处不变。
+        const bridge::Decision& bd = m_bridge_last;
+        const bool new_gate_ok = newWriteGateOk(out_pose);
+        bool wg_pass = m_policy.canWriteFrame(mode_ok, quality_ok, evidence_ok, cov_honest);
+        if (new_gate_ok) {
+            const bool quality_verified =
+                allowMapInsert(true, accepted, divergence, m_maintainer_cfg) && m_coast_count == 0 && pose_stable;
+            wg_pass = wg_pass || m_policy.canWriteVerifiedFrame(corridor_write_ok, true, !bd.over_budget, quality_verified);
+        }
+        m_bridge_last_write = new_gate_ok && !m_policy.canWriteFrame(mode_ok, quality_ok, evidence_ok, cov_honest);
         // [write_gate] 诊断 (5s 限频): 直接看是哪一组卡住
         static int ins_n = 0;
         if (++ins_n % 100 == 0) {
@@ -7741,10 +8009,23 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     const double fitness_base_after = m_fitness_base_after.load();
     // 当前位姿支撑低, 但纯底图优化后能恢复 (base_after >= lost) 时不算不健康:
     // 多帧确认/修正需要时间, 不能在修正落地前就按 LOST 处理.
+    // 大变化区 (2026-12-27, P4): 桥接开关打开、状态机处在局部桥接且本帧不隔离时, 底图低分累计的是全局不确定度
+    // (状态机自己的计数器, 超限才隔离), 不再在这里计判丢; 真实匹配失败与持续分歧的保护照旧。
+    const bool bridge_keep = m_bridge_enabled &&
+                             (m_bridge_last.stage == bridge::Stage::LocalBridging ||
+                              m_bridge_last.stage == bridge::Stage::Prepare) &&
+                             !m_bridge_last.isolate;
     const bool base_unhealthy =
-        m_on_submap && fitness_base_now >= 0.0 &&
+        !bridge_keep && m_on_submap && fitness_base_now >= 0.0 &&
         fitness_base_now < m_monitor_cfg.lost_fitness &&
         (fitness_base_after < 0.0 || fitness_base_after < m_monitor_cfg.lost_fitness);
+    // 状态机判定隔离 (预算耗尽 / 计数超限): 走既有的判丢路径 (清子图、INIT、重定位)。
+    const bool bridge_isolate = m_bridge_enabled && m_bridge_last.isolate;
+    // 桥接期间“底图证据不足”这一项不计硬不健康：帧收敛、运动一致、分数过桥接门槛时，局部健康由状态机自己的
+    // 计数器判 (3 s)；真实匹配失败 (不收敛)、持续分歧照旧计。
+    const bool bridge_local_ok = bridge_keep && res.converged && m_bridge_motion_ok &&
+                                res.fitness >= m_policy.c.write_bar_bridging;
+    const bool hard_unhealthy_eff = hard_unhealthy && !bridge_local_ok;
 
     if (m_status == LOCALIZED) {
         // 跟踪阶段：覆盖率低但被接收判据认可 (weakButUsable) 也继续运行, 不要求
@@ -7760,7 +8041,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         const bool corridor_coasting_now =
             (m_corridor_out.state != CorridorState::Normal || m_corridor_out.exited) &&
             res.converged && !inconsistent;
-        if (!m_abs_strong && !m_abs_tracking && (hard_unhealthy || base_unhealthy || consensus_unhealthy)) {
+        if (!m_abs_strong && !m_abs_tracking && (hard_unhealthy_eff || base_unhealthy || consensus_unhealthy)) {
             ++m_unhealthy_streak;
             if (corridor_coasting_now) m_unhealthy_corridor_coast = true;
         } else {
@@ -7771,6 +8052,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                                        res.converged && !inconsistent;
         const int lost_patience = effectiveLostPatience(
             m_monitor_cfg.lost_patience, corridor_coasting, m_corridor_lost_patience_scale);
+        if (bridge_isolate) m_unhealthy_streak = std::max(m_unhealthy_streak, lost_patience);
         if (m_unhealthy_streak >= lost_patience) {
             const bool was_lost = (m_status == LOST);
             m_status = LOST;
@@ -7783,6 +8065,13 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             // 只在真正进入 LOST 的那一帧记录/落盘; 之前这里每帧调用，
             // 一次丢定位会在 /tmp/slam_flight 生成上千个 100KB+ 文件并拖慢系统.
             if (!was_lost) {
+                if (bridge_isolate) {
+                    std::cout << "[bridge] isolate reason=" << m_bridge_last.reason
+                              << " err=" << m_bridge_last.err_est_m << " unv=" << m_bridge_last.unverified_m << "m/"
+                              << m_bridge_last.unverified_s << "s -> LOST" << std::endl;
+                    m_on_submap = false;
+                    dropCachedTarget();   // 作废旧联合目标: 恢复只能对可信地图重新捕获, 不能对着自证的子图原地重锁
+                }
                 resetSessionMap();   // 判丢后清掉临时子图, 避免下次桥接直接锁死
                 resetIntensityLandmarks();   // 判丢后旧位姿学的 landmark 不可信
                 std::ostringstream os;
@@ -7817,6 +8106,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             if (m_status != LOCALIZED) {
                 m_status = LOCALIZED;
                 if (m_maintainer) m_maintainer->noteTrackingInterrupted();   // 进入定位态 (启动 / 重定位 / 失锁恢复): 变化学习的访问按重启处理
+                m_bridge.onReanchored();   // 大变化区: 重新独立定位 = 可信跟踪
                 m_ever_localized = true;   // 只有真正定位成功过, 才允许开会话地图
                 // 观察期要求每帧 fitness >= relocation_fitness, 弱证据锁定进不去; 弱证据的
                 // 持续性 (验证收支攒满 weak_lock_frames) 已经起了同样的复核作用.
@@ -7972,7 +8262,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                     // 此刻 reset 会让子图变薄, 临时建图必然出错。
                     // ★必须确认子图机制已启用: session_map.enabled=false 时没有子图,
                     //   切桥接 = 目标变成空云, 匹配直接失效 (overlay-only 模式的灾难)。
-                    if (m_session_map_enabled && !m_on_submap && m_ever_localized &&
+                    // 大变化区 (2026-12-27, P4): 桥接开关打开时由状态机逐帧决定进入与退出, 这里的 1 Hz 判定不再用。
+                    if (m_session_map_enabled && !m_bridge_enabled && !m_on_submap && m_ever_localized &&
                         m_anchor_weak_streak >= m_anchor_patience &&
                         m_session_map.sizeCached() > 3000 &&   // 空子图不接管 (目标会被空云顶替)
                         m_status.load() != LOST) {
@@ -8028,7 +8319,12 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                         //   牺牲的场景: 开机就在剧变区 (fitness<0.85) 时不开图 -> 没有子图可
                         //   桥接, 只能靠底图/重定位。这是 2026-11-29 讨论后的取舍。
                         // 门槛唯一出处: 开图态用 lost_fitness, 桥接态用 write_fitness_bridging
-                        const double write_bar = m_policy.writeBar(m_on_submap);
+                         // 大变化区 (2026-12-27, P4): 桥接开关打开、状态机在准备或局部桥接时, 同样用桥接态的门槛 ——
+                         // 新货物只有按这个门槛进了子图的临时层, 联合目标才解释得了扫描。
+                         const bool bridge_active = m_bridge_enabled &&
+                                                    (m_bridge.stage() == bridge::Stage::Prepare ||
+                                                     m_bridge.stage() == bridge::Stage::LocalBridging);
+                         const double write_bar = m_policy.writeBar(m_on_submap || bridge_active);
                         if (!m_session_map.active() && m_status.load() == LOCALIZED &&
                             res.fitness >= m_monitor_cfg.credible_fitness &&
                             corridor_write_ok) {
@@ -8055,12 +8351,27 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                         // 锁死在错误位置)。恢复 accepted+fitness 门; 重新引入需
                         // 改用 LIO 位姿注册 + 可靠性判据 (ROLL 原设计)。
                         settleSubmap(SettleReason::LeavingCoverage, out_pose);   // 2026-12-02 C4: 先交出离开覆盖的帧
-                        if (accepted && res.converged && pose_stable_sm && corridor_write_ok &&
-                            submap_write_fresh &&
-                            res.fitness >= write_bar && scan_map && !scan_map->empty()) {
+                         // 大变化区 (2026-12-27, P4): 桥接开关打开、状态机在准备或局部桥接时, 全局没被接受但运动一致、
+                         // 位姿稳、分数过桥接门槛的帧也进子图的临时层 (桥接设计 6.1: 允许新点进入受限的临时层)。
+                         // 这些关键帧采集时没过写图门 (trusted = false), 日后结算也不入长期工作图。
+                         const bool accepted_local = bridge_active && m_bridge_motion_ok && res.converged &&
+                                                     res.fitness >= m_policy.c.write_bar_bridging;
+                         // 机器人静止时子图不建新关键帧 (2026-12-02 防膨胀): 进入准备后第一个“分数不够但过桥接下限”的
+                         // 局部有效帧强制存一帧 (临时层的进入帧, 最新关键帧免过滤), 否则联合目标解释不了新结构, 准备阶段
+                         // 永远凑不出有效帧。每次进入准备最多一帧。
+                         const bool force_kf = accepted_local && !m_bridge_forced_kf &&
+                                               res.fitness < m_bridge.params().local_min_fitness;
+                         if ((accepted || accepted_local) && res.converged && pose_stable_sm && corridor_write_ok &&
+                             submap_write_fresh &&
+                             res.fitness >= write_bar && scan_map && !scan_map->empty()) {
                             // 关键帧记下这一帧的观测身份 (2026-12-27): 结算时原样带回, 同一扫描只记一次。
                             // 重锚观察窗内登记的关键帧不可信: 修正后的位姿还没被确认。
-                            m_session_map.update(*scan_map, out_pose, frame_obs, rays_write);
+                            m_session_map.update(*scan_map, out_pose, frame_obs, rays_write, force_kf);
+                            if (force_kf) {
+                                m_bridge_forced_kf = true;
+                                std::cout << "[bridge] submap temp-layer keyframe forced fit=" << res.fitness
+                                          << " pts=" << scan_map->size() << std::endl;
+                            }
                         }
                         // ★走出子图覆盖的旧关键帧: 段级一次性「融合+雕刻」进 w 账本。
                         // 子图覆盖内纯几何跟踪 (零账本交互); 只有整段退出时才与
@@ -8190,6 +8501,18 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                     qs << " visits=" << v_open << "/" << v_closed << " tomb=" << vs.tombstones;
                     if (res.q_support >= 0.0) qs << " q_sup=" << res.q_support; else qs << " q_sup=n/a";
                     if (res.stable_coverage >= 0.0) qs << " stab_cov=" << res.stable_coverage; else qs << " stab_cov=n/a";
+                }
+                // 大变化区 (2026-12-27, P4): 桥接阶段、误差预算、两个计数器、独立验证结论。开关关着时是旁算 (shadow)。
+                {
+                    const bridge::Decision& bd = m_bridge_last;
+                    qs << " bridge=" << bridge::stageName(bd.stage) << (m_bridge_enabled ? "" : "(shadow)")
+                       << " err=" << bd.err_est_m << " unv=" << bd.unverified_m << "/" << bd.unverified_s
+                       << " local_bad=" << bd.local_bad_s << " global_bad=" << bd.global_bad_s;
+                    if (m_bridge_stable.valid)
+                        qs << " stable=" << (m_bridge_stable.constrained ? 1 : 0) << "/" << m_bridge_stable.effective
+                           << "/" << m_bridge_stable.sectors;
+                    else
+                        qs << " stable=n/a";
                 }
                 std::cout << qs.str() << std::endl;
         }
@@ -8338,6 +8661,35 @@ std::string LocalizationPipeline::debugStatsJson() {
     w.endArray();
     w.endObject();
     w.endObject();
+
+    // 大变化区 (2026-12-27, P4): 桥接状态机的阶段与预算。enabled / new_write_gate 是两个默认关的开关;
+    // 关着时 stage 等字段是旁算 (shadow), 不影响行为。
+    {
+        const bridge::Decision& bd = m_bridge_last;
+        w.beginObject("bridge");
+        w.str("stage", bridge::stageName(bd.stage));
+        w.str("reason", bd.reason);
+        w.boolean("enabled", m_bridge_enabled);
+        w.boolean("new_write_gate", m_new_write_gate_enabled);
+        w.num("err_est_m", bd.err_est_m);
+        w.num("unverified_m", bd.unverified_m);
+        w.num("unverified_s", bd.unverified_s);
+        w.num("local_bad_s", bd.local_bad_s);
+        w.num("global_bad_s", bd.global_bad_s);
+        w.boolean("over_budget", bd.over_budget);
+        w.boolean("candidate_write", bd.candidate_write);
+        w.integer("frozen_points", static_cast<int>(m_frozen_stable.size()));
+        if (m_bridge_stable.valid) {
+            w.boolean("stable_verified", m_bridge_stable.constrained);
+            w.integer("stable_effective", m_bridge_stable.effective);
+            w.integer("stable_sectors", m_bridge_stable.sectors);
+            w.num("stable_coverage", m_bridge_stable.coverage);
+            w.num("stable_margin", m_bridge_stable.margin);
+        } else {
+            w.str("stable_verified", "n/a");
+        }
+        w.endObject();
+    }
 
     w.beginObject("corridor");
     w.str("state", corridorName(corridor));                      // Normal | Suspect | Corridor

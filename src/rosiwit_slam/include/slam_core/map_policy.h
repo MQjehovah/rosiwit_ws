@@ -60,6 +60,17 @@ struct MapPolicy {
         return mode_ok && quality_ok && evidence_ok && coverage >= c.write_min_fitness;
     }
 
+    /// 大变化区的新写门 (2026-12-27, P4; 任务书 5.2: 独立分支, 原写门保持原义)。桥接期间的帧只有
+    /// 四项都满足才放行:
+    ///   forbidden_clear  原有禁写条件 (失锁、切图、假锁、乘梯、走廊退化、回滚窗口未结束、shadow) 均未触发
+    ///   stable_verified  独立稳定结构验证通过 (冻结的可信点、固定采样、次峰差; 不是联合目标的分数)
+    ///   budget_ok        误差预算未超限
+    ///   quality_ok       本帧被接受 && 连续帧 && 位姿稳定
+    /// 由独立的开关控制, 默认关; 参数未标定时保持关闭。
+    bool canWriteVerifiedFrame(bool forbidden_clear, bool stable_verified, bool budget_ok, bool quality_ok) const {
+        return forbidden_clear && stable_verified && budget_ok && quality_ok;
+    }
+
     /// 本帧写图门槛: 开图态只用一个覆盖率下限 (write_min_fitness),
     /// 桥接态用 write_fitness_bridging (子图刚建立时对先验天然只有 0.4~0.5)
     double writeBar(bool on_submap) const {

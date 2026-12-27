@@ -162,6 +162,34 @@ TEST(SessionMap, DynamicTransientFilteredFromView) {
   EXPECT_NEAR(v2->points[0].x, 10.0f, 1e-6);
 }
 
+// 大变化区 (2026-12-27, P4): 机器人静止时子图不建新关键帧 (2026-12-02 防膨胀); 桥接准备期调用方可以
+// 强制存一帧 (临时层的进入帧): 新结构以最新关键帧进入视图 (免过滤), 不改默认行为。
+TEST(SessionMap, ForcedKeyframeStoresScanWhenStationary) {
+  SessionMap sm;
+  SessionMap::Config cfg{25.0, 0.15, 1000};
+  cfg.kf_min_dist = 1.0;
+  cfg.min_kf_hits = 2;
+  sm.configure(cfg);
+  sm.reset(makePose(0.0), 0.0);
+  sm.update(*makeCloud({{1.0, 0.0, 0.0}}), makePose(0.0));        // kf1
+  ASSERT_EQ(sm.keyframes(), 1u);
+  // 静止: 普通 update 不建帧, 新点不进子图 (原行为不变)
+  sm.update(*makeCloud({{0.0, 2.0, 0.0}}), makePose(0.0));
+  EXPECT_EQ(sm.keyframes(), 1u);
+  EXPECT_NEAR(sm.pointsWorld()->points[0].x, 1.0f, 1e-6);
+  // 强制: 新点以新关键帧进入 (最新关键帧免过滤, 立刻出现在视图里)
+  sm.update(*makeCloud({{0.0, 2.0, 0.0}}), makePose(0.0), obs_ledger::ObservationRef(),
+            std::shared_ptr<const BeamRays>(), true);
+  EXPECT_EQ(sm.keyframes(), 2u);
+  auto v = sm.pointsWorld();
+  ASSERT_TRUE(v);
+  ASSERT_EQ(v->size(), 1u) << "旧关键帧只被看过一次 (剔除); 新关键帧免过滤";
+  EXPECT_NEAR(v->points[0].y, 2.0f, 1e-6);
+  // 之后没指定强制: 照旧不建帧
+  sm.update(*makeCloud({{0.0, 0.0, 3.0}}), makePose(0.0));
+  EXPECT_EQ(sm.keyframes(), 2u);
+}
+
 // 同一剔除也要发生在"关键帧走出覆盖、送融合"之前: 否则瞬态点会被 mergeChunk
 // 当成新结构写进 w 账本 (先污染再慢慢雕刻)。
 TEST(SessionMap, DynamicTransientFilteredBeforeMerge) {

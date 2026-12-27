@@ -78,7 +78,8 @@ public:
   /// obs / trusted / rays (2026-12-27): 这一帧扫描的观测身份、采集时是否过了写图门、写图用的射线。
   void update(const CloudType& scan_body, const PoseStamped& pose_world,
               const obs_ledger::ObservationRef& obs = obs_ledger::ObservationRef(),
-              const std::shared_ptr<const BeamRays>& rays = std::shared_ptr<const BeamRays>());
+              const std::shared_ptr<const BeamRays>& rays = std::shared_ptr<const BeamRays>(),
+              bool force_new_kf = false);   // 2026-12-27 P4: 桥接准备期的临时层进入帧 (静止也建新关键帧)
 
   /// 段级出口修正 (ROLL Fig.3 简化闭式解): 用重锚得到的可靠位姿作为末端约束,
   /// 把整段关键帧的漂移按序号线性摊平。返回参与修正的关键帧数。

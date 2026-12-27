@@ -14,6 +14,7 @@
 #include <vector>
 
 #include <Eigen/Core>
+#include <pcl/kdtree/kdtree_flann.h>
 #include <pcl/point_cloud.h>
 
 #include "slam_core/slam_types.h"
@@ -34,12 +35,15 @@ struct Params {
     int    max_points = 3000;        // 扫描点抽样上限
 };
 
-/// 进入“准备”时冻结的稳定点集（世界系，带法向）。
+/// 进入“准备”时冻结的稳定点集（世界系，带法向）。KD 树随点集建一次，之后每帧的验证复用。
 struct FrozenStable {
     CloudType::Ptr points;
     Eigen::Vector3d center = Eigen::Vector3d::Zero();
+    mutable std::shared_ptr<pcl::KdTreeFLANN<PointType>> kd;   // 建索引 (index()) 是逻辑上只读的
     bool empty() const { return !points || points->empty(); }
     size_t size() const { return points ? points->size() : 0; }
+    /// 建索引（已有就原样返回）。点集为空时返回空指针。
+    const std::shared_ptr<pcl::KdTreeFLANN<PointType>>& index() const;
 };
 
 struct Result {

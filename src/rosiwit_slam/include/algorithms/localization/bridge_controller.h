@@ -25,6 +25,7 @@ struct Params {
     double weak_fitness = 0.70;        // 进入准备：底图分数低于它持续 weak_s（monitor.degraded_fitness）
     double weak_s = 0.5;               //   按传感器时间
     double sharp_drop_fitness = 0.60;  //   或单帧低于它（accept.min_coverage）
+    double prepare_s = 3.0;            // 准备阶段的时限：这么久还没有凑够有效帧 → 隔离（等联合目标建好并切过来）
     int    candidate_frames = 3;       // 候选验证：连续几个不同时间戳的有效帧
     double local_min_fitness = 0.60;   // 局部跟踪有效：联合分数下限（accept.min_coverage）
     double local_lost_s = 3.0;         // 局部不健康累计 → 隔离
@@ -40,7 +41,8 @@ struct Params {
     /// 容差、两个上限、各个时长都必须 > 0。
     bool valid() const {
         return budget_tolerance_m > 0.0 && max_unverified_m > 0.0 && max_unverified_s > 0.0 && weak_s > 0.0 &&
-               local_lost_s > 0.0 && global_lost_s > 0.0 && candidate_frames > 0 && budget_start_err_m >= 0.0;
+               local_lost_s > 0.0 && global_lost_s > 0.0 && prepare_s > 0.0 && candidate_frames > 0 &&
+               budget_start_err_m >= 0.0;
     }
 };
 
@@ -99,7 +101,12 @@ public:
     /// 换图、失锁、位姿注入：回到可信跟踪。
     void reset();
     /// 每帧一次，按传感器时间的顺序调用。同一时间戳的帧只算一次。
+    /// 等价于 beginFrame(f) 再 finishFrame(f.stable_checked, f.stable_verified)。
     const Decision& onFrame(const Facts& f);
+    /// 两步接口（流水线用）：先按分数、运动与两个计数器判定阶段，再由调用方按阶段决定要不要做独立验证，
+    /// 把结果交给 finishFrame 刷新预算、决定授权。这样验证结果当帧生效，不差一帧。
+    Stage beginFrame(const Facts& f);
+    const Decision& finishFrame(bool stable_checked, bool stable_verified);
     /// 独立的全局支持确认（回锚）：回到可信跟踪，预算清零。
     void onReanchored();
     const Decision& last() const { return d_; }
@@ -117,11 +124,16 @@ private:
     const char* reason_ = "";
     bool has_stamp_ = false;
     double last_stamp_ = 0.0;
+    bool fresh_ = false;               // beginFrame 判定: 这一帧的时间戳是不是新的
+    bool localized_ = false;           // beginFrame 记下的事实, finishFrame 要用
+    Forbidden forbidden_;
+    double pending_step_m_ = 0.0;      // 这一帧的位移与时长: finishFrame 按验证结论决定计入预算还是刷新
+    double pending_dt_ = 0.0;
     double weak_time_ = 0.0;           // Trusted：底图分数偏弱累计
     double recover_time_ = 0.0;        // Prepare：分数回升累计
+    double prepare_time_ = 0.0;        // Prepare：进入准备后的时长 (时限)
     int weak_frames_ = 0;
     int valid_frames_ = 0;
-    int invalid_streak_ = 0;
 };
 
 }  // namespace bridge

@@ -136,7 +136,7 @@ void SessionMap::pruneKfs() {
 
 void SessionMap::update(const CloudType& scan_body, const PoseStamped& pose_world,
                         const obs_ledger::ObservationRef& obs,
-                        const std::shared_ptr<const BeamRays>& rays) {
+                        const std::shared_ptr<const BeamRays>& rays, bool force_new_kf) {
     if (!active_ || scan_body.empty()) return;
     if (!pose_world.trans.allFinite() || !pose_world.rot.allFinite()) return;
 
@@ -155,6 +155,9 @@ void SessionMap::update(const CloudType& scan_body, const PoseStamped& pose_worl
         const bool turned = (std::fabs(dyaw) * 57.29577951308232 >= kKfMinYawDeg);
         new_kf = (m_kfs.empty() || moved || turned);
     }
+    // 大变化区 (2026-12-27, P4): 调用方指定 (桥接准备期的临时层进入帧) —— 静止时底图解释不了的新结构也要进子图,
+    // 否则联合目标永远解释不了扫描, 准备阶段凑不出有效帧。每次进入准备最多强制一帧 (调用方保证), 不会按帧堆积。
+    if (force_new_kf && !m_kfs.empty()) new_kf = true;
     // 注: 子图大角度倾斜的根因在写入位姿/修正变换 (旧代码把 solver 的 roll/pitch
     // 带进 applyWorldCorrection), 已在上游用 yaw-only 修正修复; 这里不再用倾斜
     // 门槛拒绝帧, 避免把正常坡道/转向帧卡在子图外.
