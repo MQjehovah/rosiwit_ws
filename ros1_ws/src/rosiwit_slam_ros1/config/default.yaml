@@ -477,6 +477,22 @@ localization:
   lio_rel_cov_trans: 0.02   # 相对观测平移噪声 (m^2) —— 只表达"走了多少"
   lio_rel_cov_rot: 0.002    # 相对观测旋转噪声 (rad^2)
   lio_frontend_hz: 10       # 前端喂帧上限 (Hz); CPU 超预算时降低
+  # ---- 大变化区 (2026-12-27, 任务书 5.2; 桥接设计): 底图分数掉下来时的桥接状态机与新写门 ----
+  # 两个开关出厂都关。enabled=false 时状态机只在旁算: [quality] 行里 bridge=...(shadow) 是它“如果开着会怎么判”, 不改任何行为。
+  # enabled=true: 底图分数低于 monitor.degraded_fitness 持续 0.5 s、或单帧低于 accept.min_coverage → 准备 (切到联合目标,
+  # 冻结进入变化区前的稳定点集做独立验证); 连续 3 个有效帧 → 局部桥接 (不再因“底图证据不足”判丢, 由两个 3 s 计数器与
+  # 下面的预算决定何时隔离); 纯底图连续支撑或探测重锚落地 → 回到可信跟踪。隔离走原来的判丢路径 (清子图、INIT、重定位)。
+  # new_write_gate: 局部桥接期间允不允许写长期工作图。要求原有禁写条件都没触发、独立稳定结构验证通过、误差预算没超、
+  # 位姿稳且被接受, 并且机器人离冻结点集的中心不超过 10 m。只开 new_write_gate 不开 enabled 没有作用。
+  # 预算: 误差估计 = 0.05 + 未验证里程 × (0.02 + sin 1°), 独立验证通过才刷新; 超过任一上限 → 隔离。
+  # 三个数必须 > 0; 非法 (不是数或不为正) 时只拒绝那个键, 回落默认值并在启动时报错。
+  # 桥接要求子图开着 (session_map.enabled: true, 出厂就是): 没有子图就没有联合目标可切, 这时 enabled 会被拒绝并在启动时报错。
+  bridge:
+    enabled: false
+    new_write_gate: false
+    budget_tolerance_m: 0.30     # 误差估计容差 (m), 按路径净空与停靠精度标定; 0.30 m 约等于 7 m 未验证里程
+    max_unverified_m: 20.0       # 最长未验证里程 (m)
+    max_unverified_s: 60.0       # 最长未验证时长 (s)
   # 各阶段按名选择算法, 便于对同一阶段的不同算法做横向性能验证.
   # 可用实现 (见 algorithms/localization/localization_factory.cpp):
   #   relocalizer : none | scan_context | bbs | fpfh_ransac

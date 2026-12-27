@@ -266,3 +266,27 @@ bridge::Decision m_bridge_shadow;                                           // �
 3. **雷达帧率不是 10 Hz** → 进入准备、隔离的时刻按传感器时间，5 / 10 / 15 Hz 同轨迹同决策。→ Task 2 `SameTrajectoryAtFiveTenFifteenHzGivesSameStages`。
 4. **只打开新写门、不打开桥接开关**（或反过来） → 行为与以前完全相同，不会出现“半套”逻辑；参数没标定时门保持关。→ Task 3 `NewWriteGateStaysClosedByDefaultAndCannotBypass`、`BridgeConfigIsReadPerKey`。
 5. **桥接期间重锚被回滚** → 回滚窗口内新写门一律不放行，窗口内没有写入，回滚后 W / V 与进入前相同。→ Task 3（回滚窗口那一条）+ 既有 `ReanchorWindowHoldsLongTermWrites`。
+
+
+---
+
+## 实施中裁定（2026-12-27，接线与第一次统一测试）
+
+与计划正文不一致之处以下表为准；细节与依据见台账 `.superpowers/sdd/2026-12-27-slam-working-map-wv-p4-large-change/progress.md`。
+
+| # | 裁定 | 为什么 |
+| --- | --- | --- |
+| 1 | 独立稳定结构验证通过的帧同时清 `global_bad_s`，不只刷新预算 | 桥接设计第 4 节“支持远长于固定秒数的变化区”；任务书 5.2“没有独立支撑时只允许有界桥接”。否则真变化区里底图一直低分，桥接撑不过 3 s |
+| 2 | 进入准备就切到联合目标（不只是 `allow_local_tracking` 时）；准备阶段不写长期图，新点只进子图的临时层 | 还用底图目标时新结构不在目标里，“有效帧”永远凑不够 |
+| 3 | 准备阶段按时长超时（3 s → `no_valid_candidate`） | 切到联合目标之后头几帧本来就不会被全局接受，按帧数会误隔离 |
+| 4 | `SessionMap::update(..., force_new_kf)`：每次进入准备最多强制一帧临时层进入帧 | 机器人静止时子图不建关键帧（2026-12-02 防膨胀），新结构进不了联合目标 |
+| 5 | 开关打开时 `base_credible_streak` 退出的底图下限取 `max(credible_fitness, weak_fitness)` | `credible_fitness` 配得比 `degraded_fitness` 低时状态机被反复拉回 |
+| 6 | 桥接期间“底图证据不足”不计硬不健康（收敛、运动一致、分数 ≥ 桥接写入下限时）；真实匹配失败与持续分歧照旧 | `frameHardUnhealthy` 与 `base_unhealthy` 在同一帧都会把它判掉，计划只写了后者 |
+| 7 | 隔离时 `dropCachedTarget()`：作废手里的联合目标与在途 / 建好未交接的构建结果 | 端到端用例抓到：隔离后下一帧对上按当前位姿注册的子图、原地重锁（桥接设计第 3 节） |
+| 8 | `new_write_gate: true` 而预算键有被拒绝的 → 新写门保持关闭并报错 | 设计决议 5.2（按计划；中途曾写成照开，已改回） |
+| 9 | 状态机拆成 `beginFrame` / `finishFrame`；准备阶段的“分数回升”看底图探测，切到联合目标后看新鲜探测 | 验证结果当帧生效；联合目标分数是自证的 |
+| 10 | 独立验证的 `inlier_dist` 取 `matcher.inlier_dist`（≤0 时 0.3），其余参数用模块默认 | 与“算配上”的口径一致（模块头文件的约定） |
+| 11 | 子图（`session_map.enabled`）关着时桥接开关拒绝打开并报错，新写门一并关 | 没有联合目标可切，进入准备后只能有界等待然后隔离；与“参数未标定时保持关闭”同一口径 |
+| 12 | 底图探测的年龄按稳态钟纳秒计数算（与周期结算处相同） | 自查发现按秒算时年龄恒为 0，停更保护失效 |
+
+测试与计划的对应：`NewWriteGateStaysClosedByDefaultAndCannotBypass` 拆成 `NewWriteGateNeedsBothSwitches`（授权本身）与两条端到端（`NewWriteGateWritesDuringBridgingOnlyWhenIndependentlyVerified`、`NewWriteGateStaysShutWithoutIndependentSupport`）；`BridgeSwitchFollowsDecisions` 直接驱动 `runBridge`，端到端另由 `BridgeEndToEndSwitchOnKeepsTrackingThroughOcclusion` / `BridgeEndToEndSwitchOffBehavesAsBefore` 覆盖；“回滚窗口内不放行”沿用既有 `ReanchorWindowHoldsLongTermWrites`，没有桥接期间的单独用例（记 Ruling 不补）。
