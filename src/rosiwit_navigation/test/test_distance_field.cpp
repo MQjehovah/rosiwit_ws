@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <random>
 #include <vector>
 
 #include "rosiwit_navigation/nav_core/distance_field.hpp"
@@ -94,6 +95,30 @@ TEST(DistanceField, NoObstacleReturnsLargeFinite)
     EXPECT_GT(d, 1e5f);
     EXPECT_LT(d, 1e7f);
   }
+}
+
+TEST(DistanceField, ExactAcrossSparseDenseAndDegenerateMasks)
+{
+  std::mt19937 rng(3588);
+  for (int w : {1, 2, 9, 23}) {
+    for (int h : {1, 3, 12, 17}) {
+      for (unsigned density : {0u, 1u, 15u, 90u, 100u}) {
+        std::vector<uint8_t> mask(w * h);
+        for (auto & c : mask) { c = rng() % 100 < density ? 255 : 0; }
+        EXPECT_EQ(bruteForce(mask, w, h), euclideanDistanceCells(mask, w, h));
+      }
+    }
+  }
+}
+
+TEST(DistanceField, WideAndTallMapsAndInvalidInput)
+{
+  std::vector<uint8_t> mask(100001, 0);
+  mask.back() = 1;
+  EXPECT_EQ(100000.f, euclideanDistanceCells(mask, 1, mask.size()).front());
+  EXPECT_EQ(100000.f, euclideanDistanceCells(mask, mask.size(), 1).front());
+  EXPECT_TRUE(euclideanDistanceCells({}, 0, 10).empty());
+  EXPECT_EQ(std::vector<float>(6, 0.f), euclideanDistanceCells({1}, 3, 2));
 }
 
 int main(int argc, char ** argv)

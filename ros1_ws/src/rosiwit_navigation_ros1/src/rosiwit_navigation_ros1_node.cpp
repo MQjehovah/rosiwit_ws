@@ -69,6 +69,7 @@
 #include "rosiwit_navigation/nav_core/costmap_layer.hpp"
 #include "rosiwit_navigation/nav_core/layered_costmap.hpp"
 #include "rosiwit_navigation/nav_core/costmap_layers.hpp"
+#include "rosiwit_navigation/nav_core/planner_view_cache.hpp"
 #include "rosiwit_navigation/nav_core/action_task.hpp"
 #include "rosiwit_navigation/nav_core/coverage_grid.hpp"
 #include "rosiwit_navigation/nav_core/motion_metrics.hpp"
@@ -5113,29 +5114,6 @@ private:
     }
   }
 
-  // 把机器人当前所在的圆盘清成自由: 机器人脚下不可能是真障碍, 但建图会把机身
-  // 和转向残影标在这里, 于是每次规划都以 "Start in obstacle" 失败.
-  static void clearRobotDisk(std::vector<int8_t> & data,
-                             unsigned int w, unsigned int h,
-                             double ox, double oy, double res,
-                             double cx, double cy, double radius)
-  {
-    if (data.size() != static_cast<size_t>(w) * h || res <= 0.0) { return; }
-    const int r = static_cast<int>(std::ceil(radius / res));
-    const int gx = static_cast<int>((cx - ox) / res);
-    const int gy = static_cast<int>((cy - oy) / res);
-    for (int dy = -r; dy <= r; ++dy) {
-      for (int dx = -r; dx <= r; ++dx) {
-        if (dx * dx + dy * dy > r * r) { continue; }
-        const int x = gx + dx;
-        const int y = gy + dy;
-        if (x < 0 || y < 0 || x >= static_cast<int>(w) || y >= static_cast<int>(h)) { continue; }
-        const size_t i = static_cast<size_t>(y) * w + x;
-        if (data[i] > 0) { data[i] = core::kCostFree; }
-      }
-    }
-  }
-
   void updateCostmap()
   {
     std::lock_guard<std::mutex> costmap_lk(costmap_mu_);
@@ -5169,43 +5147,51 @@ private:
       return;
     }
 
-    const bool need_global = global_dirty_.exchange(false) || revision != built_layout_.load() || last_global_costmap_update_.isZero() ||
+    const bool refresh_layout = global_dirty_.exchange(false) || revision != built_layout_.load() ||
+      planner_static_seq_ != map_seq || !planner_smooth_grid_;
+    const bool need_global = refresh_layout || last_global_costmap_update_.isZero() ||
       (ros::Time::now() - last_global_costmap_update_).toSec() >= 1.0;
     if (planner_strategy_ && need_global) {
       if (!planner_static_layer_ || !keepout_layer_) { return; }
-      // B1: 规划视图 = StaticLayer + KeepoutLayer.
-      // 未配置禁行区时输出与旧实现逐格相同 (0/254/255).
-      core::LayerConfig cfg;
-      cfg.width = w;
-      cfg.height = h;
-      cfg.resolution = res;
-      cfg.map_origin_x = ox;
-      cfg.map_origin_y = oy;
-      cfg.window_x = 0;
-      cfg.window_y = 0;
-      // StaticLayer::setOccupancy 是**整图 vector 拷贝**; 以前 1Hz(规划)+5Hz(局部)
-      // 各拷一次, 大地图上是几十 MB/s 的无谓 memcpy。按 map 版本去重。
-      if (planner_static_seq_ != map_seq) {
-        planner_static_layer_->setOccupancy(map->data, w, h);
-        planner_static_seq_ = map_seq;
+      // Only static + keepout layers participate here. Local sensors are refreshed below.
+      if (refresh_layout) {
+        // B1: 规划视图 = StaticLayer + KeepoutLayer.
+        // 未配置禁行区时输出与旧实现逐格相同 (0/254/255).
+        core::LayerConfig cfg;
+        cfg.width = w;
+        cfg.height = h;
+        cfg.resolution = res;
+        cfg.map_origin_x = ox;
+        cfg.map_origin_y = oy;
+        cfg.window_x = 0;
+        cfg.window_y = 0;
+        // StaticLayer::setOccupancy 是**整图 vector 拷贝**; 以前 1Hz(规划)+5Hz(局部)
+        // 各拷一次, 大地图上是几十 MB/s 的无谓 memcpy。按 map 版本去重。
+        if (planner_static_seq_ != map_seq) {
+          planner_static_layer_->setOccupancy(map->data, w, h);
+          planner_static_seq_ = map_seq;
+        }
+        std::vector<int8_t> semantic;
+        {
+          std::lock_guard<std::mutex> lk(layers_mu_);
+          keepout_layer_->setActive(keepout_enabled_);
+          planner_layers_.configure(cfg, core::kCostFree);
+          planner_layers_.update(ros::Time::now().toSec());
+          semantic = planner_layers_.combined();
+        }
+
+        // 规划视图清理（只影响规划/发布的可视化，不动 /map）:
+        //   1) 去掉孤立占据格 —— 仿真里 3D 雷达斜装 + 原地转向 + 行人拖影会留下
+        //      单格假障碍，规划器按 100=碰撞处理，会判 "Start/Goal in obstacle"，
+        //      也会把 2.3m 货架通道切碎；
+        //   2) 把机器人脚下清空 —— 自身残影常驻在当前位姿，导致每次规划都
+        //      "Start in obstacle"，而机器人所在位置在物理上必然是空的。
+        // 真实近处障碍仍由 /scan 安全层（safety_*）实时兜底。
+        removeIsolatedObstacles(semantic, w, h);
+        planner_view_cache_.reset(cfg, std::move(semantic));
       }
       std::vector<int8_t> semantic;
-      {
-        std::lock_guard<std::mutex> lk(layers_mu_);
-        keepout_layer_->setActive(keepout_enabled_);
-        planner_layers_.configure(cfg, core::kCostFree);
-        planner_layers_.update(ros::Time::now().toSec());
-        semantic = planner_layers_.combined();
-      }
-
-      // 规划视图清理（只影响规划/发布的可视化，不动 /map）:
-      //   1) 去掉孤立占据格 —— 仿真里 3D 雷达斜装 + 原地转向 + 行人拖影会留下
-      //      单格假障碍，规划器按 100=碰撞处理，会判 "Start/Goal in obstacle"，
-      //      也会把 2.3m 货架通道切碎；
-      //   2) 把机器人脚下清空 —— 自身残影常驻在当前位姿，导致每次规划都
-      //      "Start in obstacle"，而机器人所在位置在物理上必然是空的。
-      // 真实近处障碍仍由 /scan 安全层（safety_*）实时兜底。
-      removeIsolatedObstacles(semantic, w, h);
+      bool changed = false;
       {
         double sx = 0.0, sy = 0.0;
         bool have_pose = false;
@@ -5218,73 +5204,69 @@ private:
         } catch (tf2::TransformException &) {
           have_pose = false;
         }
-        if (have_pose) {
-          clearRobotDisk(semantic, w, h, ox, oy, res, sx, sy, robot_radius_ + 0.05);
+        changed = planner_view_cache_.refresh(have_pose, sx, sy, robot_radius_ + 0.05, semantic);
+      }
+
+      if (changed) {
+        auto grid = std::make_shared<core::CostmapGrid>();
+        grid->info.width = w;
+        grid->info.height = h;
+        grid->info.resolution = res;
+        grid->info.origin.position.x = ox;
+        grid->info.origin.position.y = oy;
+        grid->data = map->data;
+
+        core::Costmap cm;
+        cm.grid = grid;
+        cm.width = w;
+        cm.height = h;
+        cm.resolution = res;
+        cm.origin_x = ox;
+        cm.origin_y = oy;
+        cm.data = semantic;
+        // unknown(-1) 策略: 以前整条链路都按"100=碰撞"处理, 只要路径/足迹碰到一块
+        // 没扫到的地方就整条路径作废 (实测 2026-10-31: 机器人停在未建图的口袋旁边,
+        // 每次规划都在"第 5 点车体压到 cost=-1"处被拒 -> FAILED_PATH_FOOTPRINT)。
+        // 语义上 -1 只是"没有数据", 既不是墙也不是代价; 这里按参数把它折成高代价
+        // (默认 99), 规划器会尽量避免, 但不会因为一块空洞就拒绝整条路径。
+        // 真实障碍仍由 100 与安全层(实时 /scan)兜底。
+        const int8_t unknown_repl = static_cast<int8_t>(
+          std::max(1, std::min(99, unknown_cost_)));
+        const auto fixUnknown = [&](std::vector<int8_t> & v) {
+          if (!allow_unknown_) { return; }
+          for (auto & c : v) { if (c < 0) { c = unknown_repl; } }
+        };
+        // 规划器两套数组都要改: hybrid 的 isObstacle 读 data(), 足迹检查读 grid->data.
+        fixUnknown(cm.data);
+        if (grid) { fixUnknown(grid->data); }
+        // /scan 是实时传感器障碍层: 只进入 local costmap/controller/safety,
+        // 不能直接写成 global planner 的 lethal。否则 15Hz 的瞬态点会被 A*
+        // 当成全局永久障碍, 形成大面积假墙并让全局路径无法生成.
+        planner_strategy_->setCostmap(cm);
+        planner_costmap_ = std::move(cm);
+        m_has_planner_costmap_ = true;
+
+        // 膨胀并发布供 RViz 可视化
+        const int inflate_cells = static_cast<int>(std::ceil(inflation_radius_ / res));
+        const int safety_cells = std::max(1, static_cast<int>(std::ceil(robot_radius_ / res)));
+        std::vector<int8_t> display =
+          core::inflatedCostmap(semantic, w, h, safety_cells, inflate_cells);
+        // 显示/平滑视图与规划器保持同一套数值: 否则 /makeplan_map 上还是一片 -1,
+        // 现场看到的"未知区"和规划器实际用的"99 代价"不一致, 排查时会被误导。
+        fixUnknown(display);
+
+        // 平滑器只看得见传进去的栅格: 以前传的是 raw (0/100) 的 planner_costmap_.grid,
+        // 于是它把回退 A* 的折线"拉直"进 99 膨胀区 —— 用户看到的就是"规划穿过代价区"。
+        // 这里存一份膨胀后的图 (display, 99=内切/膨胀带), 平滑必须在这上面判定。
+        {
+          auto smooth_grid = std::make_shared<core::CostmapGrid>();
+          smooth_grid->info = grid->info;
+          smooth_grid->data = std::move(display);
+          planner_smooth_grid_ = std::move(smooth_grid);
         }
       }
 
-      auto grid = std::make_shared<core::CostmapGrid>();
-      grid->info.width = w;
-      grid->info.height = h;
-      grid->info.resolution = res;
-      grid->info.origin.position.x = ox;
-      grid->info.origin.position.y = oy;
-      grid->data = map->data;
-
-      core::Costmap cm;
-      cm.grid = grid;
-      cm.width = w;
-      cm.height = h;
-      cm.resolution = res;
-      cm.origin_x = ox;
-      cm.origin_y = oy;
-      cm.data.assign(semantic.size(), 0);
-      // unknown(-1) 策略: 以前整条链路都按"100=碰撞"处理, 只要路径/足迹碰到一块
-      // 没扫到的地方就整条路径作废 (实测 2026-10-31: 机器人停在未建图的口袋旁边,
-      // 每次规划都在"第 5 点车体压到 cost=-1"处被拒 -> FAILED_PATH_FOOTPRINT)。
-      // 语义上 -1 只是"没有数据", 既不是墙也不是代价; 这里按参数把它折成高代价
-      // (默认 99), 规划器会尽量避免, 但不会因为一块空洞就拒绝整条路径。
-      // 真实障碍仍由 100 与安全层(实时 /scan)兜底。
-      const int8_t unknown_repl = static_cast<int8_t>(
-        std::max(1, std::min(99, unknown_cost_)));
-      const auto fixUnknown = [&](std::vector<int8_t> & v) {
-        if (!allow_unknown_) { return; }
-        for (auto & c : v) { if (c < 0) { c = unknown_repl; } }
-      };
-      for (size_t i = 0; i < semantic.size(); ++i) {
-        // 层与 Costmap 同一套语义 (-1/0..100), 直接复制.
-        cm.data[i] = semantic[i];
-      }
-      // 规划器两套数组都要改: hybrid 的 isObstacle 读 data(), 足迹检查读 grid->data.
-      fixUnknown(cm.data);
-      if (grid) { fixUnknown(grid->data); }
-      // /scan 是实时传感器障碍层: 只进入 local costmap/controller/safety,
-      // 不能直接写成 global planner 的 lethal。否则 15Hz 的瞬态点会被 A*
-      // 当成全局永久障碍, 形成大面积假墙并让全局路径无法生成.
-      planner_strategy_->setCostmap(cm);
-      planner_costmap_ = cm;
-      m_has_planner_costmap_ = true;
-
-      // 膨胀并发布供 RViz 可视化
-      const int inflate_cells = static_cast<int>(std::ceil(inflation_radius_ / res));
-      const int safety_cells = std::max(1, static_cast<int>(std::ceil(robot_radius_ / res)));
-      std::vector<int8_t> display =
-        core::inflatedCostmap(semantic, w, h, safety_cells, inflate_cells);
-      // 显示/平滑视图与规划器保持同一套数值: 否则 /makeplan_map 上还是一片 -1,
-      // 现场看到的"未知区"和规划器实际用的"99 代价"不一致, 排查时会被误导。
-      fixUnknown(display);
-
-      // 平滑器只看得见传进去的栅格: 以前传的是 raw (0/100) 的 planner_costmap_.grid,
-      // 于是它把回退 A* 的折线"拉直"进 99 膨胀区 —— 用户看到的就是"规划穿过代价区"。
-      // 这里存一份膨胀后的图 (display, 99=内切/膨胀带), 平滑必须在这上面判定。
-      {
-        auto smooth_grid = std::make_shared<core::CostmapGrid>();
-        smooth_grid->info = grid->info;
-        smooth_grid->data = display;
-        planner_smooth_grid_ = std::move(smooth_grid);
-      }
-
-
+      // Keep the original publication cadence even when the grid is unchanged.
       nav_msgs::OccupancyGrid costmap_msg;
       costmap_msg.header.frame_id = map_frame_;
       costmap_msg.header.stamp = ros::Time::now();
@@ -5294,11 +5276,7 @@ private:
       costmap_msg.info.origin.position.x = ox;
       costmap_msg.info.origin.position.y = oy;
       costmap_msg.info.origin.orientation.w = 1.0;
-      costmap_msg.data.resize(w * h);
-      for (size_t i = 0; i < w * h; ++i) {
-        // 层/膨胀输出已经是 nav_msgs 约定 (-1 unknown, 0..100), 直接发布.
-        costmap_msg.data[i] = display[i];
-      }
+      costmap_msg.data = planner_smooth_grid_->data;
       global_costmap_pub_.publish(costmap_msg);
       if (mb_) { mb_->publishPlanMap(costmap_msg); }
       last_global_costmap_update_ = ros::Time::now();
@@ -8889,6 +8867,7 @@ private:
   bool pending_allow_initial_rotate_ = true;
   geometry_msgs::PoseStamped pending_goal_;
   core::Costmap planner_costmap_;
+  core::PlannerViewCache planner_view_cache_;  // protected by costmap_mu_ and map_mu_
   std::atomic<bool> m_has_planner_costmap_{false};
   std::unique_ptr<core::IControllerStrategy> controller_strategy_;
   std::unique_ptr<core::IControllerStrategy> coverage_controller_;
