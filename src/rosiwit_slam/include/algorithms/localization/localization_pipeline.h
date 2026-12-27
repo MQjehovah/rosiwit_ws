@@ -326,11 +326,19 @@ private:
     bridge::BridgeController m_bridge;          // 只在跟踪线程上使用
     bridge::Decision m_bridge_last;
     stable_verify::Result m_bridge_stable;        // 本帧的独立稳定结构验证结果 (诊断)
-    bool m_bridge_last_write = false;             // 本帧是不是经新写门放行的 (诊断 / 测试)
+    bool m_bridge_last_write = false;             // 本帧是不是只经新写门 (验证分支) 放行、原写门没放行 (诊断 / 测试)
     bool m_bridge_motion_ok = true;               // 本帧的短窗运动一致 (子图临时层的准入要用)
     bool m_bridge_forced_kf = false;              // 本次进入准备后是否已强制存过临时层进入帧 (最多一帧)
+    int m_bridge_verify_count = 0;                // 旁算时独立验证的帧计数 (每 5 帧做一次)
+    /// 进入准备那一刻的稳态钟读数: 之前发布的底图探测值对桥接状态机不算数 (旁算不能作废探测值, 用时间下限)。
+    std::atomic<int64_t> m_bridge_probe_floor_ns{0};
+    std::atomic<int> m_bridge_frozen_points{0};   // 冻结点集的点数 (诊断线程读)
+    /// 原有禁写条件的唯一出处: 状态机的事实与新写门的调用都用它。
+    bridge::Forbidden bridgeForbidden(bool corridor_weak_hold) const;
     /// 新写门的授权 (两个开关都开 + 冻结点集邻域内 + 状态机候选授权)。
     bool newWriteGateOk(const PoseStamped& out_pose) const;
+    /// base_credible_streak 退出用的底图分数下限: 桥接开关打开时不低于进入准备的弱线 (否则状态机被反复拉回)。
+    double bridgeCredibleBar() const;
     /// 换图、位姿注入、重锁: 桥接状态机回到可信跟踪, 冻结点集与决策清空。
     void resetBridgeState();
     /// 大变化区隔离: 作废手里的匹配目标 (含自证的联合目标) 与在途的构建结果。

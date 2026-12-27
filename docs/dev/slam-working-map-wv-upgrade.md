@@ -399,22 +399,25 @@ map_convert --old <overlay.pcd> --out <new.pcd> [--base <map.pcd>] [--leaf 0.3]
 
 # P4：大变化区（2026-12-27）
 
-状态：已实现，核心与 ROS 的编译与测试结果见 P4.8，待实车回放验证。基线 `3fc284f8`（P3 收尾）；本批提交 `42243334`（两个纯模块）与之后的流水线接线、配置与登记提交。
-设计依据：任务书 5.2、桥接设计（`docs/dev/slam-session-map-bridging-design.md`）、持久工作图设计 6.1。
+状态：已实现，核心与 ROS 的编译与测试结果见 P4.8，待实车回放验证。基线 `3fc284f8`（P3 收尾）；本批提交 `42243334`（两个纯模块）、`072d9657`（流水线接线）、`3ca2b246`（配置、登记与文档），以及之后的评审修复提交（见 `git log`）。
+设计依据：任务书 5.2、桥接设计（`docs/dev/slam-session-map-bridging-design.md`）、持久工作图设计 6.1。实车回放怎么跑见 [回放说明](slam-working-map-wv-replay.md)。
 
 ## P4.1 一句话
 
-底图分数掉下来时不再只有“等判丢”一条路：逐帧的桥接状态机决定何时切到联合目标、何时允许继续局部跟踪、何时隔离；期间用进入变化区前冻结的稳定结构做独立验证，按里程和时长累计误差预算，独立验证通过才刷新。两个开关出厂都关；关着时状态机只在旁算，行为与以前完全相同。
+底图分数掉下来时不再只有“等判丢”一条路：逐帧的桥接状态机决定何时切到联合目标、何时允许继续局部跟踪、何时隔离；期间用进入变化区前冻结的稳定结构做独立验证，按里程和时长累计误差预算，独立验证通过才刷新。两个开关出厂都关；关着时状态机只在旁算，不改任何流水线状态。
 
 ## P4.2 行为变化（开关打开后；关着时没有）
 
-- **进入准备**：可信跟踪中底图分数低于 `monitor.degraded_fitness` 持续 0.5 s，或单帧低于 `accept.min_coverage`。进入的那一帧：切到联合目标（写图门照旧关着，不写长期图）、冻结稳定点集（优先学习锚，没有时取 W ≥ `persistency_anchor` 的点，30 m 内）、把第一个“分数不够但过桥接写入下限”的局部有效帧强制存成子图的一个新关键帧（临时层的进入帧——机器人静止时子图本来不建帧，不这样做联合目标永远解释不了新结构）。每次进入准备最多强制一帧，不按帧堆积。
-- **局部桥接**：连续 3 个不同时间戳的有效帧（运动一致、联合分数 ≥ 0.60）之后进入。这期间“底图证据不足”不再计入判丢，由状态机自己的两个 3 s 计数器决定何时隔离：局部不健康（匹配不被接受或联合分数 < 0.60）、全局不确定度（新鲜的底图探测低于 `monitor.lost_fitness`）。独立稳定结构验证通过的帧同时刷新误差预算、清全局不确定度——“有独立支撑时可以远长于固定秒数”的来源；验证不通过时 3 s 必隔离（任务书 5.2：没有独立支撑时只允许有界桥接）。
-- **回到可信跟踪**：纯底图连续支撑（原来的 `base_credible_streak` 退出；开关打开时下限不低于进入准备的弱线，否则会来回切）、探测重锚落地、重新独立定位。
-- **隔离**：准备 3 s 还没凑够有效帧、任一计数器到 3 s、误差预算超限、失锁、切图。隔离走原来的判丢路径（清子图、INIT、重定位），另外作废手里的联合目标与在途的构建结果——否则下一帧的恢复匹配会对着按当前位姿注册的子图原地重锁（接线时的端到端用例抓到的）。
-- **误差预算**：误差估计 = 0.05 m + 未验证里程 × (0.02 + sin 1°)。超过容差、或未验证里程 / 时长超限 → 隔离。独立验证通过的帧把未验证里程与时长清零。
-- **新写门**（`new_write_gate`，独立开关）：局部桥接期间，原有禁写条件（失锁、切图、假锁、乘梯、走廊退化、回滚窗口、`shadow`）都没触发、独立验证通过、预算没超、位姿稳且被接受、并且机器人离冻结点集的中心不超过 10 m 时，这一帧可以写长期工作图（放行的动作与原写门相同：`frame_obs.trusted = true` 并投递任务，入不入账仍由 P2 / P3 的证据链决定）。只开新写门不开桥接开关没有作用。
+- **进入准备**：可信跟踪中底图分数低于 `monitor.degraded_fitness` 持续 0.5 s，或单帧低于 `accept.min_coverage`。进入的那一帧：切到联合目标（写图门照旧关着，不写长期图）、冻结稳定点集（直接取手里的纯底图目标——与匹配用的同一份，不另建目标；优先学习锚，没有时退回 W ≥ `persistency_anchor` 的点并记上“没有来源证明”）、把第一个“分数不够但过桥接写入下限”的局部有效帧强制存成子图的一个新关键帧（临时层的进入帧；机器人静止时子图本来不建帧，不这样做联合目标永远解释不了新结构）。每次进入准备最多强制一帧；冻结只做一次，空就是空。
+- **局部桥接**：连续 3 个**连续**的有效帧（运动一致、联合分数 ≥ 0.60，不要求被全局接受；中间一帧无效就重新数）之后进入。
+- **准备与局部桥接期间“底图证据不足”都不计入判丢**（帧收敛、运动一致、分数 ≥ `write_fitness_bridging` 时；真实匹配失败、持续分歧、种子失败照旧计）。准备最长 3 s。局部桥接里由状态机自己的计数器与预算决定何时隔离：局部不健康（匹配不被接受或联合分数 < 0.60）累计 3 s；全局不确定度（新鲜的底图探测低于 `monitor.lost_fitness`）累计 3 s；误差预算超限。
+- **独立验证**（每帧，对冻结点集）：有效点 ≥ 30、法向扇区 ≥ 2 且法向合矢量 ≤ 0.95（两面墙夹角不到约 37° 算一个方向）、跨度 ≥ 2 m、残差 ≤ 0.2 m、次峰差 ≥ 0.10（或覆盖很低时 ≥ 0.03 且 ≥ 0.3 × 覆盖）。候选位姿 = 固定的平移（±0.5 / 1 / 2 / 3 m 两轴、±1 m 对角）与 ±10° 偏航，**加上从本帧匹配上的稳定点里找出的重复周期**（0.6～4.0 m、8 个方向，平移后仍有 ≥ 60% 落在稳定点上；每 5 帧找一次、结果缓存）——柱距不是 1 m 的货架整排错位也判多解。验证通过的帧同时刷新误差预算、清全局不确定度；验证不通过且底图探测新鲜并持续低分 3 s → 隔离；探测停更时不计也不清，由预算兜底。
+- **回到可信跟踪**：纯底图连续支撑（原来的 `base_credible_streak` 退出；开关打开时下限不低于进入准备的弱线）、探测重锚落地（不管修正后底图分数够不够 `credible_fitness` 都算：仲裁器确认的独立底图修正就是独立的全局支持）、重新独立定位。前两条在 1 Hz 的探测节拍上判定，不是逐帧。
+- **隔离**：准备 3 s 还没凑够有效帧、任一计数器到 3 s、误差预算超限、失锁、切图。隔离走原来的判丢路径（清子图、LOST、重定位），另外作废手里的联合目标与在途的构建结果——否则下一帧的恢复匹配会对着按当前位姿注册的子图原地重锁。
+- **误差预算**：误差估计 = 0.05 m + 未验证里程 × (0.02 + sin 1°)。严格大于容差、或未验证里程 / 时长超限 → 隔离。独立验证通过的帧把未验证里程与时长清零；进入新阶段时上一段最后一帧的位移不带进去。
+- **新写门**（`new_write_gate`，独立开关）：局部桥接期间，原有禁写条件（失锁、假锁、乘梯、走廊退化、回滚窗口、`shadow`）都没触发、独立验证**连续 3 个新帧**通过、误差预算没超、位姿稳且被接受、机器人离冻结点集的中心不超过 10 m（含）、并且**冻结点集有来源证明**（学习锚）时，这一帧可以写长期工作图（放行的动作与原写门相同：`frame_obs.trusted = true` 并投递任务，入不入账仍由 P2 / P3 的证据链决定）。没有学习锚时退回的底图点只用来刷新预算，不授权（任务书 5.2：缺乏来源证明时禁止据此开新写门）。只开新写门不开桥接开关没有作用。
 - 开关打开时，1 Hz 诊断块里原来的“进入桥接”判定不再用；退出桥接仍走原来的两条路。
+- 开关关着时（旁算）：冻结点集同样取手里的目标，独立验证每 5 帧做一次、其余帧沿用上次结论（只是诊断），进入准备之前发布的底图探测值不算数（与开关打开时的判定一致，旁算不能作废探测值，用时间下限达到同样效果）。
 
 ## P4.3 配置
 
@@ -424,33 +427,36 @@ map_convert --old <overlay.pcd> --out <new.pcd> [--base <map.pcd>] [--leaf 0.3]
 | --- | --- | --- |
 | `enabled` | `false` | 桥接状态机是否改变行为。`false` 时只旁算（`[quality]` 里 `bridge=...(shadow)`） |
 | `new_write_gate` | `false` | 新写门。`true` 而预算三个键里有被拒绝的 → 启动时报错并保持关闭（设计决议 5.2：参数未标定时保持关闭） |
-| `budget_tolerance_m` | `0.30` | 误差估计容差（m）。按路径净空与停靠精度标定；0.30 m 约等于 7 m 未验证里程 |
-| `max_unverified_m` | `20.0` | 最长未验证里程（m） |
+| `budget_tolerance_m` | `0.30` | 误差估计容差（m）。按路径净空与停靠精度标定；0.30 m 约等于 6.7 m 未验证里程 |
+| `max_unverified_m` | `20.0` | 最长未验证里程（m）。要比容差先触发需配到 6.7 m 以下 |
 | `max_unverified_s` | `60.0` | 最长未验证时长（s） |
 
-逐键校验：不是布尔 / 不是正数 / 不是标量 → 只拒绝那个键，回落默认值并在启动时报错。状态机的其余门限从既有的 `monitor.degraded_fitness`、`monitor.lost_fitness`、`accept.min_coverage` 装配，没有新键。
+逐键校验：不是布尔 / 不是正数 / 不是标量 → 只拒绝那个键，回落默认值并在启动时报错（布尔键解析失败也报错并回落 `false`）。`bridge` 段写成标量或序列 → 整段按默认值并报错。状态机的其余门限从既有的 `monitor.degraded_fitness`、`monitor.lost_fitness`、`accept.min_coverage` 装配，没有新键。
 
-桥接要求子图开着（`session_map.enabled: true`，出厂就是）：没有子图就没有联合目标可切，这时 `bridge.enabled: true` 会被拒绝并在启动时报错，两个开关都保持关闭。
+桥接要求子图开着（`session_map.enabled: true`，出厂就是）且有维护器（`map_maintainer: overlay`）：没有联合目标可切 / 取不到稳定点集时 `bridge.enabled: true` 会被拒绝并在启动时报错，两个开关都保持关闭。
 
 ## P4.4 诊断
 
 - `[quality]` 行末尾：`bridge=<stage>[(shadow)] err=<m> unv=<m>/<s> local_bad=<s> global_bad=<s> stable=<0|1>/<有效点>/<扇区>`（没做验证时 `stable=n/a`）。
-- 调试 JSON：`bridge{stage, reason, enabled, new_write_gate, err_est_m, unverified_m, unverified_s, local_bad_s, global_bad_s, over_budget, candidate_write, frozen_points, stable_verified, stable_effective, stable_sectors, stable_coverage, stable_margin}`（没做验证时 `stable_verified` 为字符串 `n/a`）。
-- 阶段变化与每 5 s 一行 `[bridge] [shadow ]stage=... reason=... fit= base= stable= eff= cov= sectors= margin= err= unv= local_bad= global_bad= write= on_submap=`；进入准备时 `[bridge] frozen stable points: N`、`[bridge] submap temp-layer keyframe forced`；子图切换沿用 `[submap_state] OPEN->BRIDGING cause=bridge_controller(prepare)`；隔离 `[bridge] isolate reason=... -> LOST`。
+- 调试 JSON：`bridge{stage, reason, enabled, new_write_gate, err_est_m, unverified_m, unverified_s, local_bad_s, global_bad_s, over_budget, candidate_write, frozen_points, stable_verified, stable_effective, stable_sectors, stable_coverage, stable_margin}`（没做验证时 `stable_verified` 为 `null`，与 `match.q_support` 同一约定）。
+- 阶段变化与每 5 s 一行 `[bridge] [shadow ]stage=... reason=... fit= base= stable= eff= cov= sectors= nres= margin= alias=<周期数>/<候选位姿数> err= unv= local_bad= global_bad= cand= on_submap=`。`cand=` 是状态机的候选授权，**不等于放行**（新写门开关、机器人位置、位姿稳定在写图门里再判；`[quality]` 行的 `stable=` 也只是验证结论）。进入准备时 `[bridge] [shadow ]frozen stable points: N (target M, learning anchors K, source=anchors|w>=anchor)`、`[bridge] submap temp-layer keyframe forced`；子图切换沿用 `[submap_state] OPEN->BRIDGING cause=bridge_controller(prepare)`；隔离 `[bridge] isolate reason=... -> LOST`。
 
 ## P4.5 回退步骤
 
-两个开关都留在 `false`（出厂）即是回退：没有行为变化，只有旁算的诊断输出。现场打开后要退回：把 `enabled`、`new_write_gate` 改回 `false` 重启即可，没有持久化状态（冻结点集、预算、计数器都在内存里）。
+两个开关都留在 `false`（出厂）即是回退：没有行为变化，只有旁算的诊断输出（每 5 帧一次独立验证）。现场打开后要退回：把 `enabled`、`new_write_gate` 改回 `false` 重启即可，没有持久化状态（冻结点集、预算、计数器都在内存里）。
 
 ## P4.6 已知的缺口与未执行的验证
 
 - 独立运动对照首版只做短窗一致性（匹配位移与运动先验在匹配前给出的位移比，|差| ≤ max(0.3 m, 20% 预测位移) 且偏航差 ≤ 5°）。设计里“从最后一个可信锚点另积一条原始轮速与陀螺链”没有做：核心帧 `LidarFrame` 没有原始轮速 / IMU 增量。
 - 新写门按整帧授权、按“离冻结点集中心 ≤ 10 m”限定区域，没有按结构逐点限定（持久工作图设计 6.1 的区域授权是逐结构的）。
+- 准备期的临时层进入帧不要求被全局接受（它本来就不可能被接受：底图解释不了）。保护是运动一致、位姿稳、分数过桥接写入下限、关键帧不可信（结算不入账）与后面的独立验证、预算。2026-11-26 那条“桥接时无条件注册会让错位姿污染子图”的风险由这些兜，不再靠 `accepted`。
+- 独立验证：次峰差只探平移与偏航，不探旋转周期（环形柱列）；`visible` 用车体原点当传感器位置（只做诊断）；准备与可信跟踪之间可能来回（底图分数在弱线附近时每次都要重建一次联合目标，后台做）。
+- 只有平行墙、或门洞规则分布的走廊，独立验证不通过 → 全局不确定度 3 s 后隔离。这是有意的（沿墙不可辨），但意味着这类场景里桥接只能撑 3 s。
 - 乘梯条件走既有的判丢路径，不在逐帧的新写门里。
 - 机器人静止时只强制一帧临时层进入帧；桥接期间再出现的新结构要等机器人移动 / 转向建新关键帧后才进子图。
 - 稳定结构验证要求底图带法向（法向为零的点不算扇区）。没有法向的底图永远验证不通过——这是有意的（没有独立支撑就不授权），但意味着这样的图上打开桥接开关只能得到“有界桥接后隔离”。
-- 独立验证的次峰差在只有平行墙的长走廊里过不了（设计意图），走廊态仍是禁写条件。
-- 没有执行：实车数据回放（任务书 T14 的两个回放）、设备上的耗时（`verifyStableStructure` 每帧一次 KD 查询，合成帧上未见帧时延变化）、5 / 10 / 15 Hz 的端到端对照（只有状态机级别的同轨迹用例）。
+- 独立验证的开销：开关打开时每帧最多 35 趟最近邻遍历（当前位姿 + 22 个固定候选 + 至多 12 个周期候选；子样本按覆盖率自适应，400～3000 点），每 5 帧另加一次周期搜索（136 个候选位移 × 300 点）。合成帧上未见帧时延变化，设备上没量。
+- 没有执行：实车数据回放（任务书 T14 的两个回放）、设备上的耗时、5 / 10 / 15 Hz 的端到端对照（只有状态机级别的同轨迹用例）、桥接期间重锚被回滚的单独用例（沿用既有的 `ReanchorWindowHoldsLongTermWrites`，不经桥接态）。
 
 ## P4.7 任务书 T14、T15 的状态
 
@@ -458,8 +464,8 @@ map_convert --old <overlay.pcd> --out <new.pcd> [--base <map.pcd>] [--leaf 0.3]
 
 | 编号 | 状态 | 落点与说明 |
 | --- | --- | --- |
-| T14 原图 0.40、子图 0.99、稳定锚足够 / 一排货架错位 | 部分通过 | 前者：`test_slam_pipeline` 的 `BridgeEndToEndSwitchOnKeepsTrackingThroughOcclusion`（前向视场、底图 0.38：开关打开后 6 s 不判丢、保持 LOCALIZED；开关关着照旧判丢）、`NewWriteGateWritesDuringBridgingOnlyWhenIndependentlyVerified`（两个开关都开、验证通过时经新写门放行并入账）；状态机级 `TwoCountersAreIndependent`（验证通过则预算与全局不确定度一起刷新，底图一直低分也不隔离）。后者：`NewWriteGateStaysShutWithoutIndependentSupport`（验证不通过 → 不放行、不写，全局不确定度 3 s 后隔离，隔离后不重锁）；状态机级 `RackOffsetNeverWritesAndIsolatesOnBudget`、`StableAnchorsRefreshBudgetAndAuthorize`；写门 `CanWriteVerifiedFrameNeedsAllFour`；独立验证 `StableStructureVerifier.ShiftedRackRowIsNotConstrained`、`HalfMetrePoseErrorIsVisible`。“回滚无 W/V 污染”由关键帧可信标记保证（没过写图门的帧结算时不入账，P2 已有用例），桥接期间回滚没有单独用例 |
-| T15 off / observe / apply，及新写门关闭、走廊、电梯、失锁 | 部分通过 | 新写门关闭：`NewWriteGateNeedsBothSwitches`、`BridgeEndToEndSwitchOnKeepsTrackingThroughOcclusion`（桥接期间长期工作图版本不变）；走廊 / 电梯 / 失锁 / 切图 / 回滚窗口 / `shadow`：`ForbiddenConditionsAlwaysBlockWrite`（任一禁写条件 → 不授权）；只开新写门不开桥接开关：`NewWriteGateNeedsBothSwitches`。V 的三档见 P3.9 |
+| T14 原图 0.40、子图 0.99、稳定锚足够 / 一排货架错位 | 部分通过 | 前者：`test_slam_pipeline` 的 `BridgeEndToEndSwitchOnKeepsTrackingThroughOcclusion`（前向视场、不规则门洞的房间、底图 0.49：开关打开后 6 s 不判丢、保持 LOCALIZED；开关关着照旧判丢）；状态机级 `TwoCountersAreIndependent`（验证通过则预算与全局不确定度一起刷新，底图一直低分也不隔离）。后者：`NewWriteGateStaysShutWithoutIndependentSupport`（验证不通过 → 不放行、不写，全局不确定度 3 s 后隔离，隔离后不重锁）；状态机级 `RackOffsetNeverWritesAndIsolatesOnBudget`、`StableAnchorsRefreshBudgetAndAuthorize`；独立验证 `StableStructureVerifier.RackPitchOtherThanOneMetreIsNotConstrained`（1.37 / 1.5 / 2.0 / 2.7 / 3.3 m 柱距）、`RackRowAloneIsAmbiguousEvenAtTruePose`、`RackRowWithAWallIsConstrained`、`ShiftedRackRowIsNotConstrained`、`HalfMetrePoseErrorIsVisible`；写门 `CanWriteVerifiedFrameNeedsAllFour`。“回滚无 W/V 污染”由关键帧可信标记保证（没过写图门的帧结算时不入账，P2 已有用例），桥接期间回滚没有单独用例 |
+| T15 off / observe / apply，及新写门关闭、走廊、电梯、失锁 | 部分通过 | 新写门关闭：`NewWriteGateNeedsBothSwitches`（含 10 m 边界）、`BridgeEndToEndSwitchOnKeepsTrackingThroughOcclusion`（桥接期间长期工作图版本不变、没有投递写图任务）；没有来源证明：`NewWriteGateNeedsLearningAnchorsNotJustBasePoints`（两个开关都开、验证通过、但没有学习锚 → 桥接持续、不授权、不写）、`NewWriteGateProvenanceWiring`（有来源证明 + 连续 3 帧验证通过 → 授权）；走廊 / 电梯 / 假锁 / 失锁 / 回滚窗口 / `shadow`：`ForbiddenConditionsAlwaysBlockWrite`（先拿到授权再逐条打开 → 不授权、不改阶段）、流水线侧 `BridgeForbiddenConditionsAreWired`；只开新写门不开桥接开关：`NewWriteGateNeedsBothSwitches`。V 的三档见 P3.9 |
 
 ## P4.8 验证记录（2026-12-27）
 
@@ -467,10 +473,12 @@ map_convert --old <overlay.pcd> --out <new.pcd> [--base <map.pcd>] [--leaf 0.3]
 
 | 范围 | 结果 |
 | --- | --- |
-| 核心：P4 相关目标 | 全部通过。`test_slam_pipeline` 41（P3 的 33 加 8 个：2 条直接驱动 `runBridge`、1 条新写门授权、1 条配置、4 条端到端）、`test_bridge_controller` 12（新）、`test_stable_structure_verifier` 7（新）、`test_map_policy` 7（加 1）、`test_session_map` 29（加 1）；`test_overlay_map_maintainer` 84（含工作区里另一路未提交的 9 个 `OverlayReview` 用例，不属于本批）、`test_map_update_worker` 16 一并通过 |
-| 核心：全量套件 | 78 个目标（P3 的 76 个加 2 个新模块测试），68 个通过；未通过的 10 个与 P0 基线逐个相同（3 个既有失败，7 个缺 Sophus 头文件编不过）。最后一次全量在最终代码上重跑（所有二进制重新链接） |
-| ROS1 melodic | 库编译通过。16 组全部通过：`test_slam_pipeline` 41、`test_overlay_map_maintainer` 84、`test_map_evidence` 34、`test_session_map` 29、`test_working_map_io` 20、`test_map_update_worker` 16、`test_working_map_visits` 15、`test_bridge_controller` 12（新登记）、`test_change_learning` 11、`test_w_channel` 9、`test_map_model` 9、`test_stable_structure_verifier` 7（新登记）、`test_map_policy` 7、`test_fitness_base_background` 4、`test_beam_extract` 4、`test_working_map_save` 1 |
+| 核心：P4 相关目标 | 全部通过。`test_slam_pipeline` 45（P3 的 33 加 12 个：2 条直接驱动 `runBridge`、1 条新写门授权、1 条授权接线、1 条配置、1 条退出下限、1 条禁写条件接线、1 条探测年龄、4 条端到端）、`test_bridge_controller` 17（新）、`test_stable_structure_verifier` 14（新）、`test_map_policy` 7（加 1）、`test_session_map` 29（加 1） |
+| 核心：全量套件 | 78 个目标（P3 的 76 个加 2 个新模块测试），68 个通过；未通过的 10 个与 P0 基线逐个相同（3 个既有失败，7 个缺 Sophus 头文件编不过）。最后一次全量在评审修复后的代码上重跑 |
+| ROS1 melodic | 库编译通过。16 组全部通过：`test_slam_pipeline` 45、`test_overlay_map_maintainer` 85（含另一会话提交 `2cadf416` 的用例）、`test_map_evidence` 34、`test_session_map` 29、`test_working_map_io` 20、`test_map_update_worker` 16、`test_working_map_visits` 15、`test_bridge_controller` 17（新登记）、`test_stable_structure_verifier` 14（新登记）、`test_change_learning` 11、`test_w_channel` 9、`test_map_model` 9、`test_map_policy` 7、`test_fitness_base_background` 4、`test_beam_extract` 4、`test_working_map_save` 1。最后一次在评审修复后的代码上重跑 |
 | ROS2 humble | `rosiwit_slam_ros2` 编译通过；42 个用例全过。未上机 |
-| 解耦检查 | 通过：把 W 赋给 intensity 的仍只有 4 处调试导出；没有旧刻度的整数运算。状态机只依赖 std / Eigen；独立验证只依赖 PCL / Eigen；流水线只接线。相对 P0 基线，`localization_pipeline.cpp` 增加 774 行、`overlay_map_maintainer.cpp` 增加 656 行（后者是 P2 / P3 的） |
+| 解耦检查 | 通过：把 W 赋给 intensity 的仍只有 4 处调试导出；没有旧刻度的整数运算。状态机只依赖 std / Eigen；独立验证只依赖 PCL / Eigen；流水线只接线。相对 P0 基线，`localization_pipeline.cpp` 增加 844 行、`overlay_map_maintainer.cpp` 增加 650 行（后者是 P2 / P3 与另一会话的） |
 
-**接线时发现并改掉的问题。** 真缺陷 3 个：独立验证通过以前只刷新预算、不清全局不确定度，真变化区里底图一直低分，桥接撑不过 3 s；`base_credible_streak` 退出的底图下限可以低于进入准备的弱线（`credible_fitness` 配得比 `degraded_fitness` 低时），状态机被反复拉回可信跟踪；隔离以后手里还攥着按当前位姿注册的联合目标，下一帧的恢复匹配对上它、原地重锁，隔离形同虚设。接线本身的 2 处：准备阶段还用底图目标时“有效帧”永远凑不够（新结构不在目标里），改成进入准备就切联合目标；机器人静止时子图不建关键帧，新结构进不了临时层，加了“每次进入准备最多强制一帧”。测试写错 3 处：新写门的冻结点集没传权重通道（按接口约定返回空集）；把“预算键非法时新写门保持关闭”写成了照开；`size()` 是视图点数不是关键帧数。自查（全量回归期间）又抓到 2 个并改掉：底图探测的年龄把稳态钟的纳秒计数当成秒算，年龄恒为 0，停更保护在流水线里形同虚设；独立验证的内点距离没有接 `matcher.inlier_dist`。
+**接线与第一次统一测试时发现并改掉的问题。** 真缺陷 3 个：独立验证通过以前只刷新预算、不清全局不确定度，真变化区里底图一直低分，桥接撑不过 3 s；`base_credible_streak` 退出的底图下限可以低于进入准备的弱线（`credible_fitness` 配得比 `degraded_fitness` 低时），状态机被反复拉回可信跟踪；隔离以后手里还攥着按当前位姿注册的联合目标，下一帧的恢复匹配对上它、原地重锁，隔离形同虚设。接线本身的 2 处：准备阶段还用底图目标时“有效帧”永远凑不够（新结构不在目标里），改成进入准备就切联合目标；机器人静止时子图不建关键帧，新结构进不了临时层，加了“每次进入准备最多强制一帧”。测试写错 3 处：新写门的冻结点集没传权重通道（按接口约定返回空集）；把“预算键非法时新写门保持关闭”写成了照开；`size()` 是视图点数不是关键帧数。自查（全量回归期间）又抓到 2 个并改掉：底图探测的年龄把稳态钟的纳秒计数当成秒算，年龄恒为 0，停更保护在流水线里形同虚设；独立验证的内点距离没有接 `matcher.inlier_dist`。
+
+**评审修复（2026-12-27，两位评审员：Critical 2、Important 19（两组有重叠）、Minor 30 余条）。** Critical：次峰差只探 ±1 m / ±10° 六个位姿，柱距不是 1 m 的重复货架整排错位会被判“已约束”（未验证写入 + 无界错锁）——改为从本帧匹配上的稳定点里找重复周期加进候选位姿，并补 1.37～3.3 m 柱距的用例；开关关着时旁算在跟踪线程上另建目标（拿维护器锁）、每帧 7 趟最近邻、还打 `[TargetBuild]`——改为冻结点集直接取手里的目标、旁算每 5 帧验证一次。Important：学习锚为空时用没有来源证明的底图点授权新写门（任务书 5.2 禁止）——验证带来源标记，授权只认学习锚；候选授权要连续 3 个新帧验证通过；准备阶段的有效帧要连续；上一段预算漏进下一段；探测重锚落地不退出桥接时既不刷新预算又把修正量算成位移；冻结集为空时每帧重冻结、强制关键帧每帧可触发；次峰差是绝对量惩罚“变化多”——改成相对量；布尔键解析失败静默回落；没有维护器时开关“打开”但状态机不运行；旁算被变化前的旧探测值拉回“回升”；文档漏了准备阶段也不计判丢、准备 3 s 超时、退出在 1 Hz 节拍；“验证不通过 3 s 必隔离”过度承诺；“每帧一次 KD 查询”实为 7 次以上。另按评审补了 10 个用例、删掉状态机里永不触发的“切图”禁写位。

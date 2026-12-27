@@ -646,19 +646,27 @@ struct LocalizationTestAccess {
         p.curvature = 0.f;
         return p;
     }
-    // 带非对称柱子的 8 m 房间 (墙角 + 柱子: 法向落在多个扇区, 跨度够, 能被独立验证约束)。墙面法向朝内。
+    // 8 m 房间: 两侧长墙上是不规则分布的门洞 (沿墙平移对不齐门洞边, 也不构成周期), 加不对称的柱子。
+    // 远墙 x = 8 与门洞边是横向特征; 墙面法向朝内。
     static CloudType::Ptr p4Room(bool with_normals = true) {
         CloudType::Ptr c(new CloudType());
         const double S = 8.0;
         const float n = with_normals ? 1.f : 0.f;      // 没有法向的底图: 独立验证的扇区数为 0, 不会通过
+        const double gaps0[2][2] = {{2.6, 3.6}, {5.5, 6.7}};                  // y = 0 墙上的门洞
+        const double gaps8[3][2] = {{1.8, 3.0}, {4.6, 5.2}, {6.4, 7.6}};      // y = 8 墙上的门洞
+        auto in_gap = [](const double (*gaps)[2], int k, double t) {
+            for (int i = 0; i < k; ++i)
+                if (t > gaps[i][0] && t < gaps[i][1]) return true;
+            return false;
+        };
         for (double t = 0.0; t <= S + 1e-9; t += 0.1)
             for (double z = 0.2; z <= 2.0 + 1e-9; z += 0.2) {
-                c->push_back(p4Pt(static_cast<float>(t), 0.f, static_cast<float>(z), 0.f, n));
-                c->push_back(p4Pt(static_cast<float>(t), static_cast<float>(S), static_cast<float>(z), 0.f, -n));
+                if (!in_gap(gaps0, 2, t)) c->push_back(p4Pt(static_cast<float>(t), 0.f, static_cast<float>(z), 0.f, n));
+                if (!in_gap(gaps8, 3, t)) c->push_back(p4Pt(static_cast<float>(t), static_cast<float>(S), static_cast<float>(z), 0.f, -n));
                 c->push_back(p4Pt(0.f, static_cast<float>(t), static_cast<float>(z), n, 0.f));
                 c->push_back(p4Pt(static_cast<float>(S), static_cast<float>(t), static_cast<float>(z), -n, 0.f));
             }
-        const double base[5][2] = {{2.3, 2.2}, {3.1, 5.4}, {6.2, 4.1}, {7.3, 0.6}, {6.0, 7.5}};
+        const double base[5][2] = {{2.3, 2.2}, {3.1, 5.4}, {6.2, 4.1}, {5.2, 0.35}, {6.0, 7.5}};
         for (const auto& a : base)
             for (double z = 0.0; z <= 2.0 + 1e-9; z += 0.1)
                 for (double ang = 0.0; ang < 6.28; ang += 0.3)
@@ -679,18 +687,18 @@ struct LocalizationTestAccess {
         s->height = 1;
         return s;
     }
-    // 突发遮挡 (前向 180° 视场, 机器人在 (4,4) 面朝 +x; 激光器装在高处, 看得到货堆顶面):
-    // 正前方 0.8 m 处出现一堆货物 —— 2 m 厚、6.4 m 宽、1.8 m 高的箱体, 挡住了前面大半个房间;
-    // 还能看到的底图只剩两侧的墙、远墙的两小条和两根柱子。
-    // 体素化后按面积算, 底图 (房间) 只能解释约一半的扫描点: 分数 0.45 左右, 低于接受线 0.60, 高于桥接写入下限 0.35。
+    // 突发遮挡 (前向 180° 视场, 机器人在 (4,4) 面朝 +x; 激光器装在高处, 看得到货堆顶面和它上方的远墙上沿):
+    // 正前方 0.3 m 处出现一堆货物 —— 3 m 厚、6 m 宽、1.5 m 高, 挡住了前面大半个房间的下半部分;
+    // 还能看到的底图: 两侧墙带门洞的一段、远墙的上沿与两侧、两根柱子。
+    // 体素化后按面积算, 底图 (房间) 只能解释约一半扫描点: 分数 0.5 左右, 低于接受线 0.60, 高于桥接写入下限 0.35。
     static CloudType::Ptr p4OcclusionScan(bool with_normals = true) {
         const CloudType::Ptr room = p4Room(with_normals);
         CloudType::Ptr s(new CloudType());
-        const float kFront = 0.8f, kBack = 2.8f, kHalf = 3.2f, kTop = 1.8f;
+        const float kFront = 0.3f, kBack = 3.3f, kHalf = 3.0f, kTop = 1.5f;
         for (const auto& p : room->points) {
             const float bx = p.x - 4.f, by = p.y - 4.f;
             if (bx < -0.2f) continue;                                      // 视场外 (身后)
-            if (bx > kFront && std::fabs(by) < kHalf) continue;           // 被货物挡住
+            if (bx > kFront && std::fabs(by) < kHalf && p.z < kTop) continue;   // 被货物挡住 (顶面以下)
             s->push_back(p4Pt(bx, by, p.z, p.normal_x, p.normal_y, p.normal_z));
         }
         for (double y = -kHalf; y <= kHalf + 1e-6; y += 0.1)
@@ -723,17 +731,29 @@ struct LocalizationTestAccess {
         loc->m_status = ILocalization::LOCALIZED;
         const CloudType::Ptr scan = p4RoomScan();
         const PoseStamped pose;                                   // 单位位姿
+        // 流水线状态的快照: 旁算前后除了诊断成员, 什么都不能变
+        const auto w0 = loc->m_maintainer->version();
+        const size_t kf0 = loc->m_session_map.keyframes();
+        const int status0 = loc->m_status.load();
+        loc->m_fitness_base.store(0.90);                         // 旁算不能作废探测值 (开关打开时进准备才会作废)
         double t = 0.0;
         for (int i = 0; i < 10; ++i) loc->runBridge(p4Res(0.90), true, scan, pose, t += 0.1, false);
         EXPECT_EQ(loc->m_bridge.stage(), bridge::Stage::Trusted);
         for (int i = 0; i < 6; ++i) loc->runBridge(p4Res(0.65), false, scan, pose, t += 0.1, false);
         EXPECT_EQ(loc->m_bridge.stage(), bridge::Stage::Prepare) << "旁算: 0.5 s 的弱帧后进入准备";
+        loc->m_cached_target_joint = true;                       // 开关打开时这时已切到联合目标: 它的分数是自证的
+        for (int i = 0; i < 10; ++i) loc->runBridge(p4Res(0.95), true, scan, pose, t += 0.1, false);
+        EXPECT_EQ(loc->m_bridge.stage(), bridge::Stage::LocalBridging) << "旁算也走完候选验证";
         EXPECT_FALSE(loc->m_bridge_enabled);
-        EXPECT_FALSE(loc->m_on_submap) << "开关关着: 什么都不改";
-        EXPECT_FALSE(loc->m_session_map.active());
-        EXPECT_FALSE(loc->m_frozen_stable.empty()) << "旁算也冻结稳定点集、做独立验证 (诊断)";
+        EXPECT_FALSE(loc->m_on_submap) << "开关关着: 不切联合目标";
+        EXPECT_EQ(loc->m_status.load(), status0) << "不改状态";
+        EXPECT_EQ(loc->m_session_map.keyframes(), kf0) << "不碰子图";
+        EXPECT_EQ(loc->m_maintainer->version().weight, w0.weight) << "不写账本";
+        EXPECT_DOUBLE_EQ(loc->m_fitness_base.load(), 0.90) << "不作废探测值 (旁算用时间下限)";
+        // 旁算的冻结点集取手里的匹配目标 (不另建目标): 直接驱动 runBridge 时流水线还没有目标, 冻结为空, 不做验证
+        EXPECT_TRUE(loc->m_frozen_stable.empty());
         EXPECT_NE(loc->debugStatsJson().find("\"bridge\""), std::string::npos);
-        EXPECT_NE(loc->debugStatsJson().find("\"stage\": \"prepare\""), std::string::npos);
+        EXPECT_NE(loc->debugStatsJson().find("\"stage\": \"local_bridging\""), std::string::npos);
         EXPECT_NE(loc->debugStatsJson().find("\"enabled\": false"), std::string::npos);
     }
     // 新写门: 两个开关都开、冻结点集邻域内、状态机给出候选授权才为真。只开新写门不开桥接开关永远为假。
@@ -758,8 +778,11 @@ struct LocalizationTestAccess {
         EXPECT_FALSE(loc->newWriteGateOk(near)) << "桥接开关没开: 旁算的决策不能授权";
         loc->m_bridge_enabled = true;
         EXPECT_TRUE(loc->newWriteGateOk(near));
-        PoseStamped far = near;
-        far.trans = Eigen::Vector3d(20.0, 20.0, 0.0);
+        PoseStamped edge = near;
+        edge.trans = Eigen::Vector3d(14.0, 4.0, 0.0);           // 离中心 (4,4,0) 正好 10 m: <= 放行
+        EXPECT_TRUE(loc->newWriteGateOk(edge)) << "边界 10 m 含在内";
+        PoseStamped far = edge;
+        far.trans = Eigen::Vector3d(14.6, 4.0, 0.0);
         EXPECT_FALSE(loc->newWriteGateOk(far)) << "离冻结点集太远: 位姿不是由它验证的";
         loc->m_bridge_last.candidate_write = false;
         EXPECT_FALSE(loc->newWriteGateOk(near));
@@ -843,8 +866,15 @@ struct LocalizationTestAccess {
                                   "    motion_prior: constant_velocity\n    matcher: pp_icp\n    local_map: radius_submap\n"
                                   "  maintainer:\n    shadow: false\n";
         }
+        std::ostringstream errs;
+        auto* old_rdbuf = std::cerr.rdbuf(errs.rdbuf());       // 捕获启动时的报错
         auto loc2 = wmPipe(bad);
+        std::cerr.rdbuf(old_rdbuf);
         ASSERT_TRUE(loc2) << "取值不是标量也只拒绝那个键";
+        EXPECT_NE(errs.str().find("localization.bridge.enabled="), std::string::npos)
+            << "布尔键解析失败也要报错 (P4 评审 B I-1)";
+        EXPECT_NE(errs.str().find("localization.bridge.budget_tolerance_m="), std::string::npos);
+        EXPECT_NE(errs.str().find("localization.bridge.max_unverified_s="), std::string::npos);
         EXPECT_FALSE(loc2->m_bridge_enabled) << "enabled 不是布尔: 回落关";
         EXPECT_FALSE(loc2->m_new_write_gate_enabled) << "预算参数有被拒绝的键: 参数未标定, 新写门保持关闭 (设计决议 5.2)";
         EXPECT_DOUBLE_EQ(loc2->m_bridge.params().budget_tolerance_m, bridge::Params{}.budget_tolerance_m);
@@ -864,11 +894,196 @@ struct LocalizationTestAccess {
         EXPECT_FALSE(loc3->m_session_map_enabled);
         EXPECT_FALSE(loc3->m_bridge_enabled) << "子图关着: 桥接开关保持关闭";
         EXPECT_FALSE(loc3->m_new_write_gate_enabled);
+        // 逐键独立 (P4 评审 A I7): 一个坏、两个好 —— 好的保留, 坏的回落默认, 新写门因为有过被拒绝的键而保持关闭
+        const std::string one_bad = root + "/onebad.yaml";
+        {
+            std::ofstream(one_bad) << "localization:\n  bridge:\n    enabled: true\n    new_write_gate: true\n"
+                                      "    budget_tolerance_m: 0\n    max_unverified_m: 40\n    max_unverified_s: 90\n"
+                                      "  pipeline:\n    relocalizer: none\n    map_maintainer: overlay\n"
+                                      "    motion_prior: constant_velocity\n    matcher: pp_icp\n"
+                                      "    local_map: radius_submap\n  maintainer:\n    shadow: false\n";
+        }
+        auto loc4 = wmPipe(one_bad);
+        ASSERT_TRUE(loc4);
+        EXPECT_TRUE(loc4->m_bridge_enabled) << "桥接开关不受预算键影响";
+        EXPECT_FALSE(loc4->m_new_write_gate_enabled) << "有过被拒绝的预算键: 新写门保持关闭";
+        EXPECT_DOUBLE_EQ(loc4->m_bridge.params().budget_tolerance_m, bridge::Params{}.budget_tolerance_m) << "坏的回落";
+        EXPECT_DOUBLE_EQ(loc4->m_bridge.params().max_unverified_m, 40.0) << "好的保留";
+        EXPECT_DOUBLE_EQ(loc4->m_bridge.params().max_unverified_s, 90.0) << "好的保留";
+        // 没有维护器 (map_maintainer: none): 状态机取不到稳定点集, 两个开关都保持关闭并报错
+        const std::string nomt = root + "/nomt.yaml";
+        {
+            std::ofstream(nomt) << "localization:\n  bridge:\n    enabled: true\n    new_write_gate: true\n"
+                                   "  pipeline:\n    relocalizer: none\n    map_maintainer: none\n"
+                                   "    motion_prior: constant_velocity\n    matcher: pp_icp\n"
+                                   "    local_map: radius_submap\n  maintainer:\n    shadow: false\n";
+        }
+        errs.str("");
+        old_rdbuf = std::cerr.rdbuf(errs.rdbuf());
+        auto loc5 = wmPipe(nomt);
+        std::cerr.rdbuf(old_rdbuf);
+        if (loc5) {
+            EXPECT_FALSE(loc5->m_bridge_enabled) << "没有维护器: 桥接开关保持关闭";
+            EXPECT_FALSE(loc5->m_new_write_gate_enabled);
+            EXPECT_NE(errs.str().find("map_maintainer=none"), std::string::npos) << "启动时报错";
+        } else {
+            EXPECT_NE(errs.str().find("map_maintainer"), std::string::npos)
+                << "没有维护器时 init 失败也是一种拒绝 (不能带着打开的开关往下走)";
+        }
+        // bridge 段写成标量: 整段忽略并报错, 不让异常冒出启动
+        const std::string scalar = root + "/scalar.yaml";
+        {
+            std::ofstream(scalar) << "localization:\n  bridge: true\n  pipeline:\n    relocalizer: none\n"
+                                     "    map_maintainer: overlay\n    motion_prior: constant_velocity\n"
+                                     "    matcher: pp_icp\n    local_map: radius_submap\n  maintainer:\n    shadow: false\n";
+        }
+        errs.str("");
+        old_rdbuf = std::cerr.rdbuf(errs.rdbuf());
+        auto loc6 = wmPipe(scalar);
+        std::cerr.rdbuf(old_rdbuf);
+        ASSERT_TRUE(loc6);
+        EXPECT_FALSE(loc6->m_bridge_enabled);
+        EXPECT_NE(errs.str().find("localization.bridge "), std::string::npos) << "报错说明 bridge 必须是键值对";
     }
-    // 端到端 (经 onLidar, 真匹配器): 可信起步后正前方出现一堆货物, 底图分数掉到 0.38 ——
+    // base_credible_streak 退出的底图下限: 桥接开关打开时不低于进入准备的弱线 (P4 评审 B I-7 / 裁定 5)。
+    static void verifyBridgeCredibleBar() {
+        const std::string root = wmMkRoot();
+        ASSERT_FALSE(root.empty());
+        const std::string config = root + "/test.yaml";
+        wmWriteConfig(config, "");
+        auto loc = wmPipe(config);
+        ASSERT_TRUE(loc);
+        loc->m_monitor_cfg.credible_fitness = 0.60;
+        loc->m_bridge.configure(bridge::Params{});             // weak_fitness 0.70
+        loc->m_bridge_enabled = false;
+        EXPECT_DOUBLE_EQ(loc->bridgeCredibleBar(), 0.60) << "开关关着: 与以前相同";
+        loc->m_bridge_enabled = true;
+        EXPECT_DOUBLE_EQ(loc->bridgeCredibleBar(), 0.70) << "开关打开: 不低于弱线";
+        loc->m_monitor_cfg.credible_fitness = 0.85;
+        EXPECT_DOUBLE_EQ(loc->bridgeCredibleBar(), 0.85) << "本来就不低于弱线: 不动";
+    }
+    // 原有禁写条件的接线 (状态机的事实与新写门用同一份出处): 逐条置位, 逐条认出来。
+    static void verifyBridgeForbiddenWiring() {
+        const std::string root = wmMkRoot();
+        ASSERT_FALSE(root.empty());
+        const std::string config = root + "/test.yaml";
+        wmWriteConfig(config, "");
+        auto loc = wmPipe(config);
+        ASSERT_TRUE(loc);
+        ASSERT_TRUE(loc->setMapData(wmMapData(root + "/map", {5.0f, 6.0f})));
+        loc->m_status = ILocalization::LOCALIZED;
+        loc->m_maintainer_cfg.shadow = false;
+        EXPECT_FALSE(loc->bridgeForbidden(false).any()) << "全部清着";
+        loc->m_maintainer_cfg.shadow = true;
+        EXPECT_TRUE(loc->bridgeForbidden(false).shadow);
+        EXPECT_TRUE(loc->bridgeForbidden(false).any());
+        loc->m_maintainer_cfg.shadow = false;
+        loc->m_elevator_lock = true;
+        EXPECT_TRUE(loc->bridgeForbidden(false).elevator);
+        loc->m_elevator_lock = false;
+        loc->m_elevator_2d_primary = true;
+        EXPECT_TRUE(loc->bridgeForbidden(false).elevator);
+        loc->m_elevator_2d_primary = false;
+        EXPECT_TRUE(loc->bridgeForbidden(true).corridor_degenerate) << "走廊退化: 参数";
+        loc->m_reanchor_rollback.valid = true;
+        EXPECT_TRUE(loc->bridgeForbidden(false).rollback_window);
+        loc->clearReanchorRollback();
+        loc->m_status = ILocalization::LOST;
+        EXPECT_TRUE(loc->bridgeForbidden(false).lost);
+        loc->m_status = ILocalization::LOCALIZED;
+        EXPECT_FALSE(loc->bridgeForbidden(false).any());
+    }
+    // 底图探测的年龄按稳态钟的纳秒算 (裁定 12): 停更 10 s 不计也不清; 刚发布的低分照常累计。
+    // 进入准备之前发布的探测值对状态机不算数 (旁算与开关打开判定一致, P4 评审 B I-2)。
+    static void verifyBridgeProbeAge() {
+        const std::string root = wmMkRoot();
+        ASSERT_FALSE(root.empty());
+        const std::string config = root + "/test.yaml";
+        wmWriteConfig(config, "");
+        auto loc = wmPipe(config);
+        ASSERT_TRUE(loc);
+        ASSERT_TRUE(loc->setMapData(wmMapData(root + "/map", {5.0f, 6.0f})));
+        loc->m_status = ILocalization::LOCALIZED;
+        const CloudType::Ptr scan = p4RoomScan();
+        const PoseStamped pose;
+        double t = 0.0;
+        for (int i = 0; i < 10; ++i) loc->runBridge(p4Res(0.90), true, scan, pose, t += 0.1, false);
+        loc->runBridge(p4Res(0.45), false, scan, pose, t += 0.1, false);
+        for (int i = 0; i < 3; ++i) loc->runBridge(p4Res(0.95), true, scan, pose, t += 0.1, false);
+        ASSERT_EQ(loc->m_bridge.stage(), bridge::Stage::LocalBridging);
+        const double now_ns = static_cast<double>(std::chrono::steady_clock::now().time_since_epoch().count());
+        loc->m_bridge_probe_floor_ns.store(0);                 // 这里只测年龄算法本身
+        loc->m_fitness_base.store(0.40);                       // 低于 lost_fitness (测试配置里 <= 0.5)
+        loc->m_fitness_base_t.store(now_ns - 1.0e10);          // 10 s 前 (纳秒)
+        for (int i = 0; i < 10; ++i) loc->runBridge(p4Res(0.97), true, scan, pose, t += 0.1, false);
+        EXPECT_DOUBLE_EQ(loc->m_bridge_last.global_bad_s, 0.0) << "停更 10 s: 不计";
+        loc->m_fitness_base_t.store(now_ns);                    // 刚发布
+        for (int i = 0; i < 10; ++i) loc->runBridge(p4Res(0.97), true, scan, pose, t += 0.1, false);
+        EXPECT_NEAR(loc->m_bridge_last.global_bad_s, 1.0, 1e-6) << "新鲜且低: 累计 1 s";
+        // 时间下限: 进入准备之前发布的高分不算 “回升”
+        loc->m_bridge.onReanchored();
+        loc->m_fitness_base.store(0.95);
+        loc->runBridge(p4Res(0.45), false, scan, pose, t += 0.1, false);   // 进入准备 (记下时间下限)
+        ASSERT_EQ(loc->m_bridge.stage(), bridge::Stage::Prepare);
+        loc->m_fitness_base_t.store(static_cast<double>(loc->m_bridge_probe_floor_ns.load()) - 1.0);
+        for (int i = 0; i < 8; ++i) loc->runBridge(p4Res(0.40), true, scan, pose, t += 0.1, false);   // 不是有效帧、也不算回升
+        EXPECT_EQ(loc->m_bridge.stage(), bridge::Stage::Prepare) << "变化前的旧高分不拉回可信跟踪";
+    }
+    // 新写门授权的接线: 点集有来源证明 + 连续 3 帧验证通过 → candidate_write → newWriteGateOk; 同样的验证、没有
+    // 来源证明 → 不授权 (任务书 5.2: 缺乏来源证明时禁止据此开新写门)。
+    static void verifyNewWriteGateProvenanceWiring() {
+        const std::string root = wmMkRoot();
+        ASSERT_FALSE(root.empty());
+        const std::string config = root + "/test.yaml";
+        wmWriteConfig(config, "");
+        auto loc = wmPipe(config);
+        ASSERT_TRUE(loc);
+        ASSERT_TRUE(loc->setMapData(wmMapData(root + "/map", {5.0f, 6.0f})));
+        loc->m_status = ILocalization::LOCALIZED;
+        loc->m_maintainer_cfg.shadow = false;
+        loc->m_bridge_enabled = true;
+        loc->m_new_write_gate_enabled = true;
+        double t = 0.0;
+        const auto frame = [&](double fit) {
+            bridge::Facts f;
+            f.stamp = t += 0.1;
+            f.localized = true;
+            f.accepted = true;
+            f.motion_consistent = true;
+            f.fitness_joint = fit;
+            return f;
+        };
+        for (int i = 0; i < 10; ++i) loc->m_bridge.onFrame(frame(0.90));
+        for (int i = 0; i < 6; ++i) loc->m_bridge.onFrame(frame(0.65));
+        for (int i = 0; i < 3; ++i) loc->m_bridge.onFrame(frame(0.95));
+        ASSERT_EQ(loc->m_bridge.stage(), bridge::Stage::LocalBridging);
+        const CloudType::Ptr room = p4Room();
+        const std::vector<float> w(room->size(), 1.0f);
+        loc->m_frozen_stable = stable_verify::freezeStablePoints(room, &w, nullptr, 0.5f,
+                                                                 Eigen::Vector3d(4.0, 4.0, 0.0), 30.0);
+        loc->m_frozen_stable.from_learning_anchors = true;     // 有来源证明
+        PoseStamped pose;
+        pose.trans = Eigen::Vector3d(4.0, 4.0, 0.0);
+        const CloudType::Ptr scan = p4RoomScan();
+        for (int i = 0; i < 2; ++i) {
+            loc->runBridge(p4Res(0.97), true, scan, pose, t += 0.1, false);
+            EXPECT_FALSE(loc->m_bridge_last.candidate_write) << "连续帧数还不够 (i=" << i << ")";
+        }
+        loc->runBridge(p4Res(0.97), true, scan, pose, t += 0.1, false);
+        EXPECT_TRUE(loc->m_bridge_stable.constrained) << "房间 (墙角 + 柱子) 验证通过";
+        EXPECT_TRUE(loc->m_bridge_last.candidate_write);
+        EXPECT_TRUE(loc->newWriteGateOk(pose)) << "两个开关都开、有来源证明、在 10 m 内: 授权";
+        loc->m_frozen_stable.from_learning_anchors = false;    // 同样的验证、没有来源证明
+        for (int i = 0; i < 5; ++i) loc->runBridge(p4Res(0.97), true, scan, pose, t += 0.1, false);
+        EXPECT_TRUE(loc->m_bridge_stable.constrained) << "验证本身照常通过 (预算照常刷新)";
+        EXPECT_FALSE(loc->m_bridge_last.candidate_write);
+        EXPECT_FALSE(loc->newWriteGateOk(pose));
+    }
+    // 端到端 (经 onLidar, 真匹配器): 可信起步后正前方出现一堆货物 (1.5 m 高), 底图分数掉到 0.49 ——
     //   开关关: 与以前一样, 判丢耐心耗尽后 LOST; 旁算不会进入局部桥接。
     //   开关开: 不在原判丢前判丢, 进入局部桥接, 状态保持 LOCALIZED; 新写门关着时桥接期间长期工作图不变 (没有写入)。
-    //   开关开 + 新写门开 + 独立验证通过: 局部桥接期间经新写门放行 (原写门在桥接态本来就关着), 任务入账。
+    //   开关开 + 新写门开 + 独立验证通过、但冻结点集是退回的底图点 (合成图上没有学习锚): 验证照常刷新预算、桥接持续,
+    //     新写门不放行 (任务书 5.2: 缺乏来源证明时禁止据此开新写门)、不写; 授权本身的接线见 verifyNewWriteGateProvenanceWiring。
     //   开关开 + 新写门开 + 独立验证不通过 (底图没有法向, 扇区数为 0): 不放行、不写; 没有独立支撑 → 3 s 后隔离 (判丢)。
     static void verifyBridgeEndToEnd(bool enabled, bool expect_bridging, bool new_write_gate = false,
                                      bool with_normals = true) {
@@ -916,21 +1131,29 @@ struct LocalizationTestAccess {
         for (; i < 25; ++i) feed(good_scan, i);                   // 2.5 s 可信跟踪, 子图开出
         ASSERT_EQ(loc.m_status.load(), ILocalization::LOCALIZED);
         const auto w_before = loc.m_maintainer->version();
-        const size_t done_before = loc.m_map_update->stats().done;   // 写图线程完成的任务数 (全部类型)
+        const size_t kf0 = loc.m_session_map.keyframes();             // 静止时子图只有一个关键帧
         bool ever_lost = false;
         bool reached_bridging = false;
-        bool verified_write = false;                              // 有没有哪一帧是经新写门放行的
+        bool verified_write = false;                              // 有没有哪一帧是只经新写门放行的
+        int max_streak_in_prepare = 0;                            // 准备阶段 “底图证据不足” 不计硬不健康 (裁定 6)
         const int n_occ = expect_bridging ? 60 : 120;              // 开: 6 s; 关: 12 s (走廊态判丢耐心会延长)
         for (; i < 25 + n_occ; ++i) {
             feed(occ_scan, i);
             ever_lost = ever_lost || loc.m_status.load() == ILocalization::LOST;
             reached_bridging = reached_bridging || loc.m_bridge.stage() == bridge::Stage::LocalBridging;
             verified_write = verified_write || loc.m_bridge_last_write;
+            if (loc.m_bridge.stage() == bridge::Stage::Prepare)
+                max_streak_in_prepare = std::max(max_streak_in_prepare, loc.m_unhealthy_streak);
         }
-        for (int k = 0; k < 300 && loc.m_map_update->stats().queued > 0; ++k)   // 等写图任务排空
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        // 等写图任务排空: 队列空且 “完成任务数” 连续两次采样不变 (已出队正在跑的那个也算)
+        size_t done_last = loc.m_map_update->stats().done;
+        for (int k = 0; k < 300; ++k) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            const auto st = loc.m_map_update->stats();
+            if (st.queued == 0 && st.done == done_last) break;
+            done_last = st.done;
+        }
         const auto w_after = loc.m_maintainer->version();
-        const size_t done_after = loc.m_map_update->stats().done;
         if (!expect_bridging) {
             EXPECT_FALSE(reached_bridging) << "开关关着 (旁算): 不会进入局部桥接 —— 新货物进不了子图";
             EXPECT_TRUE(ever_lost) << "开关关着: 与以前一样, 判丢耐心耗尽后 LOST";
@@ -938,12 +1161,15 @@ struct LocalizationTestAccess {
         } else {
             EXPECT_TRUE(reached_bridging) << "进入局部桥接";
             if (new_write_gate && with_normals) {
-                // 两个开关都开、独立验证通过: 桥接期间经新写门放行 (原写门在桥接态本来就关着), 任务入账。
+                // 两个开关都开、独立验证通过, 但冻结点集没有来源证明 (合成图上没有学习锚): 桥接持续, 新写门不放行。
                 EXPECT_FALSE(ever_lost) << "有独立支撑: 不判丢";
                 EXPECT_TRUE(loc.m_on_submap);
                 EXPECT_EQ(loc.m_status.load(), ILocalization::LOCALIZED);
-                EXPECT_TRUE(verified_write) << "有哪一帧是经新写门放行的";
-                EXPECT_GT(done_after, done_before) << "放行的帧投递了写图任务, 写图线程处理了";
+                EXPECT_FALSE(verified_write) << "没有来源证明: 不放行 (任务书 5.2)";
+                EXPECT_EQ(w_after.weight, w_before.weight);
+                EXPECT_EQ(w_after.geo, w_before.geo);
+                EXPECT_EQ(loc.m_session_map.keyframes(), kf0 + 1) << "每次进入准备最多强制一帧临时层进入帧 (裁定 4)";
+                EXPECT_EQ(max_streak_in_prepare, 0) << "准备阶段 “底图证据不足” 不计硬不健康 (裁定 6)";
             } else if (!new_write_gate) {
                 EXPECT_FALSE(ever_lost) << "开关打开: 不在原判丢前判丢";
                 EXPECT_TRUE(loc.m_on_submap);
@@ -952,6 +1178,8 @@ struct LocalizationTestAccess {
                 // 关键帧采集时 trusted = false, 日后结算也不入长期工作图
                 EXPECT_EQ(w_after.weight, w_before.weight);
                 EXPECT_EQ(w_after.geo, w_before.geo);
+                EXPECT_EQ(loc.m_session_map.keyframes(), kf0 + 1) << "每次进入准备最多强制一帧临时层进入帧 (裁定 4)";
+                EXPECT_EQ(max_streak_in_prepare, 0) << "准备阶段 “底图证据不足” 不计硬不健康 (裁定 6)";
             } else {
                 // 独立验证不通过 (底图没有法向): 新写门不放行; 没有独立支撑时只允许有界桥接, 全局不确定度 3 s 后隔离。
                 EXPECT_FALSE(verified_write) << "独立验证不通过: 新写门不放行";
@@ -2097,8 +2325,20 @@ TEST(LocalizationPipeline, BridgeEndToEndSwitchOnKeepsTrackingThroughOcclusion) 
 TEST(LocalizationPipeline, BridgeEndToEndSwitchOffBehavesAsBefore) {
     LocalizationTestAccess::verifyBridgeEndToEnd(false, false);
 }
-TEST(LocalizationPipeline, NewWriteGateWritesDuringBridgingOnlyWhenIndependentlyVerified) {
+TEST(LocalizationPipeline, NewWriteGateNeedsLearningAnchorsNotJustBasePoints) {
     LocalizationTestAccess::verifyBridgeEndToEnd(true, true, true, true);
+}
+TEST(LocalizationPipeline, NewWriteGateProvenanceWiring) {
+    LocalizationTestAccess::verifyNewWriteGateProvenanceWiring();
+}
+TEST(LocalizationPipeline, BridgeCredibleBarFollowsWeakLine) {
+    LocalizationTestAccess::verifyBridgeCredibleBar();
+}
+TEST(LocalizationPipeline, BridgeForbiddenConditionsAreWired) {
+    LocalizationTestAccess::verifyBridgeForbiddenWiring();
+}
+TEST(LocalizationPipeline, BridgeProbeAgeAndFloorAreHonoured) {
+    LocalizationTestAccess::verifyBridgeProbeAge();
 }
 TEST(LocalizationPipeline, NewWriteGateStaysShutWithoutIndependentSupport) {
     LocalizationTestAccess::verifyBridgeEndToEnd(true, true, true, false);

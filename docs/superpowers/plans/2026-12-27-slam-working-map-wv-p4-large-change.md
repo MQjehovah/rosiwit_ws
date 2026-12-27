@@ -265,7 +265,7 @@ bridge::Decision m_bridge_shadow;                                           // �
 2. **底图探测停更（后台忙）** → 既不算全局不确定度，也不清已有的累计；不把旧结果当成新证据。→ Task 2 `StaleBaseProbeIsUnknown`。
 3. **雷达帧率不是 10 Hz** → 进入准备、隔离的时刻按传感器时间，5 / 10 / 15 Hz 同轨迹同决策。→ Task 2 `SameTrajectoryAtFiveTenFifteenHzGivesSameStages`。
 4. **只打开新写门、不打开桥接开关**（或反过来） → 行为与以前完全相同，不会出现“半套”逻辑；参数没标定时门保持关。→ Task 3 `NewWriteGateStaysClosedByDefaultAndCannotBypass`、`BridgeConfigIsReadPerKey`。
-5. **桥接期间重锚被回滚** → 回滚窗口内新写门一律不放行，窗口内没有写入，回滚后 W / V 与进入前相同。→ Task 3（回滚窗口那一条）+ 既有 `ReanchorWindowHoldsLongTermWrites`。
+5. **桥接期间重锚被回滚** → 回滚窗口内新写门一律不放行，窗口内没有写入，回滚后 W / V 与进入前相同。→ 沿用既有 `ReanchorWindowHoldsLongTermWrites`（不经桥接态）；桥接期间回滚不补单独用例（记 Ruling，见台账）。
 
 
 ---
@@ -288,5 +288,19 @@ bridge::Decision m_bridge_shadow;                                           // �
 | 10 | 独立验证的 `inlier_dist` 取 `matcher.inlier_dist`（≤0 时 0.3），其余参数用模块默认 | 与“算配上”的口径一致（模块头文件的约定） |
 | 11 | 子图（`session_map.enabled`）关着时桥接开关拒绝打开并报错，新写门一并关 | 没有联合目标可切，进入准备后只能有界等待然后隔离；与“参数未标定时保持关闭”同一口径 |
 | 12 | 底图探测的年龄按稳态钟纳秒计数算（与周期结算处相同） | 自查发现按秒算时年龄恒为 0，停更保护失效 |
+
+**评审修复（2026-12-27，两位评审员）。** 与上面不一致之处以下为准：
+
+| # | 裁定 | 为什么 |
+| --- | --- | --- |
+| 13 | 独立验证的候选位姿 = 固定平移 / 偏航 **+ 从本帧匹配上的稳定点里找出的重复周期**（0.6～4.0 m、8 个方向，平移后仍有 ≥ 60% 落在稳定点上；每 5 帧找一次、结果缓存）；法向合矢量 ≤ 0.95；次峰差加相对量（≥ 0.03 且 ≥ 0.3 × 覆盖）；子样本按索引哈希均匀抽、按覆盖率自适应放大 | 评审 A C1：固定 ±1 m 探不到柱距不是 1 m 的货架，整排错位被判“已约束”→ 未验证写入 + 无界错锁；I6：绝对次峰差惩罚“变化多”；按步长抽在“稳定点排前面”的扫描里有偏 |
+| 14 | 新写门的候选授权只认有来源证明的点集（学习锚，`FrozenStable::from_learning_anchors`），且要连续 3 个新帧验证通过；退回的底图点只刷新预算 | 评审 B I-5：任务书 5.2 “缺乏来源证明时禁止据此开新写门”；A Minor：设计说“独立验证连续通过” |
+| 15 | 开关关着时不做重活：冻结点集直接取手里的匹配目标（开关打开时也一样，不再 `buildAnchoredTarget`），旁算每 5 帧验证一次；只冻一次，空就是空 | 评审 A C2：旁算在跟踪线程上拿维护器锁、每帧 7 趟最近邻、打 `[TargetBuild]`，违反“关着时行为完全相同”；I5：冻结集为空时每帧重冻结、强制关键帧每帧可触发 |
+| 16 | 准备阶段的有效帧要连续（无效帧清零）；进入新阶段清上一段的 `pending_*`；传感器时间小幅倒退不算新帧、倒退超过 1 s 按时钟跳变重新起算 | 评审 A I1、I2、Minor |
+| 17 | 探测重锚落地不管退不退出桥接都算独立全局支持（`onReanchored` + 跳过一帧运动对照） | 评审 A I3：不退出时既不刷新预算，又把修正量算成位移 |
+| 18 | 进入准备之前发布的底图探测值对状态机不算数（时间下限；旁算不能作废探测值，用同一机制） | 评审 B I-2：旁算被变化前的旧分数拉回“回升”，与开关打开后的判定不一致 |
+| 19 | 布尔键解析失败报错并回落 `false`；没有维护器时两个开关保持关闭并报错；`bridge` 段不是映射时整段按默认并报错 | 评审 B I-1、I-6，A Minor |
+| 20 | 禁写条件的唯一出处 `bridgeForbidden()`，状态机的事实与新写门用同一份；状态机删掉永不触发的“切图”位（换图直接复位）；原判丢路径先一步 LOST、状态机还在准备 / 局部桥接时也作废旧目标 | 评审 A I4、I7、Minor |
+| 21 | 端到端的正向场景改为“不规则门洞的房间 + 1.5 m 高的货物”：只有平行墙的场景验证不通过是设计意图（沿墙不可辨） | 评审 A C1 的连带：加严候选位姿后，原场景（两面长平行墙 + 两根细柱）沿墙平移仍保留 70% 以上的稳定点 |
 
 测试与计划的对应：`NewWriteGateStaysClosedByDefaultAndCannotBypass` 拆成 `NewWriteGateNeedsBothSwitches`（授权本身）与两条端到端（`NewWriteGateWritesDuringBridgingOnlyWhenIndependentlyVerified`、`NewWriteGateStaysShutWithoutIndependentSupport`）；`BridgeSwitchFollowsDecisions` 直接驱动 `runBridge`，端到端另由 `BridgeEndToEndSwitchOnKeepsTrackingThroughOcclusion` / `BridgeEndToEndSwitchOffBehavesAsBefore` 覆盖；“回滚窗口内不放行”沿用既有 `ReanchorWindowHoldsLongTermWrites`，没有桥接期间的单独用例（记 Ruling 不补）。

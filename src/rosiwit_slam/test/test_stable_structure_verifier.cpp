@@ -15,6 +15,8 @@ using namespace rosiwit_slam::stable_verify;
 
 namespace {
 
+constexpr double kPi = 3.14159265358979323846;
+
 PointType mkPt(double x, double y, double z, double nx = 0.0, double ny = 0.0, double nz = 0.0) {
     PointType p{};
     p.x = static_cast<float>(x);
@@ -115,8 +117,145 @@ TEST(StableStructureVerifier, ShiftedRackRowIsNotConstrained) {
     const Result r = verifyStableStructure(freeze(rack), *scan, T);
     ASSERT_TRUE(r.valid);
     EXPECT_GT(r.coverage, 0.9) << "错位后仍能对上柱子";
+    EXPECT_GE(r.alias_count, 1) << "柱距被识别成重复周期";
     EXPECT_LT(r.margin, 0.10) << "偏移一个柱距同样对得上: 没有次峰差";
     EXPECT_FALSE(r.constrained);
+}
+
+// P4 评审 A C1：柱距不是 1 m 的货架（1.37 / 1.5 / 2.0 / 2.7 / 3.3 m）整排错位一个柱距, 同样不能判“已约束”。
+// 固定的几个偏移位姿探不到这些周期, 周期要从本帧匹配上的稳定点里找。
+TEST(StableStructureVerifier, RackPitchOtherThanOneMetreIsNotConstrained) {
+    for (const double pitch : {1.37, 1.5, 2.0, 2.7, 3.3}) {
+        CloudType::Ptr rack(new CloudType());
+        CloudType::Ptr scan(new CloudType());
+        for (int k = 0; k < 12; ++k) {
+            addPillar(*rack, 8.0, pitch * k);
+            addPillar(*scan, 8.0, pitch * k);
+        }
+        rack->width = static_cast<uint32_t>(rack->size());
+        rack->height = 1;
+        Eigen::Matrix4d T = Eigen::Matrix4d::Identity();
+        T(1, 3) = pitch;                    // 位姿错开一个柱距
+        const Result r = verifyStableStructure(freeze(rack), *scan, T);
+        ASSERT_TRUE(r.valid) << pitch;
+        EXPECT_GT(r.coverage, 0.9) << "pitch=" << pitch;
+        EXPECT_GE(r.alias_count, 1) << "pitch=" << pitch << ": 周期被找到";
+        EXPECT_LT(r.margin, 0.10) << "pitch=" << pitch;
+        EXPECT_FALSE(r.constrained) << "pitch=" << pitch;
+    }
+}
+
+// 只有货架、没有别的结构：即使在真实位姿也是多解（整排错位一个柱距一样对得上）→ 不约束。错半个柱距则对不上。
+// （上一个用例不是因为“货架永远不约束”才通过的：真实位姿与错位一个柱距的覆盖都高、次峰差都为零，是重复周期
+// 被找到才判的多解；加上一面墙就不再多解，见 RackRowWithAWallIsConstrained。）
+TEST(StableStructureVerifier, RackRowAloneIsAmbiguousEvenAtTruePose) {
+    CloudType::Ptr rack(new CloudType());
+    for (int k = 0; k < 12; ++k) addPillar(*rack, 8.0, 1.5 * k);
+    rack->width = static_cast<uint32_t>(rack->size());
+    rack->height = 1;
+    const CloudType::Ptr scan = scanFrom(*rack, 2);
+    const Result r = verifyStableStructure(freeze(rack), *scan, Eigen::Matrix4d::Identity());
+    ASSERT_TRUE(r.valid);
+    EXPECT_GT(r.coverage, 0.9);
+    EXPECT_GE(r.alias_count, 1);
+    EXPECT_LT(r.margin, 0.10);
+    EXPECT_FALSE(r.constrained);
+    Eigen::Matrix4d T = Eigen::Matrix4d::Identity();
+    T(1, 3) = 0.75;                        // 半个柱距: 对不上
+    const Result half = verifyStableStructure(freeze(rack), *scan, T);
+    EXPECT_LT(half.coverage, 0.5) << "错半个柱距对不上";
+}
+
+// 同一排货架加一面不平行于它的墙：错位一个柱距会丢了墙 → 有次峰差，能约束。
+TEST(StableStructureVerifier, RackRowWithAWallIsConstrained) {
+    CloudType::Ptr rack(new CloudType());
+    for (int k = 0; k < 12; ++k) addPillar(*rack, 8.0, 1.5 * k);
+    addWallY(*rack, 16.0, -2.0, 14.0);     // y = 16 的墙 (法向 −y), 沿 x: 与货架行垂直, 错位一个柱距就对不上
+    rack->width = static_cast<uint32_t>(rack->size());
+    rack->height = 1;
+    const CloudType::Ptr scan = scanFrom(*rack, 2);
+    const Result r = verifyStableStructure(freeze(rack), *scan, Eigen::Matrix4d::Identity());
+    ASSERT_TRUE(r.valid);
+    EXPECT_GE(r.margin, 0.10) << "错位一个柱距: 墙对不上";
+    EXPECT_TRUE(r.constrained);
+    Eigen::Matrix4d T = Eigen::Matrix4d::Identity();
+    T(1, 3) = 1.5;
+    const Result shifted = verifyStableStructure(freeze(rack), *scan, T);
+    EXPECT_LT(shifted.coverage, 0.7) << "错位一个柱距: 墙的点对不上";
+    EXPECT_FALSE(shifted.constrained);
+}
+
+// P4 评审 A I6：次峰差是相对量 —— 新货物占了扫描的九成以上 (总分 0.08)、剩余稳定结构唯一且够多时仍能约束。
+TEST(StableStructureVerifier, VeryLowCoverageStillConstrainsWhenUnique) {
+    const CloudType::Ptr room = mkCornerRoom();
+    CloudType::Ptr scan(new CloudType());
+    *scan += *scanFrom(*room, 2);          // 稳定结构 (约 100 点)
+    int goods = 0;
+    for (double x = 0.2; x <= 3.0; x += 0.3)    // 新货物: 约 1200 点, 离任何稳定点都超过 0.3 m
+        for (double y = -6.0; y <= 1.0; y += 0.3)
+            for (double z = 0.2; z <= 1.8; z += 0.4) {
+                scan->push_back(mkPt(x, y, z));
+                ++goods;
+            }
+    scan->width = static_cast<uint32_t>(scan->size());
+    scan->height = 1;
+    const Result r = verifyStableStructure(freeze(room), *scan, Eigen::Matrix4d::Identity());
+    ASSERT_TRUE(r.valid);
+    EXPECT_GT(r.coverage, 0.03);
+    EXPECT_LT(r.coverage, 0.16) << "总分很低";
+    EXPECT_GE(r.effective, 30);
+    EXPECT_GE(r.margin, 0.03) << "剩余结构唯一: 候选位姿都对不上";
+    EXPECT_GE(r.margin, 0.3 * r.coverage) << "相对量: 最好的候选位姿至少丢掉三成稳定证据";
+    EXPECT_TRUE(r.constrained) << "覆盖很低但稳定结构唯一、够多";
+}
+
+// P4 评审 A Minor：两面墙夹角只有 23° —— 落在两个扇区里, 但法向几乎一致, 只算一个方向。
+TEST(StableStructureVerifier, NearlyParallelWallsAreOneDirection) {
+    CloudType::Ptr walls(new CloudType());
+    addWallX(*walls, 5.0, -6.0, 6.0);      // 法向 (−1, 0)
+    const double a = 23.0 * kPi / 180.0;
+    for (double t = -6.0; t <= 6.0 + 1e-9; t += 0.1)
+        for (double z = 0.5; z <= 1.5; z += 0.5)
+            walls->push_back(mkPt(1.0 + t * std::sin(a), -2.0 + t * std::cos(a), z,
+                                  -std::cos(a), std::sin(a), 0.0));   // 方向从 +y 转 23°, 法向从 −x 转 23°
+    walls->width = static_cast<uint32_t>(walls->size());
+    walls->height = 1;
+    const CloudType::Ptr scan = scanFrom(*walls, 2);
+    const Result r = verifyStableStructure(freeze(walls), *scan, Eigen::Matrix4d::Identity());
+    ASSERT_TRUE(r.valid);
+    EXPECT_GE(r.sectors, 2) << "扇区判据 alone 会放过它";
+    EXPECT_GT(r.normal_resultant, 0.95);
+    EXPECT_FALSE(r.constrained);
+}
+
+// 底图没有法向：扇区数为 0、合矢量按 1, 永远不约束 (没有来源证明就不授权)。
+TEST(StableStructureVerifier, ZeroNormalsNeverConstrain) {
+    const CloudType::Ptr room = mkCornerRoom();
+    CloudType::Ptr bare(new CloudType());
+    for (const auto& p : room->points) bare->push_back(mkPt(p.x, p.y, p.z));
+    bare->width = static_cast<uint32_t>(bare->size());
+    bare->height = 1;
+    const CloudType::Ptr scan = scanFrom(*bare, 2);
+    const Result r = verifyStableStructure(freeze(bare), *scan, Eigen::Matrix4d::Identity());
+    ASSERT_TRUE(r.valid);
+    EXPECT_EQ(r.sectors, 0);
+    EXPECT_DOUBLE_EQ(r.normal_resultant, 1.0);
+    EXPECT_GE(r.effective, 30);
+    EXPECT_FALSE(r.constrained);
+}
+
+// 参数校验：距离 / 范围 / 残差 / 抽样数为正, 比例在 (0, 1]; 非法时结果 invalid (不是悄悄按默认跑)。
+TEST(StableStructureVerifier, InvalidParamsGiveInvalidResult) {
+    const CloudType::Ptr room = mkCornerRoom();
+    const CloudType::Ptr scan = scanFrom(*room, 2);
+    EXPECT_TRUE(Params{}.valid());
+    Params p;
+    p.inlier_dist = 0.0;
+    EXPECT_FALSE(p.valid());
+    EXPECT_FALSE(verifyStableStructure(freeze(room), *scan, Eigen::Matrix4d::Identity(), p).valid);
+    Params q;
+    q.min_margin_rel = 1.5;
+    EXPECT_FALSE(q.valid());
 }
 
 // T14 第一例的几何：底图整体覆盖只有 0.4（扫描里 60% 是新货物），剩余是分散的墙角和柱子 → 仍能约束。
@@ -175,11 +314,13 @@ TEST(StableStructureVerifier, FreezePrefersLearningAnchors) {
     for (size_t i = 0; i < 2u * per; ++i) anchor[i] = 1u;      // 前两根柱子是学习锚
     const FrozenStable a = freezeStablePoints(target, &w, &anchor, 0.5f, Eigen::Vector3d::Zero(), 30.0);
     EXPECT_EQ(a.size(), 2u * per);
+    EXPECT_TRUE(a.from_learning_anchors) << "学习锚: 有来源证明";
     std::vector<uint8_t> no_anchor(target->size(), 0u);
     std::vector<float> w2(target->size(), 0.5f);
     for (size_t i = per; i < 2u * per; ++i) w2[i] = 0.1f;      // 第二根柱子 W 低
     const FrozenStable b = freezeStablePoints(target, &w2, &no_anchor, 0.5f, Eigen::Vector3d::Zero(), 30.0);
     EXPECT_EQ(b.size(), 2u * per) << "没有学习锚: 取 W >= 阈值的点 (第一、三根柱子), 范围外的不要";
+    EXPECT_FALSE(b.from_learning_anchors) << "退回的底图点: 没有来源证明";
     EXPECT_TRUE(freezeStablePoints(target, nullptr, nullptr, 0.5f, Eigen::Vector3d::Zero(), 30.0).empty());
 }
 

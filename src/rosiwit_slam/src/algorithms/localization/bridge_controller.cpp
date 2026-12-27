@@ -8,6 +8,7 @@ namespace bridge {
 
 namespace {
 constexpr double kPi = 3.14159265358979323846;
+constexpr double kClockJumpS = 1.0;   // 传感器时间倒退超过它 = 时钟跳变 (重启 / 换源), 按新基准重新起算
 }
 
 const char* stageName(Stage s) {
@@ -29,7 +30,7 @@ void BridgeController::reset() {
     localized_ = false;
     forbidden_ = Forbidden{};
     weak_time_ = recover_time_ = prepare_time_ = 0.0;
-    weak_frames_ = valid_frames_ = 0;
+    weak_frames_ = valid_frames_ = verified_streak_ = 0;
     pending_step_m_ = pending_dt_ = 0.0;
 }
 
@@ -46,27 +47,46 @@ void BridgeController::enter(Stage s, const char* reason) {
         d_.over_budget = false;
         d_.local_bad_s = 0.0;
         d_.global_bad_s = 0.0;
+        verified_streak_ = 0;
+        d_.verified_streak = 0;
     }
-    if (s == Stage::Prepare) prepare_time_ = 0.0;
+    if (s == Stage::Prepare) {
+        prepare_time_ = 0.0;
+        valid_frames_ = 0;
+        d_.valid_frames = 0;
+        recover_time_ = 0.0;
+    }
+    // 上一段最后那一帧的位移 / 时长不能带进新阶段 (预算是安全量, 不带脏值)。
+    pending_step_m_ = pending_dt_ = 0.0;
 }
 
 void BridgeController::onReanchored() {
     recover_time_ = 0.0;
     prepare_time_ = 0.0;
-    valid_frames_ = 0;
+    valid_frames_ = verified_streak_ = 0;
     weak_time_ = 0.0;
     weak_frames_ = 0;
+    pending_step_m_ = pending_dt_ = 0.0;
     d_ = Decision{};
     enter(Stage::Trusted, "reanchored");
 }
 
 Stage BridgeController::beginFrame(const Facts& f) {
-    // 帧间时长：同一时间戳只算一次（结算补交、重复帧）。
+    // 帧间时长：同一时间戳只算一次（结算补交、重复帧）；小幅倒退不算新帧、也不改基准；倒退超过 1 s 是时钟跳变，
+    // 按新基准重新起算 (不累计时长)。
     double dt = 0.0;
-    if (has_stamp_ && f.stamp > last_stamp_) dt = f.stamp - last_stamp_;
-    fresh_ = !has_stamp_ || f.stamp != last_stamp_;
-    has_stamp_ = true;
-    last_stamp_ = f.stamp;
+    const bool backwards = has_stamp_ && f.stamp < last_stamp_;
+    if (backwards && last_stamp_ - f.stamp > kClockJumpS) {
+        last_stamp_ = f.stamp;
+        fresh_ = true;
+    } else if (backwards) {
+        fresh_ = false;
+    } else {
+        if (has_stamp_ && f.stamp > last_stamp_) dt = f.stamp - last_stamp_;
+        fresh_ = !has_stamp_ || f.stamp != last_stamp_;
+        has_stamp_ = true;
+        last_stamp_ = f.stamp;
+    }
     localized_ = f.localized;
     forbidden_ = f.forbidden;
 
@@ -81,16 +101,16 @@ Stage BridgeController::beginFrame(const Facts& f) {
     nd.over_budget = d_.over_budget;
     nd.weak_frames = weak_frames_;
     nd.valid_frames = valid_frames_;
+    nd.verified_streak = verified_streak_;
     d_ = nd;
 
     const bool weak = f.localized && f.fitness_joint >= 0.0 && f.fitness_joint < p_.weak_fitness;
-    const bool valid_frame = f.localized && f.accepted && f.motion_consistent && f.fitness_joint >= p_.local_min_fitness;
-    const char* lost_reason = f.forbidden.map_switch ? "map_switch" : "lost";
+    const bool valid_frame = f.localized && f.motion_consistent && f.fitness_joint >= p_.local_min_fitness;
 
     switch (stage_) {
         case Stage::Trusted: {
             if (!f.localized) {
-                if (f.forbidden.lost || f.forbidden.map_switch) {
+                if (f.forbidden.lost) {
                     weak_time_ = 0.0;
                     weak_frames_ = 0;
                 }
@@ -105,22 +125,21 @@ Stage BridgeController::beginFrame(const Facts& f) {
             }
             d_.weak_frames = weak_frames_;
             if ((weak && weak_time_ >= p_.weak_s) || (f.fitness_joint >= 0.0 && f.fitness_joint < p_.sharp_drop_fitness)) {
-                recover_time_ = 0.0;
-                valid_frames_ = 0;
                 enter(Stage::Prepare, weak_time_ >= p_.weak_s ? "weak_streak" : "sharp_drop");
             }
             break;
         }
         case Stage::Prepare: {
             if (!f.localized) {
-                if (f.forbidden.lost || f.forbidden.map_switch) enter(Stage::Isolated, lost_reason);
+                if (f.forbidden.lost) enter(Stage::Isolated, "lost");
                 break;
             }
             if (fresh_) {
                 addTime(prepare_time_, dt);
-                // 准备阶段的有效帧：运动一致且当前目标（切过来的联合目标）能解释扫描。不要求被全局接受：
-                // 联合目标的分数是自证的，能不能信任由后面的独立验证与预算决定。
-                if (f.motion_consistent && f.fitness_joint >= p_.local_min_fitness) ++valid_frames_;
+                // 准备阶段的有效帧要连续：运动一致且当前目标（切过来的联合目标）能解释扫描。不要求被全局接受：
+                // 联合目标的分数是自证的，能不能信任由后面的独立验证与预算决定。无效帧清零（跳变打断验证）。
+                if (valid_frame) ++valid_frames_;
+                else valid_frames_ = 0;
                 // 分数回升看的是底图：联合目标的分数是自证的，换到联合目标之后只有新鲜的底图探测能证明回升。
                 const bool base_recovered = f.fitness_base >= 0.0 && f.fitness_base_age_s <= p_.probe_stale_s
                                                 ? f.fitness_base >= p_.weak_fitness
@@ -145,7 +164,7 @@ Stage BridgeController::beginFrame(const Facts& f) {
         }
         case Stage::LocalBridging: {
             if (!f.localized) {
-                enter(Stage::Isolated, lost_reason);
+                enter(Stage::Isolated, "lost");
                 break;
             }
             if (fresh_) {
@@ -182,8 +201,12 @@ Stage BridgeController::beginFrame(const Facts& f) {
     return stage_;
 }
 
-const Decision& BridgeController::finishFrame(bool stable_checked, bool stable_verified) {
+const Decision& BridgeController::finishFrame(bool stable_checked, bool stable_verified, bool stable_proven) {
     if (stage_ == Stage::LocalBridging) {
+        // 连续验证通过的帧数：只数新帧；验证不通过、没验证或重复时间戳都清零。
+        if (fresh_ && stable_checked && stable_verified) ++verified_streak_;
+        else verified_streak_ = 0;
+        d_.verified_streak = verified_streak_;
         if (stable_checked && stable_verified) {
             // 独立验证通过 = 这一帧的全局位置有独立支撑: 刷新预算, 也清全局不确定度 (底图低分是环境变化造成的,
             // 不是位置错了; 桥接设计第 4 节 “支持远长于固定秒数的变化区”)。
@@ -200,7 +223,12 @@ const Decision& BridgeController::finishFrame(bool stable_checked, bool stable_v
                          d_.unverified_s > p_.max_unverified_s;
         if (d_.over_budget) enter(Stage::Isolated, "over_budget");
         else if (d_.global_bad_s >= p_.global_lost_s) enter(Stage::Isolated, "global_uncertain");
-        else d_.candidate_write = fresh_ && stable_checked && stable_verified && localized_ && !forbidden_.any();
+        else {
+            // 新写门的候选授权：点集有来源证明 (学习锚)、连续 verified_frames 帧验证通过、无禁写条件、定位态。
+            // 实际放行还要过新写门开关、机器人位置与写图门里的位姿稳定 (流水线)。
+            d_.candidate_write = fresh_ && stable_proven && verified_streak_ >= p_.verified_frames &&
+                                 localized_ && !forbidden_.any();
+        }
     }
     // 禁写条件、非定位态：任何阶段都不授权新写门。
     if (forbidden_.any() || !localized_) d_.candidate_write = false;
@@ -212,7 +240,7 @@ const Decision& BridgeController::finishFrame(bool stable_checked, bool stable_v
 
 const Decision& BridgeController::onFrame(const Facts& f) {
     beginFrame(f);
-    return finishFrame(f.stable_checked, f.stable_verified);
+    return finishFrame(f.stable_checked, f.stable_verified, f.stable_proven);
 }
 
 }  // namespace bridge
