@@ -646,6 +646,9 @@ localization:
     # 账本每提交一次目标就重建一次, 提交密集区后台线程因此连续满载、和求解器抢 CPU —— 这是那些
     # 区域窗口 p90 到 280ms 的主因。false = 关闭, 每次全量重算 (原行为)。
     target_cov_reuse: true
+    # 同一帧内，位移小于最近与次近距离差的一半时复用索引，距离仍逐次重算。
+    # 遮挡掩码启用时自动走原搜索。关闭可单独对照，不影响目标协方差复用。
+    correspondence_reuse: true
     inlier_dist: 0.3               # 算"配上"的距离(m), 比上面更严。
     # 出厂默认 0.3: 与 persistency_sigma_hit(0.25)*1.2 = 0.30 对齐 —— w 账本的"命中"
     # 窗口与匹配内点窗口同宽; accept/lost/credible 阈值也是按 0.3 标定的。

@@ -123,6 +123,12 @@ void FastGICP<PointSource, PointTarget, SearchMethodSource, SearchMethodTarget>:
     calculate_target_covariances(target_, *search_target_, target_covs_);
   }
 
+  // Valid for a single alignment only. Masked searches retain the full
+  // progressive kNN path, even when the mask changes between alignments.
+  regions_.clear();
+  if (reuse_correspondences_ && target_mask_.empty() && target_->size() >= 2)
+    regions_.resize(input_->size());
+
   LsqRegistration<PointSource, PointTarget>::computeTransformation(output, guess);
 }
 
@@ -145,23 +151,57 @@ void FastGICP<PointSource, PointTarget, SearchMethodSource, SearchMethodTarget>:
     PointTarget pt;
     pt.getVector4fMap() = trans_f * input_->at(i).getVector4fMap();
 
-    int k = 1;
-    correspondences_[i] = -1;
-    sq_distances_[i] = std::numeric_limits<float>::infinity();
     const double limit = corr_dist_threshold_ * corr_dist_threshold_;
-    while (true) {
-      const int found = search_target_->nearestKSearch(pt, k, k_indices, k_sq_dists);
-      for (int j = 0; j < found && k_sq_dists[j] < limit; ++j) {
-        if (!target_mask_.empty() && target_mask_[k_indices[j]]) continue;
-        correspondences_[i] = k_indices[j];
-        sq_distances_[i] = k_sq_dists[j];
-        break;
+    bool resolved = false;
+    if (!regions_.empty()) {
+      auto& region = regions_[i];
+      const float dx = pt.x - region.x, dy = pt.y - region.y, dz = pt.z - region.z;
+      if (dx*dx + dy*dy + dz*dz < region.radius_sq) {
+        const auto& q = target_->at(region.index);
+        const float x = pt.x - q.x, y = pt.y - q.y, z = pt.z - q.z;
+        const float sq = x*x + y*y + z*z;
+        // Let the original backend decide on the correspondence threshold.
+        if (std::abs(sq - limit) > 1e-5 * (1.0 + limit)) {
+          correspondences_[i] = sq < limit ? region.index : -1;
+          sq_distances_[i] = sq < limit ? sq : std::numeric_limits<float>::infinity();
+          resolved = true;
+        }
       }
-      if (correspondences_[i] >= 0 || found < k || k_sq_dists[found-1] >= limit ||
-          k >= static_cast<int>(target_->size())) break;
-      k = std::min(k * 4, static_cast<int>(target_->size()));
-      k_indices.resize(k);
-      k_sq_dists.resize(k);
+      if (!resolved) {
+        region.radius_sq = 0;
+        const int found = search_target_->nearestKSearch(pt, 2, k_indices, k_sq_dists);
+        if (found == 2) {
+          // Triangle inequality: moving less than half the gap cannot change
+          // the nearest index. Keep the original query center across reuses.
+          const float d1 = std::sqrt(k_sq_dists[0]), d2 = std::sqrt(k_sq_dists[1]);
+          const float radius = 0.5f * (d2 - d1) - 1e-5f * (1.0f + d2);
+          if (radius > 0) {
+            region = {pt.x, pt.y, pt.z, radius * radius, k_indices[0]};
+            correspondences_[i] = k_sq_dists[0] < limit ? k_indices[0] : -1;
+            sq_distances_[i] = k_sq_dists[0] < limit ? k_sq_dists[0] : std::numeric_limits<float>::infinity();
+            resolved = true;
+          }
+        }
+      }
+    }
+    if (!resolved) {
+      int k = 1;
+      correspondences_[i] = -1;
+      sq_distances_[i] = std::numeric_limits<float>::infinity();
+      while (true) {
+        const int found = search_target_->nearestKSearch(pt, k, k_indices, k_sq_dists);
+        for (int j = 0; j < found && k_sq_dists[j] < limit; ++j) {
+          if (!target_mask_.empty() && target_mask_[k_indices[j]]) continue;
+          correspondences_[i] = k_indices[j];
+          sq_distances_[i] = k_sq_dists[j];
+          break;
+        }
+        if (correspondences_[i] >= 0 || found < k || k_sq_dists[found-1] >= limit ||
+            k >= static_cast<int>(target_->size())) break;
+        k = std::min(k * 4, static_cast<int>(target_->size()));
+        k_indices.resize(k);
+        k_sq_dists.resize(k);
+      }
     }
 
     if (correspondences_[i] < 0) {

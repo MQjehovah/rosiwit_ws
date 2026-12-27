@@ -142,6 +142,8 @@ public:
     target_mask_.swap(mask);
   }
   void setNumThreads(int n);
+  // Only enable with an exact, sorted XYZ Euclidean search.
+  void setCorrespondenceReuse(bool enabled) { reuse_correspondences_ = enabled; }
   void setCorrespondenceRandomness(int k);
   void setRegularizationMethod(RegularizationMethod method);
 
@@ -196,6 +198,14 @@ protected:
 
   std::vector<int> correspondences_;
   std::vector<float> sq_distances_;
+
+  struct NeighborRegion {
+    float x, y, z;
+    float radius_sq;
+    int index;
+  };
+  bool reuse_correspondences_ = false;
+  std::vector<NeighborRegion> regions_;
 };
 }  // namespace fast_gicp
 

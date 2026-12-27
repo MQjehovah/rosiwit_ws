@@ -156,6 +156,7 @@ struct ScanMatcherConfig {
     // 和近邻变了的点。结果与全量计算一致 (只有裁剪窗口边缘一圈例外, 见 fast_gicp 的 detail::TargetCovCache)。
     // 账本每提交一次目标就重建一次, 全量重算 9 万点 (0.8s CPU) 是提交密集区跟踪线程被拖慢的主因。
     bool   target_cov_reuse = true;
+    bool   correspondence_reuse = true;    // 单次 FastGICP 配准内按最近/次近距离差复用近邻
     int    num_threads = 4;                // fast_gicp 的 OpenMP 线程数 (含调用它的跟踪线程); <=0 取默认
     // 质量评估
     double inlier_dist = 0.3;               // 内点最近邻阈值(m)

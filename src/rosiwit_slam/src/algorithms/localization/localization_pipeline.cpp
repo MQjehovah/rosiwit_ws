@@ -232,6 +232,7 @@ bool LocalizationPipeline::init(const std::string& config_path) {
         m_matcher_cfg.time_limit_ms            = getv<double>(mc, "time_limit_ms", m_matcher_cfg.time_limit_ms);
         m_matcher_cfg.num_threads             = getv<int>(mc, "num_threads", m_matcher_cfg.num_threads);
         m_matcher_cfg.target_cov_reuse = getv<bool>(mc, "target_cov_reuse", m_matcher_cfg.target_cov_reuse);
+        m_matcher_cfg.correspondence_reuse = getv<bool>(mc, "correspondence_reuse", m_matcher_cfg.correspondence_reuse);
         m_matcher_cfg.inlier_dist             = getv<double>(mc, "inlier_dist", m_matcher_cfg.inlier_dist);
         m_matcher_cfg.use_corr_decay          = getv<bool>(mc, "use_corr_decay", m_matcher_cfg.use_corr_decay);
         m_matcher_cfg.corr_dist_init          = getv<double>(mc, "corr_dist_init", m_matcher_cfg.corr_dist_init);
