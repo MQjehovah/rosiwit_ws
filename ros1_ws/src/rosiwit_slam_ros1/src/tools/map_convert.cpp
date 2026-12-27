@@ -21,6 +21,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <exception>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
@@ -92,6 +98,38 @@ std::unordered_map<std::int64_t, float> loadBaseReflectance(const std::string& b
     return index;
 }
 
+// 输出必须与输入和只读底图分离，包括经由符号链接、硬链接访问的同一文件。
+bool safeDestination(const std::string& path, const std::string& input, const std::string& base) {
+    struct stat dst{};
+    if (::lstat(path.c_str(), &dst) != 0) return errno == ENOENT;
+    if (!S_ISREG(dst.st_mode)) return false;
+    for (const auto* src : {&input, &base}) {
+        if (src->empty()) continue;
+        struct stat st{};
+        if (::stat(src->c_str(), &st) == 0 && st.st_dev == dst.st_dev && st.st_ino == dst.st_ino)
+            return false;
+    }
+    return true;
+}
+
+bool publishConverted(const std::string& path, const CloudType& points,
+                      const std::vector<VoxelMeta>& meta, std::string& err) {
+    std::string tmp = path + ".tmp.XXXXXX";
+    const int fd = ::mkstemp(&tmp[0]);
+    if (fd < 0) { err = std::strerror(errno); return false; }
+    ::close(fd);
+    try {
+        if (rosiwit_slam::saveWorkingMap(tmp, points, meta, &err)) {
+            if (::rename(tmp.c_str(), path.c_str()) == 0) return true;
+            err = std::strerror(errno);
+        }
+    } catch (const std::exception& ex) {
+        err = ex.what();
+    }
+    ::unlink(tmp.c_str());
+    return false;
+}
+
 int usage() {
     std::cerr << "usage: map_convert --old <overlay.pcd> --out <new.pcd> "
                  "[--base <map.pcd>] [--leaf 0.3]\n"
@@ -121,7 +159,9 @@ int main(int argc, char** argv) {
         } else if (a == "--leaf") {
             std::string v;
             if (!next(v)) return usage();
-            leaf = std::atof(v.c_str());
+            char* end = nullptr;
+            leaf = std::strtod(v.c_str(), &end);
+            if (*end || !std::isfinite(leaf) || leaf <= 0) return usage();
         } else {
             return usage();
         }
@@ -190,8 +230,12 @@ int main(int argc, char** argv) {
               << " max=" << (alive ? max_ticks : 0) << "\n";
 
     // ---- 写：只写 U2 ----
+    if (!safeDestination(out_path, in_path, base_path)) {
+        std::cerr << "[map_convert] unsafe output path: " << out_path << "\n";
+        return kExitIo;
+    }
     std::string err;
-    if (!rosiwit_slam::saveWorkingMap(out_path, points, meta, &err)) {
+    if (!publishConverted(out_path, points, meta, err)) {
         std::cerr << "[map_convert] cannot write " << out_path << ": " << err << "\n";
         return kExitIo;
     }
