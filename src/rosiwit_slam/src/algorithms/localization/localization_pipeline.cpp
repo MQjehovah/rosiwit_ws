@@ -1274,6 +1274,7 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
             return false;
         }
         m_maintainer->configure(m_maintainer_cfg);
+        m_local_map->setWorkingVoxel(m_maintainer_cfg.voxel);
         if (!m_trace_voxels.empty()) m_maintainer->setTraceVoxels(m_trace_voxels);
     }
     // 大变化区 (2026-12-27, P4): 桥接状态机靠维护器取稳定点集 (学习锚、W 通道), 没有维护器时它根本不运行,
@@ -1929,7 +1930,7 @@ void LocalizationPipeline::replayConfirmedCommits() {
         for (size_t i = 0; i < m_model->size(); ++i) {
             const VoxelMeta& m = m_model->meta[i];
             if ((m.flags & VoxelMeta::kNovel) == 0 || !mapPointMatchable(m, commit_min_w, m_isolate_volatile)) continue;
-            m_local_map->addWorldPoint(pts[i].x, pts[i].y, pts[i].z, m.w);
+            m_local_map->upsertWorldPoint(pts[i], m.w, m_maintainer->voxelSize());
             ++n;
         }
     }
@@ -2005,10 +2006,12 @@ void LocalizationPipeline::applyEligibilityChanges() {
     std::lock_guard<std::mutex> lk(m_local_map_mu);
     for (const EligibilityChange& c : changes) {
         if (c.map_generation != gen) continue;      // 旧图的通知: 不跨图发布
-        if (c.matchable)
-            m_local_map->addWorldPoint(static_cast<float>(c.point.x()), static_cast<float>(c.point.y()),
-                                       static_cast<float>(c.point.z()), c.w);
-        else
+        if (c.matchable) {
+            PointType p{};
+            p.getVector3fMap() = c.point.cast<float>();
+            p.getNormalVector3fMap() = c.normal;
+            m_local_map->upsertWorldPoint(p, c.w, vox);
+        } else
             m_local_map->removeWorldPoint(static_cast<float>(c.point.x()), static_cast<float>(c.point.y()),
                                           static_cast<float>(c.point.z()), vox);
     }
@@ -2282,6 +2285,7 @@ void LocalizationPipeline::applyStoreBatches() {
     for (auto& b : batches) {
         if (b.erase && !b.erase->empty()) m_store->erase(b.erase);
         if (b.insert && !b.insert->empty()) m_store->insert(b.insert);
+        if (m_matcher && m_matcher->usesStore()) m_cached_target_rev = b.target_rev;
     }
 }
 
@@ -2340,10 +2344,15 @@ void LocalizationPipeline::onMapUpdateJob(MapUpdateWorker::Job& job) {
     StoreBatch batch;
     m_maintainer->popOverlayDelta(batch.insert);
     m_maintainer->popOverlayErase(batch.erase);
-    if (batch.insert || batch.erase) {
+    batch.target_rev = m_maintainer->targetRevision();
+    {
         std::lock_guard<std::mutex> lk(m_store_delta_mu);
         if (job.gen != m_map_gen.load()) return;
-        m_store_batches.push_back(std::move(batch));
+        // 仅元数据改变时也要推进消费水位，不能让空批次盖住待处理的增删。
+        if (!batch.insert && !batch.erase && !m_store_batches.empty())
+            m_store_batches.back().target_rev = batch.target_rev;
+        else
+            m_store_batches.push_back(std::move(batch));
     }
 }
 // ★后台建目标: 裁剪工作图 (provider 只读; 账本有锁) + 建新匹配器实例。
@@ -3052,6 +3061,7 @@ bool LocalizationPipeline::setMap(const std::string& map_name) {
         local_lock.unlock();
         m_maintainer->setBaseMap(map_name, m_model);   // 维护器与管道共享同一个模型
         m_maintainer->setObservationScope(m_map_gen.load(), m_obs_session);   // 观测身份的前两项
+        if (m_matcher && m_matcher->usesStore()) m_cached_target_rev = m_maintainer->targetRevision();
         GicpMatcher::clearTargetCovarianceCache();     // 换图: 目标协方差缓存按点位置索引, 位置相同不代表几何相同
         // 升格 / 降格的点由 applyEligibilityChanges 在帧边界转交 provider (2026-12-27; 以前是持有模型锁时
         // 调用的 commit hook, 只有升格)。
@@ -3203,6 +3213,7 @@ bool LocalizationPipeline::setMapData(const MapData& data) {
         m_maintainer->setBaseEmbeddedWeights(using_working_map);
         m_maintainer->setBaseMap(m_map_path, m_model);
         m_maintainer->setObservationScope(m_map_gen.load(), m_obs_session);   // 观测身份的前两项
+        if (m_matcher && m_matcher->usesStore()) m_cached_target_rev = m_maintainer->targetRevision();
         GicpMatcher::clearTargetCovarianceCache();     // 换图: 同上
         // ★w-map: 已确认的点 (达到匹配资格) 进 provider 的分块缓存 —— 由 applyEligibilityChanges 在帧边界
         // 转交 (2026-12-27)。未确认的提交点不进 (2026-12-02; 原来提交即进 -> 下一帧对上自己刚写的点)。
@@ -3212,7 +3223,7 @@ bool LocalizationPipeline::setMapData(const MapData& data) {
         // (provider 的无关键帧兜底: 全局图按 10m 分块成虚拟关键帧)。
         // 2026-12-02: 但虚拟分块 = 工作图的 0.3m 体素产物, 走廊沿轴细节被磨平。
         //   use_map_keyframes=true 时改用 xzmap 的**真实关键帧**组局部地图;
-        //   运行期升格的点通过 addWorldPoint 进最近的关键帧 (commit sink)。
+        //   运行期变化按工作图体素覆盖所有关键帧中的旧代表点。
         if (m_local_map && !lkfs.empty() && m_local_map_cfg.use_map_keyframes) {
             {
                 std::lock_guard<std::mutex> lk(m_local_map_mu);
@@ -5651,9 +5662,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         const PoseStamped& target_center =
             (m_local_map_cfg.anchor_hold && m_have_submap_anchor) ? m_submap_anchor : guess;
         // 帧边界: 先把维护器发布的资格变化落到 provider (升格进、降格出), 再读目标版本判失效。
+        const uint64_t maint_rev = m_maintainer ? m_maintainer->targetRevision() : 0;
         applyStoreBatches();
         applyEligibilityChanges();
-        const uint64_t maint_rev = m_maintainer ? m_maintainer->targetRevision() : 0;
 
         // 1) 帧边界切换 (OPEN / BRIDGING 共用): 只接受与当前模式一致的目标。
         //    模式已变 (进/出桥接) -> 丢弃 spare, 继续用旧目标, 本帧按新模式重新请求;
@@ -5742,7 +5753,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 m_cached_target_w = std::move(target_w);
                 m_cached_target_qual = std::move(target_qual);
                 m_cached_target_pose = target_center;
-                m_cached_target_rev = m_maintainer ? m_maintainer->targetRevision() : 0;
+                m_cached_target_rev = maint_rev;  // 构建期间的资格变化必须留给下一帧刷新
                 m_has_cached_target = true;
                 m_cached_target_joint =
                     base_only ? false : (m_on_submap && m_status.load() == LOCALIZED);
@@ -7860,6 +7871,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         runBridge(res, accepted, scan_map, out_pose, f.end_time, corridor_weak_hold);
     }
     bool write_pending = false;
+    // 帧尾的 Store 交接不能把本次匹配使用的旧目标标成最新。
+    const uint64_t matched_rev = m_cached_target_rev;
 
     m_frame_perf->mark(4);     // post 子阶段: 写图点云二次去畸变 之后
     if (m_maintainer) {
@@ -7876,6 +7889,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         // 1) mode_ok: 状态与目标合法性 (T4: 不能拿含子图的自证目标判胜)
         const bool mode_ok =
             m_status.load() == LOCALIZED && !m_on_submap && !m_cached_target_joint &&
+            matched_rev == m_maintainer->targetRevision() &&
             !bridgeForbidden(corridor_weak_hold).any() && corridor_write_ok;
         // 2) quality_ok: 本帧被接受 (accepted 内含 Mahalanobis 新息检验 + 新息上限),
         //    非 coast (上一帧也有证据), 位姿没被大修正 (corr/rmse: 写入的扫描与地图
@@ -8248,6 +8262,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     // Only the final health decision may authorize this capture. A failed seed,
     // lost frame or uncertain correction must not be replayed by settlement.
     if (write_pending && m_status.load() == LOCALIZED && !reanchor_applied_this_frame &&
+        (frame_obs.area || (m_maintainer && matched_rev == m_maintainer->targetRevision())) &&
         !inconsistent && !seed_failed && !bridgeForbidden(corridor_weak_hold).any()) {
         frame_obs.trusted = true;
         m_bridge_last_write = static_cast<bool>(frame_obs.area);

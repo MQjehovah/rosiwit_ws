@@ -638,6 +638,35 @@ TEST(SessionMap, ViewCapLimitsToMaxPoints) {
 }
 
 // 关键帧带着采集时的观测身份 (2026-12-27, 任务书 4.2): 结算时原样带回, 同一扫描只记一次;
+TEST(SessionMap, CorrectionInvalidatesWritePermissionAndRollbackRestoresIt) {
+  SessionMap sm;
+  sm.configure(cfgKfEveryUpdate(25.,.15,0));
+  sm.reset(makePose(0.),1.);
+  obs_ledger::ObservationRef obs;
+  obs.trusted = true;
+  obs.id.scan_seq = 9;
+  auto area = std::make_shared<VerifiedArea>();
+  area->add(1.,0.,0.);
+  obs.area = area;
+  sm.update(*makeCloud({{1.,0.,0.}}),makePose(0.),obs,std::make_shared<BeamRays>());
+  auto saved = sm.snapshot();
+  Eigen::Matrix4d C = Eigen::Matrix4d::Identity();
+  C(0,3) = .4;
+  sm.applyCorrection(C);
+  auto moved = sm.popAllKfs(false);
+  ASSERT_EQ(moved.size(),1u);
+  EXPECT_FALSE(moved.front().obs.trusted);
+  EXPECT_FALSE(moved.front().trusted);
+  EXPECT_FALSE(moved.front().rays);
+  EXPECT_FALSE(moved.front().obs.area);
+  sm.restore(saved);
+  auto original = sm.popAllKfs(false);
+  ASSERT_EQ(original.size(),1u);
+  EXPECT_TRUE(original.front().obs.trusted);
+  EXPECT_TRUE(original.front().rays);
+  EXPECT_EQ(original.front().obs.area,area);
+}
+
 // 采集时没过写图门的帧是不可信的, 结算不能替它补发授权。
 TEST(SessionMap, KeyframeCarriesObservationIdentity) {
   SessionMap sm;

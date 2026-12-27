@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <vector>
+#include <unordered_map>
 #include <pcl/kdtree/kdtree_flann.h>
 #include "slam_core/i_local_map_provider.h"
 
@@ -24,10 +25,10 @@ public:
     CloudType::Ptr getLocalMap(const PoseStamped& pose) override;
     /// 带权重版本: w 与返回点云同 index (来自 MapModel::meta)
     CloudType::Ptr getLocalMap(const PoseStamped& pose, std::vector<float>& w) override;
-    /// w-map: **已确认**的新结构进分块缓存 (维护器的资格通知, 流水线在帧边界转交; 2026-12-27 之前是
-    /// 持有模型锁时调用的 commit sink)。维护器只在资格翻转时发一次通知, 这里不做去重 (跟踪线程上不做线性扫描)。
+    void setWorkingVoxel(double voxel) override { m_leaf = voxel > 0 ? voxel : .3; m_use_ledger = true; }
+    void upsertWorldPoint(const PointType& p, float w, double voxel) override;
     void addWorldPoint(float x, float y, float z, float w) override;
-    /// 资格下降 (W 跌破门限、被隔离、判死): 这个位置的点从缓存里退出 (w 置 0, 查询时跳过)。
+    // A removal shadows every historical keyframe containing that bin.
     void removeWorldPoint(float x, float y, float z, double voxel) override;
 
 private:
@@ -41,6 +42,14 @@ private:
         // Q7 unit normals for independent verification. Unknown normals stay zero.
         std::vector<std::array<int8_t, 3>> normals;
     };
+    struct Edit {
+        float x = 0, y = 0, z = 0, w = 0;
+        std::array<int8_t,3> normal{};
+    };
+    std::unordered_map<int64_t, Edit> m_edits;
+    bool m_use_ledger = false;
+    double m_leaf = .3;
+    int64_t bin(float x, float y, float z) const;
     void buildFromMapFallback();
     void buildPoseTree();
 

@@ -1,10 +1,8 @@
 // test/test_working_map_save.cpp
 // 工作图落盘 (2026-11-26 根因: 每小时整点丢失) 的端到端测试。
 //
-// 落盘被拆成两个线程: 落盘线程 (降采样 / 压缩 / 合并 / 写盘) 与跟踪线程 (在帧预算内分片
-// 查账本写 w + overlay 快照), 两个线程按阶段交接 cloud 指针。本测试走真实管线:
-//   1) 定期落盘到期 -> 请求 -> 落盘线程降采样 -> 交接 -> 跟踪线程分片标注 -> 回交 -> 写盘;
-//   2) 写出的工作图内容正确: 底图体素 (0.3m, 每体素一点) + intensity = w;
+// 后台线程在同一版本冻结代表点和元数据，再压缩并原子发布。
+// 检查连续写盘、W 与几何下标对齐，以及两处新增结构实际进入文件。
 //   3) 管线析构时落盘线程被正常收掉 (不崩不挂);
 //   4) **连续**多次落盘 (2026-11-27 06:47 实机崩溃): 落盘线程第一次落盘后把 unique_lock 解开了却
 //      没重新锁, 第二次请求一唤醒就在 lk.unlock() 上抛 system_error -> std::terminate -> 节点 abort。
@@ -122,7 +120,7 @@ size_t countVoxels(const CloudType::Ptr& cloud, float voxel)
 
 }  // namespace
 
-TEST(WorkingMapSaveTest, PeriodicSaveRewritesWorkingMapViaSlicedAnnotation)
+TEST(WorkingMapSaveTest, PeriodicSaveRewritesWorkingMapFromFrozenLedger)
 {
     const std::string dir = makeTempDir();
     const std::string pcd = dir + "/wm_map.pcd";
@@ -169,17 +167,17 @@ TEST(WorkingMapSaveTest, PeriodicSaveRewritesWorkingMapViaSlicedAnnotation)
     }
 
     int localized_frames = 0;
-    // 新结构: A 从第 10 帧起、B 从第 150 帧起出现在**隔帧**里 —— view 计票单位下连续帧不重复计票,
-    // 隔一帧出现一次才算被"再次看到", 3 票 (persist_hits) 后提交 -> revision 变 -> 定期落盘到期。
+    // 元数据变化也会触发保存。必须观察到两个柱子，不能收到三个文件就提前退出。
     const CloudType::Ptr pillarA = makePillar(6.5, 6.5);
     const CloudType::Ptr pillarB = makePillar(1.5, 6.5);
     int saves = 0;
     size_t last_pts = 0;
+    bool saved_a = false, saved_b = false;
     double max_frame_ms = 0.0;
     {
         LocalizationPipeline lp;
         ASSERT_TRUE(lp.init(cfg));
-        lp.setMap(pcd);                              // 首次载入: 同步生成工作图
+        ASSERT_TRUE(lp.setMap(pcd));
         {
             std::ifstream probe(work, std::ios::binary);
             ASSERT_TRUE(probe.good()) << "首次载入应生成工作图 " << work;
@@ -187,14 +185,12 @@ TEST(WorkingMapSaveTest, PeriodicSaveRewritesWorkingMapViaSlicedAnnotation)
         ASSERT_EQ(std::remove(work.c_str()), 0);
 
         lp.setInitPose(mkPose(3.0, 3.0, 0.0));
-        for (int i = 0; i < 700 && saves < 3; ++i) {
+        for (int i = 0; i < 90 && (saves < 3 || !saved_a || !saved_b); ++i) {
             const PoseStamped truth = mkPose(3.0 + 0.01 * i, 3.0, i * 0.1 + 0.1);
             LidarFrame f;
             f.cloud = scanFromMap(map, truth);
-            if (i % 2 == 0) {
-                if (i >= 10) *f.cloud += *scanFromMap(pillarA, truth);
-                if (i >= 150) *f.cloud += *scanFromMap(pillarB, truth);
-            }
+            if (i >= 10) *f.cloud += *scanFromMap(pillarA, truth);
+            if (i >= 20) *f.cloud += *scanFromMap(pillarB, truth);
             f.start_time = i * 0.1;
             f.end_time = i * 0.1 + 0.1;
             const auto t0 = std::chrono::steady_clock::now();
@@ -211,10 +207,15 @@ TEST(WorkingMapSaveTest, PeriodicSaveRewritesWorkingMapViaSlicedAnnotation)
                 ASSERT_TRUE(got.load(work)) << "第 " << saves + 1 << " 次落盘: 工作图读不回";
                 ASSERT_TRUE(got.aligned()) << "第 " << saves + 1 << " 次落盘: points/meta 下标错位";
                 int bad = 0;
+                saved_a = saved_b = false;
                 for (size_t k = 0; k < got.size(); ++k) {
                     const PointType& p = got.points->points[k];
                     if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
                         !(got.meta[k].w >= 1.0f / 255.0f)) ++bad;   // 至少一格 (W 的刻度是 0~1)
+                    if ((got.meta[k].flags & VoxelMeta::kNovel) && p.z > .5f && std::abs(p.y-6.5f) < .2f) {
+                        if (std::abs(p.x-6.5f) < .2f) saved_a = true;
+                        if (std::abs(p.x-1.5f) < .2f) saved_b = true;
+                    }
                 }
                 EXPECT_EQ(bad, 0) << "第 " << saves + 1 << " 次落盘: 工作图里有非有限点或 w<=0 的点";
                 // 内容 = 底图体素 (+ 若有 overlay 则更多)
@@ -234,6 +235,7 @@ TEST(WorkingMapSaveTest, PeriodicSaveRewritesWorkingMapViaSlicedAnnotation)
     EXPECT_GE(localized_frames, 1) << "合成序列没有进入 LOCALIZED, 落盘条件不成立";
     // ★第二次落盘就是实机崩溃的那一步 (旧实现下本进程在上面就 abort 了, 走不到这条断言)
     EXPECT_GE(saves, 3) << "连续落盘只完成了 " << saves << " 次 (需要 3 次: 第 2 次走的是崩溃的那条路径)";
+    EXPECT_TRUE(saved_a && saved_b) << "最后一份快照缺少已提交的柱子";
     EXPECT_GT(last_pts, n_vox) << "提交的新结构没有进工作图";
     std::cout << "[wm_save] localized_frames=" << localized_frames << " max_frame_ms=" << max_frame_ms << std::endl;
 

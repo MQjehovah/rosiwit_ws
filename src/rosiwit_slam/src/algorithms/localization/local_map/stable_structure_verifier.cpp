@@ -2,6 +2,7 @@
 #include "algorithms/localization/local_map/stable_structure_verifier.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -38,8 +39,7 @@ std::vector<Pose2D> baseOffsets() {
     return offsets;
 }
 
-// 均匀抽样：按下标做乘法哈希后取，与点云里点的排列顺序无关（按步长抽在“稳定点排前面、货物排后面”的扫描里会有偏：
-// 子样本里稳定点太少，次峰差只剩噪声）。确定性：同一个 n、max_points 给出同一组下标。
+// 对同一帧的所有候选位姿使用同一组确定性下标。
 std::vector<int> selectIndices(int n, int max_points) {
     std::vector<int> sel;
     if (n <= 0) return sel;
@@ -48,10 +48,16 @@ std::vector<int> selectIndices(int n, int max_points) {
         for (int i = 0; i < n; ++i) sel[static_cast<size_t>(i)] = i;
         return sel;
     }
-    sel.reserve(static_cast<size_t>(max_points) + max_points / 8 + 1);
-    for (int i = 0; i < n; ++i) {
-        const unsigned h = (static_cast<unsigned>(i) * 2654435761u) & 0xffffffffu;
-        if (static_cast<int>(h % static_cast<unsigned>(n)) < max_points) sel.push_back(i);
+    // 分层抽样保证每段恰好取一个点。下标哈希再对点数取模会在某些扫描长度
+    // 上与雷达排列周期共振，甚至超过约定上限。段内抖动避免固定步长重复采同一线。
+    sel.reserve(static_cast<size_t>(max_points));
+    int begin = 0;
+    for (int i = 0; i < max_points; ++i) {
+        const int end = static_cast<int>((static_cast<int64_t>(i) + 1) * n / max_points);
+        const uint32_t h = static_cast<uint32_t>(i) * 2654435761u;
+        const auto offset = (static_cast<uint64_t>(h) * (end - begin)) >> 32;
+        sel.push_back(begin + static_cast<int>(offset));
+        begin = end;
     }
     return sel;
 }
@@ -313,7 +319,7 @@ Result verifyStableStructure(const FrozenStable& stable, const CloudType& scan_b
     ++stable.verify_count;
     r.alias_count = static_cast<int>(stable.alias_xy.size());
     // 候选位姿的子样本按覆盖率自适应: 覆盖越低 (新货物越多), 要抽越多点才能有足够的有效点, 否则次峰差只剩噪声。
-    // 目标是子样本里有效点约 180 个 (覆盖 0.45 时 400 点就有); 上限 max_points。
+    // 目标是子样本里有效点约 180 个，候选样本数严格受 max_offset_points_cap 限制。
     const int n_off = std::min(p.max_offset_points_cap,
                                std::max(p.max_offset_points,
                                         static_cast<int>(std::ceil(180.0 / std::max(0.05, r.coverage)))));

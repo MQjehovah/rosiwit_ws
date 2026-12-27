@@ -889,7 +889,7 @@ private:
     uint64_t m_last_overlay_rev = 0;
     uint64_t m_last_target_rev = 0;        // 重定位器环境刷新也看匹配目标版本 (降格不改变点集版本)
     // 地图更新线程 -> 跟踪线程: 存储底座增量 (地图存储没有内部锁, 只能跟踪线程写)
-    struct StoreBatch { CloudType::Ptr erase, insert; };
+    struct StoreBatch { CloudType::Ptr erase, insert; uint64_t target_rev = 0; };
     std::deque<StoreBatch> m_store_batches;
     void applyStoreBatches();
     std::mutex m_store_delta_mu;

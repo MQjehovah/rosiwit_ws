@@ -88,6 +88,20 @@ TEST(StableStructureVerifier, CornerIsConstrained) {
     EXPECT_TRUE(r.constrained);
 }
 
+TEST(StableStructureVerifier, StratifiedSamplingHasAnExactBudget) {
+    const auto room = mkCornerRoom();
+    Params p;
+    p.max_points = 3000;
+    for (const size_t n : {2999u, 3001u, 4753u, 4814u, 8192u}) {
+        CloudType scan;
+        for (size_t i = 0; i < n; ++i) scan.push_back(room->points[i % room->size()]);
+        const auto r = verifyStableStructure(freeze(room), scan, Eigen::Matrix4d::Identity(), p);
+        ASSERT_TRUE(r.valid);
+        EXPECT_EQ(r.evaluated, std::min(static_cast<int>(n), p.max_points)) << "scan size " << n;
+        EXPECT_EQ(r.effective, r.evaluated);
+    }
+}
+
 // 只有一面平行墙：法向只有一个扇区，不能确认沿墙方向。
 TEST(StableStructureVerifier, SingleParallelWallIsRejected) {
     CloudType::Ptr wall(new CloudType());

@@ -2,6 +2,7 @@
 #include "algorithms/localization/local_map/keyframe_submap_provider.h"
 #include "algorithms/localization/localization_utils.h"
 #include "slam_core/map_evidence.h"
+#include "slam_core/i_map_maintainer.h"
 #include <cmath>
 #include <sstream>
 #include <unordered_map>
@@ -25,6 +26,7 @@ void KeyframeSubmapProvider::setMap(const std::string& map_path, const CloudType
     // 的兜底路径会遍历它, 有限性检查放在遍历循环里做, 代价可以忽略。
     m_map = global_map;
     m_model.reset();
+    m_edits.clear();
     m_kfs.clear();
     m_pose_tree_ready = false;
     m_have_injected = false;
@@ -52,6 +54,20 @@ std::string KeyframeSubmapProvider::memStatsJson() const {
 
 void KeyframeSubmapProvider::setKeyframes(const std::vector<LocalKeyframe>& keyframes) {
     m_kfs.clear();
+    m_edits.clear();
+    // The original keyframes outlive deleted surfaces. Their detail is usable
+    // only in bins still represented by a matchable base point after restart.
+    std::unordered_map<int64_t, float> base;
+    const bool restrict_bins = m_use_ledger && m_model && m_model->aligned();
+    if (restrict_bins) {
+        for (size_t i = 0; i < m_model->size(); ++i) {
+            const auto& p = m_model->points->points[i];
+            const auto& meta = m_model->meta[i];
+            if (!p.getVector3fMap().allFinite() || (meta.flags & VoxelMeta::kNovel) ||
+                !mapPointMatchable(meta, m_cfg.w_min, m_cfg.isolate_volatile)) continue;
+            base.emplace(bin(p.x,p.y,p.z), meta.w);
+        }
+    }
     m_kfs.reserve(keyframes.size());
     for (const auto& kf : keyframes) {
         if (!kf.cloud || kf.cloud->empty()) continue;
@@ -72,14 +88,16 @@ void KeyframeSubmapProvider::setKeyframes(const std::vector<LocalKeyframe>& keyf
         // 而 getLocalMap 合并后本来就要降采样到同一体素 —— 提前做一次, 内存和建目标都省.
         if (m_cfg.voxel_resolution > 0 && !tmp->empty())
             tmp = downsampleCloud(tmp, m_cfg.voxel_resolution);
-        // 2026-11-29: 压成 PointXYZ (16B/点) 常驻 —— 拼装目标只用 xyz。
-        // 2026-12-02: 注入的 xzmap 关键帧没有 per-point w, 它们是持久化底图 -> 全部按
-        // 已确认 (base_voxel_w=128) 记; w 走并行数组, 不占 intensity。
+        // Store compact world positions and parallel normal/weight channels.
         k.world.reset(new pcl::PointCloud<pcl::PointXYZ>());
         k.world->reserve(tmp->size());
-        k.w.assign(tmp->size(), map_evidence::kDefaultBaseW);   // 旧刻度的 128
+        k.w.reserve(tmp->size());
         k.normals.reserve(tmp->size());
         for (const auto& p : tmp->points) {
+            if (!p.getVector3fMap().allFinite()) continue;
+            const auto found = base.find(bin(p.x,p.y,p.z));
+            if (restrict_bins && found == base.end()) continue;
+            k.w.push_back(restrict_bins ? found->second : map_evidence::kDefaultBaseW);
             pcl::PointXYZ q;
             q.x = p.x; q.y = p.y; q.z = p.z;
             k.world->push_back(q);
@@ -124,9 +142,7 @@ void KeyframeSubmapProvider::buildFromMapFallback() {
 
     // w-map (2026-11-25): 目标只收"已确认"的点 —— 2026-11-25 现场口径: w<64 都是未确认点
     // (提交 w=8, 每 view +8, 8 个 view 确认), 瞬态 (人/临时物) 不进匹配目标。
-    // 2026-12-02: w 的唯一真源是 MapModel::meta[i].w。只有"调用方注入裸点云、没有
-    //   模型"的旧路径才退回 intensity (旧版地图把 w 存在 intensity 里, 由
-    //   working_map_io 在载入时迁移到 meta); 正常载图永远走 meta。
+    // Working-map IO handles legacy intensity conversion. A raw map has no weight channel.
     //   判据 = mapPointMatchable (与 map store 共用): 提交点 (kNovel) 要 w >= w_min
     //   (= maintainer.match_w_min, 有维护器时管道设的) —— 上次会话提交后没确认完的点,
     //   重启后也不能凭"重启"进目标; 底图点只按历史口径 (w >= 64)。
@@ -134,8 +150,7 @@ void KeyframeSubmapProvider::buildFromMapFallback() {
     const float commit_min_w = static_cast<float>(m_cfg.w_min > 0 ? m_cfg.w_min : 0);
     for (size_t i = 0; i < m_map->points.size(); ++i) {
         const auto& p = m_map->points[i];
-        // 无模型时的旧路径: intensity 按旧刻度 (0~255) 承载 w, 换算到 0~1。
-        const float w = use_meta ? m_model->meta[i].w : p.intensity * map_evidence::kTickUnit;
+        const float w = use_meta ? m_model->meta[i].w : map_evidence::kDefaultBaseW;
         if (use_meta ? !mapPointMatchable(m_model->meta[i], commit_min_w, m_cfg.isolate_volatile)
                      : !map_evidence::passesGate(w, map_evidence::kBaseMatchFloor)) continue;
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
@@ -172,41 +187,26 @@ void KeyframeSubmapProvider::buildFromMapFallback() {
     buildPoseTree();
 }
 
+int64_t KeyframeSubmapProvider::bin(float x, float y, float z) const {
+    return IMapMaintainer::voxelKeyOf(int(std::floor(x/m_leaf)), int(std::floor(y/m_leaf)),
+                                     int(std::floor(z/m_leaf)));
+}
+
 void KeyframeSubmapProvider::addWorldPoint(float x, float y, float z, float w) {
-    if (m_kfs.empty()) return;
-    size_t best = 0; double bd = 1e18;
-    for (size_t i = 0; i < m_kfs.size(); ++i) {
-        const double dx = m_kfs[i].pose.trans.x() - x;
-        const double dy = m_kfs[i].pose.trans.y() - y;
-        const double d = dx * dx + dy * dy;
-        if (d < bd) { bd = d; best = i; }
-    }
-    // 不做同体素去重: 维护器只在资格翻转时发一次通知, 载入时已具备资格的点不再发 (2026-12-27 评审: 线性扫描
-    // 跑在跟踪线程的帧边界上, 新结构成片升格时是上千万次比较)。
-    pcl::PointXYZ qi;
-    qi.x = x; qi.y = y; qi.z = z;
-    m_kfs[best].world->push_back(qi);
-    m_kfs[best].w.push_back(w);   // 已确认 (升格) 结构的 w 与点同步进目标
-    m_kfs[best].normals.push_back({});
+    PointType p{};
+    p.x = x; p.y = y; p.z = z;
+    upsertWorldPoint(p,w,m_leaf);
+}
+
+void KeyframeSubmapProvider::upsertWorldPoint(const PointType& p, float w, double voxel) {
+    if (!p.getVector3fMap().allFinite() || !(w > 0.f)) return;
+    if (m_edits.empty() && voxel > 0) m_leaf = voxel;
+    m_edits[bin(p.x,p.y,p.z)] = Edit{p.x,p.y,p.z,w,packNormal(p)};
 }
 
 void KeyframeSubmapProvider::removeWorldPoint(float x, float y, float z, double voxel) {
-    if (m_kfs.empty()) return;
-    size_t best = 0; double bd = 1e18;
-    for (size_t i = 0; i < m_kfs.size(); ++i) {
-        const double dx = m_kfs[i].pose.trans.x() - x;
-        const double dy = m_kfs[i].pose.trans.y() - y;
-        const double d = dx * dx + dy * dy;
-        if (d < bd) { bd = d; best = i; }
-    }
-    Kf& kf = m_kfs[best];
-    if (kf.w.size() != kf.world->size()) return;
-    const double leaf = voxel > 0 ? voxel : 0.3;
-    const auto bin = [leaf](float v) { return std::floor(v / leaf); };
-    for (size_t j = 0; j < kf.world->size(); ++j) {
-        const auto& p = kf.world->points[j];
-        if (bin(p.x) == bin(x) && bin(p.y) == bin(y) && bin(p.z) == bin(z)) kf.w[j] = 0.f;
-    }
+    if (m_edits.empty() && voxel > 0) m_leaf = voxel;
+    m_edits[bin(x,y,z)] = Edit{};
 }
 
 CloudType::Ptr KeyframeSubmapProvider::getLocalMap(const PoseStamped& pose) {
@@ -219,7 +219,6 @@ CloudType::Ptr KeyframeSubmapProvider::getLocalMap(const PoseStamped& pose,
     CloudType::Ptr out(new CloudType());
     out_w.clear();
     if (!m_pose_tree_ready && !m_have_injected) buildFromMapFallback();
-    if (m_kfs.empty() || !m_pose_tree_ready) return out;
 
     const double radius = m_cfg.radius > 0 ? m_cfg.radius : 60.0;
     const double r2 = radius * radius;
@@ -232,7 +231,7 @@ CloudType::Ptr KeyframeSubmapProvider::getLocalMap(const PoseStamped& pose,
     q.z = static_cast<float>(pose.trans.z());
     std::vector<int> idx(k);
     std::vector<float> sq(k);
-    const int found = m_pose_kdtree.nearestKSearch(q, k, idx, sq);
+    const int found = k && m_pose_tree_ready ? m_pose_kdtree.nearestKSearch(q, k, idx, sq) : 0;
     for (int i = 0; i < found; ++i) {
         if (sq[i] > r2) break;  // 升序, 后续更远
         const auto& kf = m_kfs[idx[i]];
@@ -245,6 +244,7 @@ CloudType::Ptr KeyframeSubmapProvider::getLocalMap(const PoseStamped& pose,
         for (size_t j = 0; j < wsrc->points.size(); ++j) {
             if (kf.w[j] <= 0.0f) continue;    // 退出匹配的点 (removeWorldPoint): 有效性过滤, 查询时跳过
             const auto& p = wsrc->points[j];
+            if (!m_edits.empty() && m_edits.count(bin(p.x,p.y,p.z))) continue;
             PointType t;
             t.x = p.x; t.y = p.y; t.z = p.z;
             if (j < kf.normals.size()) {
@@ -256,6 +256,17 @@ CloudType::Ptr KeyframeSubmapProvider::getLocalMap(const PoseStamped& pose,
             out->push_back(t);          // 注意: intensity 保持 0 (反射率), w 在 out_w
             out_w.push_back(kf.w[j]);
         }
+    }
+    for (const auto& entry : m_edits) {
+        const auto& e = entry.second;
+        if (e.w <= 0 || (V3D(e.x,e.y,e.z)-pose.trans).squaredNorm() > r2) continue;
+        PointType t{};
+        t.x = e.x; t.y = e.y; t.z = e.z;
+        t.normal_x = e.normal[0]/127.f;
+        t.normal_y = e.normal[1]/127.f;
+        t.normal_z = e.normal[2]/127.f;
+        out->push_back(t);
+        out_w.push_back(e.w);
     }
     if (m_cfg.voxel_resolution > 0 && !out->empty()) {
         std::vector<float> w_ds;

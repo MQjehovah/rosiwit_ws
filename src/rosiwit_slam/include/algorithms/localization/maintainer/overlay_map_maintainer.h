@@ -348,7 +348,7 @@ private:
     /// 离 w 最近的活着的代表点 (只看账本), 返回距离 (m) 和它的体素键; 没有返回很大的数。
     double nearestAlive(const Eigen::Vector3d& w, double radius, int64_t* near_vk) const;
 
-    void addPoint(const Eigen::Vector3d& p, uint32_t unit, const Eigen::Vector3f& origin);
+    void addPoint(const PointType& point, uint32_t unit, const Eigen::Vector3f& origin);
     void rebuildCells();
     /// 新结构沉淀: 只看几何证据 —— 离活着的表面 > delta_min + 独立视角重复确认 + 最小簇
     void collectNovel(const PoseStamped& pose, const CloudType::Ptr& body, uint32_t unit,
@@ -512,9 +512,10 @@ private:
     std::mutex m_elig_mu;                         // 只保护通知队列 (叶子锁)
     std::vector<EligibilityChange> m_elig_pending;
     std::atomic<uint64_t> m_elig_gen{0};          // 通知属于哪张图 (setObservationScope 给出)
-    CloudType::Ptr m_pending_erase;               // 退出匹配资格的代表点 (流水线 Lifelong 任务取走交给 store)
-    std::shared_ptr<const DeadSet> m_excl_snap;   // 判死 ∪ 退出匹配 的体素键快照 (写时复制)
-    bool m_excl_dirty = true;
+    CloudType::Ptr m_pending_erase;
+    std::shared_ptr<DeadSet> m_excl_snap;
+    std::unordered_set<int64_t> m_excl_changed;  // only touched bins; published once per observation
+    bool m_reset_exclusions = true;
     change_learning::Learner::Stats m_vol_cache;  // 诊断缓存 (m_diag_mu)
     uint32_t m_visits_open_cache = 0, m_visits_closed_cache = 0, m_visits_dropped_cache = 0;
     bool m_visits_started = false;              // 第一个观测 (或中断后的第一个) 重启访问跟踪
@@ -561,21 +562,40 @@ private:
             m_diag.age = age;
             m_diag.pts = pts;
         }
-        if (m_dead_dirty && (m_dead_base.size() < 4096 || (m_frame % 8) == 0)) {
-            m_dead_dirty = false;
-            std::shared_ptr<const DeadSet> fresh = std::make_shared<const DeadSet>(m_dead_base);
-            std::lock_guard<std::mutex> lk(m_dead_mu);
-            m_dead_snap.swap(fresh);
-        }
-        // 退出匹配的体素快照 (判死 ∪ 跌破门限 ∪ 被隔离的易变点): 建目标的无锁路径与纯底图探测用它。
-        if (m_excl_dirty && (m_persistency.size() < 4096 || (m_frame % 8) == 0)) {
-            m_excl_dirty = false;
-            auto fresh = std::make_shared<DeadSet>(m_dead_base);
-            for (const auto& kv : m_persistency)
-                if (!kv.second.promoted) fresh->insert(kv.first);
-            std::shared_ptr<const DeadSet> cfresh = fresh;
-            std::lock_guard<std::mutex> lk(m_dead_mu);
-            m_excl_snap.swap(cfresh);
+        if (m_dead_dirty || m_reset_exclusions || !m_excl_changed.empty()) {
+            // Copy outside the reader lock. Updating a private snapshot costs O(changes);
+            // an outstanding probe keeps its own immutable version.
+            std::shared_ptr<DeadSet> next;
+            if (m_reset_exclusions) next = std::make_shared<DeadSet>();
+            else {
+                std::lock_guard<std::mutex> lk(m_dead_mu);
+                next = m_excl_snap;
+            }
+            if (!next) next = std::make_shared<DeadSet>();
+            auto apply = [&]() {
+                for (const auto vk : m_excl_changed) {
+                    const auto it = m_persistency.find(vk);
+                    if (it != m_persistency.end() && it->second.promoted) next->erase(vk);
+                    else next->insert(vk);
+                }
+            };
+            std::shared_ptr<const DeadSet> dead;
+            if (m_dead_dirty) dead = std::make_shared<const DeadSet>(m_dead_base);
+            {
+                std::unique_lock<std::mutex> lk(m_dead_mu);
+                if (m_reset_exclusions || next.use_count() > 2 || m_excl_changed.size() > 256) {
+                    lk.unlock();
+                    if (!m_reset_exclusions) next = std::make_shared<DeadSet>(*next);
+                    apply();
+                    lk.lock();
+                } else {
+                    apply();
+                }
+                m_excl_snap.swap(next);
+                if (dead) m_dead_snap.swap(dead);
+            }
+            m_excl_changed.clear();
+            m_dead_dirty = m_reset_exclusions = false;
         }
         {
             std::lock_guard<std::mutex> lk(m_diag_mu);

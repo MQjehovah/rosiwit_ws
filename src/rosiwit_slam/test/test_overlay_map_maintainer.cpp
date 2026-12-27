@@ -2367,6 +2367,50 @@ static int takeDemotions(OverlayMapMaintainer& m) {
 
 
 // 一个已入图的新提交点 (kNovel, w = 128/255) 跌破 match_w_min: 退出匹配 (不是判死), 回升后恢复, 各只通知一次。
+TEST(OverlayEligibility, LargeMapPublishesImmediatelyAndDoesNotMutateHeldSnapshot) {
+    auto model = std::make_shared<MapModel>();
+    model->push(mkPt(5.f,0,0), VoxelMeta{VoxelMeta::kNovel,128*kT,.5f});
+    for (int i = 0; i < 4200; ++i) model->push(mkPt(i%100, 10+i/100, 0), 1.f);
+    OverlayMapMaintainer m;
+    auto cfg = testCfg();
+    cfg.match_w_min = 128*kT;
+    cfg.novel_min_cluster = 1000;
+    m.configure(cfg);
+    m.setBaseEmbeddedWeights(true);
+    m.setBaseMap("",model);
+    const auto key = IMapMaintainer::voxelKeyOf(16,0,0);
+    auto initial = m.unmatchableSnapshot();
+    ASSERT_TRUE(initial);
+    feed(m,poseAt(0.),{{8.,0,0}});
+    auto demoted = m.unmatchableSnapshot();
+    ASSERT_TRUE(demoted);
+    EXPECT_EQ(initial->count(key),0u);
+    EXPECT_EQ(demoted->count(key),1u);
+    EXPECT_EQ(m.snapshotMatchable()->size(),4200u);
+    feed(m,poseAt(0.),{{5.,0,0}});
+    EXPECT_EQ(m.unmatchableSnapshot()->count(key),0u);
+    EXPECT_EQ(demoted->count(key),1u);
+    EXPECT_EQ(m.snapshotMatchable()->size(),4201u);
+}
+
+TEST(OverlayEligibility, LocalAuthorizationDoesNotResetDistantGeometryAtCapacity) {
+    OverlayMapMaintainer m;
+    auto cfg = testCfg();
+    cfg.max_voxels = 1;
+    m.configure(cfg);
+    m.setBaseMap("",mkModel(mkCloud({{1.,2.,0.}})));
+    auto pose = poseAt(0.);
+    feed(m,pose,{{7.,0,0}});
+    auto area = std::make_shared<VerifiedArea>();
+    area->add(1.,0.,0.);
+    auto obs = m.nextObservation(pose,true);
+    obs.area = area;
+    auto cloud = mkCloud({{1.,0,0}});
+    m.submitObservation(pose,obs,cloud,raysOf(cloud),nullptr);
+    EXPECT_EQ(m.persistencyTicksAt(V3D(7.,0,0)),8);
+    EXPECT_EQ(m.overlaySize(),1u);
+}
+
 TEST(OverlayEligibility, DemotedWhenWeightDropsBelowTheGate)
 {
     auto model = std::make_shared<MapModel>();

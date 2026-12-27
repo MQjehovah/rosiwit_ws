@@ -27,6 +27,7 @@ struct EligibilityChange {
     Eigen::Vector3d point = Eigen::Vector3d::Zero();   // 代表点 (世界系)
     float w = 0.0f;
     bool matchable = false;
+    Eigen::Vector3f normal = Eigen::Vector3f::Zero();
 };
 
 /// 地图维护阶段 (第6阶段): 长期运行时吸收环境变化.

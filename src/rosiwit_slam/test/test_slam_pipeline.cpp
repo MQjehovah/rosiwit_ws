@@ -385,8 +385,10 @@ struct LocalizationTestAccess {
         const auto frameEnd = [&] { loc->applyStoreBatches(); };
         ASSERT_TRUE(loc->m_store);
         merge(4.1f, 20);
-        lifelong();
+        ASSERT_TRUE(loc->m_matcher->usesStore());
+        EXPECT_NE(loc->m_cached_target_rev, loc->m_maintainer->targetRevision());
         frameEnd();
+        EXPECT_EQ(loc->m_cached_target_rev, loc->m_maintainer->targetRevision());
         EXPECT_EQ(inStore(), 1) << "升格的点进了 store";
         cfg.novel_min_cluster = 1000;
         loc->m_maintainer->configure(cfg);
@@ -398,7 +400,9 @@ struct LocalizationTestAccess {
             auto e = loc->m_store_batches.back().erase;
             EXPECT_TRUE(e && e->size() == 1u);
         }
+        EXPECT_NE(loc->m_cached_target_rev, loc->m_maintainer->targetRevision());
         frameEnd();
+        EXPECT_EQ(loc->m_cached_target_rev, loc->m_maintainer->targetRevision());
         EXPECT_EQ(inStore(), 0) << "降格的点从 store 里删掉";
         merge(4.1f,5);
         lifelong();
@@ -705,10 +709,10 @@ struct LocalizationTestAccess {
     // 正前方 0.3 m 处出现一堆货物 —— 3 m 厚、6 m 宽、1.5 m 高, 挡住了前面大半个房间的下半部分;
     // 还能看到的底图: 两侧墙带门洞的一段、远墙的上沿与两侧、两根柱子。
     // 体素化后按面积算, 底图 (房间) 只能解释约一半扫描点: 分数 0.5 左右, 低于接受线 0.60, 高于桥接写入下限 0.35。
-    static CloudType::Ptr p4OcclusionScan(bool with_normals = true) {
+    static CloudType::Ptr p4OcclusionScan(bool with_normals = true, float kTop = 1.5f) {
         const CloudType::Ptr room = p4Room(with_normals);
         CloudType::Ptr s(new CloudType());
-        const float kFront = 0.3f, kBack = 3.3f, kHalf = 3.0f, kTop = 1.5f;
+        const float kFront = 0.3f, kBack = 3.3f, kHalf = 3.0f;
         for (const auto& p : room->points) {
             const float bx = p.x - 4.f, by = p.y - 4.f;
             if (bx < -0.2f) continue;                                      // 视场外 (身后)
@@ -1163,7 +1167,8 @@ struct LocalizationTestAccess {
     //     新写门不放行 (任务书 5.2: 缺乏来源证明时禁止据此开新写门)、不写; 授权本身的接线见 verifyNewWriteGateProvenanceWiring。
     //   开关开 + 新写门开 + 独立验证不通过 (底图没有法向, 扇区数为 0): 不放行、不写; 没有独立支撑 → 3 s 后隔离 (判丢)。
     static void verifyBridgeEndToEnd(bool enabled, bool expect_bridging, bool new_write_gate = false,
-                                     bool with_normals = true, bool learned_map = false) {
+                                     bool with_normals = true, bool learned_map = false,
+                                     float cargo_height = 1.5f, bool ambiguous = false) {
         const std::string root = wmMkRoot();
         ASSERT_FALSE(root.empty());
         const std::string pcd = root + "/room.pcd";
@@ -1207,7 +1212,7 @@ struct LocalizationTestAccess {
         ASSERT_EQ(loc.m_bridge_enabled, enabled);
         ASSERT_EQ(loc.m_new_write_gate_enabled, new_write_gate);
         const CloudType::Ptr good_scan = p4RoomScan(with_normals);
-        const CloudType::Ptr occ_scan = p4OcclusionScan(with_normals);
+        const CloudType::Ptr occ_scan = p4OcclusionScan(with_normals, cargo_height);
         const auto feed = [&](const CloudType::Ptr& scan, int i) {
             LidarFrame f;
             f.cloud = scan;
@@ -1226,8 +1231,11 @@ struct LocalizationTestAccess {
         bool verified_write = false;                              // 有没有哪一帧是只经新写门放行的
         int max_streak_in_prepare = 0;                            // 准备阶段 “底图证据不足” 不计硬不健康 (裁定 6)
         const int n_occ = expect_bridging ? 60 : 120;              // 开: 6 s; 关: 12 s (走廊态判丢耐心会延长)
+        double first_fit = -1., joint_peak = -1.;
         for (; i < 25 + n_occ; ++i) {
             feed(occ_scan, i);
+            if (i == 25) first_fit = loc.m_last_match.fitness;
+            if (loc.m_cached_target_joint) joint_peak = std::max<double>(joint_peak, loc.m_last_match.fitness);
             ever_lost = ever_lost || loc.m_status.load() == ILocalization::LOST;
             reached_bridging = reached_bridging || loc.m_bridge.stage() == bridge::Stage::LocalBridging;
             verified_write = verified_write || loc.m_bridge_last_write;
@@ -1250,7 +1258,11 @@ struct LocalizationTestAccess {
             EXPECT_FALSE(verified_write);
         } else {
             EXPECT_TRUE(reached_bridging) << "进入局部桥接";
-            if (learned_map) {
+            if (cargo_height > 2.f) {
+                EXPECT_NEAR(first_fit, 0.40, 0.035);
+                EXPECT_GE(joint_peak, 0.98);
+            }
+            if (learned_map && !ambiguous) {
                 // 两个开关都开、独立验证连续通过、点集有来源证明: 桥接期间经新写门放行 (原写门在桥接态本来就关着),
                 // 写图任务投递并被写图线程处理。
                 EXPECT_FALSE(ever_lost) << "有独立支撑: 不判丢";
@@ -1260,7 +1272,16 @@ struct LocalizationTestAccess {
                 EXPECT_GE(done_after - done_before, 5u) << "桥接期间每帧都投递了写图任务";
                 EXPECT_EQ(loc.m_session_map.keyframes(), kf0 + 1);
                 EXPECT_EQ(max_streak_in_prepare, 0);
-            } else if (new_write_gate && with_normals) {
+                // 模拟纠偏已发出但 15 s 内未收到独立确认。即使局部仍匹配良好也必须隔离。
+                loc.m_reanchor_rollback.valid = true;
+                loc.m_reanchor_rollback.time = i * 0.1 - 16.0;
+                loc.m_reanchor_rollback_active.store(true);
+                feed(occ_scan, i);
+                EXPECT_EQ(loc.m_status.load(), ILocalization::LOST);
+                EXPECT_FALSE(loc.m_on_submap);
+                EXPECT_FALSE(loc.m_reanchor_rollback_active.load());
+                EXPECT_FALSE(loc.m_bridge_last_write);
+            } else if (new_write_gate && with_normals && !ambiguous) {
                 // 两个开关都开、独立验证通过, 但冻结点集没有来源证明 (合成图上没有学习锚): 桥接持续, 新写门不放行。
                 EXPECT_FALSE(ever_lost) << "有独立支撑: 不判丢";
                 EXPECT_TRUE(loc.m_on_submap);
@@ -1281,7 +1302,7 @@ struct LocalizationTestAccess {
                 EXPECT_EQ(loc.m_session_map.keyframes(), kf0 + 1) << "每次进入准备最多强制一帧临时层进入帧 (裁定 4)";
                 EXPECT_EQ(max_streak_in_prepare, 0) << "准备阶段 “底图证据不足” 不计硬不健康 (裁定 6)";
             } else {
-                // 独立验证不通过 (底图没有法向): 新写门不放行; 没有独立支撑时只允许有界桥接, 全局不确定度 3 s 后隔离。
+                // 独立验证不通过 (缺少法向或次峰差不足): 新写门不放行; 没有独立支撑时只允许有界桥接, 全局不确定度 3 s 后隔离。
                 EXPECT_FALSE(verified_write) << "独立验证不通过: 新写门不放行";
                 EXPECT_EQ(w_after.weight, w_before.weight);
                 EXPECT_EQ(w_after.geo, w_before.geo);
@@ -2438,6 +2459,13 @@ TEST(LocalizationPipeline, BridgeConfigIsReadPerKey) {
 }
 TEST(LocalizationPipeline, BridgeEndToEndSwitchOnKeepsTrackingThroughOcclusion) {
     LocalizationTestAccess::verifyBridgeEndToEnd(true, true);
+}
+// 同样是底图约 0.40、联合目标接近 1。两组都有学习锚，只有第一组几何足够唯一。
+TEST(LocalizationPipeline, IndependentStructureSupportsBridgeAtFortyPercent) {
+    LocalizationTestAccess::verifyBridgeEndToEnd(true, true, true, true, true, 2.4f);
+}
+TEST(LocalizationPipeline, AmbiguousStructureRejectsWriteAtFortyPercent) {
+    LocalizationTestAccess::verifyBridgeEndToEnd(true, true, true, true, true, 2.2f, true);
 }
 TEST(LocalizationPipeline, BridgeEndToEndSwitchOffBehavesAsBefore) {
     LocalizationTestAccess::verifyBridgeEndToEnd(false, false);

@@ -273,6 +273,13 @@ void SessionMap::settleKfs(std::vector<EpKf>& kfs, bool removed_newest) {
 namespace {
 // 把一个刚体变换作用到一帧世界系点云 + 质心上
 void transformKfCloud(SessionMap::EpKf& k, const Eigen::Matrix3d& R, const Eigen::Vector3d& t) {
+    // Authorization belongs to the capture pose. A corrected keyframe remains
+    // usable for tracking but cannot replay stale world-space permission.
+    if (t.squaredNorm() > 1e-12 || !R.isApprox(Eigen::Matrix3d::Identity(), 1e-9)) {
+        k.trusted = k.obs.trusted = false;
+        k.obs.area.reset();
+        k.rays.reset();
+    }
     if (k.world && !k.world->empty()) {
         Eigen::Affine3d A = Eigen::Affine3d::Identity();
         A.linear() = R;        // x' = R x + t (不用 .translate() 右乘: 平移会被旋转)

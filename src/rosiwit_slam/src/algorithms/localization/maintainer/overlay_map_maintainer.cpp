@@ -102,7 +102,8 @@ void OverlayMapMaintainer::setBaseMap(const std::string& map_path, const MapMode
         m_elig_pending.clear();
     }
     m_pending_erase.reset();
-    m_excl_dirty = true;
+    m_excl_changed.clear();
+    m_reset_exclusions = true;
 
     m_occ.clear();                 // 账本的派生索引, 随账本一起清
     m_occ_cnt.clear();
@@ -160,6 +161,7 @@ void OverlayMapMaintainer::setBaseMap(const std::string& map_path, const MapMode
                 m_base_model->meta[i],
                 m_cfg.match_w_min > 0 ? static_cast<float>(m_cfg.match_w_min) : 0.0f, m_isolate_volatile);
             pv.was_promoted = pv.promoted;        // 载入时就在目标里的点, 日后退出匹配不再交给重定位器
+            if (!pv.promoted) m_excl_changed.insert(vk);
             m_persistency.emplace(vk, pv);
             occSet(vx, vy, vz);
             ++seeded;
@@ -171,8 +173,8 @@ void OverlayMapMaintainer::setBaseMap(const std::string& map_path, const MapMode
     refreshDiagLocked(PoseStamped());   // 诊断缓存清零 + 发布 (空的) 判死体素快照
 }
 
-void OverlayMapMaintainer::addPoint(const Eigen::Vector3d& p, uint32_t unit,
-                                    const Eigen::Vector3f& origin) {
+void OverlayMapMaintainer::addPoint(const PointType& point, uint32_t unit, const Eigen::Vector3f& origin) {
+    const Eigen::Vector3d p = point.getVector3fMap().cast<double>();
     // 容量上限: 叠加层长期运行会无限增长。超过上限时整体重置叠加层并告警 —— 底图不动。
     // 2026-12-02 审计 A-8: 只看非底图体素数 (本会话新提交的结构), 重置只丢 overlay 部分。
     if (!m_pending_remove.empty() && m_cfg.max_voxels > 0 &&
@@ -208,11 +210,7 @@ void OverlayMapMaintainer::addPoint(const Eigen::Vector3d& p, uint32_t unit,
     // w 只存在于模型 meta -> 先把点插进工作图 (以 w=0 初始化), 再投票。
     if (!m_base_model) m_base_model = std::make_shared<MapModel>();
     {
-        PointType bp;
-        bp.x = static_cast<float>(p.x());
-        bp.y = static_cast<float>(p.y());
-        bp.z = static_cast<float>(p.z());
-        bp.intensity = 0.0f;   // 扫描端点没带反射率: 留 0, 不拿 w 冒充
+        PointType bp = point;
         VoxelMeta vm;
         vm.w = 0.0f;
         vm.flags = VoxelMeta::kNovel;   // 提交点 (随工作图落盘): 载图门按 match_w_min 卡它, 底图点不卡
@@ -268,7 +266,7 @@ void OverlayMapMaintainer::addPoint(const Eigen::Vector3d& p, uint32_t unit,
         e.save_after = m_saverev;
         m_trace.record(e);
     }
-    m_excl_dirty = true;  // an unpromoted new surface is also excluded
+    m_excl_changed.insert(vk);
     refreshEligibilityLocked(vk, pv);
 
     const int cx = static_cast<int>(std::floor(p.x() / m_cell));
@@ -1007,12 +1005,13 @@ void OverlayMapMaintainer::refreshEligibilityLocked(int64_t vk, PersistencyVoxel
         m_pending_erase->push_back(r);
     }
     ++m_target_rev;   // 目标里的点集变了: 目标缓存失效 (工作图点集没变, m_revision 不动)
-    m_excl_dirty = true;
+    m_excl_changed.insert(vk);
     EligibilityChange c;
     c.map_generation = m_elig_gen.load();
     c.voxel = vk;
     c.surface = v.sid;
     c.point = Eigen::Vector3d(r.x, r.y, r.z);
+    c.normal = r.getNormalVector3fMap();
     c.w = wOf(v);
     c.matchable = ok;
     publishEligibilityLocked(c);
@@ -1221,7 +1220,7 @@ void OverlayMapMaintainer::killVoxelLocked(int64_t vk, PersistencyVoxel& v, bool
     // 按 base_voxel_w 复活 (见 annotateBaseWeightsRange)。
     m_dead_base.insert(vk);
     m_dead_dirty = true;
-    m_excl_dirty = true;      // 判死 ∪ 退出匹配 的快照也要重建 (即使这个点从未升格过)
+    m_excl_changed.insert(vk);
     if (!from_base) {
         // 精确记录被删的点: 同体素回收前可能已长出新点, 不能按 voxel key 一起删.
         PointType dead;
@@ -1689,6 +1688,11 @@ void OverlayMapMaintainer::collectNovel(const PoseStamped& pose, const CloudType
             }
             if (!n.paired_sid) { ++m_dbg_kd; continue; }
         }
+        n.p.intensity = std::isfinite(p.intensity) ? p.intensity : 0.f;
+        const Eigen::Vector3f normal = pose.rot.cast<float>() * p.getNormalVector3fMap();
+        n.p.getNormalVector3fMap().setZero();
+        if (normal.allFinite() && normal.squaredNorm() > 1e-8f)
+            n.p.getNormalVector3fMap() = normal.normalized();
         n.p.x = static_cast<float>(w.x());
         n.p.y = static_cast<float>(w.y());
         n.p.z = static_cast<float>(w.z());
@@ -1703,6 +1707,8 @@ void OverlayMapMaintainer::collectNovel(const PoseStamped& pose, const CloudType
         size_t unmatchable = 0;
         for (const auto& kv : m_persistency)
             if (!kv.second.promoted) ++unmatchable;
+        size_t replacements = 0;
+        for (const auto& kv : m_hits) if (kv.second.paired_sid) ++replacements;
         const change_learning::Learner::Stats st = m_learn.stats();
         const uint32_t m_vol_learned = st.learned, m_vol_volatile = st.volatile_n, m_vol_conflict = st.conflicts;
         std::cout << "[maint] scan=" << m_dbg_scan
@@ -1713,6 +1719,7 @@ void OverlayMapMaintainer::collectNovel(const PoseStamped& pose, const CloudType
                   << " cluster_rej=" << m_dbg_cluster
                   << " votes=" << m_novel_votes
                   << " commits=" << m_novel_committed
+                  << " replace=" << replacements
                   << " dead_base=" << m_dead_base.size()
                    << " unmatchable=" << unmatchable
                    << " vol=" << change_learning::modeName(m_learn.mode())
@@ -1759,8 +1766,12 @@ void OverlayMapMaintainer::collectNovel(const PoseStamped& pose, const CloudType
         cand.last_frame = m_frame;
         cand.pos = s;
         if (cand.votes >= static_cast<uint32_t>(n.paired_sid ? std::max(3, persist) : persist)) {
+            // The legacy capacity reset deletes the entire overlay. A scoped write
+            // cannot authorize such a reset, even when the new point itself is local.
+            if (m_write_area && m_cfg.max_voxels > 0 &&
+                m_overlay_count >= static_cast<size_t>(m_cfg.max_voxels)) continue;
             m_hits.erase(kv.first);
-            addPoint(Eigen::Vector3d(s.x(), s.y(), s.z()), unit, origin);   // 只给一次首票, 之前的出现不补投
+            addPoint(n.p, unit, origin);   // 只给一次首票, 之前的出现不补投
             ++m_novel_committed;
         }
     }

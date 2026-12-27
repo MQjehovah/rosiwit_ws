@@ -239,6 +239,36 @@ TEST(WChannel, KeyframeProviderKeepsNormalsAndDoesNotEraseAcrossVoxelBoundaries)
     EXPECT_NEAR(cloud->front().normal_y, 1.f, .01f);
 }
 
+TEST(WChannel, DeletedBinDoesNotReturnViaAnotherKeyframeOrAfterRestart) {
+    KeyframeSubmapProvider provider;
+    LocalMapConfig cfg;
+    cfg.voxel_resolution = 0;
+    provider.configure(cfg);
+    provider.setWorkingVoxel(.3);
+    auto model = std::make_shared<MapModel>();
+    model->push(mkPt(1.f,0.f), .8f);
+    provider.setModel("",model);
+    LocalKeyframe k;
+    k.pose = mkPose(0,0);
+    k.cloud.reset(new CloudType);
+    k.cloud->push_back(mkPt(1.f,0.f));
+    k.cloud->push_back(mkPt(2.f,0.f)); // deleted before restart
+    provider.setKeyframes({k,k});
+    auto cloud = provider.getLocalMap(k.pose);
+    ASSERT_EQ(cloud->size(),2u);
+    for (const auto& p : cloud->points) EXPECT_FLOAT_EQ(p.x,1.f);
+    provider.removeWorldPoint(1.f,0.f,.5f,.3);
+    EXPECT_TRUE(provider.getLocalMap(k.pose)->empty());
+    auto fresh = mkPt(1.1f,0.f);
+    fresh.normal_y = 1.f;
+    provider.upsertWorldPoint(fresh,.9f,.3);
+    provider.upsertWorldPoint(fresh,.9f,.3);
+    cloud = provider.getLocalMap(k.pose);
+    ASSERT_EQ(cloud->size(),1u);
+    EXPECT_FLOAT_EQ(cloud->front().x,1.1f);
+    EXPECT_FLOAT_EQ(cloud->front().normal_y,1.f);
+}
+
 TEST(WChannel, RemovedWorldPointLeavesTheLocalMap) {
     auto model = std::make_shared<MapModel>();
     model->push(mkPt(0.0f, 0.0f), VoxelMeta{0, 128.0f * kT, 0.5f});

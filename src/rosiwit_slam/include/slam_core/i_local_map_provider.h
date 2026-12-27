@@ -44,6 +44,10 @@ public:
     /// w-map: **已确认**的新结构进分块缓存 (维护器的资格通知, 流水线在帧边界转交; 2026-12-27 之前是
     /// 持有模型锁时调用的 commit sink; 默认无操作)
     virtual void addWorldPoint(float /*x*/, float /*y*/, float /*z*/, float /*w*/) {}
+    virtual void upsertWorldPoint(const PointType& p, float w, double /*voxel*/) {
+        addWorldPoint(p.x,p.y,p.z,w);
+    }
+    virtual void setWorkingVoxel(double /*voxel*/) {}
     /// 资格下降 (2026-12-27, 任务书第 6 节: 升降级必须双向传播): 这个位置的点退出局部地图。
     virtual void removeWorldPoint(float /*x*/, float /*y*/, float /*z*/, double /*voxel*/) {}
 
