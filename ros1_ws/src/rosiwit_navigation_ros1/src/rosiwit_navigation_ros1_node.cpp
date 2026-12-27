@@ -70,6 +70,7 @@
 #include "rosiwit_navigation/nav_core/layered_costmap.hpp"
 #include "rosiwit_navigation/nav_core/costmap_layers.hpp"
 #include "rosiwit_navigation/nav_core/planner_view_cache.hpp"
+#include "rosiwit_navigation/nav_core/obstacle_window.hpp"
 #include "rosiwit_navigation/nav_core/action_task.hpp"
 #include "rosiwit_navigation/nav_core/coverage_grid.hpp"
 #include "rosiwit_navigation/nav_core/motion_metrics.hpp"
@@ -5305,24 +5306,11 @@ private:
       (ros::Time::now() - scan_stamp).toSec() <= safety_source_timeout_;
 
     core::ObstacleArray obstacles;
-    // 1 字节/格; 以前是 vector<vector<bool>>(h 个 vector), 每次 updateCostmap 都会
-    // 分配 4M 个 vector 头 (上限 4M 格 ≈ 100MB+/次, 5Hz) —— 单线程 spinner 下正是
-    // 让 commandWatchdog 饿死的元凶之一。
-    std::vector<uint8_t> visited(static_cast<size_t>(w) * h, 0);
+    // Only the clipped 6 m window participates in clustering. Keep scan and
+    // visited state in one byte per local cell, even on a multi-million-cell map.
+    core::ObstacleWindow window(static_cast<int>(w), static_cast<int>(h), cx, cy, win_half);
     const int step = std::max(1, static_cast<int>(0.3 / res));
-    // 局部障碍聚类只允许在机器人附近的窗口内扩张. 以前 BFS 从窗口内的墙点
-    // 出发会沿整张连通墙一路蔓延到全图 (310k 格), 再被 15Hz /scan 反复触发,
-    // 把单线程 spinner 卡在 updateCostmap(), action goal/status 全部饿死.
-    const int local_x0 = std::max(0, cx - win_half);
-    const int local_x1 = std::min(static_cast<int>(w) - 1, cx + win_half);
-    const int local_y0 = std::max(0, cy - win_half);
-    const int local_y1 = std::min(static_cast<int>(h) - 1, cy + win_half);
-
-    // /scan 点先一次性标记到全图栅格(3x3), 否则 isObstacleCell 每次查询都
-    // 全量扫描 ~1000 个点, 聚类 BFS 一次就是几十万次点遍历.
-    std::vector<char> scan_cells;
     if (scan_fresh) {
-      scan_cells.assign(static_cast<size_t>(w) * h, 0);
       // 按**米**膨胀 (5cm 物理半径), 不能按格写死 3x3: res=0.05 时每点扩 0.15m,
       // res=0.10 时就是 0.30m —— 0.8m 门洞两侧各被吃掉 0.15m, 直接过不去。
       // 用 floor 而不是 round: res=0.1 时 0.05/0.1=0.5 会被 round 成 1 格 (0.10m),
@@ -5331,37 +5319,18 @@ private:
       for (const auto & pt : scan_points) {
         const int lx = static_cast<int>((pt.x - ox) / res);
         const int ly = static_cast<int>((pt.y - oy) / res);
-        for (int oy2 = -scan_dilate; oy2 <= scan_dilate; ++oy2) {
-          for (int ox2 = -scan_dilate; ox2 <= scan_dilate; ++ox2) {
-            const int mx = lx + ox2;
-            const int my = ly + oy2;
-            if (mx < 0 || mx >= static_cast<int>(w) ||
-                my < 0 || my >= static_cast<int>(h)) { continue; }
-            scan_cells[static_cast<size_t>(my) * w + mx] = 1;
-          }
-        }
+        window.markScan(lx, ly, scan_dilate);
       }
     }
-
-    auto isObstacleCell = [&](int mx, int my) -> bool {
-      if (mx < local_x0 || mx > local_x1 || my < local_y0 || my > local_y1) {
-        return false;
-      }
-      if (map->data[my * w + mx] >= 100) { return true; }
-      return scan_fresh && scan_cells[my * w + mx] == 1;
-    };
 
     for (int dy = -win_half; dy <= win_half; dy += step) {
       for (int dx = -win_half; dx <= win_half; dx += step) {
         const int mx = cx + dx;
         const int my = cy + dy;
-        if (mx < 0 || mx >= static_cast<int>(w) || my < 0 || my >= static_cast<int>(h)) { continue; }
-        if (visited[static_cast<size_t>(my) * w + mx]) { continue; }
-        if (!isObstacleCell(mx, my)) { continue; }
+        if (!window.claim(mx, my, map->data)) { continue; }
 
         std::queue<std::pair<int, int>> cluster_q;
         cluster_q.push({mx, my});
-        visited[static_cast<size_t>(my) * w + mx] = 1;
         // 每个连通域再按 0.5m 分块, 每块一个小圆。
         // 以前一个连通域只出一个"质心 + 半径=包围盒半对角"的圆: 6m 长的一整面墙
         // 会变成 r≈3m 的巨圆, DWA 的 clearance = |p-obs| - r 直接变负 -> 候选全丢,
@@ -5382,9 +5351,7 @@ private:
             const int ny = ny4[i];
             // 聚类必须限制在机器人附近的窗口内: 整面连通墙会一路蔓延到全图
             // (实测 30 万格), 分块 map 再叠加一次, 单线程 spinner 会被拖住。
-            if (nx < local_x0 || nx > local_x1 || ny < local_y0 || ny > local_y1) { continue; }
-            if (visited[static_cast<size_t>(ny) * w + nx]) { continue; }
-            if (isObstacleCell(nx, ny)) { visited[static_cast<size_t>(ny) * w + nx] = 1; cluster_q.push({nx, ny}); }
+            if (window.claim(nx, ny, map->data)) { cluster_q.push({nx, ny}); }
           }
         }
 
@@ -5562,15 +5529,10 @@ private:
       static_cast<int>(std::ceil(inflation_radius_ / res)),
       std::max(1, static_cast<int>(std::ceil(robot_radius_ / res))) + 1);
     const int l_safety = std::max(1, static_cast<int>(std::ceil(robot_radius_ / res)));
-    const std::vector<int8_t> ldisplay =
+    local_costmap.data =
       core::inflatedCostmap(raw, static_cast<unsigned int>(lw),
                             static_cast<unsigned int>(lw), l_safety, l_inflate);
 
-    local_costmap.data.resize(lw * lw);
-    for (int i = 0; i < lw * lw; ++i) {
-      // 膨胀安全环显示为 99, 真实障碍 raw 仍是 100.
-      local_costmap.data[i] = ldisplay[i];
-    }
     local_costmap_pub_.publish(local_costmap);
     if (mb_) { mb_->publishLocalMap(local_costmap); }
 
