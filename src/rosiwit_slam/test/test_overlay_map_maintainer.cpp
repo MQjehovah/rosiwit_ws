@@ -2660,3 +2660,241 @@ TEST(OverlaySnapshot, OverlayMetaCarriesVolatilityAndState)
     EXPECT_NE(meta[0].flags & VoxelMeta::kNovel, 0);
     EXPECT_EQ(meta[0].flags & VoxelMeta::kVolatile, 0);
 }
+
+TEST(OverlayReview, SwitchingFromObserveCannotCommitTheOpenVisit)
+{
+    for (bool use_config : {false, true}) {
+        OverlayMapMaintainer m;
+        m.configure(VisitDriver::cfg(1));
+        m.setBaseMap("", mkModel(mkCloud({{5., 0, 0}})));
+        VisitDriver d{m};
+        d.look(4.6, 0., V3D(5., 0, 0));
+        d.look(6.6, 0., V3D(5., 0, 0));
+        if (use_config) m.configure(VisitDriver::cfg(2));
+        else m.setVolatilityMode(rosiwit_slam::change_learning::Mode::Apply);
+        d.look(6.6, -3., V3D(5., 0, 0));
+        d.look(6.6, -5.5, V3D(5., 0, 0));
+        EXPECT_EQ(stateOf(metaAt(m, 0)), OccState::Unknown);
+    }
+}
+
+TEST(OverlayReview, VisitsAreIndependentOfSessionAndDayWeightUnits)
+{
+    for (int unit : {2, 3}) {
+        SCOPED_TRACE(unit);
+        auto cfg = VisitDriver::cfg(2);
+        cfg.persistency_unit = unit;
+        OverlayMapMaintainer m;
+        m.configure(cfg);
+        m.setBaseMap("", mkModel(mkCloud({{5., 0, 0}})));
+        VisitDriver d{m};
+        d.visit(V3D(5., 0, 0));
+        const float w = metaAt(m, 0).w;
+        EXPECT_EQ(stateOf(metaAt(m, 0)), OccState::Occupied);
+        d.visit(V3D(5., 0, 0));
+        EXPECT_EQ(stateOf(metaAt(m, 0)), OccState::Confirmed);
+        EXPECT_FLOAT_EQ(metaAt(m, 0).w, w);
+    }
+}
+
+TEST(OverlayReview, DayZeroCountsFirstCandidateAndFree)
+{
+    auto cfg = testCfg();
+    cfg.persistency_unit = 3;
+    OverlayMapMaintainer m;
+    m.configure(cfg);
+    m.setBaseMap("", mkModel(mkCloud({{5., 0, 0}})));
+    const float before = metaAt(m, 0).w;
+    feed(m, poseAt(0., 5.), {{8., 0, 0}});
+    EXPECT_EQ(m.overlaySize(), 1u);
+    feed(m, poseAt(0., 86405.), {{-1., 0, 0}});
+    EXPECT_NEAR(metaAt(m, 0).w, before - 8*kT, 1e-6);
+}
+
+TEST(OverlayReview, ObserveCannotSupplyUncommittedBridgeAnchors)
+{
+    for (int mode : {1, 2}) {
+        SCOPED_TRACE(mode);
+        OverlayMapMaintainer m;
+        auto cfg = VisitDriver::cfg(mode);
+        cfg.volatility_half_life = 1.;
+        m.configure(cfg);
+        m.setBaseMap("", mkModel(mkCloud({{5., 0, 0}})));
+        VisitDriver d{m};
+        for (int i = 0; i < 3; ++i) d.visit(V3D(5., 0, 0));
+        auto cloud = mkCloud({{5., 0, 0}});
+        std::vector<float> w, q;
+        std::vector<uint8_t> anchor;
+        ASSERT_TRUE(m.keepMatchable(cloud, w, q, anchor));
+        ASSERT_EQ(q.size(), 1u);
+        EXPECT_GT(q.front(), 0.f);
+        ASSERT_EQ(anchor.size(), 1u);
+        EXPECT_EQ(anchor.front(), mode == 2 ? 1u : 0u);
+    }
+}
+
+TEST(OverlayReview, ConfirmedAnchorSuspendedByOneTrustedFree)
+{
+    auto model = std::make_shared<MapModel>();
+    model->push(mkPt(5, 0, 0), VoxelMeta{VoxelMeta::kOccConfirmed, 1.f, .1f});
+    OverlayMapMaintainer m;
+    m.configure(VisitDriver::cfg(2));
+    m.setBaseEmbeddedWeights(true);
+    m.setBaseMap("", model);
+    auto anchor = [&]() {
+        auto cloud = mkCloud({{5., 0, 0}});
+        std::vector<float> w, q;
+        std::vector<uint8_t> a;
+        EXPECT_TRUE(m.keepMatchable(cloud, w, q, a));
+        EXPECT_EQ(a.size(), 1u);
+        return !a.empty() && a.front();
+    };
+    ASSERT_TRUE(anchor());
+    feed(m, poseAt(0., 10.), {{8., 0, 0}});
+    feed(m, poseAt(2., 11.), {{-1., 0, 0}});
+    EXPECT_FALSE(anchor());
+    for (int mode : {0, 1, 2}) {
+        m.configure(VisitDriver::cfg(mode));
+        EXPECT_FALSE(anchor()) << mode;
+    }
+    EXPECT_FLOAT_EQ(metaAt(m, 0).v, .1f);
+}
+
+TEST(OverlayReview, PendingPromotionCannotReinsertADemotedPoint)
+{
+    auto model = std::make_shared<MapModel>();
+    model->push(mkPt(5, 0, 0), VoxelMeta{VoxelMeta::kNovel, 120*kT, .5f});
+    OverlayMapMaintainer m;
+    m.configure(eliteCfg());
+    m.setBaseEmbeddedWeights(true);
+    m.setBaseMap("", model);
+    feed(m, poseAt(0., 10.), {{5., 0, 0}});
+    ASSERT_EQ(takePromotions(m), 1);
+    feed(m, poseAt(2., 11.), {{6., 0, 0}});
+    feed(m, poseAt(4., 12.), {{-1., 0, 0}});
+    ASSERT_EQ(takeDemotions(m), 1);
+    CloudType::Ptr delta;
+    m.popOverlayDelta(delta);
+    EXPECT_TRUE(!delta || delta->empty());
+}
+
+TEST(OverlayReview, LastFreeAndLaterRaysUpdateMissingLayerOnly)
+{
+    // One or two FREE views empty the weight. The visit must still be
+    // settled against the original surface, without adding placeholder points.
+    for (int ticks : {8, 16}) {
+        SCOPED_TRACE(ticks);
+        auto cfg = VisitDriver::cfg(2);
+        auto model = std::make_shared<MapModel>();
+        model->push(mkPt(5, 0, 0), VoxelMeta{VoxelMeta::kOccConfirmed, ticks*kT, .1f});
+        OverlayMapMaintainer m;
+        m.configure(cfg);
+        m.setBaseEmbeddedWeights(true);
+        m.setBaseMap("", model);
+        VisitDriver d{m};
+        d.look(6.6, -6., V3D(7., -6., 0.));
+        auto pass = [&] {
+            d.look(4.6, 0., V3D(8., 0., 0.));
+            d.look(6.6, 0., V3D(2., 0., 0.));
+            d.look(6.6, -3., V3D(7., -3., 0.));
+            d.look(6.6, -5.5, V3D(7., -5.5, 0.));
+        };
+        pass();
+        ASSERT_EQ(m.volatilityStats().tombstones, 1u);
+        pass();
+        ASSERT_EQ(m.snapshotBaseModel()->size(), 1u);
+        cfg.persist_hits = 1;
+        cfg.novel_min_cluster = 1;
+        m.configure(cfg);
+        d.look(4.6, 0., V3D(5., 0., 0.));
+        const auto saved = m.snapshotBaseModel();
+        ASSERT_EQ(saved->size(), 2u);
+        const double r = std::exp2(-1. / 8.);
+        EXPECT_NEAR(saved->meta[1].v, (.1*r + 1-r)*r, 1e-6);
+        EXPECT_FLOAT_EQ(saved->meta[1].w, 8*kT);
+        EXPECT_NE(stateOf(saved->meta[1]), OccState::Confirmed);
+    }
+}
+
+TEST(OverlayReview, ReclaimDoesNotEraseRebirthOrReviveOldMeta)
+{
+    for (float x : {1.f, std::nextafter(1.f, 2.f)}) {
+        SCOPED_TRACE(x);
+        OverlayMapMaintainer m;
+        auto cfg = testCfg();
+        m.configure(cfg);
+        m.setBaseMap("", mkModel(mkCloud({})));
+        feed(m, poseAt(0., 1.), {{1., 0, 0}});
+        cfg.novel_min_cluster = 1000;
+        m.configure(cfg);
+        feed(m, poseAt(0., 2.), {{4., 0, 0}});
+        ASSERT_EQ(m.persistencyTicksAt(V3D(1.,0,0)), -1);
+        cfg.novel_min_cluster = 1;
+        m.configure(cfg);
+        feed(m, poseAt(0., 3.), {{x, 0, 0}});
+        EXPECT_EQ(m.snapshotOverlay()->size(), 1u);
+        m.reclaim();
+        EXPECT_EQ(m.snapshotOverlay()->size(), 1u);
+        auto snap = m.snapshotBaseModel();
+        m.annotateBaseWeights(*snap);
+        ASSERT_EQ(snap->size(), 1u);
+        pcl::PointCloud<pcl::PointXYZI> display;
+        ASSERT_TRUE(m.buildWeightedXI(display, .3f));
+        EXPECT_EQ(display.size(), 1u);
+        EXPECT_EQ(snap->points->points[0].x, x);
+    }
+}
+
+TEST(OverlayReview, DynamicMaskExpiresWithoutAnotherDeletionAndResetsOnMapChange)
+{
+    for (int scenario : {0, 1, 2}) {
+        OverlayMapMaintainer m;
+        auto cfg = testCfg();
+        cfg.dynamic_enabled = true;
+        cfg.dynamic_ttl_frames = 2;
+        m.configure(cfg);
+        m.setBaseMap("", mkModel(mkCloud({})));
+        feed(m, poseAt(0., 1.), {{1., 0, 0}});
+        cfg.novel_min_cluster = 1000;
+        m.configure(cfg);
+        feed(m, poseAt(0., 2.), {{4., 0, 0}});
+        const IMapMaintainer& reader = m;
+        auto before = reader.dynamicVoxelsSnapshot();
+        ASSERT_TRUE(before && before->keys && !before->keys->empty());
+        if (scenario == 2) {
+            cfg.dynamic_enabled = false;
+            m.configure(cfg);
+            EXPECT_FALSE(reader.dynamicVoxelsSnapshot());
+            cfg.dynamic_enabled = true;
+            m.configure(cfg);
+            EXPECT_FALSE(reader.dynamicVoxelsSnapshot());
+        } else if (scenario == 1) m.setBaseMap("other", mkModel(mkCloud({{1., 0, 0}})));
+        else for (int i = 3; i <= 5; ++i) feed(m, poseAt(0., i), {{4., 0, 0}});
+        auto after = reader.dynamicVoxelsSnapshot();
+        EXPECT_TRUE(!after || !after->keys || after->keys->empty());
+        EXPECT_FALSE(before->keys->empty());
+    }
+}
+
+TEST(OverlayReview, LegacyImmediateDoesNotOverrideVolatilityOrDeath)
+{
+    auto cfg = testCfg();
+    cfg.volatility_mode = 2;
+    cfg.legacy_match_w_min_zero_immediate = true;
+    cfg.match_w_min = 0;
+    OverlayMapMaintainer m;
+    m.configure(cfg);
+    m.setBaseEmbeddedWeights(true);
+    auto model = std::make_shared<MapModel>();
+    model->push(mkPt(5,0,0), VoxelMeta{VoxelMeta::kVolatile, 128*kT, .8f});
+    m.setBaseMap("", model);
+    feed(m, poseAt(0.,1.), {{5.,0,0}});
+    EXPECT_EQ(takePromotions(m), 0);
+    m.setBaseMap("", mkModel(mkCloud({})));
+    feed(m, poseAt(0.,2.), {{1.,0,0}});
+    ASSERT_EQ(takePromotions(m), 1);
+    cfg.novel_min_cluster = 1000;
+    m.configure(cfg);
+    feed(m, poseAt(0.,3.), {{4.,0,0}});
+    EXPECT_EQ(takeDemotions(m), 1);
+}

@@ -80,6 +80,8 @@ MapModelPtr MapModel::downsampleVoxel(float voxel) const {
     for (size_t i = 0; i < size(); ++i) {
         const PointType& p = points->points[i];
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+        // A retired representative must not claim the voxel before a live replacement.
+        if (i < meta.size() && (meta[i].flags & (VoxelMeta::kDrop | VoxelMeta::kDead))) continue;
         const int32_t ix = static_cast<int32_t>(std::floor(p.x * inv));
         const int32_t iy = static_cast<int32_t>(std::floor(p.y * inv));
         const int32_t iz = static_cast<int32_t>(std::floor(p.z * inv));

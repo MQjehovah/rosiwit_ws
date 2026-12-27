@@ -75,7 +75,7 @@ public:
     };
 
     void configure(Mode mode, const map_evidence::VParams& p) {
-        mode_ = mode;
+        setMode(mode);
         params_ = p.valid() ? p : map_evidence::VParams{};
     }
     Mode mode() const { return mode_; }
@@ -101,9 +101,15 @@ public:
     SurfaceState view(const visit_tracker::SurfaceKey& k, const SurfaceState& committed) const;
 
     /// 判死前转交：记住这个表面的 V 与状态和它的代表点。
-    void remember(const visit_tracker::SurfaceKey& k, const SurfaceState& st, const Eigen::Vector3f& rep);
-    /// 同体素、离旧代表点 <= kSameLayerM 的记录：取走并删除（一次复现只用一次）。
-    bool recall(int64_t voxel, const Eigen::Vector3f& rep, SurfaceState& out);
+    // Surface ids are unique within a maintainer. Return an evicted id so
+    // the caller can retire its pending unit lookup as well.
+    uint32_t remember(const visit_tracker::SurfaceKey& k, const SurfaceState& st, const Eigen::Vector3f& rep);
+    bool recall(int64_t voxel, const Eigen::Vector3f& rep, SurfaceState& out, uint32_t* retired = nullptr);
+    bool missingPosition(const visit_tracker::SurfaceKey& k, Eigen::Vector3f& rep) const;
+    void settleMissing(const visit_tracker::Conclusion& c, bool trusted_entry);
+    template<class Sink> void forEachMissing(Sink sink) const {
+        for (const auto& kv : tombs_) sink(kv.first, kv.second.rep);
+    }
     void forget(const visit_tracker::SurfaceKey& k);
     void clearTombstones();
     void clearTentative();
@@ -116,7 +122,7 @@ private:
         SurfaceState st;
         Eigen::Vector3f rep = Eigen::Vector3f::Zero();
     };
-    void count(const SurfaceState& before, const SurfaceState& after, int sign);
+    void count(const SurfaceState& before, const SurfaceState& after);
 
     Mode mode_ = Mode::Off;
     map_evidence::VParams params_;

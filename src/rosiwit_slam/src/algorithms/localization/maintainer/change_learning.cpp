@@ -7,11 +7,15 @@
 namespace rosiwit_slam {
 namespace change_learning {
 
-void Learner::count(const SurfaceState& before, const SurfaceState& after, int sign) {
-    n_volatile_ = static_cast<uint32_t>(static_cast<int>(n_volatile_) +
-                                        sign * ((after.volatile_flag ? 1 : 0) - (before.volatile_flag ? 1 : 0)));
-    n_conflict_ = static_cast<uint32_t>(static_cast<int>(n_conflict_) +
-                                        sign * ((after.conflict ? 1 : 0) - (before.conflict ? 1 : 0)));
+void Learner::count(const SurfaceState& before, const SurfaceState& after) {
+    if (before.volatile_flag != after.volatile_flag) {
+        if (after.volatile_flag) ++n_volatile_;
+        else --n_volatile_;
+    }
+    if (before.conflict != after.conflict) {
+        if (after.conflict) ++n_conflict_;
+        else --n_conflict_;
+    }
 }
 
 bool Learner::commit(const visit_tracker::SurfaceKey& k, const visit_tracker::Conclusion& c, bool trusted_entry,
@@ -45,11 +49,11 @@ bool Learner::commit(const visit_tracker::SurfaceKey& k, const visit_tracker::Co
     if (st == before) return false;
     if (mode_ == Mode::Apply) io = st;
     if (it != known_.end()) {
-        count(it->second, st, +1);
+        count(it->second, st);
         it->second = st;
     } else {
         known_[k] = st;
-        count(SurfaceState{}, st, +1);
+        count(SurfaceState{}, st);
     }
     return true;
 }
@@ -67,7 +71,8 @@ SurfaceState Learner::view(const visit_tracker::SurfaceKey& k, const SurfaceStat
     return st;
 }
 
-void Learner::remember(const visit_tracker::SurfaceKey& k, const SurfaceState& st, const Eigen::Vector3f& rep) {
+uint32_t Learner::remember(const visit_tracker::SurfaceKey& k, const SurfaceState& st, const Eigen::Vector3f& rep) {
+    uint32_t retired = 0;
     const auto old = tombs_.find(k);
     if (old != tombs_.end()) {
         tomb_order_.erase(std::remove(tomb_order_.begin(), tomb_order_.end(), k), tomb_order_.end());
@@ -85,22 +90,50 @@ void Learner::remember(const visit_tracker::SurfaceKey& k, const SurfaceState& s
     tomb_order_.push_back(k);
     while (tombs_.size() > kMaxTombstones && !tomb_order_.empty()) {
         const visit_tracker::SurfaceKey oldest = tomb_order_.front();
+        retired = oldest.sid;
         tomb_order_.pop_front();
         tombs_.erase(oldest);
         auto& v = tombs_by_voxel_[oldest.voxel];
         v.erase(std::remove(v.begin(), v.end(), oldest), v.end());
         if (v.empty()) tombs_by_voxel_.erase(oldest.voxel);
     }
+    return retired;
 }
 
-bool Learner::recall(int64_t voxel, const Eigen::Vector3f& rep, SurfaceState& out) {
+bool Learner::missingPosition(const visit_tracker::SurfaceKey& k, Eigen::Vector3f& rep) const {
+    const auto it = tombs_.find(k);
+    if (it == tombs_.end()) return false;
+    rep = it->second.rep;
+    return true;
+}
+
+void Learner::settleMissing(const visit_tracker::Conclusion& c, bool trusted_entry) {
+    // No geometry or W is created. Observe must not change what recall()
+    // will later copy into the production map.
+    if (mode_ != Mode::Apply || c.conflict || c.observed != map_evidence::OccState::Empty ||
+        c.support < visit_tracker::kMinConclusionViews) return;
+    auto it = tombs_.find(c.surface);
+    if (it == tombs_.end()) return;
+    auto& st = it->second.st;
+    if (st.learned() && !trusted_entry) return;
+    const auto flags = static_cast<uint8_t>(map_evidence::encodeState(st.state) |
+                                            (st.volatile_flag ? map_evidence::kVolatileFlag : 0));
+    const auto next = map_evidence::stepVolatility(flags, st.v, c.observed, true, params_);
+    st.state = next.state;
+    st.v = next.v;
+    st.volatile_flag = next.volatile_flag;
+}
+
+bool Learner::recall(int64_t voxel, const Eigen::Vector3f& rep, SurfaceState& out, uint32_t* retired) {
     const auto it = tombs_by_voxel_.find(voxel);
     if (it == tombs_by_voxel_.end()) return false;
-    for (const visit_tracker::SurfaceKey& k : it->second) {
+    // Copy the key. Erasing from the voxel index invalidates references.
+    for (const auto k : it->second) {
         const auto t = tombs_.find(k);
         if (t == tombs_.end()) continue;
         if ((t->second.rep - rep).norm() > static_cast<float>(kSameLayerM)) continue;
         out = t->second.st;
+        if (retired) *retired = k.sid;
         tombs_.erase(t);
         tomb_order_.erase(std::remove(tomb_order_.begin(), tomb_order_.end(), k), tomb_order_.end());
         auto& v = tombs_by_voxel_[voxel];
@@ -114,7 +147,7 @@ bool Learner::recall(int64_t voxel, const Eigen::Vector3f& rep, SurfaceState& ou
 void Learner::forget(const visit_tracker::SurfaceKey& k) {
     const auto it = known_.find(k);
     if (it == known_.end()) return;
-    count(it->second, SurfaceState{}, -1);
+    count(it->second, SurfaceState{});
     known_.erase(it);
 }
 

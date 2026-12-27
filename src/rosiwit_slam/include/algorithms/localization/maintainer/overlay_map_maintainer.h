@@ -45,6 +45,13 @@ public:
     using DeadSet = std::unordered_set<int64_t>;   // 判死体素集 (底图里 w 降到 0 的体素)
     std::string name() const override { return "overlay"; }
     void configure(const MaintainerConfig& cfg) override {
+        std::lock_guard<std::recursive_mutex> lk(m_mu);
+        if (cfg.dynamic_enabled != m_cfg.dynamic_enabled || cfg.dynamic_ttl_frames != m_cfg.dynamic_ttl_frames ||
+            cfg.dynamic_max_keys != m_cfg.dynamic_max_keys) {
+            m_dynamic_dirty = true;
+            std::lock_guard<std::mutex> snapshot_lock(m_dynamic_mu);
+            m_dynamic_snap.reset();
+        }
         m_cfg = cfg;
         // 满票换算成格数只在这里做一次 (0 = 用类默认的一格); 计票时不再碰浮点的配置值。
         m_gain_ticks = m_cfg.persistency_hit_gain > 0 ? map_evidence::gainTicks(m_cfg.persistency_hit_gain) : 1;
@@ -57,11 +64,12 @@ public:
         m_legacy_clock.configure(m_cfg.persistency_session_hours);
         // 变化学习 (2026-12-27, P3): 三档模式、半衰期与滞回、学习半径。参数非法时模块回落到代码默认。
         change_learning::Mode mode = static_cast<change_learning::Mode>(
-            m_cfg.volatility_mode < 0 ? 0 : (m_cfg.volatility_mode > 2 ? 2 : m_cfg.volatility_mode));
+            m_cfg.volatility_mode >= 0 && m_cfg.volatility_mode <= 2 ? m_cfg.volatility_mode : 0);
         map_evidence::VParams vp;
         vp.half_life = m_cfg.volatility_half_life;
         vp.enter = m_cfg.volatility_enter;
         vp.exit = m_cfg.volatility_exit;
+        if (mode != m_learn.mode()) setVolatilityMode(mode);
         m_learn.configure(mode, vp);
         m_isolate_volatile = (mode == change_learning::Mode::Apply);
         m_visits.configure(m_cfg.volatility_range, m_cfg.view_min_trans);
@@ -374,6 +382,8 @@ private:
         bool     was_promoted = false;  // 曾经具备匹配资格: 退出后不再交给重定位器 (从未升格的新结构照旧交)
         bool     has_cnt = false;
         bool     rot_used = false;   // 当前光心位置上的那一次原地旋转确认已经用掉
+        bool     has_free = false;       // day 0 is a valid unit
+        bool     anchor_suspended = false;
         // 证据强度随"观测到本地图点的距离"衰减 -> 每个体素记住自己的代表点 (体素内偏移, 毫米)。
         uint16_t rx = 0, ry = 0, rz = 0;
         Eigen::Vector3f cnt_origin = Eigen::Vector3f::Zero();   // 上次计入时的光心
@@ -385,10 +395,15 @@ private:
         if (!m_base_model || v.pi >= m_base_model->meta.size()) return 0.0f;
         return m_base_model->meta[v.pi].w;
     }
-    /// 账本条目的代表点是不是这个点 (比坐标, 不比下标: 外来模型的下标对不上)。
+    // 模型与叠加层保存的是同一份 float 坐标。近似比较会把回收队列中的旧点也当成新点。
+    static bool samePointCoords(const PointType& a, const PointType& b) {
+        return a.x == b.x && a.y == b.y && a.z == b.z;
+    }
+    /// 账本条目的代表点是不是这个点 (外来底图的坐标允许有舍入误差)。
     bool sameRepresentative(const PersistencyVoxel& v, const PointType& p) const {
         if (!m_base_model || v.pi >= m_base_model->size()) return true;
         const PointType& r = m_base_model->points->points[v.pi];
+        if (!v.from_base) return samePointCoords(r, p);
         return std::fabs(r.x - p.x) < 1e-3f && std::fabs(r.y - p.y) < 1e-3f && std::fabs(r.z - p.z) < 1e-3f;
     }
     /// 叠加层点的 meta (保存用): w 取账本; flags = kNovel, 过了 kStatic 线再加 kStatic; v 取未知
@@ -478,6 +493,7 @@ private:
     void commitVisitLocked(const visit_tracker::ClosedBlock& cb);
     /// 封存的单位结果 -> 访问证据 (只用封存后的结果: 同一单位不能同时生效)。
     void feedVisitsLocked(const view_voting::UnitResult& r);
+    void feedVisitSurfaceLocked(uint32_t sid, bool hit, const Eigen::Vector2f& origin);
     change_learning::SurfaceState stateOfLocked(const PersistencyVoxel& v) const;
     void writeStateLocked(PersistencyVoxel& v, const change_learning::SurfaceState& st);
     void publishEligibilityLocked(const EligibilityChange& c) {
@@ -493,6 +509,7 @@ private:
     change_learning::Learner::Stats m_vol_cache;  // 诊断缓存 (m_diag_mu)
     uint32_t m_visits_open_cache = 0, m_visits_closed_cache = 0, m_visits_dropped_cache = 0;
     bool m_visits_started = false;              // 第一个观测 (或中断后的第一个) 重启访问跟踪
+    uint32_t m_visit_floor = 0;  // ignore units opened before a mode switch or tracking interruption
     uint32_t m_newest_unit_value[4] = {0u, 0u, 0u, 0u};   // 每种单位已见过的最大值
     view_voting::UnitKey m_cur_unit;                      // 正在处理的观测的单位
     uint32_t m_cur_seq = 0;                               // 它的扫描序号
@@ -518,7 +535,6 @@ private:
 
     /// 动态体素快照 (写时复制)。读方不拿账本主锁; 未启用时返回 nullptr。
     std::shared_ptr<const DynamicVoxelSnapshot> dynamicVoxelsSnapshot() const override {
-        if (!m_cfg.dynamic_enabled) return nullptr;
         std::lock_guard<std::mutex> lk(m_dynamic_mu);
         return m_dynamic_snap;
     }
@@ -558,13 +574,14 @@ private:
             m_visits_closed_cache = m_visits.closedCount();
             m_visits_dropped_cache = m_visits.dropped();
         }
-        if (m_cfg.dynamic_enabled && m_dynamic_dirty) {
+        if (m_cfg.dynamic_enabled && (m_dynamic_dirty ||
+            (m_dynamic_expiry >= 0 && m_frame >= m_dynamic_expiry))) {
             m_dynamic_dirty = false;
             buildDynamicSnapshotLocked();
         }
     }
     double persistencyCoverageLocked(const PoseStamped& pose, int* anchor_age, size_t* session_map_pts) const;
-    /// 由账本重建动态体素快照 (持 m_mu); 只在 dynamic_enabled && dirty 时调用。
+    /// 由账本重建动态体素快照 (持 m_mu)，内容变化或到达下一个过期帧时调用。
     void buildDynamicSnapshotLocked();
     struct Diag { double cov = -1.0; int age = 0; size_t pts = 0; };
     Diag m_diag;                                 // 缓存的覆盖率诊断 (m_diag_mu)
@@ -576,6 +593,7 @@ private:
     mutable std::mutex m_dynamic_mu;
     std::shared_ptr<const DynamicVoxelSnapshot> m_dynamic_snap;
     bool m_dynamic_dirty = true;
+    long m_dynamic_expiry = -1;  // first frame requiring a TTL refresh, even with no new deletions
     std::unordered_map<int64_t, uint32_t> m_dynamic_keys;   // 被 free 证据删掉的叠加层体素 -> 删除帧
     mutable std::mutex m_mem_mu;          // 只保护 m_mem_cache (内存诊断缓存)
     mutable std::string m_mem_cache;
@@ -606,7 +624,8 @@ private:
     // L13 位姿图: 变化关键帧缓冲 (pose + 机体系点云 + 采集时的单位)
     struct KfBuf { PoseStamped pose; CloudType::Ptr body; uint32_t unit = 0; Eigen::Vector3f origin; };
     std::vector<KfBuf> m_buf;
-    CloudType::Ptr m_pending_store;   // 新增 overlay 点(供 store 增量插入)
+    // One undelivered promotion per voxel. A later demotion cancels it.
+    std::unordered_map<int64_t, PointType> m_pending_store;
 };
 
 } // namespace rosiwit_slam

@@ -51,7 +51,7 @@ void OverlayMapMaintainer::setBaseMap(const std::string& map_path, const MapMode
     m_cells.clear();
     m_persistency.clear();
     m_last_world.reset();
-    m_pending_store.reset();
+    m_pending_store.clear();
     m_overlay_count = 0;
     // 2026-12-02 审计 A-15: 这些也是按图的状态, 不清会跳图带票/带动态黑名单/版本号漂移
     m_hits.clear();
@@ -61,6 +61,8 @@ void OverlayMapMaintainer::setBaseMap(const std::string& map_path, const MapMode
     m_novel_committed = 0;
     m_pending_remove.clear();
     m_dynamic_keys.clear();
+    m_dynamic_dirty = true;
+    m_dynamic_expiry = -1;
     m_saverev.store(0);
     m_w_votes.store(0);
     m_w_decays.store(0);
@@ -174,6 +176,8 @@ void OverlayMapMaintainer::addPoint(const Eigen::Vector3d& p, uint32_t unit,
                                     const Eigen::Vector3f& origin) {
     // 容量上限: 叠加层长期运行会无限增长。超过上限时整体重置叠加层并告警 —— 底图不动。
     // 2026-12-02 审计 A-8: 只看非底图体素数 (本会话新提交的结构), 重置只丢 overlay 部分。
+    if (!m_pending_remove.empty() && m_cfg.max_voxels > 0 &&
+        m_overlay_count >= static_cast<size_t>(m_cfg.max_voxels)) compactCells();
     if (m_cfg.max_voxels > 0 && m_overlay_count >= static_cast<size_t>(m_cfg.max_voxels)) {
         for (auto it = m_persistency.begin(); it != m_persistency.end();) {
             if (it->second.from_base) { ++it; continue; }
@@ -182,7 +186,7 @@ void OverlayMapMaintainer::addPoint(const Eigen::Vector3d& p, uint32_t unit,
         }
         m_cells.clear();
         m_last_world.reset();
-        m_pending_store.reset();
+        m_pending_store.clear();
         m_hits.clear();
         m_replace.clear();
         m_pending_remove.clear();   // m_cells 已清, 没有几何要回收
@@ -217,11 +221,16 @@ void OverlayMapMaintainer::addPoint(const Eigen::Vector3d& p, uint32_t unit,
         // 已删位置的记录 (任务书 5.1“删除与复现”): 同体素同层复现时继承已确认的变化统计, W 从首票开始,
         // 状态写成待复核 —— 复核前不作锚。
         change_learning::SurfaceState st;
-        if (m_learn.recall(vk, Eigen::Vector3f(bp.x, bp.y, bp.z), st)) {
+        uint32_t retired = 0;
+        if (m_learn.recall(vk, Eigen::Vector3f(bp.x, bp.y, bp.z), st, &retired)) {
+            m_free_sid_vk.erase(retired);
             vm.v = st.v;
-            st.volatile_flag = map_evidence::inheritedVolatileFlag(st.v, st.volatile_flag, m_learn.params());
-            vm.flags = static_cast<uint8_t>((vm.flags & ~(VoxelMeta::kOccStateMask | VoxelMeta::kVolatile)) |
-                                            map_evidence::encodeState(map_evidence::OccState::Occupied) |
+            if (st.learned() && m_learn.mode() == change_learning::Mode::Apply)
+                st.volatile_flag = map_evidence::inheritedVolatileFlag(st.v, st.volatile_flag, m_learn.params());
+            // Empty is the last verified state. The next closed occupied
+            // visit must count as a flip, not a second consecutive hit.
+            if (st.state == map_evidence::OccState::Confirmed) st.state = map_evidence::OccState::Occupied;
+            vm.flags = static_cast<uint8_t>(vm.flags | map_evidence::encodeState(st.state) |
                                             (st.volatile_flag ? VoxelMeta::kVolatile : 0));
         }
         m_base_model->push(bp, vm);
@@ -239,6 +248,7 @@ void OverlayMapMaintainer::addPoint(const Eigen::Vector3d& p, uint32_t unit,
     wRef(pv) = map_evidence::ticksToW(first);
     ++m_saverev;
     ++m_w_votes;
+    m_excl_dirty = true;  // an unpromoted new surface is also excluded
     refreshEligibilityLocked(vk, pv);
 
     const int cx = static_cast<int>(std::floor(p.x() / m_cell));
@@ -250,6 +260,21 @@ void OverlayMapMaintainer::addPoint(const Eigen::Vector3d& p, uint32_t unit,
     q0.x = static_cast<float>(p.x());
     q0.y = static_cast<float>(p.y());
     q0.z = static_cast<float>(p.z());
+    // Static objects can return at exactly the old coordinates before
+    // reclaim(). Reuse that cell entry instead of deleting both copies later.
+    const auto pending = m_pending_remove.find(vk);
+    if (pending != m_pending_remove.end()) {
+        auto& old = pending->second;
+        const auto match = std::find_if(old.begin(), old.end(), [&](const PointType& point) {
+            return samePointCoords(point, q0);
+        });
+        if (match != old.end()) {
+            old.erase(match);
+            if (old.empty()) m_pending_remove.erase(pending);
+            ++m_revision;
+            return;
+        }
+    }
     cell->push_back(q0);
     ++m_overlay_count;
     ++m_revision;   // 工作图点集变了。目标没变 -> m_target_rev 不动。
@@ -412,6 +437,21 @@ void OverlayMapMaintainer::carveBeams(const BeamRays& rays) {
         coordsOf(vk, cx, cy, cz);
         m_trav_cand_blocks.insert(voxelKey(fd8(cx), fd8(cy), fd8(cz)));
     }
+    // Dead layers are not geometry. Index only their bounded in-memory
+    // history against the same beam blocks, including block boundaries.
+    struct Missing { visit_tracker::SurfaceKey key; Eigen::Vector3f rep; };
+    std::unordered_map<int64_t, std::vector<Missing>> missing;
+    if (m_learn.mode() == change_learning::Mode::Apply) {
+        m_learn.forEachMissing([&](visit_tracker::SurfaceKey key, const Eigen::Vector3f& p) {
+            const double margin = std::min(blk, std::max(m_r_free, m_r_hit));
+            auto cell = [&](double x) { return static_cast<int>(std::floor(x / blk)); };
+            for (int x = cell(p.x()-margin); x <= cell(p.x()+margin); ++x)
+                for (int y = cell(p.y()-margin); y <= cell(p.y()+margin); ++y)
+                    for (int z = cell(p.z()-margin); z <= cell(p.z()+margin); ++z)
+                        missing[voxelKey(x,y,z)].push_back({key, p});
+        });
+    }
+    std::vector<visit_tracker::SurfaceKey> missing_keys;
     const int carved = (n + stride - 1) / stride;
     m_carve_rays.reserve(static_cast<size_t>(carved));
     m_ray_cand.reserve(64);
@@ -434,8 +474,20 @@ void OverlayMapMaintainer::carveBeams(const BeamRays& rays) {
         const double t_dy = u.y() != 0.0 ? blk / std::fabs(u.y()) : inf;
         const double t_dz = u.z() != 0.0 ? blk / std::fabs(u.z()) : inf;
         double t_enter = 0.0, first_t = -1.0, last_t = -1.0;
+        missing_keys.clear();
+        m_pts.clear();
         for (int iter = 0; iter < 512 && t_enter < len; ++iter) {
             const int64_t bk = voxelKey(bx, by, bz);
+            if (!missing.empty()) {
+                const auto group = missing.find(bk);
+                if (group != missing.end()) for (const auto& p : group->second) {
+                    const Eigen::Vector3d v = p.rep.cast<double>() - o;
+                    if (v.cross(u).squaredNorm() > std::max(m_r_free*m_r_free, m_r_hit*m_r_hit)) continue;
+                    // Repeated block entries are harmless: the unit takes the strongest vote.
+                    missing_keys.push_back(p.key);
+                    m_pts.push_back(p.rep);
+                }
+            }
             if (m_occ_cnt.count(bk) != 0 || m_trav_cand_blocks.count(bk) != 0) {
                 const double t_exit = std::min(t_max_x, std::min(t_max_y, t_max_z));
                 if (first_t < 0.0) first_t = t_enter;
@@ -447,6 +499,25 @@ void OverlayMapMaintainer::carveBeams(const BeamRays& rays) {
                 by += sy; t_enter = t_max_y; t_max_y += t_dy;
             } else {
                 bz += sz; t_enter = t_max_z; t_max_z += t_dz;
+            }
+        }
+        if (!missing_keys.empty()) {
+            ray_surface::classifyBeamInto(r, m_pts, m_ray_params, m_rels);
+            for (size_t j = 0; j < missing_keys.size(); ++j) {
+                const auto& rel = m_rels[j];
+                if (rel.label != ray_surface::Label::Free && rel.label != ray_surface::Label::Hit) continue;
+                const auto key = missing_keys[j];
+                // A hit vetoes a free ray. Only collectNovel can create geometry.
+                if (m_cur_unit.kind == view_voting::VoteUnit::Session ||
+                    m_cur_unit.kind == view_voting::VoteUnit::Day) {
+                    auto& ev = m_ev[key.sid];
+                    ev.vk = key.voxel;
+                    ev.sid = key.sid;
+                    if (rel.label == ray_surface::Label::Hit) ev.hit_seen = true;
+                    else ev.free = std::max(ev.free, rel.ticks);
+                } else {
+                    m_aggregator.add(m_cur_unit, key.sid, rel, r.origin);
+                }
             }
         }
         if (first_t < 0.0) continue;                     // 整束光不经过任何有东西的块
@@ -564,9 +635,8 @@ void OverlayMapMaintainer::markCounted(PersistencyVoxel& v, const Eigen::Vector3
 void OverlayMapMaintainer::applyFreeResults(const view_voting::UnitKey& u, bool timed_out, bool complete) {
     (void)timed_out;   // 超时封存不单独丢弃穿透: 只有证据不完整才丢 (见下)
     m_aggregator.seal(u, [&](const view_voting::UnitResult& r) {
-        // 封存后的结论才给访问跟踪 (同一单位不能同时生效)。命中照旧给 (W 对命中也不看完整性);
-        // 穿透只在单位完整时给 —— W 路径拒绝的孤立负票, V 路径同样不能收 (任务书 4.2; 2026-12-27 评审)。
-        if (r.kind == view_voting::UnitResult::Kind::Hit) feedVisitsLocked(r);
+        // W keeps direct hits. V needs a complete observation unit in either direction.
+        if (complete && r.kind == view_voting::UnitResult::Kind::Hit) feedVisitsLocked(r);
         if (r.kind != view_voting::UnitResult::Kind::Free) return;   // 这个单位对这个表面有过可信的同面命中
         // 超时封存 (视角长期不变): 只在证据不完整时丢弃穿透 (持久工作图设计 5.2)
         if (!complete) return;                 // 这个单位有观测被丢弃: 不接受孤立的负票
@@ -577,10 +647,11 @@ void OverlayMapMaintainer::applyFreeResults(const view_voting::UnitKey& u, bool 
         auto it = m_persistency.find(vk);
         if (it == m_persistency.end() || it->second.sid != r.surface) return;   // 新表面不背旧账
         PersistencyVoxel& v = it->second;
-        if (v.hit_unit == u.value) return;     // 这个单位有可信的同面命中 (哪怕 0 格): 不扣
-        if (v.free_unit == u.value) return;
+        if (v.hit_applied && v.hit_unit == u.value) return;
+        if (v.has_free && v.free_unit == u.value) return;
         if (v.counted_unit != u.value && !unitIndependent(v, r.origin, u.value)) return;
         v.free_unit = u.value;
+        v.has_free = true;
         markCounted(v, r.origin, u.value);
         wRef(v) = map_evidence::applyFree(wOf(v), -r.net_ticks);   // 减到 0 以下归零 = 判死
         ++m_saverev;      // 衰减/判死也是 w 变化
@@ -775,10 +846,6 @@ void OverlayMapMaintainer::resolveSigmas() {
 namespace {
 inline int floorDiv8(int v) { return (v - (v & 7)) >> 3; }   // 负坐标也按向下取整
 inline int signExtend21(int64_t v) { return static_cast<int>(v & 0x100000 ? v - 0x200000 : v); }
-inline bool samePointCoords(const PointType& a, const PointType& b) {
-    return std::fabs(a.x - b.x) < 1e-6f && std::fabs(a.y - b.y) < 1e-6f &&
-           std::fabs(a.z - b.z) < 1e-6f;
-}
 } // namespace
 
 void OverlayMapMaintainer::occSet(int vx, int vy, int vz) {
@@ -846,18 +913,23 @@ void OverlayMapMaintainer::refreshEligibilityLocked(int64_t vk, PersistencyVoxel
     const VoxelMeta& meta = m_base_model->meta[v.pi];
     bool ok = mapPointMatchable(meta, m_cfg.match_w_min > 0 ? static_cast<float>(m_cfg.match_w_min) : 0.0f,
                                 m_isolate_volatile);
-    if (!ok && m_cfg.legacy_match_w_min_zero_immediate && m_cfg.match_w_min <= 0) ok = true;
+    // The legacy switch relaxes the first weight threshold for new points
+    // only. Never bypass death, exclusion or volatile isolation.
+    if (!ok && m_cfg.legacy_match_w_min_zero_immediate && m_cfg.match_w_min <= 0 &&
+        !v.from_base && map_evidence::isUnitW(meta.w) && meta.w > 0 &&
+        !(meta.flags & (VoxelMeta::kDead | VoxelMeta::kDrop)) &&
+        !(m_isolate_volatile && (meta.flags & VoxelMeta::kVolatile))) ok = true;
     if (ok == v.promoted) return;
     v.promoted = ok;
     if (ok) v.was_promoted = true;
     const PointType& r = m_base_model->points->points[v.pi];
-    if (!m_pending_erase) m_pending_erase.reset(new CloudType());
-    if (!m_pending_store) m_pending_store.reset(new CloudType());
     if (ok) {
         // 升格: store 增量 (流水线 Lifelong 任务取走) + 通知 (帧边界进 provider)。
-        m_pending_store->push_back(r);
+        m_pending_store[vk] = r;
     } else {
         // 降格 (跌破门限、被隔离、判死): store 删除增量 + 通知。点仍在工作图里 (判死的除外, 它按 m_dead_base 丢)。
+        m_pending_store.erase(vk);
+        if (!m_pending_erase) m_pending_erase.reset(new CloudType());
         m_pending_erase->push_back(r);
     }
     ++m_target_rev;   // 目标里的点集变了: 目标缓存失效 (工作图点集没变, m_revision 不动)
@@ -873,16 +945,18 @@ void OverlayMapMaintainer::refreshEligibilityLocked(int64_t vk, PersistencyVoxel
 }
 
 void OverlayMapMaintainer::refreshAllEligibilityLocked() {
-    std::vector<std::pair<int64_t, PersistencyVoxel*>> entries;
-    entries.reserve(m_persistency.size());
-    for (auto& kv : m_persistency) entries.emplace_back(kv.first, &kv.second);
-    for (auto& e : entries) refreshEligibilityLocked(e.first, *e.second);
+    for (auto& entry : m_persistency) {
+        refreshEligibilityLocked(entry.first, entry.second);
+    }
 }
 
 void OverlayMapMaintainer::setVolatilityMode(change_learning::Mode mode) {
     std::lock_guard<std::recursive_mutex> lk(m_mu);
     if (!m_learn.setMode(mode)) return;
+    m_visits.discardOpen();
+    m_visits_started = false;
     m_isolate_volatile = (mode == change_learning::Mode::Apply);
+    if (!m_persistency.empty()) ++m_target_rev;  // invalidate cached anchor masks across modes
     refreshAllEligibilityLocked();       // apply 下带 kVolatile 的点退出匹配; 离开 apply 时恢复
     refreshDiagLocked(PoseStamped());
 }
@@ -913,26 +987,37 @@ void OverlayMapMaintainer::closeDueVisitsLocked() {
         const uint32_t last = m_visits.lastSeq(b);
         bool ready = true;
         for (const auto& kv : m_unit_info) {
-            if (kv.second.min_seq <= last) {
+            if (kv.first.kind == view_voting::VoteUnit::Session ||
+                kv.first.kind == view_voting::VoteUnit::Day) continue;
+            if (kv.second.min_seq >= m_visit_floor && kv.second.min_seq <= last) {
                 ready = false;
                 break;
             }
         }
         if (!ready) continue;
         const visit_tracker::ClosedBlock cb = m_visits.close(b);
-        if (m_learn.mode() != change_learning::Mode::Off) commitVisitLocked(cb);
+        commitVisitLocked(cb);   // off 仍需处理已提交锚点的暂停与恢复，Learner 自行屏蔽学习
     }
 }
 
 void OverlayMapMaintainer::commitVisitLocked(const visit_tracker::ClosedBlock& cb) {
     for (const visit_tracker::Conclusion& c : cb.conclusions) {
         auto it = m_persistency.find(c.surface.voxel);
-        if (it == m_persistency.end() || it->second.sid != c.surface.sid) continue;   // 新表面不背旧账
+        if (it == m_persistency.end() || it->second.sid != c.surface.sid) {
+            m_learn.settleMissing(c, cb.trusted_entry);
+            continue;
+        }
         PersistencyVoxel& v = it->second;
+        if (cb.trusted_entry && !c.conflict && c.observed == map_evidence::OccState::Occupied &&
+            v.anchor_suspended) {
+            v.anchor_suspended = false;
+            if (v.promoted) ++m_target_rev;
+        }
         change_learning::SurfaceState io = stateOfLocked(v);
         const change_learning::SurfaceState before = io;
         if (!m_learn.commit(c.surface, c, cb.trusted_entry, io)) continue;
         if (m_learn.mode() != change_learning::Mode::Apply) continue;
+        if (v.promoted) ++m_target_rev;  // anchor mask or Q may change without crossing the W gate
         if (io.v == before.v && io.state == before.state && io.volatile_flag == before.volatile_flag)
             continue;                       // 只置了冲突标记: meta 没变, 不推进落盘版本
         writeStateLocked(v, io);
@@ -942,18 +1027,33 @@ void OverlayMapMaintainer::commitVisitLocked(const visit_tracker::ClosedBlock& c
 }
 
 void OverlayMapMaintainer::feedVisitsLocked(const view_voting::UnitResult& r) {
-    // 封存的单位结论 -> 访问证据。块按代表点的平面位置; 范围与基线按这个单位第一个观测的位姿。
-    const auto sv = m_free_sid_vk.find(r.surface);
-    if (sv == m_free_sid_vk.end()) return;
-    auto it = m_persistency.find(sv->second);
-    if (it == m_persistency.end() || it->second.sid != r.surface) return;
+    if (r.unit.kind == view_voting::VoteUnit::Session || r.unit.kind == view_voting::VoteUnit::Day) return;
     const auto ui = m_unit_info.find(r.unit);
-    if (ui == m_unit_info.end()) return;
-    int cx = 0, cy = 0, cz = 0;
-    coordsOf(sv->second, cx, cy, cz);
-    const Eigen::Vector3d rep = repPoint(it->second, cx, cy, cz);
-    m_visits.add(visit_tracker::blockOf(rep.x(), rep.y()), visit_tracker::SurfaceKey{sv->second, r.surface},
-                 r.kind == view_voting::UnitResult::Kind::Hit, ui->second.first_pose);
+    if (ui == m_unit_info.end() || ui->second.min_seq < m_visit_floor) return;
+    feedVisitSurfaceLocked(static_cast<uint32_t>(r.surface), r.kind == view_voting::UnitResult::Kind::Hit,
+                           ui->second.first_pose);
+}
+
+void OverlayMapMaintainer::feedVisitSurfaceLocked(uint32_t sid, bool hit, const Eigen::Vector2f& origin) {
+    const auto sv = m_free_sid_vk.find(sid);
+    if (sv == m_free_sid_vk.end()) return;
+    const visit_tracker::SurfaceKey key{sv->second, sid};
+    auto it = m_persistency.find(key.voxel);
+    Eigen::Vector3f rep;
+    if (it != m_persistency.end() && it->second.sid == sid) {
+        if (m_learn.mode() == change_learning::Mode::Off &&
+            stateOfLocked(it->second).state != map_evidence::OccState::Confirmed) return;
+        int cx = 0, cy = 0, cz = 0;
+        coordsOf(key.voxel, cx, cy, cz);
+        rep = repPoint(it->second, cx, cy, cz).cast<float>();
+        if (!hit && !it->second.anchor_suspended) {
+            auto& live = it->second;
+            live.anchor_suspended = true;
+            if (live.promoted &&
+                stateOfLocked(live).state == map_evidence::OccState::Confirmed) ++m_target_rev;
+        }
+    } else if (!m_learn.missingPosition(key, rep)) return;
+    m_visits.add(visit_tracker::blockOf(rep.x(), rep.y()), key, hit, origin);
 }
 
 bool OverlayMapMaintainer::keepMatchable(CloudType::Ptr& cloud, std::vector<float>& w,
@@ -988,20 +1088,18 @@ bool OverlayMapMaintainer::keepMatchable(CloudType::Ptr& cloud, std::vector<floa
         float qi = 0.0f;
         uint8_t ai = 0;
         if (it != m_persistency.end()) {
-            const change_learning::SurfaceState st =
-                m_learn.view(visit_tracker::SurfaceKey{vk, it->second.sid}, stateOfLocked(it->second));
-            // 以模型里的真实标志为底 (kNovel 随文件落盘, 与 from_base 不是一回事), 只覆盖状态位与易变位。
-            uint8_t flags = m_base_model && it->second.pi < m_base_model->meta.size()
-                                ? m_base_model->meta[it->second.pi].flags
-                                : static_cast<uint8_t>(it->second.from_base ? 0 : VoxelMeta::kNovel);
-            flags = static_cast<uint8_t>((flags & ~(VoxelMeta::kOccStateMask | VoxelMeta::kVolatile)) |
-                                         map_evidence::encodeState(st.state) |
-                                         (st.volatile_flag ? VoxelMeta::kVolatile : 0));
-            const auto elig = map_evidence::classify(flags, wOf(it->second), st.v, commit_min_w, anchor_min_w,
-                                                     m_learn.params(), isolate, st.conflict);
+            // 桥接会冻结 anchor 并据此授权写图，只有诊断 Q 可以使用 observe 的试算状态。
+            const auto committed = stateOfLocked(it->second);
+            const auto st = m_learn.view({vk, it->second.sid}, committed);
+            const uint8_t flags = m_base_model && it->second.pi < m_base_model->meta.size()
+                                      ? m_base_model->meta[it->second.pi].flags
+                                      : static_cast<uint8_t>(it->second.from_base ? 0 : VoxelMeta::kNovel);
+            const bool conflict = it->second.anchor_suspended || (isolate && st.conflict);
+            const auto elig = map_evidence::classify(flags, wOf(it->second), committed.v, commit_min_w,
+                                                     anchor_min_w, m_learn.params(), isolate, conflict);
             if (elig == map_evidence::Eligibility::Dead || elig == map_evidence::Eligibility::Unmatchable) continue;
             wi = wOf(it->second);
-            qi = map_evidence::anchorQ(wi, flags, st.v);
+            qi = map_evidence::anchorQ(wi, map_evidence::encodeState(st.state), st.v);
             ai = (elig == map_evidence::Eligibility::Anchor) ? 1u : 0u;
         }
         c.points[keep] = p;
@@ -1021,19 +1119,25 @@ void OverlayMapMaintainer::killVoxelLocked(int64_t vk, PersistencyVoxel& v, bool
     const bool from_base = v.from_base;
     // 已删位置的记录 (任务书 5.1“删除与复现”): 移除几何前把 V、状态转交给有界内存, 同层复现时继承。
     if (m_base_model && v.pi < m_base_model->meta.size() &&
-        map_evidence::decodeState(m_base_model->meta[v.pi].flags) != map_evidence::OccState::Unknown) {
+        ((dynamic_evidence && m_learn.mode() == change_learning::Mode::Apply) ||
+         map_evidence::decodeState(m_base_model->meta[v.pi].flags) != map_evidence::OccState::Unknown)) {
         int cx = 0, cy = 0, cz = 0;
         coordsOf(vk, cx, cy, cz);
-        m_learn.remember(visit_tracker::SurfaceKey{vk, v.sid}, stateOfLocked(v),
-                         repPoint(v, cx, cy, cz).cast<float>());
+        const uint32_t retired = m_learn.remember({vk, v.sid}, stateOfLocked(v),
+                                                  repPoint(v, cx, cy, cz).cast<float>());
+        if (retired) m_free_sid_vk.erase(retired);
+        m_free_sid_vk[v.sid] = vk;
+    } else {
+        m_free_sid_vk.erase(v.sid);
     }
-    m_learn.forget(visit_tracker::SurfaceKey{vk, v.sid});
-    m_free_sid_vk.erase(v.sid);       // 表面代号 -> 体素键 的映射随账本条目一起消失
+    m_learn.forget({vk, v.sid});
     // 2026-12-02: 已经在目标里的点死了 -> 目标内容变了, 目标缓存要重建 (重建时判死快照把它剔掉)。
     // 2026-12-27: 退出匹配也发通知 (provider / store 里的点要删), 由 refreshEligibilityLocked 统一做。
     // 2026-12-02: 判死的统一出口 (free 证据归零 / 帧龄衰减 / 容量重置)。先写 meta 再动账本:
     // wRef 指向共享工作图的 meta[pi], 调用方 erase 账本条目后 v 就悬空了。
     wRef(v) = 0.0f;
+    if (m_base_model && v.pi < m_base_model->meta.size())
+        m_base_model->meta[v.pi].flags |= VoxelMeta::kDrop;
     ++m_saverev;      // 判死改变了要写出的点集 (以前漏了这一笔)
     refreshEligibilityLocked(vk, v);
     occClear(signExtend21(vk >> 42), signExtend21((vk >> 21) & 0x1FFFFF), signExtend21(vk & 0x1FFFFF));
@@ -1181,9 +1285,6 @@ obs_ledger::SubmitResult OverlayMapMaintainer::submitObservationLocked(
         m_ledger.noteCommitted(obs.id);
         return res;
     }
-    ++m_frame;
-    m_novel_votes = 0;
-    m_novel_committed = 0;
     if (m_aggregator.sealed(obs.unit)) {           // 迟到: 这个单位已经封存 (例如视角持续 60 s 后机器人还停着)
         m_ledger.noteCommitted(obs.id);
         return obs_ledger::SubmitResult::LateSealedUnit;
@@ -1193,6 +1294,9 @@ obs_ledger::SubmitResult OverlayMapMaintainer::submitObservationLocked(
         m_ledger.noteCommitted(obs.id);
         return res;
     }
+    ++m_frame;
+    m_novel_votes = 0;
+    m_novel_committed = 0;
     const uint32_t unit = obs.unit.value;
     m_cur_unit = obs.unit;
     m_cur_seq = obs.id.scan_seq;
@@ -1214,11 +1318,15 @@ obs_ledger::SubmitResult OverlayMapMaintainer::submitObservationLocked(
     // 恢复处所在的块没有离开证明), 累计里程判离开, 离开已证的块核对水位后关闭并把结论交给学习器。
     {
         const double px = pose.trans.x(), py = pose.trans.y();
-        if (!m_visits_started || m_visit_interrupt.exchange(false)) {
+        const bool interrupted = m_visit_interrupt.exchange(false);
+        if (!m_visits_started || interrupted) {
+            m_visit_floor = obs.id.scan_seq;
             m_visits.restart(px, py);
             m_visits_started = true;
         }
+        const auto jumps = m_visits.interrupts();
         m_visits.update(px, py, obs.stamp);
+        if (m_visits.interrupts() != jumps) m_visit_floor = obs.id.scan_seq;
         closeDueVisitsLocked();
         m_visits.noteObservation(px, py, obs.id.scan_seq);
     }
@@ -1234,6 +1342,16 @@ obs_ledger::SubmitResult OverlayMapMaintainer::submitObservationLocked(
         carveBeams(world);
     }
     // 3) 命中即时应用 (每个单位每个表面只应用最强的一次)
+    // A day or session is a W budget, not a viewpoint. Aggregate this
+    // scan's hit-over-free result; VisitTracker still requires a baseline.
+    if (obs.unit.kind == view_voting::VoteUnit::Session || obs.unit.kind == view_voting::VoteUnit::Day) {
+        const bool complete = !unitIncompleteLocked(obs.unit);
+        for (const auto& kv : m_ev) {
+            const auto& e = kv.second;
+            if (complete && (e.hit_seen || e.free > 0))
+                feedVisitSurfaceLocked(e.sid, e.hit_seen, pose.trans.head<2>().cast<float>());
+        }
+    }
     applyHits(unit);
     // 4) 新结构沉淀: 与 fitness 解耦, 只看几何证据
     if (!m_cfg.pose_graph) {
@@ -1397,7 +1515,7 @@ void OverlayMapMaintainer::collectNovel(const PoseStamped& pose, const CloudType
         // 误判, 27 个点只剩 26 个)。可靠的穿透只取消这一帧没再看到的旧候选 (见循环之后)。
         const Eigen::Vector3f s(n.p.x, n.p.y, n.p.z);
         CandidateVoxel& cand = m_hits[kv.first];
-        if (cand.last_unit != unit && candidateIndependent(cand, origin, s, unit)) {
+        if ((!cand.has_origin || cand.last_unit != unit) && candidateIndependent(cand, origin, s, unit)) {
             if (cand.votes < 0xFFFF) ++cand.votes;
             cand.last_unit = unit;
             const bool by_baseline = cand.has_origin && reachedByBaseline(cand.origin, origin);
@@ -1546,8 +1664,12 @@ double OverlayMapMaintainer::persistencyCoverageLocked(const PoseStamped& pose,
 }
 
 void OverlayMapMaintainer::popOverlayDeltaLocked(CloudType::Ptr& out) {
-    out = m_pending_store;
-    m_pending_store.reset();
+    out.reset();
+    if (m_pending_store.empty()) return;
+    out.reset(new CloudType());
+    out->reserve(m_pending_store.size());
+    for (const auto& entry : m_pending_store) out->push_back(entry.second);
+    m_pending_store.clear();
 }
 
 // w-map 段级融合 (走出子图覆盖时的一次性记账):
@@ -1672,6 +1794,10 @@ void OverlayMapMaintainer::annotateBaseWeightsRange(MapModel& model, size_t begi
     for (size_t i = begin; i < end; ++i) {
         const PointType& p = pts[i];
         VoxelMeta& m = model.meta[i];
+        if (m.flags & (VoxelMeta::kDead | VoxelMeta::kDrop)) {
+            m.flags |= VoxelMeta::kDrop;
+            continue;
+        }
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
             m.flags |= VoxelMeta::kDrop;
             continue;
@@ -1737,11 +1863,14 @@ void OverlayMapMaintainer::buildDynamicSnapshotLocked() {
     const size_t cap = static_cast<size_t>(std::max(1, m_cfg.dynamic_max_keys));
     if (m_dynamic_keys.size() > cap) m_dynamic_keys.clear();   // 异常增长: 宁可不用
     keys->reserve(m_dynamic_keys.size() * 2 + 8);
+    m_dynamic_expiry = -1;
     for (auto it = m_dynamic_keys.begin(); it != m_dynamic_keys.end();) {
         const long age = m_frame - static_cast<long>(it->second);
         if (age > ttl) {
             it = m_dynamic_keys.erase(it);
         } else {
+            const long expiry = static_cast<long>(it->second) + ttl + 1;
+            if (m_dynamic_expiry < 0 || expiry < m_dynamic_expiry) m_dynamic_expiry = expiry;
             keys->insert(it->first);
             ++it;
         }
@@ -1775,7 +1904,10 @@ bool OverlayMapMaintainer::buildWeightedXI(pcl::PointCloud<pcl::PointXYZI>& out,
     std::unordered_set<uint64_t> seen;
     if (need_dedup) seen.reserve(pts.size() / 2 + 8);
     out.reserve(pts.size());
-    for (const auto& p : pts) {
+    for (size_t i = 0; i < pts.size(); ++i) {
+        if (i < m_base_model->meta.size() &&
+            (m_base_model->meta[i].flags & (VoxelMeta::kDrop | VoxelMeta::kDead))) continue;
+        const PointType& p = pts[i];
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
         const int32_t ix = static_cast<int32_t>(std::floor(p.x * inv));
         const int32_t iy = static_cast<int32_t>(std::floor(p.y * inv));
@@ -1818,6 +1950,7 @@ MapModelPtr OverlayMapMaintainer::snapshotBaseModelVoxel(float leaf) const {    
     seen.reserve(pts.size() / 2 + 8);
     out->reserve(pts.size() / 2 + 8);
     for (size_t i = 0; i < pts.size(); ++i) {
+        if (i < meta.size() && (meta[i].flags & (VoxelMeta::kDrop | VoxelMeta::kDead))) continue;
         const PointType& p = pts[i];
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
         const int32_t ix = static_cast<int32_t>(std::floor(p.x * inv));

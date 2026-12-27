@@ -199,6 +199,20 @@ TEST(ChangeLearning, InvalidParamsFallBackToDefaults) {
     EXPECT_EQ(l.mode(), Mode::Apply);
 }
 
+TEST(ChangeLearning, ForgetRemovesDiagnosticContributions) {
+    Learner l;
+    l.configure(Mode::Apply, {});
+    SurfaceState io;
+    io.volatile_flag = true;
+    l.commit(kS, conflict(), true, io);
+    ASSERT_EQ(l.stats().conflicts, 1u);
+    ASSERT_EQ(l.stats().volatile_n, 1u);
+    l.forget(kS);
+    EXPECT_EQ(l.stats().learned, 0u);
+    EXPECT_EQ(l.stats().conflicts, 0u);
+    EXPECT_EQ(l.stats().volatile_n, 0u);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
