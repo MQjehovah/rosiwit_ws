@@ -348,6 +348,9 @@ global_costmap_topic: "/global_costmap"
 local_costmap_topic: "/local_costmap"
 goal_status_topic: "/goal_status"
 diagnostics_topic: "/nav_diagnostics"
+# 导航调试状态：debug_hmi 的导航插件 + 画布叠加 (std_msgs/String JSON，含路径/footprint/安全区/覆盖统计)
+nav_debug_state_topic: "/nav/debug/state"
+nav_debug_state_rate: 2.0
 tracked_obstacles_topic: "/tracked_obstacles"
 
 # ---- 传感器 fail-safe ----

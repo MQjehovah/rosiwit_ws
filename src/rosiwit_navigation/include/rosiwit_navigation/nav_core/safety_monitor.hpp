@@ -129,6 +129,13 @@ public:
     return last_stop_poly_;
   }
   int lastStopCount() const { return last_stop_count_; }
+  /// Effective slowdown / approach zone (base frame) from the last evaluation.
+  /// In dynamic geometry mode this is the footprint + braking + lookahead box.
+  const std::vector<std::pair<double, double>> & lastSlowPolygon() const
+  {
+    return last_slow_poly_;
+  }
+  int lastSlowCount() const { return last_slow_count_; }
   int lastPointCount() const { return last_point_count_; }
   bool lastStopIsDynamic() const { return last_stop_dynamic_; }
   const std::string & lastGeometryKind() const { return last_geometry_kind_; }
@@ -162,6 +169,8 @@ private:
   // 诊断: 上一次实际生效的 STOP 区与命中数 (见 lastStopPolygon())
   mutable std::vector<std::pair<double, double>> last_stop_poly_;
   mutable int last_stop_count_ = 0;
+  mutable std::vector<std::pair<double, double>> last_slow_poly_;
+  mutable int last_slow_count_ = 0;
   mutable int last_point_count_ = 0;
   mutable bool last_stop_dynamic_ = false;
   mutable std::string last_geometry_kind_ = "none";

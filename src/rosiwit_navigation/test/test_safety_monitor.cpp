@@ -128,6 +128,37 @@ TEST(SafetyMonitor, DynamicStopUsesBrakingDistance)
   EXPECT_NE(slow.state, "STOP");
 }
 
+TEST(SafetyMonitor, DynamicSlowPolygonExposedForDiagnostics)
+{
+  SafetyMonitorConfig cfg;
+  cfg.enabled = true;
+  cfg.dynamic_geometry = true;
+  cfg.brake_decel = 0.8;
+  cfg.reaction_time = 0.2;
+  cfg.stop_margin = 0.05;
+  cfg.side_margin = 0.03;
+  cfg.turn_margin = 0.05;
+  cfg.slowdown_lookahead = 0.8;
+  cfg.footprint = {{-0.25, -0.33}, {0.55, -0.33}, {0.55, 0.33}, {-0.25, 0.33}};
+  cfg.stop_max_points = 100;
+  cfg.slowdown_max_points = 0;
+  cfg.stop_trigger_frames = 1;
+  cfg.stop_release_frames = 1;
+  cfg.slowdown_trigger_frames = 1;
+  cfg.slowdown_release_frames = 1;
+  cfg.approach_enabled = false;
+
+  SafetyMonitor monitor;
+  monitor.configure(cfg);
+  const std::vector<Point> points{{1.0, 0.0}};
+  const auto result = monitor.filter(VelocityCommand(0.5, 0.0, 0.0), points);
+  EXPECT_EQ(result.state, "SLOWDOWN");
+  EXPECT_EQ(monitor.lastSlowCount(), 1);
+  ASSERT_FALSE(monitor.lastSlowPolygon().empty());
+  ASSERT_FALSE(monitor.lastStopPolygon().empty());
+  EXPECT_GT(monitor.lastSlowPolygon()[1].first, monitor.lastStopPolygon()[1].first);
+}
+
 TEST(SafetyMonitor, DynamicStopSideAllowsNarrowAisle)
 {
   SafetyMonitorConfig cfg;

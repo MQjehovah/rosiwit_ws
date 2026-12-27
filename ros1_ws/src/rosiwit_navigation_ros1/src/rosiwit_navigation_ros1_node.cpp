@@ -317,6 +317,9 @@ private:
     pnh_.param<std::string>("local_costmap_topic", local_costmap_topic_, "/local_costmap");
     pnh_.param<std::string>("goal_status_topic", goal_status_topic_, "/goal_status");
     pnh_.param<std::string>("diagnostics_topic", diagnostics_topic_, "/nav_diagnostics");
+    pnh_.param<std::string>("nav_debug_state_topic", nav_debug_state_topic_, "/nav/debug/state");
+    pnh_.param<double>("nav_debug_state_rate", nav_debug_state_rate_, 2.0);
+    nav_debug_state_rate_ = std::min(10.0, std::max(0.5, nav_debug_state_rate_));
     // 运动指标 (jerk/横向加速度/跟踪误差/停车次数): 只读日志, 不影响控制
     pnh_.param<bool>("motion_metrics_enabled", motion_metrics_enabled_, true);
     pnh_.param<std::string>("motion_metrics_csv", motion_metrics_csv_, "");
@@ -1560,6 +1563,7 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     local_costmap_pub_ = nh_.advertise<nav_msgs::OccupancyGrid>(local_costmap_topic_, 1, true);
     goal_status_pub_ = nh_.advertise<std_msgs::String>(goal_status_topic_, 1, true);
     diagnostics_pub_ = nh_.advertise<std_msgs::String>(diagnostics_topic_, 1);
+    nav_debug_pub_ = nh_.advertise<std_msgs::String>(nav_debug_state_topic_, 1);
     tracked_obs_pub_ = nh_.advertise<visualization_msgs::MarkerArray>(tracked_obstacles_topic_, 1);
     // 车体轮廓: idle 也按 1Hz 发布, 供 RViz 调试 (与兼容层同话题, 数据一致)
     footprint_pub_ = nh_.advertise<geometry_msgs::PolygonStamped>("robot_footprint", 1);
@@ -1628,6 +1632,9 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
       &RosiwitNavigationRos1Node::replanningCheck, this);
     diagnostics_timer_ = nh_.createTimer(
       ros::Duration(1.0), &RosiwitNavigationRos1Node::diagnosticsCallback, this);
+    nav_debug_timer_ = nh_.createTimer(
+      ros::Duration(1.0 / std::max(0.5, nav_debug_state_rate_)),
+      &RosiwitNavigationRos1Node::navDebugStateCallback, this);
     if (!teleop_topic_.empty()) {
       teleop_sub_ = nh_.subscribe(teleop_topic_, 5,
                                   &RosiwitNavigationRos1Node::teleopCallback, this);
@@ -4721,6 +4728,235 @@ private:
        << ",\"max_ms\":" << v.back()
        << ",\"over_100ms\":" << over100 << "}";
     return os.str();
+  }
+
+  static std::string navJsonEscape(const std::string & in)
+  {
+    std::ostringstream o;
+    for (unsigned char c : in) {
+      switch (c) {
+        case '"': o << "\\\""; break;
+        case '\\': o << "\\\\"; break;
+        case '\n': o << "\\n"; break;
+        case '\r': o << "\\r"; break;
+        case '\t': o << "\\t"; break;
+        default:
+          if (c < 0x20) { o << ' '; }
+          else { o << static_cast<char>(c); }
+          break;
+      }
+    }
+    return o.str();
+  }
+
+  static const char * localizationHealthName(core::LocalizationHealth h)
+  {
+    switch (h) {
+      case core::LocalizationHealth::READY: return "READY";
+      case core::LocalizationHealth::LIMITED: return "LIMITED";
+      case core::LocalizationHealth::HOLD: return "HOLD";
+      case core::LocalizationHealth::LOST: return "LOST";
+    }
+    return "UNKNOWN";
+  }
+
+  /// /nav/debug/state (std_msgs/String, JSON): one topic for debug_hmi nav plugin
+  /// + canvas overlay. Geometry is in map frame; footprint is in base frame.
+  void navDebugStateCallback(const ros::TimerEvent &)
+  {
+    publishNavDebugState();
+  }
+
+  void publishNavDebugState()
+  {
+    if (!nav_debug_pub_) { return; }
+    std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
+    updateCurrentPose();
+    const ros::Time now = ros::Time::now();
+    const double px = current_pose_.pose.position.x;
+    const double py = current_pose_.pose.position.y;
+    const double pyaw = yawFromQuat(current_pose_.pose.orientation);
+    const bool pose_valid = current_pose_.header.frame_id == global_frame_;
+    const double cy = std::cos(pyaw), sy = std::sin(pyaw);
+    auto jnum = [](double v) {
+      if (!std::isfinite(v)) { return std::string("null"); }
+      std::ostringstream s; s << v; return s.str();
+    };
+    auto jstr = [](const std::string & v) {
+      return std::string("\"") + navJsonEscape(v) + "\"";
+    };
+    auto write_poly = [&](std::ostream & o, const std::vector<std::pair<double, double>> & poly) {
+      o << "[";
+      for (size_t i = 0; i < poly.size(); ++i) {
+        if (i) { o << ","; }
+        o << "[" << jnum(poly[i].first) << "," << jnum(poly[i].second) << "]";
+      }
+      o << "]";
+    };
+    auto transform_poly = [&](const std::vector<std::pair<double, double>> & src) {
+      std::vector<std::pair<double, double>> out;
+      out.reserve(src.size());
+      for (const auto & q : src) {
+        out.emplace_back(px + cy * q.first - sy * q.second,
+                         py + sy * q.first + cy * q.second);
+      }
+      return out;
+    };
+
+    geometry_msgs::Twist cmd_snapshot;
+    bool cmd_input_zero = true;
+    {
+      std::lock_guard<std::mutex> olk(output_mu_);
+      cmd_snapshot = last_published_cmd_;
+      cmd_input_zero = last_cmd_input_zero_.load();
+    }
+
+    const geometry_msgs::PoseStamped & gpose =
+      (has_effective_goal_ && !effective_goal_pose_.header.frame_id.empty())
+      ? effective_goal_pose_ : goal_pose_;
+    const bool goal_valid = !gpose.header.frame_id.empty();
+    const double gx = gpose.pose.position.x;
+    const double gy = gpose.pose.position.y;
+    const double gyaw = yawFromQuat(gpose.pose.orientation);
+
+    const auto & ros_path = current_path_.poses;
+    const size_t path_n = ros_path.size();
+    const size_t path_max = 240;
+    const size_t path_stride = path_n > path_max ? (path_n + path_max - 1) / path_max : 1;
+    std::ostringstream path_os;
+    path_os << "[";
+    size_t path_emitted = 0;
+    for (size_t i = 0; i < path_n; i += path_stride) {
+      const auto & q = ros_path[i];
+      if (path_emitted++) { path_os << ","; }
+      path_os << "[" << jnum(q.pose.position.x) << "," << jnum(q.pose.position.y)
+              << "," << jnum(yawFromQuat(q.pose.orientation)) << "]";
+    }
+    if (path_n > 0 && (path_n - 1) % path_stride != 0) {
+      const auto & q = ros_path[path_n - 1];
+      if (path_emitted++) { path_os << ","; }
+      path_os << "[" << jnum(q.pose.position.x) << "," << jnum(q.pose.position.y)
+              << "," << jnum(yawFromQuat(q.pose.orientation)) << "]";
+    }
+    path_os << "]";
+
+    const core::LocalizationHealth lh = localizationHealthState();
+    std::vector<std::pair<double, double>> stop_map, slow_map;
+    const bool safety_zone_valid = safety_enabled_ &&
+      (last_safety_state_ == "STOP" || last_safety_state_ == "SLOWDOWN" ||
+       last_safety_state_ == "APPROACH");
+    if (safety_zone_valid) {
+      stop_map = transform_poly(safety_monitor_.lastStopPolygon());
+      slow_map = transform_poly(safety_monitor_.lastSlowPolygon());
+    }
+    const core::EdgeCleaningState & active_edge =
+      coverage_active_ ? coverage_edge_state_ : edge_state_;
+    const core::CoverageStats cov_stats =
+      (coverage_grid_.ready() ? coverage_grid_.stats() : core::CoverageStats{});
+
+    std::ostringstream os;
+    os << "{\"version\":1,\"stamp\":" << jnum(now.toSec())
+       << ",\"frame\":" << jstr(global_frame_)
+       << ",\"state\":" << jstr(navigationStateName())
+       << ",\"goal_status\":" << jstr(goal_status_)
+       << ",\"navigating\":" << (is_navigating_ ? "true" : "false")
+       << ",\"planning\":" << (planning_active_ ? "true" : "false")
+       << ",\"paused\":" << (is_paused_ ? "true" : "false")
+       << ",\"task_active\":" << (task_active_ ? "true" : "false")
+       << ",\"recovery\":{\"stage\":" << static_cast<int>(recovery_stage_)
+       << ",\"attempts\":" << recovery_attempts_
+       << ",\"replan_count\":" << replan_count_
+       << ",\"replan_fail\":" << replan_fail_count_ << "}"
+       << ",\"pose\":{\"valid\":" << (pose_valid ? "true" : "false")
+       << ",\"x\":" << jnum(px) << ",\"y\":" << jnum(py)
+       << ",\"yaw\":" << jnum(pyaw) << "}"
+       << ",\"goal\":{\"valid\":" << (goal_valid ? "true" : "false")
+       << ",\"x\":" << jnum(gx) << ",\"y\":" << jnum(gy)
+       << ",\"yaw\":" << jnum(gyaw) << "}"
+       << ",\"velocity\":{\"cmd_v\":" << jnum(cmd_snapshot.linear.x)
+       << ",\"cmd_w\":" << jnum(cmd_snapshot.angular.z)
+       << ",\"input_zero\":" << (cmd_input_zero ? "true" : "false")
+       << ",\"v\":" << jnum(current_velocity_.linear.x)
+       << ",\"w\":" << jnum(current_velocity_.angular.z) << "}"
+       << ",\"planner\":{\"name\":" << jstr(planner_name_)
+       << ",\"profile\":" << jstr(motion_profile_)
+       << ",\"controller\":" << jstr(active_controller_name_.empty() ? controller_name_ : active_controller_name_)
+       << ",\"path_controller\":" << jstr(path_controller_name_)
+       << ",\"coverage_controller\":" << jstr(coverage_controller_name_)
+       << ",\"plan_ms\":" << jnum(last_plan_ms_)
+       << ",\"path_points\":" << path_n
+       << ",\"path_turn_deg\":" << jnum(last_path_turn_deg_)
+       << ",\"fallback\":" << (last_plan_used_fallback_.load() ? "true" : "false")
+       << ",\"plan_truncated\":" << (plan_truncated_ ? "true" : "false")
+       << ",\"goal_tolerance\":" << jnum(planner_goal_tolerance_)
+       << ",\"robot_radius\":" << jnum(robot_radius_)
+       << ",\"inflation_radius\":" << jnum(inflation_radius_)
+       << ",\"footprint_aware\":" << ((planner_strategy_ && planner_strategy_->supportsFootprint()) ? "true" : "false")
+       << "}"
+       << ",\"localization\":{\"health\":" << jstr(localizationHealthName(lh))
+       << ",\"health_id\":" << static_cast<int>(lh)
+       << ",\"scale\":" << jnum(slamHealthScale())
+       << ",\"matching\":" << jnum(last_slam_matching_)
+       << ",\"degrade_matching\":" << jnum(slam_degrade_matching_)
+       << ",\"loc_status\":" << static_cast<int>(last_slam_status_)
+       << ",\"slam_mode\":" << static_cast<int>(last_slam_pipeline_mode_)
+       << ",\"source_age\":" << jnum(last_slam_info_stamp_.isZero() ? -1.0 : (now - last_slam_info_stamp_).toSec())
+       << "}"
+       << ",\"goal_pose\":[" << jnum(gx) << "," << jnum(gy) << "," << jnum(gyaw) << "]"
+       << ",\"path\":" << path_os.str()
+       << ",\"footprint\":[";
+    for (size_t i = 0; i < configured_footprint_.size(); ++i) {
+      if (i) { os << ","; }
+      os << "[" << jnum(configured_footprint_[i].first) << ","
+         << jnum(configured_footprint_[i].second) << "]";
+    }
+    os << "],\"safety\":{\"enabled\":" << (safety_enabled_ ? "true" : "false")
+       << ",\"state\":" << jstr(last_safety_state_)
+       << ",\"scale\":" << jnum(last_safety_scale_)
+       << ",\"hard_stop\":" << (last_safety_hard_stop_ ? "true" : "false")
+       << ",\"stop_count\":" << safety_monitor_.lastStopCount()
+       << ",\"slow_count\":" << safety_monitor_.lastSlowCount()
+       << ",\"point_count\":" << safety_monitor_.lastPointCount()
+       << ",\"threshold\":" << safety_monitor_.lastThreshold()
+       << ",\"slowdown_enabled\":" << (safety_slowdown_enabled_ ? "true" : "false")
+       << ",\"dynamic\":" << (safety_dynamic_geometry_ ? "true" : "false")
+       << ",\"geometry_kind\":" << jstr(safety_monitor_.lastGeometryKind())
+       << ",\"stop_polygon\":";
+    write_poly(os, stop_map);
+    os << ",\"slow_polygon\":";
+    write_poly(os, slow_map);
+    os << "}"
+       << ",\"coverage\":{\"active\":" << (coverage_active_ ? "true" : "false")
+       << ",\"state\":" << jstr(coverage_state_)
+       << ",\"partial\":" << (coverage_partial_ ? "true" : "false")
+       << ",\"completion_reason\":" << jstr(coverage_completion_reason_)
+       << ",\"ready\":" << (coverage_grid_.ready() ? "true" : "false")
+       << ",\"rate\":" << jnum(cov_stats.coverageRate())
+       << ",\"total\":" << cov_stats.total
+       << ",\"covered\":" << cov_stats.covered
+       << ",\"uncovered\":" << cov_stats.uncovered
+       << ",\"blocked\":" << cov_stats.blocked
+       << ",\"obstacle\":" << cov_stats.obstacle
+       << ",\"unknown\":" << cov_stats.unknown
+       << ",\"dynamic_cells\":" << (coverage_grid_.ready() ? coverage_grid_.dynamicCount() : 0)
+       << ",\"sweep_width\":" << jnum(coverage_sweep_width_)
+       << ",\"tool_offset_x\":" << jnum(coverage_config_.tool_offset_x)
+       << ",\"tool_offset_y\":" << jnum(coverage_config_.tool_offset_y)
+       << ",\"tool_width\":" << jnum(coverage_config_.tool_width)
+       << "}"
+       << ",\"edge\":{\"enabled\":" << (edge_cleaning_enabled_ ? "true" : "false")
+       << ",\"active\":" << ((edge_side_ != 0 || (coverage_active_ && coverage_edge_side_ != 0)) ? "true" : "false")
+       << ",\"side\":" << (coverage_active_ && coverage_edge_side_ ? coverage_edge_side_ : edge_side_)
+       << ",\"tracking\":" << (active_edge.tracking ? "true" : "false")
+       << ",\"lost\":" << (active_edge.lost ? "true" : "false")
+       << ",\"gap\":" << jnum(active_edge.gap)
+       << ",\"confidence\":" << jnum(active_edge.confidence)
+       << ",\"reason\":" << jstr(active_edge.reason)
+       << "}"
+       << "}";
+    std_msgs::String msg;
+    msg.data = os.str();
+    nav_debug_pub_.publish(msg);
   }
 
   void diagnosticsCallback(const ros::TimerEvent &)
@@ -8469,6 +8705,8 @@ private:
   std::string local_costmap_topic_ = "/local_costmap";
   std::string goal_status_topic_ = "/goal_status";
   std::string diagnostics_topic_ = "/nav_diagnostics";
+  std::string nav_debug_state_topic_ = "/nav/debug/state";
+  double nav_debug_state_rate_ = 2.0;
   std::string tracked_obstacles_topic_ = "/tracked_obstacles";
   double map_timeout_ = 2.0;
   double scan_timeout_ = 0.5;
@@ -8596,6 +8834,7 @@ private:
   ros::Publisher local_costmap_pub_;
   ros::Publisher goal_status_pub_;
   ros::Publisher diagnostics_pub_;
+  ros::Publisher nav_debug_pub_;
   ros::Publisher footprint_pub_;   // /robot_footprint: idle 也发, RViz 调试用
   ros::Publisher tracked_obs_pub_;
   ros::ServiceServer nav_stop_srv_;
@@ -8621,6 +8860,7 @@ private:
   mutable std::mutex pose_hist_mu_;
   ros::Timer replanning_timer_;
   ros::Timer diagnostics_timer_;
+  ros::Timer nav_debug_timer_;
 
   nav_msgs::OccupancyGrid::ConstPtr current_map_;
   // ---- 位姿: 两个来源、两个坐标系, 分开存 ----

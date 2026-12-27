@@ -401,6 +401,9 @@ SafetyResult SafetyMonitor::filterWithObservation(
   }
   last_stop_poly_ = *stop_poly;
   last_stop_dynamic_ = (stop_poly == &dynamic_stop);
+  const std::vector<std::pair<double, double>> * slow_poly = &config_.slowdown_polygon;
+  if (!dynamic_slow.empty()) slow_poly = &dynamic_slow;
+  last_slow_poly_ = *slow_poly;
   last_point_count_ = static_cast<int>(pts.size());
   last_geometry_kind_ = last_stop_dynamic_ ? "dynamic_polygon" : "polygon";
 
@@ -452,6 +455,12 @@ SafetyResult SafetyMonitor::filterWithObservation(
     for (auto f : base_flags) stop_count += (f != 0) ? 1 : 0;
   }
   last_stop_count_ = stop_count;
+  int slow_count = 0;
+  if (config_.slowdown_enabled) {
+    slow_count = (swept_slow_hits >= 0)
+      ? swept_slow_hits : countPointsInPolygon(pts, *slow_poly);
+  }
+  last_slow_count_ = slow_count;
 
   // 3) 滞回: 连续 trigger 帧才进入, 连续 release 帧才释放.
   const bool stop_hit = stop_count > config_.stop_max_points;
@@ -471,14 +480,7 @@ SafetyResult SafetyMonitor::filterWithObservation(
   std::string state = "PASS";
   double slow_scale = 1.0;
   if (config_.slowdown_enabled) {
-    bool slow_hit;
-    if (swept_slow_hits >= 0) {
-      slow_hit = swept_slow_hits > config_.slowdown_max_points;
-    } else if (!dynamic_slow.empty()) {
-      slow_hit = countPointsInPolygon(pts, dynamic_slow) > config_.slowdown_max_points;
-    } else {
-      slow_hit = countPointsInPolygon(pts, config_.slowdown_polygon) > config_.slowdown_max_points;
-    }
+    const bool slow_hit = slow_count > config_.slowdown_max_points;
     const bool slow_now = new_observation ? updateHysteresis(
       slowdown_active_, slow_trigger_, slow_release_, slow_hit,
       config_.slowdown_trigger_frames, config_.slowdown_release_frames) : slowdown_active_;
