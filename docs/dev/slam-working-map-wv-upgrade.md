@@ -473,9 +473,9 @@ map_convert --old <overlay.pcd> --out <new.pcd> [--base <map.pcd>] [--leaf 0.3]
 
 | 范围 | 结果 |
 | --- | --- |
-| 核心：P4 相关目标 | 全部通过。`test_slam_pipeline` 46（P3 的 33 加 13 个：2 条直接驱动 `runBridge`、1 条新写门授权、1 条授权接线、1 条配置、1 条退出下限、1 条禁写条件接线、1 条探测年龄、5 条端到端）、`test_bridge_controller` 18（新）、`test_stable_structure_verifier` 16（新）、`test_map_policy` 7（加 1）、`test_session_map` 29（加 1） |
-| 核心：全量套件 | 78 个目标（P3 的 76 个加 2 个新模块测试），68 个通过；未通过的 10 个与 P0 基线逐个相同（3 个既有失败，7 个缺 Sophus 头文件编不过）。最后一次全量在复审修复后的代码上重跑 |
-| ROS1 melodic | 库编译通过。16 组全部通过：`test_slam_pipeline` 46、`test_overlay_map_maintainer` 85（含另一会话提交 `2cadf416` 的用例）、`test_map_evidence` 34、`test_session_map` 29、`test_working_map_io` 20、`test_map_update_worker` 16、`test_working_map_visits` 15、`test_bridge_controller` 18（新登记）、`test_stable_structure_verifier` 16（新登记）、`test_change_learning` 11、`test_w_channel` 9、`test_map_model` 9、`test_map_policy` 7、`test_fitness_base_background` 4、`test_beam_extract` 4、`test_working_map_save` 1。最后一次在复审修复后的代码上重跑（中途 WSL 虚拟机重启一次，后 4 组与 ROS2 串行补跑） |
+| 核心：P4 相关目标 | 全部通过。`test_slam_pipeline` 47（P3 的 33 加 14 个：2 条直接驱动 `runBridge`、1 条新写门授权、1 条授权接线、1 条配置、1 条退出下限、1 条禁写条件接线、1 条探测年龄、5 条端到端、1 条追踪配置）、`test_bridge_controller` 18（新）、`test_stable_structure_verifier` 16（新）、`test_voxel_trace` 5（新）、`test_map_policy` 7（加 1）、`test_session_map` 29（加 1）、`test_overlay_map_maintainer` 86（含追踪用例与另一会话的用例） |
+| 核心：全量套件 | 79 个目标（P3 的 76 个加 3 个新模块测试），69 个通过；未通过的 10 个与 P0 基线逐个相同（3 个既有失败，7 个缺 Sophus 头文件编不过）。最后一次全量在追踪钩子加入后重新链接重跑 |
+| ROS1 melodic | 库编译通过。17 组全部通过：`test_slam_pipeline` 47、`test_overlay_map_maintainer` 86（含另一会话提交 `2cadf416` 的用例与追踪用例）、`test_map_evidence` 34、`test_session_map` 29、`test_working_map_io` 20、`test_map_update_worker` 16、`test_working_map_visits` 15、`test_bridge_controller` 18（新登记）、`test_stable_structure_verifier` 16（新登记）、`test_voxel_trace` 5（新登记）、`test_change_learning` 11、`test_w_channel` 9、`test_map_model` 9、`test_map_policy` 7、`test_fitness_base_background` 4、`test_beam_extract` 4、`test_working_map_save` 1。最后一次在追踪钩子加入后的代码上重跑（三路串行） |
 | ROS2 humble | `rosiwit_slam_ros2` 编译通过；42 个用例全过。未上机 |
 | 解耦检查 | 通过：把 W 赋给 intensity 的仍只有 4 处调试导出；没有旧刻度的整数运算。状态机只依赖 std / Eigen；独立验证只依赖 PCL / Eigen；流水线只接线。相对 P0 基线，`localization_pipeline.cpp` 增加 844 行、`overlay_map_maintainer.cpp` 增加 650 行（后者是 P2 / P3 与另一会话的） |
 
@@ -484,3 +484,11 @@ map_convert --old <overlay.pcd> --out <new.pcd> [--base <map.pcd>] [--leaf 0.3]
 **评审修复（2026-12-27，两位评审员：Critical 2、Important 19（两组有重叠）、Minor 30 余条）。** Critical：次峰差只探 ±1 m / ±10° 六个位姿，柱距不是 1 m 的重复货架整排错位会被判“已约束”（未验证写入 + 无界错锁）——改为从本帧匹配上的稳定点里找重复周期加进候选位姿，并补 1.37～3.3 m 柱距的用例；开关关着时旁算在跟踪线程上另建目标（拿维护器锁）、每帧 7 趟最近邻、还打 `[TargetBuild]`——改为冻结点集直接取手里的目标、旁算每 5 帧验证一次。Important：学习锚为空时用没有来源证明的底图点授权新写门（任务书 5.2 禁止）——验证带来源标记，授权只认学习锚；候选授权要连续 3 个新帧验证通过；准备阶段的有效帧要连续；上一段预算漏进下一段；探测重锚落地不退出桥接时既不刷新预算又把修正量算成位移；冻结集为空时每帧重冻结、强制关键帧每帧可触发；次峰差是绝对量惩罚“变化多”——改成相对量；布尔键解析失败静默回落；没有维护器时开关“打开”但状态机不运行；旁算被变化前的旧探测值拉回“回升”；文档漏了准备阶段也不计判丢、准备 3 s 超时、退出在 1 Hz 节拍；“验证不通过 3 s 必隔离”过度承诺；“每帧一次 KD 查询”实为 7 次以上。另按评审补了 10 个用例、删掉状态机里永不触发的“切图”禁写位。
 
 **复审修复（2026-12-27，对上面那一提交）。** Critical：重复周期的候选向量是世界系 8 个方向，货架行斜置（偏 22.5°）时整个漏掉——改为从数据里取（匹配上的稳定点两两作差、按长度与方位分桶数支持），补 10° / 22.5° / 41° 斜置货架的用例。Important：上一轮把“探测重锚落地但底图仍不够”的分支也回到可信跟踪，下一帧就退出子图，保留分支形同虚设——改为只刷新预算、阶段不动；正向写入丢了端到端用例——恢复；验证开销无上界、旁算仍在跟踪线程上付重活——子样本上限 1200、旁算固定小样本、大树不做。Minor 另处理 16 条。
+
+## P4.9 指定体素的逐项追踪（回放工具，出厂关；2026-12-27）
+
+任务书 7.3 要求回放时对指定体素输出观测身份、计票单位、访问号、表面代号、投影距离、判定与拒绝原因、W / V / 状态前后、版本、目标应用时刻。本批加了默认关闭的钩子：`localization.maintainer.trace_voxel: [[x, y, z], ...]`（最多 16 个体素；空 = 关，不打任何行、不做任何事）。行格式与各行的含义见[回放说明 4.2](slam-working-map-wv-replay.md)。
+
+- 实现在维护器的证据落地处（唯一入口、证据聚合、命中与穿透应用、新结构入账、资格翻转），每处最多几行；纯模块 `voxel_trace`（只依赖标准库）负责有界输出与格式，维护器只把字段交进去。
+- 开销：关着时零；开着时每次观测最多 64 行标准输出，放在回放里用，不要在设备上常开。
+- 用例：`test_voxel_trace`（格式、有界、最多 16 个）、`test_overlay_map_maintainer` 的 `OverlayTrace.WatchedVoxelsGetEvidenceLines`（遮挡—搬走场景：证据、命中、穿透、拒绝各一行；没指定体素一行都不打）、`test_slam_pipeline` 的 `TraceVoxelConfigIsReadPerItem`。

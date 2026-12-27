@@ -65,15 +65,24 @@ bag 文件名与哈希、地图目录副本的哈希（回放前 / 后）、配�
 
 调试 JSON（`debugStatsJson`，话题名见 `pose_publisher`）有同一份数据的结构化版本，便于机器处理。
 
-### 4.2 指定体素的逐项输出（**本版没有**）
+### 4.2 指定体素的逐项输出（任务书 7.3）
 
-任务书 7.3 要求“针对指定体素输出观测 ID、计票单位、访问号、表面代号、投影距离、判定及拒绝原因、W/V 与状态前后、版本、目标应用时刻和保存版本”。代码里**没有**这个追踪钩子（全局按 `watch_voxel` 一类关键字搜不到）。本版的替代办法：
+出厂关。在 `localization.maintainer.trace_voxel` 里写最多 16 个体素的世界坐标（`[[x, y, z], ...]`，也接受单个 `[x, y, z]`），标准输出里就会多出以 `[trace]` 开头的行：
 
-- W / V / 状态的前后差：`tools/wmap_diff.py` 按体素给出；
-- 拒绝原因：`[maint] submit` 的按原因计数（聚合，不到体素）；
-- 时间：`[maint] settle` 行带批次与单位号。
+| 行 | 什么时候 | 带什么 |
+| --- | --- | --- |
+| `kind=obs` | 每个被接受且受信的观测开头 | 观测身份 `obs=<地图代号>/<会话>/<传感器>/<扫描序号>@<采集时间>`、`trusted`、计票单位 `unit`、访问号（`visit` 已关闭访问数 + `block=x,y` 访问块） |
+| `kind=rejected` | 观测被唯一入口拒绝时 | 观测身份、`trusted`、`reason`（duplicate / void_untrusted / void_beyond_watermark / void_stale_generation / late_sealed_unit） |
+| `kind=evidence` | 追踪的体素收到一束光的证据 | 表面代号 `sid`、`label=HIT|FREE`、横距 `d`、投影 `s`、票强度 `ticks`、单位、扫描序号 |
+| `kind=hit` / `kind=free` | 命中 / 穿透真正改了 W | `w=<前>-><后>`、`ticks`、落盘版本 `save=<前>-><后>`；穿透行另带 `reason=unit_complete|unit_incomplete` |
+| `kind=new` | 追踪的位置长出新结构并入账 | 新表面代号、首票、`w=0.0000-><后>`、版本前后 |
+| `kind=eligibility` | 追踪的体素匹配资格翻转 | `promoted=<前>-><后>`、`reason=promoted|demoted`、当时的 w / v |
+| `kind=voxel` | 每个观测结束、每个追踪体素一行 | 这个体素在这一帧前后的 w / v / `state` / `promoted`，几何版本 `rev=<前>-><后>`、落盘版本 `save=<前>-><后>`；这一帧里判死的带 `reason=dead_after` |
+| `target_applied` | 匹配目标换到新版本的那一帧（帧边界） | `rev=`（目标版本）、`joint=`、帧时间——按它对上“目标应用时刻” |
 
-要做体素级的逐步追踪，需要加一个默认关闭的钩子（给定体素坐标，打印该体素每次证据事件的全部字段）。这是回放前要补的一项。
+“保存版本”：`[working_map] save` 行带保存的版本号，按 `save=` 与它对上。有界：每次观测最多 64 行，超出的只记一条 `truncated`。
+
+聚合层面仍看 `[maint] submit` / `[maint] settle` 的按原因计数；W / V / 状态的前后差仍可用 `tools/wmap_diff.py` 按体素对。
 
 ## 5. 验收线
 

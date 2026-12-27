@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "slam_core/slam_pipeline.h"
 #include "algorithms/localization/localization_pipeline.h"
+#include "algorithms/localization/local_map/beam_visibility.h"
 #include "slam_core/slam_factory.h"
 #include "slam_core/map_files.h"
 #include "slam_core/map_evidence.h"
@@ -31,6 +32,26 @@ using namespace rosiwit_slam;
 namespace {
 // W 的公开刻度是 0～1；下面写的是格数（旧刻度），乘一格换算。期望值里的格数与归一化之前完全相同。
 constexpr float kT = map_evidence::kTickUnit;
+}
+
+TEST(BeamVisibility, PhysicalOriginGuardUnknownAndDirectSupport) {
+    BeamRays rays;
+    BeamRay r;
+    r.origin = Eigen::Vector3f(1.f,0.f,0.f);
+    r.flags = kBeamValid | kBeamCarve;
+    r.range = 3.f;
+    rays.rays.push_back(r);
+    const Eigen::Vector3f behind(4.4f,0.f,0.f);
+    EXPECT_TRUE(BeamVisibility(rays).hidden(behind));
+    EXPECT_FALSE(BeamVisibility(rays).hidden({4.2f,0.f,0.f}));
+    EXPECT_FALSE(BeamVisibility(rays).hidden({4.5f,.2f,0.f}));
+    EXPECT_FALSE(BeamVisibility(rays).hidden({3.f,0.f,0.f}));
+    rays.rays.front().flags = kBeamValid;
+    EXPECT_FALSE(BeamVisibility(rays).hidden(behind));
+    rays.rays.front() = r;
+    r.range = 3.4f;
+    rays.rays.push_back(r);
+    EXPECT_FALSE(BeamVisibility(rays).hidden(behind));
 }
 
 TEST(SlamPipeline, CreatePipeline) {
@@ -253,8 +274,7 @@ struct LocalizationTestAccess {
                 q.x = x;
                 q.y = y;
                 c->push_back(q);
-                MapUpdateWorker::Job job{MapUpdateWorker::Kind::Merge, pose, c, {}};
-                job.gen = loc->m_map_gen.load();
+                auto job = wmMerge(*loc, pose, c);
                 loc->onMapUpdateJob(job);
             }
         };
@@ -345,8 +365,7 @@ struct LocalizationTestAccess {
                 PointType q{};
                 q.x = x;
                 c->push_back(q);
-                MapUpdateWorker::Job job{MapUpdateWorker::Kind::Merge, pose, c, {}};
-                job.gen = loc->m_map_gen.load();
+                auto job = wmMerge(*loc, pose, c);
                 loc->onMapUpdateJob(job);
             }
         };
@@ -363,18 +382,7 @@ struct LocalizationTestAccess {
                     if (std::fabs(p.x - 4.1f) < 1e-3f) ++n;
             return n;
         };
-        const auto frameEnd = [&] {              // 帧尾: 跟踪线程把地图更新线程交来的增量交给 store
-            CloudType::Ptr d, e;
-            {
-                std::lock_guard<std::mutex> lk(loc->m_store_delta_mu);
-                d = std::move(loc->m_store_delta);
-                loc->m_store_delta.reset();
-                e = std::move(loc->m_store_erase);
-                loc->m_store_erase.reset();
-            }
-            if (e && !e->empty()) loc->m_store->erase(e);
-            if (d && !d->empty()) loc->m_store->insert(d);
-        };
+        const auto frameEnd = [&] { loc->applyStoreBatches(); };
         ASSERT_TRUE(loc->m_store);
         merge(4.1f, 20);
         lifelong();
@@ -386,10 +394,18 @@ struct LocalizationTestAccess {
         lifelong();
         {
             std::lock_guard<std::mutex> lk(loc->m_store_delta_mu);
-            EXPECT_TRUE(loc->m_store_erase && loc->m_store_erase->size() == 1u);
+            ASSERT_FALSE(loc->m_store_batches.empty());
+            auto e = loc->m_store_batches.back().erase;
+            EXPECT_TRUE(e && e->size() == 1u);
         }
         frameEnd();
         EXPECT_EQ(inStore(), 0) << "降格的点从 store 里删掉";
+        merge(4.1f,5);
+        lifelong();
+        merge(8.1f,5);
+        lifelong();
+        frameEnd();
+        EXPECT_EQ(inStore(),0) << "同一帧尾按批次先升后降，不复活";
     }
 
     // 配置: volatility_* 逐键校验, 一个键不合法只拒绝它自己。
@@ -487,8 +503,7 @@ struct LocalizationTestAccess {
             q.x = 5.0f;                        // Merge 任务的点云是世界系: 端点正中底图点 (5, 0, 0)
             q.y = 0.0f;
             c->push_back(q);
-            MapUpdateWorker::Job job{MapUpdateWorker::Kind::Merge, pose, c, {}};
-            job.gen = loc->m_map_gen.load();
+            auto job = wmMerge(*loc, pose, c);
             loc->onMapUpdateJob(job);
         };
         const auto visit = [&] {
@@ -605,8 +620,7 @@ struct LocalizationTestAccess {
                 PointType q{};
                 q.x = x;
                 c->push_back(q);
-                MapUpdateWorker::Job job{MapUpdateWorker::Kind::Merge, pose, c, {}};
-                job.gen = loc->m_map_gen.load();
+                auto job = wmMerge(*loc, pose, c);
                 loc->onMapUpdateJob(job);
             }
         };
@@ -849,6 +863,7 @@ struct LocalizationTestAccess {
         const std::string config = root + "/test.yaml";
         {
             std::ofstream(config) << "localization:\n  bridge:\n    enabled: true\n    new_write_gate: true\n"
+                                     "    independent_motion: true\n    beam_visibility: true\n"
                                      "    budget_tolerance_m: 0.5\n    max_unverified_m: 40\n    max_unverified_s: 90\n"
                                      "  monitor:\n    degraded_fitness: 0.72\n    lost_fitness: 0.55\n"
                                      "  accept:\n    min_coverage: 0.62\n  pipeline:\n    relocalizer: none\n"
@@ -860,6 +875,8 @@ struct LocalizationTestAccess {
         ASSERT_TRUE(loc);
         EXPECT_TRUE(loc->m_bridge_enabled);
         EXPECT_TRUE(loc->m_new_write_gate_enabled);
+        EXPECT_TRUE(loc->m_independent_motion);
+        EXPECT_TRUE(loc->m_beam_visibility);
         EXPECT_DOUBLE_EQ(loc->m_bridge.params().budget_tolerance_m, 0.5);
         EXPECT_DOUBLE_EQ(loc->m_bridge.params().max_unverified_m, 40.0);
         EXPECT_DOUBLE_EQ(loc->m_bridge.params().max_unverified_s, 90.0);
@@ -1036,7 +1053,7 @@ struct LocalizationTestAccess {
         EXPECT_DOUBLE_EQ(loc->m_bridge_last.global_bad_s, 0.0) << "停更 10 s: 不计";
         loc->m_fitness_base_t.store(now_ns);                    // 刚发布
         for (int i = 0; i < 10; ++i) loc->runBridge(p4Res(0.97), true, scan, pose, t += 0.1, false);
-        EXPECT_NEAR(loc->m_bridge_last.global_bad_s, 1.0, 1e-6) << "新鲜且低: 累计 1 s";
+        EXPECT_NEAR(loc->m_bridge_last.global_bad_s, .1, 1e-6) << "同一探测值只计一次";
         // 时间下限: 进入准备之前发布的高分不算 “回升”
         loc->m_bridge.onReanchored();
         loc->m_fitness_base.store(0.95);
@@ -1096,6 +1113,49 @@ struct LocalizationTestAccess {
         EXPECT_FALSE(loc->m_bridge_last.candidate_write);
         EXPECT_FALSE(loc->newWriteGateOk(pose));
     }
+    // 任务书 7.3 的回放工具: localization.maintainer.trace_voxel = [[x, y, z], ...] 逐项读; 坏项忽略并报错; 也接受单个 [x, y, z];
+    // 不是序列时整段忽略并报错。默认空 = 关。
+    static void verifyTraceVoxelConfig() {
+        const std::string root = wmMkRoot();
+        ASSERT_FALSE(root.empty());
+        const auto write = [&](const std::string& path, const std::string& tv) {
+            std::ofstream(path) << "localization:\n  pipeline:\n    relocalizer: none\n    map_maintainer: overlay\n"
+                                   "    motion_prior: constant_velocity\n    matcher: pp_icp\n"
+                                   "    local_map: radius_submap\n  maintainer:\n    shadow: false\n    trace_voxel: "
+                                << tv << "\n";
+        };
+        const std::string c1 = root + "/tv1.yaml";
+        write(c1, "[[1.5, 2.5, 0.0], [4, 5, 6]]");
+        auto a = wmPipe(c1);
+        ASSERT_TRUE(a);
+        ASSERT_EQ(a->m_trace_voxels.size(), 2u);
+        EXPECT_DOUBLE_EQ(a->m_trace_voxels[0].x(), 1.5);
+        EXPECT_DOUBLE_EQ(a->m_trace_voxels[1].z(), 6.0);
+        const std::string c2 = root + "/tv2.yaml";
+        write(c2, "[[1, 2], [3, 4, 5]]");
+        std::ostringstream errs;
+        auto* old_rdbuf = std::cerr.rdbuf(errs.rdbuf());
+        auto b = wmPipe(c2);
+        std::cerr.rdbuf(old_rdbuf);
+        ASSERT_TRUE(b);
+        ASSERT_EQ(b->m_trace_voxels.size(), 1u) << "坏项忽略, 好项保留";
+        EXPECT_DOUBLE_EQ(b->m_trace_voxels[0].y(), 4.0);
+        EXPECT_NE(errs.str().find("trace_voxel"), std::string::npos) << "坏项报错";
+        const std::string c3 = root + "/tv3.yaml";
+        write(c3, "[7, 8, 9]");                       // 单个体素也接受
+        auto c = wmPipe(c3);
+        ASSERT_TRUE(c);
+        ASSERT_EQ(c->m_trace_voxels.size(), 1u);
+        const std::string c4 = root + "/tv4.yaml";
+        write(c4, "{a: 1}");                          // 不是序列: 整段忽略并报错
+        errs.str("");
+        old_rdbuf = std::cerr.rdbuf(errs.rdbuf());
+        auto d = wmPipe(c4);
+        std::cerr.rdbuf(old_rdbuf);
+        ASSERT_TRUE(d);
+        EXPECT_TRUE(d->m_trace_voxels.empty());
+        EXPECT_NE(errs.str().find("trace_voxel"), std::string::npos);
+    }
     // 端到端 (经 onLidar, 真匹配器): 可信起步后正前方出现一堆货物 (1.5 m 高), 底图分数掉到 0.49 ——
     //   开关关: 与以前一样, 判丢耐心耗尽后 LOST; 旁算不会进入局部桥接。
     //   开关开: 不在原判丢前判丢, 进入局部桥接, 状态保持 LOCALIZED; 新写门关着时桥接期间长期工作图不变 (没有写入)。
@@ -1103,12 +1163,21 @@ struct LocalizationTestAccess {
     //     新写门不放行 (任务书 5.2: 缺乏来源证明时禁止据此开新写门)、不写; 授权本身的接线见 verifyNewWriteGateProvenanceWiring。
     //   开关开 + 新写门开 + 独立验证不通过 (底图没有法向, 扇区数为 0): 不放行、不写; 没有独立支撑 → 3 s 后隔离 (判丢)。
     static void verifyBridgeEndToEnd(bool enabled, bool expect_bridging, bool new_write_gate = false,
-                                     bool with_normals = true, bool inject_provenance = false) {
+                                     bool with_normals = true, bool learned_map = false) {
         const std::string root = wmMkRoot();
         ASSERT_FALSE(root.empty());
         const std::string pcd = root + "/room.pcd";
         const std::string cfg = root + "/test.yaml";
         ASSERT_EQ(pcl::io::savePCDFileBinary(pcd, *p4Room(with_normals)), 0);
+        if (learned_map) {
+            auto model = std::make_shared<MapModel>(p4Room(with_normals))->downsampleVoxel(0.3f);
+            for (auto& m : model->meta) {
+                m.w = 1.f;
+                m.flags = VoxelMeta::kStatic | VoxelMeta::kOccConfirmed;
+                m.v = 0.05f;
+            }
+            ASSERT_TRUE(model->save(workingMapPath(pcd)));
+        }
         {
             std::ofstream f(cfg);
             f << "localization:\n";
@@ -1117,7 +1186,8 @@ struct LocalizationTestAccess {
                 if (new_write_gate) f << "    new_write_gate: true\n";
             }
             f << "  pipeline:\n    relocalizer: none\n    motion_prior: constant_velocity\n"
-                 "    local_map: radius_submap\n    matcher: pp_icp\n    monitor: threshold\n"
+                 "    local_map: " << (learned_map ? "keyframe_submap" : "radius_submap") <<
+                 "\n    matcher: pp_icp\n    monitor: threshold\n"
                  "    map_maintainer: overlay\n"
                  "  matcher:\n    voxel_resolution: 0.2\n    max_iterations: 50\n    corr_dist_init: 1.5\n"
                  "    corr_dist_min: 0.5\n    degeneracy_gate: false\n"
@@ -1126,6 +1196,7 @@ struct LocalizationTestAccess {
                  "  session_map:\n    target_refresh_s: 0.3\n    write_fitness_bridging: 0.35\n"
                  "  maintainer:\n    weight_scale: unit\n    shadow: false\n    base_voxel_w: 0.5019607843137255\n"
                  "    match_w_min: 0.5019607843137255\n";
+            if (learned_map) f << "    volatility_mode: apply\n";
         }
         LocalizationPipeline loc;
         ASSERT_TRUE(loc.init(cfg));
@@ -1157,8 +1228,6 @@ struct LocalizationTestAccess {
         const int n_occ = expect_bridging ? 60 : 120;              // 开: 6 s; 关: 12 s (走廊态判丢耐心会延长)
         for (; i < 25 + n_occ; ++i) {
             feed(occ_scan, i);
-            // 合成图上没有学习锚: 正向写入的用例把冻结点集标成“有来源证明”, 看授权之后的放行与投递
-            if (inject_provenance && !loc.m_frozen_stable.empty()) loc.m_frozen_stable.from_learning_anchors = true;
             ever_lost = ever_lost || loc.m_status.load() == ILocalization::LOST;
             reached_bridging = reached_bridging || loc.m_bridge.stage() == bridge::Stage::LocalBridging;
             verified_write = verified_write || loc.m_bridge_last_write;
@@ -1181,7 +1250,7 @@ struct LocalizationTestAccess {
             EXPECT_FALSE(verified_write);
         } else {
             EXPECT_TRUE(reached_bridging) << "进入局部桥接";
-            if (inject_provenance) {
+            if (learned_map) {
                 // 两个开关都开、独立验证连续通过、点集有来源证明: 桥接期间经新写门放行 (原写门在桥接态本来就关着),
                 // 写图任务投递并被写图线程处理。
                 EXPECT_FALSE(ever_lost) << "有独立支撑: 不判丢";
@@ -1342,15 +1411,17 @@ struct LocalizationTestAccess {
         observation->push_back(p);
         PoseStamped pose;
         pose.time = 3;
-        MapUpdateWorker::Job job{MapUpdateWorker::Kind::Merge, pose, observation, {}};
-        job.gen = loc.m_map_gen.load();
+        auto job = wmMerge(loc, pose, observation);
         const auto initial = loc.m_maintainer->version();
         cfg.shadow = true;
         loc.onMapUpdateJob(job);
         EXPECT_TRUE(loc.m_maintainer->version() == initial);
         EXPECT_FALSE(loc.requestWorkingMapSave(loc.m_next_save));
         cfg.shadow = false;
-        for (int i = 0; i < 10; ++i) loc.onMapUpdateJob(job);
+        for (int i = 0; i < 10; ++i) {
+            job = wmMerge(loc, pose, observation);
+            loc.onMapUpdateJob(job);
+        }
         auto version = loc.m_maintainer->version();
         ASSERT_GT(version.geo, initial.geo);
 
@@ -1387,12 +1458,12 @@ struct LocalizationTestAccess {
         EXPECT_EQ(novel, 1u);
 
         // 新楼层相同坐标是原始几何，不能继承旧图未确认点的权重或待插入的增量。
-        loc.m_store_delta = observation;
+        loc.m_store_batches.push_back({nullptr, observation});
         loc.m_target_ready = true;
         data.meta.map_id = std::string(root) + "/floor2";
         data.keyframes[0].cloud = observation;
         ASSERT_TRUE(loc.setMapData(data));
-        EXPECT_FALSE(loc.m_store_delta);
+        EXPECT_TRUE(loc.m_store_batches.empty());
         EXPECT_FALSE(loc.m_target_ready.load());
         ASSERT_EQ(loc.m_model->size(), 1u);
         EXPECT_FLOAT_EQ(loc.m_model->meta.front().w, 128 * kT);
@@ -1485,8 +1556,7 @@ struct LocalizationTestAccess {
             q.y = static_cast<float>(p.y());
             q.z = static_cast<float>(p.z());
             c->push_back(q);
-            MapUpdateWorker::Job job{MapUpdateWorker::Kind::Merge, pose, c, {}};
-            job.gen = loc.m_map_gen.load();
+            auto job = wmMerge(loc, pose, c);
             loc.onMapUpdateJob(job);
         };
 
@@ -1494,8 +1564,11 @@ struct LocalizationTestAccess {
         EXPECT_EQ(raw->updates, 1);
         EXPECT_EQ(raw->last_size, 0);
 
-        // 提交一个 overlay 点, 刷新应带上非空环境.
+        // 未升格的新结构不能作为全局证据。
         merge(V3D(2.0, 0.0, 0.0));
+        lifelong();
+        EXPECT_EQ(raw->last_size, 0);
+        for (int i = 1; i < 16; ++i) merge(V3D(2.0, 0.0, 0.0));
         lifelong();
         EXPECT_GT(raw->updates, 1);
         EXPECT_GT(raw->last_size, 0);
@@ -1509,7 +1582,7 @@ struct LocalizationTestAccess {
             << "旧 overlay 点应已被 free 证据删除";
         cfg.novel_min_cluster = 1;
         loc.m_maintainer->configure(cfg);
-        merge(V3D(2.1, 0.0, 0.0));
+        for (int i = 0; i < 16; ++i) merge(V3D(2.1, 0.0, 0.0));
         loc.m_maintainer->reclaim();   // 回收旧死点, 只保留同体素的新点
         const int before = raw->updates;
         lifelong();
@@ -1809,9 +1882,10 @@ struct LocalizationTestAccess {
         observation->push_back(p);
         PoseStamped pose;
         pose.time = 3;
-        MapUpdateWorker::Job job{MapUpdateWorker::Kind::Merge, pose, observation, {}};
-        job.gen = loc->m_map_gen.load();
-        for (int i = 0; i < 20; ++i) loc->onMapUpdateJob(job);   // 每个任务一票 +8 (入账的那票算第一个): 160 格 >= 128, 已升格
+        for (int i = 0; i < 20; ++i) {
+            auto job = wmMerge(*loc, pose, observation);
+            loc->onMapUpdateJob(job);
+        }
 
         ASSERT_TRUE(wmDriveSave(*loc));
         ASSERT_EQ(loc->m_save_ok_n.load(), 1u);
@@ -2006,6 +2080,18 @@ struct LocalizationTestAccess {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
         return true;
+    }
+    static MapUpdateWorker::Job wmMerge(LocalizationPipeline& loc, const PoseStamped& pose,
+                                        const CloudType::Ptr& world) {
+        MapUpdateWorker::Job job{MapUpdateWorker::Kind::Merge, pose, world, {}};
+        job.gen = loc.m_map_gen.load();
+        auto* m = dynamic_cast<OverlayMapMaintainer*>(loc.m_maintainer.get());
+        job.obs = m->nextObservation(pose, true);
+        CloudType::Ptr body(new CloudType(*world));
+        for (auto& p : body->points)
+            p.getVector3fMap() = (pose.rot.transpose() * (p.getVector3fMap().cast<double>() - pose.trans)).cast<float>().eval();
+        job.rays = wmRays(body);
+        return job;
     }
     static MapUpdateWorker::Job wmObservation(LocalizationPipeline& loc, MapUpdateWorker::Kind kind,
                                               const PoseStamped& pose, const CloudType::Ptr& cloud,
@@ -2370,6 +2456,9 @@ TEST(LocalizationPipeline, BridgeForbiddenConditionsAreWired) {
 }
 TEST(LocalizationPipeline, BridgeProbeAgeAndFloorAreHonoured) {
     LocalizationTestAccess::verifyBridgeProbeAge();
+}
+TEST(LocalizationPipeline, TraceVoxelConfigIsReadPerItem) {
+    LocalizationTestAccess::verifyTraceVoxelConfig();
 }
 TEST(LocalizationPipeline, NewWriteGateStaysShutWithoutIndependentSupport) {
     LocalizationTestAccess::verifyBridgeEndToEnd(true, true, true, false);

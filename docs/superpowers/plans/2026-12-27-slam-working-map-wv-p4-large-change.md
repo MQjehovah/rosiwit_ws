@@ -313,3 +313,5 @@ bridge::Decision m_bridge_shadow;                                           // �
 | 23 | 探测重锚落地但底图分数仍不够 `credible_fitness`：保留桥接（原行为），用 `noteGlobalSupport()` 只刷新预算、清全局不确定度、跳过一帧运动对照；退出桥接才 `onReanchored()`；三处回锚后当帧刷新 `m_bridge_last` | 复审 I-1：上一轮把两个分支都 `onReanchored()`，下一帧 runBridge 会按“可信跟踪却在桥接态”退出子图，保留分支形同虚设；Minor 7：写图门会读到上一帧的候选授权 |
 | 24 | 验证开销上界：候选子样本上限 1200 点（`max_offset_points_cap`）；子样本与主样本相同时省掉当前位姿那一趟；旁算固定小样本（600 / 300 点、不找周期）、冻结点集超过 5000 点不做 | 复审 I-3：覆盖 0.05 时子样本 3000、每帧 36 趟无上界，旁算也在跟踪线程上付 |
 | 25 | 恢复一条正向写入的端到端（把冻结点集标成有来源证明 → 只经新写门放行、任务投递并处理）；补斜置货架、相对次峰差反例、`noteGlobalSupport`、旁算节流、假锁接线、10 m 边界的用例；状态机参数整组回落时报错；`write_fitness_bridging > min_coverage` 时提示；原判丢路径先一步 LOST 时同时退出子图；`m_bridge_last` / `m_bridge_stable` 的跨线程读写加锁；JSON 加 `stable_coverage_ref` | 复审 I-2 与各 Minor |
+
+**补充交付（2026-12-27，任务书 7.3）。** 回放说明 `docs/dev/slam-working-map-wv-replay.md`（分组、跑法、采集、验收线、货架错位注入）；指定体素的逐项追踪钩子（`voxel_trace` 纯模块 + 维护器六处钩子 + `localization.maintainer.trace_voxel` 配置，默认关）。没有做的：底图探测停更的故障注入钩子（只能靠给设备加 CPU 压力近似）。

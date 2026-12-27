@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <atomic>
 #include "slam_core/map_policy.h"
+#include "algorithms/localization/bridge_motion.h"
 #include "algorithms/localization/local_map/session_map.h"
 #include "slam_core/i_localization.h"
 #include "rosiwit_common/executor.hpp"
@@ -254,17 +255,7 @@ private:
     // 工作图 provider 访问锁: 后台建目标线程 (getLocalMap) 与地图更新线程的提交钩子
     // (addWorldPoint 往同一关键帧点云 push_back) 并发 -> 串行化。
     std::mutex m_local_map_mu;
-    // ★工作图落盘 (2026-11-26 根因: 整点丢失) —— 落盘线程做不需要账本的步骤 (降采样 / 压缩 /
-    //   合并 / 写盘); 需要账本的 w 标注由**地图更新线程**在队列空的间隙里分片推进
-    //   (advanceSaveAnnotation, 见 m_map_update)。快照 cloud 按阶段在两个线程间交接,
-    //   同一时刻只有一个线程访问。
-    //   历史: 原实现把整个快照构建同步放在跟踪线程帧尾 (一帧 ~4s -> 帧流中断 -> LOST);
-    //   之后改为跟踪线程每帧推进 ~2ms —— 那是因为账本只有跟踪线程写。2026-11-27 账本写入
-    //   移到地图更新线程后, 标注跟着走: 跟踪线程彻底不碰账本。
-    //   换图 (setMap/setMapData, 持 m_state_mu —— 与 onLidar 互斥) 先置 m_save_abort,
-    //   再 flush 地图更新线程 (手里的一片做完, 之后不再进入标注), 最后等落盘线程离开。
-    //   可 join 的成员线程 (不是 detach): 析构时先停再收。
-    enum class SaveStage { Idle, Downsample, Annotate, Write };
+    // 跟踪线程只投递请求。后台冻结账本版本、保存并在换图互斥区发布。
     std::thread m_save_thread;
     std::mutex m_save_mu;             // 保护下面所有 m_save_* 状态 (阶段之间交接用, 处理期间不持)
     std::condition_variable m_save_cv;
@@ -272,27 +263,16 @@ private:
     bool m_save_req = false;          // 待处理请求 (未开始)
     bool m_save_busy = false;         // 落盘进行中 (任一阶段)
     bool m_save_abort = false;        // 换图 / 析构: 放弃在途落盘 (不写盘)
-    SaveStage m_save_stage = SaveStage::Idle;
-    std::atomic<bool> m_save_annotating{false};   // 快路径: 地图更新线程是否要推进分片 (无任务时零开销)
     bool requestWorkingMapSave(std::chrono::steady_clock::time_point now);
     std::chrono::steady_clock::time_point m_next_save{};
     MapVersion m_saved_version{};
-    MapVersion m_save_req_version{};
     uint64_t m_save_req_gen = 0;      // 请求时刻的地图代号: 保存成功后只清掉同一张图的"待重写"
     // 工作图文件的状态 (2026-12-26, 任务书 3.1)。只在 setMap / setMapData (持 m_state_mu) 里写,
     // 保存线程读, 所以用 atomic。
     std::atomic<bool> m_working_map_rejected{false};       // 认不出的工作图: 不覆盖、不重生成、不保存
     std::atomic<bool> m_working_map_needs_rewrite{false};  // 读入的是旧格式: 下一个允许保存的时间点升级成 U2
     std::string m_save_req_path;      // 请求时刻的工作图路径
-    double m_save_req_vox = 0.3;
-    MapModelPtr m_save_snap;          // 底图快照: Annotate 阶段归地图更新线程, Write 阶段归落盘线程
-    size_t m_save_next = 0;           // 下一个待标注点
-    std::vector<VoxelMeta> m_save_overlay_meta;   // overlay 的完整 meta (与 m_save_overlay 对齐): 保存交接用
-    CloudType::Ptr m_save_overlay;    // 标注完成时拍的 overlay 快照 (地图更新线程拍, 交接给落盘线程)
-    int m_save_slice_frames = 0;      // 诊断: 标注用了多少片
-    double m_save_slice_ms = 0.0;     // 诊断: 分片累计耗时
     void mapSaveWorker();             // 落盘线程
-    void advanceSaveAnnotation();     // 地图更新线程 (队列空时): 预算内推进一片
     void abortMapSaveAndWait();
     // [DumpTurn] 转弯诊断: 原始 IMU 环形缓冲 (~2s), 转储时写盘供离线复现去畸变
     std::deque<IMUSample> m_imu_ring;
@@ -321,6 +301,11 @@ private:
     /// 开关打开时按决策改 m_on_submap 等; 开关关着时只旁算。决策留在 m_bridge_last 供写图门与诊断用。
     void runBridge(const MatchResult& res, bool accepted, const CloudType::Ptr& scan_body,
                    const PoseStamped& out_pose, double stamp, bool corridor_weak_hold);
+    bool m_beam_visibility = false;
+    std::atomic<size_t> m_hidden_points{0};
+    bool m_independent_motion = false;
+    bridge::MotionCheck m_raw_motion;
+    bridge::MotionCheck::Result m_motion_result;
     bool m_bridge_enabled = false;              // localization.bridge.enabled (默认关)
     bool m_new_write_gate_enabled = false;      // localization.bridge.new_write_gate (默认关)
     bridge::BridgeController m_bridge;          // 只在跟踪线程上使用
@@ -328,6 +313,7 @@ private:
     stable_verify::Result m_bridge_stable;        // 本帧的独立稳定结构验证结果 (诊断; 写在跟踪线程, 诊断线程读, 用 m_bridge_diag_mu)
     std::mutex m_bridge_diag_mu;                  // 只保护 m_bridge_last / m_bridge_stable 的跨线程读写
     int m_bridge_verify_runs = 0;                 // 真正做了独立验证的次数 (旁算节流的测试用)
+    std::vector<Eigen::Vector3d> m_trace_voxels;  // 指定体素的逐项追踪 (任务书 7.3; 回放工具), 空 = 关
     bool m_bridge_last_write = false;             // 本帧是不是只经新写门 (验证分支) 放行、原写门没放行 (诊断 / 测试)
     bool m_bridge_motion_ok = true;               // 本帧的短窗运动一致 (子图临时层的准入要用)
     bool m_bridge_forced_kf = false;              // 本次进入准备后是否已强制存过临时层进入帧 (最多一帧)
@@ -567,6 +553,9 @@ private:
         std::shared_ptr<const IMapMaintainer::DeadSet> dead;   // 判死体素快照 (后台过滤用)
         double voxel = 0.3;
         uint64_t generation = 0;
+        int64_t captured = 0;
+        uint64_t segment = 0;
+        uint64_t target_rev = 0;
         // 投递时的模式: true = 桥接 -> 对底图做 GICP 探测 (可发重锚提案);
         //                 false = OPEN -> 只算覆盖率 (fitness_base 指标), 不花 setTarget/GICP 的钱。
         bool solve = false;
@@ -587,7 +576,13 @@ private:
     // 桥接探测的目标缓存 (只在探测线程访问): 底图 KD + GICP 协方差重建一次 ~300~400ms,
     // 每秒重建会把一个核实打满。按"代数/位移/时间"复用, 最多 3s。
     bool m_probe_target_valid = false;
+    CloudType::Ptr m_probe_target_cloud;
     uint64_t m_probe_target_gen = 0;
+    uint64_t m_probe_target_rev = 0;
+    std::atomic<uint64_t> m_probe_segment{1};
+    uint64_t m_reanchor_segment = 0;
+    uint64_t m_reanchor_target_rev = 0;
+    int64_t m_reanchor_captured = 0;
     Eigen::Vector3d m_probe_target_center = Eigen::Vector3d::Zero();
     double m_probe_target_built_s = -1.0;
     std::atomic<double> m_fitness_base{-1.0};        // 后台写, 跟踪线程读 (<0 = 未算)
@@ -894,8 +889,9 @@ private:
     uint64_t m_last_overlay_rev = 0;
     uint64_t m_last_target_rev = 0;        // 重定位器环境刷新也看匹配目标版本 (降格不改变点集版本)
     // 地图更新线程 -> 跟踪线程: 存储底座增量 (地图存储没有内部锁, 只能跟踪线程写)
-    CloudType::Ptr m_store_delta;
-    CloudType::Ptr m_store_erase;           // 退出匹配资格的点 (2026-12-27): 帧尾交给 store 删除
+    struct StoreBatch { CloudType::Ptr erase, insert; };
+    std::deque<StoreBatch> m_store_batches;
+    void applyStoreBatches();
     std::mutex m_store_delta_mu;
     // volatility_mode = apply 时兜底分块与载图门隔离带 kVolatile 的点 (与维护器同一个开关)
     bool m_isolate_volatile = false;

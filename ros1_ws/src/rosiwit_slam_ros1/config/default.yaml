@@ -501,6 +501,8 @@ localization:
   bridge:
     enabled: false
     new_write_gate: false
+    beam_visibility: false       # FastGICP 单帧遮挡屏蔽。仅匹配，独立评分与负票不复用
+    independent_motion: false   # 累计轮速与去偏陀螺复核，开后缺数据或机体竖轴未标定则不确认桥接
     budget_tolerance_m: 0.30     # 误差估计容差 (m), 按路径净空与停靠精度标定; 0.30 m 约等于 6.7 m 未验证里程
     max_unverified_m: 20.0       # 最长未验证里程 (m); 比容差先触发要配到 6.7 m 以下
     max_unverified_s: 60.0       # 最长未验证时长 (s)
@@ -1322,6 +1324,11 @@ localization:
     # 调大: 远处的墙也能学到, 但离开更难判定 (要走得更远), 访问次数变少; 调小: 只学近处, 访问更频繁。
     # 必须 > 0; 非法时回落到 15 并报错。
     volatility_range: 15.0
+    # ---- 指定体素的逐项追踪 (2026-12-27, 任务书 7.3): 回放工具, 出厂关 ----
+    # trace_voxel: 最多 16 个体素的世界坐标 [[x, y, z], ...]。指定后对它们打印每次证据事件 (观测身份、计票单位、访问块、
+    # 表面代号、HIT / FREE 与投影距离、W / V / 状态 / 匹配资格的前后、版本前后) 和每个被拒绝的观测的原因, 行以 [trace] 开头;
+    # 每次观测最多 64 行, 超出只记一条 truncated。空列表 = 什么都不打。按任务书 7.3 回放时用 (见 docs/dev/slam-working-map-wv-replay.md)。
+    trace_voxel: []
     # 写图要求匹配残差(平均最近邻,m) <= 此值; 0=关闭。
     # 2026-11-25 实测校准: 0.3 体素地图完美匹配的 rmse 地板 ~0.14 ([InsProbe] 实测
     # 0.13~0.14), 0.06 物理上达不到 -> 写图门 stable=0 每帧被拒 (novel 恒 0 的真因)。

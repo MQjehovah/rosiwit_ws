@@ -139,6 +139,8 @@ public:
     virtual CloudType::Ptr snapshotOverlay() { return nullptr; }
     /// 重定位器的环境点云 (2026-12-27): 叠加层里活着、且没有退出匹配资格的点。默认等同 snapshotOverlay。
     virtual CloudType::Ptr snapshotRelocEnvironment() { return snapshotOverlay(); }
+    /// Detached working-map geometry for the background relocalizer. Null = no ledger.
+    virtual CloudType::Ptr snapshotMatchable() const { return {}; }
 
     /// 同 snapshotOverlay, 但 w 走**旁路数组**而不是 intensity (intensity 只留反射率)。
     /// 调试与诊断用。保存不走它: 见 snapshotOverlayMeta。
@@ -244,6 +246,8 @@ public:
     /// 的 push 并发 (2026-11-28 实车 SIGSEGV: 行驶中 map save 的 voxelDownsample 撞上 append)。
     /// 需要在后台线程使用底图的地方都走这个快照。
     virtual MapModelPtr snapshotBaseModel() const { return MapModelPtr(); }
+    /// 与版本号一起冻结有效代表点。没有实现原子快照的维护器不允许发布工作图。
+    virtual MapModelPtr snapshotForSave(MapVersion&) const { return {}; }
     /// 快照 + 体素降采样**一趟完成** (2026-11-30): 调试整图发布专用。
     /// 先拷贝再降采样会多占一份整图 (259 万点 = 124 MB), 而这份数据只是给人看的。
     /// leaf<=0 时退回 m_voxel。
@@ -285,7 +289,11 @@ public:
     virtual void visitCounts(uint32_t* /*open*/, uint32_t* /*closed*/, uint32_t* /*dropped*/) const {}
     /// 跟踪中断 (失锁后恢复、回滚): 打开的访问全部丢弃, 不当作空闲。
     virtual void noteTrackingInterrupted() {}
-    /// w-map 段级融合: 走出子图覆盖的关键帧一次性「命中+雕刻+新结构」记账
+    /// 指定体素的逐项追踪 (任务书 7.3; 回放工具): 世界坐标, 实现方按自己的体素编码。空 = 关 (默认)。
+    virtual void setTraceVoxels(const std::vector<Eigen::Vector3d>& /*world*/) {}
+    /// 追踪输出的 sink (测试用); 空 = 标准输出。
+    virtual void setTraceSink(std::function<void(const std::string&)> /*sink*/) {}
+    /// 兼容空操作。无采集身份的世界系拼接云不能授权长期更新。
     virtual void mergeChunk(const PoseStamped& /*pose*/, const CloudType::Ptr& /*world*/) {}
 
     /// A 阶段(影子): 最近一次"位姿可信"帧的扫描点里, 落在 overlay 体素上的点中

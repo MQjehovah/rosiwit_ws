@@ -96,8 +96,7 @@ MatchResult lowFitnessMatch()
     return mr;
 }
 // ---------------------------------------------------------------------------
-// 证据链的测试辅助 (2026-12-27): 带观测身份喂一帧; 射线由扫描端点合成 (光心在位姿原点), 与旧入口
-// onLocalized 的做法相同。需要自定义射线 (过滤掉的束、只穿透不命中) 的用例自己拼 BeamRays。
+// 测试显式构造光心和可靠首回波。生产兼容入口不推测光束。
 // ---------------------------------------------------------------------------
 namespace {
 
@@ -115,6 +114,11 @@ std::shared_ptr<const BeamRays> raysOf(const CloudType::Ptr& scan) {
     }
     rays.carveable = static_cast<uint32_t>(rays.rays.size());
     return std::make_shared<const BeamRays>(std::move(rays));
+}
+
+void observeWithRays(OverlayMapMaintainer& m, const PoseStamped& pose, const CloudType::Ptr& scan,
+                     const MatchResult& match, bool trusted) {
+    m.submitObservation(pose, m.nextObservation(pose, trusted), scan, raysOf(scan), &match);
 }
 
 // 一束光: 从位姿原点指向世界系的 q。
@@ -208,7 +212,7 @@ TEST(OverlayWUnits, LegacyNonIntegerWeightFirstHitTruncates)
     PoseStamped pose;
     pose.time = 10.0;
     const auto wall = mkCloud({{5.2, 0, 0}});
-    m.mergeChunk(pose, wall);
+    feed(m, pose, {{5.2, 0, 0}});
     EXPECT_EQ(m.persistencyTicksAt(V3D(5.2, 0, 0)), 136);   // int(128.5) + 8
     // 小数部分必须被丢掉：旧规则是先截断再加，不是 128.5 + 8 = 136.5
     std::vector<float> w;
@@ -226,7 +230,7 @@ TEST(OverlayMaintainerWeights, SaturatedHitsAreEvidenceOnly)
     auto wall = mkCloud({{2.2, 0, 0}});
     m.setBaseMap("saturated", mkModel(wall));
     const auto before = m.version();
-    m.mergeChunk(mkPose(0), wall);
+    feed(m, mkPose(0), {{2.2, 0, 0}});
     const auto after = m.version();
     EXPECT_GT(after.evidence, before.evidence);
     EXPECT_FALSE(after.anyChanged(before));
@@ -253,13 +257,13 @@ TEST(OverlayMaintainerWeights, HitsAccumulateToAnchor)
     int age = -1;
     size_t sub = 0;
     // 首次写入发生在 observeHits 之后, 所以当帧还没有可统计的点 (n/a)
-    m.onLocalized(pose, scan, mr, true);
+    observeWithRays(m, pose, scan, mr, true);
     double s = m.persistencyCoverage(pose, &age, &sub);
     ASSERT_EQ(sub, 0u);
     EXPECT_LT(s, 0.0);
 
     // 再观测 15 帧: w = 8 + 15*8 = 128 -> 恰好达标
-    for (int i = 0; i < 15; ++i) m.onLocalized(pose, scan, mr, true);
+    for (int i = 0; i < 15; ++i) observeWithRays(m, pose, scan, mr, true);
     s = m.persistencyCoverage(pose, &age, &sub);
     ASSERT_EQ(sub, 1u);
     EXPECT_DOUBLE_EQ(s, 1.0);
@@ -268,7 +272,7 @@ TEST(OverlayMaintainerWeights, HitsAccumulateToAnchor)
     // 少一帧就不够: 重新开始, 14 帧 -> w = 8 + 14*8 = 120 < 128
     OverlayMapMaintainer m2;
     m2.configure(testCfg());
-    for (int i = 0; i < 15; ++i) m2.onLocalized(pose, scan, mr, true);
+    for (int i = 0; i < 15; ++i) observeWithRays(m2, pose, scan, mr, true);
     s = m2.persistencyCoverage(pose, &age, &sub);
     ASSERT_EQ(sub, 1u);
     EXPECT_DOUBLE_EQ(s, 0.0);
@@ -283,7 +287,7 @@ TEST(OverlayMaintainerWeights, UnhealthyFramesDoNotWrite)
     const MatchResult mr = lowFitnessMatch();
 
     // pose_confident = false (过桥/漂移期): 只读不写
-    for (int i = 0; i < 20; ++i) m.onLocalized(pose, scan, mr, false);
+    for (int i = 0; i < 20; ++i) observeWithRays(m, pose, scan, mr, false);
     size_t sub = 123;
     EXPECT_LT(m.persistencyCoverage(pose, nullptr, &sub), 0.0);
     EXPECT_EQ(sub, 0u);
@@ -297,7 +301,7 @@ TEST(OverlayMaintainerWeights, CarveDecaysAndDeletes)
     auto near = mkCloud({V3D(1.0, 0.0, 0.0)});
     const MatchResult mr = lowFitnessMatch();
 
-    for (int i = 0; i < 16; ++i) m.onLocalized(pose, near, mr, true);   // w = 8 + 15*8 = 128
+    for (int i = 0; i < 16; ++i) observeWithRays(m, pose, near, mr, true);   // w = 8 + 15*8 = 128
     ASSERT_DOUBLE_EQ(m.persistencyCoverage(pose), 1.0);
 
     // 扫描到更远处: 射线穿过 1.0m 的体素 -> 每帧 -8, 16 帧后 w=0 删除.
@@ -306,7 +310,7 @@ TEST(OverlayMaintainerWeights, CarveDecaysAndDeletes)
     no_insert.novel_min_cluster = 1000;
     m.configure(no_insert);
     auto far = mkCloud({V3D(3.0, 0.0, 0.0)});
-    for (int i = 0; i < 20; ++i) m.onLocalized(pose, far, mr, true);
+    for (int i = 0; i < 20; ++i) observeWithRays(m, pose, far, mr, true);
     size_t sub = 123;
     const double s = m.persistencyCoverage(pose, nullptr, &sub);
     // 锚点被雕刻删除, 也没有新体素写入 -> 没有变化结构可见 (n/a)
@@ -326,7 +330,7 @@ TEST(OverlayWUnits, FrameCountsEveryFrame)
     const PoseStamped pose = mkPose(0.0);
     auto scan = mkCloud({V3D(1.0, 0.0, 0.0)});
     const MatchResult mr = lowFitnessMatch();
-    for (int i = 0; i < 5; ++i) m.onLocalized(pose, scan, mr, true);
+    for (int i = 0; i < 5; ++i) observeWithRays(m, pose, scan, mr, true);
     EXPECT_EQ(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), 5);
 }
 
@@ -341,11 +345,11 @@ TEST(OverlayWUnits, SessionCountsOncePerSession)
     auto scan = mkCloud({V3D(1.0, 0.0, 0.0)});
     const MatchResult mr = lowFitnessMatch();
 
-    for (int i = 0; i < 5; ++i) m.onLocalized(pose, scan, mr, true);
+    for (int i = 0; i < 5; ++i) observeWithRays(m, pose, scan, mr, true);
     EXPECT_EQ(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), 1);   // 同一会话只算一票
 
     m.beginPersistencySession();
-    for (int i = 0; i < 5; ++i) m.onLocalized(pose, scan, mr, true);
+    for (int i = 0; i < 5; ++i) observeWithRays(m, pose, scan, mr, true);
     EXPECT_EQ(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), 2);   // 新会话 +1
 }
 
@@ -365,14 +369,14 @@ TEST(OverlayWUnits, ViewCountsOnReentry)
     const MatchResult mr = lowFitnessMatch();
 
     auto scan_a = mkCloud({V3D(1.0, 0.0, 0.0)});
-    m.onLocalized(pose, scan_a, mr, true);
-    m.onLocalized(pose, scan_a, mr, true);
+    observeWithRays(m, pose, scan_a, mr, true);
+    observeWithRays(m, pose, scan_a, mr, true);
     EXPECT_EQ(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), 1);   // 连续看到 -> 一票
 
     // 中间一帧看点别处(射线不穿过 1m 处), 再回来 -> 新的一次"扫到"
     auto scan_b = mkCloud({V3D(-3.0, 0.0, 0.0)});
-    m.onLocalized(pose, scan_b, mr, true);
-    m.onLocalized(pose, scan_a, mr, true);
+    observeWithRays(m, pose, scan_b, mr, true);
+    observeWithRays(m, pose, scan_a, mr, true);
     EXPECT_EQ(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), 2);
 }
 
@@ -394,15 +398,15 @@ TEST(OverlayWUnits, MissConfirmDeletesAfterNthFreeFrame)
     const MatchResult mr = lowFitnessMatch();
 
     auto near = mkCloud({V3D(1.0, 0.0, 0.0)});
-    m.onLocalized(pose, near, mr, true);
+    observeWithRays(m, pose, near, mr, true);
     ASSERT_EQ(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), 1);
 
     // 射线穿过 1m 处但不在那里落点 -> free 证据
     auto far = mkCloud({V3D(5.0, 0.0, 0.0)});
-    m.onLocalized(pose, far, mr, true);
-    m.onLocalized(pose, far, mr, true);
+    observeWithRays(m, pose, far, mr, true);
+    observeWithRays(m, pose, far, mr, true);
     EXPECT_GE(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), 1);   // 还没到 3 帧
-    m.onLocalized(pose, far, mr, true);
+    observeWithRays(m, pose, far, mr, true);
     EXPECT_EQ(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), -1);  // 已删除
 }
 
@@ -420,12 +424,12 @@ TEST(OverlayWUnits, HitResetsMissCounter)
 
     auto near = mkCloud({V3D(1.0, 0.0, 0.0)});
     auto far = mkCloud({V3D(5.0, 0.0, 0.0)});
-    m.onLocalized(pose, near, mr, true);
-    m.onLocalized(pose, far, mr, true);    // miss 1
-    m.onLocalized(pose, far, mr, true);    // miss 2
-    m.onLocalized(pose, near, mr, true);   // 又看到 -> miss 清零
-    m.onLocalized(pose, far, mr, true);    // miss 1
-    m.onLocalized(pose, far, mr, true);    // miss 2
+    observeWithRays(m, pose, near, mr, true);
+    observeWithRays(m, pose, far, mr, true);    // miss 1
+    observeWithRays(m, pose, far, mr, true);    // miss 2
+    observeWithRays(m, pose, near, mr, true);   // 又看到 -> miss 清零
+    observeWithRays(m, pose, far, mr, true);    // miss 1
+    observeWithRays(m, pose, far, mr, true);    // miss 2
     EXPECT_GE(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), 1);   // 没被删
 }
 
@@ -501,7 +505,7 @@ TEST(OverlayNovelStructure, CommittedWhileFitnessHigh)
     m.configure(c);
     m.setBaseMap("", mkModel(mkFloorBase()));
 
-    m.onLocalized(mkPose(0.0), mkScanWithNovelBox(), confidentMatch(), true);
+    observeWithRays(m, mkPose(0.0), mkScanWithNovelBox(), confidentMatch(), true);
 
     EXPECT_GT(m.overlaySize(), 0u);
     EXPECT_GE(m.persistencyTicksAt(V3D(2.0, 0.0, 0.6)), 1);
@@ -533,7 +537,7 @@ TEST(OverlayNovelStructure, NewSurfaceNeedsThreeQualifyingViews)
         for (const auto& p : box->points) scan->push_back(mkPt(p.x - static_cast<float>(dx), p.y, p.z));
         scan->width = static_cast<uint32_t>(scan->size());
         scan->height = 1;
-        m.onLocalized(mkPose(dx), scan, mr, true);
+        observeWithRays(m, mkPose(dx), scan, mr, true);
         if (view < 2) EXPECT_EQ(m.overlaySize(), 0u) << "第 " << view + 1 << " 个视角: 还不够";
     }
     ASSERT_GT(m.overlaySize(), 0u);     // 第 3 个合格视角入账
@@ -564,9 +568,9 @@ TEST(OverlayNovelStructure, InPlaceFlickerDoesNotAccumulateVotes)
     const CloudType::Ptr box = mkScanWithNovelBox(true);
     const CloudType::Ptr plain = mkScanWithNovelBox(false);
     for (int i = 0; i < 10; ++i) {
-        m.onLocalized(pose, box, mr, true);      // 看到
+        observeWithRays(m, pose, box, mr, true);      // 看到
         EXPECT_EQ(m.overlaySize(), 0u) << "第 " << i + 1 << " 次看到";
-        m.onLocalized(pose, plain, mr, true);    // 被挡
+        observeWithRays(m, pose, plain, mr, true);    // 被挡
     }
 }
 
@@ -592,7 +596,7 @@ TEST(OverlayNovelStructure, StructureAlreadyInBaseIsNotCommitted)
     base->height = 1;
     m.setBaseMap("", mkModel(base));
 
-    m.onLocalized(mkPose(0.0), mkScanWithNovelBox(), confidentMatch(), true);
+    observeWithRays(m, mkPose(0.0), mkScanWithNovelBox(), confidentMatch(), true);
     EXPECT_EQ(m.overlaySize(), 0u);
 }
 
@@ -616,7 +620,7 @@ TEST(OverlayNovelStructure, IsolatedNovelPointRejectedByCluster)
     scan->push_back(p);
     scan->width = static_cast<uint32_t>(scan->size());
 
-    m.onLocalized(mkPose(0.0), scan, confidentMatch(), true);
+    observeWithRays(m, mkPose(0.0), scan, confidentMatch(), true);
     EXPECT_EQ(m.overlaySize(), 0u);
 }
 
@@ -701,7 +705,7 @@ TEST(OverlayNovelStructure, ClusterCountsWholeScanNotOnlyNovel)
         }
     patch->width = static_cast<uint32_t>(patch->size());
     patch->height = 1;
-    m.onLocalized(mkPose(0.0), patch, confidentMatch(), true);
+    observeWithRays(m, mkPose(0.0), patch, confidentMatch(), true);
     ASSERT_GE(m.persistencyTicksAt(V3D(2.6, 0.0, 0.6)), 1);
 
     // 第二帧: 同一块 + 一个贴着它的新点. 新点的邻居全在"已沉淀体素"上,
@@ -710,7 +714,7 @@ TEST(OverlayNovelStructure, ClusterCountsWholeScanNotOnlyNovel)
     q.x = 2.9f; q.y = 0.0f; q.z = 0.6f;
     patch->push_back(q);
     patch->width = static_cast<uint32_t>(patch->size());
-    m.onLocalized(mkPose(0.0), patch, confidentMatch(), true);
+    observeWithRays(m, mkPose(0.0), patch, confidentMatch(), true);
 
     EXPECT_GE(m.persistencyTicksAt(V3D(2.9, 0.0, 0.6)), 1);
 }
@@ -729,14 +733,14 @@ TEST(MapVersion, GeoWeightEvidenceSeparated)
     auto scan = mkCloud({V3D(1.0, 0.0, 0.0)});
     const MatchResult mr = lowFitnessMatch();
 
-    m.onLocalized(pose, scan, mr, true);          // 首帧: 提交新结构 + 投票
+    observeWithRays(m, pose, scan, mr, true);          // 首帧: 提交新结构 + 投票
     const MapVersion v1 = m.version();
     EXPECT_GT(v1.geo, 0u) << "第一帧应新增点";
     EXPECT_GT(v1.weight, 0u) << "第一帧应产生 w 变化";
     EXPECT_GT(v1.evidence, 0u);
 
     // 原地重复观测同一体素: 只涨 w, 不应再增点
-    for (int i = 0; i < 5; ++i) m.onLocalized(pose, scan, mr, true);
+    for (int i = 0; i < 5; ++i) observeWithRays(m, pose, scan, mr, true);
     const MapVersion v2 = m.version();
     EXPECT_EQ(v2.geo, v1.geo) << "重复观测同一体素不应新增点 (否则目标缓存每帧失效)";
     EXPECT_GT(v2.weight, v1.weight) << "w 变了, weight 版本必须走";
@@ -764,7 +768,7 @@ TEST(OverlayMaintainerWeights, RebornVoxelDropsOldDeadGeometry)
     m.configure(no_insert);
     auto far = mkCloud({V3D(3.0, 0.0, 0.0)});
     const MatchResult mr = lowFitnessMatch();
-    for (int i = 0; i < 40; ++i) m.onLocalized(pose, far, mr, true);
+    for (int i = 0; i < 40; ++i) observeWithRays(m, pose, far, mr, true);
     const size_t dead_before = m.deadBaseVoxels()->size();
     ASSERT_GT(dead_before, 0u) << "应先判死";
 
@@ -773,7 +777,7 @@ TEST(OverlayMaintainerWeights, RebornVoxelDropsOldDeadGeometry)
     ins.base_voxel_w = 100 * kT;
     m.configure(ins);
     auto near = mkCloud({V3D(1.15, 0.1, 0.0)});
-    for (int i = 0; i < 3; ++i) m.onLocalized(pose, near, mr, true);
+    for (int i = 0; i < 3; ++i) observeWithRays(m, pose, near, mr, true);
     ASSERT_EQ(m.deadBaseVoxels()->size(), 0u) << "重生后不再判死";
 
     // 快照 + 标注: 旧死点丢, 新点留 (且带新 w)
@@ -806,7 +810,7 @@ TEST(OverlayMaintainerWeights, ReclaimKeepsRebornPointInSameVoxel)
     const MatchResult mr = lowFitnessMatch();
     // 先提交一个 overlay 点 (非底图), 这样判死时才会进入 pending_remove。
     auto first = mkCloud({V3D(1.0, 0.0, 0.0)});
-    for (int i = 0; i < 3; ++i) m.onLocalized(pose, first, mr, true);
+    for (int i = 0; i < 3; ++i) observeWithRays(m, pose, first, mr, true);
     ASSERT_GE(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), 0);
 
     MaintainerConfig no_insert = testCfg();
@@ -814,14 +818,14 @@ TEST(OverlayMaintainerWeights, ReclaimKeepsRebornPointInSameVoxel)
     no_insert.novel_min_cluster = 1000;
     m.configure(no_insert);
     auto far = mkCloud({V3D(3.0, 0.0, 0.0)});
-    for (int i = 0; i < 40; ++i) m.onLocalized(pose, far, mr, true);
+    for (int i = 0; i < 40; ++i) observeWithRays(m, pose, far, mr, true);
     ASSERT_EQ(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), -1) << "旧 overlay 点应已判死";
 
     MaintainerConfig ins = testCfg();
     ins.base_voxel_w = 100 * kT;
     m.configure(ins);
     auto near = mkCloud({V3D(1.15, 0.1, 0.0)});
-    for (int i = 0; i < 3; ++i) m.onLocalized(pose, near, mr, true);
+    for (int i = 0; i < 3; ++i) observeWithRays(m, pose, near, mr, true);
     ASSERT_GE(m.persistencyTicksAt(V3D(1.15, 0.1, 0.0)), 0);
 
     m.reclaim();
@@ -857,13 +861,13 @@ TEST(OverlayMaintainerWeights, MaxVoxelsResetKeepsBaseBitmapAndKillsOverlay)
     };
     const int64_t k_base = vk(1.0, 0.0, 0.0), k_a = vk(2.0, 1.0, 0.0), k_b = vk(3.0, 1.0, 0.0), k_c = vk(4.0, 1.0, 0.0);
 
-    m.onLocalized(pose, mkCloud({V3D(2.0, 1.0, 0.0)}), mr, true);
-    m.onLocalized(pose, mkCloud({V3D(3.0, 1.0, 0.0)}), mr, true);
+    observeWithRays(m, pose, mkCloud({V3D(2.0, 1.0, 0.0)}), mr, true);
+    observeWithRays(m, pose, mkCloud({V3D(3.0, 1.0, 0.0)}), mr, true);
     ASSERT_EQ(m.overlaySize(), 2u);
     ASSERT_EQ(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), 128);   // 底图 w 没动
 
     // 第 3 次提交 -> 重置: 前两个升格点判死, 只剩这一个
-    m.onLocalized(pose, mkCloud({V3D(4.0, 1.0, 0.0)}), mr, true);
+    observeWithRays(m, pose, mkCloud({V3D(4.0, 1.0, 0.0)}), mr, true);
     EXPECT_EQ(m.overlaySize(), 1u);
     const auto dead = m.deadBaseVoxels();
     ASSERT_TRUE(dead);
@@ -884,7 +888,7 @@ TEST(OverlayMaintainerWeights, MaxVoxelsResetKeepsBaseBitmapAndKillsOverlay)
 
     // ★底图位图还在: 端点落在底图体素上 -> 记到 hit 票 (128 -> 136)。
     //   旧实现在这里拿不到候选, w 永远停在 128。
-    m.onLocalized(pose, mkCloud({V3D(1.0, 0.0, 0.0)}), mr, true);
+    observeWithRays(m, pose, mkCloud({V3D(1.0, 0.0, 0.0)}), mr, true);
     EXPECT_EQ(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), 136) << "重置后底图必须还能收到 hit 证据";
 }
 
@@ -912,7 +916,7 @@ TEST(OverlayMaintainerWeights, AnnotateBaseWeightsInPlaceKeepsSemantics)
     const PoseStamped pose = mkPose(0.0);
     auto scan = mkCloud({V3D(1.0, 0.0, 0.0)});
     const MatchResult mr = lowFitnessMatch();
-    for (int i = 0; i < 16; ++i) m.onLocalized(pose, scan, mr, true);
+    for (int i = 0; i < 16; ++i) observeWithRays(m, pose, scan, mr, true);
 
     MapModel model;
     const int kMany = 40000;                      // 远大于一个分片 (8192 点)
@@ -976,7 +980,7 @@ TEST(OverlayMaintainerWeights, DeadBasePointIsDroppedByAnnotate)
     const MatchResult mr = lowFitnessMatch();
     auto far = mkCloud({V3D(5.0, 0.0, 0.0)});
     for (int i = 0; i < 16 && m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)) >= 0; ++i) {
-        m.onLocalized(pose, far, mr, true);
+        observeWithRays(m, pose, far, mr, true);
     }
     ASSERT_EQ(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), -1) << "16 帧自由证据后底图点应判死";
 
@@ -1010,12 +1014,12 @@ TEST(OverlayMaintainerWeights, DeadCommittedPointIsDroppedByAnnotate)
     const MatchResult mr = lowFitnessMatch();
 
     // 1) (2,0,0) 新结构提交 -> 升格进工作图, 账本 w=8
-    m.onLocalized(pose, mkCloud({V3D(2.0, 0.0, 0.0)}), mr, true);
+    observeWithRays(m, pose, mkCloud({V3D(2.0, 0.0, 0.0)}), mr, true);
     ASSERT_EQ(working->size(), 3u) << "提交点应升格进工作图云";
     ASSERT_EQ(m.persistencyTicksAt(V3D(2.0, 0.0, 0.0)), 8);
 
     // 2) 射线穿过 (2,0,0), 端点落在 (5,0,0) 的底图上 -> w 8 -> 0, 判死
-    m.onLocalized(pose, mkCloud({V3D(5.0, 0.0, 0.0)}), mr, true);
+    observeWithRays(m, pose, mkCloud({V3D(5.0, 0.0, 0.0)}), mr, true);
     ASSERT_EQ(m.persistencyTicksAt(V3D(2.0, 0.0, 0.0)), -1) << "提交点应被判死";
 
     // 3) 落盘标注: 工作图里那份已判死的提交点拷贝必须被丢弃, 两个底图点保留
@@ -1042,7 +1046,7 @@ TEST(OverlayMaintainerWeights, BaseSnapshotStableAgainstCommits)
     const size_t n0 = snap->size();
 
     // 新结构提交 -> addPoint 向工作图尾部追加
-    m.onLocalized(mkPose(0.0), mkCloud({V3D(2.0, 0.0, 0.0)}), lowFitnessMatch(), true);
+    observeWithRays(m, mkPose(0.0), mkCloud({V3D(2.0, 0.0, 0.0)}), lowFitnessMatch(), true);
     ASSERT_EQ(working->size(), n0 + 1u) << "提交应升格进工作图";
     EXPECT_EQ(snap->size(), n0) << "快照必须不受之后的追加影响 (落盘线程读它)";
     EXPECT_TRUE(snap->aligned());
@@ -1076,7 +1080,7 @@ TEST(OverlayMaintainerWeights, AnnotateBaseWeightsConcurrentWithLedgerWrites)
     std::atomic<bool> stop(false);
     std::thread writer([&] {
         int n = 0;
-        while (!stop.load()) m.onLocalized(pose, scan, mr, (n++ % 3) != 0);
+        while (!stop.load()) observeWithRays(m, pose, scan, mr, (n++ % 3) != 0);
     });
     for (int r = 0; r < 3; ++r) {
         MapModel work(big);
@@ -1099,7 +1103,7 @@ TEST(OverlayMaintainerWeights, AnnotateRangeSlicesEqualOneShot)
     const PoseStamped pose = mkPose(0.0);
     auto scan = mkCloud({V3D(1.0, 0.0, 0.0)});
     const MatchResult mr = lowFitnessMatch();
-    for (int i = 0; i < 16; ++i) m.onLocalized(pose, scan, mr, true);   // 体素 (1,0,0): w=128
+    for (int i = 0; i < 16; ++i) observeWithRays(m, pose, scan, mr, true);   // 体素 (1,0,0): w=128
 
     CloudType::Ptr src(new CloudType());
     for (int i = 0; i < 50000; ++i) {
@@ -1322,7 +1326,7 @@ std::pair<int, int> driveAlongWall(double dx, int nViews, bool with_ghost, int* 
         const PoseStamped pose = mkPose(1.40 + 0.0, yt, 1.2);   // 传感器离墙 1.25m
         CloudType::Ptr scan = mkWallScan(1.40, yt, 1.2, dx, z_rows_inner);
         const auto t0 = std::chrono::steady_clock::now();
-        m.onLocalized(pose, scan, mr, true);
+        observeWithRays(m, pose, scan, mr, true);
         acc_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         if (with_ghost && ghost_dead_view && *ghost_dead_view < 0 &&
             m.persistencyTicksAt(V3D(0.652, 6.0, 1.21)) < 0)
@@ -1367,7 +1371,7 @@ TEST(OverlayWEvidence, HitStrengthDecaysWithDistance)
         m.setBaseMap("", mkModel(one));
         CloudType::Ptr scan(new CloudType());
         scan->push_back(mkPt(1.0f, static_cast<float>(c.first), 0.0f));   // 端点: 距 p 恰好 x (同体素)
-        m.onLocalized(mkPose(0, 0, 0), scan, lowFitnessMatch(), true);
+        observeWithRays(m, mkPose(0, 0, 0), scan, lowFitnessMatch(), true);
         EXPECT_EQ(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), 128 + c.second)
             << "x=" << c.first << " m: 期望 +" << c.second;
     }
@@ -1389,7 +1393,7 @@ TEST(OverlayWEvidence, HitCrossesVoxelBoundary)
         m.setBaseMap("", mkModel(one));
         CloudType::Ptr scan(new CloudType());
         scan->push_back(mkPt(1.0f, static_cast<float>(-c.first), 0.0f));   // 端点在体素 y ∈ [-0.3, 0)
-        m.onLocalized(mkPose(0, 0, 0), scan, lowFitnessMatch(), true);
+        observeWithRays(m, mkPose(0, 0, 0), scan, lowFitnessMatch(), true);
         EXPECT_EQ(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), 128 + c.second)
             << "跨体素, x=" << c.first << " m: 期望 +" << c.second;
     }
@@ -1414,7 +1418,7 @@ TEST(OverlayWEvidence, FreeEvidenceNeedsToPassClose)
         // 传感器在 (0, off, 0), 射线沿 +x: 采样点 (1.0, off, 0) 恰好在地图点旁 off 处
         CloudType::Ptr scan(new CloudType());
         scan->push_back(mkPt(3.0f, 0.0f, 0.0f));
-        m.onLocalized(mkPose(0, c.first, 0), scan, lowFitnessMatch(), true);
+        observeWithRays(m, mkPose(0, c.first, 0), scan, lowFitnessMatch(), true);
         EXPECT_EQ(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), 128 - c.second)
             << "射线距地图点 " << c.first << " m: 期望 -" << c.second;
     }
@@ -1452,7 +1456,7 @@ TEST(OverlayWEvidence, OccupiedEvidenceDominatesFree)
         CloudType::Ptr scan(new CloudType());
         scan->push_back(mkPt(3.0f, 0.0f, 0.0f));    // 射线沿 +x: 采样点正好穿过 p -> 自由证据满强度 -8
         if (with_endpoint) scan->push_back(mkPt(1.0f, 0.2f, 0.0f));   // 端点距 p 0.2m (< inlier_dist): +2
-        m.onLocalized(mkPose(0, 0, 0), scan, lowFitnessMatch(), true);
+        observeWithRays(m, mkPose(0, 0, 0), scan, lowFitnessMatch(), true);
         // 128 + 2 - 8 = 122 (没有优先规则)  |  128 + 2 = 130 (占据优先)  |  128 - 8 = 120 (没有端点)
         EXPECT_EQ(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), with_endpoint ? 130 : 120);
     }
@@ -1518,7 +1522,7 @@ TEST(OverlayWEvidence, CorridorApproachDoesNotErodeFarWall)
                     scan->push_back(mkPt(static_cast<float>(-(D - dx)), static_cast<float>(ye - yt),
                                          static_cast<float>(ze - 1.2)));
             }
-            m.onLocalized(mkPose(0.152 + D, yt, 1.2), scan, mr, true);
+            observeWithRays(m, mkPose(0.152 + D, yt, 1.2), scan, mr, true);
             dead = 0; wmin = 999;
             for (const auto& p : wall->points) {
                 const int w = m.persistencyTicksAt(V3D(p.x, p.y, p.z));
@@ -1623,20 +1627,20 @@ TEST(OverlayWUnits, ViewAdvancesOnlyOnViewpointChange)
 
     // 慢慢挪 1.5m (< 2m): 还是同一个视角, 只有第一帧的一票
     for (const double x : {0.0, 0.5, 1.0, 1.5})
-        m.onLocalized(mkPose(x), mkPointingAt(mkPose(x)), lowFitnessMatch(), true);
+        observeWithRays(m, mkPose(x), mkPointingAt(mkPose(x)), lowFitnessMatch(), true);
     EXPECT_EQ(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), 128 + 8) << "位移不足 2m 不该产生新视角";
 
     // 累计位移到 2m: 第二个视角
     const PoseStamped at2 = mkPose(2.0);
-    m.onLocalized(at2, mkPointingAt(at2), lowFitnessMatch(), true);
+    observeWithRays(m, at2, mkPointingAt(at2), lowFitnessMatch(), true);
     EXPECT_EQ(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), 128 + 16) << "位移 >= 2m 应是新视角";
 
     // 原地转 20° (< 30°): 不算; 转到 35° (相对上一个视角): 新视角
     const PoseStamped yaw20 = mkYawPose(2.0, 20.0);
-    m.onLocalized(yaw20, mkPointingAt(yaw20), lowFitnessMatch(), true);
+    observeWithRays(m, yaw20, mkPointingAt(yaw20), lowFitnessMatch(), true);
     EXPECT_EQ(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), 128 + 16) << "转角不足 30° 不该产生新视角";
     const PoseStamped yaw35 = mkYawPose(2.0, 35.0);
-    m.onLocalized(yaw35, mkPointingAt(yaw35), lowFitnessMatch(), true);
+    observeWithRays(m, yaw35, mkPointingAt(yaw35), lowFitnessMatch(), true);
     EXPECT_EQ(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), 128 + 24) << "转角 >= 30° 应是新视角";
 }
 
@@ -1666,7 +1670,7 @@ TEST(OverlayPromotion, CommittedPointReachesMatcherOnlyWhenConfirmed)
     const uint64_t tgt0 = m.targetRevision(); // 匹配目标内容版本 (目标缓存失效判据)
 
     // 提交 (persist_hits=1): 进账本/工作图, 但 w=64 < match_w_min -> 不进匹配目标
-    m.onLocalized(mkPose(0.0), mkBoxEndpointsBody(0.0), confidentMatch(), true);
+    observeWithRays(m, mkPose(0.0), mkBoxEndpointsBody(0.0), confidentMatch(), true);
     ASSERT_EQ(m.overlaySize(), 27u);
     EXPECT_EQ(takePromotions(m), 0) << "刚提交的点 (未确认) 不能进匹配目标";
     EXPECT_EQ(boxW(m, 0, 0, 0), 64) << "点本身要记账 (可落盘 / 可继续确认)";
@@ -1679,13 +1683,13 @@ TEST(OverlayPromotion, CommittedPointReachesMatcherOnlyWhenConfirmed)
     }
 
     // 同一视角里再看多少帧都不涨
-    m.onLocalized(mkPose(0.0), mkBoxEndpointsBody(0.0), confidentMatch(), true);
-    m.onLocalized(mkPose(0.0), mkBoxEndpointsBody(0.0), confidentMatch(), true);
+    observeWithRays(m, mkPose(0.0), mkBoxEndpointsBody(0.0), confidentMatch(), true);
+    observeWithRays(m, mkPose(0.0), mkBoxEndpointsBody(0.0), confidentMatch(), true);
     EXPECT_EQ(takePromotions(m), 0) << "位姿没换视角, w 不该涨到 match_w_min";
     EXPECT_EQ(boxW(m, 2, 1, 2), 64);
 
     // 换视角 (位移 2m): w 达到 128 -> 每个体素恰好交一次
-    m.onLocalized(mkPose(-2.0), mkBoxEndpointsBody(-2.0), confidentMatch(), true);
+    observeWithRays(m, mkPose(-2.0), mkBoxEndpointsBody(-2.0), confidentMatch(), true);
     EXPECT_EQ(boxW(m, 2, 1, 2), 128);
     EXPECT_EQ(takePromotions(m, nullptr, &promoted_wmax), static_cast<int>(m.overlaySize()))
         << "w 首次达到 match_w_min 时才交给匹配目标";
@@ -1702,7 +1706,7 @@ TEST(OverlayPromotion, CommittedPointReachesMatcherOnlyWhenConfirmed)
     }
 
     // 之后再确认也不重复交
-    m.onLocalized(mkPose(4.0), mkBoxEndpointsBody(4.0), confidentMatch(), true);
+    observeWithRays(m, mkPose(4.0), mkBoxEndpointsBody(4.0), confidentMatch(), true);
     EXPECT_EQ(takePromotions(m), 0) << "已交给匹配目标的点不重复交";
 }
 
@@ -1720,7 +1724,7 @@ TEST(OverlayPromotion, MatchWMinZeroKeepsTheBaseFloor)
         m.configure(c);
         m.setBaseMap("", mkModel(mkFloorBase()));
 
-        m.onLocalized(mkPose(0.0), mkScanWithNovelBox(), confidentMatch(), true);
+        observeWithRays(m, mkPose(0.0), mkScanWithNovelBox(), confidentMatch(), true);
         ASSERT_GT(m.overlaySize(), 0u) << "legacy=" << legacy;
         if (legacy) EXPECT_EQ(takePromotions(m), static_cast<int>(m.overlaySize()));   // 旧行为: 入账即进匹配目标
         else EXPECT_EQ(takePromotions(m), 0) << "8/255 还没到 64/255 的基础门";
@@ -1739,7 +1743,7 @@ TEST(OverlayWEvidence, StrongestHitWinsAcrossScanVoxelGroups)
     m.configure(c);
     m.setBaseMap("", mkModel(mkFloorBase()));
 
-    m.onLocalized(mkPose(0.0), mkScanWithNovelBox(), confidentMatch(), true);   // 0.3m 间距, 27 个体素
+    observeWithRays(m, mkPose(0.0), mkScanWithNovelBox(), confidentMatch(), true);   // 0.3m 间距, 27 个体素
     ASSERT_EQ(m.overlaySize(), 27u);
     EXPECT_EQ(takePromotions(m), 0);
 
@@ -1754,7 +1758,7 @@ TEST(OverlayWEvidence, StrongestHitWinsAcrossScanVoxelGroups)
     }
     scan->width = static_cast<uint32_t>(scan->size());
     scan->height = 1;
-    m.onLocalized(mkPose(-2.0), scan, confidentMatch(), true);
+    observeWithRays(m, mkPose(-2.0), scan, confidentMatch(), true);
 
     EXPECT_EQ(takePromotions(m), 27) << "邻组的弱证据占掉了本视角唯一的一票, 自己端点的满强度被挡";
 }
@@ -1794,7 +1798,7 @@ TEST(OverlayPromotion, RestartPathLoadsThroughTheSameGate)
         for (int j = 0; j < 5; ++j) scan->push_back(mkPt(1.0f, 1.0f * j - 2.0f * k, 0.5f));
         scan->width = static_cast<uint32_t>(scan->size());
         scan->height = 1;
-        m.onLocalized(mkPose(0.0, 2.0 * k, 0.0), scan, confidentMatch(), true);
+        observeWithRays(m, mkPose(0.0, 2.0 * k, 0.0), scan, confidentMatch(), true);
     };
     frame(0);
     // A(底图 64->128): 载入时就在目标里 (底图只按 64 卡), 不交; B/D 同理不交;
@@ -1836,15 +1840,15 @@ TEST(OverlayWEvidence, GhostRemovalCadenceUnderProductionViewSpacing)
     // 传感器沿射线方向每帧后退 2m (= 一个新视角), 射线始终从鬼影正中穿过
     for (int k = 0; k < 15; ++k) {                           // 15 个视角 (30m): 14 票已生效
         scan->points[0].x = static_cast<float>(3.0 + 2.0 * k);
-        m.onLocalized(mkPose(-2.0 * k, 0.0, 0.0), scan, lowFitnessMatch(), true);
+        observeWithRays(m, mkPose(-2.0 * k, 0.0, 0.0), scan, lowFitnessMatch(), true);
         w = m.persistencyTicksAt(V3D(1.0, 0.0, 0.0));
     }
     EXPECT_EQ(w, 16) << "每个视角 -8, 晚一个视角生效: 15 个视角后 w = 128 - 14*8";
     scan->points[0].x = static_cast<float>(3.0 + 2.0 * 15);
-    m.onLocalized(mkPose(-30.0, 0.0, 0.0), scan, lowFitnessMatch(), true);
+    observeWithRays(m, mkPose(-30.0, 0.0, 0.0), scan, lowFitnessMatch(), true);
     EXPECT_EQ(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), 8) << "第 15 个视角的穿透生效, 还差一票";
     scan->points[0].x = static_cast<float>(3.0 + 2.0 * 16);
-    m.onLocalized(mkPose(-32.0, 0.0, 0.0), scan, lowFitnessMatch(), true);
+    observeWithRays(m, mkPose(-32.0, 0.0, 0.0), scan, lowFitnessMatch(), true);
     EXPECT_EQ(m.persistencyTicksAt(V3D(1.0, 0.0, 0.0)), -1) << "16 票到齐: 判死";
 }
 
@@ -1864,7 +1868,7 @@ TEST(OverlayDebugScale, WeightedXICarriesLegacyScale)
 
     PoseStamped pose;
     pose.time = 10.0;
-    m.mergeChunk(pose, mkCloud({{1.0, 0.0, 0.0}}));      // 一次命中：128 -> 136
+    feed(m, pose, {{1.0, 0.0, 0.0}});
     ASSERT_TRUE(m.buildWeightedXI(xi, 0.3f));
     ASSERT_EQ(xi.size(), 1u);
     EXPECT_FLOAT_EQ(xi.points[0].intensity, 136.0f);
@@ -1878,7 +1882,7 @@ TEST(OverlaySnapshot, MetaCarriesWeightAndFlags)
         OverlayMapMaintainer m;
         m.configure(promoteCfg(gain));          // 提交即领首票: w = gain 格
         m.setBaseMap("", mkModel(mkFloorBase()));
-        m.onLocalized(mkPose(0.0), mkBoxEndpointsBody(0.0), confidentMatch(), true);
+        observeWithRays(m, mkPose(0.0), mkBoxEndpointsBody(0.0), confidentMatch(), true);
         ASSERT_EQ(m.overlaySize(), 27u) << "gain=" << gain;
 
         CloudType::Ptr pts;
@@ -2083,7 +2087,7 @@ TEST(OverlayWEvidence, InPlaceRotationDoesNotReconfirm)
 }
 
 // 替换候选 (任务书 4.3 第 4 条): 端点离活着的旧面在 (0.30, delta_min] 内 —— 可能是同一个结构挪了位置。
-// 首版只记录, 旧面还活着就不入账, 也不覆盖旧面。
+// 单次位移不入账。
 TEST(OverlayNovelStructure, ReplacementCandidateIsRecordedNotCommitted)
 {
     OverlayMapMaintainer m;
@@ -2102,6 +2106,65 @@ TEST(OverlayNovelStructure, ReplacementCandidateIsRecordedNotCommitted)
     feed(m, poseAt(0.0), {{5.6, 0, 0}});    // 0.6 m > delta_min: 普通新增
     EXPECT_EQ(m.overlaySize(), 1u);
 }
+
+TEST(OverlayNovelStructure, MovingWallNeedsThreeBaselinesAndNeverCarvesOccludedSurface) {
+    for (double x : {3.0, 3.4}) {
+        OverlayMapMaintainer m;
+        auto c = testCfg();
+        c.delta_min = 0.5;
+        c.view_min_trans = 0.2;
+        m.configure(c);
+        const double old = 6.4 - x;
+        m.setBaseMap("", mkModel(mkCloud({{old, 0, 0}})));
+        for (double dx : {0., 0., 0., 0.5}) feed(m, poseAt(dx), {{x-dx, 0, 0}});
+        EXPECT_EQ(m.overlaySize(), 0u);
+        feed(m, poseAt(1.), {{x-1., 0, 0}});
+        EXPECT_EQ(m.overlaySize(), 1u);
+        EXPECT_EQ(m.persistencyTicksAt(V3D(x,0,0)), 8);
+        EXPECT_EQ(m.persistencyTicksAt(V3D(old,0,0)), x < old ? 128 : 88);
+    }
+}
+
+TEST(OverlaySnapshot, PreservesAdjacentCellsAndFreezesMetadata) {
+    OverlayMapMaintainer m;
+    m.configure(testCfg());
+    m.setBaseMap("", mkModel(mkCloud({{1.19,0,0}})));
+    feed(m, poseAt(0.), {{1.21,0,0}});
+    MapVersion v;
+    auto first = m.snapshotForSave(v);
+    ASSERT_TRUE(first);
+    ASSERT_EQ(first->size(), 2u);
+    const auto before = first->meta.back().w;
+    feed(m, poseAt(0.), {{1.21,0,0}});
+    MapVersion next;
+    auto second = m.snapshotForSave(next);
+    ASSERT_TRUE(second);
+    ASSERT_EQ(second->size(), 2u);
+    EXPECT_TRUE(next.anyChanged(v));
+    EXPECT_GT(second->meta.back().w, before);
+    EXPECT_FLOAT_EQ(first->meta.back().w, before);
+}
+
+TEST(OverlaySnapshot, VerifiedRegionChecksEveryCrossedSurfaceAndEndpoint) {
+    OverlayMapMaintainer m;
+    m.configure(testCfg());
+    m.setBaseMap("", mkModel(mkCloud({{1.,0,0},{5.,0,0}})));
+    auto pose = poseAt(0.);
+    auto scan = mkCloud({{7.,0,0}});
+    auto area = std::make_shared<VerifiedArea>();
+    area->add(1.,0.,0.);
+    auto obs = m.nextObservation(pose,true);
+    obs.area = area;
+    ASSERT_EQ(m.submitObservation(pose,obs,scan,raysOf(scan),nullptr), obs_ledger::SubmitResult::Accepted);
+    EXPECT_EQ(m.persistencyTicksAt(V3D(1,0,0)),120);
+    EXPECT_EQ(m.persistencyTicksAt(V3D(5,0,0)),128);
+    EXPECT_EQ(m.overlaySize(),0u);
+    m.mergeChunk(pose,scan);
+    EXPECT_EQ(m.overlaySize(),0u);
+    m.onLocalized(pose,scan,lowFitnessMatch(),true);
+    EXPECT_EQ(m.persistencyTicksAt(V3D(5,0,0)),128);
+}
+
 
 // W03: 判死的点不再挡住原位重建 (旧实现的候选去重索引是建图时的快照, 判死的旧点还留在里面)。
 TEST(OverlayMaintainerWeights, DeadPointDoesNotBlockRebirth)
@@ -2897,4 +2960,78 @@ TEST(OverlayReview, LegacyImmediateDoesNotOverrideVolatilityOrDeath)
     m.configure(cfg);
     feed(m, poseAt(0.,3.), {{4.,0,0}});
     EXPECT_EQ(takeDemotions(m), 1);
+}
+
+// 任务书 7.3: 指定体素的逐项追踪。与 OverlayWEvidence.OccludedWallIsNotEroded 同一场景, 追踪货 (3,0,0) 与墙 (8,0,0):
+// 每次观测一行身份、每个体素一行前后; 证据 (HIT / FREE 与投影距离)、命中与穿透应用 (W 前后) 各一行。没指定体素一行都不打。
+TEST(OverlayTrace, WatchedVoxelsGetEvidenceLines)
+{
+    for (const bool tracing : {true, false}) {
+        OverlayMapMaintainer m;
+        MaintainerConfig cfg = eliteCfg();       // view 单位, 视角 = 0.2 m
+        m.configure(cfg);
+        m.setBaseEmbeddedWeights(false);
+        m.setBaseMap("", mkModel(mkCloud({{3.0, 0, 0}, {8.0, 0, 0}})));
+        std::vector<std::string> lines;
+        m.setTraceSink([&](const std::string& s) { lines.push_back(s); });
+        if (tracing) m.setTraceVoxels({V3D(8.0, 0.0, 0.0), V3D(3.0, 0.0, 0.0)});
+        EXPECT_EQ(lines.size(), 0u);
+        feed(m, poseAt(0.0), {{3.0, 0, 0}});            // 货挡在前面: 墙被遮挡
+        feed(m, poseAt(0.5), {{2.5, 0, 0}});
+        feed(m, poseAt(1.0), {{7.0, 0, 0}});            // 货搬走: 墙收到命中
+        feed(m, poseAt(1.5), {{6.5, 0, 0}});            // 关闭上一个视角: 旧货的位置收到穿透
+        if (!tracing) {
+            EXPECT_TRUE(lines.empty()) << "没指定体素: 一行都不打";
+            continue;
+        }
+        const auto count = [&](const std::string& frag) {
+            size_t n = 0;
+            for (const auto& s : lines)
+                if (s.find(frag) != std::string::npos) ++n;
+            return n;
+        };
+        const auto countBoth = [&](const std::string& a, const std::string& b) {
+            size_t n = 0;
+            for (const auto& s : lines)
+                if (s.find(a) != std::string::npos && s.find(b) != std::string::npos) ++n;
+            return n;
+        };
+        EXPECT_EQ(count("[trace] kind=obs "), 4u) << "每次观测一行身份";
+        EXPECT_EQ(count("kind=evidence"), 6u) << "货两次命中、墙两次命中的证据, 加视角 3、4 里货的位置收到的两次穿透 (遮挡的那两帧墙没有证据)";
+        EXPECT_EQ(count("label=HIT"), 8u) << "4 条证据 + 4 条命中应用";
+        EXPECT_EQ(count("label=FREE"), 3u) << "2 条穿透证据 + 1 条穿透应用";
+        EXPECT_GE(count("d=0.000 s="), 4u) << "证据带投影距离";
+        EXPECT_EQ(count("kind=hit"), 4u);
+        // 命中应用行 (kind=hit): 货与墙各一次 128 -> 136、各一次 136 -> 144; 观测结束的体素行也带同样的前后, 所以按行类数
+        EXPECT_EQ(countBoth("kind=hit", "w=0.5020->0.5333"), 2u) << "货与墙各一次 128 -> 136";
+        EXPECT_EQ(countBoth("kind=hit", "w=0.5333->0.5647"), 2u) << "货与墙各一次 136 -> 144";
+        EXPECT_EQ(count("kind=free"), 1u);
+        EXPECT_EQ(countBoth("kind=free", "w=0.5647->0.5333"), 1u) << "旧货的位置收到穿透: 144 -> 136";
+        EXPECT_EQ(count("reason=unit_complete"), 1u);
+        EXPECT_EQ(count("[trace] kind=voxel "), 8u) << "每次观测每个体素一行前后 (两个体素都活着)";
+        EXPECT_EQ(count("trusted=1"), 4u);
+        EXPECT_EQ(count("block="), 12u) << "观测行与体素行都带访问块";
+    }
+    // 拒绝: 同一观测交两次 -> 第二次 rejected duplicate
+    {
+        OverlayMapMaintainer m;
+        m.configure(eliteCfg());
+        m.setBaseEmbeddedWeights(false);
+        m.setBaseMap("", mkModel(mkCloud({{8.0, 0, 0}})));
+        std::vector<std::string> lines;
+        m.setTraceSink([&](const std::string& s) { lines.push_back(s); });
+        m.setTraceVoxels({V3D(8.0, 0.0, 0.0)});
+        const CloudType::Ptr scan = mkCloud({{7.0, 0, 0}});
+        const PoseStamped pose = poseAt(0.0);
+        const obs_ledger::ObservationRef obs = m.nextObservation(pose, true);
+        EXPECT_EQ(m.submitObservation(pose, obs, scan, raysOf(scan), nullptr), obs_ledger::SubmitResult::Accepted);
+        EXPECT_EQ(m.submitObservation(pose, obs, scan, raysOf(scan), nullptr), obs_ledger::SubmitResult::Duplicate);
+        size_t rejected = 0, dup = 0;
+        for (const auto& s : lines) {
+            if (s.find("kind=rejected") != std::string::npos) ++rejected;
+            if (s.find("reason=duplicate") != std::string::npos) ++dup;
+        }
+        EXPECT_EQ(rejected, 1u);
+        EXPECT_EQ(dup, 1u);
+    }
 }

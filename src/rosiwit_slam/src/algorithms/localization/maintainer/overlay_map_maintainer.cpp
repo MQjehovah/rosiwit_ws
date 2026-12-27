@@ -56,7 +56,6 @@ void OverlayMapMaintainer::setBaseMap(const std::string& map_path, const MapMode
     // 2026-12-02 审计 A-15: 这些也是按图的状态, 不清会跳图带票/带动态黑名单/版本号漂移
     m_hits.clear();
     m_buf.clear();
-    m_replace.clear();
     m_novel_votes = 0;
     m_novel_committed = 0;
     m_pending_remove.clear();
@@ -188,7 +187,6 @@ void OverlayMapMaintainer::addPoint(const Eigen::Vector3d& p, uint32_t unit,
         m_last_world.reset();
         m_pending_store.clear();
         m_hits.clear();
-        m_replace.clear();
         m_pending_remove.clear();   // m_cells 已清, 没有几何要回收
         m_overlay_count = 0;
         ++m_revision;
@@ -248,6 +246,24 @@ void OverlayMapMaintainer::addPoint(const Eigen::Vector3d& p, uint32_t unit,
     wRef(pv) = map_evidence::ticksToW(first);
     ++m_saverev;
     ++m_w_votes;
+    if (m_trace.watching(vk)) {                   // 追踪 (任务书 7.3): 新结构入账
+        voxel_trace::Event e;
+        e.kind = "new";
+        e.vk = vk;
+        e.sid = pv.sid;
+        e.unit = unit;
+        e.scan_seq = m_cur_seq;
+        e.stamp = m_cur_stamp;
+        e.label = "NEW";
+        e.ticks = first;
+        e.w_before = 0.0f;
+        e.w_after = wOf(pv);
+        e.rev_before = m_revision.load();
+        e.rev_after = m_revision.load();
+        e.save_before = m_saverev - 1;
+        e.save_after = m_saverev;
+        m_trace.record(e);
+    }
     m_excl_dirty = true;  // an unpromoted new surface is also excluded
     refreshEligibilityLocked(vk, pv);
 
@@ -293,27 +309,13 @@ void OverlayMapMaintainer::addPoint(const Eigen::Vector3d& p, uint32_t unit,
 // 命中即时应用 (每单位每表面一次), 穿透记进聚合器、等单位关闭才应用。
 // ============================================================================
 
-std::shared_ptr<const BeamRays> OverlayMapMaintainer::raysFromScan(const CloudType::Ptr& scan_body) {
-    if (!scan_body || scan_body->empty()) return nullptr;
-    BeamRays rays;
-    rays.rays.reserve(scan_body->size());
-    for (const auto& p : scan_body->points) {
-        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
-        const Eigen::Vector3f d(p.x, p.y, p.z);
-        const float len = d.norm();
-        if (!(len > 0.f) || !std::isfinite(len)) continue;
-        BeamRay r;
-        r.dir = d / len;
-        r.range = len;
-        r.flags = kBeamValid | kBeamCarve;
-        rays.rays.push_back(r);
-    }
-    rays.carveable = static_cast<uint32_t>(rays.rays.size());
-    return std::make_shared<const BeamRays>(std::move(rays));
-}
-
 void OverlayMapMaintainer::addEvidence(int64_t vk, PersistencyVoxel& v, const ray_surface::Relation& rel,
                                        bool is_hit, const Eigen::Vector3f& origin) {
+    if (m_write_area) {
+        if (!m_base_model || v.pi >= m_base_model->size()) return;
+        const auto& p = m_base_model->points->points[v.pi];
+        if (!m_write_area->contains(p.x, p.y, p.z)) return;
+    }
     EvSurf& s = m_ev[v.sid];
     s.vk = vk;
     s.sid = v.sid;
@@ -322,6 +324,20 @@ void OverlayMapMaintainer::addEvidence(int64_t vk, PersistencyVoxel& v, const ra
     // (哪怕 0 格) 就不扣 (W07)。不能只靠账本上的一个标记: 后一个单位的命中会把它覆盖掉。
     m_aggregator.add(m_cur_unit, v.sid, rel, origin);
     m_free_sid_vk[v.sid] = vk;      // 表面代号 -> 体素键: 穿透等单位关闭; 封存的结论也给访问跟踪用
+    if (m_trace.watching(vk)) {                   // 追踪 (任务书 7.3): 这个体素收到的证据与投影距离
+        voxel_trace::Event e;
+        e.kind = "evidence";
+        e.vk = vk;
+        e.sid = v.sid;
+        e.unit = m_cur_unit.value;
+        e.scan_seq = m_cur_seq;
+        e.stamp = m_cur_stamp;
+        e.label = is_hit ? "HIT" : "FREE";
+        e.lateral = rel.lateral;
+        e.along = rel.along;
+        e.ticks = rel.ticks;
+        m_trace.record(e);
+    }
     if (is_hit) {
         s.hit_seen = true;
         s.hit = std::max(s.hit, rel.ticks);
@@ -458,11 +474,12 @@ void OverlayMapMaintainer::carveBeams(const BeamRays& rays) {
     const double inf = std::numeric_limits<double>::infinity();
     for (int i = phase; i < n + phase; i += stride) {
         const BeamRay& r = rays.rays[i % n];
-        if (!beamCanCarve(r.flags)) continue;
+        if (!beamCanCarve(r.flags) || !beamHasEndpoint(r.flags) || (r.flags & kBeamFiltered)) continue;
         const Eigen::Vector3d o = r.origin.cast<double>();
         const Eigen::Vector3d u = r.dir.cast<double>();
         const double len = static_cast<double>(r.range);
-        if (!(len > step * 2.0)) continue;
+        if (!(len > step * 2.) || !std::isfinite(len) || !o.allFinite() || !u.allFinite() ||
+            std::abs(u.squaredNorm()-1.) > .001) continue;
         // ---- 块级 DDA: 参数 t 沿单位方向, 位置 = o + t·u ----
         int bx = static_cast<int>(std::floor(o.x() / blk)), by = static_cast<int>(std::floor(o.y() / blk)),
             bz = static_cast<int>(std::floor(o.z() / blk));
@@ -507,6 +524,7 @@ void OverlayMapMaintainer::carveBeams(const BeamRays& rays) {
                 const auto& rel = m_rels[j];
                 if (rel.label != ray_surface::Label::Free && rel.label != ray_surface::Label::Hit) continue;
                 const auto key = missing_keys[j];
+                if (m_write_area && !m_write_area->contains(m_pts[j].x(), m_pts[j].y(), m_pts[j].z())) continue;
                 // A hit vetoes a free ray. Only collectNovel can create geometry.
                 if (m_cur_unit.kind == view_voting::VoteUnit::Session ||
                     m_cur_unit.kind == view_voting::VoteUnit::Day) {
@@ -556,8 +574,8 @@ void OverlayMapMaintainer::carveBeams(const BeamRays& rays) {
                         m_ray_cand.emplace_back(nk, &it->second);
                     }
         }
+        if (!m_trav_cand.empty()) m_carve_rays.push_back(r);
         if (m_ray_cand.empty()) continue;
-        m_carve_rays.push_back(r);
         m_pts.clear();
         for (const auto& rc : m_ray_cand) {
             int cx = 0, cy = 0, cz = 0;
@@ -609,8 +627,26 @@ void OverlayMapMaintainer::applyHits(uint32_t unit) {
         const int delta = s.hit - v.hit_applied;
         // 饱和后的命中仍是观测证据，但不会改变工作图，不应触发整图重写。
         if (wOf(v) < map_evidence::kMaxW) {
+            const float w_before = wOf(v);
+            const uint64_t save_before = m_saverev;
             wRef(v) = map_evidence::applyHit(wOf(v), delta);
             ++m_saverev;
+            if (m_trace.watching(s.vk)) {
+                voxel_trace::Event e;
+                e.kind = "hit";
+                e.vk = s.vk;
+                e.sid = v.sid;
+                e.unit = unit;
+                e.scan_seq = m_cur_seq;
+                e.stamp = m_cur_stamp;
+                e.label = "HIT";
+                e.ticks = delta;
+                e.w_before = w_before;
+                e.w_after = wOf(v);
+                e.save_before = save_before;
+                e.save_after = m_saverev;
+                m_trace.record(e);
+            }
         }
         ++m_w_votes;
         v.hit_applied = static_cast<uint16_t>(s.hit);
@@ -653,8 +689,25 @@ void OverlayMapMaintainer::applyFreeResults(const view_voting::UnitKey& u, bool 
         v.free_unit = u.value;
         v.has_free = true;
         markCounted(v, r.origin, u.value);
+        const float w_before = wOf(v);
+        const uint64_t save_before = m_saverev;
         wRef(v) = map_evidence::applyFree(wOf(v), -r.net_ticks);   // 减到 0 以下归零 = 判死
         ++m_saverev;      // 衰减/判死也是 w 变化
+        if (m_trace.watching(vk)) {
+            voxel_trace::Event e;
+            e.kind = "free";
+            e.vk = vk;
+            e.sid = v.sid;
+            e.unit = u.value;
+            e.label = "FREE";
+            e.ticks = -static_cast<int>(r.net_ticks);
+            e.w_before = w_before;
+            e.w_after = wOf(v);
+            e.save_before = save_before;
+            e.save_after = m_saverev;
+            e.reason = complete ? "unit_complete" : "unit_incomplete";
+            m_trace.record(e);
+        }
         ++m_w_decays;
         refreshEligibilityLocked(vk, v);   // 跌破门限: 退出匹配 (W08); 判死的那一笔在 killVoxelLocked 里
         if (!(wOf(v) > 0.0f)) {
@@ -839,7 +892,7 @@ void OverlayMapMaintainer::resolveSigmas() {
     // 与旧采样路径的终点 (d < len − voxel) 一致。
     m_ray_params.sigma_hit = m_sigma_hit;
     m_ray_params.sigma_free = m_sigma_free;
-    m_ray_params.end_guard = m_voxel;
+    m_ray_params.end_guard = std::max(0.30, m_voxel);
     m_ray_params.gain_ticks = m_gain_ticks;
 }
 
@@ -920,6 +973,23 @@ void OverlayMapMaintainer::refreshEligibilityLocked(int64_t vk, PersistencyVoxel
         !(meta.flags & (VoxelMeta::kDead | VoxelMeta::kDrop)) &&
         !(m_isolate_volatile && (meta.flags & VoxelMeta::kVolatile))) ok = true;
     if (ok == v.promoted) return;
+    if (m_trace.watching(vk)) {                   // 追踪 (任务书 7.3): 匹配资格的翻转
+        voxel_trace::Event e;
+        e.kind = "eligibility";
+        e.vk = vk;
+        e.sid = v.sid;
+        e.unit = m_cur_unit.value;
+        e.scan_seq = m_cur_seq;
+        e.stamp = m_cur_stamp;
+        e.w_before = meta.w;
+        e.w_after = meta.w;
+        e.v_before = meta.v;
+        e.v_after = meta.v;
+        e.promoted_before = v.promoted;
+        e.promoted_after = ok;
+        e.reason = ok ? "promoted" : "demoted";
+        m_trace.record(e);
+    }
     v.promoted = ok;
     if (ok) v.was_promoted = true;
     const PointType& r = m_base_model->points->points[v.pi];
@@ -1275,25 +1345,154 @@ obs_ledger::ObservationRef OverlayMapMaintainer::nextObservation(const PoseStamp
     return o;
 }
 
+// ---- 指定体素的逐项追踪 (任务书 7.3; 2026-12-27) ----
+void OverlayMapMaintainer::setTraceVoxels(const std::vector<Eigen::Vector3d>& world) {
+    std::vector<int64_t> keys;
+    const double v = m_voxel > 0.0 ? m_voxel : 0.3;
+    for (const Eigen::Vector3d& p : world) {
+        if (!p.allFinite()) continue;
+        keys.push_back(voxelKey(static_cast<int>(std::floor(p.x() / v)), static_cast<int>(std::floor(p.y() / v)),
+                                static_cast<int>(std::floor(p.z() / v))));
+    }
+    m_trace.setKeys(keys);
+    m_trace_before.assign(m_trace.keys().size(), TraceSnap{});
+}
+
+OverlayMapMaintainer::TraceSnap OverlayMapMaintainer::traceSnapOf(int64_t vk) const {
+    TraceSnap s;
+    auto it = m_persistency.find(vk);
+    if (it == m_persistency.end() || !m_base_model || it->second.pi >= m_base_model->meta.size()) return s;
+    const PersistencyVoxel& v = it->second;
+    const VoxelMeta& meta = m_base_model->meta[v.pi];
+    s.w = meta.w;
+    s.v = meta.v;
+    s.state = static_cast<uint8_t>(meta.flags & 0x30);
+    s.promoted = v.promoted;
+    s.sid = v.sid;
+    s.alive = true;
+    return s;
+}
+
+namespace {
+const char* submitResultName(obs_ledger::SubmitResult r) {
+    switch (r) {
+        case obs_ledger::SubmitResult::Accepted: return "accepted";
+        case obs_ledger::SubmitResult::Duplicate: return "duplicate";
+        case obs_ledger::SubmitResult::VoidUntrusted: return "void_untrusted";
+        case obs_ledger::SubmitResult::VoidBeyondWatermark: return "void_beyond_watermark";
+        case obs_ledger::SubmitResult::VoidStaleGeneration: return "void_stale_generation";
+        case obs_ledger::SubmitResult::LateSealedUnit: return "late_sealed_unit";
+        default: return "?";
+    }
+}
+}  // namespace
+
+void OverlayMapMaintainer::traceObservationStart(const obs_ledger::ObservationRef& obs,
+                                                 const Eigen::Vector2d& pose_xy) {
+    if (!m_trace.enabled()) return;
+    m_trace.beginObservation();
+    voxel_trace::Event e;
+    e.kind = "obs";
+    e.unit = obs.unit.value;
+    e.map_gen = obs.id.map_generation;
+    e.session = obs.id.session_id;
+    e.sensor = obs.id.sensor_id;
+    e.scan_seq = obs.id.scan_seq;
+    e.stamp = obs.stamp;
+    e.trusted = obs.trusted;
+    e.visit = m_visits.closedCount();
+    const uint64_t bk = visit_tracker::blockOf(pose_xy.x(), pose_xy.y());
+    e.block_x = static_cast<int32_t>(bk >> 32);
+    e.block_y = static_cast<int32_t>(bk & 0xffffffffu);
+    e.rev_before = m_revision.load();
+    e.save_before = m_saverev.load();
+    m_trace.record(e);
+    const auto& keys = m_trace.keys();
+    for (size_t i = 0; i < keys.size(); ++i) m_trace_before[i] = traceSnapOf(keys[i]);
+}
+
+void OverlayMapMaintainer::traceObservationEnd(const obs_ledger::ObservationRef& obs,
+                                               const Eigen::Vector2d& pose_xy) {
+    if (!m_trace.enabled()) return;
+    const auto& keys = m_trace.keys();
+    const uint64_t bk = visit_tracker::blockOf(pose_xy.x(), pose_xy.y());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const TraceSnap& b = m_trace_before[i];
+        const TraceSnap a = traceSnapOf(keys[i]);
+        if (!b.alive && !a.alive) continue;        // 这个体素在账本里没有条目: 这一帧与它无关
+        voxel_trace::Event e;
+        e.kind = "voxel";
+        e.vk = keys[i];
+        e.sid = a.alive ? a.sid : b.sid;
+        e.unit = obs.unit.value;
+        e.visit = m_visits.closedCount();
+        e.block_x = static_cast<int32_t>(bk >> 32);
+        e.block_y = static_cast<int32_t>(bk & 0xffffffffu);
+        e.map_gen = obs.id.map_generation;
+        e.session = obs.id.session_id;
+        e.sensor = obs.id.sensor_id;
+        e.scan_seq = obs.id.scan_seq;
+        e.stamp = obs.stamp;
+        e.w_before = b.w;
+        e.w_after = a.alive ? a.w : 0.0f;           // 这一帧里判死: 之后是 0
+        e.v_before = b.v;
+        e.v_after = a.alive ? a.v : b.v;
+        e.state_before = b.state;
+        e.state_after = a.alive ? a.state : b.state;
+        e.promoted_before = b.promoted;
+        e.promoted_after = a.alive ? a.promoted : false;
+        e.rev_before = m_revision.load();
+        e.rev_after = m_revision.load();
+        e.save_before = m_saverev.load();
+        e.save_after = m_saverev.load();
+        if (!a.alive && b.alive) e.reason = "dead_after";
+        m_trace.record(e);
+    }
+}
+
+void OverlayMapMaintainer::traceRejected(const obs_ledger::ObservationRef& obs, obs_ledger::SubmitResult res) {
+    if (!m_trace.enabled()) return;
+    m_trace.beginObservation();
+    voxel_trace::Event e;
+    e.kind = "rejected";
+    e.unit = obs.unit.value;
+    e.map_gen = obs.id.map_generation;
+    e.session = obs.id.session_id;
+    e.sensor = obs.id.sensor_id;
+    e.scan_seq = obs.id.scan_seq;
+    e.stamp = obs.stamp;
+    e.trusted = obs.trusted;
+    e.reason = submitResultName(res);
+    m_trace.record(e);
+}
+
 obs_ledger::SubmitResult OverlayMapMaintainer::submitObservationLocked(
         const PoseStamped& pose, const obs_ledger::ObservationRef& obs, const CloudType::Ptr& scan_body,
         const std::shared_ptr<const BeamRays>& rays, const MatchResult* match) {
     // 唯一入口 (地图更新线程)。先过台账: 同一扫描只记一次 (W05)。
+    const Eigen::Vector2d trace_xy(pose.trans.x(), pose.trans.y());
     const obs_ledger::SubmitResult res = m_ledger.submit(obs);
-    if (res != obs_ledger::SubmitResult::Accepted) return res;   // 重复 / 过期 / 作废: 不处理
+    if (res != obs_ledger::SubmitResult::Accepted) {            // 重复 / 过期 / 作废: 不处理
+        traceRejected(obs, res);
+        return res;
+    }
     if (!scan_body || scan_body->empty()) {
         m_ledger.noteCommitted(obs.id);
         return res;
     }
     if (m_aggregator.sealed(obs.unit)) {           // 迟到: 这个单位已经封存 (例如视角持续 60 s 后机器人还停着)
         m_ledger.noteCommitted(obs.id);
+        traceRejected(obs, obs_ledger::SubmitResult::LateSealedUnit);
         return obs_ledger::SubmitResult::LateSealedUnit;
     }
     if (!obs.trusted) {                            // 过桥/漂移期: 不写、不雕刻, 避免污染地图
         m_low_count = 0;
         m_ledger.noteCommitted(obs.id);
+        traceRejected(obs, obs_ledger::SubmitResult::VoidUntrusted);
         return res;
     }
+    m_write_area = obs.area;
+    traceObservationStart(obs, trace_xy);
     ++m_frame;
     m_novel_votes = 0;
     m_novel_committed = 0;
@@ -1337,8 +1536,9 @@ obs_ledger::SubmitResult OverlayMapMaintainer::submitObservationLocked(
     // 2) 穿透与遮挡: 写图用的射线 (车体系 -> 世界系)。没有射线就不出自由证据 (只支持命中)。
     m_traversed.clear();
     m_carve_rays.clear();
+    BeamRays world;
     if (rays && !rays->rays.empty()) {
-        const BeamRays world = toWorld(*rays, pose.rot, pose.trans);
+        world = toWorld(*rays, pose.rot, pose.trans);
         carveBeams(world);
     }
     // 3) 命中即时应用 (每个单位每个表面只应用最强的一次)
@@ -1354,15 +1554,16 @@ obs_ledger::SubmitResult OverlayMapMaintainer::submitObservationLocked(
     }
     applyHits(unit);
     // 4) 新结构沉淀: 与 fitness 解耦, 只看几何证据
-    if (!m_cfg.pose_graph) {
-        collectNovel(pose, scan_body, unit);
+    if (!m_cfg.pose_graph || m_write_area) {
+        collectNovel(pose, scan_body, unit, &world, true);
         m_low_count = 0;
     }
     // 5) 能关闭的单位: 应用它的穿透
     sealDueUnits(obs);
     m_ledger.noteCommitted(obs.id);
+    traceObservationEnd(obs, trace_xy);
 
-    if (m_cfg.pose_graph) {
+    if (m_cfg.pose_graph && !m_write_area) {
         // L13: 变化关键帧缓冲, fitness 恢复或达阈值时 flush (GTSAM 位姿图平滑)
         const double fitness = match ? match->fitness : 1.0;
         if (fitness >= m_cfg.fitness_trigger) {
@@ -1375,7 +1576,7 @@ obs_ledger::SubmitResult OverlayMapMaintainer::submitObservationLocked(
                 k.pose = pose;
                 k.body = scan_body;
                 k.unit = unit;
-                k.origin = Eigen::Vector3f(pose.trans.cast<float>());
+                k.rays = rays;
                 m_buf.push_back(std::move(k));
                 m_last_add = pose.trans;
                 m_have_last = true;
@@ -1385,7 +1586,8 @@ obs_ledger::SubmitResult OverlayMapMaintainer::submitObservationLocked(
     }
 
     // 帧龄衰减兜底 (默认关: w 模型已取代硬删): 只扫叠加几何, 每 16 帧一次。
-    if (m_cfg.decay_frames > 0 && (m_frame % 16) == 0) decayStaleOverlayLocked();
+    if (!m_write_area && m_cfg.decay_frames > 0 && (m_frame % 16) == 0) decayStaleOverlayLocked();
+    m_write_area.reset();
     return res;
 }
 
@@ -1400,10 +1602,11 @@ obs_ledger::SubmitResult OverlayMapMaintainer::submitObservationLocked(
 //   2) 单帧同体素只算一个候选点;
 //   3) 26 邻域最小簇 novel_min_cluster, 滤掉孤立噪点;
 //   4) 按 persistency_unit 计票, 够 persist_hits 才写入.
-void OverlayMapMaintainer::collectNovel(const PoseStamped& pose, const CloudType::Ptr& body, uint32_t unit) {
+void OverlayMapMaintainer::collectNovel(const PoseStamped& pose, const CloudType::Ptr& body, uint32_t unit,
+                                         const BeamRays* world, bool current) {
     // 新结构沉淀: 与 fitness 解耦。判据只看几何证据:
     //   1) 离**活着的**表面 > delta_min (同一个面 <= r_hit 不算新; 沿同一条结构挪了位置、落在
-    //      (r_hit, delta_min] 的是替换候选, 只记录); 候选查询只看账本, 判死的点不再挡住原位重建 (W03);
+    //      (r_hit, delta_min] 的是替换候选, 至少三个独立基线确认); 候选查询只看账本, 判死的点不再挡住原位重建 (W03);
     //   2) 单帧同体素只算一个候选点; 26 邻域最小簇 novel_min_cluster, 滤掉孤立噪点;
     //   3) 按独立视角计数, 够 persist_hits 才入账, 入账只给一次首票 (W01);
     //   4) 可靠的穿透取消未确认的候选; 遮挡不算失败。
@@ -1418,18 +1621,26 @@ void OverlayMapMaintainer::collectNovel(const PoseStamped& pose, const CloudType
             if (m_frame - it->second.last_frame > 600) it = m_hits.erase(it);
             else ++it;
         }
-        for (auto it = m_replace.begin(); it != m_replace.end();) {
-            if (!m_persistency.count(it->second)) it = m_replace.erase(it);   // 旧面已经不在了
-            else ++it;
-        }
     }
 
     struct Novel {
         PointType p;
+        uint32_t paired_sid = 0;
         int cx = 0, cy = 0, cz = 0;
     };
     std::unordered_map<int64_t, Novel> novel;
     novel.reserve(body->size() / 4 + 16);
+    // Index physical first returns once. A downsampled centroid alone cannot prove a displacement.
+    std::unordered_multimap<int64_t, const BeamRay*> endpoints;
+    if (world && dmin > m_r_hit) {
+        for (const auto& ray : world->rays) {
+            if (!(ray.flags & kBeamCarve) || !(ray.flags & kBeamValid) || !(ray.range > 0)) continue;
+            const Eigen::Vector3f end = ray.origin + ray.range * ray.dir;
+            if (!end.allFinite()) continue;
+            endpoints.emplace(voxelKey(int(std::floor(end.x()/m_voxel)), int(std::floor(end.y()/m_voxel)),
+                                       int(std::floor(end.z()/m_voxel))), &ray);
+        }
+    }
     // 整帧扫描的体素集合: 最小簇按它算. 已经沉淀/被底图覆盖的部分同样是"邻居".
     std::unordered_set<int64_t> scan_voxels;
     scan_voxels.reserve(body->size());
@@ -1438,6 +1649,7 @@ void OverlayMapMaintainer::collectNovel(const PoseStamped& pose, const CloudType
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
         ++m_dbg_scan;
         const Eigen::Vector3d w = pose.rot * Eigen::Vector3d(p.x, p.y, p.z) + pose.trans;
+        if (m_write_area && !m_write_area->contains(w.x(), w.y(), w.z())) continue;
         const int cx = static_cast<int>(std::floor(w.x() / m_voxel));
         const int cy = static_cast<int>(std::floor(w.y() / m_voxel));
         const int cz = static_cast<int>(std::floor(w.z() / m_voxel));
@@ -1455,12 +1667,23 @@ void OverlayMapMaintainer::collectNovel(const PoseStamped& pose, const CloudType
         // 同一个面的容差: delta_min >= r_hit 时就是 r_hit; delta_min 更小时以它为准 (不越过配置说"这是新结构")
         const double same = std::min(m_r_hit, dmin);
         if (d <= same) { ++m_dbg_kd; continue; }                            // 同一个面
-        if (d <= dmin) {                                                     // 旧面挪了位置: 替换候选, 只记录
-            m_replace[vk] = near_vk;
-            ++m_dbg_kd;
-            continue;
-        }
         Novel n;
+        if (d <= dmin) {
+            const auto& old = m_persistency.at(near_vk);
+            const auto& p0 = m_base_model->points->points[old.pi];
+            if (m_write_area && !m_write_area->contains(p0.x,p0.y,p0.z)) continue;
+            const Eigen::Vector3f offset = w.cast<float>() - p0.getVector3fMap();
+            const auto range = endpoints.equal_range(vk);
+            for (auto it = range.first; it != range.second; ++it) {
+                const auto& ray = *it->second;
+                if ((ray.origin + ray.range * ray.dir - w.cast<float>()).norm() > 0.10f) continue;
+                const float along = offset.dot(ray.dir);
+                if (std::abs(along) <= m_r_hit || (offset - along * ray.dir).norm() > m_r_free) continue;
+                n.paired_sid = old.sid;
+                break;
+            }
+            if (!n.paired_sid) { ++m_dbg_kd; continue; }
+        }
         n.p.x = static_cast<float>(w.x());
         n.p.y = static_cast<float>(w.y());
         n.p.z = static_cast<float>(w.z());
@@ -1485,7 +1708,6 @@ void OverlayMapMaintainer::collectNovel(const PoseStamped& pose, const CloudType
                   << " cluster_rej=" << m_dbg_cluster
                   << " votes=" << m_novel_votes
                   << " commits=" << m_novel_committed
-                  << " replace=" << m_replace.size()
                   << " dead_base=" << m_dead_base.size()
                    << " unmatchable=" << unmatchable
                    << " vol=" << change_learning::modeName(m_learn.mode())
@@ -1494,10 +1716,6 @@ void OverlayMapMaintainer::collectNovel(const PoseStamped& pose, const CloudType
                    << " visits=" << m_visits.openBlocks() << "/" << m_visits.closedCount()
                    << " tomb=" << st.tombstones << std::endl;
     };
-    if (novel.empty()) {
-        log_status();
-        return;
-    }
 
     const Eigen::Vector3f origin = pose.trans.cast<float>();
     for (const auto& kv : novel) {
@@ -1515,7 +1733,15 @@ void OverlayMapMaintainer::collectNovel(const PoseStamped& pose, const CloudType
         // 误判, 27 个点只剩 26 个)。可靠的穿透只取消这一帧没再看到的旧候选 (见循环之后)。
         const Eigen::Vector3f s(n.p.x, n.p.y, n.p.z);
         CandidateVoxel& cand = m_hits[kv.first];
-        if ((!cand.has_origin || cand.last_unit != unit) && candidateIndependent(cand, origin, s, unit)) {
+        if (cand.paired_sid != n.paired_sid ||
+            (n.paired_sid && cand.has_origin && (cand.first_pos - s).norm() > 0.1f))
+            cand = CandidateVoxel{};
+        if (!cand.has_origin) {
+            cand.paired_sid = n.paired_sid;
+            cand.first_pos = s;
+        }
+        const bool baseline = !n.paired_sid || !cand.has_origin || reachedByBaseline(cand.origin, origin);
+        if (baseline && (!cand.has_origin || cand.last_unit != unit) && candidateIndependent(cand, origin, s, unit)) {
             if (cand.votes < 0xFFFF) ++cand.votes;
             cand.last_unit = unit;
             const bool by_baseline = cand.has_origin && reachedByBaseline(cand.origin, origin);
@@ -1527,15 +1753,16 @@ void OverlayMapMaintainer::collectNovel(const PoseStamped& pose, const CloudType
         }
         cand.last_frame = m_frame;
         cand.pos = s;
-        if (cand.votes >= static_cast<uint32_t>(persist)) {
+        if (cand.votes >= static_cast<uint32_t>(n.paired_sid ? std::max(3, persist) : persist)) {
             m_hits.erase(kv.first);
-            m_replace.erase(kv.first);
             addPoint(Eigen::Vector3d(s.x(), s.y(), s.z()), unit, origin);   // 只给一次首票, 之前的出现不补投
             ++m_novel_committed;
         }
     }
     // 可靠的穿透取消未确认的候选 (遮挡不算失败): 这一帧没再看到、位置上又有光束干净地穿过的旧候选。
-    for (auto it = m_hits.begin(); it != m_hits.end();) {
+    for (auto it = m_hits.begin(); it != m_hits.end() && current;) {
+        const auto& p = it->second.pos;
+        if (m_write_area && !m_write_area->contains(p.x(), p.y(), p.z())) { ++it; continue; }
         if (it->second.last_frame != m_frame && passedThrough(it->second.pos))
             it = m_hits.erase(it);
         else
@@ -1547,7 +1774,11 @@ void OverlayMapMaintainer::collectNovel(const PoseStamped& pose, const CloudType
 void OverlayMapMaintainer::flushBuffer() {
     if (m_buf.empty()) return;
     optimizePoses();
-    for (auto& k : m_buf) collectNovel(k.pose, k.body, k.unit);
+    for (auto& k : m_buf) {
+        BeamRays world;
+        if (k.rays) world = toWorld(*k.rays, k.pose.rot, k.pose.trans);
+        collectNovel(k.pose, k.body, k.unit, &world, false);
+    }
     m_buf.clear();
 }
 
@@ -1672,29 +1903,16 @@ void OverlayMapMaintainer::popOverlayDeltaLocked(CloudType::Ptr& out) {
     m_pending_store.clear();
 }
 
-// w-map 段级融合 (走出子图覆盖时的一次性记账):
-//   命中票  -> 该段观测到的地图体素 w += gain (确认/成熟)
-//   自由票  -> 射线穿过但段内无命中的底图体素 w -= gain (挪走/消失的衰减)
-//   新结构  -> 离底图 > delta_min 的点按 persist_hits 提交 (融进工作图)
-// 每种证据均与命中/雕刻同源, 只是打包一次性处理。
-
-
-// w-map 段级融合 (走出子图覆盖时的一次性记账):
-//   命中票  -> 该段观测到的地图体素 w += gain (确认/成熟)
-//   自由票  -> 射线穿过但段内无命中的底图体素 w -= gain (挪走/消失的衰减)
-//   新结构  -> 离底图 > delta_min 的点按 persist_hits 提交 (融进工作图)
-// 每种证据均与命中/雕刻同源, 只是打包一次性处理。
-void OverlayMapMaintainer::mergeChunkLocked(const PoseStamped& pose, const CloudType::Ptr& world) {
-    // 旧入口 (流水线改走 submitObservation, 带着关键帧采集时的身份)。
-    if (!world || world->empty()) return;
-    // world -> body (用该块自己的注册位姿逆变换), 之后走与普通帧完全相同的账目
-    Eigen::Matrix4d Ti = Eigen::Matrix4d::Identity();
-    Ti.block<3, 3>(0, 0) = pose.rot.transpose();
-    Ti.block<3, 1>(0, 3) = -pose.rot.transpose() * pose.trans;
-    CloudType::Ptr body(new CloudType());
-    pcl::transformPointCloud(*world, *body, Ti);
-    const obs_ledger::ObservationRef obs = nextObservation(pose, true);
-    submitObservationLocked(pose, obs, body, raysFromScan(body), nullptr);
+CloudType::Ptr OverlayMapMaintainer::snapshotMatchable() const {
+    std::lock_guard<std::recursive_mutex> lk(m_mu);
+    if (!m_base_model) return {};
+    CloudType::Ptr out(new CloudType);
+    out->reserve(m_persistency.size());
+    for (const auto& kv : m_persistency) {
+        const auto& v = kv.second;
+        if (v.promoted && v.pi < m_base_model->size()) out->push_back(m_base_model->points->points[v.pi]);
+    }
+    return out;
 }
 
 CloudType::Ptr OverlayMapMaintainer::snapshotOverlayLocked(bool skip_demoted) {
@@ -1709,7 +1927,7 @@ CloudType::Ptr OverlayMapMaintainer::snapshotOverlayLocked(bool skip_demoted) {
             auto wit = m_persistency.find(vk);
             if (wit == m_persistency.end() || wit->second.from_base) continue;
             if (!sameRepresentative(wit->second, p)) continue;  // 同体素旧死点   // 已衰减/被雕刻
-            if (skip_demoted && wit->second.was_promoted && !wit->second.promoted) continue;   // 升过又退出: 不交重定位器
+            if (skip_demoted && !wit->second.promoted) continue;   // 升过又退出: 不交重定位器
             // intensity 保持点自己的值 (反射率)。W 不再经由 intensity 交给在线模块:
             // 这份快照的消费者 (全局重定位器的环境更新) 只投影 xyz。
             out->push_back(p);
@@ -1760,6 +1978,34 @@ void OverlayMapMaintainer::snapshotOverlayMeta(CloudType::Ptr& out, std::vector<
             meta.push_back(overlayMetaOf(it->second));
         }
     }
+}
+
+MapModelPtr OverlayMapMaintainer::snapshotForSave(MapVersion& frozen) const {
+    auto snap = std::make_shared<MapModel>();
+    std::vector<uint8_t> live;
+    {
+        // The ledger already elects one representative per cell. Capture membership
+        // and metadata together, before releasing the writer for the next scan.
+        std::lock_guard<std::recursive_mutex> lk(m_mu);
+        if (!m_base_model || !m_base_model->aligned()) return {};
+        live.resize(m_base_model->size(), 0);
+        for (const auto& kv : m_persistency) {
+            const size_t i = kv.second.pi;
+            if (i >= live.size() || live[i]) return {};
+            live[i] = 1;
+        }
+        *snap->points = *m_base_model->points;
+        snap->meta = m_base_model->meta;
+        frozen = version();
+    }
+    for (size_t i = 0; i < live.size(); ++i) {
+        auto& m = snap->meta[i];
+        if (!live[i] || (m.flags & VoxelMeta::kDead) || m.w == 0.f) m.flags |= VoxelMeta::kDrop;
+        if (m.w >= map_evidence::kStaticMarkW) m.flags |= VoxelMeta::kStatic;
+        else m.flags &= static_cast<uint8_t>(~VoxelMeta::kStatic);
+    }
+    IMapMaintainer::compactAnnotated(*snap);
+    return snap;
 }
 
 MapModelPtr OverlayMapMaintainer::snapshotBaseModel() const {
