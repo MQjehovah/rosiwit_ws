@@ -324,6 +324,7 @@ private:
     TraceSnap traceSnapOf(int64_t vk) const;
     voxel_trace::VoxelTrace m_trace;
     std::vector<TraceSnap> m_trace_before;
+    obs_ledger::ObservationRef m_trace_obs;        // 当前这次观测的身份 (证据事件行用)
     /// 命中: 扫描端点附近 (27 邻域) 的账本体素, 按端点层规则判定。
     void observeEndpoints(const PoseStamped& pose, const CloudType::Ptr& scan_body);
     /// 穿透与遮挡: 可雕刻的射线沿途找账本体素 (按 carve_stride 抽样, 位图预筛), 精确判定。

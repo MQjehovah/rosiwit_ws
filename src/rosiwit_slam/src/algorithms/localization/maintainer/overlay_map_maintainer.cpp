@@ -252,8 +252,12 @@ void OverlayMapMaintainer::addPoint(const Eigen::Vector3d& p, uint32_t unit,
         e.vk = vk;
         e.sid = pv.sid;
         e.unit = unit;
+        e.map_gen = m_trace_obs.id.map_generation;
+        e.session = m_trace_obs.id.session_id;
+        e.sensor = m_trace_obs.id.sensor_id;
         e.scan_seq = m_cur_seq;
         e.stamp = m_cur_stamp;
+        e.trusted = m_trace_obs.trusted;
         e.label = "NEW";
         e.ticks = first;
         e.w_before = 0.0f;
@@ -1391,6 +1395,7 @@ void OverlayMapMaintainer::traceObservationStart(const obs_ledger::ObservationRe
                                                  const Eigen::Vector2d& pose_xy) {
     if (!m_trace.enabled()) return;
     m_trace.beginObservation();
+    m_trace_obs = obs;
     voxel_trace::Event e;
     e.kind = "obs";
     e.unit = obs.unit.value;
