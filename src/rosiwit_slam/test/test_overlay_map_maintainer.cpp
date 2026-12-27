@@ -157,6 +157,29 @@ PoseStamped yawAt(double deg, double t = 10.0) {
 
 }  // namespace
 
+TEST(OverlayNovelStructure, CrossBlockHitAndNewSurfaceRespectDeltaMin)
+{
+    for (double boundary : {-2.4, 0.0, 2.4}) {
+        for (double delta : {0.05, 0.5}) {
+            auto cfg = testCfg();
+            cfg.delta_min = delta;
+            OverlayMapMaintainer m;
+            m.configure(cfg);
+            const V3D old(boundary - .04, boundary - .04, boundary - .04);
+            const V3D nearby(boundary + .04, boundary + .04, boundary + .04);
+            const V3D far(boundary + 1., boundary + 1., boundary + 1.);
+            m.setBaseMap("", mkModel(mkCloud({old})));
+            // Observe from the same side at every block corner, including zero.
+            auto pose = mkPose(boundary - 3., boundary - 3., boundary - 3.);
+            pose.time = 10.;
+            feed(m, pose, {nearby - pose.trans, far - pose.trans});
+            EXPECT_GT(m.persistencyTicksAt(old), 128);
+            EXPECT_EQ(m.persistencyTicksAt(nearby) > 0, delta < .1);
+            EXPECT_GT(m.persistencyTicksAt(far), 0);
+        }
+    }
+}
+
 // 旧 (SettledKeyframesAdvanceViewAndFrameVotes): 结算任务带着历史位姿进来, 每个任务都推进帧票, view 单位下
 // 还拿历史位姿推进视角。新 (2026-12-27, 任务书 4.1、4.2; W05): 结算带着关键帧采集时的身份, 同一个观测
 // 只记一次 —— 同一份扫描结算三次是重复, 不再各记一票; 不同单位的观测仍各记一次。

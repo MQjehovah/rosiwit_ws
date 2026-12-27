@@ -34,6 +34,54 @@ namespace {
 constexpr int kBlkShift = 3;                         // 占用位图: 每块 8^3 体素
 // 单位多久没有新观测就封存 (只保留命中, 丢弃穿透)。视角长期不变时不能靠等待生成新视角。
 constexpr double kUnitIdleSealS = 60.0;
+
+inline int floorDiv8(int v) { return (v - (v & 7)) >> 3; }
+
+// A read-only phase spans many overlapping boxes, each at most 7^3 cells.
+// The eight block parities keep all blocks of one box resident even at corners.
+// Never reuse across ledger changes (including an erased or newly filled block).
+class OccupiedWindow {
+    using Blocks = std::unordered_map<int64_t, std::array<uint64_t, 8>>;
+    struct Entry {
+        int64_t key = -1;
+        const uint64_t* words = nullptr;
+    };
+    const Blocks& blocks_;
+    Entry entries_[8];
+
+    unsigned column(int x, int y, int bz) {
+        const int bx = floorDiv8(x), by = floorDiv8(y);
+        Entry& e = entries_[((bx & 1) << 2) | ((by & 1) << 1) | (bz & 1)];
+        const int64_t key = OverlayMapMaintainer::voxelKeyOf(bx, by, bz);
+        if (e.key != key) {
+            const auto it = blocks_.find(key);
+            e.words = it == blocks_.end() ? nullptr : it->second.data();
+            e.key = key;
+        }
+        return e.words ? unsigned((e.words[x & 7] >> (8 * (y & 7))) & 255u) : 0u;
+    }
+
+public:
+    explicit OccupiedWindow(const Blocks& blocks) : blocks_(blocks) {}
+
+    // Lexicographic order preserves nearest-point ties and beam candidate order.
+    // Visitor returns false only when no further candidates are needed.
+    template<class Visitor>
+    void visit(int x0, int x1, int y0, int y1, int z0, int z1, Visitor visitor) {
+        const int bz = floorDiv8(z0), offset = z0 & 7;
+        const unsigned mask = (1u << (z1 - z0 + 1)) - 1u;
+        for (int x = x0; x <= x1; ++x) {
+            for (int y = y0; y <= y1; ++y) {
+                unsigned bits = column(x, y, bz);
+                if (floorDiv8(z1) != bz) bits |= column(x, y, bz + 1) << 8;
+                bits = (bits >> offset) & mask;
+                for (int z = z0; bits; bits >>= 1, ++z) {
+                    if ((bits & 1u) && !visitor(x, y, z)) return;
+                }
+            }
+        }
+    }
+};
 } // namespace
 
 int64_t OverlayMapMaintainer::voxelKey(int cx, int cy, int cz) {
@@ -107,8 +155,6 @@ void OverlayMapMaintainer::setBaseMap(const std::string& map_path, const MapMode
 
     m_occ.clear();                 // 账本的派生索引, 随账本一起清
     m_occ_cnt.clear();
-    m_occ_cache_key = -1;
-    m_occ_cache_words = nullptr;
     m_map_path = map_path;
     m_voxel = m_cfg.voxel > 0 ? m_cfg.voxel : 0.3;
     m_cell = m_cfg.cell > 0 ? m_cfg.cell : 10.0;
@@ -348,7 +394,8 @@ void OverlayMapMaintainer::addEvidence(int64_t vk, PersistencyVoxel& v, const ra
     s.free = std::max(s.free, rel.ticks);
 }
 
-void OverlayMapMaintainer::observeEndpoints(const PoseStamped& pose, const CloudType::Ptr& scan_body) {
+void OverlayMapMaintainer::observeEndpoints(const PoseStamped& pose, const CloudType::Ptr& scan_body,
+                                            std::vector<uint8_t>& same_surface) {
     // 占据证据 = 扫描端点, 记给端点附近 (27 邻域, r_hit 内) 的账本体素, 强度随距离衰减;
     // 只有端点所在的那一层得命中 (W04: 隔着前表面不给后表面加票)。
     // 代价控制: 先按扫描体素分组 (同一扫描体素里的端点共用一组候选), 候选收集用占用位图预筛。
@@ -359,7 +406,9 @@ void OverlayMapMaintainer::observeEndpoints(const PoseStamped& pose, const Cloud
     if (!scan_body || scan_body->empty()) return;
     const double inv = 1.0 / m_voxel;
     const double r2 = m_r_hit * m_r_hit;
-    for (const auto& p : scan_body->points) {
+    OccupiedWindow occupied(m_occ);
+    for (size_t index = 0; index < scan_body->size(); ++index) {
+        const auto& p = scan_body->points[index];
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
         const Eigen::Vector3d e = pose.rot * Eigen::Vector3d(p.x, p.y, p.z) + pose.trans;
         const int vx = static_cast<int>(std::floor(e.x() * inv));
@@ -371,22 +420,15 @@ void OverlayMapMaintainer::observeEndpoints(const PoseStamped& pose, const Cloud
             g.scanned = true;
             g.off = static_cast<uint32_t>(m_cand.size());
             g.n = 0;
-            for (int a = -1; a <= 1; ++a)
-                for (int b = -1; b <= 1; ++b)
-                    for (int c = -1; c <= 1; ++c) {
-                        const int nx = vx + a, ny = vy + b, nz = vz + c;
-                        if (!occupied(nx, ny, nz)) continue;
-                        const int64_t nk = voxelKey(nx, ny, nz);
-                        auto it = m_persistency.find(nk);
-                        if (it == m_persistency.end()) continue;   // 位图与账本不同步时以账本为准
-                        Cand cd;
-                        cd.key = nk;
-                        cd.v = &it->second;
-                        cd.p = repPoint(it->second, nx, ny, nz);
-                        m_cand.push_back(cd);
-                        ++g.n;
-                        if (a == 0 && b == 0 && c == 0) g.own = true;
-                    }
+            occupied.visit(vx-1, vx+1, vy-1, vy+1, vz-1, vz+1, [&](int nx, int ny, int nz) {
+                const int64_t nk = voxelKey(nx, ny, nz);
+                auto it = m_persistency.find(nk);
+                if (it == m_persistency.end()) return true;
+                m_cand.push_back({nk, &it->second, repPoint(it->second, nx, ny, nz)});
+                ++g.n;
+                if (nx == vx && ny == vy && nz == vz) g.own = true;
+                return true;
+            });
             if (g.own) {   // 这个扫描体素自己就是账本体素: 每帧记一个点, 供 persistencyCoverage 统计
                 PointType q;
                 q.x = static_cast<float>(e.x());
@@ -397,15 +439,16 @@ void OverlayMapMaintainer::observeEndpoints(const PoseStamped& pose, const Cloud
         }
         if (g.n == 0) continue;
         m_pts.clear();
-        m_ray_keys.clear();
+        m_ray_hits.clear();
         for (uint32_t i = g.off; i < g.off + g.n; ++i) {
             const Cand& cd = m_cand[i];
             if ((e - cd.p).squaredNorm() < r2) {
                 m_pts.push_back(cd.p.cast<float>());
-                m_ray_keys.push_back(cd.key);
+                m_ray_hits.push_back(&cd);
             }
         }
         if (m_pts.empty()) continue;
+        if (!same_surface.empty()) same_surface[index] = 1;
         // 光心 -> 端点 的射线: 端点层判定要看每个候选沿这束光的深度
         const Eigen::Vector3d d = e - pose.trans;
         const double len = d.norm();
@@ -418,9 +461,8 @@ void OverlayMapMaintainer::observeEndpoints(const PoseStamped& pose, const Cloud
         ray_surface::classifyBeamInto(ray, m_pts, m_ray_params, m_rels);
         for (size_t i = 0; i < m_rels.size(); ++i) {
             if (m_rels[i].label != ray_surface::Label::Hit) continue;
-            auto it = m_persistency.find(m_ray_keys[i]);
-            if (it == m_persistency.end()) continue;
-            addEvidence(m_ray_keys[i], it->second, m_rels[i], true, ray.origin);
+            const Cand& hit = *m_ray_hits[i];
+            addEvidence(hit.key, *hit.v, m_rels[i], true, ray.origin);
         }
     }
     m_groups.clear();
@@ -439,21 +481,18 @@ void OverlayMapMaintainer::carveBeams(const BeamRays& rays) {
     // 采样点离体素面小于这个距离时, 面那一侧的邻格也要查: 代表点离射线 <= r_free, 而采样点沿射线
     // 最多偏离它的投影半个步长。
     const double tol = m_r_free + 0.5 * step + 0.005;
-    // "经过"只对新结构候选有意义 (passedThrough 取消这一帧没再看到的候选): 先把候选体素抄出来,
-    // 沿途只对这些体素记一笔。以前每个采样点都往哈希表里插 (一帧上百万次节点分配), 是地图更新线程
-    // 最大的一笔开销 (2026-12-27 评审)。
-    m_trav_cand.clear();
-    for (const auto& kv : m_hits) m_trav_cand.insert(kv.first);
+    // m_hits stays unchanged during carving. Query it directly for traversal evidence.
+    OccupiedWindow occupied(m_occ);
     // 块级预筛 (2026-12-27 评审第 1 条): 先按 8^3 体素 (2.4 m) 的块沿光束走一遍, 找出有账本体素或候选的
     // 第一块与最后一块, 细采样只覆盖这一段。房间内部的束绝大多数长度都是空的, 逐采样做预筛是地图更新线程
     // 剩下的最大一笔开销。
     const double blk = m_voxel * 8.0;
     m_trav_cand_blocks.clear();
-    const auto fd8 = [](int c) { return static_cast<int>(std::floor(static_cast<double>(c) / 8.0)); };
-    for (const int64_t vk : m_trav_cand) {
+    for (const auto& kv : m_hits) {
+        const int64_t vk = kv.first;
         int cx = 0, cy = 0, cz = 0;
         coordsOf(vk, cx, cy, cz);
-        m_trav_cand_blocks.insert(voxelKey(fd8(cx), fd8(cy), fd8(cz)));
+        m_trav_cand_blocks.insert(voxelKey(floorDiv8(cx), floorDiv8(cy), floorDiv8(cz)));
     }
     // Dead layers are not geometry. Index only their bounded in-memory
     // history against the same beam blocks, including block boundaries.
@@ -547,6 +586,7 @@ void OverlayMapMaintainer::carveBeams(const BeamRays& rays) {
         const Eigen::Vector3d du = u * step;
         Eigen::Vector3d q = o + du * (d0 / step);
         m_ray_cand.clear();
+        int prev_x0 = 1, prev_x1 = 0, prev_y0 = 1, prev_y1 = 0, prev_z0 = 1, prev_z1 = 0;
         int last_vx = std::numeric_limits<int>::max(), last_vy = 0, last_vz = 0;
         for (double d = d0; d < d1; d += step, q += du) {
             const int vx = static_cast<int>(std::floor(q.x() * inv));
@@ -554,29 +594,35 @@ void OverlayMapMaintainer::carveBeams(const BeamRays& rays) {
             const int vz = static_cast<int>(std::floor(q.z() * inv));
             if (vx != last_vx || vy != last_vy || vz != last_vz) {   // 换了体素才查一次候选表
                 last_vx = vx; last_vy = vy; last_vz = vz;
-                if (m_trav_cand.count(voxelKey(vx, vy, vz)) != 0) m_traversed.insert(voxelKey(vx, vy, vz));
+                if (!m_hits.empty()) {
+                    const auto key = voxelKey(vx, vy, vz);
+                    if (m_hits.count(key)) m_traversed.insert(key);
+                }
             }
             // 预筛按采样点在体素里的位置决定查哪几侧的邻格, 每个采样点都要做。
             const double fx = q.x() - vx * m_voxel, fy = q.y() - vy * m_voxel, fz = q.z() - vz * m_voxel;
             const int ax0 = (fx < tol) ? -1 : 0, ax1 = (fx > m_voxel - tol) ? 1 : 0;
             const int ay0 = (fy < tol) ? -1 : 0, ay1 = (fy > m_voxel - tol) ? 1 : 0;
             const int az0 = (fz < tol) ? -1 : 0, az1 = (fz > m_voxel - tol) ? 1 : 0;
-            for (int a = ax0; a <= ax1; ++a)
-                for (int b = ay0; b <= ay1; ++b)
-                    for (int c = az0; c <= az1; ++c) {
-                        const int nx = vx + a, ny = vy + b, nz = vz + c;
-                        if (!occupied(nx, ny, nz)) continue;
-                        const int64_t nk = voxelKey(nx, ny, nz);
-                        bool seen = false;
-                        for (const auto& rc : m_ray_cand)
-                            if (rc.first == nk) { seen = true; break; }
-                        if (seen) continue;
-                        auto it = m_persistency.find(nk);
-                        if (it == m_persistency.end()) continue;
-                        m_ray_cand.emplace_back(nk, &it->second);
-                    }
+            const int x0 = vx + ax0, x1 = vx + ax1, y0 = vy + ay0, y1 = vy + ay1;
+            const int z0 = vz + az0, z1 = vz + az1;
+            // Consecutive samples frequently cover the same cells. The traversal
+            // check above is independent and must still run for each new voxel.
+            if (x0 >= prev_x0 && x1 <= prev_x1 && y0 >= prev_y0 && y1 <= prev_y1 &&
+                z0 >= prev_z0 && z1 <= prev_z1) continue;
+            occupied.visit(x0, x1, y0, y1, z0, z1, [&](int nx, int ny, int nz) {
+                if (nx >= prev_x0 && nx <= prev_x1 && ny >= prev_y0 && ny <= prev_y1 &&
+                    nz >= prev_z0 && nz <= prev_z1) return true;
+                const int64_t nk = voxelKey(nx, ny, nz);
+                for (const auto& rc : m_ray_cand)
+                    if (rc.first == nk) return true;
+                auto it = m_persistency.find(nk);
+                if (it != m_persistency.end()) m_ray_cand.emplace_back(nk, &it->second);
+                return true;
+            });
+            prev_x0 = x0; prev_x1 = x1; prev_y0 = y0; prev_y1 = y1; prev_z0 = z0; prev_z1 = z1;
         }
-        if (!m_trav_cand.empty()) m_carve_rays.push_back(r);
+        if (!m_hits.empty()) m_carve_rays.push_back(r);
         if (m_ray_cand.empty()) continue;
         m_pts.clear();
         for (const auto& rc : m_ray_cand) {
@@ -806,31 +852,6 @@ bool OverlayMapMaintainer::passedThrough(const Eigen::Vector3f& p) const {
     return false;
 }
 
-double OverlayMapMaintainer::nearestAlive(const Eigen::Vector3d& w, double radius, int64_t* near_vk) const {
-    // 离 w 最近的**活着的**代表点: 只看账本 (判死的点已经不在账本里), 位图预筛。
-    const double inv = 1.0 / m_voxel;
-    const int cx = static_cast<int>(std::floor(w.x() * inv));
-    const int cy = static_cast<int>(std::floor(w.y() * inv));
-    const int cz = static_cast<int>(std::floor(w.z() * inv));
-    const int nv = std::min(3, std::max(0, static_cast<int>(std::ceil(radius * inv))));
-    double best = std::numeric_limits<double>::max();
-    for (int a = -nv; a <= nv; ++a)
-        for (int b = -nv; b <= nv; ++b)
-            for (int c = -nv; c <= nv; ++c) {
-                const int nx = cx + a, ny = cy + b, nz = cz + c;
-                if (!occupied(nx, ny, nz)) continue;
-                const int64_t nk = voxelKey(nx, ny, nz);
-                auto it = m_persistency.find(nk);
-                if (it == m_persistency.end()) continue;
-                const double d = (repPoint(it->second, nx, ny, nz) - w).norm();
-                if (d < best) {
-                    best = d;
-                    if (near_vk) *near_vk = nk;
-                }
-            }
-    return best;
-}
-
 bool OverlayMapMaintainer::candidateIndependent(const CandidateVoxel& c, const Eigen::Vector3f& origin,
                                                 const Eigen::Vector3f& surface, uint32_t unit) const {
     (void)surface;
@@ -899,7 +920,6 @@ void OverlayMapMaintainer::resolveSigmas() {
 }
 
 namespace {
-inline int floorDiv8(int v) { return (v - (v & 7)) >> 3; }   // 负坐标也按向下取整
 inline int signExtend21(int64_t v) { return static_cast<int>(v & 0x100000 ? v - 0x200000 : v); }
 } // namespace
 
@@ -909,8 +929,6 @@ void OverlayMapMaintainer::occSet(int vx, int vy, int vz) {
     const int idx = ((vx & 7) * 8 + (vy & 7)) * 8 + (vz & 7);
     if (((w[idx >> 6] >> (idx & 63)) & 1u) == 0u) ++m_occ_cnt[bk];   // 块级预筛用: 这一块里有几个账本体素
     w[idx >> 6] |= (uint64_t(1) << (idx & 63));
-    m_occ_cache_key = -1;          // m_occ 可能刚 rehash: 之前缓存的块指针作废
-    m_occ_cache_words = nullptr;
 }
 
 void OverlayMapMaintainer::occClear(int vx, int vy, int vz) {
@@ -922,20 +940,6 @@ void OverlayMapMaintainer::occClear(int vx, int vy, int vz) {
     it->second[idx >> 6] &= ~(uint64_t(1) << (idx & 63));
     auto cit = m_occ_cnt.find(bk);
     if (cit != m_occ_cnt.end() && --cit->second == 0u) m_occ_cnt.erase(cit);
-    m_occ_cache_key = -1;
-    m_occ_cache_words = nullptr;
-}
-
-bool OverlayMapMaintainer::occupied(int vx, int vy, int vz) const {
-    const int64_t bk = voxelKey(floorDiv8(vx), floorDiv8(vy), floorDiv8(vz));
-    if (bk != m_occ_cache_key) {
-        auto it = m_occ.find(bk);
-        m_occ_cache_key = bk;
-        m_occ_cache_words = (it == m_occ.end()) ? nullptr : it->second.data();
-    }
-    if (!m_occ_cache_words) return false;
-    const int idx = ((vx & 7) * 8 + (vy & 7)) * 8 + (vz & 7);
-    return (m_occ_cache_words[idx >> 6] >> (idx & 63)) & 1u;
 }
 
 void OverlayMapMaintainer::setRep(PersistencyVoxel& v, const Eigen::Vector3d& p,
@@ -1536,7 +1540,14 @@ obs_ledger::SubmitResult OverlayMapMaintainer::submitObservationLocked(
 
     // 1) 命中: 扫描端点附近的账本体素
     m_ev.clear();
-    observeEndpoints(pose, scan_body);
+    // With delta_min >= r_hit the endpoint search is a subset of the novel
+    // search. A point within r_hit is already known to be on an existing surface.
+    // No representative is removed or moved before collectNovel. Never reuse
+    // these flags for a pose-graph replay or a smaller novelty radius.
+    std::vector<uint8_t> same_surface;
+    if (scan_body && (!m_cfg.pose_graph || m_write_area) && m_cfg.delta_min >= m_r_hit && m_r_hit > 0)
+        same_surface.resize(scan_body->size());
+    observeEndpoints(pose, scan_body, same_surface);
     // 2) 穿透与遮挡: 写图用的射线 (车体系 -> 世界系)。没有射线就不出自由证据 (只支持命中)。
     m_traversed.clear();
     m_carve_rays.clear();
@@ -1559,7 +1570,7 @@ obs_ledger::SubmitResult OverlayMapMaintainer::submitObservationLocked(
     applyHits(unit);
     // 4) 新结构沉淀: 与 fitness 解耦, 只看几何证据
     if (!m_cfg.pose_graph || m_write_area) {
-        collectNovel(pose, scan_body, unit, &world, true);
+        collectNovel(pose, scan_body, unit, &world, true, same_surface);
         m_low_count = 0;
     }
     // 5) 能关闭的单位: 应用它的穿透
@@ -1607,7 +1618,8 @@ obs_ledger::SubmitResult OverlayMapMaintainer::submitObservationLocked(
 //   3) 26 邻域最小簇 novel_min_cluster, 滤掉孤立噪点;
 //   4) 按 persistency_unit 计票, 够 persist_hits 才写入.
 void OverlayMapMaintainer::collectNovel(const PoseStamped& pose, const CloudType::Ptr& body, uint32_t unit,
-                                         const BeamRays* world, bool current) {
+                                         const BeamRays* world, bool current,
+                                         const std::vector<uint8_t>& same_surface) {
     // 新结构沉淀: 与 fitness 解耦。判据只看几何证据:
     //   1) 离**活着的**表面 > delta_min (同一个面 <= r_hit 不算新; 沿同一条结构挪了位置、落在
     //      (r_hit, delta_min] 的是替换候选, 至少三个独立基线确认); 候选查询只看账本, 判死的点不再挡住原位重建 (W03);
@@ -1637,6 +1649,7 @@ void OverlayMapMaintainer::collectNovel(const PoseStamped& pose, const CloudType
     // Index physical first returns once. A downsampled centroid alone cannot prove a displacement.
     std::unordered_multimap<int64_t, const BeamRay*> endpoints;
     if (world && dmin > m_r_hit) {
+        endpoints.reserve(world->rays.size());
         for (const auto& ray : world->rays) {
             if (!(ray.flags & kBeamCarve) || !(ray.flags & kBeamValid) || !(ray.range > 0)) continue;
             const Eigen::Vector3f end = ray.origin + ray.range * ray.dir;
@@ -1647,9 +1660,14 @@ void OverlayMapMaintainer::collectNovel(const PoseStamped& pose, const CloudType
     }
     // 整帧扫描的体素集合: 最小簇按它算. 已经沉淀/被底图覆盖的部分同样是"邻居".
     std::unordered_set<int64_t> scan_voxels;
-    scan_voxels.reserve(body->size());
+    if (min_cluster > 1) scan_voxels.reserve(body->size());
+    OccupiedWindow occupied(m_occ);
+    const double inv = 1.0 / m_voxel;
+    const int nv = std::min(3, std::max(0, static_cast<int>(std::ceil(dmin * inv))));
+    const double same = std::min(m_r_hit, dmin);
     m_dbg_scan = 0; m_dbg_seen = 0; m_dbg_base = 0; m_dbg_kd = 0; m_dbg_cluster = 0;
-    for (const auto& p : body->points) {
+    for (size_t index = 0; index < body->size(); ++index) {
+        const auto& p = body->points[index];
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
         ++m_dbg_scan;
         const Eigen::Vector3d w = pose.rot * Eigen::Vector3d(p.x, p.y, p.z) + pose.trans;
@@ -1658,7 +1676,7 @@ void OverlayMapMaintainer::collectNovel(const PoseStamped& pose, const CloudType
         const int cy = static_cast<int>(std::floor(w.y() / m_voxel));
         const int cz = static_cast<int>(std::floor(w.z() / m_voxel));
         const int64_t vk = voxelKey(cx, cy, cz);
-        scan_voxels.insert(vk);
+        if (min_cluster > 1) scan_voxels.insert(vk);
         if (novel.find(vk) != novel.end()) continue;                         // 同帧同体素只留一个点
         auto lit = m_persistency.find(vk);
         if (lit != m_persistency.end()) {
@@ -1666,10 +1684,20 @@ void OverlayMapMaintainer::collectNovel(const PoseStamped& pose, const CloudType
             if (lit->second.from_base) ++m_dbg_base; else ++m_dbg_seen;
             continue;
         }
+        if (!same_surface.empty() && same_surface[index]) { ++m_dbg_kd; continue; }
         int64_t near_vk = 0;
-        const double d = nearestAlive(w, dmin, &near_vk);
-        // 同一个面的容差: delta_min >= r_hit 时就是 r_hit; delta_min 更小时以它为准 (不越过配置说"这是新结构")
-        const double same = std::min(m_r_hit, dmin);
+        double d = std::numeric_limits<double>::max();
+        // Preserve the original reciprocal-based neighborhood at voxel boundaries.
+        const int x = int(std::floor(w.x() * inv)), y = int(std::floor(w.y() * inv));
+        const int z = int(std::floor(w.z() * inv));
+        occupied.visit(x-nv, x+nv, y-nv, y+nv, z-nv, z+nv, [&](int nx, int ny, int nz) {
+            const auto nk = voxelKey(nx, ny, nz);
+            const auto it = m_persistency.find(nk);
+            if (it == m_persistency.end()) return true;
+            const double dist = (repPoint(it->second, nx, ny, nz) - w).norm();
+            if (dist < d) { d = dist; near_vk = nk; }
+            return d > same;  // same surface: no replacement or new vote possible
+        });
         if (d <= same) { ++m_dbg_kd; continue; }                            // 同一个面
         Novel n;
         if (d <= dmin) {

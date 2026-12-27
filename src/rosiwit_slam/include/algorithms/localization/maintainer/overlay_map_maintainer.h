@@ -326,7 +326,8 @@ private:
     std::vector<TraceSnap> m_trace_before;
     obs_ledger::ObservationRef m_trace_obs;        // 当前这次观测的身份 (证据事件行用)
     /// 命中: 扫描端点附近 (27 邻域) 的账本体素, 按端点层规则判定。
-    void observeEndpoints(const PoseStamped& pose, const CloudType::Ptr& scan_body);
+    void observeEndpoints(const PoseStamped& pose, const CloudType::Ptr& scan_body,
+                          std::vector<uint8_t>& same_surface);
     /// 穿透与遮挡: 可雕刻的射线沿途找账本体素 (按 carve_stride 抽样, 位图预筛), 精确判定。
     void carveBeams(const BeamRays& rays_world);
     /// 命中即时应用 (每单位每表面只应用最强的一次)。
@@ -345,14 +346,13 @@ private:
     void markCounted(PersistencyVoxel& v, const Eigen::Vector3f& origin, uint32_t unit);
     bool candidateIndependent(const CandidateVoxel& c, const Eigen::Vector3f& origin,
                               const Eigen::Vector3f& surface, uint32_t unit) const;
-    /// 离 w 最近的活着的代表点 (只看账本), 返回距离 (m) 和它的体素键; 没有返回很大的数。
-    double nearestAlive(const Eigen::Vector3d& w, double radius, int64_t* near_vk) const;
 
     void addPoint(const PointType& point, uint32_t unit, const Eigen::Vector3f& origin);
     void rebuildCells();
     /// 新结构沉淀: 只看几何证据 —— 离活着的表面 > delta_min + 独立视角重复确认 + 最小簇
     void collectNovel(const PoseStamped& pose, const CloudType::Ptr& body, uint32_t unit,
-                      const BeamRays* world, bool current);
+                      const BeamRays* world, bool current,
+                      const std::vector<uint8_t>& same_surface = {});
     void flushBuffer();
     void optimizePoses();   // GTSAM 位姿图平滑缓冲关键帧
 
@@ -427,12 +427,8 @@ private:
     }
     // 账本的占用位图 (派生索引, 与 m_persistency 同步增删): 每 8^3 体素一块, 512 bit。
     std::unordered_map<int64_t, std::array<uint64_t, 8>> m_occ;
-    // 最近一次查过的块 (连续查询几乎都在同一块里)。只读查询 (nearestAlive) 也要用它, 所以是 mutable。
-    mutable int64_t m_occ_cache_key = -1;
-    mutable const uint64_t* m_occ_cache_words = nullptr;
     void occSet(int vx, int vy, int vz);
     void occClear(int vx, int vy, int vz);
-    bool occupied(int vx, int vy, int vz) const;
 
     // ---- w 证据模型 (ELite 式 5/6, 见 .cpp 顶部说明) ----
     void resolveSigmas();
@@ -459,7 +455,7 @@ private:
     std::unordered_map<int64_t, Group> m_groups;   // 仅 observeEndpoints 内使用 (帧末清空)
     std::vector<Cand> m_cand;
     std::unordered_map<uint32_t, EvSurf> m_ev;     // 本帧的证据 (表面代号 -> 证据)
-    std::vector<int64_t> m_ray_keys;               // carveBeams: 本束已收集的账本体素
+    std::vector<const Cand*> m_ray_hits;           // 仅在当前端点分类完成前引用 m_cand
     std::vector<Eigen::Vector3f> m_pts;            // classifyBeam 的候选 (复用)
     std::vector<ray_surface::Relation> m_rels;     // classifyBeam 的结果 (复用, 热路径上不分配)
     std::vector<std::pair<int64_t, PersistencyVoxel*>> m_ray_cand;
@@ -526,7 +522,6 @@ private:
     uint32_t m_cur_seq = 0;                               // 它的扫描序号
     double m_cur_stamp = 0.0;                             // 它的采集时间
     std::unordered_set<int64_t> m_traversed;              // 本帧可雕刻的射线经过的、且是新结构候选所在的体素
-    std::unordered_set<int64_t> m_trav_cand;              // 本帧开雕刻前的新结构候选体素 (只对这些体素记"经过")
     std::unordered_set<int64_t> m_trav_cand_blocks;       // 候选体素所在的 8^3 块 (块级预筛时要算"有东西")
     std::unordered_map<int64_t, uint32_t> m_occ_cnt;      // 每个 8^3 块里的账本体素数 (块级预筛)
     std::vector<BeamRay> m_carve_rays;                    // 本帧用来雕刻的射线 (世界系)
