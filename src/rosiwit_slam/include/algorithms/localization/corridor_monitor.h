@@ -144,8 +144,12 @@ public:
             ++m_deg_frames;
             m_good_frames = 0;
             // 沿弱轴的有向位移取绝对值: 往返走也算走过 (里程碑间距不分方向)。
-            m_travel += std::fabs(dp.head<2>().dot(m_dir));
-            m_since_anchor += step;
+            // Maximum excursion from the segment origin, not total variation
+            // of a noisy stationary pose. Axis sign flips are immaterial.
+            if (m_deg_frames == 1 && m_travel == 0) m_origin = in.pos - dp;
+            const Eigen::Vector2d net = (in.pos - m_origin).head<2>();
+            m_travel = std::max(m_travel, std::fabs(net.dot(m_dir)));
+            m_since_anchor = std::max(m_since_anchor, net.norm());
         } else if (recovered) {
             ++m_good_frames;
             m_deg_frames = 0;
@@ -205,6 +209,7 @@ private:
     CorridorConfig m_cfg{};
     CorridorState m_state = CorridorState::Normal;
     bool m_have_prev = false;
+    Eigen::Vector3d m_origin = Eigen::Vector3d::Zero();
     Eigen::Vector3d m_prev_pos = Eigen::Vector3d::Zero();
     Eigen::Vector2d m_dir = Eigen::Vector2d(1.0, 0.0);
     double m_travel = 0.0;

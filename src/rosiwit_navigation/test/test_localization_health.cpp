@@ -77,6 +77,22 @@ TEST(LocalizationHealth, StateGateFourModes)
     0.0, 0.65, false, false), LocalizationHealth::READY);
 }
 
+TEST(LocalizationHealth, IndependentMotionRisk)
+{
+  rosiwit_navigation::core::MotionRisk r;
+  EXPECT_EQ(r.health(4,.5,.5), LocalizationHealth::HOLD);
+  r.stamp = 4;
+  r.blocked = false;
+  EXPECT_EQ(r.health(4.2,.5,.5), LocalizationHealth::READY);
+  EXPECT_EQ(r.health(4.6,.5,.5), LocalizationHealth::HOLD);
+  EXPECT_EQ(r.health(3.9,.5,.5), LocalizationHealth::HOLD);
+  r.error_m = .15;
+  EXPECT_EQ(r.health(4.1,.5,.5), LocalizationHealth::LIMITED);
+  EXPECT_EQ(r.health(4.1,.5,.1), LocalizationHealth::HOLD);
+  r.blocked = true;
+  EXPECT_EQ(r.health(4.1,.5,.5), LocalizationHealth::HOLD);
+}
+
 }  // namespace
 
 int main(int argc, char ** argv)

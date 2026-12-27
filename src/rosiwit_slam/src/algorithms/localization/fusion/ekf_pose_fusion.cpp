@@ -76,7 +76,7 @@ void EkfPoseFusion::reset(const PoseStamped& pose) {
     m_odom_yaw = rotToRpy(pose.rot).z();
     m_have_rel_prev = false;
     m_rel_prev_state_R = Eigen::Matrix3d::Identity();
-    m_have_slip_ref = false;
+    m_last_vo = -1;
     m_have_prev_match = false;
     m_odom_slip_weight = 1.0;
     m_diag = FusionDiag{};
@@ -99,6 +99,8 @@ void EkfPoseFusion::resetRelative() {
 }
 
 void EkfPoseFusion::onImu(const IMUSample& s) {
+    if (!std::isfinite(s.time) || s.time <= m_last_imu_time ||
+        !s.acc.allFinite() || !s.gyro.allFinite()) return;
     if (!m_valid) return;
     // 机体 up 方向 (IMU 系): IMU 可能随雷达俯装 (TF/URDF/参数里定义), gyro.z 不是偏航角速度.
     // 偏航角速度必须投影: yaw_rate = ω·up_body (统一走 slam_types.h: imuYawRate, 不允许写死 gyro.z).
@@ -190,50 +192,41 @@ void EkfPoseFusion::onImu(const IMUSample& s) {
 }
 
 void EkfPoseFusion::onOdom(const PoseStamped& odom) {
+    onWheel(odom, {});
+}
+
+void EkfPoseFusion::onWheel(const PoseStamped& odom, const WheelAid& aid) {
+    if (!std::isfinite(odom.time) || !odom.trans.allFinite() || !odom.rot.allFinite()) return;
     if (!m_valid) return;
     if (!m_have_odom) {
         m_last_odom = odom;
         m_last_odom_time = odom.time;
         m_odom_yaw = rotToRpy(odom.rot).z();
         m_have_odom = true;
-        if (!m_have_slip_ref) {
-            m_slip_ref_odom = odom;
-            m_slip_ref_p = m_p;
-            m_have_slip_ref = true;
-        }
         m_diag.odom_weight = 1.0;
         return;
     }
     const double dt = odom.time - m_last_odom_time;
     if (dt <= 1e-3) return;
-    const V3D dp = odom.trans - m_last_odom.trans;
+    V3D dp = odom.trans - m_last_odom.trans;
+    if (m_cfg.lever_valid) dp -= (odom.rot - m_last_odom.rot) * m_cfg.lever_arm;
     const double speed = dp.head<2>().norm() / dt;
     if (m_cfg.max_odom_speed > 0.0 && speed > m_cfg.max_odom_speed) {
         m_last_odom = odom;
         m_last_odom_time = odom.time;
+        m_odom_yaw = rotToRpy(odom.rot).z();
+        m_odom_vel.reset();
+        m_have_prev_match = false;
+        m_odom_slip_weight = 1.0;
         m_diag.odom_weight = 0.0;   // 未参与融合
         return;   // 打滑/毛刺样本, 整包丢弃 (与 imu_ekf 先验一致)
     }
-    // ---- 打滑门控: 两路独立对照, 取更保守者 ----
-    // 1) 匹配区间对照 (10Hz 更新): 两次 S2M 匹配的位移 vs 同区间 odom 位移。
-    //    这条不依赖滤波器自己的速度, 持续打滑也能看出来。
-    // 2) plan 语义: 最近一次被接受的匹配位姿 -> 当前融合位置 vs 同区间 odom。
-    // 打滑是常态: odom 不删除, 只把权重从 1 线性压到 odom_weight_min。
-    double weight = m_odom_slip_weight;
-    // 退化帧 (平移沿某方向几乎无信息): "位姿没动"是匹配沿轴不可观测, 不是轮子打滑。
-    // 这时暂停位姿-odom 对照, 让 odom 正常参与 (横摆一致性门仍生效)。
-    const bool trans_degenerate =
-        m_cfg.degenerate_trans_ratio > 0.0 && m_last_trans_ratio >= 0.0 &&
-        m_last_trans_ratio < m_cfg.degenerate_trans_ratio;
-    if (m_have_imu && m_have_slip_ref && !trans_degenerate) {
-        // 没有 IMU 时融合位置不会推进, 用"静止的 m_p"对照 odom 只会产生假打滑,
-        // 所以这条只在 IMU 真正驱动过位置后启用。
-        const double d_odom = (odom.trans - m_slip_ref_odom.trans).head<2>().norm();
-        const double d_pose = (m_p - m_slip_ref_p).head<2>().norm();
-        weight = std::min(weight, slipWeight(d_pose, d_odom, m_cfg));
-    }
+    // Never use integrated filter motion as independent evidence for its own input.
+    double weight = aid.enabled ? aid.weight :
+        (odom.time - m_last_match_time <= .4 ? m_odom_slip_weight : 1.0);
     // 横摆率一致性: 打滑时轮速差速给出的转角与陀螺不一致
-    if (m_have_imu && m_have_slip_ref && m_cfg.slip_yaw_thresh_deg > 0.0) {
+    if (!aid.enabled && m_have_imu && std::abs(odom.time - m_last_imu_time) <= .08 &&
+        m_cfg.slip_yaw_thresh_deg > 0.0) {
         const double yaw_rate =
             normAngle(rotToRpy(odom.rot).z() - m_odom_yaw) / dt;
         const double thresh = m_cfg.slip_yaw_thresh_deg * M_PI / 180.0;
@@ -268,13 +261,20 @@ void EkfPoseFusion::onOdom(const PoseStamped& odom) {
     }
     if (have_z) {
         // 权重 w 等价于把观测噪声放大 1/w²
-        const double r = 0.15 * 0.15 / std::max(weight * weight, 1e-6);
         for (int i = 0; i < 2; ++i) {
+            const double w = aid.enabled && i == 1 ? 1.0 : weight;
+            const double r = 0.15 * 0.15 / std::max(w * w, 1e-6);
             const double k = m_v_cov(i, i) / (m_v_cov(i, i) + r);
             if (!std::isfinite(k)) continue;
             m_v(i) += k * (z(i) - m_v(i));
             m_v_cov(i, i) = (1.0 - k) * m_v_cov(i, i);
         }
+    }
+    if (aid.vo_time >= 0 && aid.vo_time >= m_last_vo + .39) {
+        const double k = m_v_cov(0,0) / (m_v_cov(0,0) + .04);
+        m_v.x() += k * (aid.vo_speed - m_v.x());
+        m_v_cov(0,0) *= 1-k;
+        m_last_vo = aid.vo_time;
     }
     m_last_odom = odom;
     m_last_odom_time = odom.time;
@@ -284,8 +284,13 @@ void EkfPoseFusion::onOdom(const PoseStamped& odom) {
 void EkfPoseFusion::onMatch(const PoseStamped& pose,
                             const Eigen::Matrix<double, 6, 6>& cov,
                             const MatchResult& res) {
-    // 记录本帧平移可观性: 退化帧里 odom 打滑门控要暂停 (见 onOdom)
-    m_last_trans_ratio = res.trans_ratio;
+    const bool comparable = res.trans_observability_valid &&
+        res.trans_ratio >= m_cfg.degenerate_trans_ratio && !m_axis_hold &&
+        m_have_odom && std::abs(pose.time - m_last_odom.time) <= .025;
+    if (!comparable) {
+        m_odom_slip_weight = 1.0;
+        m_have_prev_match = false;
+    }
     if (!m_valid) {
         reset(pose);
         return;
@@ -580,22 +585,23 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
     }
     m_last_match_time = pose.time;
     // ---- 打滑门控锚点 (只有被接受的匹配才更新) ----
-    if (m_have_odom) {
-        // 独立对照: 两次匹配之间的真实位移 vs 同区间 odom 位移
-        if (m_have_prev_match) {
-            const double d_match = (pose.trans - m_prev_match_pose.trans).head<2>().norm();
-            const double d_odom =
-                (m_last_odom.trans - m_prev_match_odom.trans).head<2>().norm();
-            m_odom_slip_weight = slipWeight(d_match, d_odom, m_cfg);
-        }
-        m_have_prev_match = true;
-        m_prev_match_pose = pose;
-        m_prev_match_odom = m_last_odom;
-        // plan 语义锚点: 当前匹配位姿 vs 融合位置
-        m_slip_ref_odom = m_last_odom;
-        m_slip_ref_p = m_p;
-        m_have_slip_ref = true;
+    m_odom_slip_weight = 1.0;
+    if (comparable && vel_allowed && m_have_prev_match &&
+        pose.time > m_prev_match_pose.time && pose.time - m_prev_match_pose.time < .5 &&
+        m_last_odom.time > m_prev_match_odom.time) {
+        auto distance = [&](const PoseStamped& p, const PoseStamped& prev) {
+            V3D d = p.trans - prev.trans;
+            if (m_cfg.lever_valid) d -= (p.rot - prev.rot) * m_cfg.lever_arm;
+            return d.head<2>().norm();
+        };
+        const double dm = distance(pose, m_prev_match_pose);
+        const double dw = distance(m_last_odom, m_prev_match_odom);
+        if (std::max(dm,dw) > .02)
+            m_odom_slip_weight = dw <= .001 ? m_cfg.odom_weight_min : slipWeight(dm,dw,m_cfg);
     }
+    m_have_prev_match = comparable && vel_allowed;
+    m_prev_match_pose = pose;
+    m_prev_match_odom = m_last_odom;
 }
 
 void EkfPoseFusion::onAxisObservation(const Eigen::Vector3d& axis, double offset,

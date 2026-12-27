@@ -1,6 +1,7 @@
 // include/algorithms/localization/motion_prior/ekf_motion_prior.h
 #pragma once
 #include <deque>
+#include "algorithms/localization/motion_quality.h"
 #include "algorithms/localization/motion_prior/odom_vel_window.h"
 #include "slam_core/i_motion_prior.h"
 
@@ -54,8 +55,13 @@ public:
     /// 最近一次 odom 速度观测与滤波速度的夹角 (deg)。直行时应≈0；稳定在 ±90 说明坐标系没对齐。
     double odomZvsVDeg() const { return m_odom_z_vs_v_deg; }
 
+    void onWheel(const PoseStamped& odom, const WheelAid& aid);
+    void onWeakMatch(const PoseStamped& pose);
 private:
-    bool velocityUpdate(const Eigen::Vector2d& z, double r_var, bool use_gate = true);
+    double m_last_vo = -1;
+    bool m_skip_velocity = false;
+    bool velocityUpdate(const Eigen::Vector2d& z, double r_var, bool use_gate = true,
+                        double longitudinal_weight = 1.0);
     /// 历史插值: t ∈ [front, back] 时返回该时刻位姿, 否则 false.
     bool histAt(double t, PoseStamped& out) const;
     /// 延迟锚定: 把位姿锚到 pose(时刻 t_a ≤ 最新 IMU 时刻), 并把旧历史链上

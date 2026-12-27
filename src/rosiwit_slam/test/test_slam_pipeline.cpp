@@ -861,6 +861,42 @@ struct LocalizationTestAccess {
         loc->m_bridge.onReanchored();                                        // 重新独立定位
         EXPECT_EQ(loc->m_bridge.stage(), bridge::Stage::Trusted);
     }
+    static void verifySlipSwitches() {
+        const auto root = wmMkRoot();
+        ASSERT_FALSE(root.empty());
+        const auto config = root + "/motion.yaml";
+        std::ofstream(config) <<
+            "localization:\n"
+            "  motion_quality: {mode: apply, ground_vo: observe, max_axis_error_m: 0.4}\n"
+            "  corridor: {slip_write_guard: apply, block_map_write: false, slip_belief: observe,\n"
+            "             relock_stall_probe: apply, relock_axis_evidence: observe}\n"
+            "  pipeline: {matcher: pp_icp, local_map: radius_submap, relocalizer: none,\n"
+            "             map_maintainer: overlay, motion_prior: imu_ekf, pose_fusion: eskf}\n"
+            "  maintainer: {shadow: false}\n";
+        auto loc = wmPipe(config);
+        ASSERT_TRUE(loc);
+        EXPECT_EQ(loc->m_quality_mode,SlipMode::Apply);
+        EXPECT_EQ(loc->m_ground_mode,SlipMode::Observe);
+        EXPECT_EQ(loc->m_slip_belief,SlipMode::Observe);
+        EXPECT_EQ(loc->m_corridor_relock_cfg.stall,SlipMode::Apply);
+        EXPECT_EQ(loc->m_corridor_relock_cfg.axis,SlipMode::Observe);
+        EXPECT_DOUBLE_EQ(loc->m_slip_limit,.4);
+        loc->resetCorridorState();
+        EXPECT_FALSE(loc->m_corridor_block_write);
+        EXPECT_TRUE(loc->bridgeForbidden(false).corridor_degenerate);
+        SlipStatus report,active;
+        active.time=1;
+        active.blocked=false;
+        report.blocked=true;
+        loc->m_quality.publish(report,active);
+        EXPECT_NE(loc->motionQualityJson().find("\"blocked\": false"),std::string::npos);
+        loc->m_quality_mode=SlipMode::Observe;
+        loc->m_guard_mode=SlipMode::Observe;
+        loc->resetCorridorState();
+        EXPECT_FALSE(loc->bridgeForbidden(false).corridor_degenerate);
+        EXPECT_TRUE(loc->motionQualityJson().empty());
+    }
+
     static void verifyBridgeConfig() {
         const std::string root = wmMkRoot();
         ASSERT_FALSE(root.empty());
@@ -2453,6 +2489,9 @@ TEST(LocalizationPipeline, NewWriteGateNeedsBothSwitches) {
 }
 TEST(LocalizationPipeline, BridgeSwitchFollowsDecisions) {
     LocalizationTestAccess::verifyBridgeSwitchFollowsDecisions();
+}
+TEST(LocalizationPipeline, SlipGuardAndObserverAreIndependent) {
+    LocalizationTestAccess::verifySlipSwitches();
 }
 TEST(LocalizationPipeline, BridgeConfigIsReadPerKey) {
     LocalizationTestAccess::verifyBridgeConfig();

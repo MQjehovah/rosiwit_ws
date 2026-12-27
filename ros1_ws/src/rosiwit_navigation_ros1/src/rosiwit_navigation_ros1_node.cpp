@@ -32,6 +32,7 @@
 #include <sensor_msgs/PointCloud2.h>
 #include <sensor_msgs/point_cloud2_iterator.h>
 #include <visualization_msgs/MarkerArray.h>
+#include <boost/property_tree/json_parser.hpp>
 #include <std_msgs/String.h>
 #include <xzrobot_ros_dependency/CleanInfo.h>
 #include <xzrobot_ros_dependency/RobotInfo.h>
@@ -758,6 +759,9 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
   pnh_.param<double>("odom_timeout", odom_timeout_, 0.6);
     pnh_.param<double>("slam_degrade_matching", slam_degrade_matching_, 0.65);
     pnh_.param<double>("slam_degrade_scale", slam_degrade_scale_, 0.5);
+    pnh_.param<std::string>("slam_motion_gate", motion_gate_, "observe");
+    pnh_.param("slam_motion_timeout", motion_timeout_, .5);
+    pnh_.param("slam_motion_stop_m", motion_stop_m_, .5);
     // 恢复规划: 当前 footprint 压住的栅格视为 free, 否则反向 escape
     // 会在起点直接报 Start in obstacle. 正常规划不使用这个副本.
     pnh_.param<bool>("recovery_clear_start_footprint", recovery_clear_start_footprint_, true);
@@ -1583,6 +1587,9 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     // 定位健康: LOST -> 停车; matching 低 -> 限速
     slam_info_sub_ = nh_.subscribe("/slam/info", 1,
                                    &RosiwitNavigationRos1Node::slamInfoCallback, this);
+    if (motion_gate_ == "observe" || motion_gate_ == "apply")
+      motion_sub_ = nh_.subscribe("/slam/motion_quality", 1,
+        &RosiwitNavigationRos1Node::motionCallback, this);
     // 运行时切换运动 profile / 控制器: std_msgs/String "clean|free[,controller]"
     profile_sub_ = nh_.subscribe("/set_motion_profile", 1,
                                  &RosiwitNavigationRos1Node::profileCallback, this);
@@ -2407,6 +2414,15 @@ private:
                (linear_monitor_.limited() || slip_monitor_.limited() || load_monitor_.limited())) {
       cmd.linear.x *= 0.6;
       cmd.angular.z *= 0.6;
+    }
+    if (motion_gate_ == "apply" && !teleopActive() &&
+        motionHealth() == core::LocalizationHealth::LIMITED) {
+      adaptive_.severity = std::max(adaptive_.severity,.5);
+      adaptive_.acceleration = std::min(adaptive_.acceleration,.5);
+      adaptive_.speed = std::min(adaptive_.speed,.5);
+      adaptive_.turn = std::min(adaptive_.turn,.5);
+      cmd.linear.x *= .5;
+      cmd.angular.z *= .5;
     }
     const int64_t now_ms = steadyMs();
     core::VelocityShaper next;
@@ -4896,6 +4912,10 @@ private:
        << ",\"localization\":{\"health\":" << jstr(localizationHealthName(lh))
        << ",\"health_id\":" << static_cast<int>(lh)
        << ",\"scale\":" << jnum(slamHealthScale())
+       << ",\"motion_gate\":" << jstr(motion_gate_)
+       << ",\"motion_health\":" << static_cast<int>(motionHealth())
+       << ",\"axis_error_budget_m\":" << jnum(motion_risk_.error_m)
+       << ",\"motion_reason\":" << jstr(motion_reason_)
        << ",\"matching\":" << jnum(last_slam_matching_)
        << ",\"degrade_matching\":" << jnum(slam_degrade_matching_)
        << ",\"loc_status\":" << static_cast<int>(last_slam_status_)
@@ -7076,6 +7096,35 @@ private:
     }
   }
 
+  void motionCallback(const std_msgs::String::ConstPtr & msg)
+  {
+    core::MotionRisk risk;
+    std::string reason;
+    try {
+      boost::property_tree::ptree fields;
+      std::istringstream in(msg->data);
+      boost::property_tree::read_json(in, fields);
+      risk.stamp = fields.get<double>("stamp");
+      risk.error_m = fields.get<double>("axis_error_budget_m");
+      risk.blocked = fields.get<bool>("blocked");
+      reason = fields.get<std::string>("reason");
+    } catch (const boost::property_tree::ptree_error &) {
+      ROS_WARN_THROTTLE(5.0,"Invalid /slam/motion_quality");
+      return;
+    }
+    std::lock_guard<std::recursive_mutex> lk(state_mu_);
+    const double now = ros::Time::now().toSec();
+    if (!(risk.stamp > 0 && risk.stamp <= now) ||
+        (motion_risk_.stamp <= now && risk.stamp <= motion_risk_.stamp)) return;
+    motion_risk_ = risk;
+    motion_reason_ = reason;
+  }
+
+  core::LocalizationHealth motionHealth() const
+  {
+    return motion_risk_.health(ros::Time::now().toSec(), motion_timeout_, motion_stop_m_);
+  }
+
   void slamInfoCallback(const xzrobot_ros_dependency::SlamInfo::ConstPtr & msg)
   {
     std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
@@ -7084,6 +7133,7 @@ private:
     if (has_reloc_baseline_ && !msg->map_name.empty() &&
         msg->map_name != last_map_id_) {
       pending_jump_seq_.store(0);
+      motion_risk_ = {};
       pending_jump_reason_.store(1);
       pose_jump_pending_.store(true);
       abortCoverageMapChange(movebase::RESULT_POSE_ERROR, "FAILED_MAP_CHANGED");
@@ -7678,6 +7728,21 @@ private:
       return;
     }
 
+    // Do not advance path cursors, interpolate sweeps or trigger recovery
+    // from apparent odometry progress while the localization gate is held.
+    if (motion_gate_ == "apply" && !teleopActive() && !slamHealthLost() &&
+        motionHealth() == core::LocalizationHealth::HOLD) {
+      last_motion_stamp_ = ros::Time::now();
+      safety_stop_since_ = ros::Time();
+      if (coverage_active_) {
+        coverage_last_progress_ = last_motion_stamp_;
+        coverage_grid_.breakSweep();
+        coverage_state_ = "WAIT_MOTION";
+      }
+      publishHardStop();
+      setGoalStatus("WAITING_LOC");
+      return;
+    }
     updateMotionWatch(ros::Time::now());
     updateFollowProgress();    // 多段路径: 整条路径的进度索引/百分比
     pollAvoidReplan();         // 后台 A* 回来自动应用
@@ -8168,6 +8233,9 @@ private:
     if (loc == core::LocalizationHealth::LOST) {
       return zero_with_state("LOC_LOST");
     }
+    if (!allow_hold_bypass && motion_gate_ == "apply" &&
+        motionHealth() == core::LocalizationHealth::HOLD)
+      return zero_with_state("SLAM_MOTION");
     if (loc == core::LocalizationHealth::LIMITED) {
       const double s = slamHealthScale();
       cmd.linear.x *= s;
@@ -8791,6 +8859,10 @@ private:
 
   // 定位健康: 丢失 -> 停车, 匹配度低 -> 限速
   ros::Subscriber slam_info_sub_;
+  ros::Subscriber motion_sub_;
+  std::string motion_gate_ = "observe", motion_reason_;
+  core::MotionRisk motion_risk_;
+  double motion_timeout_ = .5, motion_stop_m_ = .5;
   std::string last_map_id_;              // /slam/info.map_name, 变化 = 位姿跳变
   std::atomic<bool> pose_jump_pending_{false};   // 回调登记, 控制环消费
   std::atomic<uint32_t> pending_jump_seq_{0};

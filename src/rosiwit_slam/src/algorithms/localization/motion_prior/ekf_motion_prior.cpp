@@ -36,6 +36,9 @@ void EkfMotionPrior::reset(const PoseStamped& pose) {
     m_P = Eigen::Matrix2d::Identity() * 1.0;   // 初值不确定度 1 m/s
     m_odom_rejected = 0;
     m_odom_vel.reset();
+    m_z_hist.clear();
+    m_last_vo = -1;
+    m_skip_velocity = false;
     m_last_imu_time = -1.0;
     m_first_imu = false;
     m_have_odom = false;
@@ -65,6 +68,9 @@ void EkfMotionPrior::resetPose(const PoseStamped& pose) {
     m_P = Eigen::Matrix2d::Identity() * 1.0;
     m_odom_rejected = 0;
     m_odom_vel.reset();
+    m_z_hist.clear();
+    m_last_vo = -1;
+    m_skip_velocity = false;
     m_last_imu_time = -1.0;
     m_first_imu = false;
     m_have_odom = false;
@@ -78,6 +84,8 @@ void EkfMotionPrior::resetPose(const PoseStamped& pose) {
 }
 
 void EkfMotionPrior::onImu(const IMUSample& s) {
+    if (!std::isfinite(s.time) || s.time <= m_last_imu_time ||
+        !s.acc.allFinite() || !s.gyro.allFinite()) return;
     // ---- L11 静止标定 (与 ImuMotionPrior 同款) ----
     if (!m_calibrated && m_cfg.imu_calib_samples > 0) {
         m_cal_gyro.push_back(s.gyro);
@@ -214,6 +222,13 @@ void EkfMotionPrior::onImu(const IMUSample& s) {
 }
 
 void EkfMotionPrior::onOdom(const PoseStamped& odom) {
+    onWheel(odom, {});
+}
+
+void EkfMotionPrior::onWheel(const PoseStamped& odom, const WheelAid& aid) {
+    if (!std::isfinite(odom.time) || !odom.trans.allFinite() || !odom.rot.allFinite()) return;
+    if (m_have_odom && odom.time <= m_odom_time + 1e-3) return;
+    const bool fresh_imu = m_first_imu && std::abs(odom.time - m_last_imu_time) <= .08;
     if (!m_cfg.use_odom) return;   // 开关: 关闭时速度只来自激光位移(纯 IMU+EKF 退化为智能常速)
 
     if (m_have_odom && odom.time > m_odom_time) {
@@ -221,11 +236,14 @@ void EkfMotionPrior::onOdom(const PoseStamped& odom) {
         if (dt > 1e-3) {
             // 前置物理门 (硬阈值, 卡方之外的保底):
             //   平移速度超物理上限 = 打滑/毛刺样本, 整包丢弃
-            const V3D dp_odom = odom.trans - m_odom.trans;
+            V3D dp_odom = odom.trans - m_odom.trans;
+            if (m_cfg.lever_valid) dp_odom -= (odom.rot - m_odom.rot) * m_cfg.lever_arm;
             const double speed = dp_odom.head<2>().norm() / dt;
             if (m_cfg.max_odom_speed > 0 && speed > m_cfg.max_odom_speed) {
                 ++m_odom_rejected;
                 ++m_odom_rejected_speed;
+                m_z_hist.clear();
+                m_odom_vel.reset();
                 m_odom = odom;
                 m_odom_time = odom.time;
                 return;
@@ -234,9 +252,12 @@ void EkfMotionPrior::onOdom(const PoseStamped& odom) {
             // (odom 转、机身不转) 能挡住 —— 便宜的先验信息, 不浪费
             const M3D dR = odom.rot * m_odom.rot.transpose();
             m_odom_yaw_rate = std::atan2(dR(1, 0), dR(0, 0)) / dt;
-            if (std::fabs(m_odom_yaw_rate - m_gyro_yaw_rate) > m_cfg.slip_yaw_thresh) {
+            if (!aid.enabled && fresh_imu && m_cfg.slip_yaw_thresh > 0 &&
+                std::fabs(m_odom_yaw_rate - m_gyro_yaw_rate) > m_cfg.slip_yaw_thresh) {
                 ++m_odom_rejected;
                 ++m_odom_rejected_yaw;
+                m_z_hist.clear();
+                m_odom_vel.reset();
                 m_odom = odom;
                 m_odom_time = odom.time;
                 return;
@@ -295,12 +316,12 @@ void EkfMotionPrior::onOdom(const PoseStamped& odom) {
                     a_win = (z - m_z_hist.front().second).norm() /
                             (odom.time - m_z_hist.front().first);
                 }
-                const bool slip = (a_win > 4.0 && m_imu_acc_h < 1.0);
+                const bool slip = fresh_imu && (a_win > 4.0 && m_imu_acc_h < 1.0);
                 if (slip) {
                     ++m_odom_rejected;
                     ++m_odom_rejected_slip;
                 } else if (velocityUpdate(z, m_cfg.ekf_r_odom * m_cfg.ekf_r_odom,
-                                          /*use_gate=*/true)) {   // 2026-11-30: 曾写死 false, 导致 ekf_chi2 配置被忽略
+                                          /*use_gate=*/true, aid.weight)) {   // 2026-11-30: 曾写死 false, 导致 ekf_chi2 配置被忽略
                 // (test_ekf_prior.ChiSquareGateRejectsAbruptJump 因此一直红)。
                 // 配置 ekf_chi2=0 即可关闭, 不再由代码硬编码。
                     ++m_odom_accepted;
@@ -323,14 +344,22 @@ void EkfMotionPrior::onOdom(const PoseStamped& odom) {
             }   // have_z
         }
     }
+    if (aid.vo_time >= 0 && aid.vo_time >= m_last_vo + .39) {
+        // Independent windows only. No cross-axis velocity constraint from VO.
+        const double k = m_P(0,0) / (m_P(0,0) + .04);
+        m_v.x() += k * (aid.vo_speed - m_v.x());
+        m_P(0,0) = std::max(.02, (1-k)*m_P(0,0));
+        m_last_vo = aid.vo_time;
+    }
     m_odom = odom;
     m_odom_time = odom.time;
     m_have_odom = true;
 }
 
-bool EkfMotionPrior::velocityUpdate(const Eigen::Vector2d& z, double r_var, bool use_gate) {
+bool EkfMotionPrior::velocityUpdate(const Eigen::Vector2d& z, double r_var, bool use_gate, double longitudinal_weight) {
     // H = I; S = P + R; 卡方门控 (2 自由度, 95% = 5.99)
-    const Eigen::Matrix2d S = m_P + Eigen::Matrix2d::Identity() * r_var;
+    Eigen::Matrix2d S = m_P + Eigen::Matrix2d::Identity() * r_var;
+    S(0,0) += r_var * (1.0 / std::max(1e-6, longitudinal_weight * longitudinal_weight) - 1);
     const Eigen::Vector2d nu = z - m_v;
     const double chi2 = nu.transpose() * S.ldlt().solve(nu);
     if (use_gate && m_cfg.ekf_chi2 > 0 && chi2 > m_cfg.ekf_chi2) {
@@ -456,8 +485,16 @@ void EkfMotionPrior::onMatch(const PoseStamped& pose) {
     updateFromPose(pose, /*learn_bias=*/true);
 }
 
+void EkfMotionPrior::onWeakMatch(const PoseStamped& pose) {
+    m_skip_velocity = true;
+    updateFromPose(pose, true);
+    m_last_match_time = -1;  // Don't train across a weak -> strong transition.
+}
+
 void EkfMotionPrior::onAnchor(const PoseStamped& pose) {
+    m_skip_velocity = true;
     updateFromPose(pose, /*learn_bias=*/false);
+    m_last_match_time = -1;
 }
 
 void EkfMotionPrior::updateFromPose(const PoseStamped& pose, bool learn_bias) {
@@ -476,7 +513,7 @@ void EkfMotionPrior::updateFromPose(const PoseStamped& pose, bool learn_bias) {
             const Eigen::Vector2d z =
                 yawRot(std::atan2(R_mb(1, 0), R_mb(0, 0))).transpose() *
                 dp_w.head<2>() / dt;
-            velocityUpdate(z, m_cfg.ekf_r_match * m_cfg.ekf_r_match);
+            if (!m_skip_velocity) velocityUpdate(z, m_cfg.ekf_r_match * m_cfg.ekf_r_match);
 
             // 陀螺零偏在线微调 (航向新息; 与 ImuMotionPrior 同款, 该部分实机验证过)
             // ★2026-11-25 修订: 只在"连续匹配流"里学习。长 coast/重定位后的第一帧,
@@ -527,6 +564,7 @@ void EkfMotionPrior::updateFromPose(const PoseStamped& pose, bool learn_bias) {
     }
     // 锚定绝对位姿 (先验只管帧间预测, 绝对位姿归匹配层).
     // 延迟锚定: 补回 (t_a, now] 的相对运动, 见 reanchorHistory.
+    m_skip_velocity = false;
     reanchorHistory(pose);
     m_pose.vel = m_pose.rot * (m_cfg.lever_valid
                                    ? m_cfg.r_base_lidar.transpose() * V3D(m_v.x(), m_v.y(), 0.0)

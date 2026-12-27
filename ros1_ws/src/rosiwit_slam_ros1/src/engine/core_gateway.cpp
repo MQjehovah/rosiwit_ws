@@ -239,6 +239,12 @@ bool SlamAlgorithm::getOverlayCloud(rosiwit_slam::PointVec& out) {
     return false;
 }
 
+std::string SlamAlgorithm::motionQualityJson() {
+    std::lock_guard<std::mutex> core_lk(core_mu_);
+    const auto* pipe = dynamic_cast<const rosiwit_slam::SlamPipeline*>(algo_raw_);
+    return pipe ? pipe->motionQualityJson() : std::string();
+}
+
 std::string SlamAlgorithm::debugStatsJson() {
     // 持 core_mu_: 发布线程读核心对象期间, resetCore 可能正在换掉里面的模块 (原来不持锁, 是竞态)
     std::lock_guard<std::mutex> core_lk(core_mu_);

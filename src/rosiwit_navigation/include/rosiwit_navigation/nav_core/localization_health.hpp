@@ -13,6 +13,7 @@
 // ============================================================================
 #ifndef ROSIWIT_NAVIGATION__NAV_CORE__LOCALIZATION_HEALTH_HPP_
 #define ROSIWIT_NAVIGATION__NAV_CORE__LOCALIZATION_HEALTH_HPP_
+#include <cmath>
 
 namespace rosiwit_navigation
 {
@@ -78,6 +79,23 @@ inline LocalizationHealth evaluateLocalizationHealth(
   }
   return LocalizationHealth::READY;
 }
+
+// Independent SLAM motion signal. The legacy matching gate still runs.
+struct MotionRisk
+{
+  double stamp = -1;
+  double error_m = 0;
+  bool blocked = true;
+
+  LocalizationHealth health(double now, double timeout, double stop_m) const
+  {
+    const double age = now-stamp;
+    if (!(stamp > 0 && age >= 0 && age <= timeout) || !std::isfinite(error_m) ||
+        !(error_m >= 0 && error_m < stop_m) || blocked)
+      return LocalizationHealth::HOLD;
+    return error_m >= .25*stop_m ? LocalizationHealth::LIMITED : LocalizationHealth::READY;
+  }
+};
 
 }  // namespace core
 }  // namespace rosiwit_navigation

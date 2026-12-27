@@ -292,21 +292,16 @@ void Ros1SlamInterface::voOdomCB(const geometry_msgs::PoseWithCovarianceStamped:
                                 msg->pose.pose.position.z);
     Eigen::Quaterniond q(msg->pose.pose.orientation.w, msg->pose.pose.orientation.x,
                          msg->pose.pose.orientation.y, msg->pose.pose.orientation.z);
-    if (q.norm() < 1e-9) return;
+    if (!std::isfinite(q.norm()) || q.norm() < 1e-9 || !p.trans.allFinite()) return;
     q.normalize();
     p.rot = q.toRotationMatrix();
 
-    // 协方差: VO 节点按内点数给; 全 0 时用保守默认 (5cm / 2°)
+    // Both bundled VO producers use internal [rotation, translation] order.
+    // Preserve unknown variance until the consumer selects ground or legacy VO.
     Eigen::Matrix<double, 6, 6> cov = Eigen::Matrix<double, 6, 6>::Zero();
-    bool any = false;
     for (int i = 0; i < 6; ++i) {
         const double v = msg->pose.covariance[i * 6 + i];
-        cov(i, i) = (v > 0.0) ? v : 0.0;
-        any = any || (v > 0.0);
-    }
-    if (!any) {
-        cov.topLeftCorner<3, 3>() = Eigen::Matrix3d::Identity() * (0.035 * 0.035);
-        cov.bottomRightCorner<3, 3>() = Eigen::Matrix3d::Identity() * (0.05 * 0.05);
+        if (v > 0 && std::isfinite(v)) cov(i,i) = v;
     }
     // 相对观测: 只表达"相对上一帧走了多少", 绝对位置由本模块自己维护
     engine_.onRelative(p, cov);

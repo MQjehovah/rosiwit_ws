@@ -58,6 +58,11 @@ void Ros1SlamInterface::startPub() {
         (mode == SlamMode::LOCALIZATION) ||
         (mode == SlamMode::MAPPING && have_imu_.load() && have_laser_.load());
     if (scan_wanted) scheduleScanJob();
+    if (mode == SlamMode::LOCALIZATION && motion_quality_pub_.getNumSubscribers()) {
+        std_msgs::String msg;
+        msg.data = engine_.motionQualityJson();
+        if (!msg.data.empty()) motion_quality_pub_.publish(msg);
+    }
 
     // 1Hz 调试出口: /slam/debug/state (有订阅就发)。带格式的人可读 JSON:
     //   定位状态/位姿/匹配度/长走廊/开关/地图更新/内存 (核心) + 跟踪线程健康度 (引擎) + 生效的配置 (本层)。

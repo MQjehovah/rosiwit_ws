@@ -3,6 +3,7 @@
 #include <cmath>
 
 #include "algorithms/localization/fusion/ekf_pose_fusion.h"
+#include "algorithms/localization/motion_prior/ekf_motion_prior.h"
 
 using namespace rosiwit_slam;
 
@@ -547,4 +548,190 @@ TEST(EkfFusionPlanarCov, AbsoluteGainIsLargerAlongTheUnobservedAxis) {
     const double gs = across.dot(strong) / 0.8;
     EXPECT_GT(ga, 0.3) << "沿廊刚才不可观 (P 大): 绝对观测基本采纳";
     EXPECT_LT(gs, 0.5 * ga) << "横向刚被匹配观测过 (P 小): 增益明显更低";
+}
+
+TEST(MotionQuality, SignedDisplacementAndGaps) {
+    for (const double v : {-.6, .0, .3, .54, .57, .6, .72}) {
+        MotionQuality q;
+        q.setMount(V3D::Zero(),M3D::Identity(),V3D::UnitZ());
+        using Cov = Eigen::Matrix<double,6,6>;
+        for (int i=0;i<=30;++i) {
+            const double t = .02*i;
+            IMUSample s;
+            s.time=t;
+            q.onImu(s);
+            q.onWheel(makePose(.6*t,0,0,t));
+            q.onGround(makePose(100+v*t,0,0,t),Cov::Identity()*.001);
+        }
+        auto e=q.at(.6,true);
+        ASSERT_TRUE(e.vo_ok);
+        EXPECT_NEAR(e.ground,.4*v,1e-6);
+        EXPECT_EQ(e.longitudinal_slip,std::abs(v-.6)>.1);
+        EXPECT_EQ(e.aid(true).weight,e.longitudinal_slip ? .05 : 1.);
+        EXPECT_FALSE(q.at(.6,false).vo_ok);
+        EXPECT_FALSE(q.at(.25,true).vo_ok);
+        EXPECT_FALSE(q.at(.9,true).wheel_ok);
+        q.onGround(makePose(0,0,0,.62),Cov::Zero());
+        EXPECT_FALSE(q.at(.62,true).vo_ok);
+        EXPECT_TRUE(q.at(.6,true).vo_ok);  // no future sample in past query
+        q.reset();
+        EXPECT_FALSE(q.at(.6,true).wheel_ok);
+    }
+}
+
+TEST(MotionQuality, AxlePivotGyroAndLockedWheel) {
+    MotionQuality q;
+    const V3D r(.45,.12,0);
+    q.setMount(r,M3D::Identity(),V3D::UnitZ());
+    for (int i=0;i<=40;++i) {
+        const double t=.02*i;
+        IMUSample s;
+        s.time=t;
+        s.gyro.z()=1.;
+        q.onImu(s);
+        auto p=makePose(0,0,t,t);
+        p.trans=p.rot*r;
+        q.onWheel(p);
+        q.onGround(makePose(0,0,t,t),Eigen::Matrix<double,6,6>::Identity()*.001);
+    }
+    auto e=q.at(.8,true);
+    ASSERT_TRUE(e.vo_ok);
+    EXPECT_NEAR(e.wheel,0,1e-9);
+    EXPECT_FALSE(e.yaw_slip);
+    EXPECT_FALSE(e.longitudinal_slip);
+    q.reset();
+    for (int i=0;i<=40;++i) {
+        const double t=.02*i;
+        IMUSample s;
+        s.time=t;
+        q.onImu(s);
+        q.onWheel(makePose(0,0,0,t));
+        q.onGround(makePose(t*.5,0,0,t),Eigen::Matrix<double,6,6>::Identity()*.001);
+    }
+    e=q.at(.8,true);
+    ASSERT_TRUE(e.vo_ok);
+    EXPECT_TRUE(e.longitudinal_slip);
+    EXPECT_NEAR(e.aid(true).vo_speed,.5,1e-6);
+}
+
+TEST(MotionQuality, UnknownEvenAtRestAndHysteresis) {
+    SlipBudget b;
+    MotionEvidence e;
+    e.wheel_ok=e.gyro_ok=true;
+    SlipStatus s;
+    for (int i=1;i<=35;++i) {
+        e.end=i; e.start=i-.4;
+        s=b.update(i,e,false,.5);
+    }
+    EXPECT_TRUE(s.blocked);
+    EXPECT_GT(s.uncertainty,.5);
+    EXPECT_EQ(b.update(35,e,true,.5).recovery,0);
+    for (int i=36;i<=45;++i) {
+        e.end=i; e.start=i-.4;
+        s=b.update(i,e,true,.5,V3D(i==45 ? .2 : 0,0,0));
+        if (i<45) EXPECT_TRUE(s.blocked);
+    }
+    EXPECT_FALSE(s.blocked);
+    e.yaw_slip=true;
+    e.end=46;
+    EXPECT_TRUE(b.update(46,e,true,.5).blocked);
+    e.gyro_ok=false;
+    EXPECT_TRUE(b.update(47,e,true,.5).blocked);
+}
+
+TEST(EkfFusionDirectional, FreezeDoesNotTrainSlipAndSpikeAdvancesYaw) {
+    for (bool spike : {false,true}) {
+        EkfPoseFusion f;
+        f.configure(makeCfg(1));
+        f.reset(makePose(0,0,0,1));
+        for (int i=0;i<3;++i) {
+            const double t=1+.1*i;
+            IMUSample imu;
+            imu.time=t; imu.gyro.z()=.5;
+            f.onImu(imu);
+            f.onOdom(makePose(spike && i==1 ? .32 : i*.05,0,.05*i,t));
+            if (i==1 && spike) EXPECT_DOUBLE_EQ(f.diag().odom_weight,0);
+            if (i<2 && !spike) {
+                MatchResult m;
+                m.trans_observability_valid=true;
+                m.trans_ratio=.02;
+                m.trans_weak_dir=V3D::UnitX();
+                m.converged=true;
+                f.onMatch(makePose(0,0,.05*i,t),Eigen::Matrix<double,6,6>::Identity(),m);
+            }
+        }
+        EXPECT_DOUBLE_EQ(f.diag().odom_weight,1);
+    }
+}
+
+TEST(MotionQuality, PureMapDisagreementIsCausalAndExpires) {
+    MotionQuality q;
+    q.setMount(V3D::Zero(), M3D::Identity(), V3D::UnitZ());
+    for (int i=0;i<=60;++i) {
+        const double t=.02*i;
+        IMUSample s;
+        s.time=t;
+        q.onImu(s);
+        q.onWheel(makePose(.6*t,0,0,t));
+        if (i%5==0 && i<=40) q.onStructure(makePose(-.6*t,0,0,t),true);
+    }
+    EXPECT_FALSE(q.at(.4,false).structure_ok);
+    EXPECT_FALSE(q.at(.42,false).structure_slip);
+    auto e=q.at(.82,false);
+    EXPECT_TRUE(e.structure_ok);
+    EXPECT_TRUE(e.structure_slip);
+    EXPECT_LT(e.aid(false).weight,.5);
+    EXPECT_FALSE(q.at(1.2,false).structure_ok);
+    q.onStructure(makePose(-.54,0,0,.9),false);
+    EXPECT_FALSE(q.at(.92,false).structure_ok);
+}
+
+TEST(MotionQuality, CleanColdStartDoesNotRequireNavigationToMove) {
+    SlipBudget budget;
+    MotionEvidence e;
+    EXPECT_TRUE(budget.update(1,e,false,.5).blocked);
+    e.wheel_ok=e.gyro_ok=true;
+    for (int i=1;i<=3;++i) {
+        e.end=1+.1*i; e.start=e.end-.4;
+        const auto s=budget.update(e.end,e,true,.5);
+        EXPECT_EQ(s.blocked,i<3);
+    }
+}
+
+TEST(MotionQuality, YawSlipAndImuGapAffectBothConsumers) {
+    MotionQuality q;
+    q.setMount(V3D::Zero(),M3D::Identity(),V3D::UnitZ());
+    for (int i=0; i<=35; ++i) {
+        const double t = i*.02;
+        IMUSample s;
+        s.time=t;
+        if (i<=20) q.onImu(s);
+        q.onWheel(makePose(0,0,t,t));
+    }
+    const auto e = q.at(.4,false);
+    EXPECT_TRUE(e.yaw_slip);
+    EXPECT_FALSE(q.at(.7,false).gyro_ok);
+    const auto aid=e.aid(false);
+    EXPECT_DOUBLE_EQ(aid.weight,.2);
+    EkfPoseFusion fusion;
+    fusion.configure(makeCfg(1));
+    fusion.reset(makePose(0,0,0,1));
+    EkfMotionPrior prior;
+    MotionPriorConfig cfg;
+    cfg.use_odom=true;
+    prior.configure(cfg);
+    prior.reset(makePose(0,0,0,1));
+    for (int i=0; i<=20; ++i) {
+        const auto p=makePose(i*.004,0,0,1+.02*i);
+        fusion.onWheel(p,aid);
+        prior.onWheel(p,aid);
+    }
+    EXPECT_DOUBLE_EQ(fusion.diag().odom_weight,aid.weight);
+    EXPECT_GT(prior.velocityCov()(0,0),prior.velocityCov()(1,1));
+    const auto v=prior.velocity();
+    prior.onWeakMatch(makePose(0,0,0,1.4));
+    prior.onOdom(makePose(10,0,0,1.1));
+    EXPECT_TRUE(prior.velocity().isApprox(v));
+    prior.onOdom(makePose(.084,0,0,1.42));
+    EXPECT_EQ(prior.odomRejected(),0);
 }

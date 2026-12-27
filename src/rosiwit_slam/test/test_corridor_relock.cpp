@@ -4,6 +4,8 @@
 
 #include <cmath>
 
+#include "algorithms/localization/corridor_monitor.h"
+#include "algorithms/localization/corridor_longitudinal_belief.h"
 #include "algorithms/localization/corridor_relock.h"
 
 using namespace rosiwit_slam;
@@ -126,4 +128,115 @@ TEST(CorridorRelock, CancelDropsPendingAndResult) {
     CorridorRelockResult r;
     EXPECT_FALSE(w.take(r));
     w.stop();
+}
+
+TEST(CorridorRelock, ProbeCooldownAndVersion) {
+    CorridorRelockConfig c;
+    EXPECT_FALSE(stallProbeDue(31,1,1,c));
+    c.stall=SlipMode::Observe;
+    EXPECT_FALSE(stallProbeDue(6,1,1,c));
+    EXPECT_TRUE(stallProbeDue(7,1,1,c));
+    EXPECT_FALSE(stallProbeDue(8,1,7,c));
+    CorridorRelockResult r;
+    r.ok=r.peak_ok=r.axis_candidate=true;
+    r.stamp=10;
+    r.target_rev=13;
+    EXPECT_TRUE(corridorRelockResultCurrent(r,0,0,0,11,2,13));
+    EXPECT_FALSE(corridorRelockResultCurrent(r,0,0,0,11,2,14));
+    AxisConfirmation a;
+    EXPECT_FALSE(a.add(r,12));
+    r.stamp=12;
+    EXPECT_FALSE(a.add(r,12));
+    r.stamp=15;
+    r.origin.x()=1;
+    EXPECT_TRUE(a.add(r,12));
+    r.stamp=18;
+    r.origin.x()=2;
+    ++r.target_rev;
+    EXPECT_FALSE(a.add(r,12));
+}
+
+TEST(CorridorRelock, JitterDoesNotEnterCorridor) {
+    CorridorMonitor m;
+    CorridorConfig c;
+    c.enabled=true;
+    m.configure(c);
+    CorridorInput in;
+    in.trans_valid=in.converged=true;
+    in.trans_ratio=.01;
+    for (int i=0;i<=300;++i) {
+        in.time=.1*i;
+        in.pos.x()=(i%2 ? .02 : -.02);
+        m.update(in);
+    }
+    EXPECT_EQ(m.state(),CorridorState::Suspect);
+    EXPECT_LT(m.axisTravel(),.05);
+}
+
+TEST(CorridorRelock, MotionMixtureBroadensWithoutTeleport) {
+    CorridorLongitudinalBelief b;
+    b.configure({});
+    b.activate(0,1,0);
+    const double initial=b.sigma();
+    b.predictSlip(.8,0,false,.8);
+    EXPECT_GT(b.sigma(),initial);
+    EXPECT_GT(b.mean(),.2);
+    EXPECT_LT(b.mean(),.8);
+    const double before=b.mean();
+    b.predictSlip(30,0,false,1);
+    EXPECT_NEAR(b.mean(),before,.01);
+    EXPECT_GT(b.sigma(),initial);
+    b.predictSlip(0,-.6,true,1);
+    EXPECT_LT(b.mean(),before-.25);
+}
+
+namespace {
+class TestAxisMatcher : public IScanMatcher {
+public:
+    std::string name() const override { return "axis-fixture"; }
+    void setTarget(const CloudType::Ptr&) override {}
+    bool match(const CloudType::Ptr&, const PoseStamped& guess, MatchResult& r) override {
+        r.pose=guess;
+        r.pose.trans.x()=1.2;
+        r.converged=true;
+        r.fitness=.99;
+        return true;
+    }
+    double evaluatePoseCoverage(const CloudType::Ptr&,const PoseStamped&) override { return .99; }
+};
+}
+
+TEST(CorridorRelock, SaturatedEndWallVersusRepeatedBays) {
+    for (bool repeated : {false,true}) {
+        CorridorRelockConfig c;
+        c.axis=SlipMode::Apply;
+        c.yaw_deg=0;
+        CorridorRelockWorker w(std::make_unique<TestAxisMatcher>(),ScanMatcherConfig{},c);
+        CorridorRelockJob job;
+        job.fitness_now=.99;
+        job.guess=makePose(0,0);
+        job.scan.reset(new CloudType);
+        job.target.reset(new CloudType);
+        for (int i=-50;i<=50;++i) {
+            PointType p{};
+            p.x=2.05f; p.y=.04f*i;
+            job.scan->push_back(p);
+            p.x+=1.2f;
+            job.target->push_back(p);
+            if (repeated) {
+                p.x-=2.4f;
+                job.target->push_back(p);
+            }
+        }
+        w.start();
+        ASSERT_TRUE(w.submit(job));
+        CorridorRelockResult r;
+        bool ready=false;
+        for (int i=0;i<500 && !(ready=w.take(r));++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        w.stop();
+        ASSERT_TRUE(ready);
+        EXPECT_EQ(r.ok,!repeated);
+        EXPECT_EQ(r.axis_candidate,!repeated);
+    }
 }

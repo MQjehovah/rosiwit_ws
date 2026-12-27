@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <deque>
 #include <string>
+#include "algorithms/localization/motion_quality.h"
 #include "algorithms/localization/motion_prior/odom_vel_window.h"
 #include "slam_core/i_pose_fusion.h"
 
@@ -64,7 +65,9 @@ public:
 
     FusionDiag diag() const override { return m_diag; }
 
+    void onWheel(const PoseStamped& odom, const WheelAid& aid);
 private:
+    double m_last_vo = -1;
     static void yawOf(const Eigen::Matrix3d& R, double& yaw);
     static Eigen::Matrix3d yawToRot(double yaw);
     /// 延迟观测用: 历史插值, t ∈ [front, back] 时返回该时刻的滤波器状态
@@ -149,19 +152,11 @@ private:
     Eigen::Vector3d m_rel_prev_state_p = Eigen::Vector3d::Zero();  // 同一时刻滤波器位置
     Eigen::Matrix3d m_rel_prev_state_R = Eigen::Matrix3d::Identity();  // 同一时刻滤波器姿态
 
-    // ---- odom 打滑门控的锚点 ----
-    // plan 语义: 最近一次被接受的匹配位姿/时刻
-    bool        m_have_slip_ref = false;
-    PoseStamped m_slip_ref_odom;                              // 锚点时刻的 odom 位姿
-    Eigen::Vector3d m_slip_ref_p = Eigen::Vector3d::Zero();   // 锚点时刻的融合位置
     // 独立对照: 两次匹配之间的位移 vs 同区间 odom 位移 (不被滤波器自证)
     bool        m_have_prev_match = false;
     PoseStamped m_prev_match_pose;                            // 上一次被接受的匹配位姿
     PoseStamped m_prev_match_odom;                            // 上一次匹配时刻的 odom
     double      m_odom_slip_weight = 1.0;                     // 由匹配区间算出的 odom 权重
-    // 最近一次匹配的平移可观性 (λmin/λmax): 退化帧里暂停"位姿-odom 打滑"门控,
-    // 否则"位姿被匹配冻住"会被误判成轮子打滑, 把 odom 权重压到最小 (自证循环)。
-    double      m_last_trans_ratio = -1.0;                    // <0 = 还没有匹配
     // 走廊态: 由管道按 corridor monitor 置位; 为真时弱方向平移不修 (见 onMatch)。
     bool        m_axis_hold = false;
     int         m_chi2_bypass_frames = 0;

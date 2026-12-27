@@ -21,6 +21,7 @@
 #include <thread>
 
 #include "slam_core/i_scan_matcher.h"
+#include "algorithms/localization/motion_quality.h"
 #include "slam_core/localization_stage_types.h"
 
 namespace rosiwit_slam {
@@ -43,6 +44,8 @@ struct CorridorRelockConfig {
     double max_vertical_m = 0.3;
     double max_tilt_deg = 5.0;
     double max_yaw_deg = 10.0;
+    SlipMode stall = SlipMode::Off;
+    SlipMode axis = SlipMode::Off;
 };
 
 /// 负栅格索引不能直接左移 (C++17 未定义行为): 先转 uint32 再组合.
@@ -87,6 +90,8 @@ struct CorridorRelockJob {
     uint64_t generation = 0;                // 所属地图代号 (换图后的旧结果不能用, 2026-12-02 审计 C-M2)
     uint64_t corridor_epoch = 0;            // 走廊段编号: 退出/重锚后旧任务作废
     uint64_t pose_version = 0;              // 位姿参考版本: 人工设位/其它重锚后旧结果作废
+    uint64_t target_rev = 0;
+    bool probe = false;
 };
 
 struct CorridorRelockResult {
@@ -106,6 +111,10 @@ struct CorridorRelockResult {
     double fitness_now = 0.0;
     double stamp = 0.0;
     bool   peak_ok = false;      // 粗筛是否单峰 (false 时 ok 必为 false)
+    uint64_t target_rev = 0;
+    bool probe = false, axis_candidate = false;
+    Eigen::Vector3d origin = Eigen::Vector3d::Zero();
+    double axis_gain = 0;
 };
 
 /// 结果是否仍属于当前走廊段/位姿参考/地图, 且未超时.
@@ -113,14 +122,39 @@ inline bool corridorRelockResultCurrent(const CorridorRelockResult& r,
                                         uint64_t corridor_epoch,
                                         uint64_t pose_version,
                                         uint64_t generation,
-                                        double now, double max_age_s) {
+                                        double now, double max_age_s, uint64_t target_rev = 0) {
     if (!r.ok || !r.peak_ok) return false;
+    if (r.target_rev != target_rev || !std::isfinite(r.fitness_refined) ||
+        !std::isfinite(r.fitness_now)) return false;
     if (r.generation != generation) return false;
     if (r.corridor_epoch != corridor_epoch) return false;
     if (r.pose_version != pose_version) return false;
     const double age = now - r.stamp;
     return age >= 0.0 && age <= max_age_s;
 }
+
+inline bool stallProbeDue(double now, double since, double last, const CorridorRelockConfig& c) {
+    const double delay = std::max(3.0, 2.0*c.period_s);
+    return c.stall != SlipMode::Off && since >= 0 && now-since >= delay && now-last >= delay;
+}
+
+// Two distinct views of the same correction in the same map and pose epoch.
+struct AxisConfirmation {
+    CorridorRelockResult prev;
+    bool add(const CorridorRelockResult& r, double max_gap) {
+        const auto p = prev;
+        prev = r;
+        if (!r.ok || !r.peak_ok || !r.axis_candidate || !p.axis_candidate || !p.ok || !p.peak_ok ||
+            p.generation != r.generation || p.corridor_epoch != r.corridor_epoch ||
+            p.pose_version != r.pose_version || p.target_rev != r.target_rev ||
+            r.stamp <= p.stamp || r.stamp-p.stamp > max_gap) return false;
+        return std::abs(r.weak_dir.dot(p.weak_dir)) > .98 &&
+               std::abs((r.origin-p.origin).dot(r.weak_dir)) >= .35 &&
+               (r.offset_along*r.weak_dir-p.offset_along*p.weak_dir).norm() < .20 &&
+               std::abs(r.yaw_deg-p.yaw_deg) < 2;
+    }
+};
+
 
 class CorridorRelockWorker {
 public:

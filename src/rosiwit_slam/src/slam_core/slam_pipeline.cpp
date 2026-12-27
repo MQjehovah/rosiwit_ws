@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "slam_core/slam_pipeline.h"
+#include "algorithms/localization/motion_quality.h"
 #include "slam_core/slam_factory.h"
 #include "slam_core/debug_json.h"
 #include "algorithms/map_store/voxel_map_store.h"
@@ -683,7 +684,16 @@ void SlamPipeline::onOdom(const PoseStamped& odom) {
 void SlamPipeline::onRelative(const PoseStamped& pose,
                               const Eigen::Matrix<double, 6, 6>& cov) {
     if (m_mode.load() == PipelineMode::LOCALIZATION && m_localization) {
-        m_localization->onRelative(pose, cov);
+        auto* ground = dynamic_cast<GroundVoSink*>(m_localization.get());
+        if (ground && ground->consumeGroundVo(pose, cov)) return;
+        // LIO owns the legacy relative anchor when both streams are present.
+        if (m_use_lio_relative) return;
+        auto legacy = cov;
+        if (legacy.isZero()) {
+            legacy.topLeftCorner<3,3>().diagonal().setConstant(.035*.035);
+            legacy.bottomRightCorner<3,3>().diagonal().setConstant(.05*.05);
+        }
+        m_localization->onRelative(pose, legacy);
     }
 }
 
@@ -1330,6 +1340,12 @@ bool SlamPipeline::getWorkingMapCloud(CloudType& out) {
 
 uint64_t SlamPipeline::workingMapRevision() const {
     return m_localization ? m_localization->workingMapRevision() : 0;
+}
+
+std::string SlamPipeline::motionQualityJson() const {
+    if (m_mode.load() != PipelineMode::LOCALIZATION) return {};
+    const auto* source = dynamic_cast<const GroundVoSink*>(m_localization.get());
+    return source ? source->motionQualityJson() : std::string();
 }
 
 std::string SlamPipeline::debugStatsJson() {

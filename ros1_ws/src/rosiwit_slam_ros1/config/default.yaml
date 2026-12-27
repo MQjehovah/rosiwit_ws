@@ -69,7 +69,7 @@
 #   global.input.use_odom            = 接口层是否订阅 /odom;
 #   localization.odom_mode: fuse     = 定位链路是否消费它 (motion_prior + pose_fusion 一起).
 #   两个开关是"订阅"与"消费"的分工; use_odom 只决定有没有数据进来.
-#   fuse 下仍受 slip_yaw_thresh / max_odom_speed / ekf_chi2 三重打滑门控。
+#   fuse 下由 motion_quality.mode=apply 统一判断横摆差，保留物理限速和先验卡方门。
 #   legacy profile 由 Ros1SlamInterface 无条件订阅 /odom 并喂核心,
 #   非 legacy profile 才由 SlamEngine 根据 use_odom 订阅。
 #  [重定位节流]
@@ -572,6 +572,7 @@ localization:
     gravity: 9.81
     gravity_tol: 0.5
     # odom 打滑门控: 打滑是常态, odom 不删, 只连续降权
+    # 以下三个旧版轮速参数在 motion_quality.mode 非 apply 时使用。
     slip_ratio_lo: 0.5          # |d_pose|/|d_odom| 低于此开始降权
     slip_ratio_hi: 2.0          # 高于此开始降权
     slip_yaw_thresh_deg: 20.0   # odom 横摆率与陀螺横摆率差的阈值 (deg/s)
@@ -735,7 +736,7 @@ localization:
     max_vel: 10.0
     use_odom: false           # [已废弃] 统一用 localization.odom_mode: fuse;
                               # 仅在旧配置(没有 odom_mode)时作为兼容回落保留
-    slip_yaw_thresh: 0.3      # |odom_yaw_rate - imu_yaw_rate| 超此值判打滑并丢弃 odom(rad/s)
+    slip_yaw_thresh: 0.3      # 旧模式下 |odom_yaw_rate - imu_yaw_rate| 超此值判打滑并丢弃 odom(rad/s)
     max_odom_speed: 3.0       # odom 平移速度物理上限(m/s), 超出=打滑/毛刺, 整包丢弃
     # 窗口差分 (2026-12-03): 阶梯里程计("一帧不动、下一帧双倍")下也能得到真实速度。
     # 与 localization.fusion 同名项同义, 分别给运动先验与融合层的 odom 观测用。
@@ -863,6 +864,12 @@ localization:
 
   # ---- 健康监测 (monitor: threshold | windowed) —— ★联动(阈值链)见文件头 ----
     min_radius: 2.0 # 重定位候选最小半径(m)
+  # 基于已有 IMU 和轮速，策略支持 off / observe / apply。
+  motion_quality:
+    mode: "apply"               # EKF 先验、融合器共享轮速置信度
+    ground_vo: "off"            # 不启用相机。启用另需 global.input.use_vo_odom 并按 rotation_center 补偿
+    max_axis_error_m: 0.5       # 误差预算门限，单位 m
+
   # ---- 长走廊模式 (2026-11-30) ----
   # fit 高不代表纵向可信 (两面平行墙一直对得上, 误差静默累积), 判据用
   # 方向性退化 (trans_ratio) + 退化期间沿弱轴累计位移, 不看 fitness。
@@ -870,6 +877,10 @@ localization:
   # 沿轴搜索在后台 worker (Step 3), 不在跟踪线程。
   corridor:
     enabled: true
+    relock_stall_probe: "apply"   # legacy，位移冻结时允许限频搜索
+    relock_axis_evidence: "observe" # legacy，饱和时要求分离纵向峰 + 两个视角
+    slip_write_guard: "apply"     # 独立于 block_map_write
+    slip_belief: "apply"          # 仅 multi_hypothesis，默认 legacy 不启用该分支
     # 长走廊纵向估计模式:
     #   legacy           = 现状方案 (走廊状态机 + 2D 弱轴点观测 confirm/streak + Escape)
     #   multi_hypothesis = 纵向一维多假设贝叶斯滤波: 走廊弱轴由 belief 管理, 3D 匹配只取

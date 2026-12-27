@@ -45,7 +45,7 @@ namespace rosiwit_slam {
 /// 可编排定位流水线: 把定位拆成 5 个可插拔阶段, 由配置选择算法.
 ///   全局重定位 → 运动先验(预测) → 局部地图 → 配准 → 健康监测
 /// 输出位姿 = 配准修正 (通过接受判据) 否则 = 先验预测.
-class LocalizationPipeline : public ILocalization {
+class LocalizationPipeline : public ILocalization, public GroundVoSink {
 public:
     LocalizationPipeline() = default;
     ~LocalizationPipeline() override;
@@ -86,6 +86,8 @@ public:
     void onOdom(const PoseStamped& odom) override;
     void onRelative(const PoseStamped& pose,
                     const Eigen::Matrix<double, 6, 6>& cov) override;
+    std::string motionQualityJson() const override;
+    bool consumeGroundVo(const PoseStamped&, const Eigen::Matrix<double,6,6>&) override;
     void resetRelativeAnchor() override;
     std::string poseFusionName() const override { return m_fusion_name; }
     /// 定位链路支持 odom: localization.odom_mode: fuse 时同时喂 motion_prior 和
@@ -358,6 +360,20 @@ private:
     AcceptConfig        m_accept_cfg;
     // 长走廊模式 (2026-11-30): 方向性退化 + 沿弱轴累计位移 -> Corridor.
     // Step 2 阶段只观察/记录并禁止退化帧写图; 沿轴搜索 (Step 3) 在后台 worker.
+    MotionQuality m_quality;
+    SlipMode m_quality_mode = SlipMode::Off, m_ground_mode = SlipMode::Off;
+    SlipMode m_guard_mode = SlipMode::Off, m_slip_belief = SlipMode::Off;
+    SlipBudget m_budget, m_shadow_budget;
+    bool m_quality_enabled = false;
+    std::atomic<bool> m_slip_block{false};
+    double m_slip_limit = .5, m_structure_ratio = .4;
+    double m_suspect_since = -1, m_last_probe = -1e9;
+    double m_belief_time = -1;
+    AxisConfirmation m_axis_confirmation;
+    double beliefEstimate() const {
+        return m_slip_belief == SlipMode::Apply ? m_corridor_belief.modePosition() :
+                                                 m_corridor_belief.mean();
+    }
     CorridorMonitor     m_corridor;
     CorridorOutput      m_corridor_out;
     double              m_corridor_lost_patience_scale = 3.0;

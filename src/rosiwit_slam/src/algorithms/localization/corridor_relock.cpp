@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <unordered_set>
 #include <unordered_map>
 #include <vector>
 
@@ -87,6 +88,11 @@ public:
     }
 
     bool empty() const { return m_cells.empty(); }
+
+    bool exact(double dx, double dy) const {
+        return m_cells.count(cellKey(int32_t(std::floor(dx/m_cell)),
+                                     int32_t(std::floor(dy/m_cell)))) != 0;
+    }
 
     /// 命中 = 该格或相邻格被占据 (容忍栅格离散化误差)。
     bool hit(double dx, double dy) const {
@@ -190,13 +196,16 @@ CorridorRelockResult CorridorRelockWorker::process(const CorridorRelockJob& job)
     out.generation = job.generation;
     out.corridor_epoch = job.corridor_epoch;
     out.pose_version = job.pose_version;
+    out.target_rev = job.target_rev;
+    out.probe = job.probe;
+    out.origin = job.guess.trans;
     out.weak_dir = job.weak_dir;
     if (!m_matcher || !job.scan || job.scan->empty() || !job.target || job.target->empty()) {
         return out;
     }
 
     Eigen::Vector2d weak(job.weak_dir.x(), job.weak_dir.y());
-    if (weak.norm() < 1e-6) weak = Eigen::Vector2d(1.0, 0.0);
+    if (!weak.allFinite() || weak.norm() < .2) return out;
     weak.normalize();
     const Eigen::Vector3d weak3(weak.x(), weak.y(), 0.0);
 
@@ -246,13 +255,51 @@ CorridorRelockResult CorridorRelockWorker::process(const CorridorRelockJob& job)
     const AxisSearchResult sel = selectAxisCandidates(spec, score);
     if (sel.cands.empty()) return out;
     out.peak_ok = sel.peak_ok;
-    if (!sel.peak_ok) return out;   // 平坦或双峰: 不猜
+    // An ordinary coverage score may be saturated even at the wrong bay.
+    // Count distinct cells supported at this offset but absent in BOTH
+    // longitudinal neighbours. Parallel walls do not vote. Require transverse
+    // spread, and explicitly compare against every separated axial peak.
+    const bool saturated = job.fitness_now + m_cfg.gain > 1.;
+    const bool axis_search = saturated && m_cfg.axis != SlipMode::Off;
+    if (!sel.peak_ok && !axis_search) return out;
+    const double cell = std::max(.05, m_cfg.cell_m);
+    auto support = [&](double offset, double yaw_deg) {
+        const double a=yaw_deg*M_PI/180., c=std::cos(a), s=std::sin(a);
+        std::unordered_set<int64_t> cells;
+        std::unordered_set<int> lanes;
+        for (const auto& p : pts) {
+            const double x=c*p.x()-s*p.y()+offset*weak.x();
+            const double y=s*p.x()+c*p.y()+offset*weak.y();
+            const double d=3*cell;
+            if (!grid.exact(x,y) || grid.hit(x+d*weak.x(),y+d*weak.y()) ||
+                grid.hit(x-d*weak.x(),y-d*weak.y())) continue;
+            cells.insert(cellKey(int(std::floor(x/cell)),int(std::floor(y/cell))));
+            lanes.insert(int(std::floor((x*weak.y()-y*weak.x())/cell)));
+        }
+        return lanes.size() < 4 ? 0. : double(cells.size());
+    };
+    AxisSearchResult axial;
+    if (axis_search) {
+        spec.min_score = 1;
+        spec.keep = 10000;
+        axial = selectAxisCandidates(spec, support);
+        if (axial.cands.empty() || axial.best_score < 6) return out;
+        const double peak = axial.cands.front().offset;
+        for (const auto& other : axial.cands) {
+            if (std::abs(other.offset-peak) > 2*cell &&
+                axial.best_score < spec.min_margin*other.score) return out;
+        }
+        axial.cands.resize(1);
+        out.peak_ok = true;
+        out.axis_candidate = true;
+    }
 
     // ---- 4) 前 K 个候选做完整 GICP 精配 ----
     m_matcher->setTarget(job.target);
     MatchResult best;
     bool have_best = false;
-    for (const auto& c : sel.cands) {
+    const auto& candidates = axis_search ? axial.cands : sel.cands;
+    for (const auto& c : candidates) {
         const double a = c.yaw_deg * M_PI / 180.0;
         const Eigen::Matrix3d Rz = Eigen::AngleAxisd(a, Eigen::Vector3d::UnitZ()).toRotationMatrix();
         PoseStamped guess_c = job.guess;
@@ -260,7 +307,7 @@ CorridorRelockResult CorridorRelockWorker::process(const CorridorRelockJob& job)
         guess_c.trans = t_g + c.offset * weak3;
         MatchResult r;
         if (!m_matcher->match(job.scan, guess_c, r)) continue;
-        if (!r.converged) continue;
+        if (!r.converged || !std::isfinite(r.fitness)) continue;
         if (!have_best || r.fitness > best.fitness) {
             best = r;
             have_best = true;
@@ -274,6 +321,24 @@ CorridorRelockResult CorridorRelockWorker::process(const CorridorRelockJob& job)
     out.t_corr = best.pose.trans - out.R_corr * job.guess.trans;
     const CorridorRelockGeometry geom =
         decomposeCorridorRelock(job.guess, best.pose, weak3);
+    if (!corridorRelockGeometryOk(geom, m_cfg)) { out.ok = false; return out; }
+    if (axis_search) {
+        PoseStamped applied = job.guess;
+        applied.trans += geom.along*weak3;
+        applied.rot = Eigen::AngleAxisd(geom.yaw_deg*M_PI/180.,V3D::UnitZ()) * applied.rot;
+        out.fitness_now = m_matcher->evaluatePoseCoverage(job.scan,job.guess);
+        out.fitness_refined = m_matcher->evaluatePoseCoverage(job.scan,applied);
+        if (!(out.fitness_now + m_cfg.gain > 1.) || !(out.fitness_refined >= 0.)) {
+            out.ok = false;
+            return out;
+        }
+        const double top = support(geom.along, geom.yaw_deg);
+        const double base = support(0,0);
+        out.axis_gain = top-base;
+        if (top < 6 || top < 1.5*base || out.axis_gain < 4 ||
+            std::abs(geom.along-axial.cands.front().offset) > .45 ||
+            score(geom.along,geom.yaw_deg) + .005 < score(0,0)) out.ok = false;
+    }
     out.offset_along = geom.along;
     out.offset_lateral = geom.lateral;
     out.offset_vertical = geom.vertical;

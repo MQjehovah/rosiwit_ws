@@ -295,6 +295,7 @@ void Ros1SlamInterface::initPub() {
     overlay_map_puber_ = nh_.advertise<sensor_msgs::PointCloud2>("slam/debug/overlay_map", 1, true);
     session_map_puber_ = nh_.advertise<sensor_msgs::PointCloud2>("slam/debug/session_map", 1, true);
     // 2026-12-06: 取代 /slam/debug/loc_stats。带格式的人可读 JSON (定位/建图/跟踪线程/生效的配置), 1Hz 有订阅才发。
+    motion_quality_pub_ = nh_.advertise<std_msgs::String>("/slam/motion_quality", 1);
     debug_state_puber_ = nh_.advertise<std_msgs::String>("/slam/debug/state", 10);
     amcl_particles_puber_ = nh_.advertise<geometry_msgs::PoseArray>("slam/debug/amcl_particles", 5);
     amcl_pose_puber_ = nh_.advertise<geometry_msgs::PoseWithCovarianceStamped>("slam/debug/amcl_pose", 10);

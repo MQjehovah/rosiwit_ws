@@ -129,6 +129,7 @@ public:
 
     uint64_t workingMapRevision() const override;
     bool getSessionMapCloud(PointVec& out) override;
+    std::string motionQualityJson() const;
     std::string debugStatsJson() override;
     SlamState state() const override;
 

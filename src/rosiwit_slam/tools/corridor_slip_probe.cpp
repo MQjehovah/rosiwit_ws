@@ -124,8 +124,10 @@ int main() {
     pivot();
     travel(0.);
     travel(0.02);
-    const rosiwit_slam::CorridorRelockConfig cfg;
+    rosiwit_slam::CorridorRelockConfig cfg;
+    cfg.stall = rosiwit_slam::SlipMode::Observe;
     for (double dt : {3., 30., 300.})
         std::cout << "frozen elapsed_s=" << dt << " submit_due="
-                  << rosiwit_slam::corridorRelockSubmitDue(1. + dt, 2., 1., 2., cfg) << '\n';
+                  << rosiwit_slam::corridorRelockSubmitDue(1. + dt, 2., 1., 2., cfg)
+                  << " stall_probe_due=" << rosiwit_slam::stallProbeDue(1.+dt,1.,1.,cfg) << '\n';
 }

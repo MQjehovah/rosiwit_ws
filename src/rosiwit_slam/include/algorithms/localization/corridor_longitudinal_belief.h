@@ -187,11 +187,11 @@ public:
     double axisY() const { return m_axis_y; }
 
     /// 运动预测: 平移 predicted_ds, 并按过程噪声扩散分布.
-    void predict(double predicted_ds) {
+    void predict(double predicted_ds, double extra_sigma = 0) {
         if (!m_active || !std::isfinite(predicted_ds)) return;
         ensureGrid();
         m_center += predicted_ds;
-        const double sig = std::max(0.0, m_cfg.motion_sigma_m) +
+        const double sig = std::max(0.0, m_cfg.motion_sigma_m) + extra_sigma +
                            std::max(0.0, m_cfg.motion_sigma_ratio) * std::fabs(predicted_ds);
         if (!(sig > 1e-6)) return;
         const int hw = std::min(m_half, static_cast<int>(std::ceil(3.0 * sig / m_cfg.step_m)));
@@ -222,6 +222,41 @@ public:
             for (double& v : next) v /= sum;
             m_w.swap(next);
         }
+    }
+
+    // A mixture of signed displacements. Translate in continuous grid
+    // coordinates, splat into adjacent bins, then diffuse only once.
+    void predictSlip(double ds, double ground_ds, bool ground_valid, double risk) {
+        if (!m_active) return;
+        const double max_step = m_cfg.max_predict_step_m > 0 ? m_cfg.max_predict_step_m : 1.;
+        const bool jump = !std::isfinite(ds) || std::abs(ds) > max_step;
+        if (jump) ds = 0;
+        ground_valid = ground_valid && std::isfinite(ground_ds) && std::abs(ground_ds) <= max_step;
+        const double g = ground_valid ? .60 : 0;
+        const double shift = (1-g)*.65*ds + (ground_valid ? g*ground_ds : 0);
+        std::vector<double> next(m_w.size(), 0.);
+        auto branch = [&](double d, double mass) {
+            for (int i=0; i<m_n; ++i) {
+                const double j = i + (d-shift)/m_cfg.step_m;
+                if (j < 0 || j > m_n-1) continue;
+                const int k = static_cast<int>(j);
+                next[k] += mass*m_w[i]*(1-(j-k));
+                if (k+1<m_n) next[k+1] += mass*m_w[i]*(j-k);
+            }
+        };
+        branch(ds, .50*(1-g));
+        branch(.5*ds, .30*(1-g));
+        branch(0, .20*(1-g));
+        if (ground_valid) branch(ground_ds, g);
+        m_w.swap(next);
+        normalize();
+        predict(shift, jump ? .5 : .02 + .08*std::min(1.,std::max(0.,risk)));
+    }
+
+    double modePosition() const {
+        if (!m_active || m_w.empty()) return mean();
+        const int k = static_cast<int>(std::max_element(m_w.begin(),m_w.end())-m_w.begin());
+        return m_center + (k-m_half)*m_cfg.step_m;
     }
 
     /// 鲁棒观测更新: Student-t 似然 + 均匀底噪声.
