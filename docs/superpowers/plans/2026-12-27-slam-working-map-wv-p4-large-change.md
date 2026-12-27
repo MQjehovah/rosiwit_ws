@@ -304,3 +304,12 @@ bridge::Decision m_bridge_shadow;                                           // �
 | 21 | 端到端的正向场景改为“不规则门洞的房间 + 1.5 m 高的货物”：只有平行墙的场景验证不通过是设计意图（沿墙不可辨） | 评审 A C1 的连带：加严候选位姿后，原场景（两面长平行墙 + 两根细柱）沿墙平移仍保留 70% 以上的稳定点 |
 
 测试与计划的对应：`NewWriteGateStaysClosedByDefaultAndCannotBypass` 拆成 `NewWriteGateNeedsBothSwitches`（授权本身）与两条端到端（`NewWriteGateWritesDuringBridgingOnlyWhenIndependentlyVerified`、`NewWriteGateStaysShutWithoutIndependentSupport`）；`BridgeSwitchFollowsDecisions` 直接驱动 `runBridge`，端到端另由 `BridgeEndToEndSwitchOnKeepsTrackingThroughOcclusion` / `BridgeEndToEndSwitchOffBehavesAsBefore` 覆盖；“回滚窗口内不放行”沿用既有 `ReanchorWindowHoldsLongTermWrites`，没有桥接期间的单独用例（记 Ruling 不补）。
+
+**复审（2026-12-27，对评审修复那一提交）。** 追加裁定：
+
+| # | 裁定 | 为什么 |
+| --- | --- | --- |
+| 22 | 重复周期的候选向量从数据里取：抽样的匹配稳定点两两作差，按（长度 0.2 m、方位 10°）分桶数支持，支持多的桶取平均向量做候选，再用匹配率验证；每 2 帧找一次（≤ 授权要求的连续验证帧数）；去重半径 0.35 m | 复审 C-1：世界系 8 个方向的固定网格在货架行斜置（偏 22.5°）时整个漏掉；周期缓存 5 帧长于授权的 3 帧 |
+| 23 | 探测重锚落地但底图分数仍不够 `credible_fitness`：保留桥接（原行为），用 `noteGlobalSupport()` 只刷新预算、清全局不确定度、跳过一帧运动对照；退出桥接才 `onReanchored()`；三处回锚后当帧刷新 `m_bridge_last` | 复审 I-1：上一轮把两个分支都 `onReanchored()`，下一帧 runBridge 会按“可信跟踪却在桥接态”退出子图，保留分支形同虚设；Minor 7：写图门会读到上一帧的候选授权 |
+| 24 | 验证开销上界：候选子样本上限 1200 点（`max_offset_points_cap`）；子样本与主样本相同时省掉当前位姿那一趟；旁算固定小样本（600 / 300 点、不找周期）、冻结点集超过 5000 点不做 | 复审 I-3：覆盖 0.05 时子样本 3000、每帧 36 趟无上界，旁算也在跟踪线程上付 |
+| 25 | 恢复一条正向写入的端到端（把冻结点集标成有来源证明 → 只经新写门放行、任务投递并处理）；补斜置货架、相对次峰差反例、`noteGlobalSupport`、旁算节流、假锁接线、10 m 边界的用例；状态机参数整组回落时报错；`write_fitness_bridging > min_coverage` 时提示；原判丢路径先一步 LOST 时同时退出子图；`m_bridge_last` / `m_bridge_stable` 的跨线程读写加锁；JSON 加 `stable_coverage_ref` | 复审 I-2 与各 Minor |

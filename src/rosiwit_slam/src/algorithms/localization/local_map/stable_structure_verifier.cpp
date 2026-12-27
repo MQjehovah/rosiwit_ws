@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <unordered_map>
 
 #include <pcl/kdtree/kdtree_flann.h>
 
@@ -96,54 +97,86 @@ Eigen::Matrix4d offsetPose(const Eigen::Matrix4d& T, const Pose2D& o) {
     return Ta;
 }
 
-// 从本帧匹配上的稳定点里找重复周期：把它们抽样后按候选位移平移，仍有 >= alias_min_frac 落在稳定点上的
-// 位移就是别名（整排货架错位一个柱距、重复的柱列）。固定的候选位移探不到柱距不是 1 m 的周期（P4 评审 C1）。
-// 返回别名平移（按自相似比例从大到小，相邻 0.2 m 内只留一个，最多 max_alias_offsets 个）。
+// 从本帧匹配上的稳定点里找重复周期（整排货架错位一个柱距、重复的柱列）。周期向量从数据里取，不用世界系的固定方向：
+// 把抽样的稳定点两两作差，只留长度在 [2 × 内点距离, 4 m] 的，按（长度 0.2 m、方位 10°）分桶数支持，支持多的桶取
+// 桶内平均向量做候选，再用匹配率验证：平移后仍有 >= alias_min_frac 的抽样稳定点落在稳定点上的才算别名。
+// 货架行在地图里可以是任何朝向，固定方向的网格在斜置时会整个漏掉（P4 复审 C-1）。
 std::vector<Eigen::Vector2d> findAliases(const pcl::KdTreeFLANN<PointType>& kd, const CloudType& stable,
                                          const std::vector<size_t>& matched, const Params& p) {
     std::vector<Eigen::Vector2d> out;
     if (matched.empty() || p.max_alias_offsets == 0) return out;
-    const int nm = static_cast<int>(matched.size());
-    const int mstep = std::max(1, nm / std::max(1, p.max_alias_points));
-    const double thr2 = p.inlier_dist * p.inlier_dist;
-    struct Cand {
-        Eigen::Vector2d d;
-        double frac;
+    const std::vector<int> sel = selectIndices(static_cast<int>(matched.size()), p.max_alias_points);   // 均匀抽样, 与主路径同口径
+    const int ns = static_cast<int>(sel.size());
+    const double r_min = 2.0 * p.inlier_dist, r_max = 4.0;
+    // 分桶: 长度 0.2 m 一格, 方位 10° 一格; 向量规范化到上半平面 (y > 0, 或 y == 0 且 x > 0), 正反两个方向后面都验证
+    struct Bucket {
+        int n = 0;
+        double sx = 0.0, sy = 0.0;
     };
-    std::vector<Cand> cands;
-    std::vector<int> idx(1);
-    std::vector<float> sq(1);
-    // 候选位移：0.4～4.0 m（货架柱距常见 1.1～3.6 m），步长不超过 0.3 m —— 配合 0.3 m 的内点距离, 任何周期都离某个
-    // 候选位移不超过 0.15 m。8 个方向 (每 45°)。
-    // 候选周期从 2 倍内点距离起 (内点容差 0.3 m 以内的位移对任何结构都“看得出来”, 不算多解), 到 4.0 m, 步长 <= 0.3 m。
-    for (double r : {0.6, 0.8, 1.0, 1.2, 1.4, 1.6, 1.8, 2.0, 2.2, 2.4, 2.6, 2.8, 3.0, 3.3, 3.6, 4.0}) {
-        if (r < 2.0 * p.inlier_dist) continue;
-        for (int k = 0; k < 8; ++k) {
-            const double a = k * kPi / 4.0;
-            const double dx = r * std::cos(a), dy = r * std::sin(a);
-            int used = 0, hit = 0;
-            for (int i = 0; i < nm; i += mstep) {
-                const PointType& s = stable.points[matched[static_cast<size_t>(i)]];
-                PointType q = s;
-                q.x += static_cast<float>(dx);
-                q.y += static_cast<float>(dy);
-                ++used;
-                if (kd.nearestKSearch(q, 1, idx, sq) > 0 && sq[0] <= thr2) ++hit;
+    std::unordered_map<uint64_t, Bucket> buckets;
+    buckets.reserve(512);
+    const int nbear = 18;
+    for (int i = 0; i < ns; ++i) {
+        const PointType& a = stable.points[matched[static_cast<size_t>(sel[static_cast<size_t>(i)])]];
+        for (int j = i + 1; j < ns; ++j) {
+            const PointType& b = stable.points[matched[static_cast<size_t>(sel[static_cast<size_t>(j)])]];
+            double dx = static_cast<double>(b.x) - a.x, dy = static_cast<double>(b.y) - a.y;
+            const double r = std::hypot(dx, dy);
+            if (r < r_min || r > r_max) continue;
+            if (dy < 0.0 || (dy == 0.0 && dx < 0.0)) {
+                dx = -dx;
+                dy = -dy;
             }
-            if (used > 0) {
-                const double frac = static_cast<double>(hit) / used;
-                if (frac >= p.alias_min_frac) cands.push_back({Eigen::Vector2d(dx, dy), frac});
-            }
+            const int rl = static_cast<int>((r - r_min) / 0.2);
+            double ang = std::atan2(dy, dx);              // [0, π]
+            int rb = static_cast<int>(ang / (kPi / nbear));
+            if (rb >= nbear) rb = nbear - 1;
+            Bucket& bk = buckets[(static_cast<uint64_t>(rl) << 32) | static_cast<uint32_t>(rb)];
+            ++bk.n;
+            bk.sx += dx;
+            bk.sy += dy;
         }
     }
-    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.frac > b.frac; });
+    struct Cand {
+        Eigen::Vector2d d;
+        int n;
+    };
+    std::vector<Cand> cands;
+    for (const auto& kv : buckets) {
+        if (kv.second.n < 3) continue;                    // 少于 3 对不成周期
+        cands.push_back({Eigen::Vector2d(kv.second.sx / kv.second.n, kv.second.sy / kv.second.n), kv.second.n});
+    }
+    std::sort(cands.begin(), cands.end(), [](const Cand& x, const Cand& y) { return x.n > y.n; });
+    if (static_cast<int>(cands.size()) > p.max_alias_probes) cands.resize(static_cast<size_t>(p.max_alias_probes));
+    const double thr2 = p.inlier_dist * p.inlier_dist;
+    std::vector<int> idx(1);
+    std::vector<float> sq(1);
+    const auto frac_at = [&](const Eigen::Vector2d& d) {
+        int used = 0, hit = 0;
+        for (int i = 0; i < ns; ++i) {
+            PointType q = stable.points[matched[static_cast<size_t>(sel[static_cast<size_t>(i)])]];
+            q.x += static_cast<float>(d.x());
+            q.y += static_cast<float>(d.y());
+            ++used;
+            if (kd.nearestKSearch(q, 1, idx, sq) > 0 && sq[0] <= thr2) ++hit;
+        }
+        return used > 0 ? static_cast<double>(hit) / used : 0.0;
+    };
     for (const Cand& c : cands) {
-        bool near = false;
-        for (const Eigen::Vector2d& kept : out)
-            if ((kept - c.d).norm() < 0.2) { near = true; break; }
-        if (!near) out.push_back(c.d);
+        for (const double sign : {1.0, -1.0}) {
+            const Eigen::Vector2d d = sign * c.d;
+            if (frac_at(d) < p.alias_min_frac) continue;
+            bool near = false;
+            for (const Eigen::Vector2d& kept : out)
+                if ((kept - d).norm() < 0.35) {           // 去重半径 >= 桶的尺度, 相邻的候选只留一个
+                    near = true;
+                    break;
+                }
+            if (!near) out.push_back(d);
+        }
         if (static_cast<int>(out.size()) >= p.max_alias_offsets) break;
     }
+    if (static_cast<int>(out.size()) > p.max_alias_offsets) out.resize(static_cast<size_t>(p.max_alias_offsets));
     return out;
 }
 
@@ -281,18 +314,23 @@ Result verifyStableStructure(const FrozenStable& stable, const CloudType& scan_b
     r.alias_count = static_cast<int>(stable.alias_xy.size());
     // 候选位姿的子样本按覆盖率自适应: 覆盖越低 (新货物越多), 要抽越多点才能有足够的有效点, 否则次峰差只剩噪声。
     // 目标是子样本里有效点约 180 个 (覆盖 0.45 时 400 点就有); 上限 max_points。
-    const int n_off = std::min(p.max_points,
+    const int n_off = std::min(p.max_offset_points_cap,
                                std::max(p.max_offset_points,
                                         static_cast<int>(std::ceil(180.0 / std::max(0.05, r.coverage)))));
     const std::vector<int> sel_off = selectIndices(static_cast<int>(scan_body.size()), n_off);
-    const double cov_here = coverageAt(kd, scan_body, T, p.inlier_dist, sel_off, nullptr, nullptr);
-    if (std::getenv("STABLE_VERIFY_DEBUG"))
+    static const bool debug = std::getenv("STABLE_VERIFY_DEBUG") != nullptr;   // 诊断: 设了就把每个候选位姿的覆盖打出来
+    // 子样本与主样本相同 (n <= max_offset_points) 时直接用主样本的覆盖, 省一趟遍历。
+    const double cov_here = sel_off.size() == sel.size()
+                                ? r.coverage
+                                : coverageAt(kd, scan_body, T, p.inlier_dist, sel_off, nullptr, nullptr);
+    r.coverage_ref = cov_here;
+    if (debug)
         std::printf("[stable_verify] here cov=%.3f coverage=%.3f eff=%d alias=%d\n", cov_here, r.coverage, r.effective,
                     static_cast<int>(stable.alias_xy.size()));
     double best_alt = 0.0;
     const auto consider = [&](const Pose2D& o) {
         const double c = coverageAt(kd, scan_body, offsetPose(T, o), p.inlier_dist, sel_off, nullptr, nullptr);
-        if (std::getenv("STABLE_VERIFY_DEBUG"))
+        if (debug)
             std::printf("[stable_verify] alt dx=%.2f dy=%.2f dyaw=%.1f cov=%.3f\n", o.dx, o.dy, o.dyaw * 180.0 / kPi, c);
         best_alt = std::max(best_alt, c);
         ++r.alt_count;

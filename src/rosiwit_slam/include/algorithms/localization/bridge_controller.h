@@ -119,6 +119,9 @@ public:
     const Decision& finishFrame(bool stable_checked, bool stable_verified, bool stable_proven = false);
     /// 独立的全局支持确认（回锚）：回到可信跟踪，预算清零。
     void onReanchored();
+    /// 独立的全局支持确认但不换阶段（探测重锚落地、底图支撑仍低、桥接保留）：只刷新预算、清全局不确定度，
+    /// 阶段不动，授权所需的连续验证帧数也不动。
+    void noteGlobalSupport();
     const Decision& last() const { return d_; }
     Stage stage() const { return stage_; }
     /// 进入当前阶段的原因（诊断）。

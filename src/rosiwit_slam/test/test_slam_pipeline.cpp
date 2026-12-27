@@ -741,17 +741,26 @@ struct LocalizationTestAccess {
         EXPECT_EQ(loc->m_bridge.stage(), bridge::Stage::Trusted);
         for (int i = 0; i < 6; ++i) loc->runBridge(p4Res(0.65), false, scan, pose, t += 0.1, false);
         EXPECT_EQ(loc->m_bridge.stage(), bridge::Stage::Prepare) << "旁算: 0.5 s 的弱帧后进入准备";
+        EXPECT_TRUE(loc->m_frozen_stable.empty()) << "直接驱动 runBridge 时流水线还没有目标: 冻结为空, 不做验证";
         loc->m_cached_target_joint = true;                       // 开关打开时这时已切到联合目标: 它的分数是自证的
+        // 给一个非空的冻结点集 (正常来自手里的目标), 看旁算的节流: 10 帧里只做 5 帧一次的验证, 不是每帧
+        {
+            const CloudType::Ptr room = p4Room();
+            const std::vector<float> w(room->size(), 1.0f);
+            loc->m_frozen_stable = stable_verify::freezeStablePoints(room, &w, nullptr, 0.5f,
+                                                                     Eigen::Vector3d(0.0, 0.0, 0.0), 30.0);
+        }
+        const int runs0 = loc->m_bridge_verify_runs;
         for (int i = 0; i < 10; ++i) loc->runBridge(p4Res(0.95), true, scan, pose, t += 0.1, false);
         EXPECT_EQ(loc->m_bridge.stage(), bridge::Stage::LocalBridging) << "旁算也走完候选验证";
+        EXPECT_GE(loc->m_bridge_verify_runs - runs0, 1) << "阶段变化的那一帧或每 5 帧做一次";
+        EXPECT_LE(loc->m_bridge_verify_runs - runs0, 3) << "不是每帧都做";
         EXPECT_FALSE(loc->m_bridge_enabled);
         EXPECT_FALSE(loc->m_on_submap) << "开关关着: 不切联合目标";
         EXPECT_EQ(loc->m_status.load(), status0) << "不改状态";
         EXPECT_EQ(loc->m_session_map.keyframes(), kf0) << "不碰子图";
         EXPECT_EQ(loc->m_maintainer->version().weight, w0.weight) << "不写账本";
         EXPECT_DOUBLE_EQ(loc->m_fitness_base.load(), 0.90) << "不作废探测值 (旁算用时间下限)";
-        // 旁算的冻结点集取手里的匹配目标 (不另建目标): 直接驱动 runBridge 时流水线还没有目标, 冻结为空, 不做验证
-        EXPECT_TRUE(loc->m_frozen_stable.empty());
         EXPECT_NE(loc->debugStatsJson().find("\"bridge\""), std::string::npos);
         EXPECT_NE(loc->debugStatsJson().find("\"stage\": \"local_bridging\""), std::string::npos);
         EXPECT_NE(loc->debugStatsJson().find("\"enabled\": false"), std::string::npos);
@@ -824,7 +833,7 @@ struct LocalizationTestAccess {
         EXPECT_EQ(loc->m_bridge.stage(), bridge::Stage::LocalBridging);
         EXPECT_TRUE(loc->m_bridge_last.allow_local_tracking);
         EXPECT_TRUE(loc->m_bridge_last.degraded);
-        EXPECT_FALSE(loc->m_bridge_last.candidate_write) << "冻结点集只有 3 个点, 独立验证不通过: 不授权";
+        EXPECT_FALSE(loc->m_bridge_last.candidate_write) << "冻结点集为空 (直接驱动 runBridge 时没有目标): 不授权";
         MatchResult r = p4Res(0.95);
         loc->m_status = ILocalization::LOST;                          // 失锁
         loc->runBridge(r, true, scan, pose, t += 0.1, false);
@@ -991,6 +1000,14 @@ struct LocalizationTestAccess {
         loc->m_status = ILocalization::LOST;
         EXPECT_TRUE(loc->bridgeForbidden(false).lost);
         loc->m_status = ILocalization::LOCALIZED;
+        PoseStamped p1;
+        p1.trans = Eigen::Vector3d(1.0, 0.0, 0.0);
+        PoseStamped p2 = p1;
+        p2.trans = Eigen::Vector3d(2.0, 0.0, 0.0);
+        loc->m_hyp.seed({p1, p2}, {1.0, 0.9});
+        EXPECT_TRUE(loc->m_hyp.ambiguous());
+        EXPECT_TRUE(loc->bridgeForbidden(false).false_lock) << "假锁 (两个假设并存)";
+        loc->m_hyp.reset(p1);
         EXPECT_FALSE(loc->bridgeForbidden(false).any());
     }
     // 底图探测的年龄按稳态钟的纳秒算 (裁定 12): 停更 10 s 不计也不清; 刚发布的低分照常累计。
@@ -1086,7 +1103,7 @@ struct LocalizationTestAccess {
     //     新写门不放行 (任务书 5.2: 缺乏来源证明时禁止据此开新写门)、不写; 授权本身的接线见 verifyNewWriteGateProvenanceWiring。
     //   开关开 + 新写门开 + 独立验证不通过 (底图没有法向, 扇区数为 0): 不放行、不写; 没有独立支撑 → 3 s 后隔离 (判丢)。
     static void verifyBridgeEndToEnd(bool enabled, bool expect_bridging, bool new_write_gate = false,
-                                     bool with_normals = true) {
+                                     bool with_normals = true, bool inject_provenance = false) {
         const std::string root = wmMkRoot();
         ASSERT_FALSE(root.empty());
         const std::string pcd = root + "/room.pcd";
@@ -1132,6 +1149,7 @@ struct LocalizationTestAccess {
         ASSERT_EQ(loc.m_status.load(), ILocalization::LOCALIZED);
         const auto w_before = loc.m_maintainer->version();
         const size_t kf0 = loc.m_session_map.keyframes();             // 静止时子图只有一个关键帧
+        const size_t done_before = loc.m_map_update->stats().done;    // 写图线程完成的任务数 (全部类型)
         bool ever_lost = false;
         bool reached_bridging = false;
         bool verified_write = false;                              // 有没有哪一帧是只经新写门放行的
@@ -1139,6 +1157,8 @@ struct LocalizationTestAccess {
         const int n_occ = expect_bridging ? 60 : 120;              // 开: 6 s; 关: 12 s (走廊态判丢耐心会延长)
         for (; i < 25 + n_occ; ++i) {
             feed(occ_scan, i);
+            // 合成图上没有学习锚: 正向写入的用例把冻结点集标成“有来源证明”, 看授权之后的放行与投递
+            if (inject_provenance && !loc.m_frozen_stable.empty()) loc.m_frozen_stable.from_learning_anchors = true;
             ever_lost = ever_lost || loc.m_status.load() == ILocalization::LOST;
             reached_bridging = reached_bridging || loc.m_bridge.stage() == bridge::Stage::LocalBridging;
             verified_write = verified_write || loc.m_bridge_last_write;
@@ -1154,13 +1174,24 @@ struct LocalizationTestAccess {
             done_last = st.done;
         }
         const auto w_after = loc.m_maintainer->version();
+        const size_t done_after = loc.m_map_update->stats().done;
         if (!expect_bridging) {
             EXPECT_FALSE(reached_bridging) << "开关关着 (旁算): 不会进入局部桥接 —— 新货物进不了子图";
             EXPECT_TRUE(ever_lost) << "开关关着: 与以前一样, 判丢耐心耗尽后 LOST";
             EXPECT_FALSE(verified_write);
         } else {
             EXPECT_TRUE(reached_bridging) << "进入局部桥接";
-            if (new_write_gate && with_normals) {
+            if (inject_provenance) {
+                // 两个开关都开、独立验证连续通过、点集有来源证明: 桥接期间经新写门放行 (原写门在桥接态本来就关着),
+                // 写图任务投递并被写图线程处理。
+                EXPECT_FALSE(ever_lost) << "有独立支撑: 不判丢";
+                EXPECT_TRUE(loc.m_on_submap);
+                EXPECT_EQ(loc.m_status.load(), ILocalization::LOCALIZED);
+                EXPECT_TRUE(verified_write) << "有哪一帧是只经新写门放行的";
+                EXPECT_GE(done_after - done_before, 5u) << "桥接期间每帧都投递了写图任务";
+                EXPECT_EQ(loc.m_session_map.keyframes(), kf0 + 1);
+                EXPECT_EQ(max_streak_in_prepare, 0);
+            } else if (new_write_gate && with_normals) {
                 // 两个开关都开、独立验证通过, 但冻结点集没有来源证明 (合成图上没有学习锚): 桥接持续, 新写门不放行。
                 EXPECT_FALSE(ever_lost) << "有独立支撑: 不判丢";
                 EXPECT_TRUE(loc.m_on_submap);
@@ -2342,6 +2373,9 @@ TEST(LocalizationPipeline, BridgeProbeAgeAndFloorAreHonoured) {
 }
 TEST(LocalizationPipeline, NewWriteGateStaysShutWithoutIndependentSupport) {
     LocalizationTestAccess::verifyBridgeEndToEnd(true, true, true, false);
+}
+TEST(LocalizationPipeline, NewWriteGateWritesDuringBridgingWithProvenAnchors) {
+    LocalizationTestAccess::verifyBridgeEndToEnd(true, true, true, true, true);
 }
 TEST(LocalizationPipeline, BeamsFollowTheSameDeskewAsTheScan) {
     LocalizationTestAccess::verifyBeamPreparation();

@@ -593,6 +593,45 @@ TEST(BridgeController, TwoStepInterfaceAppliesVerificationSameFrame) {
     EXPECT_EQ(c.stage(), Stage::Isolated) << "仍隔离";
 }
 
+
+// P4 复审 I-1: 探测重锚落地但底图支撑仍低 (桥接保留) —— 只刷新预算、清全局不确定度, 阶段不动; 之后的帧照常累计。
+TEST(BridgeController, NoteGlobalSupportRefreshesBudgetWithoutChangingStage) {
+    BridgeController c;
+    double t = 0.0;
+    driveToBridging(c, t);
+    for (int i = 0; i < 10; ++i) {              // 2 m 未验证里程 (预算内), 底图探测 1 s 不好
+        Facts f = good(t += 0.1, 0.97);
+        f.step_m = 0.2;
+        f.fitness_base = 0.50;
+        f.fitness_base_age_s = 0.0;
+        c.onFrame(f);
+    }
+    ASSERT_EQ(c.stage(), Stage::LocalBridging);
+    EXPECT_GT(c.last().unverified_m, 0.0);
+    EXPECT_GT(c.last().global_bad_s, 0.0);
+    c.noteGlobalSupport();
+    EXPECT_EQ(c.stage(), Stage::LocalBridging) << "桥接保留: 阶段不动";
+    EXPECT_DOUBLE_EQ(c.last().unverified_m, 0.0);
+    EXPECT_DOUBLE_EQ(c.last().unverified_s, 0.0);
+    EXPECT_DOUBLE_EQ(c.last().global_bad_s, 0.0);
+    EXPECT_DOUBLE_EQ(c.last().err_est_m, c.params().budget_start_err_m);
+    Facts f = good(t += 0.1, 0.97);           // 不是永久免疫
+    f.step_m = 0.2;
+    f.fitness_base = 0.50;
+    f.fitness_base_age_s = 0.0;
+    c.onFrame(f);
+    EXPECT_GT(c.last().unverified_m, 0.0);
+    EXPECT_GT(c.last().global_bad_s, 0.0);
+    // 不在局部桥接时什么都不改
+    BridgeController d;
+    double t2 = 0.0;
+    for (int i = 0; i < 10; ++i) d.onFrame(good(t2 += 0.1, 0.90));
+    d.onFrame(good(t2 += 0.1, 0.45));
+    ASSERT_EQ(d.stage(), Stage::Prepare);
+    d.noteGlobalSupport();
+    EXPECT_EQ(d.stage(), Stage::Prepare);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

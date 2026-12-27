@@ -324,6 +324,58 @@ TEST(StableStructureVerifier, FreezePrefersLearningAnchors) {
     EXPECT_TRUE(freezeStablePoints(target, nullptr, nullptr, 0.5f, Eigen::Vector3d::Zero(), 30.0).empty());
 }
 
+
+// P4 复审 C-1: 货架行在地图里斜着放 (偏离坐标轴 22.5°)、柱子细 (r = 0.04)、柱距 2.7 m —— 周期向量必须从数据里取,
+// 世界系 8 个方向的固定网格在这个朝向上整个漏掉 (方向差 22.5° 时 2.7 m 的位移横向偏 1 m)。
+TEST(StableStructureVerifier, RackRowRotatedOffAxisIsNotConstrained) {
+    const double a = 22.5 * kPi / 180.0, pitch = 2.7;
+    for (const double yaw_deg : {10.0, 22.5, 41.0}) {
+        const double a = yaw_deg * kPi / 180.0;
+        CloudType::Ptr rack(new CloudType());
+        CloudType::Ptr scan(new CloudType());
+        for (int k = 0; k < 12; ++k) {
+            const double px = 2.0 + pitch * k * std::cos(a), py = pitch * k * std::sin(a);
+            addPillar(*rack, px, py, 0.04);
+            addPillar(*scan, px - pitch * std::cos(a), py - pitch * std::sin(a));   // 位姿沿货架行错开一个柱距
+        }
+        rack->width = static_cast<uint32_t>(rack->size());
+        rack->height = 1;
+        const Result r = verifyStableStructure(freeze(rack), *scan, Eigen::Matrix4d::Identity());
+        ASSERT_TRUE(r.valid) << yaw_deg;
+        EXPECT_GT(r.coverage, 0.85) << "yaw=" << yaw_deg << ": 错位后仍能对上柱子";
+        EXPECT_GE(r.alias_count, 1) << "yaw=" << yaw_deg << ": 斜置的周期被找到";
+        EXPECT_LT(r.margin, 0.10) << "yaw=" << yaw_deg;
+        EXPECT_FALSE(r.constrained) << "yaw=" << yaw_deg;
+    }
+}
+
+// P4 复审 Minor 9: 相对次峰差的反例 —— 一面 8 m 长墙加一小段横向墙 (不到两成), 覆盖约 0.3: 沿墙平移仍保留八成以上的
+// 稳定证据, 绝对次峰差落在 [0.03, 0.10) 里, 地板挡不住它, 是相对量 (不足 0.3 × 覆盖) 把它判成不约束的。
+TEST(StableStructureVerifier, LongWallWithSmallCrossFeatureIsNotConstrained) {
+    CloudType::Ptr stable(new CloudType());
+    addWallX(*stable, 5.0, -3.0, 5.0);      // x = 5 的墙沿 y, 8 m (法向 -x)
+    addWallY(*stable, 5.0, 4.0, 5.0);       // y = 5 的墙沿 x, 1 m (法向 -y): 横向特征只占一小块
+    stable->width = static_cast<uint32_t>(stable->size());
+    stable->height = 1;
+    CloudType::Ptr scan(new CloudType());
+    *scan += *stable;
+    for (double x = 0.5; x <= 3.5; x += 0.5)     // 新货物: 离任何稳定点都超过 0.3 m
+        for (double y = -4.0; y <= 4.0; y += 0.5)
+            for (double z = 0.2; z <= 1.8; z += 0.4) scan->push_back(mkPt(x, y, z));
+    scan->width = static_cast<uint32_t>(scan->size());
+    scan->height = 1;
+    const Result r = verifyStableStructure(freeze(stable), *scan, Eigen::Matrix4d::Identity());
+    ASSERT_TRUE(r.valid);
+    EXPECT_GT(r.coverage, 0.2);
+    EXPECT_LT(r.coverage, 0.4);
+    EXPECT_GE(r.sectors, 2);
+    EXPECT_LE(r.normal_resultant, 0.95) << "扇区与法向分布这两关它是过的";
+    EXPECT_GE(r.margin, 0.03) << "绝对量的地板挡不住它";
+    EXPECT_LT(r.margin, 0.10);
+    EXPECT_LT(r.margin, 0.3 * r.coverage_ref) << "相对量不足: 最好的候选位姿只丢了一小部分稳定证据";
+    EXPECT_FALSE(r.constrained);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

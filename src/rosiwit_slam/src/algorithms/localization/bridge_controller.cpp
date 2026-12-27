@@ -71,9 +71,19 @@ void BridgeController::onReanchored() {
     enter(Stage::Trusted, "reanchored");
 }
 
+void BridgeController::noteGlobalSupport() {
+    if (stage_ != Stage::LocalBridging) return;
+    d_.unverified_m = 0.0;
+    d_.unverified_s = 0.0;
+    d_.global_bad_s = 0.0;
+    d_.err_est_m = p_.budget_start_err_m;
+    d_.over_budget = false;
+    pending_step_m_ = pending_dt_ = 0.0;
+}
+
 Stage BridgeController::beginFrame(const Facts& f) {
     // 帧间时长：同一时间戳只算一次（结算补交、重复帧）；小幅倒退不算新帧、也不改基准；倒退超过 1 s 是时钟跳变，
-    // 按新基准重新起算 (不累计时长)。
+    // 按新基准重新起算 (不累计时长)。向前跳变没有对称处理 (dt 全额累计, 一帧就到时限 —— 保守方向, 可接受)。
     double dt = 0.0;
     const bool backwards = has_stamp_ && f.stamp < last_stamp_;
     if (backwards && last_stamp_ - f.stamp > kClockJumpS) {

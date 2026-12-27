@@ -325,7 +325,9 @@ private:
     bool m_new_write_gate_enabled = false;      // localization.bridge.new_write_gate (默认关)
     bridge::BridgeController m_bridge;          // 只在跟踪线程上使用
     bridge::Decision m_bridge_last;
-    stable_verify::Result m_bridge_stable;        // 本帧的独立稳定结构验证结果 (诊断)
+    stable_verify::Result m_bridge_stable;        // 本帧的独立稳定结构验证结果 (诊断; 写在跟踪线程, 诊断线程读, 用 m_bridge_diag_mu)
+    std::mutex m_bridge_diag_mu;                  // 只保护 m_bridge_last / m_bridge_stable 的跨线程读写
+    int m_bridge_verify_runs = 0;                 // 真正做了独立验证的次数 (旁算节流的测试用)
     bool m_bridge_last_write = false;             // 本帧是不是只经新写门 (验证分支) 放行、原写门没放行 (诊断 / 测试)
     bool m_bridge_motion_ok = true;               // 本帧的短窗运动一致 (子图临时层的准入要用)
     bool m_bridge_forced_kf = false;              // 本次进入准备后是否已强制存过临时层进入帧 (最多一帧)

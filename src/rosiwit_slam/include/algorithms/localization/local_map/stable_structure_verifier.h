@@ -37,10 +37,13 @@ struct Params {
                                            //   最好的候选位姿至少丢掉三成稳定证据 (走廊沿墙平移只丢几个百分点)
     double min_margin_floor = 0.03;       //   相对量的绝对下限
     int    max_points = 3000;             // 当前位姿评估的扫描点抽样上限
-    int    max_offset_points = 400;       // 每个候选位姿评估的扫描点数下限（按覆盖率自适应放大, 上限 max_points）
-    int    alias_every = 5;               // 从本帧匹配上的稳定点找重复周期的频率（每几次验证找一次，结果缓存）
+    int    max_offset_points = 400;       // 每个候选位姿评估的扫描点数下限（按覆盖率自适应放大, 上限 max_offset_points_cap）
+    int    max_offset_points_cap = 1200;  //   自适应放大的上限 (开销上界: 设备上没量过, 先按这个数)
+    int    alias_every = 2;               // 从本帧匹配上的稳定点找重复周期的频率（每几次验证找一次，结果缓存）;
+                                         //   必须 <= 新写门授权要求的连续验证帧数, 否则转向后新露出的周期结构来不及进候选
     int    max_alias_points = 300;        // 找周期时抽样的稳定点数
-    int    max_alias_offsets = 12;        // 重复周期（别名位姿）上限
+    int    max_alias_offsets = 12;        // 重复周期（别名位姿，含正反两个方向）上限
+    int    max_alias_probes = 40;         // 按支持数排序后最多验证多少个候选周期向量
     double alias_min_frac = 0.6;          // 抽样的稳定点里 >= 这个比例在平移后仍落在稳定点上：这个平移就是别名
     /// 所有门限必须有限，距离 / 范围 / 残差 / 抽样数为正，比例在 (0, 1]。
     bool valid() const {
@@ -51,8 +54,9 @@ struct Params {
                fin(min_margin) && min_margin > 0.0 && fin(min_margin_rel) && min_margin_rel > 0.0 &&
                min_margin_rel <= 1.0 && fin(min_margin_floor) && min_margin_floor > 0.0 &&
                fin(max_normal_resultant) && max_normal_resultant > 0.0 && max_normal_resultant <= 1.0 &&
-               max_points > 0 && max_offset_points > 0 && alias_every > 0 && max_alias_points > 0 &&
-               max_alias_offsets >= 0 && fin(alias_min_frac) && alias_min_frac > 0.0 && alias_min_frac <= 1.0;
+               max_points > 0 && max_offset_points > 0 && max_offset_points_cap >= max_offset_points &&
+               alias_every > 0 && max_alias_points > 0 && max_alias_offsets >= 0 && max_alias_probes > 0 &&
+               fin(alias_min_frac) && alias_min_frac > 0.0 && alias_min_frac <= 1.0;
     }
 };
 
@@ -84,6 +88,7 @@ struct Result {
     double span_xy = 0.0;            // 有效稳定点的平面包围盒对角线（m）
     double mean_residual = -1.0;     // 有效点的平均最近邻距离（m）
     double margin = -1.0;            // 当前位姿覆盖 − 候选位姿里最好的覆盖（同一个子样本上算）
+    double coverage_ref = 0.0;       //   次峰差用的那个子样本上的当前位姿覆盖（与 coverage 抽样数不同时会有小差异）
     int alias_count = 0;             // 本帧用的重复周期（别名位姿）数
     int alt_count = 0;               // 候选位姿总数
     bool constrained = false;        // 有效点、扇区与法向分布、跨度、残差、次峰差全部通过
