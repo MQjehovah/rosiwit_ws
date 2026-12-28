@@ -2,7 +2,7 @@ import * as THREE from 'three'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import type { GridData } from '../ros/decode'
 import type { TfTransform } from '../ros/tf'
-import type { NavDebugState, NavPoint } from '../ros/navDebug'
+import type { NavDebugState, NavPathPose, NavPoint } from '../ros/navDebug'
 import { gridToImage } from './gridImage'
 
 export function applyTransform(object: THREE.Object3D, tf: TfTransform): void {
@@ -540,6 +540,19 @@ export class TrailLayer {
 
 type NavWorldPoint = { x: number; y: number }
 
+export interface NavSweepLane {
+  left: NavPoint[]
+  right: NavPoint[]
+  center: NavPathPose[]
+}
+
+function wrapNavAngle(angle: number): number {
+  let a = angle
+  while (a > Math.PI) a -= 2 * Math.PI
+  while (a < -Math.PI) a += 2 * Math.PI
+  return a
+}
+
 function navFootprintAt(
   footprint: NavPoint[],
   x: number,
@@ -552,6 +565,109 @@ function navFootprintAt(
     x: x + c * q.x - s * q.y,
     y: y + s * q.x + c * q.y,
   }))
+}
+
+/**
+ * 按路径位姿连续扫掠车身 footprint，生成左右外边界与中心线。
+ * 路径点之间按位置/朝向最短角插值；边界取 footprint 在车体系下的左右最大横向范围。
+ */
+export function buildNavSweepLane(
+  path: NavPathPose[],
+  footprint: NavPoint[],
+  maxStep = 0.08,
+): NavSweepLane | null {
+  if (path.length < 2 || footprint.length < 3) return null
+  let leftExtent = -Infinity
+  let rightExtent = Infinity
+  for (const q of footprint) {
+    if (!Number.isFinite(q.x) || !Number.isFinite(q.y)) continue
+    leftExtent = Math.max(leftExtent, q.y)
+    rightExtent = Math.min(rightExtent, q.y)
+  }
+  if (!Number.isFinite(leftExtent) || !Number.isFinite(rightExtent) ||
+      leftExtent - rightExtent < 1e-6) return null
+
+  const center: NavPathPose[] = []
+  const step = Math.max(0.02, maxStep)
+  const maxSamples = 1200
+  for (let i = 0; i + 1 < path.length && center.length < maxSamples; i++) {
+    const a = path[i]
+    const b = path[i + 1]
+    if (!Number.isFinite(a.x) || !Number.isFinite(a.y) || !Number.isFinite(a.yaw) ||
+        !Number.isFinite(b.x) || !Number.isFinite(b.y) || !Number.isFinite(b.yaw)) continue
+    const dx = b.x - a.x
+    const dy = b.y - a.y
+    const dist = Math.hypot(dx, dy)
+    const dyaw = wrapNavAngle(b.yaw - a.yaw)
+    const steps = Math.max(1, Math.ceil(Math.max(dist / step, Math.abs(dyaw) / 0.08)))
+    const startK = i === 0 ? 0 : 1
+    for (let k = startK; k <= steps && center.length < maxSamples; k++) {
+      const t = k / steps
+      const pose: NavPathPose = {
+        x: a.x + dx * t,
+        y: a.y + dy * t,
+        yaw: wrapNavAngle(a.yaw + dyaw * t),
+      }
+      const prev = center[center.length - 1]
+      if (prev &&
+          Math.hypot(prev.x - pose.x, prev.y - pose.y) < 1e-6 &&
+          Math.abs(wrapNavAngle(prev.yaw - pose.yaw)) < 1e-6) continue
+      center.push(pose)
+    }
+  }
+  if (center.length < 2) return null
+
+  const left: NavPoint[] = []
+  const right: NavPoint[] = []
+  for (const p of center) {
+    const nx = -Math.sin(p.yaw)
+    const ny = Math.cos(p.yaw)
+    left.push({ x: p.x + nx * leftExtent, y: p.y + ny * leftExtent })
+    right.push({ x: p.x + nx * rightExtent, y: p.y + ny * rightExtent })
+  }
+  return { left, right, center }
+}
+
+/** 累积当前导航任务实际走过的轨迹（按最小距离采样，新任务开始时清空）。 */
+export class NavActualPathBuffer {
+  private pts: NavPoint[] = []
+  private active = false
+  private readonly minStep: number
+  private readonly maxPoints: number
+
+  constructor(minStep = 0.05, maxPoints = 4000) {
+    this.minStep = minStep
+    this.maxPoints = maxPoints
+  }
+
+  update(x: number, y: number, active: boolean): boolean {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return false
+    let changed = false
+    if (active && !this.active) {
+      this.pts = []
+      changed = true
+    }
+    this.active = active
+    if (!active) return changed
+    const last = this.pts[this.pts.length - 1]
+    if (!last || Math.hypot(x - last.x, y - last.y) >= this.minStep) {
+      this.pts.push({ x, y })
+      if (this.pts.length > this.maxPoints) {
+        this.pts.splice(0, this.pts.length - this.maxPoints)
+      }
+      changed = true
+    }
+    return changed
+  }
+
+  clear(): void {
+    this.pts = []
+    this.active = false
+  }
+
+  points(): NavPoint[] {
+    return this.pts
+  }
 }
 
 /**
@@ -587,6 +703,7 @@ export class NavDebugLayer {
     opacity: number,
     z: number,
     closed = false,
+    name = '',
   ): void {
     if (points.length < 2) return
     const n = points.length + (closed ? 1 : 0)
@@ -606,6 +723,7 @@ export class NavDebugLayer {
     )
     line.frustumCulled = false
     line.renderOrder = 6
+    if (name) line.name = name
     this.add(line)
   }
 
@@ -655,7 +773,14 @@ export class NavDebugLayer {
     this.add(line)
   }
 
-  private addPathRibbon(points: NavWorldPoint[], width: number, color: number, opacity: number, z: number): void {
+  private addPathRibbon(
+    points: NavWorldPoint[],
+    width: number,
+    color: number,
+    opacity: number,
+    z: number,
+    name = '',
+  ): void {
     const pts: NavWorldPoint[] = []
     for (const p of points) {
       const prev = pts[pts.length - 1]
@@ -701,39 +826,51 @@ export class NavDebugLayer {
       }),
     )
     ribbon.renderOrder = 4
+    if (name) ribbon.name = name
     this.add(ribbon)
   }
 
-  private addPathFootprints(path: NavDebugState['path'], footprint: NavPoint[]): void {
-    if (footprint.length < 3 || path.length < 2) return
-    const segs: number[] = []
-    let acc = 0
-    let last = -1e9
-    for (let i = 0; i < path.length; i++) {
-      if (i > 0) {
-        acc += Math.hypot(path[i].x - path[i - 1].x, path[i].y - path[i - 1].y)
-      }
-      if (i === 0 || acc - last >= 2.0) {
-        const world = navFootprintAt(footprint, path[i].x, path[i].y, path[i].yaw)
-        for (let k = 0; k < world.length; k++) {
-          const a = world[k]
-          const b = world[(k + 1) % world.length]
-          segs.push(a.x, a.y, 0.065, b.x, b.y, 0.065)
-        }
-        last = acc
+  private addLaneFill(
+    left: NavPoint[],
+    right: NavPoint[],
+    color: number,
+    opacity: number,
+    z: number,
+    name: string,
+  ): void {
+    if (left.length < 2 || left.length !== right.length) return
+    const n = left.length
+    const positions = new Float32Array(n * 6)
+    const indices: number[] = []
+    for (let i = 0; i < n; i++) {
+      positions[i * 6 + 0] = left[i].x
+      positions[i * 6 + 1] = left[i].y
+      positions[i * 6 + 2] = z
+      positions[i * 6 + 3] = right[i].x
+      positions[i * 6 + 4] = right[i].y
+      positions[i * 6 + 5] = z
+      if (i < n - 1) {
+        const a = i * 2
+        indices.push(a, a + 1, a + 2, a + 1, a + 3, a + 2)
       }
     }
-    if (!segs.length) return
     const geom = new THREE.BufferGeometry()
-    geom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(segs), 3))
+    geom.setAttribute('position', new THREE.BufferAttribute(positions, 3))
+    geom.setIndex(indices)
     geom.computeBoundingSphere()
-    const lines = new THREE.LineSegments(
+    const mesh = new THREE.Mesh(
       geom,
-      new THREE.LineBasicMaterial({ color: 0x7dd3fc, transparent: true, opacity: 0.5, depthWrite: false }),
+      new THREE.MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      }),
     )
-    lines.frustumCulled = false
-    lines.renderOrder = 5
-    this.add(lines)
+    mesh.renderOrder = 3
+    mesh.name = name
+    this.add(mesh)
   }
 
   private addGoalMarker(x: number, y: number, yaw: number): void {
@@ -761,7 +898,7 @@ export class NavDebugLayer {
     )
   }
 
-  update(data: NavDebugState | null, visible: boolean): void {
+  update(data: NavDebugState | null, visible: boolean, actualPath: NavPoint[] = []): void {
     this.disposeContent()
     if (!data || !visible || !data.pose.valid || data.pose.x === null || data.pose.y === null) {
       this.object.visible = false
@@ -776,10 +913,22 @@ export class NavDebugLayer {
     this.addZone(data.safety.stopPolygon, 0xf87171, 0.22, 1.0, 0.042)
 
     if (data.path.length >= 2) {
-      const pathPoints = data.path.map((p) => ({ x: p.x, y: p.y }))
-      this.addPathRibbon(pathPoints, 0.14, 0x38bdf8, 0.55, 0.05)
-      this.addPolyline(pathPoints, 0x7dd3fc, 0.95, 0.06)
-      this.addPathFootprints(data.path, data.footprint)
+      const lane = buildNavSweepLane(data.path, data.footprint)
+      if (lane) {
+        this.addLaneFill(lane.left, lane.right, 0x0ea5e9, 0.16, 0.045, 'nav-sweep-lane-fill')
+        this.addPolyline(lane.left, 0x38bdf8, 0.9, 0.06, false, 'nav-sweep-left')
+        this.addPolyline(lane.right, 0x38bdf8, 0.9, 0.06, false, 'nav-sweep-right')
+      }
+      const pathPoints = lane
+        ? lane.center.map((p) => ({ x: p.x, y: p.y }))
+        : data.path.map((p) => ({ x: p.x, y: p.y }))
+      this.addPathRibbon(pathPoints, 0.10, 0x7dd3fc, 0.95, 0.064, 'nav-planned-path-ribbon')
+      this.addPolyline(pathPoints, 0xf0f9ff, 1, 0.068, false, 'nav-planned-path')
+    }
+
+    if (actualPath.length >= 2) {
+      this.addPathRibbon(actualPath, 0.06, 0x22c55e, 0.7, 0.069, 'nav-actual-path-ribbon')
+      this.addPolyline(actualPath, 0x86efac, 0.95, 0.071, false, 'nav-actual-path')
     }
 
     const pose = data.pose

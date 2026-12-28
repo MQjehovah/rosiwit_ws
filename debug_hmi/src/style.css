@@ -145,3 +145,82 @@ code,
 pre {
   font-family: ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace;
 }
+
+/* ---------- 工具插件 ---------- */
+.tool-body {
+  padding: 8px 9px;
+  overflow: auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 10.5px;
+  color: var(--text);
+}
+.tool-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.tool-grow {
+  flex: 1;
+  min-width: 0;
+}
+.tool-select {
+  background: #0b141d;
+  border: 1px solid var(--line);
+  color: var(--text);
+  border-radius: 4px;
+  padding: 4px 6px;
+  font-size: 11px;
+  min-width: 0;
+}
+.tool-meta {
+  color: #7f97ab;
+  font-size: 10px;
+  line-height: 1.45;
+}
+.tool-note {
+  margin: 0;
+  font-size: 10px;
+  line-height: 1.55;
+  color: #6b7f93;
+}
+.tool-note code {
+  color: #7dd3fc;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.tool-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+}
+.tool-box {
+  padding: 5px 7px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: rgba(11, 20, 29, 0.5);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  line-height: 1.5;
+}
+.tool-diag {
+  max-height: 180px;
+  overflow: auto;
+  margin: 0;
+  padding: 6px 8px;
+  background: #080f16;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  color: #9fb4c7;
+  font-size: 10px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.tool-grid2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}

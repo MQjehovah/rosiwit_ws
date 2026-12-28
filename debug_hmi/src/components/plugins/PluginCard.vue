@@ -10,16 +10,35 @@
         >⠿</span
       >
       <span class="pc-title">{{ plugin.title }}</span>
-      <code class="pc-topic" :title="plugin.topic">{{ plugin.topic }}</code>
-      <span class="pc-age">{{ ageLabel }}</span>
+      <span v-if="isTool" class="pc-tool-tag">工具</span>
+      <code v-if="plugin.topic" class="pc-topic" :title="plugin.topic">{{ plugin.topic }}</code>
+      <span v-if="!isTool" class="pc-age">{{ ageLabel }}</span>
+      <template v-if="mode === 'sidebar'">
+        <button
+          class="pc-btn pc-move"
+          :disabled="!canMove(-1)"
+          title="上移插件"
+          @click="emit('move', -1)"
+        >
+          ↑
+        </button>
+        <button
+          class="pc-btn pc-move"
+          :disabled="!canMove(1)"
+          title="下移插件"
+          @click="emit('move', 1)"
+        >
+          ↓
+        </button>
+      </template>
       <button
         v-if="plugin.kind !== 'resources'"
         class="pc-btn"
         :class="{ on: plugin.enabled }"
-        :title="plugin.enabled ? '停止订阅' : '订阅话题'"
+        :title="plugin.enabled ? '停用插件' : '启用插件'"
         @click="emit('toggle', !plugin.enabled)"
       >
-        {{ plugin.enabled ? '停订' : '订阅' }}
+        {{ plugin.enabled ? '停用' : '启用' }}
       </button>
       <button v-if="mode === 'sidebar'" class="pc-btn" title="投到画布" @click="emit('dock')">
         画布
@@ -29,8 +48,17 @@
 
     <ResourceMonitorBody v-if="plugin.kind === 'resources'" />
     <div v-else-if="!plugin.enabled" class="pc-off">
-      未订阅 <code>{{ plugin.topic }}</code>
+      {{ isTool ? '已停用' : '未订阅' }} <code v-if="plugin.topic">{{ plugin.topic }}</code>
     </div>
+    <ToolServiceBody v-else-if="plugin.kind === 'service'" />
+    <ToolDriveBody v-else-if="plugin.kind === 'drive'" />
+    <ToolPoseBody
+      v-else-if="plugin.kind === 'initialpose' || plugin.kind === 'relocate' || plugin.kind === 'navgoal'"
+      :tool="asPoseTool(plugin.kind)"
+    />
+    <ToolControlBody v-else-if="plugin.kind === 'control'" />
+    <ToolMapsBody v-else-if="plugin.kind === 'maps'" />
+    <ToolCacheBody v-else-if="plugin.kind === 'cache'" />
     <div v-else-if="plugin.kind === 'status' && !state.slamTime" class="pc-empty">
       等待 {{ plugin.topic }}…
     </div>
@@ -167,20 +195,41 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { state, type PluginItem } from '../../ros/app'
+import { isToolPluginKind, type PoseTool } from '../../ros/poseTool'
 import { robotStateLabel } from '../../ros/robotShadow'
 import SlamStateBody from './SlamStateBody.vue'
 import CombinedSlamBody from './CombinedSlamBody.vue'
 import MatchProbeBody from './MatchProbeBody.vue'
 import NavDebugBody from './NavDebugBody.vue'
 import ResourceMonitorBody from './ResourceMonitorBody.vue'
+import ToolServiceBody from './ToolServiceBody.vue'
+import ToolDriveBody from './ToolDriveBody.vue'
+import ToolPoseBody from './ToolPoseBody.vue'
+import ToolControlBody from './ToolControlBody.vue'
+import ToolMapsBody from './ToolMapsBody.vue'
+import ToolCacheBody from './ToolCacheBody.vue'
 
 const props = defineProps<{ plugin: PluginItem; mode: 'sidebar' | 'canvas' }>()
 const emit = defineEmits<{
   toggle: [boolean]
   dock: []
   undock: []
+  move: [number]
   dragstart: [DragEvent]
 }>()
+
+const isTool = computed(() => isToolPluginKind(props.plugin.kind))
+
+function asPoseTool(kind: PluginItem['kind']): PoseTool {
+  return kind === 'relocate' || kind === 'navgoal' ? kind : 'initialpose'
+}
+
+function canMove(delta: number): boolean {
+  const siblings = state.plugins.filter((p) => p.dock === props.plugin.dock)
+  const idx = siblings.findIndex((p) => p.id === props.plugin.id)
+  const target = idx + delta
+  return idx >= 0 && target >= 0 && target < siblings.length
+}
 
 const nowTick = ref(Date.now())
 let tickTimer: number | null = null
@@ -335,6 +384,15 @@ function num(value: unknown): number {
   font-size: 9.5px;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
+.pc-tool-tag {
+  flex: none;
+  padding: 1px 4px;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  border-radius: 3px;
+  color: #7dd3fc;
+  font-size: 9px;
+  line-height: 1.3;
+}
 .pc-age {
   color: #54687a;
   font-size: 9.5px;
@@ -352,9 +410,17 @@ function num(value: unknown): number {
   cursor: pointer;
   white-space: nowrap;
 }
-.pc-btn:hover {
+.pc-btn:hover:not(:disabled) {
   border-color: #33506a;
   color: #b9d2e6;
+}
+.pc-btn:disabled {
+  opacity: 0.3;
+  cursor: not-allowed;
+}
+.pc-move {
+  padding: 2px 5px;
+  line-height: 1.2;
 }
 .pc-btn.on {
   color: #7dd3fc;

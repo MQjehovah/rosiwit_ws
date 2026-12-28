@@ -3,7 +3,6 @@
     <div class="side-tabs">
       <button :class="{ active: tab === 'topics' }" @click="tab = 'topics'">话题</button>
       <button :class="{ active: tab === 'plugins' }" @click="tab = 'plugins'">插件</button>
-      <button :class="{ active: tab === 'tools' }" @click="tab = 'tools'">工具</button>
     </div>
 
     <!-- 话题：只有订阅 + 渲染 -->
@@ -229,7 +228,7 @@
 
     <!-- 插件：绑定话题的可视化卡片 -->
     <div v-show="tab === 'plugins'" class="tab-body">
-      <p class="plugin-hint">插件也是话题订阅；点「订阅」开始，拖 ⠿ 到中间画布。</p>
+      <p class="plugin-hint">插件统一管理：可启用/停用、上下调整顺序；拖 ⠿ 到中间画布。</p>
 
       <PluginCard
         v-for="p in leftPlugins"
@@ -238,6 +237,7 @@
         mode="sidebar"
         class="plugin-block"
         @toggle="setPluginEnabled(p.id, $event)"
+        @move="movePluginOrder(p.id, $event)"
         @dock="dockPluginToCanvas(p.id, 24, 24)"
         @dragstart="onPluginDragStart($event, p)"
       />
@@ -251,276 +251,25 @@
       </div>
     </div>
 
-    <!-- 工具：控制类功能 -->
-    <div v-show="tab === 'tools'" class="tab-body">
-      <details class="sec" open>
-        <summary>
-          <span class="sec-title">设备控制</span>
-          <span class="sec-meta">{{ motionText }}</span>
-        </summary>
-        <div class="sec-body">
-          <div class="dpad">
-            <button
-              class="dpad-btn up"
-              :class="{ active: activeDir === 'forward' }"
-              :disabled="state.status !== 'open'"
-              @pointerdown.prevent="startMotion('forward')"
-              @pointerup="stopMotion"
-              @pointerleave="stopMotion"
-              @pointercancel="stopMotion"
-              @contextmenu.prevent
-            >
-              ↑
-            </button>
-            <button
-              class="dpad-btn left"
-              :class="{ active: activeDir === 'left' }"
-              :disabled="state.status !== 'open'"
-              @pointerdown.prevent="startMotion('left')"
-              @pointerup="stopMotion"
-              @pointerleave="stopMotion"
-              @pointercancel="stopMotion"
-              @contextmenu.prevent
-            >
-              ←
-            </button>
-            <button class="dpad-btn stop" :disabled="state.status !== 'open'" @click="stopMotion">停</button>
-            <button
-              class="dpad-btn right"
-              :class="{ active: activeDir === 'right' }"
-              :disabled="state.status !== 'open'"
-              @pointerdown.prevent="startMotion('right')"
-              @pointerup="stopMotion"
-              @pointerleave="stopMotion"
-              @pointercancel="stopMotion"
-              @contextmenu.prevent
-            >
-              →
-            </button>
-            <button
-              class="dpad-btn down"
-              :class="{ active: activeDir === 'back' }"
-              :disabled="state.status !== 'open'"
-              @pointerdown.prevent="startMotion('back')"
-              @pointerup="stopMotion"
-              @pointerleave="stopMotion"
-              @pointercancel="stopMotion"
-              @contextmenu.prevent
-            >
-              ↓
-            </button>
-          </div>
-
-          <div class="speed-row">
-            <label>
-              线速度
-              <input v-model.number="linearSpeed" type="range" min="0.05" max="0.5" step="0.05" />
-              <span class="mono">{{ linearSpeed.toFixed(2) }} m/s</span>
-            </label>
-            <label>
-              角速度
-              <input v-model.number="angularSpeed" type="range" min="0.1" max="1.5" step="0.1" />
-              <span class="mono">{{ angularSpeed.toFixed(1) }} rad/s</span>
-            </label>
-          </div>
-
-          <p class="note">
-            按住方向键持续运动，松开立即停；断线、切换页面或 0.5s 没收到新指令时服务端也会自动发零速。
-            直接发布 <code>/cmd_vel</code>，使用前请先停止导航任务并确认周围安全。
-          </p>
-        </div>
-      </details>
-
-      <details class="sec">
-        <summary>
-          <span class="sec-title">初始位姿 / 导航点</span>
-          <span class="sec-meta">{{ poseSummary }}</span>
-        </summary>
-        <div class="sec-body">
-          <div class="row">
-            <button
-              class="btn"
-              :class="{ primary: state.estimating }"
-              :disabled="state.status !== 'open'"
-              @click="toggleEstimate"
-            >
-              {{ state.estimating ? '取消点选' : '地图上点选' }}
-            </button>
-            <button class="btn" :disabled="!draftValid" @click="publishPose">发布 /initialpose</button>
-            <button class="btn" :disabled="!draftValid || state.status !== 'open'" @click="sendNavGoal">
-              下发导航点
-            </button>
-          </div>
-          <div class="grid3">
-            <label>x<input v-model.number="draft.x" class="input" type="number" step="0.1" /></label>
-            <label>y<input v-model.number="draft.y" class="input" type="number" step="0.1" /></label>
-            <label>yaw°<input v-model.number="draftTheta" class="input" type="number" step="1" /></label>
-          </div>
-          <div class="row">
-            <button class="btn small" :disabled="!draftValid" @click="applyDraft">应用到标记</button>
-            <button class="btn small" :disabled="!draftValid || state.servicePending" @click="doRelocate">
-              调用 /relocation
-            </button>
-          </div>
-          <p class="note">点选后拖鼠标调朝向，再选：<code>/initialpose</code> 走话题，<code>/relocation</code> 需要地图名；<strong>下发导航点</strong> = RViz 2D Nav Goal，车会按导航开过去（<code>/move_base_simple/goal</code>）。</p>
-        </div>
-      </details>
-
-      <details class="sec">
-        <summary>
-          <span class="sec-title">控制</span>
-          <span class="sec-meta">{{ busy ? '执行中…' : state.status === 'open' ? '就绪' : state.status }}</span>
-        </summary>
-        <div class="sec-body">
-          <div class="grid2">
-            <button class="btn" :disabled="busy" @click="doMode(1)">切到定位</button>
-            <button class="btn" :disabled="busy" @click="doMode(0)">切到建图</button>
-            <button class="btn warn" :disabled="busy" @click="doStopMap">结束建图</button>
-            <button class="btn" :disabled="busy" @click="doDump">dump recorder</button>
-          </div>
-          <p class="note">建图模式会重建地图；结束建图会保存当前地图。都会二次确认。</p>
-          <div v-if="state.lastService" class="service-result" :title="state.lastService">
-            {{ state.lastService }}
-          </div>
-        </div>
-      </details>
-
-      <details class="sec">
-        <summary>
-          <span class="sec-title">服务调用台</span>
-          <span class="sec-meta">{{ serviceBusy ? '调用中…' : serviceName }}</span>
-        </summary>
-        <div class="sec-body">
-          <div class="row">
-            <select v-model="serviceName" class="select mini-select grow" @change="onServiceChange">
-              <option v-for="s in SERVICE_OPTIONS" :key="s.name" :value="s.name">{{ s.name }}</option>
-            </select>
-            <button
-              class="btn small"
-              :disabled="serviceBusy || state.status !== 'open'"
-              @click="callGenericService"
-            >
-              {{ serviceBusy ? '调用中…' : '调用' }}
-            </button>
-          </div>
-          <textarea
-            v-model="serviceArgsText"
-            class="input service-args"
-            rows="5"
-            spellcheck="false"
-            placeholder='JSON 参数，例如 {"mode": 1}'
-          ></textarea>
-          <div class="row">
-            <button class="btn small" @click="fillServiceTemplate">填充示例</button>
-            <button class="btn small" :disabled="!serviceResult" @click="copyServiceResult">复制结果</button>
-          </div>
-          <pre v-if="serviceResult" class="diag-pre service-result-pre">{{ serviceResult }}</pre>
-          <div v-if="serviceHistory.length" class="svc-history">
-            <div class="svc-history-title">最近调用</div>
-            <button
-              v-for="h in serviceHistory"
-              :key="h.id"
-              class="svc-history-row"
-              :class="h.ok ? 'ok' : 'bad'"
-              :title="h.args"
-              @click="loadServiceHistory(h)"
-            >
-              <span class="mono">{{ h.time }}</span>
-              <span class="svc-name">{{ h.name }}</span>
-              <span class="svc-state">{{ h.ok ? '成功' : '失败' }}</span>
-            </button>
-          </div>
-          <p class="note">仅调用 bridge 白名单服务；执行前会显示 JSON 并二次确认。</p>
-        </div>
-      </details>
-
-      <details class="sec">
-        <summary>
-          <span class="sec-title">设备 / 地图管理</span>
-          <span class="sec-meta">{{ state.slam.map_name || '—' }}</span>
-        </summary>
-        <div class="sec-body">
-          <div class="kv-line">
-            <span>当前地图：{{ state.slam.map_name || '—' }}</span>
-            <span>设备：{{ state.robotShadow?.device_id || '—' }}</span>
-          </div>
-          <div class="row">
-            <select v-model="selectedMapUuid" class="select mini-select grow">
-              <option value="">选择地图…</option>
-              <option v-for="m in state.maps" :key="m.uuid" :value="m.uuid">
-                {{ m.name }}{{ m.current ? '（当前）' : '' }} · {{ m.uuid }}
-              </option>
-            </select>
-            <button
-              class="btn small"
-              :disabled="state.mapsLoading || state.status !== 'open'"
-              @click="doRefreshMaps"
-            >
-              {{ state.mapsLoading ? '读取中…' : '刷新' }}
-            </button>
-          </div>
-          <div v-if="selectedMap" class="kv-line">
-            <span>UUID：{{ selectedMap.uuid }}</span>
-            <span>origin：{{ selectedMap.origin_x.toFixed(2) }}, {{ selectedMap.origin_y.toFixed(2) }}</span>
-          </div>
-          <button
-            class="btn small"
-            :disabled="!selectedMap || state.servicePending || state.status !== 'open'"
-            @click="doSwitchMap"
-          >
-            切换地图
-          </button>
-          <p v-if="state.mapsError" class="note warn-text">{{ state.mapsError }}</p>
-          <p class="note">切图以当前定位位姿作为初始位姿，执行前会二次确认。</p>
-        </div>
-      </details>
-
-      <details class="sec">
-        <summary>
-          <span class="sec-title">缓存 / 诊断</span>
-          <span class="sec-meta">{{ cacheMeta }}</span>
-        </summary>
-        <div class="sec-body">
-          <p class="note">{{ cacheText }}</p>
-          <div class="row">
-            <button class="btn small" @click="refreshCacheInfo">刷新占用</button>
-            <button class="btn small" @click="doClearGridCache">清栅格缓存</button>
-            <button class="btn small" @click="doClearMapCache">清本地地图缓存</button>
-            <button class="btn small" @click="doClearFrameCache">清显示项缓存</button>
-          </div>
-        </div>
-      </details>
-    </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import {
   addDisplay,
-  bridge,
-  callService,
   changeDisplaySource,
   dockPluginToCanvas,
-  dumpRecorder,
   grabTopic,
   loadPcdIntoDisplay,
+  movePluginOrder,
   openImagePreview,
-  publishInitialPose,
-  publishNavGoal,
-  pushLog,
-  refreshMaps,
   refreshTopics,
-  relocate,
   removeDisplay,
   setDisplayCache,
   setDisplayPointSize,
-  setPendingPose,
   setPluginEnabled,
   state,
-  stopMapOperation,
-  switchMap,
-  switchSlamMode,
   toggleDisplay,
   undockPlugin,
   updateDisplay,
@@ -528,12 +277,9 @@ import {
   type PluginItem,
   type RendererKind,
 } from '../ros/app'
-import { clearAllDisplayMapCache } from '../ros/mapCache'
-import { clearGridCache } from '../ros/gridCache'
-import { clearAllDisplayFrameCache } from '../ros/topicCache'
 import PluginCard from './plugins/PluginCard.vue'
 
-const tab = ref<'topics' | 'plugins' | 'tools'>('topics')
+const tab = ref<'topics' | 'plugins'>('topics')
 const newTopic = ref('')
 
 const leftPlugins = computed(() => state.plugins.filter((p) => p.dock === 'left'))
@@ -599,61 +345,6 @@ function openImage(topic: string): void {
   openImagePreview(topic)
 }
 
-// -------------------------------------------------------------- device control
-
-type MoveDir = '' | 'forward' | 'back' | 'left' | 'right'
-
-const activeDir = ref<MoveDir>('')
-const linearSpeed = ref(0.15)
-const angularSpeed = ref(0.6)
-let motionTimer: number | null = null
-
-const motionText = computed(() => {
-  if (!activeDir.value) return '按住运动'
-  const label = { forward: '前进', back: '后退', left: '左转', right: '右转' }[activeDir.value]
-  return `${label}中…`
-})
-
-function publishMotion(): void {
-  const dir = activeDir.value
-  if (!dir) return
-  let linear = 0
-  let angular = 0
-  if (dir === 'forward') linear = linearSpeed.value
-  else if (dir === 'back') linear = -linearSpeed.value
-  else if (dir === 'left') angular = angularSpeed.value
-  else if (dir === 'right') angular = -angularSpeed.value
-  bridge.setTwist(linear, angular)
-}
-
-function startMotion(dir: Exclude<MoveDir, ''>): void {
-  if (state.status !== 'open') return
-  if (motionTimer !== null) {
-    window.clearInterval(motionTimer)
-    motionTimer = null
-  }
-  activeDir.value = dir
-  publishMotion()
-  motionTimer = window.setInterval(publishMotion, 100)
-}
-
-function stopMotion(): void {
-  if (motionTimer !== null) {
-    window.clearInterval(motionTimer)
-    motionTimer = null
-  }
-  if (state.status === 'open') bridge.setTwist(0, 0)
-  activeDir.value = ''
-}
-
-function onGlobalStop(): void {
-  if (activeDir.value) stopMotion()
-}
-
-function onVisibilityChange(): void {
-  if (document.hidden) onGlobalStop()
-}
-
 function shortType(type: string): string {
   return type ? type.split('/').pop() || type : '?'
 }
@@ -700,332 +391,30 @@ function formatRadius(v: number): string {
   return Number.isInteger(v) ? String(v) : v.toFixed(1)
 }
 
-const busy = computed(() => state.servicePending || state.status !== 'open')
-
-const gridInfo = computed(() => {
-  if (!state.gridTime) return ''
-  return `${(state.gridCells / 1e6).toFixed(1)}M 格 · ${ageText(Date.now() - state.gridTime)}前`
-})
-
-// -------------------------------------------------------------- service console
-
-interface ServiceHistoryItem {
-  id: number
-  time: string
-  name: string
-  args: string
-  ok: boolean
-  result: string
-}
-
-const SERVICE_OPTIONS = [
-  { name: '/slam/mode_switch', template: '{\n  "mode": 1\n}' },
-  { name: '/slam/dump_recorder', template: '{}' },
-  { name: '/stop_map_operation', template: '{}' },
-  { name: '/switch_map', template: '{}' },
-  { name: '/localization/switch_map', template: '{}' },
-  { name: '/relocation', template: '{}' },
-  { name: '/localization/relocalize', template: '{}' },
-  { name: '/localization/set_initial_pose', template: '{}' },
-  { name: '/update_map_operation', template: '{}' },
-]
-
-const serviceName = ref(SERVICE_OPTIONS[0].name)
-const serviceArgsText = ref(SERVICE_OPTIONS[0].template)
-const serviceResult = ref('')
-const serviceBusy = ref(false)
-const serviceHistory = ref<ServiceHistoryItem[]>([])
-let serviceHistorySeq = 1
-
-function templateForService(name: string): string {
-  if (name === '/stop_map_operation' || name === '/switch_map' || name === '/localization/switch_map' || name === '/relocation') {
-    return JSON.stringify({ map_name: state.slam.map_name || '' }, null, 2)
-  }
-  return SERVICE_OPTIONS.find((s) => s.name === name)?.template ?? '{}'
-}
-
-function fillServiceTemplate(): void {
-  serviceArgsText.value = templateForService(serviceName.value)
-}
-
-function onServiceChange(): void {
-  serviceResult.value = ''
-  fillServiceTemplate()
-}
-
-function pushServiceHistory(ok: boolean, result: string): void {
-  const d = new Date()
-  const pad = (n: number) => String(n).padStart(2, '0')
-  serviceHistory.value.unshift({
-    id: serviceHistorySeq++,
-    time: `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`,
-    name: serviceName.value,
-    args: serviceArgsText.value,
-    ok,
-    result,
-  })
-  if (serviceHistory.value.length > 8) serviceHistory.value.length = 8
-}
-
-async function callGenericService(): Promise<void> {
-  if (serviceBusy.value || state.status !== 'open') return
-  let args: Record<string, unknown>
-  try {
-    const parsed = JSON.parse(serviceArgsText.value.trim() || '{}')
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new Error('参数必须是 JSON 对象')
-    }
-    args = parsed as Record<string, unknown>
-  } catch (e) {
-    serviceResult.value = `JSON 解析失败：${(e as Error).message}`
-    return
-  }
-  const preview = JSON.stringify(args, null, 2)
-  if (!window.confirm(`调用服务 ${serviceName.value}？\n${preview}`)) return
-  serviceBusy.value = true
-  try {
-    const res = await callService(serviceName.value, args, 20000)
-    const text = JSON.stringify(res, null, 2)
-    serviceResult.value = text
-    pushServiceHistory(true, text)
-  } catch (e) {
-    const text = (e as Error).message
-    serviceResult.value = text
-    pushServiceHistory(false, text)
-  } finally {
-    serviceBusy.value = false
-  }
-}
-
-function loadServiceHistory(h: ServiceHistoryItem): void {
-  serviceName.value = h.name
-  serviceArgsText.value = h.args
-  serviceResult.value = h.result
-}
-
-async function copyServiceResult(): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(serviceResult.value)
-    pushLog('info', '已复制服务调用结果')
-  } catch (e) {
-    pushLog('warn', `复制失败：${(e as Error).message}`)
-  }
-}
-
-function onControlTabEvent(e: Event): void {
-  const tabName = (e as CustomEvent<string>).detail
-  if (tabName === 'topics' || tabName === 'plugins' || tabName === 'tools') {
-    tab.value = tabName
-  }
-}
-
-const selectedMapUuid = ref('')
-const selectedMap = computed(() => state.maps.find((m) => m.uuid === selectedMapUuid.value) || null)
-const cacheMeta = ref('')
-const cacheText = ref(
-  '显示项缓存默认关闭；开启“缓存”后前端在本机 IndexedDB 保存最后一帧，桥端也保留最后一条消息，重启 HMI 可直接恢复。',
-)
-
-async function doRefreshMaps(): Promise<void> {
-  await refreshMaps()
-  if (!selectedMapUuid.value) {
-    const cur = state.maps.find((m) => m.current)
-    if (cur) selectedMapUuid.value = cur.uuid
-  }
-}
-
-async function doSwitchMap(): Promise<void> {
-  const m = selectedMap.value
-  if (!m) return
-  const pose = state.slam.robot_pose
-  const text = `切换地图到「${m.name}」(${m.uuid})？\n初始位姿 x=${pose.x.toFixed(2)} y=${pose.y.toFixed(2)} yaw=${((pose.theta * 180) / Math.PI).toFixed(1)}°`
-  if (!window.confirm(text)) return
-  try {
-    await switchMap(m, pose.x, pose.y, pose.theta)
-    pushLog('info', `已请求切换地图：${m.name}`)
-    selectedMapUuid.value = m.uuid
-    void refreshMaps()
-  } catch {
-    /* 已写入日志 */
-  }
-}
-
-async function refreshCacheInfo(): Promise<void> {
-  const parts: string[] = []
-  try {
-    if (navigator.storage?.estimate) {
-      const est = await navigator.storage.estimate()
-      const used = est.usage ?? 0
-      const quota = est.quota ?? 0
-      parts.push(`站点存储 ${(used / 1024 / 1024).toFixed(1)} MB / ${(quota / 1024 / 1024).toFixed(0)} MB`)
-    }
-  } catch {
-    /* ignore */
-  }
-  try {
-    parts.push(`localStorage ${(JSON.stringify(localStorage).length / 1024).toFixed(1)} KB`)
-  } catch {
-    /* ignore */
-  }
-  cacheText.value = parts.join(' · ') || '无法读取缓存占用'
-  cacheMeta.value = parts[0] || '诊断'
-}
-
-async function doClearGridCache(): Promise<void> {
-  try {
-    await clearGridCache()
-    pushLog('info', '已清理栅格缓存')
-    await refreshCacheInfo()
-  } catch (e) {
-    pushLog('warn', `清理栅格缓存失败：${(e as Error).message}`)
-  }
-}
-
-async function doClearFrameCache(): Promise<void> {
-  if (!window.confirm('清理前端显示项缓存（IndexedDB 中保存的最后一帧点云/栅格）？')) return
-  try {
-    await clearAllDisplayFrameCache()
-    pushLog('info', '已清理前端显示项缓存')
-    await refreshCacheInfo()
-  } catch (e) {
-    pushLog('warn', `清理显示项缓存失败：${(e as Error).message}`)
-  }
-}
-
-async function doClearMapCache(): Promise<void> {
-  if (!window.confirm('清理所有本地 PCD/xzmap 的 IndexedDB 缓存？')) return
-  try {
-    await clearAllDisplayMapCache()
-    pushLog('info', '已清理本地地图缓存')
-    await refreshCacheInfo()
-  } catch (e) {
-    pushLog('warn', `清理地图缓存失败：${(e as Error).message}`)
-  }
-}
-
-const poseSummary = computed(() => {
-  const pose = state.pendingPose
-  if (!pose) return state.estimating ? '点选中' : '未选点'
-  return `x ${pose.x.toFixed(2)} · y ${pose.y.toFixed(2)} · ${((pose.theta * 180) / Math.PI).toFixed(0)}°`
-})
-
-const draft = reactive({ x: 0, y: 0 })
-const draftTheta = ref(0)
-
-const draftValid = computed(
-  () => Number.isFinite(draft.x) && Number.isFinite(draft.y) && Number.isFinite(draftTheta.value),
-)
-
-watch(
-  () => state.pendingPose,
-  (pose) => {
-    if (!pose) return
-    draft.x = Math.round(pose.x * 100) / 100
-    draft.y = Math.round(pose.y * 100) / 100
-    draftTheta.value = Math.round((pose.theta * 180) / Math.PI)
-  },
-  { deep: true },
-)
-
 function ageText(age: number): string {
   if (age < 0) return '—'
   if (age < 1000) return `${age}ms`
   return `${(age / 1000).toFixed(1)}s`
 }
 
-function toggleEstimate(): void {
-  if (state.estimating) {
-    setPendingPose(null)
-  } else {
-    state.estimating = true
-    pushLog('info', '在地图上点击放置初始位姿（Esc 取消）')
-  }
-}
+const gridInfo = computed(() => {
+  if (!state.gridTime) return ''
+  return `${(state.gridCells / 1e6).toFixed(1)}M 格 · ${ageText(Date.now() - state.gridTime)}前`
+})
 
-function applyDraft(): void {
-  if (!draftValid.value) return
-  setPendingPose({ x: draft.x, y: draft.y, theta: (draftTheta.value * Math.PI) / 180 })
-}
-
-function publishPose(): void {
-  if (!draftValid.value) return
-  publishInitialPose(draft.x, draft.y, (draftTheta.value * Math.PI) / 180)
-  setPendingPose(null)
-}
-
-function sendNavGoal(): void {
-  if (!draftValid.value) return
-  publishNavGoal(draft.x, draft.y, (draftTheta.value * Math.PI) / 180)
-  setPendingPose(null)
-}
-
-async function doRelocate(): Promise<void> {
-  if (!draftValid.value) return
-  const name = state.slam.map_name
-  if (!name) {
-    pushLog('warn', '没有地图名（/slam/info 未给出 map_name），无法调用 /relocation')
-    return
-  }
-  if (!window.confirm(`调用 /relocation：地图 ${name}\nx=${draft.x} y=${draft.y} yaw=${draftTheta.value}°`)) return
-  try {
-    await relocate(name, draft.x, draft.y, (draftTheta.value * Math.PI) / 180)
-    setPendingPose(null)
-  } catch {
-    /* 已写入日志 */
-  }
-}
-
-async function doMode(mode: 0 | 1): Promise<void> {
-  const text = mode === 1 ? '切换到定位模式？' : '切换到建图模式？（会开始新的建图）'
-  if (!window.confirm(text)) return
-  try {
-    await switchSlamMode(mode)
-  } catch {
-    /* 已写入日志 */
-  }
-}
-
-async function doStopMap(): Promise<void> {
-  const name = state.slam.map_name || 'map'
-  if (!window.confirm(`结束建图并保存为「${name}」？`)) return
-  try {
-    await stopMapOperation(name)
-  } catch {
-    /* 已写入日志 */
-  }
-}
-
-async function doDump(): Promise<void> {
-  try {
-    await dumpRecorder()
-  } catch {
-    /* 已写入日志 */
+function onControlTabEvent(e: Event): void {
+  const tabName = (e as CustomEvent<string>).detail
+  if (tabName === 'topics' || tabName === 'plugins') {
+    tab.value = tabName
   }
 }
 
 onMounted(() => {
-  window.addEventListener('pointerup', onGlobalStop)
-  window.addEventListener('pointercancel', onGlobalStop)
-  window.addEventListener('blur', onGlobalStop)
   window.addEventListener('hmi:control-tab', onControlTabEvent)
-  document.addEventListener('visibilitychange', onVisibilityChange)
-  void refreshCacheInfo()
 })
 
-watch(
-  () => state.status,
-  (s) => {
-    if (s === 'open') void doRefreshMaps()
-  },
-  { immediate: true },
-)
 onBeforeUnmount(() => {
-  stopMotion()
-  window.removeEventListener('pointerup', onGlobalStop)
-  window.removeEventListener('pointercancel', onGlobalStop)
-  window.removeEventListener('blur', onGlobalStop)
   window.removeEventListener('hmi:control-tab', onControlTabEvent)
-  document.removeEventListener('visibilitychange', onVisibilityChange)
 })
 </script>
 

@@ -119,6 +119,7 @@ import {
   viewShot,
   viewTop,
 } from './ros/app'
+import { isToolPluginKind } from './ros/poseTool'
 
 const LAYOUT_KEY = 'hmi.layout.panels.v1'
 const SPLITTER = 5
@@ -269,9 +270,9 @@ const allPaletteItems = computed<PaletteItem[]>(() => {
   add('图层', `${state.layers.trail ? '关闭' : '开启'} 轨迹`, '', () => setLayer('trail', !state.layers.trail))
   add('工具', '刷新话题列表', '', () => void refreshTopics())
   add('工具', '刷新地图列表', '', () => void refreshMaps())
-  add('工具', '打开服务调用台', '左栏工具页', () => {
+  add('插件', '打开通用服务调用', '左栏插件页', () => {
     showLeft.value = true
-    window.dispatchEvent(new CustomEvent('hmi:control-tab', { detail: 'tools' }))
+    window.dispatchEvent(new CustomEvent('hmi:control-tab', { detail: 'plugins' }))
   })
   add('工具', '清空日志', '', () => {
     state.logs = []
@@ -280,8 +281,8 @@ const allPaletteItems = computed<PaletteItem[]>(() => {
     if (p.kind !== 'resources') {
       add(
         '插件',
-        `${p.enabled ? '停订' : '订阅'} ${p.title}`,
-        p.topic,
+        `${p.enabled ? '停用' : '启用'} ${p.title}`,
+        p.topic || (isToolPluginKind(p.kind) ? '工具插件' : ''),
         () => setPluginEnabled(p.id, !p.enabled),
       )
     }

@@ -20,7 +20,7 @@
     </div>
     <div class="hud hud-bl">拖动旋转 · 右键平移 · 滚轮缩放</div>
     <div v-if="state.estimating" class="estimate-banner">
-      在地面点击放置位姿，移动鼠标调整朝向，然后在左侧确认发布
+      {{ poseBanner }}
     </div>
     <div v-if="noSources" class="empty-hint">
       在左侧「话题」里添加要订阅的话题
@@ -121,8 +121,10 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { topViewPose } from './viewMath'
 import {
   bridge,
+  cancelPoseTool,
   clearMeasure,
   closeImagePreview,
+  confirmActivePoseTool,
   emitTopicCloud,
   emitTopicGrid,
   getPcdCloud,
@@ -141,6 +143,7 @@ import {
   type DisplayItem,
   type MeasurePoint,
 } from '../ros/app'
+import { poseToolBanner } from '../ros/poseTool'
 import { loadGridCache, saveGridCache } from '../ros/gridCache'
 import {
   loadDisplayCloudCache,
@@ -154,6 +157,7 @@ import { transformPoint } from '../ros/coords'
 import {
   applyTransform,
   GridMapLayer,
+  NavActualPathBuffer,
   NavDebugLayer,
   PathLayer,
   PointCloudLayer,
@@ -177,6 +181,7 @@ const robotLayer = new RobotLayer()
 const tfLayer = new TfLayer()
 const trailLayer = new TrailLayer(0x38bdf8)
 const navDebugLayer = new NavDebugLayer()
+const navActualPath = new NavActualPathBuffer()
 
 interface DynamicLayer {
   renderer: string
@@ -432,6 +437,7 @@ const trafficText = computed(() => {
 })
 
 const sourceShort = computed(() => state.robot.source.replace('TF map→', 'TF '))
+const poseBanner = computed(() => (state.poseTool ? poseToolBanner(state.poseTool) : ''))
 
 function deg(rad: number): string {
   return ((rad * 180) / Math.PI).toFixed(1)
@@ -886,7 +892,6 @@ function setupScene(): void {
   renderer.domElement.addEventListener('pointermove', onPointerMove)
   renderer.domElement.addEventListener('pointerup', onPointerUp)
   renderer.domElement.addEventListener('pointercancel', onPointerUp)
-  renderer.domElement.addEventListener('dblclick', onDoubleClick)
   window.addEventListener('keydown', onKeyDown)
 }
 
@@ -1071,7 +1076,7 @@ function onPointerDown(event: PointerEvent): void {
     return
   }
 
-  if (!state.estimating) return
+  if (!state.estimating || !state.poseTool) return
   const point = pointerToGround(event)
   if (!point) return
   draggingPose = true
@@ -1095,12 +1100,9 @@ function onPointerUp(event: PointerEvent): void {
   draggingPose = false
   if (controls) controls.enabled = true
   renderer?.domElement.releasePointerCapture(event.pointerId)
-}
-
-function onDoubleClick(event: MouseEvent): void {
-  if (!state.estimating) return
-  const point = pointerToGround(event)
-  if (point) setPendingPose({ x: point.x, y: point.y, theta: state.pendingPose?.theta ?? 0 })
+  if (state.pendingPose && state.poseTool) {
+    void confirmActivePoseTool()
+  }
 }
 
 function onKeyDown(event: KeyboardEvent): void {
@@ -1112,7 +1114,7 @@ function onKeyDown(event: KeyboardEvent): void {
 
   if (event.key === 'Escape') {
     if (state.estimating) {
-      setPendingPose(null)
+      cancelPoseTool()
       if (controls) controls.enabled = true
     }
     if (state.measure.active) clearMeasure()
@@ -1190,9 +1192,16 @@ function screenshot(): void {
 let navDebugAppliedStamp = -1
 let navDebugAppliedVisible = false
 let navDebugCheckedAt = 0
+let navActualDirty = false
 
 function syncNavDebugLayer(force = false): void {
   const pluginOn = state.plugins.some((p) => p.id === 'plugin-nav' && p.enabled)
+  if (!pluginOn) {
+    if (navActualPath.points().length || navActualDirty) {
+      navActualPath.clear()
+      navActualDirty = true
+    }
+  }
   const data = state.navDebug
   const fresh = !!data && state.navDebugTime > 0 && Date.now() - state.navDebugTime < 6000
   const visible = pluginOn && fresh
@@ -1202,12 +1211,14 @@ function syncNavDebugLayer(force = false): void {
       navDebugAppliedVisible = false
       navDebugAppliedStamp = -1
     }
+    navActualDirty = false
     return
   }
-  if (force || state.navDebugTime !== navDebugAppliedStamp) {
-    navDebugLayer.update(data, true)
+  if (force || state.navDebugTime !== navDebugAppliedStamp || navActualDirty) {
+    navDebugLayer.update(data, true, navActualPath.points())
     navDebugAppliedStamp = state.navDebugTime
     navDebugAppliedVisible = true
+    navActualDirty = false
   }
 }
 
@@ -1278,6 +1289,24 @@ function animate(): void {
 
   if (state.layers.tf) {
     tfLayer.update(currentFrames(), (frame) => tfTree.lookup('map', frame), true)
+  }
+
+  // 导航调试：只记录当前导航任务实际走过的轨迹，供叠加层用另一种颜色显示
+  {
+    const pluginOn = state.plugins.some((p) => p.id === 'plugin-nav' && p.enabled)
+    const nd = state.navDebug
+    const fresh = !!nd && state.navDebugTime > 0 && Date.now() - state.navDebugTime < 6000
+    if (pluginOn && fresh && nd && state.robot.source !== '-') {
+      const active = !!(nd.navigating || nd.taskActive || nd.planning)
+      if (navActualPath.update(state.robot.x, state.robot.y, active)) {
+        navActualDirty = true
+      }
+    } else if (!pluginOn) {
+      if (navActualPath.points().length) {
+        navActualPath.clear()
+        navActualDirty = true
+      }
+    }
   }
 
   // 轨迹

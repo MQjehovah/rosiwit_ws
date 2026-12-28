@@ -27,6 +27,14 @@ import { TopicRateTracker, computeTopicTtl, isTopicActive } from './topicStats'
 import { mergeRobotShadow } from './robotShadow'
 import { polygonAreaPerimeter } from './coords'
 import { deleteDisplayFrameCache } from './topicCache'
+import {
+  formatPoseToolConfirm,
+  isToolPluginKind,
+  movePluginOrder as reorderPluginInList,
+  poseToolBanner,
+  type PoseTool,
+  type ToolPluginKind,
+} from './poseTool'
 
 const LAN_URL = 'ws://192.168.1.100:9100'
 /** 远程隧道地址（来自 .env.local，通常带 token，不写进源码） */
@@ -52,8 +60,8 @@ export type LayerKey = 'tf' | 'logs' | 'trail'
 
 export type RendererKind = 'points' | 'grid' | 'laser' | 'path' | 'polygon' | 'json' | 'status' | 'image'
 
-/** 插件 = 绑定一个话题的可视化卡片；系统本身不自动订阅它。 */
-export type PluginKind = 'status' | 'device' | 'slamstate' | 'match' | 'resources' | 'slam' | 'nav'
+/** 插件 = 绑定话题的可视化卡片或工具卡片；系统本身不自动订阅数据插件。 */
+export type PluginKind = 'status' | 'device' | 'slamstate' | 'match' | 'resources' | 'slam' | 'nav' | ToolPluginKind
 export type PluginDock = 'left' | 'canvas'
 
 export interface PluginItem {
@@ -278,6 +286,7 @@ export const state = reactive({
   mutedSources: [] as string[],
 
   estimating: false,
+  poseTool: null as PoseTool | null,
   pendingPose: null as PendingPose | null,
 
   measure: { active: false, mode: 'distance', a: null, b: null, points: [] } as MeasureState,
@@ -682,6 +691,102 @@ export function setDisplayCache(id: string, enabled: boolean): void {
 const PLUGINS_KEY = 'hmi.plugins.v1'
 const PLUGIN_DEFS: PluginItem[] = [
   {
+    id: 'plugin-service',
+    kind: 'service',
+    title: '通用服务调用',
+    topic: '',
+    enabled: true,
+    dock: 'left',
+    x: 16,
+    y: 16,
+    w: 320,
+    h: 420,
+  },
+  {
+    id: 'plugin-drive',
+    kind: 'drive',
+    title: '设备控制',
+    topic: '',
+    enabled: true,
+    dock: 'left',
+    x: 24,
+    y: 24,
+    w: 320,
+    h: 360,
+  },
+  {
+    id: 'plugin-initialpose',
+    kind: 'initialpose',
+    title: '初始位姿',
+    topic: '/initialpose',
+    enabled: true,
+    dock: 'left',
+    x: 32,
+    y: 32,
+    w: 300,
+    h: 180,
+  },
+  {
+    id: 'plugin-relocate',
+    kind: 'relocate',
+    title: '重定位',
+    topic: '/relocation',
+    enabled: true,
+    dock: 'left',
+    x: 40,
+    y: 40,
+    w: 300,
+    h: 180,
+  },
+  {
+    id: 'plugin-navgoal',
+    kind: 'navgoal',
+    title: '导航目标点',
+    topic: '/move_base_simple/goal',
+    enabled: true,
+    dock: 'left',
+    x: 48,
+    y: 48,
+    w: 300,
+    h: 180,
+  },
+  {
+    id: 'plugin-control',
+    kind: 'control',
+    title: '导航 / 建图控制',
+    topic: '',
+    enabled: true,
+    dock: 'left',
+    x: 56,
+    y: 56,
+    w: 320,
+    h: 260,
+  },
+  {
+    id: 'plugin-maps',
+    kind: 'maps',
+    title: '地图管理',
+    topic: '/switch_map',
+    enabled: true,
+    dock: 'left',
+    x: 64,
+    y: 64,
+    w: 340,
+    h: 300,
+  },
+  {
+    id: 'plugin-cache',
+    kind: 'cache',
+    title: '缓存 / 诊断',
+    topic: '',
+    enabled: true,
+    dock: 'left',
+    x: 72,
+    y: 72,
+    w: 340,
+    h: 260,
+  },
+  {
     id: 'plugin-device',
     kind: 'device',
     title: '设备信息',
@@ -759,6 +864,23 @@ function loadPlugins(): PluginItem[] {
       if (Number.isFinite(saved.w)) item.w = Math.max(260, Math.min(1200, saved.w))
       if (Number.isFinite(saved.h)) item.h = Math.max(180, Math.min(1400, saved.h))
     }
+    // 保留用户调整过的顺序；首次升级时把新增的工具插件放在最前面（通用服务调用第一）
+    const byId = new Map(out.map((p) => [p.id, p]))
+    const savedIds = parsed
+      .map((x: any) => (x && typeof x.id === 'string' ? x.id : ''))
+      .filter(Boolean) as string[]
+    const ordered: PluginItem[] = []
+    for (const item of out) {
+      if (isToolPluginKind(item.kind) && !savedIds.includes(item.id)) ordered.push(item)
+    }
+    for (const id of savedIds) {
+      const item = byId.get(id)
+      if (item && !ordered.includes(item)) ordered.push(item)
+    }
+    for (const item of out) {
+      if (!ordered.includes(item)) ordered.push(item)
+    }
+    out.splice(0, out.length, ...ordered)
   } catch {
     /* ignore */
   }
@@ -777,9 +899,9 @@ function savePlugins(): void {
   }
 }
 
-/** 插件本身就是一个话题订阅；启停都走这里 */
+/** 数据插件本身就是一个话题订阅；启停都走这里。工具插件不订阅话题。 */
 function applyPluginSubscription(p: PluginItem): void {
-  if (p.kind === 'resources') return
+  if (p.kind === 'resources' || isToolPluginKind(p.kind)) return
   if (p.kind === 'status') {
     // /slam/info 用桥的内置 status 流（有结构化解码，且不会和通用话题订阅抢同一个
     // RosSource self.subs 键）；同样是手动订阅/停订。
@@ -806,8 +928,19 @@ export function setPluginEnabled(id: string, enabled: boolean): void {
   const p = state.plugins.find((x) => x.id === id)
   if (!p || p.kind === 'resources') return
   p.enabled = enabled
-  applyPluginSubscription(p)
+  if (!enabled && (p.kind === 'initialpose' || p.kind === 'relocate' || p.kind === 'navgoal') &&
+      state.poseTool === p.kind) {
+    cancelPoseTool()
+  }
+  if (!isToolPluginKind(p.kind)) applyPluginSubscription(p)
   savePlugins()
+}
+
+/** 插件列表中同 dock 组内上移/下移（delta = -1 / +1） */
+export function movePluginOrder(id: string, delta: number): boolean {
+  const changed = reorderPluginInList(state.plugins, id, delta)
+  if (changed) savePlugins()
+  return changed
 }
 
 export function dockPluginToCanvas(id: string, x?: number, y?: number): void {
@@ -818,7 +951,7 @@ export function dockPluginToCanvas(id: string, x?: number, y?: number): void {
   if (Number.isFinite(y)) p.y = Math.max(8, Math.round(y as number))
   if (!p.enabled) {
     p.enabled = true
-    applyPluginSubscription(p)
+    if (!isToolPluginKind(p.kind)) applyPluginSubscription(p)
   }
   savePlugins()
 }
@@ -1696,10 +1829,60 @@ export function publishNavGoal(x: number, y: number, theta: number): void {
 
 // ------------------------------------------------------------------ misc
 
+/** 进入地图点选模式：选择插件功能后，在地图上点击/拖动标注再弹窗确认 */
+export function startPoseTool(tool: PoseTool): void {
+  cancelPoseTool()
+  clearMeasure()
+  state.poseTool = tool
+  state.estimating = true
+  pushLog('info', poseToolBanner(tool))
+}
+
+export function cancelPoseTool(): void {
+  state.poseTool = null
+  state.pendingPose = null
+  state.estimating = false
+}
+
 export function setPendingPose(pose: PendingPose | null): void {
-  if (pose) clearMeasure()
-  state.pendingPose = pose
-  state.estimating = !!pose
+  if (pose) {
+    clearMeasure()
+    state.pendingPose = pose
+    state.estimating = true
+  } else {
+    state.pendingPose = null
+    if (!state.poseTool) state.estimating = false
+  }
+}
+
+/** 地图点选松手后弹窗确认，确认才下发 /initialpose、/relocation 或导航目标点 */
+export async function confirmActivePoseTool(): Promise<void> {
+  const tool = state.poseTool
+  const pose = state.pendingPose
+  if (!tool || !pose) return
+  const mapName = state.slam.map_name
+  const preview = formatPoseToolConfirm(tool, pose, mapName)
+  if (!preview.ok) {
+    pushLog('warn', preview.reason)
+    cancelPoseTool()
+    return
+  }
+  if (!window.confirm(preview.text)) {
+    cancelPoseTool()
+    return
+  }
+  if (tool === 'initialpose') {
+    publishInitialPose(pose.x, pose.y, pose.theta)
+  } else if (tool === 'navgoal') {
+    publishNavGoal(pose.x, pose.y, pose.theta)
+  } else {
+    try {
+      await relocate(mapName, pose.x, pose.y, pose.theta)
+    } catch {
+      /* 已写入日志 */
+    }
+  }
+  cancelPoseTool()
 }
 
 // ------------------------------------------------------------------ measure
@@ -1720,7 +1903,7 @@ export function toggleMeasure(): void {
     clearMeasure()
     return
   }
-  setPendingPose(null)
+  cancelPoseTool()
   state.measure.active = true
   state.measure.mode = 'distance'
   resetMeasureData()
