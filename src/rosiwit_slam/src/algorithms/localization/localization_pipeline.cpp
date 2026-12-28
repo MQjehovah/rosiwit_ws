@@ -7672,6 +7672,28 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             if (m_prior) m_prior->onAnchor(out_pose);
         }
     }
+    // 被拒帧的对外位姿必须和高频预测同源. coast 重锚只改匹配初值 guess, 不能把
+    // 帧输出冻结在最后一次接受位姿上: 否则 10Hz 帧输出与 20Hz ESKF 预测在连续拒帧时
+    // 分叉, /curr_localization_pose 与 /slam/info 会在旧位姿和预测位姿之间来回跳.
+    if (!accepted) {
+        if (m_fusion && m_fusion->name() != "direct") {
+            PoseStamped fp;
+            {
+                std::lock_guard<std::mutex> fk(m_fusion_mu);
+                fp = m_fusion->predict(f.end_time);
+            }
+            if (fp.trans.allFinite() && fp.rot.allFinite()) {
+                fp.time = f.end_time;
+                out_pose = fp;
+                std::lock_guard<std::mutex> prior_lk(m_prior_mu);
+                if (m_prior) m_prior->onAnchor(out_pose);
+            }
+        } else if (m_prior) {
+            std::lock_guard<std::mutex> prior_lk(m_prior_mu);
+            out_pose = m_prior->predict(f.end_time);
+            out_pose.time = f.end_time;
+        }
+    }
     // 学习用最终融合/锚定后的位姿写入 map（不再用融合前原始匹配位姿），
     // 避免弱轴方向上的漂移被烘进自学习 landmark 地图.
     if (landmark_learn_allowed && m_intensity_landmarks && !landmark_learn_pts.empty()) {

@@ -1104,6 +1104,77 @@ TEST(AbsoluteApply, Rejected3dFeedsSameEstimatorAsHighRate) {
     EXPECT_NEAR(e.trans.y(), 3.0, 0.01);
 }
 
+// 匹配连续被拒时, coast 重锚只用于给 ICP 一个起点, 不能把对外帧输出冻结在
+// 最后一次接受位姿上; 否则帧输出(10Hz)与 ESKF 高频预测(20Hz)分叉, 在走廊里
+// 表现为位姿在旧位置和预测位置之间来回跳 (录包 14004B44: 最大跳 1.78m).
+TEST(AbsoluteApply, RejectedFramesKeepOutputOnHighRatePrediction) {
+    const std::string extra =
+        "  pose_fusion: eskf\n"
+        "  odom_mode: fuse\n"
+        "  fusion:\n    trans_update_mode: 1\n";
+    const std::string cfg = writeFiles("abs_reject_coast", makeScene(), extra,
+                                       "radius_submap", "gicp", 0.9);
+    ASSERT_FALSE(cfg.empty());
+    LocalizationPipeline lp;
+    ASSERT_TRUE(lp.init(cfg));
+    lp.setMap("/tmp/rosiwit_test_absolute_anchor_abs_reject_coast.pcd");
+    lp.setInitPose(makePose(2.0, 4.0, 0.0, 0.0));
+
+    const double v = 0.8;
+    auto odomAt = [&](int i) {
+        const double t = i * 0.1;
+        PoseStamped o = makePose(0.0 + v * t, 0.0, 0.0, 0.0);
+        o.time = t;
+        return o;
+    };
+    double imu_t = 0.0;
+    auto feedImuTo = [&](double t_end) {
+        while (imu_t + 0.02 <= t_end + 1e-6) {
+            imu_t += 0.02;
+            IMUSample s;
+            s.time = imu_t;
+            s.gyro = V3D::Zero();
+            s.acc = V3D(0.0, 0.0, 9.81);
+            lp.onImu(s);
+        }
+    };
+    // 先正常跟踪 20 帧, 让 ESKF 的速度观测稳定并可被 high-rate predict 使用.
+    for (int i = 0; i < 20; ++i) {
+        const double t = i * 0.1;
+        lp.onOdom(odomAt(i));
+        feedImuTo(t + 0.1);
+        LidarFrame f;
+        f.cloud = sceneScanAt(2.0 + v * (t + 0.1), 4.0);
+        f.start_time = t;
+        f.end_time = t + 0.1;
+        lp.onLidar(f);
+    }
+    ASSERT_EQ(lp.getStatus(), ILocalization::LOCALIZED);
+    PoseStamped before;
+    ASSERT_TRUE(lp.getPose(before));
+
+    // 连续垃圾扫描 (3D 匹配被拒) 并保持轮速/IMU 运动; coast 重锚在 5 帧后触发.
+    for (int i = 20; i < 32; ++i) {
+        const double t = i * 0.1;
+        lp.onOdom(odomAt(i));
+        feedImuTo(t + 0.1);
+        LidarFrame f;
+        f.cloud = makeGarbageScan(1500, 7u + static_cast<unsigned>(i));
+        f.start_time = t;
+        f.end_time = t + 0.1;
+        lp.onLidar(f);
+    }
+    const double t_end = 32 * 0.1;
+    PoseStamped e, pred;
+    ASSERT_TRUE(lp.getPose(e));
+    ASSERT_TRUE(lp.predictAt(t_end, pred));
+    EXPECT_LT(std::fabs(e.trans.x() - pred.trans.x()), 0.03)
+        << "拒帧输出必须与高频预测同源: out_x=" << e.trans.x()
+        << " pred_x=" << pred.trans.x() << " before_x=" << before.trans.x();
+    EXPECT_GT(e.trans.x(), before.trans.x() + 0.4)
+        << "拒帧期间不能冻结在最后一次接受位姿";
+}
+
 // E05 数值反例: 平面协方差 X/Y sigma 0.05/0.8m, 残差 (1.2, 2.0). 方向门控只留 X (0.5625m, 触发重锚),
 // 旧实现重锚时把**原始** XY 和完整航向差写回 -> Y 被拉走 2m, 不可信航向也被整份采纳.
 TEST(AbsoluteApply, BigUntrustedCorrectionKeepsUntrustedAxes) {
