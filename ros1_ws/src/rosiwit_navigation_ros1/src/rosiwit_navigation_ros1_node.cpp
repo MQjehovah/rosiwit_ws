@@ -71,6 +71,7 @@
 #include "rosiwit_navigation/nav_core/costmap_layers.hpp"
 #include "rosiwit_navigation/nav_core/planner_view_cache.hpp"
 #include "rosiwit_navigation/nav_core/obstacle_window.hpp"
+#include "rosiwit_navigation/nav_core/planning_attempts.hpp"
 #include "rosiwit_navigation/nav_core/action_task.hpp"
 #include "rosiwit_navigation/nav_core/coverage_grid.hpp"
 #include "rosiwit_navigation/nav_core/motion_metrics.hpp"
@@ -888,8 +889,7 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
       ROS_WARN("[rosiwit_navigation_ros1] planner '%s' not found", planner_name_.c_str());
     }
 
-    // 异步规划实例: 与主 planner 分开，后台 plan() 不会和 updateCostmap 的
-    // setCostmap 竞争；控制/安全定时器在规划期间继续运行。
+    // The async planner receives its snapshot only on the planning worker.
     async_planner_ = nav_core::NavigationFactory::createPlanner(planner_name_);
     if (async_planner_) {
       core::PlannerConfig acfg;
@@ -1325,13 +1325,10 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
         if (next->supportsFootprint() && !configured_footprint_.empty()) {
           next->setRobotFootprint(planner_footprint_);
         }
-        if (m_has_planner_costmap_) {
-          std::lock_guard<std::mutex> map_lk(map_mu_);
-          next->setCostmap(planner_costmap_);
-        }
         async_planner_ = std::move(next);
+        fallback_planner_.reset();
         // 窄通道回落: 非 grid 规划器配一个 A* 备用 (栅格 A* 穿窄门是 ms 级)
-        if (planner != "astar" && planner != "navfn") {
+        if (planner != "astar" && planner != "a_star" && planner != "navfn") {
           auto fb = nav_core::NavigationFactory::createPlanner("astar");
           if (fb) {
             core::PlannerConfig fcfg;
@@ -1694,6 +1691,7 @@ private:
     if (costmap_worker_.joinable()) costmap_worker_.join();
     // 规划/逃逸规划的 lambda 都捕获了 this: 关停时必须先等它们结束再析构,
     // 否则正在跑的 plan() 回来会写已释放的成员 (UAF)。先 cancel 再有限等待。
+    ++plan_cancel_epoch_;
     if (async_planner_) { async_planner_->cancel(); }
     if (async_plan_future_.valid()) {
       if (async_plan_future_.wait_for(std::chrono::seconds(3)) !=
@@ -3390,6 +3388,7 @@ private:
     if (async_plan_future_.valid()) {
       // 旧规划还在跑: 取消, 让 pollPlanning 丢掉旧结果后重发 (与 startPlanning 一致).
       segment_connection_relaunch_ = true;
+      ++plan_cancel_epoch_;
       async_planner_->cancel();
     } else {
       launchPlan();
@@ -5243,7 +5242,8 @@ private:
         // /scan 是实时传感器障碍层: 只进入 local costmap/controller/safety,
         // 不能直接写成 global planner 的 lethal。否则 15Hz 的瞬态点会被 A*
         // 当成全局永久障碍, 形成大面积假墙并让全局路径无法生成.
-        planner_strategy_->setCostmap(cm);
+        // The capability probe never plans. Only the actual worker needs
+        // planner-specific distance fields or search buffers.
         planner_costmap_ = std::move(cm);
         m_has_planner_costmap_ = true;
 
@@ -5615,19 +5615,12 @@ private:
       const double dyg = goal.y - start.y;
       if (std::hypot(dxg, dyg) > 0.5) { goal.theta = std::atan2(dyg, dxg); }
     }
-    const core::Costmap planning_costmap = buildStartClearedCostmap(
+    core::Costmap planning_costmap = buildStartClearedCostmap(
       start, planning_start_clear_margin_, planning_clear_start_footprint_);
     {
       // pathFootprintClear() 会在控制线程读它; 与上面的构建/复核同锁
       std::lock_guard<std::mutex> map_lk(map_mu_);
       last_planning_costmap_ = planning_costmap;
-    }
-    async_planner_->setCostmap(planning_costmap);
-    if (fallback_planner_) {
-      fallback_planner_->setCostmap(planning_costmap);
-      if (!configured_footprint_.empty()) {
-        fallback_planner_->setRobotFootprint(planner_footprint_);
-      }
     }
     active_plan_generation_ = plan_generation_;
     const uint64_t cancel_epoch = plan_cancel_epoch_.load();
@@ -5649,7 +5642,7 @@ private:
     const double a_star_inner = robot_radius_;
     async_plan_future_ = std::async(std::launch::async,
       [this, planner, fallback, pname, start, goal, tight_fp, full_fp,
-       a_star_circum, a_star_inner, cancel_epoch]() {
+       a_star_circum, a_star_inner, cancel_epoch, snapshot = std::move(planning_costmap)]() {
       ROS_WARN("[plan-dbg] lambda begin");
       auto cancelled = [&]() { return plan_cancel_epoch_.load() != cancel_epoch; };
       if (!planner) {
@@ -5659,78 +5652,22 @@ private:
 #ifdef ROSIWIT_NAV_STALL_TEST
       stalls_.beforePlan();
 #endif
-      auto primary = planner->plan(start, goal);
-      if (cancelled()) {
-        return core::Result<core::Path>::error(
-          core::ErrorCode::PLANNING_FAILED, "planning cancelled");
-      }
-      if (primary.is_ok()) {
-        last_plan_used_fallback_.store(false);
-        return primary;
-      }
-      // 第二档: 用**实际车体轮廓**(configured, 不含 0.06 安全余量)再试一次。
-      // 很多 "No valid path found" 是余量把窄处判死, 而不是真的过不去;
-      // 实车轮廓本身仍是正确的几何约束。
-      if (planner->supportsFootprint() && tight_fp.size() >= 3) {
-        planner->setRobotFootprint(tight_fp);
-        auto retry = planner->plan(start, goal);
-        planner->setRobotFootprint(full_fp);   // 复原, 不影响下一次
-        if (cancelled()) {
-          return core::Result<core::Path>::error(
-            core::ErrorCode::PLANNING_FAILED, "planning cancelled");
-        }
-        if (retry.is_ok()) {
-          last_plan_used_fallback_.store(false);
-          return retry;
+      auto outcome = core::planOnSnapshot(*planner, fallback.get(), snapshot, start, goal,
+                                          tight_fp, full_fp, a_star_inner, a_star_circum, cancelled);
+      if (outcome.stage != core::PlanStage::Cancelled) {
+        const bool used_fallback = outcome.stage == core::PlanStage::InnerRadius ||
+                                   outcome.stage == core::PlanStage::OuterRadius;
+        last_plan_used_fallback_.store(used_fallback);
+        if (used_fallback && outcome.result.is_ok()) {
+          ROS_WARN("[plan] %s failed (%s), fallback to A* r=%.3f, pending footprint check",
+                   pname.c_str(), outcome.primary_error.c_str(),
+                   outcome.stage == core::PlanStage::InnerRadius ? a_star_inner : a_star_circum);
+        } else if (used_fallback) {
+          ROS_WARN("[plan] A* fallback failed after %s (%s)",
+                   pname.c_str(), outcome.primary_error.c_str());
         }
       }
-      if (!fallback) {
-        last_plan_used_fallback_.store(false);
-        return primary;
-      }
-      // 回退 A*: 先用**内切圆**(robot_radius, 能过窄处), 路径由上层
-      // pathFootprintClear() 用车体轮廓逐点复核; 内切圆也无解时再用**外接圆**
-      // (任何朝向都安全, 但需要 ~1.45m 通道, 正常 hybrid 早就成功了).
-      // 以前先试外接圆: 0.727m 的 A* 在 1.2m 通道里必然无解, 白跑一遍超时,
-      // 而且日志里 "safety=15 cells (robot=0.73m)" 会让人误判成配置错误.
-      if (cancelled()) {
-        return core::Result<core::Path>::error(
-          core::ErrorCode::PLANNING_FAILED, "planning cancelled");
-      }
-      fallback->setRobotRadius(a_star_inner);
-      auto inner = fallback->plan(start, goal);
-      if (cancelled()) {
-        return core::Result<core::Path>::error(
-          core::ErrorCode::PLANNING_FAILED, "planning cancelled");
-      }
-      if (inner.is_ok()) {
-        ROS_WARN("[plan] %s failed (%s), fallback to A* r=%.3f (内切圆, 需轮廓校验)",
-                 pname.c_str(), primary.error_message().c_str(), a_star_inner);
-        last_plan_used_fallback_.store(true);
-        return inner;
-      }
-      if (a_star_circum > 1e-3) {
-        if (cancelled()) {
-          return core::Result<core::Path>::error(
-            core::ErrorCode::PLANNING_FAILED, "planning cancelled");
-        }
-        fallback->setRobotRadius(a_star_circum);
-        auto safe = fallback->plan(start, goal);
-        if (cancelled()) {
-          return core::Result<core::Path>::error(
-            core::ErrorCode::PLANNING_FAILED, "planning cancelled");
-        }
-        if (safe.is_ok()) {
-          ROS_WARN("[plan] %s failed (%s), fallback to A* r=%.3f (外接圆: 任何朝向都安全)",
-                   pname.c_str(), primary.error_message().c_str(), a_star_circum);
-          last_plan_used_fallback_.store(true);
-          return safe;
-        }
-        ROS_WARN("[plan] A* 内切圆/外接圆均无解 (r=%.3f/%.3f)",
-                 a_star_inner, a_star_circum);
-      }
-      last_plan_used_fallback_.store(true);
-      return inner;
+      return std::move(outcome.result);
     });
   }
 
@@ -5780,6 +5717,7 @@ private:
     planning_active_ = true;
     if (async_plan_future_.valid()) {
       // 旧规划仍在跑: 取消并等 pollPlanning 丢弃, 不阻塞控制定时器.
+      ++plan_cancel_epoch_;
       async_planner_->cancel();
       return;
     }
