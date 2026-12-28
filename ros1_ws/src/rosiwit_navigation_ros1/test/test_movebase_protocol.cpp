@@ -232,6 +232,32 @@ TEST(MovebaseProtocol, PathJsonParsesSegmentsAndFillsYaw)
   EXPECT_DOUBLE_EQ(segments[1][1].x, -2.5);
 }
 
+TEST(MovebaseProtocol, PathJsonPreservesExplicitThetaAndFillsMissing)
+{
+  const std::string text =
+      "{\"path\": [["
+      "{\"x\": 1, \"y\": 2, \"theta\": 1.5707963},"
+      "{\"x\": 3, \"y\": 2},"
+      "{\"x\": 3, \"y\": 4, \"theta\": -0.5}]]}";
+  std::vector<std::vector<Pose2D>> segments;
+  std::string error;
+  ASSERT_TRUE(parsePathJson(text, segments, &error)) << error;
+  ASSERT_EQ(segments.size(), 1u);
+  ASSERT_EQ(segments[0].size(), 3u);
+  EXPECT_NEAR(segments[0][0].theta, 1.5707963, 1e-7);
+  // Missing theta is filled from the direction to the next waypoint.
+  EXPECT_NEAR(segments[0][1].theta, M_PI / 2.0, 1e-7);
+  EXPECT_NEAR(segments[0][2].theta, -0.5, 1e-7);
+
+  std::vector<std::vector<Pose2D>> single;
+  ASSERT_TRUE(parsePathJson(
+      "{\"path\": [[{\"x\": 5, \"y\": 6, \"yaw\": -1.2}]]}", single, &error))
+      << error;
+  ASSERT_EQ(single.size(), 1u);
+  ASSERT_EQ(single[0].size(), 1u);
+  EXPECT_NEAR(single[0][0].theta, -1.2, 1e-7);
+}
+
 TEST(MovebaseProtocol, PathJsonParsesMapAreaPolygon)
 {
   const std::string text =

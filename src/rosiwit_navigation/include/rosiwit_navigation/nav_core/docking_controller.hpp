@@ -93,6 +93,10 @@ private:
   double start_time_ = 0.0;
   bool has_pile_ = false;
   ChargerPose pile_;
+  // Outlier charger jumps are ignored until 3 consistent frames confirm them.
+  ChargerPose jump_candidate_;
+  bool has_jump_candidate_ = false;
+  int jump_candidate_frames_ = 0;
 };
 
 /// 旧退桩前置校验: 目标点在车后、距离 <= dock_set_dist、朝向差 <= max_yaw_diff.

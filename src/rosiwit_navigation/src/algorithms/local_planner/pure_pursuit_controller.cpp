@@ -96,33 +96,62 @@ void PurePursuitController::projectToPath(const core::Pose2D& pose)
     current_waypoint_idx_ = 0;
     return;
   }
-  // Search only around the current progress so parallel coverage rows or
-  // self-intersections cannot pull the projection to a far-away index.
+  // Search around current progress in arc length so parallel coverage rows
+  // cannot normally steal the projection, while still allowing the pose to
+  // fall back onto the true path after a long backoff/recovery displacement.
+  auto projectRange = [&](size_t lo, size_t hi, double & out_d2,
+                          size_t & out_i, double & out_t) {
+    hi = std::min(hi, n - 2);
+    lo = std::min(lo, hi);
+    out_d2 = std::numeric_limits<double>::max();
+    out_i = lo;
+    out_t = 0.0;
+    for (size_t i = lo; i <= hi; ++i) {
+      const auto& a = path_.points[i].pose;
+      const auto& b = path_.points[i + 1].pose;
+      const double dx = b.x - a.x;
+      const double dy = b.y - a.y;
+      const double len2 = dx * dx + dy * dy;
+      double t = 0.0;
+      if (len2 > 1e-12) {
+        t = ((pose.x - a.x) * dx + (pose.y - a.y) * dy) / len2;
+        t = std::max(0.0, std::min(1.0, t));
+      }
+      const double px = a.x + t * dx;
+      const double py = a.y + t * dy;
+      const double d2 = (pose.x - px) * (pose.x - px) +
+                        (pose.y - py) * (pose.y - py);
+      if (d2 < out_d2 - 1e-12 ||
+          (std::fabs(d2 - out_d2) <= 1e-12 && i == out_i && t > out_t)) {
+        out_d2 = d2;
+        out_i = i;
+        out_t = t;
+      }
+    }
+  };
+
   const size_t center = std::min(current_waypoint_idx_, n - 1);
-  const size_t lo = (center > 2) ? center - 2 : 0;
-  const size_t hi = std::min(n - 2, center + 160);
-  double best_d2 = std::numeric_limits<double>::max();
+  const double s_center = s_[std::min(center, s_.size() - 1)];
+  constexpr double kBackArc = 1.5;
+  constexpr double kFwdArc = 4.0;
+  size_t lo = center;
+  while (lo > 0 && s_center - s_[lo - 1] <= kBackArc) { --lo; }
+  size_t hi = center;
+  while (hi + 1 < n && s_[hi + 1] - s_center <= kFwdArc) { ++hi; }
+
+  double best_d2 = 0.0;
   size_t best_i = lo;
   double best_t = 0.0;
-  for (size_t i = lo; i <= hi; ++i) {
-    const auto& a = path_.points[i].pose;
-    const auto& b = path_.points[i + 1].pose;
-    const double dx = b.x - a.x;
-    const double dy = b.y - a.y;
-    const double len2 = dx * dx + dy * dy;
-    double t = 0.0;
-    if (len2 > 1e-12) {
-      t = ((pose.x - a.x) * dx + (pose.y - a.y) * dy) / len2;
-      t = std::max(0.0, std::min(1.0, t));
-    }
-    const double px = a.x + t * dx;
-    const double py = a.y + t * dy;
-    const double d2 = (pose.x - px) * (pose.x - px) + (pose.y - py) * (pose.y - py);
-    if (d2 < best_d2 - 1e-12 ||
-        (std::fabs(d2 - best_d2) <= 1e-12 && i == best_i && t > best_t)) {
-      best_d2 = d2;
-      best_i = i;
-      best_t = t;
+  projectRange(lo, hi, best_d2, best_i, best_t);
+  if (best_d2 > 0.35 * 0.35) {
+    double global_d2 = 0.0;
+    size_t global_i = 0;
+    double global_t = 0.0;
+    projectRange(0, n - 2, global_d2, global_i, global_t);
+    if (global_d2 + 1e-6 < best_d2) {
+      best_d2 = global_d2;
+      best_i = global_i;
+      best_t = global_t;
     }
   }
   progress_s_ = s_[best_i] + best_t * (s_[best_i + 1] - s_[best_i]);

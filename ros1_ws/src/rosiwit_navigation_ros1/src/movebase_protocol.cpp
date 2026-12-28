@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <limits>
@@ -110,11 +111,13 @@ bool skipValue(const std::string & s, size_t & i)
   return i > start;
 }
 
-bool parsePointObject(const std::string & s, size_t & i, core::Pose2D & point)
+bool parsePointObject(const std::string & s, size_t & i, core::Pose2D & point,
+                      bool * has_theta = nullptr)
 {
   if (!expectChar(s, i, '{')) { return false; }
   bool has_x = false;
   bool has_y = false;
+  bool explicit_theta = false;
   while (true) {
     skipWs(s, i);
     if (i >= s.size()) { return false; }
@@ -123,19 +126,26 @@ bool parsePointObject(const std::string & s, size_t & i, core::Pose2D & point)
     std::string key;
     if (!parseQuoted(s, i, key)) { return false; }
     if (!expectChar(s, i, ':')) { return false; }
-    if (key == "x" || key == "y") {
+    if (key == "x" || key == "y" || key == "theta" || key == "yaw") {
       double value = 0.0;
       if (!parseNumber(s, i, value)) { return false; }
       if (key == "x") { point.x = value; has_x = true; }
-      else { point.y = value; has_y = true; }
+      else if (key == "y") { point.y = value; has_y = true; }
+      else {
+        point.theta = value;
+        explicit_theta = true;
+      }
     } else if (!skipValue(s, i)) {
       return false;
     }
   }
+  if (has_theta) { *has_theta = explicit_theta; }
   return has_x && has_y;
 }
 
-bool parseSegment(const std::string & s, size_t & i, std::vector<core::Pose2D> & segment)
+bool parseSegment(const std::string & s, size_t & i,
+                  std::vector<core::Pose2D> & segment,
+                  std::vector<uint8_t> * theta_flags = nullptr)
 {
   if (!expectChar(s, i, '[')) { return false; }
   while (true) {
@@ -144,13 +154,16 @@ bool parseSegment(const std::string & s, size_t & i, std::vector<core::Pose2D> &
     if (s[i] == ']') { ++i; return true; }
     if (s[i] == ',') { ++i; continue; }
     core::Pose2D point;
-    if (!parsePointObject(s, i, point)) { return false; }
+    bool explicit_theta = false;
+    if (!parsePointObject(s, i, point, &explicit_theta)) { return false; }
     segment.push_back(point);
+    if (theta_flags) { theta_flags->push_back(explicit_theta ? 1u : 0u); }
   }
 }
 
 bool parseFlatSegmentBody(const std::string & s, size_t & i,
-                          std::vector<core::Pose2D> & segment)
+                          std::vector<core::Pose2D> & segment,
+                          std::vector<uint8_t> * theta_flags = nullptr)
 {
   // 已经位于 '[' 之后; 支持 "path": [{"x":..,"y":..}, ...] 的扁平写法.
   while (true) {
@@ -159,8 +172,10 @@ bool parseFlatSegmentBody(const std::string & s, size_t & i,
     if (s[i] == ']') { ++i; return true; }
     if (s[i] == ',') { ++i; continue; }
     core::Pose2D point;
-    if (!parsePointObject(s, i, point)) { return false; }
+    bool explicit_theta = false;
+    if (!parsePointObject(s, i, point, &explicit_theta)) { return false; }
     segment.push_back(point);
+    if (theta_flags) { theta_flags->push_back(explicit_theta ? 1u : 0u); }
   }
 }
 
@@ -196,16 +211,34 @@ void setError(std::string * error, const std::string & message)
 
 }  // namespace
 
-void fillPathYaw(std::vector<core::Pose2D> & path)
+namespace
 {
+
+void fillPathYawImpl(std::vector<core::Pose2D> & path,
+                     const std::vector<uint8_t> & explicit_theta)
+{
+  std::vector<double> yaw(path.size(), 0.0);
+  std::vector<uint8_t> has_yaw(path.size(), 0u);
   for (size_t i = 0; i < path.size(); ++i) {
     const size_t from = (i + 1 < path.size()) ? i : (i > 0 ? i - 1 : i);
     const size_t to = (i + 1 < path.size()) ? i + 1 : i;
     const double dx = path[to].x - path[from].x;
     const double dy = path[to].y - path[from].y;
     if (std::fabs(dx) < kEps && std::fabs(dy) < kEps) { continue; }
-    path[i].theta = std::atan2(dy, dx);
+    yaw[i] = std::atan2(dy, dx);
+    has_yaw[i] = 1u;
   }
+  for (size_t i = 0; i < path.size(); ++i) {
+    if (i < explicit_theta.size() && explicit_theta[i] != 0u) { continue; }
+    if (has_yaw[i] != 0u) { path[i].theta = yaw[i]; }
+  }
+}
+
+}  // namespace
+
+void fillPathYaw(std::vector<core::Pose2D> & path)
+{
+  fillPathYawImpl(path, {});
 }
 
 std::vector<core::Pose2D> slicePath(const std::vector<core::Pose2D> & path, long start_index)
@@ -275,12 +308,13 @@ bool parsePathJson(const std::string & text,
     skipWs(text, probe);
     if (probe < text.size() && text[probe] == '{') {
       std::vector<core::Pose2D> flat;
-      if (!parseFlatSegmentBody(text, i, flat)) {
+      std::vector<uint8_t> theta_flags;
+      if (!parseFlatSegmentBody(text, i, flat, &theta_flags)) {
         setError(error, "扁平 path 数组解析失败");
         return false;
       }
       if (!flat.empty()) {
-        fillPathYaw(flat);
+        fillPathYawImpl(flat, theta_flags);
         segments.push_back(std::move(flat));
       }
       return !segments.empty();
@@ -300,12 +334,13 @@ bool parsePathJson(const std::string & text,
       return false;
     }
     std::vector<core::Pose2D> segment;
-    if (!parseSegment(text, i, segment)) {
+    std::vector<uint8_t> theta_flags;
+    if (!parseSegment(text, i, segment, &theta_flags)) {
       setError(error, "path 段解析失败");
       return false;
     }
     if (!segment.empty()) {
-      fillPathYaw(segment);
+      fillPathYawImpl(segment, theta_flags);
       segments.push_back(std::move(segment));
     }
   }

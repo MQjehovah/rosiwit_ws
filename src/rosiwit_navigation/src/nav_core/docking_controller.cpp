@@ -59,6 +59,9 @@ void DockingController::reset()
   start_time_ = 0.0;
   has_pile_ = false;
   pile_ = ChargerPose();
+  jump_candidate_ = ChargerPose();
+  has_jump_candidate_ = false;
+  jump_candidate_frames_ = 0;
 }
 
 void DockingController::start(double now)
@@ -94,32 +97,52 @@ DockingOutput DockingController::step(const Pose2D & robot,
     return out;
   }
 
-  const double dist_to_last_pile = has_pile_
-    ? std::hypot(robot.x - pile_.x, robot.y - pile_.y)
-    : 1e9;
-
   if (charger.valid) {
-    if (has_pile_ && std::hypot(charger.x - pile_.x, charger.y - pile_.y) >
-        config_.jump_threshold) {
-      // 桩位姿跳变 (>0.2m): 丢弃, 回等待感知; 下一帧重新获取.
-      has_pile_ = false;
-      phase_ = DockPhase::WAIT_PERCEPTION;
-      out.phase = phase_;
-      return out;
-    }
-    pile_ = charger;
-    has_pile_ = true;
-    if (phase_ == DockPhase::WAIT_PERCEPTION) phase_ = DockPhase::APPROACH;
-  } else {
-    if (phase_ == DockPhase::APPROACH || phase_ == DockPhase::ALIGN) {
-      // 旧逻辑: 感知丢失但已经贴近桩 (<1m) 就继续直接前怼.
-      phase_ = (has_pile_ && dist_to_last_pile <= config_.push_lost_distance)
-        ? DockPhase::PUSH : DockPhase::WAIT_PERCEPTION;
-    } else if (phase_ == DockPhase::PUSH) {
-      if (!has_pile_ || dist_to_last_pile > config_.push_lost_distance) {
-        phase_ = DockPhase::WAIT_PERCEPTION;
+    const double jump = has_pile_
+      ? std::hypot(charger.x - pile_.x, charger.y - pile_.y) : 0.0;
+    if (has_pile_ && jump > config_.jump_threshold) {
+      // 桩面反光板分块会造成单帧跳变. 不再立即清空桩位/切 WAIT_PERCEPTION:
+      // 忽略离群帧, 连续 3 帧一致后才真正接受新桩位.
+      if (has_jump_candidate_ &&
+          std::hypot(charger.x - jump_candidate_.x,
+                     charger.y - jump_candidate_.y) <=
+            std::max(0.05, config_.jump_threshold * 0.5)) {
+        ++jump_candidate_frames_;
+      } else {
+        jump_candidate_ = charger;
+        has_jump_candidate_ = true;
+        jump_candidate_frames_ = 1;
       }
+      if (jump_candidate_frames_ >= 3) {
+        pile_ = charger;
+        has_pile_ = true;
+        jump_candidate_ = ChargerPose();
+        has_jump_candidate_ = false;
+        jump_candidate_frames_ = 0;
+        if (phase_ == DockPhase::WAIT_PERCEPTION ||
+            phase_ == DockPhase::PUSH) {
+          phase_ = DockPhase::APPROACH;
+        }
+      }
+      // else: keep previous pile/phase for this outlier frame.
+    } else {
+      pile_ = charger;
+      has_pile_ = true;
+      jump_candidate_ = ChargerPose();
+      has_jump_candidate_ = false;
+      jump_candidate_frames_ = 0;
+      if (phase_ == DockPhase::WAIT_PERCEPTION) phase_ = DockPhase::APPROACH;
     }
+  } else {
+    // Driving/pushing phases require a live pile observation. Do not keep
+    // pushing blind when detection is lost.
+    if (phase_ == DockPhase::APPROACH || phase_ == DockPhase::ALIGN ||
+        phase_ == DockPhase::PUSH) {
+      phase_ = DockPhase::WAIT_PERCEPTION;
+    }
+    jump_candidate_ = ChargerPose();
+    has_jump_candidate_ = false;
+    jump_candidate_frames_ = 0;
   }
 
   // 状态切换允许同一拍串联 (APPROACH -> ALIGN -> PUSH).

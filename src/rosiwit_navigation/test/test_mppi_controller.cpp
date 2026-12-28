@@ -12,6 +12,7 @@ using rosiwit_navigation::controllers::MppiController;
 using rosiwit_navigation::core::ControllerConfig;
 using rosiwit_navigation::core::CostmapGrid;
 using rosiwit_navigation::core::Path;
+using rosiwit_navigation::core::PathPoint;
 using rosiwit_navigation::core::Pose2D;
 using rosiwit_navigation::core::VelocityCommand;
 
@@ -36,6 +37,17 @@ Path makeStraightPath()
   Path path;
   for (double x = 0.0; x <= 2.0 + 1e-9; x += 0.1) {
     path.points.emplace_back(Pose2D(x, 0.0, 0.0));
+  }
+  return path;
+}
+
+Path makeDrivingPath()
+{
+  Path path;
+  for (double x = 0.0; x <= 2.0 + 1e-9; x += 0.1) {
+    PathPoint pp(Pose2D(x, 0.0, 0.0));
+    pp.velocity_x = 1.0;
+    path.points.push_back(pp);
   }
   return path;
 }
@@ -205,6 +217,39 @@ TEST(MppiController, AllSamplesBlockedRequestsHardStop)
   EXPECT_DOUBLE_EQ(command.linear_x, 0.0);
   EXPECT_DOUBLE_EQ(command.angular_z, 0.0);
   EXPECT_TRUE(controller.hardStopRequested());
+}
+
+TEST(MppiController, LargeHeadingErrorAlignsInPlaceWithAccelLimit)
+{
+  auto controller = makeController();
+  controller.setPath(makeDrivingPath());
+  controller.setLocalCostmap(makeLocalGrid(0));
+  // 1.5rad heading error enters the in-place align branch. The old branch
+  // returned the raw target angular speed (-1.0) without the accel window.
+  const auto command = controller.computeVelocityCommand(
+    Pose2D(0.0, 0.0, 1.5), VelocityCommand(0.0, 0.0, 0.0));
+  EXPECT_DOUBLE_EQ(command.linear_x, 0.0);
+  EXPECT_LT(command.angular_z, -0.05);
+  // max_accel_theta=0.8, dt=0.1 -> one-tick window is 0.08rad/s.
+  EXPECT_LE(std::fabs(command.angular_z), 0.08 + 1e-6);
+}
+
+TEST(MppiController, AlignmentDirectionStaysLatchedUntilTinyWindow)
+{
+  auto controller = makeController();
+  controller.setPath(makeDrivingPath());
+  controller.setLocalCostmap(makeLocalGrid(0));
+  const auto first = controller.computeVelocityCommand(
+    Pose2D(0.0, 0.0, 1.5), VelocityCommand(0.0, 0.0, 0.0));
+  ASSERT_DOUBLE_EQ(first.linear_x, 0.0);
+  ASSERT_LT(first.angular_z, 0.0);
+
+  // Even after error has fallen below 0.5rad, the latched alignment keeps
+  // rotating in place until the 0.15rad window.
+  const auto second = controller.computeVelocityCommand(
+    Pose2D(0.0, 0.0, 0.4), first);
+  EXPECT_DOUBLE_EQ(second.linear_x, 0.0);
+  EXPECT_LT(second.angular_z, -0.05);
 }
 
 }  // namespace

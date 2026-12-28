@@ -72,6 +72,7 @@ bool CoverageGrid::initialize(const CostmapGridInfo & info,
   unknown_mask_.assign(n, 0);
   covered_history_.assign(n, 0);
   blocked_history_.assign(n, 0);
+  blocked_until_.assign(n, 0.0);
   for (unsigned int my = 0; my < info_.height; ++my) {
     for (unsigned int mx = 0; mx < info_.width; ++mx) {
       const double x = info_.origin.position.x + (mx + 0.5) * info_.resolution;
@@ -178,7 +179,8 @@ bool CoverageGrid::pointInPolygon(double x, double y) const
 }
 
 void CoverageGrid::markDisk(double x, double y, double radius, CoverageCell state,
-                            bool only_uncovered, bool skip_dynamic)
+                            bool only_uncovered, bool skip_dynamic,
+                            double blocked_until)
 {
   if (!ready_ || radius <= 0.0) { return; }
   int cx = 0;
@@ -202,8 +204,17 @@ void CoverageGrid::markDisk(double x, double y, double radius, CoverageCell stat
         continue;
       }
       cells_[idx] = state;
-      if (state == CoverageCell::COVERED) covered_history_[idx] = 1;
-      else if (state == CoverageCell::BLOCKED) blocked_history_[idx] = 1;
+      if (state == CoverageCell::COVERED) {
+        covered_history_[idx] = 1;
+        blocked_history_[idx] = 0;
+        blocked_until_[idx] = 0.0;
+      } else if (state == CoverageCell::BLOCKED) {
+        // BLOCKED overwrites covered: otherwise updateStaticObstacles()
+        // resurrects the cell as COVERED on the next map refresh.
+        covered_history_[idx] = 0;
+        blocked_history_[idx] = 1;
+        blocked_until_[idx] = blocked_until;
+      }
     }
   }
 }
@@ -223,13 +234,20 @@ void CoverageGrid::updateStaticObstacles(const std::vector<int8_t> & map_data)
     if (obstacle_mask_[i] != 0) {
       cells_[i] = CoverageCell::OBSTACLE;
       blocked_history_[i] = 0;
+      blocked_until_[i] = 0.0;
     } else if (unknown_mask_[i] != 0) {
       cells_[i] = CoverageCell::UNKNOWN;
+      blocked_history_[i] = 0;
+      blocked_until_[i] = 0.0;
+    } else if (blocked_history_[i] != 0 && blocked_until_[i] > 0.0) {
+      // Temporary block still active (expireBlocked() clears it).
+      cells_[i] = CoverageCell::BLOCKED;
     } else if (covered_history_[i] != 0) {
       cells_[i] = CoverageCell::COVERED;
+      blocked_history_[i] = 0;
+      blocked_until_[i] = 0.0;
     } else if (blocked_history_[i] != 0) {
       cells_[i] = CoverageCell::BLOCKED;
-    blocked_history_[i] = 1;
     } else {
       cells_[i] = CoverageCell::UNCOVERED;
     }
@@ -1894,14 +1912,32 @@ Pose2D CoverageGrid::centroid() const
   return c;
 }
 
-void CoverageGrid::markBlockedAround(const Pose2D & pose, double radius)
+void CoverageGrid::markBlockedAround(const Pose2D & pose, double radius,
+                                     double now, double retry_after_seconds)
 {
   if (!ready_ || radius <= 0.0) { return; }
   // 必须把已覆盖格也标 BLOCKED: 旧实现 only_uncovered=true 时, 若卡住点
   // 落在已覆盖/已清扫条带上, 标记没有任何效果, 下一轮 buildRoute 仍生成
   // 相同路线 -> 每 10s "no progress -> mark strip blocked" 空循环.
   // 仅极小半径(默认 0.25m)的条带会转为 blocked, 对覆盖率影响可控.
-  markDisk(pose.x, pose.y, radius, CoverageCell::BLOCKED, false, false);
+  // now/retry_after 提供时使用临时 blocked, 避免临时障碍永久损失覆盖.
+  const double until = (now > 0.0 && retry_after_seconds > 0.0)
+    ? now + retry_after_seconds : 0.0;
+  markDisk(pose.x, pose.y, radius, CoverageCell::BLOCKED, false, false, until);
+}
+
+void CoverageGrid::expireBlocked(double now)
+{
+  if (!ready_ || !std::isfinite(now)) { return; }
+  for (size_t i = 0; i < cells_.size(); ++i) {
+    if (cells_[i] == CoverageCell::BLOCKED && blocked_until_[i] > 0.0 &&
+        now >= blocked_until_[i]) {
+      cells_[i] = CoverageCell::UNCOVERED;
+      covered_history_[i] = 0;
+      blocked_history_[i] = 0;
+      blocked_until_[i] = 0.0;
+    }
+  }
 }
 
 void CoverageGrid::markUnreachable(const Pose2D & pose)

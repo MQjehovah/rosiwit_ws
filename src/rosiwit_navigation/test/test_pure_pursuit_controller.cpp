@@ -131,6 +131,23 @@ TEST(PurePursuit, HeadingSwitchIsContinuousAroundOldThreshold)
   EXPECT_LT(std::fabs(ca.angular_z - cb.angular_z), 0.02);
 }
 
+TEST(PurePursuit, ReprojectsAfterBackwardDisplacementBeyondTwoPoints)
+{
+  PurePursuitController c;
+  ControllerConfig cfg = makeConfig();
+  cfg.slow_down_distance = 1.0;
+  ASSERT_TRUE(c.initialize(cfg));
+  c.setPath(straightPath(4.0, 0.05));
+
+  c.computeVelocityCommand(Pose2D(2.0, 0.0, 0.0), VelocityCommand(0.0, 0.0, 0.0));
+  EXPECT_NEAR(c.getProgress(), 0.5, 0.03);
+
+  // Recovery/backoff can move the robot backwards much farther than two
+  // control ticks; projection must still find the real nearest segment.
+  c.computeVelocityCommand(Pose2D(1.0, 0.0, 0.0), VelocityCommand(0.0, 0.0, 0.0));
+  EXPECT_NEAR(c.getProgress(), 0.25, 0.03);
+}
+
 TEST(PurePursuit, TerminalSlowdownPreservesCurvature)
 {
   ControllerConfig cfg;

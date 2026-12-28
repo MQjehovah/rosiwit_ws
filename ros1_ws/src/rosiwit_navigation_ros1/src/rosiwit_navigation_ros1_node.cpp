@@ -689,6 +689,8 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     pnh_.param<double>("coverage_replan_period", coverage_replan_period_, 10.0);
     pnh_.param<double>("coverage_horizon", coverage_horizon_, 2.5);
     pnh_.param<double>("coverage_retry_timeout", coverage_retry_timeout_, 10.0);
+    pnh_.param<double>("coverage_blocked_retry_seconds",
+                       coverage_blocked_retry_seconds_, 30.0);
     // 旋转被安全层挡住多久开始后退脱困 / 退多快多久 / 最多几次
     pnh_.param<double>("coverage_rot_blocked_timeout", cov_rot_blocked_timeout_, 1.2);
     pnh_.param<double>("coverage_backoff_speed", cov_backoff_speed_, 0.12);
@@ -2800,8 +2802,9 @@ private:
       shaped.angular_z = std::clamp(shaped.angular_z,-w,w);
     }
     core::VelocityCommand safe_cmd = shaped;
-    // 对桩前怼阶段显式 bypass_safety: 充电桩本身就落在前向安全区内, CBF 若仍
-    // 参与会把最后前怼指令压成 0, 导致对桩卡在中继点. 只在 PUSH 阶段跳过.
+    // 对桩前怼阶段跳过 CBF (充电桩本身在前向安全区内), 但不再跳过
+    // SafetyMonitor: applySafety() 仍运行, 只把检测到的充电桩附近的点排除,
+    // 这样人/新障碍物进入前方仍会触发 STOP.
     if (!bypass_safety && ensureCbfInitialized()) {
       core::CostmapGrid cm;
       core::ObstacleArray obs;
@@ -2823,14 +2826,7 @@ private:
     // Limit the velocity actually sent, including residual motion from shaping.
     const double before_clearance = shaped_ros.linear.x;
     if (limit_clearance && !teleopActive()) shaped_ros = applyClearanceSpeedLimit(shaped_ros);
-    geometry_msgs::Twist out = bypass_safety ? shaped_ros : applySafety(shaped_ros, teleopActive());
-    if (bypass_safety) {
-      // 对桩最后直线前怼: 充电桩本身就在前向安全停车区内, 按旧实现跳过前向停障;
-      // odom/scan 超时、任务 goal 校验和速度整形仍然生效.
-      last_safety_scale_ = 1.0;
-      last_safety_state_ = "DOCK_PUSH";
-      last_safety_hard_stop_ = false;
-    }
+    geometry_msgs::Twist out = applySafety(shaped_ros, teleopActive(), bypass_safety);
     // 近障限速把线速度压零后，MPPI 仍可能留下一个很小的角速度（如 0.04rad/s），
     // 低于底盘死区/运动响应看门狗阈值，机器人实际上不动；旧条件要求角速度 <1e-4，
     // 因此不会进入 CLEARANCE_STOP，也不会触发倒车恢复，表现为原地卡死。
@@ -3994,9 +3990,9 @@ private:
         failTask(movebase::RESULT_DOCKING_POSE_ERROR, "FAILED_DOCK_PUSH_DISTANCE");
         return;
       }
-    } else {
-      docking_push_anchor_valid_ = false;
     }
+    // 相位短暂抖动 (PUSH -> WAIT/APPROACH) 不清零前推锚点: 预算按本次
+    // docking_active_ 累计, 防止充电桩检测抖动反复重置距离上限.
     geometry_msgs::Twist cmd;
     cmd.linear.x = out.linear_x;
     cmd.angular.z = out.angular_z;
@@ -4014,6 +4010,8 @@ private:
     last_clean_area_ = 0.0;
     docking_active_ = false;
     docking_controller_.reset();
+    docking_push_anchor_valid_ = false;
+    last_docking_phase_ = core::DockPhase::IDLE;
     task_active_ = false;
     action_interface_active_ = false;
     action_task_.reset();
@@ -4469,27 +4467,19 @@ private:
     return true;
   }
 
-  // 覆盖规划/保护用的实时障碍点: 只取 App 多边形内部的当前激光点 +
-  // 跟踪目标; 区域边界外的墙体由覆盖边环和安全层处理, 避免边环被墙点
-  // 全部堵死导致 buildRoute 失败.
+  // 覆盖规划/保护用的实时动态障碍点: 只取区域内真正在动的跟踪目标.
+  // 不能把原始激光点/静止跟踪轨迹写进覆盖 dynamic_——静态墙点会让
+  // stampTools() 跳过覆盖统计, 重现"同一行反复规划、覆盖率卡住"的旧问题.
   std::vector<core::Pose2D> collectCoverageDynamicPoints()
   {
     std::vector<core::Pose2D> points;
+    if (!tracking_enabled_ || !coverage_grid_.ready()) { return points; }
+    const double min_speed = std::max(0.05, tracking_min_prediction_speed_);
     std::lock_guard<std::mutex> dk(data_mu_);
-    if (tracking_enabled_) {
-      for (const auto & t : tracker_.tracked(true)) {
-        if (coverage_grid_.ready() && coverage_grid_.contains(core::Pose2D(t.x, t.y, 0.0))) {
-          points.emplace_back(t.x, t.y, 0.0);
-        }
-      }
-    }
-    if (coverage_grid_.ready()) {
-      points.reserve(points.size() + laser_points_.size() / 3);
-      for (const auto & p : laser_points_) {
-        if (!std::isfinite(p.x) || !std::isfinite(p.y)) { continue; }
-        if (coverage_grid_.contains(core::Pose2D(p.x, p.y, 0.0))) {
-          points.emplace_back(p.x, p.y, 0.0);
-        }
+    for (const auto & t : tracker_.tracked(true)) {
+      if (t.speed() < min_speed) { continue; }
+      if (coverage_grid_.contains(core::Pose2D(t.x, t.y, 0.0))) {
+        points.emplace_back(t.x, t.y, 0.0);
       }
     }
     return points;
@@ -4501,6 +4491,7 @@ private:
     if (!coverage_active_) { return; }
     const ros::Time now = ros::Time::now();
     const core::Pose2D pose = toCorePose(current_pose_);
+    coverage_grid_.expireBlocked(now.toSec());
     if (coverage_map_dirty_.exchange(false) && current_map_) {
       refreshCoverageMap();
       coverage_route_.clear();
@@ -4920,7 +4911,9 @@ private:
                    (now - coverage_last_progress_).toSec(),
                    coverage_route_[ahead].x, coverage_route_[ahead].y);
           coverage_grid_.markBlockedAround(coverage_route_[ahead],
-                                           std::max(0.20, coverage_sweep_width_ * 0.5));
+                                           std::max(0.20, coverage_sweep_width_ * 0.5),
+                                           now.toSec(),
+                                           coverage_blocked_retry_seconds_);
           coverage_last_progress_ = now;
           coverage_route_.clear();
           current_path_.poses.clear();
@@ -5288,7 +5281,8 @@ private:
     const auto quality = coverage_grid_.cleaningStats();
     const bool check_water = quality.pending || quality.wet_alerts;
     const bool unverified = verify_clean_ && quality.unresolved;
-    const bool partial = unverified || check_water || final_stats.coverageRate() < coverage_complete_rate_ ||
+    const bool partial = unverified || check_water ||
+      reachable_rate < coverage_complete_rate_ ||
       (quality.retries && final_stats.blocked > 0);
     coverage_partial_ = partial;
     coverage_completion_reason_ = unverified ? "inspection_unverified" : check_water ? "recovery_unverified" :
@@ -7519,15 +7513,23 @@ private:
     // 否则原地打转 (恢复->判卡死->恢复) 会无限循环而不是如实报失败。
     // 恢复完成后先记录锚点, 等车沿任务路线真正前进 >=1m 再归还恢复预算,
     // 避免长任务前段两次小恢复后后段完全不能再脱困.
-    recovery_progress_anchor_ = now_pose;
-    recovery_progress_anchor_valid_ = true;
+    // 注意: startPlanning(restart=true) 内部会调用 stopNavigation(), 它会清
+    // recovery_progress_anchor_valid_; 所以锚点必须在恢复后的启动调用完成后再写.
     resetRecovery();
     if (task_active_ && kind == core::ActionKind::FOLLOW_PATH) {
       startActionFollowPath();
+      if (task_active_) {
+        recovery_progress_anchor_ = now_pose;
+        recovery_progress_anchor_valid_ = true;
+      }
       return;
     }
     if (task_active_ && !goal_pose_.header.frame_id.empty()) {
       startPlanning(goal_pose_, /*allow_initial_rotate=*/false, /*restart=*/true);
+      if (task_active_ && (is_navigating_ || planning_active_)) {
+        recovery_progress_anchor_ = now_pose;
+        recovery_progress_anchor_valid_ = true;
+      }
       return;
     }
     stopNavigation();
@@ -8882,7 +8884,8 @@ private:
   }
 
   geometry_msgs::Twist applySafety(const geometry_msgs::Twist & cmd_in,
-                                    bool allow_hold_bypass = false)
+                                    bool allow_hold_bypass = false,
+                                    bool ignore_docking_charger = false)
   {
     geometry_msgs::Twist cmd = cmd_in;
     auto zero_with_state = [&](const char * state) {
@@ -8935,10 +8938,24 @@ private:
     const double pyaw = yawFromQuat(current_pose_.pose.orientation);
     const double yaw = pyaw;
     const double cy = std::cos(yaw), sy = std::sin(yaw);
+    core::ChargerPose dock_charger;
+    bool dock_charger_valid = false;
+    if (ignore_docking_charger) {
+      std::lock_guard<std::mutex> dk(data_mu_);
+      dock_charger = charger_pose_;
+      dock_charger_valid = charger_pose_.valid &&
+        charger_pose_receive_ms_ > 0 &&
+        steadyMs() - charger_pose_receive_ms_ <=
+          static_cast<int64_t>(std::max(0.05, dock_charger_timeout_) * 1000.0);
+    }
     std::vector<std::pair<double, double>> points;
     points.reserve(scan_snapshot.size());
     for (const auto & p : scan_snapshot) {
       if (!std::isfinite(p.x) || !std::isfinite(p.y)) continue;
+      if (dock_charger_valid &&
+          std::hypot(p.x - dock_charger.x, p.y - dock_charger.y) <= 0.35) {
+        continue;  // 对桩前怼: 只忽略充电桩本体反光点, 其余障碍照常检查.
+      }
       const double dx = p.x - px;
       const double dy = p.y - py;
       const double bx = cy * dx + sy * dy;
@@ -9905,6 +9922,7 @@ private:
   double coverage_replan_period_ = 10.0;
   double coverage_horizon_ = 2.5;
   double coverage_retry_timeout_ = 10.0;
+  double coverage_blocked_retry_seconds_ = 30.0;
   double coverage_complete_rate_ = 0.99;
   double coverage_blocked_inflation_ = 0.10;
   double coverage_plan_inflation_ = 0.0;

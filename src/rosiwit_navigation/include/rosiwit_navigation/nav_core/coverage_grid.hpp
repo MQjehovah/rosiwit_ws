@@ -165,7 +165,10 @@ public:
   void markAllUncoveredBlocked();
   /// 把 pose 附近 radius 内的未覆盖格标成 BLOCKED (单行/单点走不到时用,
   /// 只放弃这一条带, 不是整块区域).
-  void markBlockedAround(const Pose2D & pose, double radius);
+  void markBlockedAround(const Pose2D & pose, double radius, double now = 0.0,
+                         double retry_after_seconds = 0.0);
+  /// 释放到期的临时 blocked 标记.
+  void expireBlocked(double now);
   /// 区域质心 (多边形顶点平均): 车体被超调带出区域时用它做回家目标.
   Pose2D centroid() const;
 
@@ -217,7 +220,8 @@ private:
   bool passable(int mx, int my, bool avoid_dynamic) const;
   bool pointInPolygon(double x, double y) const;
   void markDisk(double x, double y, double radius, CoverageCell state,
-                bool only_uncovered, bool skip_dynamic);
+                bool only_uncovered, bool skip_dynamic,
+                double blocked_until = 0.0);
   bool bfsStartCell(const Pose2D & pose, int & mx, int & my) const;
   bool bfsReach(const Pose2D & pose, bool avoid_dynamic,
                 std::vector<uint8_t> * visited) const;
@@ -235,6 +239,8 @@ private:
   std::vector<uint8_t> unknown_mask_;
   std::vector<uint8_t> covered_history_;
   std::vector<uint8_t> blocked_history_;
+  // nonzero => temporary block expires at this task-clock time (seconds)
+  std::vector<double> blocked_until_;
   std::vector<Pose2D> polygon_;
   bool ready_ = false;
   bool scan_vertical_ = false;  // true: 沿 y 扫; false: 沿 x 扫

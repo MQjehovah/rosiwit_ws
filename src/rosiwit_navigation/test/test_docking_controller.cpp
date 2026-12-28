@@ -102,7 +102,7 @@ TEST(DockingController, TimeoutFailsWithPerceptionTimeout)
   EXPECT_EQ(out.result_code, -6);
 }
 
-TEST(DockingController, ChargerJumpResetsToWaitThenReacquires)
+TEST(DockingController, OutlierChargerJumpIsDebouncedThenAccepted)
 {
   DockingController ctl;
   ctl.start(0.0);
@@ -110,32 +110,54 @@ TEST(DockingController, ChargerJumpResetsToWaitThenReacquires)
     ctl.step(Pose2D(0.0, 0.0, 0.0), Pile(2.0, 0.0, 0.0), false, 0.1);
   EXPECT_EQ(first.phase, DockPhase::APPROACH);
 
-  const DockingOutput jumped =
+  // First outlier frame must not flicker to WAIT_PERCEPTION.
+  const DockingOutput outlier =
     ctl.step(Pose2D(0.0, 0.0, 0.0), Pile(2.5, 0.0, 0.0), false, 0.2);
-  EXPECT_EQ(jumped.phase, DockPhase::WAIT_PERCEPTION);
-  EXPECT_DOUBLE_EQ(jumped.linear_x, 0.0);
+  EXPECT_EQ(outlier.phase, DockPhase::APPROACH);
+  EXPECT_GT(outlier.linear_x, 0.0);
 
-  const DockingOutput again =
-    ctl.step(Pose2D(0.0, 0.0, 0.0), Pile(2.5, 0.0, 0.0), false, 0.3);
-  EXPECT_EQ(again.phase, DockPhase::APPROACH);
-  EXPECT_GT(again.linear_x, 0.0);
+  // Three consistent frames switch to the new pile position.
+  ctl.step(Pose2D(1.0, 0.0, 0.0), Pile(2.5, 0.0, 0.0), false, 0.3);
+  const DockingOutput accepted =
+    ctl.step(Pose2D(1.5, 0.0, 0.0), Pile(2.5, 0.0, 0.0), false, 0.4);
+  EXPECT_EQ(accepted.phase, DockPhase::PUSH);
+  EXPECT_TRUE(accepted.bypass_safety);
 }
 
-TEST(DockingController, LostNearPileKeepsPushing)
+TEST(DockingController, OutlierJumpDuringPushDoesNotFlicker)
 {
   DockingController ctl;
   ctl.start(0.0);
   const ChargerPose pile = Pile(2.0, 0.0, 0.0);
-  const DockingOutput align =
-    ctl.step(Pose2D(1.0, 0.0, 0.2), pile, false, 0.1);
-  EXPECT_EQ(align.phase, DockPhase::ALIGN);
+  ctl.step(Pose2D(1.0, 0.0, 0.2), pile, false, 0.1);
+  const DockingOutput push =
+    ctl.step(Pose2D(1.0, 0.0, 0.0), pile, false, 0.2);
+  ASSERT_EQ(push.phase, DockPhase::PUSH);
+  ASSERT_TRUE(push.bypass_safety);
+
+  const DockingOutput outlier =
+    ctl.step(Pose2D(1.0, 0.0, 0.0), Pile(2.5, 0.0, 0.0), false, 0.3);
+  EXPECT_EQ(outlier.phase, DockPhase::PUSH);
+  EXPECT_TRUE(outlier.bypass_safety);
+  EXPECT_NEAR(outlier.linear_x, 0.05, 1e-9);
+}
+
+TEST(DockingController, LostChargerDuringPushStopsImmediately)
+{
+  DockingController ctl;
+  ctl.start(0.0);
+  const ChargerPose pile = Pile(2.0, 0.0, 0.0);
+  ctl.step(Pose2D(1.0, 0.0, 0.2), pile, false, 0.1);
+  const DockingOutput push =
+    ctl.step(Pose2D(1.0, 0.0, 0.0), pile, false, 0.2);
+  ASSERT_EQ(push.phase, DockPhase::PUSH);
 
   const ChargerPose none;
-  const DockingOutput push =
-    ctl.step(Pose2D(1.0, 0.0, 0.2), none, false, 0.2);
-  EXPECT_EQ(push.phase, DockPhase::PUSH);
-  EXPECT_TRUE(push.bypass_safety);
-  EXPECT_NEAR(push.linear_x, 0.05, 1e-9);
+  const DockingOutput lost =
+    ctl.step(Pose2D(1.0, 0.0, 0.0), none, false, 0.3);
+  EXPECT_EQ(lost.phase, DockPhase::WAIT_PERCEPTION);
+  EXPECT_DOUBLE_EQ(lost.linear_x, 0.0);
+  EXPECT_FALSE(lost.bypass_safety);
 }
 
 TEST(DockingController, LostFarFromPileWaits)

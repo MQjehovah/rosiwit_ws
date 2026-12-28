@@ -259,6 +259,36 @@ TEST(CoverageGrid, MarkAllUncoveredBlockedAndEncode)
   EXPECT_TRUE(has_outside);
 }
 
+TEST(CoverageGrid, MarkBlockedAroundCoveredCellPersistsAndExpires)
+{
+  CoverageGrid grid;
+  const auto info = makeInfo();
+  ASSERT_TRUE(grid.initialize(info, rect(-1, -1, 1, 1), config(0.5)));
+
+  auto map = makeMap(info);
+  grid.updateStaticObstacles(map);
+  grid.updateCovered({0.0, 0.0, 0.0});
+  ASSERT_GT(grid.stats().covered, 0u);
+
+  grid.markBlockedAround({0.0, 0.0, 0.0}, 0.25, 10.0, 15.0);
+  const auto encoded = grid.encode();
+  const int cx = static_cast<int>(std::floor((0.0 - info.origin.position.x) / info.resolution));
+  const int cy = static_cast<int>(std::floor((0.0 - info.origin.position.y) / info.resolution));
+  const size_t center = static_cast<size_t>(cy) * info.width + cx;
+  EXPECT_EQ(encoded[center], 80);
+
+  // A map refresh must not resurrect a blocked strip just because it was
+  // covered before the no-progress marker was written.
+  grid.updateStaticObstacles(map);
+  EXPECT_EQ(grid.encode()[center], 80);
+
+  // Temporary block expires and the cell becomes available for cleaning again.
+  grid.expireBlocked(20.0);
+  EXPECT_EQ(grid.encode()[center], 80);
+  grid.expireBlocked(26.0);
+  EXPECT_EQ(grid.encode()[center], 0);
+}
+
 TEST(CoverageGrid, FarthestTargetBeatsAdjacentCell)
 {
   CoverageGrid grid;

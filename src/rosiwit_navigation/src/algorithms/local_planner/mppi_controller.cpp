@@ -713,22 +713,23 @@ core::VelocityCommand MppiController::computeVelocityCommand(
       last_output_w_ = w;
       return {0.0, 0.0, w};
     }
-  } else {
-    align_dir_ = 0;
   }
 
   // 大航向偏差先原地对正: MPPI 采样在 |err|>0.5 后方向梯度弱, 且上一拍
   // 若残留角速度, 容易沿远路绕整圈. 这里用最短带符号误差锁定方向, 转到
-  // 0.15rad 窗口内再交回采样跟踪; 不按 base_w 限加速 (节点速度整形器会按
-  // 角加速度限幅), 否则大 residual 时第一拍仍只能输出原方向.
+  // 0.15rad 窗口内再交回采样跟踪; 角速度同样按 base_w±dw_win 限幅, 避免
+  // 控制器内部输出/诊断出现阶跃.
   {
     const double path_yaw = refYawAt(idx_);
     const double align_err = normAngle(path_yaw - pose.theta);
-    if (std::fabs(align_err) > 1.0 && std::fabs(base_v) < 0.25) {
+    const bool align_active = std::fabs(base_v) < 0.25 &&
+      (align_dir_ != 0 || std::fabs(align_err) > 0.5);
+    if (align_active) {
       if (std::fabs(align_err) >= 0.15) {
         if (align_dir_ == 0) { align_dir_ = align_err > 0.0 ? 1 : -1; }
-        const double w = static_cast<double>(align_dir_) * std::min(max_vw_,
-            std::max(0.20, 2.0 * std::fabs(align_err)));
+        const double w_raw = static_cast<double>(align_dir_) *
+          std::min(max_vw_, std::max(0.20, 2.0 * std::fabs(align_err)));
+        const double w = std::clamp(w_raw, base_w - dw_win, base_w + dw_win);
         core::Pose2D predicted = integrate(pose, 0.0, w, dt);
         bool hit = false;
         const double d = clearanceAt(predicted, &hit, true);
