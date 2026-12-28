@@ -103,7 +103,8 @@ localization:
   deskew:
     enabled: true                   # 按帧内运动补偿扫描畸变
     max_gap: 1.0                    # 去畸变允许的最大时间间隔
-    min_angle_deg: 0.2              # 转角小于此值时跳过补偿
+    min_angle_deg: 0.2              # 仅在转角和平移都低于阈值时跳过补偿
+    min_translation_m: 0.003        # 帧内水平位移阈值 (m)
   planar:
     mode: lock_zrp                  # lock_zrp 锁车体高度和姿态，none 关闭
     z: 0.0                          # lock_zrp 目标高度

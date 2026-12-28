@@ -296,10 +296,11 @@ private:
 // 长走廊/对称结构里 3D 配准沿廊可能有两个局部解, 单帧交替切换 (A,B,A,B...).
 // 这里不加新门限/配置, 只用固定短窗口的时间一致性: 匹配残差 (match - guess)
 // 与已确认残差一致就跟随; 若突然跳到另一处, 作为候选观察, 连续 3 帧都落在同一
-// 候选附近才切换 (确认), 期间输出沿用已确认残差 + 当前 guess 运动预测 -> 不来回跳.
+// 候选附近才切换。未确认时不生成观测，先前的修正已包含在当前预测中。
 class PlanarMatchConsensus {
 public:
-    static constexpr double kAgreeMeters = 0.50;   // 残差一致容差 (实现细节, 非配置门限)
+    // 比较的是已扣除运动预测的残差。走廊内突变超过 25 cm 时先等多帧确认。
+    static constexpr double kAgreeMeters = 0.25;
     static constexpr int    kConfirmFrames = 3;    // 新解连续确认帧数
     static constexpr double kResetGapSec = 0.5;    // 断帧/重定位后重新起算
 
@@ -320,27 +321,28 @@ public:
         m_has_time = true;
     }
 
-    void update(double t, double gx, double gy, double cx, double cy,
-                double& ox, double& oy) {
+    void cancelPending() {
+        m_pending = false;
+        m_pending_count = 0;
+    }
+
+    // 只判定是否采用当前观测，不合成观测，也不重复施加已融合的残差。
+    bool confirm(double t, double gx, double gy, double cx, double cy) {
         const double dx = cx - gx;
         const double dy = cy - gy;
         if (!m_valid || (m_has_time &&
                          (t - m_last_t > kResetGapSec || t < m_last_t - kResetGapSec))) {
             force(t, gx, gy, cx, cy);
-            ox = cx;
-            oy = cy;
-            return;
+            return true;
         }
+        if (t <= m_last_t) return false;
         m_last_t = t;
         m_has_time = true;
         if (std::hypot(dx - m_commit_x, dy - m_commit_y) <= kAgreeMeters) {
             m_commit_x = dx;
             m_commit_y = dy;
-            m_pending = false;
-            m_pending_count = 0;
-            ox = cx;
-            oy = cy;
-            return;
+            cancelPending();
+            return true;
         }
         if (m_pending && std::hypot(dx - m_pend_x, dy - m_pend_y) <= kAgreeMeters) {
             ++m_pending_count;
@@ -353,17 +355,19 @@ public:
             m_pend_y = dy;
         }
         if (m_pending_count >= kConfirmFrames) {
-            m_commit_x = dx;
-            m_commit_y = dy;
-            m_pending = false;
-            m_pending_count = 0;
-            ox = cx;
-            oy = cy;
-            return;
+            force(t, gx, gy, cx, cy);
+            return true;
         }
-        // 候选未确认: 保持已确认残差, 随当前 guess 运动预测输出.
-        ox = gx + m_commit_x;
-        oy = gy + m_commit_y;
+        return false;
+    }
+
+    // 兼容需要保留上次确认坐标的调用方，候选期间不写输出参数。
+    bool update(double t, double gx, double gy, double cx, double cy,
+                double& ox, double& oy) {
+        if (!confirm(t, gx, gy, cx, cy)) return false;
+        ox = cx;
+        oy = cy;
+        return true;
     }
 
 private:

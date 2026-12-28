@@ -2,13 +2,32 @@
 
 检查范围为激光逐点时间、去畸变、FastGICP、轮速与 IMU 融合、帧末位姿和高频预测。以 `b807e93e` 版本源码及 `ros1_ws/src/rosiwit_slam_ros1/config/default.yaml` 为基准。所有测量来自核心库离线实验，未加载导航、底盘控制、现场点云或真实设备外参。
 
-## 结论
+## 修复与复测
+
+默认启用直行补偿。仅当帧内转角小于 0.2° 且水平平移小于 3 mm 时跳过微小运动补偿。缺少逐点时间、时序不满足条件或平移超出里程计速度上限时仍跳过。配准、光束和写图复用配准前预测构建的同一帧内运动模型，写图仍使用融合后的整帧位姿。
+
+走廊一致性检查生效且已有基准时，匹配残差相对已确认残差跳变超过 25 cm，需连续三帧一致才切换。重复时间戳不计票，缺测打断计数。等待时不再融合旧残差，也不允许该候选通过连续拒帧恢复分支。高频预测按已发布的位姿快照限幅，同帧末直接取该快照。以上门槛为离线测试采用的默认值。
+
+分别编译本次修复的独立版本和包含并行融合器修改的工作区版本。按下文相同合成场景和默认配置复测，两版在下列指标上结果一致。
+
+| 指标 | 原始基线 | 修复后 |
+|---|---:|---:|
+| 0.4 m/s 平均纵向有符号误差 | −20.27 mm | −0.35 mm |
+| 0.8 m/s 平均纵向有符号误差 | −40.45 mm | −0.33 mm |
+| 0.8 m/s 平均绝对航向误差 | 0.245° | 0.00563° |
+| 注入单帧 35 cm 错配时两路同刻输出的最大差距 | 270.37 mm | 0.00 mm |
+
+注入帧的配准分数为 1.0，拒绝原因为 `consensus_pending`，输出 X 为 4.31965 m，真值为 4.32 m。40 帧仅拒绝该帧。该用例不覆盖走廊检查尚未建立基准、持续错误解或实机打滑。IMU 断流和重置结果来自并行融合器修改，详见第二节。
+
+独立版本运行核心库 CTest，82 个测试程序通过 79 个。未通过的 `test_ceres_backend`、`test_gicp_localization`、`test_grid_map_generator` 换回修复前的静态库也能复现相同的 7 个失败用例。独立版本不含 IMU 断流与重置修复，单独使用该版本仍会复现第二节的问题。
+
+## 修复前的核查结论
 
 首要问题是直行时跳过平移去畸变。在合成房间中，定位状态仍可以正常，配准分数也能达到 1.0，但输出相对帧末真值落后约半个扫描周期。另有两个独立的跳变来源，分别是 IMU 中断或重置后的角速度处理，以及帧输出限幅与高频预测使用了两个不同的结果。
 
 这些结果可以解释厘米级直线误差和特定条件下的突然跳变。固定时延本身无法证明持续漂移。现场是否同时发生打滑、错误配准或随车回波，仍需对应时段的数据。
 
-**复核工作区中的并行修改**　核查期间融合器和流水线出现了其他改动。我用修改后的源码另行编译验证。直行误差和单帧错误放大仍可复现，IMU 外推回跳与重置残留在复测中已经消失。下文将基线和复测分开记录。本文及诊断工具未改变运行算法。
+**基线说明**　以下各节保留原始故障和对照实验。仅应用当时工作区的并行修改时，直行误差和单帧错误放大仍可复现，IMU 外推回跳与重置残留已消失。
 
 ## 一　转角阈值同时关闭了平移补偿
 
@@ -85,7 +104,8 @@
 
 ```bash
 cmake -S src/rosiwit_slam -B build-loc-audit -DCMAKE_BUILD_TYPE=Release
-cmake --build build-loc-audit --target localization_straight_probe -j2
+cmake --build build-loc-audit --target localization_straight_probe test_localization_straight test_localization_consensus test_absolute_anchor -j2
+OMP_NUM_THREADS=2 ctest --test-dir build-loc-audit -R 'test_(absolute_anchor|localization_straight|localization_consensus)$' --output-on-failure
 OMP_NUM_THREADS=2 build-loc-audit/localization_straight_probe \
   ros1_ws/src/rosiwit_slam_ros1/config/default.yaml | grep '^PROBE '
 ```

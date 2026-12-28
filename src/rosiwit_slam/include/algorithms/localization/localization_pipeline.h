@@ -148,7 +148,7 @@ private:
         Eigen::Vector3d tf = Eigen::Vector3d::Zero();               // 帧始位置
         Eigen::Vector3d te = Eigen::Vector3d::Zero();               // 帧末位置
     };
-    /// 建去畸变模型。不能补偿 (首帧、没有逐点时间、帧内旋转太小/太大) 时返回 false, 模型无效。
+    /// 首帧、缺少逐点时间、运动过小或异常时不构建模型。
     bool buildDeskewModel(const LidarFrame& f, const PoseStamped& end_pose, DeskewModel& m) const;
     /// 用模型把一个雷达系的点变到帧末雷达系。
     static void deskewPoint(const DeskewModel& m, const PointType& in, PointType& out);
@@ -818,7 +818,8 @@ private:
     bool m_deskew_prev_valid = false;
     bool m_deskew_enabled = true;
     double m_deskew_max_gap = 0.30;       // 上一接受帧到当前帧起始的最大间隔(s)
-    double m_deskew_min_angle_deg = 0.2;  // 小于此旋转量不做补偿
+    double m_deskew_min_angle_deg = 0.2;
+    double m_deskew_min_translation_m = 0.003;
     std::atomic<Status> m_status{INIT};
     std::atomic<bool> m_initialized{false};
     MatchResult m_last_match;

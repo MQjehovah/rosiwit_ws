@@ -100,6 +100,35 @@ CloudType::Ptr voxelDownsample(const CloudType::Ptr& in, float voxel) {
     out->height = 1;
     return out;
 }
+
+// 相对上一输出位姿的限速：10Hz 帧输出和 50Hz predictAt 共用同一套数学，
+// 保证同一时刻两个接口给出同一位姿（修正量按连续预测限幅）。
+bool limitPoseStep(const PoseStamped& prev, double v_max, double wz_max, PoseStamped& p) {
+    const double dt = p.time - prev.time;
+    if (!(dt > 1e-3 && dt < 0.5)) return false;
+    bool clamped = false;
+    const V3D dp = p.trans - prev.trans;
+    const double dpn = dp.norm();
+    if (dpn > 1e-12) {
+        const double v = dpn / dt;
+        if (v > v_max) {
+            p.trans = prev.trans + dp * ((v_max * dt) / dpn);
+            clamped = true;
+        }
+    }
+    const M3D Rrel = prev.rot.transpose() * p.rot;
+    const double dyaw = std::atan2(Rrel(1, 0), Rrel(0, 0));
+    const double wz = dyaw / dt;
+    if (std::fabs(wz) > wz_max) {
+        const double dyc = std::copysign(wz_max * dt, dyaw);
+        Eigen::Quaterniond qo(p.rot);
+        qo = qo * Eigen::Quaterniond(Eigen::AngleAxisd(dyc - dyaw, V3D::UnitZ()));
+        qo.normalize();
+        p.rot = qo.toRotationMatrix();
+        clamped = true;
+    }
+    return clamped;
+}
 } // namespace
 
 namespace {
@@ -302,6 +331,8 @@ bool LocalizationPipeline::init(const std::string& config_path) {
         m_deskew_enabled       = getv<bool>(dkc, "enabled", m_deskew_enabled);
         m_deskew_max_gap       = getv<double>(dkc, "max_gap", m_deskew_max_gap);
         m_deskew_min_angle_deg = getv<double>(dkc, "min_angle_deg", m_deskew_min_angle_deg);
+        m_deskew_min_translation_m = getv<double>(
+            dkc, "min_translation_m", m_deskew_min_translation_m);
     }
     auto mpc = loc["motion_prior"];
     if (mpc) {
@@ -3788,8 +3819,14 @@ bool LocalizationPipeline::buildDeskewModel(const LidarFrame& f, const PoseStamp
     Eigen::Quaterniond qrel = qf.conjugate() * q1;
     qrel.normalize();
     const double angle = 2.0 * std::acos(std::min(1.0, std::fabs(qrel.w())));
-    if (angle * 57.2957795 < m_deskew_min_angle_deg) {
-        if (dg) std::cout << "[DeskewDiag] skip=small_angle angle=" << angle * 57.2957795 << std::endl;
+    // 只看帧内运动。直行时陀螺几乎为零，100 ms 的扫描仍可横跨数厘米。
+    const V3D frame_start = (1.0 - a0) * s_pose.trans + a0 * e_pose.trans;
+    const double travel = (e_pose.trans - frame_start).head<2>().norm();
+    if (!std::isfinite(angle) || !std::isfinite(travel) ||
+        (m_motion_cfg.max_odom_speed > 0.0 && travel > span * m_motion_cfg.max_odom_speed))
+        return false;
+    if (angle * 57.2957795 < m_deskew_min_angle_deg && travel < m_deskew_min_translation_m) {
+        if (dg) std::cout << "[DeskewDiag] skip=small_motion travel=" << travel << std::endl;
         return false;
     }
     // 单帧内实际旋转过大 -> 先验跳变, 宁可不去畸变, 也不要主动把点云转坏.
@@ -3807,7 +3844,7 @@ bool LocalizationPipeline::buildDeskewModel(const LidarFrame& f, const PoseStamp
     m.gyro_ok = gyro_ok;
     m.qf = qf;
     m.q1 = q1;
-    m.tf = (1.0 - a0) * s_pose.trans + a0 * e_pose.trans;
+    m.tf = frame_start;
     m.te = e_pose.trans;
     if (dg) std::cout << "[DeskewDiag] run span=" << span << " gap=" << gap << " a0=" << a0
                       << " gyro=" << (gyro_ok ? 1 : 0)
@@ -5601,7 +5638,10 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     // 掉到 0.4~0.7、inlier 比例骤降, 但 accepted 仍为 1. 这里按逐点时间戳和
     // 帧首/帧末位姿先补偿到帧末坐标系.
     CloudType::Ptr ground_scan;   // 裁剪前 (含地面), 只给 ground_plane 用
-    CloudType::Ptr scan = prepareScan(f, guess, &ground_scan);
+    // 帧内相对运动由配准前的预测决定。配准修正只改变整帧的地图坐标。
+    DeskewModel deskew_model;
+    buildDeskewModel(f, guess, deskew_model);
+    CloudType::Ptr scan = prepareScan(f, guess, &ground_scan, &deskew_model);
     // Compare in the same body frame as onOdom(), before any map-based
     // filtering. A suspect raw frame must not re-enter via re-deskew or rays.
     BodyFixedGuard::Result body;
@@ -5936,9 +5976,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         if (auto* gicp = dynamic_cast<GicpMatcher*>(m_matcher.get())) {
             BeamRays world;
             if (m_beam_visibility && f.beams) {
-                DeskewModel predicted;
-                buildDeskewModel(f, guess, predicted);
-                const auto beams = prepareBeams(f, predicted);
+                const auto beams = prepareBeams(f, deskew_model);
                 if (beams) world = toWorld(*beams, guess_m.rot, guess_m.trans);
             }
             const bool stale = m_maintainer && m_cached_target_rev != m_maintainer->targetRevision();
@@ -6106,18 +6144,22 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         const bool belief_managed_consensus =
             m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
             m_corridor_belief.active();
+        bool consensus_pending = false;
         if (accepted && !keep_prior && res.converged &&
             m_corridor_out.state != CorridorState::Normal && m_strong_anchor_frames <= 0 &&
             !belief_managed_consensus) {
-            // 走廊退化态里 3D 匹配沿廊可能有两个局部解单帧交替, 用固定短窗口一致性压住:
-            // 未确认的另一解保持上一确认残差 + guess 运动预测, 连续 3 帧一致才切换.
-            double ox = 0.0, oy = 0.0;
-            m_match_consensus.update(f.end_time, guess.trans.x(), guess.trans.y(),
-                                     res.pose.trans.x(), res.pose.trans.y(), ox, oy);
-            res.pose.trans.x() = ox;
-            res.pose.trans.y() = oy;
+            // 预测已经包含此前融合的修正。候选等待期间走拒帧预测路径，
+            // 不把旧残差或预测自身当成新的独立观测。
+            if (!m_match_consensus.confirm(f.end_time, guess.trans.x(), guess.trans.y(),
+                                           res.pose.trans.x(), res.pose.trans.y())) {
+                consensus_pending = true;
+                accepted = false;
+                reject_reason = "consensus_pending";
+            }
         } else if (accepted && !keep_prior) {
             m_match_consensus.reset();   // Normal 区保持原行为, 进走廊后重新起算
+        } else {
+            m_match_consensus.cancelPending();  // 缺少独立观测时打断连续计数
         }
         out_pose = (accepted && !keep_prior) ? res.pose : guess;
 
@@ -6162,7 +6204,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             // 纯沿弱轴的 3D 匹配漂移不能靠 Escape 重置位姿 (会瞬移)。
             const bool esc_observable =
                 !esc_weak_unobs || esc_obs_jump > m_accept_cfg.escape_consist_trans;
-            const bool candidate = !accepted && ok && res.converged && !m_seed_pending &&
+            const bool candidate = !accepted && !consensus_pending && ok && res.converged && !m_seed_pending &&
                 res.fitness >= m_accept_cfg.min_coverage && esc_observable &&
                 esc_delta.norm() <= m_accept_cfg.escape_max_jump;
             bool consistent = false;
@@ -7754,27 +7796,15 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     if (m_out_lim_valid) {
         const double dtl = out_pose.time - m_out_lim_prev.time;
         if (dtl > 1e-3 && dtl < 0.5) {
-            V3D dp = out_pose.trans - m_out_lim_prev.trans;
-            const double v = dp.norm() / dtl;
-            if (v > m_out_v_max) {
-                const double kk = (m_out_v_max * dtl) / dp.norm();
-                out_pose.trans = m_out_lim_prev.trans + dp * kk;
+            const double v = (out_pose.trans - m_out_lim_prev.trans).norm() / dtl;
+            if (limitPoseStep(m_out_lim_prev, m_out_v_max, m_out_wz_max, out_pose) &&
+                v > m_out_v_max) {
                 static double s_lv = 0.0;
                 if (out_pose.time - s_lv > 2.0) {
                     s_lv = out_pose.time;
                     std::cout << "[OutLim] 位姿跳变限速: " << v << " m/s -> "
                               << m_out_v_max << " m/s" << std::endl;
                 }
-            }
-            const M3D Rrel = m_out_lim_prev.rot.transpose() * out_pose.rot;
-            const double dyaw = std::atan2(Rrel(1, 0), Rrel(0, 0));
-            const double wz = dyaw / dtl;
-            if (std::fabs(wz) > m_out_wz_max) {
-                const double dyc = std::copysign(m_out_wz_max * dtl, dyaw);
-                Eigen::Quaterniond qo(out_pose.rot);
-                qo = qo * Eigen::Quaterniond(Eigen::AngleAxisd(dyc - dyaw, V3D::UnitZ()));
-                qo.normalize();
-                out_pose.rot = qo.toRotationMatrix();
             }
         }
     }
@@ -8069,13 +8099,11 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     // 这一帧的观测身份 (2026-12-27): 采集时分配 —— 扫描序号、计票单位 (视角号按连续局部运动在这里
     // 生成, 不在地图更新线程上按任务位姿重新生成)。每一帧都分配, 不管过没过写图门。
     obs_ledger::ObservationRef frame_obs = makeFrameObservation(out_pose, f.end_time, false);
-    DeskewModel deskew_model;
     std::shared_ptr<const BeamRays> rays_write;     // 写图门放行时才计算
     if (!body.block_write && (m_maintainer || m_session_map_enabled) && res.converged) {
         // ★写图用融合输出位姿 (与发布/闭环一致): res.pose 在弱观测区是谷底自由量,
         //   按它写入会把棘轮/侧偏烙进子图与 w 账本 (2026-11-26 扇形根因)。
-        // 去畸变模型只建一次: 写图点云和光束表共用同一套插值 (光心 = 同一变换作用在雷达原点上)。
-        buildDeskewModel(f, out_pose, deskew_model);
+        // 写图点云和光束表复用同一预测，防止把地图校正误当成帧内平移。
         scan_write = prepareScan(f, out_pose, nullptr, &deskew_model);
     }
     const CloudType::Ptr& scan_map =
@@ -9271,6 +9299,21 @@ bool LocalizationPipeline::predictAt(double t, PoseStamped& out) {
     // 电梯姿态锁 (2026-12-25 E04): 帧输出端 planarizePose 把 z/roll/pitch 锁在进梯值, 高频预测
     // 执行同一条约束 —— 否则两路输出的 z/姿态可以各走各的.
     if (m_elevator_lock.load(std::memory_order_relaxed)) planarizePose(out);
+    // 高频线程仅读取已发布的快照，不与 onLidar 并发读写帧内限速器。
+    // 同帧末直接使用融合、平面约束和限幅之后的结果。历史查询仍走估计器。
+    PoseStamped published;
+    {
+        std::lock_guard<std::mutex> lk(m_snapshot_mu);
+        if (!m_snapshot_valid || m_snapshot_from_2d) return true;
+        published = m_snapshot_pose;
+    }
+    const double dt = t - published.time;
+    if (published.time >= 0.0 && dt >= -1e-6 && dt <= 1e-3) {
+        out = published;
+        out.time = t;
+    } else if (published.time >= 0.0 && dt > 1e-3 && dt < 0.5) {
+        limitPoseStep(published, m_out_v_max, m_out_wz_max, out);
+    }
     return true;
 }
 
