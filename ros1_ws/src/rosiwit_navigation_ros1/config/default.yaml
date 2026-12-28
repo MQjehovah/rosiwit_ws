@@ -183,7 +183,9 @@ rviz_goal_align_yaw: true
 # 安全层 (Nav2 Collision Monitor 等价)
 safety_enabled: true
 # false = 安全层只保留 STOP, 平滑减速交给 clearance/CBF (单源限速)
-safety_slowdown_enabled: true
+# 安全层动态 slow 区和 clearance 各自按制动距离算了一遍，叠加后离障碍很远就压速；
+# 关闭后由 clearance_speed_limit 连续限速，safety 仍负责硬 STOP。
+safety_slowdown_enabled: false
 safety_self_filter_radius: 0.25
 # 与 3D 前端相同的车体自过滤 (base_footprint 系包围盒):
 scan_self_filter_enabled: true
@@ -239,7 +241,9 @@ teleop_topic: ""               # 例如 /cmd_vel_teleop; 空=关闭
 teleop_timeout: 0.5
 strict_config: false           # true: 配置自检失败直接退出
 safety_slowdown_ratio: 0.5
-safety_approach_enabled: true
+# approach TTC 2s 会在 2m+ 外就按 TTC/2s 压线速度和角速度（原地旋转也会被压）；
+# 关闭，平滑减速交给 clearance，安全层只保留 STOP。
+safety_approach_enabled: false
 safety_time_before_collision: 2.0
 # 实车 footprint
 safety_footprint: [-0.262, -0.338, 0.644, -0.338, 0.644, 0.338, -0.262, 0.338]
@@ -414,7 +418,7 @@ movebase_default_speed: 1.2
 velocity_shaper_jerk_v: 4.0
 velocity_shaper_jerk_w: 8.0
 movebase_back_speed: 0.1
-movebase_rotate_speed: 0.5
+movebase_rotate_speed: 0.9   # rad/s，原地旋转/末端对齐上限；旧 0.5 只有 max_velocity_theta 一半，转向很慢
 movebase_stuck_timeout: 60.0
 movebase_goal_yaw_tolerance: 0.30
                                     # 原地转不开的窄处, 0.1 会让车一直转、被安全层清零 -> App 超时.
