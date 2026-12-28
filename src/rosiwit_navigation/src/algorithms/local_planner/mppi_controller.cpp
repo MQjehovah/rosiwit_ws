@@ -663,7 +663,11 @@ core::VelocityCommand MppiController::computeVelocityCommand(
     }
     const double target = path_.points[end].pose.theta;
     const double err = normAngle(target - pose.theta);
-    if (std::fabs(err) < 0.05) {
+    // 停止窗必须大于一个控制拍的最大转角: wmax=1rad/s、dt=0.1s 时每拍转
+    // 0.10rad; 旧阈值 0.05rad (窗口宽 0.10rad) 恰好等于一拍转角, 目标相位
+    // 卡在拍间时每圈都跨过窗口而永远转下去 (现场一直原地转圈). 0.12rad
+    // 保证任意相位最多一拍必落入; 剩余小航向差由正常跟踪继续修正.
+    if (std::fabs(err) < 0.12) {
       align_dir_ = 0;
       idx_ = std::min(end + 1, np - 1);
       const double clearance_now = clearanceAt(pose, &last_in_collision_);
