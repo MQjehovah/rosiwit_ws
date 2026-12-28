@@ -2284,8 +2284,44 @@ private:
         last_scan_stamp_ = msg->header.stamp;
         scan_receive_ms_ = steadyMs();
         last_scan_source_stamp_ = msg->header.stamp;
-        charger_pose_ = charger_pose;
-        charger_pose_receive_ms_ = scan_receive_ms_;
+        if (charger_pose.valid) {
+          const bool have_recent = charger_pose_.valid &&
+            charger_pose_receive_ms_ > 0 &&
+            scan_receive_ms_ - charger_pose_receive_ms_ <=
+              static_cast<int64_t>(std::max(0.1, dock_charger_timeout_) * 1000.0);
+          const double jump = have_recent
+            ? std::hypot(charger_pose.x - charger_pose_.x,
+                         charger_pose.y - charger_pose_.y)
+            : 0.0;
+          if (have_recent && jump > dock_jump_threshold_) {
+            // 桩面强反射可能分成相邻两块, 检测中点会在两块间跳 >0.2m.
+            // 单帧跳变直接交给 DockingController 会反复 RESET 到 WAIT_PERCEPTION;
+            // 连续 3 帧稳定在新位置才切换, 期间保持原桩位并刷新新鲜度.
+            if (charger_candidate_valid_ &&
+                std::hypot(charger_pose.x - charger_candidate_.x,
+                           charger_pose.y - charger_candidate_.y) <=
+                  std::max(0.05, dock_jump_threshold_ * 0.5)) {
+              ++charger_candidate_frames_;
+            } else {
+              charger_candidate_ = charger_pose;
+              charger_candidate_valid_ = true;
+              charger_candidate_frames_ = 1;
+            }
+            if (charger_candidate_frames_ >= 3) {
+              charger_pose_ = charger_pose;
+              charger_candidate_valid_ = false;
+              charger_candidate_frames_ = 0;
+            }
+            charger_pose_receive_ms_ = scan_receive_ms_;
+          } else {
+            charger_pose_ = charger_pose;
+            charger_pose_receive_ms_ = scan_receive_ms_;
+            charger_candidate_valid_ = false;
+            charger_candidate_frames_ = 0;
+          }
+        }
+        // 无有效检测时保留上一次有效桩位, 由 dock_charger_timeout 决定过期;
+        // 旧实现每帧都覆盖 charger_pose_, 一帧漏检就立即变 charger=0.
         ++scan_observation_seq_;
       }
       if (tracking_enabled_) {
@@ -9384,6 +9420,9 @@ private:
   std::atomic<bool> chassis_dock_{false};
   core::ChargerPose charger_pose_;                 // protected by data_mu_
   int64_t charger_pose_receive_ms_ = 0;            // protected by data_mu_
+  core::ChargerPose charger_candidate_;            // protected by data_mu_
+  bool charger_candidate_valid_ = false;           // protected by data_mu_
+  int charger_candidate_frames_ = 0;               // protected by data_mu_
 
   bool tracking_enabled_ = true;
   double tracking_horizon_ = 0.5;
