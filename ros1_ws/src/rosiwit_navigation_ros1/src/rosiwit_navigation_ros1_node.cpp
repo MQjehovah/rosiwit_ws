@@ -4755,8 +4755,17 @@ private:
     // 未占用: 按**路径顺序**取第一个够得着的旋转点 (不是全局最近点).
     // 全局最近点会被后面某段转场/别的行端点劫持, 目标朝向在两个旋转点之间来回跳.
     size_t nearest = pts.size();
+    const size_t cur_waypoint = coverage_controller_
+      ? coverage_controller_->getCurrentWaypointIndex() : 0;
+    const bool full_path_controller =
+      coverage_controller_ && coverage_controller_->getName() != "nmpc";
     for (size_t i = cov_rot_done_; i < pts.size(); ++i) {
       if (i == 0 || !core::turnEvent(pts[i-1].pose, pts[i].pose)) continue;
+      // 关键: 这是路径顺序上的第一个转点, 可能空间上就在车旁边 (例如 headland
+      // 收尾/内圈转场点绕一圈又回到起步点附近), 但路径进度还很远. 若不校验
+      // 控制器当前路径进度, 车刚起步就会被这个远端转点劫持, 原地转 90~180°
+      // 把自己转进墙/障碍里. 只有路径进度已接近该转点时才允许捕获.
+      if (full_path_controller && i > cur_waypoint + 8) { break; }
       const double d = std::hypot(pts[i].pose.x - pose.x, pts[i].pose.y - pose.y);
       const double capture = coverage_controller_->getName()=="nmpc" ? 0.12 : 0.25;
       if (d <= capture && std::fabs(current_velocity_.linear.x) < 0.12) {
