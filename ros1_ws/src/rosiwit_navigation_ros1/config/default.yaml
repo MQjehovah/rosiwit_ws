@@ -297,6 +297,7 @@ rgbd_obstacle_max_points: 2000       # 输出点数上限 (离车体最近优先
 coverage_controller_name: "pure_pursuit"  # 覆盖模式单独控制器
 coverage_sweep_width: 0.5          # 清扫宽度 m
 coverage_max_speed: 0.4            # 覆盖默认值及上限 m/s
+coverage_use_app_map_area: true    # App navi_cmd=3 path.json 含 map_area 时改用区域自动覆盖规划，启动失败回退跟踪原 path
 # 偏心清洁选项。距离 m，坐标原点为驱动轴中心，x 前 y 左。先标定再启用。
 coverage_tool_x: 0.0
 coverage_tool_y: 0.0

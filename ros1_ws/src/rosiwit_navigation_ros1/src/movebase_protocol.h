@@ -97,14 +97,17 @@ struct Decoded
 Decoded decodeGoal(const Goal & goal);
 
 // 解析 robot_movebase 的路径文件: {"path":[[{"x":..,"y":..}, ...], ...], ...}
-// 只关心 "path" 键, 其余键 (map_area / path_percentage) 忽略。
+// 关心 "path" 与 "map_area" (区域多边形, 可选); path_percentage 等其余键忽略。
+// map_area 缺失/格式异常时留空且不影响 path 解析 (调用方可回退到路径跟踪)。
 bool parsePathJson(const std::string & text,
                    std::vector<std::vector<core::Pose2D>> & segments,
-                   std::string * error = nullptr);
+                   std::string * error = nullptr,
+                   std::vector<core::Pose2D> * map_area = nullptr);
 
 bool loadPathFile(const std::string & file,
                   std::vector<std::vector<core::Pose2D>> & segments,
-                  std::string * error = nullptr);
+                  std::string * error = nullptr,
+                  std::vector<core::Pose2D> * map_area = nullptr);
 
 // 路径点没有角度时按相邻点方向补航向 (旧实现 RobotPlanTranfrom 的行为).
 void fillPathYaw(std::vector<core::Pose2D> & path);

@@ -605,6 +605,7 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     // ---- 动态覆盖清洁 (navi_cmd=20) ----
     pnh_.param<double>("coverage_sweep_width", coverage_sweep_width_, 0.5);
     pnh_.param<double>("coverage_max_speed", coverage_max_speed_, 0.4);
+    pnh_.param("coverage_use_app_map_area", coverage_use_app_map_area_, true);
     coverage_config_.tool_width = coverage_sweep_width_;
     pnh_.param("coverage_tool_x", coverage_config_.tool_offset_x, 0.0);
     pnh_.param("coverage_tool_y", coverage_config_.tool_offset_y, 0.0);
@@ -1342,6 +1343,31 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     return true;
   }
 
+  // 窄通道/长距离回落: 非 grid 规划器配一个 A* 备用.
+  // 以前只在 applyMotionProfile 的"规划器切换"分支里创建; 启动默认配置
+  // hybrid_astar + clean 时条件不成立, fallback_planner_ 一直是空的,
+  // Hybrid A* 超时后不会走 A* 兜底, 直接报规划失败.
+  void initFallbackPlanner(const std::string & planner)
+  {
+    fallback_planner_.reset();
+    if (planner == "astar" || planner == "a_star" || planner == "navfn") return;
+    auto fb = nav_core::NavigationFactory::createPlanner("astar");
+    if (!fb) return;
+    core::PlannerConfig fcfg;
+    fcfg.name = "astar";
+    fcfg.resolution = 0.05;
+    fcfg.max_iterations = planner_max_iterations_;
+    fcfg.timeout = planner_timeout_;
+    fcfg.allow_reverse = false;
+    fcfg.heuristic_weight = planner_heuristic_weight_;
+    fcfg.goal_tolerance = planner_goal_tolerance_;
+    fb->initialize(fcfg);
+    fb->setRobotRadius(robot_radius_);
+    fb->setInflationRadius(inflation_radius_);
+    fallback_planner_ = std::move(fb);
+    ROS_INFO("[plan] fallback planner ready: astar (for narrow passages)");
+  }
+
   bool applyMotionProfile(const std::string & profile)
   {
     if (profile != "free" && profile != "clean") {
@@ -1390,29 +1416,14 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
           next->setRobotFootprint(planner_footprint_);
         }
         async_planner_ = std::move(next);
-        fallback_planner_.reset();
         // 窄通道回落: 非 grid 规划器配一个 A* 备用 (栅格 A* 穿窄门是 ms 级)
-        if (planner != "astar" && planner != "a_star" && planner != "navfn") {
-          auto fb = nav_core::NavigationFactory::createPlanner("astar");
-          if (fb) {
-            core::PlannerConfig fcfg;
-            fcfg.name = "astar";
-            fcfg.resolution = 0.05;
-            fcfg.max_iterations = planner_max_iterations_;
-            fcfg.timeout = planner_timeout_;
-            fcfg.allow_reverse = false;
-            fcfg.heuristic_weight = planner_heuristic_weight_;
-            fcfg.goal_tolerance = planner_goal_tolerance_;
-            fb->initialize(fcfg);
-            fb->setRobotRadius(robot_radius_);
-            fb->setInflationRadius(inflation_radius_);
-            fallback_planner_ = std::move(fb);
-            ROS_INFO("[plan] fallback planner ready: astar (for narrow passages)");
-          }
-        }
+        initFallbackPlanner(planner);
         planner_name_ = planner;
         planner_allow_reverse_ = allow_reverse;
       }
+    } else if (!fallback_planner_) {
+      // 启动默认配置下 planner 未变化, 也要创建 A* 兜底.
+      initFallbackPlanner(planner);
     }
     // 控制器重建: allow_reverse 在 initialize 时固化.
     // 规划器保持单向 (clean 只前进), 但控制器必须能倒车: 车头离墙只剩
@@ -3520,8 +3531,9 @@ private:
 
     if (action_cmd_.use_file) {
       std::vector<std::vector<core::Pose2D>> segments;
+      std::vector<core::Pose2D> map_area;
       std::string error;
-      if (!movebase::loadPathFile(action_goal_.file_path, segments, &error)) {
+      if (!movebase::loadPathFile(action_goal_.file_path, segments, &error, &map_area)) {
         ROS_ERROR("[movebase_iface] 加载路径文件失败: %s", error.c_str());
         failTask(movebase::RESULT_FILE_ERROR, "FAILED_FILE");
         return;
@@ -3529,6 +3541,20 @@ private:
       if (segments.empty()) {
         failTask(movebase::RESULT_FILE_ERROR, "FAILED_FILE");
         return;
+      }
+      // App cleaning task: navi_cmd=3 path.json 里带 map_area 区域多边形.
+      // 新任务从 path_index=0 开始, 优先用导航自己的区域覆盖规划;
+      // 规划启动失败 (多边形/起点/覆盖配置异常) 时回退跟踪原 app path.
+      if (coverage_use_app_map_area_ && map_area.size() >= 3 &&
+          action_cmd_.path_segment_index == 0 && action_cmd_.path_index == 0) {
+        action_cmd_.polygon = map_area;
+        ROS_INFO("[movebase_iface] app path 含 map_area(%zu 顶点), 转区域自动覆盖规划",
+                 map_area.size());
+        if (startActionCoverage(/*fallback_to_path=*/true)) {
+          return;
+        }
+        action_cmd_.polygon.clear();
+        ROS_WARN("[movebase_iface] 区域覆盖规划启动失败, 回退跟踪 app path");
       }
       follow_segments_ = segments;
       const size_t start = std::min<size_t>(
@@ -4040,8 +4066,12 @@ private:
     ++coverage_epoch_;
   }
 
-  void startActionCoverage()
+  bool startActionCoverage(bool fallback_to_path = false)
   {
+    auto failCoverage = [&](int result_code, const char * status) -> bool {
+      if (!fallback_to_path) { failTask(result_code, status); }
+      return false;
+    };
     if (!coverage_controller_ || !(coverage_max_speed_ > 0) ||
         !(coverage_sweep_width_ > 0) || !(clean_timeout_ > 0) ||
         (swing_feedback_ && !(coverage_config_.recovery_width > 0)) ||
@@ -4053,21 +4083,17 @@ private:
           (!clean_required_ || !verify_clean_ || !coverage_config_.quality_feedback)) ||
         (coverage_config_.resweep_dirt && !(retry_seconds_ > 0)) ||
         (coverage_config_.recovery_width > 0 && !clean_required_)) {
-      failTask(movebase::RESULT_POSE_ERROR, "FAILED_COVERAGE_CONFIG");
-      return;
+      return failCoverage(movebase::RESULT_POSE_ERROR, "FAILED_COVERAGE_CONFIG");
     }
     if (!current_map_) {
-      failTask(movebase::RESULT_GLOBAL_MAP_ERROR, "FAILED_MAP");
-      return;
+      return failCoverage(movebase::RESULT_GLOBAL_MAP_ERROR, "FAILED_MAP");
     }
     if (action_cmd_.polygon.size() < 3) {
       ROS_ERROR("[coverage] 多边形顶点不足 (%zu)", action_cmd_.polygon.size());
-      failTask(movebase::RESULT_POSE_ERROR, "FAILED_COVERAGE_POLYGON");
-      return;
+      return failCoverage(movebase::RESULT_POSE_ERROR, "FAILED_COVERAGE_POLYGON");
     }
     if (!updateCurrentPose()) {
-      failTask(movebase::RESULT_POSE_ERROR, "FAILED_POSE");
-      return;
+      return failCoverage(movebase::RESULT_POSE_ERROR, "FAILED_POSE");
     }
 
     core::CostmapGridInfo info;
@@ -4110,8 +4136,7 @@ private:
                coverage_config_.robot_inset, coverage_config_.sweep_width);
     }
     if (!coverage_grid_.initialize(info, action_cmd_.polygon, coverage_config_)) {
-      failTask(movebase::RESULT_POSE_ERROR, "FAILED_COVERAGE_AREA");
-      return;
+      return failCoverage(movebase::RESULT_POSE_ERROR, "FAILED_COVERAGE_AREA");
     }
     coverage_map_dirty_.store(false);
     refreshCoverageMap();
@@ -4127,8 +4152,7 @@ private:
     if (!coverage_grid_.contains(pose)) {
       ROS_ERROR("[coverage] 起点 (%.2f, %.2f) 不在区域内或落在障碍上",
                 pose.x, pose.y);
-      failTask(movebase::RESULT_PLAN_FAILED, "FAILED_COVERAGE_START");
-      return;
+      return failCoverage(movebase::RESULT_PLAN_FAILED, "FAILED_COVERAGE_START");
     }
     coverage_grid_.breakSweep();
     quality_epoch_ = ros::Time::now();
@@ -4175,6 +4199,7 @@ private:
              coverage_horizon_);
     publishCoverageOutputs(ros::Time::now(), false);
     coveragePlanTick();
+    return true;
   }
 
   void coverageControlStep()
@@ -6617,12 +6642,32 @@ private:
                                          bool enabled)
   {
     core::Costmap cm;
+    core::CostmapGrid live_grid;
+    bool live_fresh = false;
     {
       std::lock_guard<std::mutex> map_lk(map_mu_);
       cm = planner_costmap_;
+      const ros::Time now = ros::Time::now();
+      live_fresh = !live_grid_stamp_.isZero() &&
+        (now - live_grid_stamp_).toSec() <= 0.5 &&
+        live_grid_.info.width > 0 && !live_grid_.data.empty();
+      if (live_fresh) { live_grid = live_grid_; }
     }
-    if (!enabled || cm.data.empty() ||
-        cm.width == 0 || cm.height == 0 || cm.resolution <= 0.0) {
+    if (cm.data.empty() || cm.width == 0 || cm.height == 0 ||
+        cm.resolution <= 0.0) {
+      return cm;
+    }
+    if (cm.grid) {
+      cm.grid = std::make_shared<core::CostmapGrid>(*cm.grid);
+    }
+    // 把当前局部实时障碍 (scan/track/voxel/RGB-D) 叠加进本次规划快照:
+    // 全局规划地图本身只含静态图/禁区, 若不叠加, 全局路径会穿过局部 costmap
+    // 里已经判定不可通的障碍, 控制器/安全层拒绝执行 -> 卡死并反复重规划出同一条路.
+    // 只改本次 snapshot (grid 已深拷贝), 不污染 planner_costmap_ 与持久地图.
+    if (live_fresh) {
+      mergeLiveObstacles(cm, live_grid, /*include_grid=*/true);
+    }
+    if (!enabled) {
       return cm;
     }
     // 清除盒必须覆盖**规划器实际使用的轮廓** (planner_footprint_ = configured 外扩
@@ -6634,9 +6679,6 @@ private:
     // 再叠加 planning_start_clear_margin_(0.05) 会把真实墙多挖掉 5cm, 反而给
     // "起步就贴着墙穿过去"开了口子。margin(带 0.05) 只留给下面的圆模型兜底。
     const double poly_margin = 0.5 * cm.resolution;
-    if (cm.grid) {
-      cm.grid = std::make_shared<core::CostmapGrid>(*cm.grid);
-    }
 
     const double c = std::cos(pose.theta);
     const double s = std::sin(pose.theta);
@@ -7490,7 +7532,8 @@ private:
   // 把局部实时障碍 (scan/track/voxel) 盖到全局规划地图上: 全局 A* 必须看得见
   // 人/车, 否则会规划一条"穿过动态障碍"的绕行段. 只写 cm.data, 不动
   // cm.grid->data (grid 是 planner_costmap_ 共享的, 改了会污染全局地图).
-  static void mergeLiveObstacles(core::Costmap & cm, const core::CostmapGrid & live)
+  static void mergeLiveObstacles(core::Costmap & cm, const core::CostmapGrid & live,
+                                 bool include_grid = false)
   {
     if (!cm.grid || live.data.empty()) { return; }
     const size_t gw_sz = static_cast<size_t>(cm.grid->info.width);
@@ -7517,8 +7560,15 @@ private:
         const double wx = lox + (x + 0.5) * lres;
         const int gx = static_cast<int>(std::floor((wx - gox) / gres));
         if (gx < 0 || gx >= gw) { continue; }
-        int8_t & dst = cm.data[static_cast<size_t>(gy) * gw + gx];
-        if (c > dst) { dst = c; }
+        const size_t dst_idx = static_cast<size_t>(gy) * gw + gx;
+        int8_t & dst = cm.data[dst_idx];
+        if (c > dst) {
+          dst = c;
+          if (include_grid && dst_idx < cm.grid->data.size() &&
+              cm.grid->data[dst_idx] < c) {
+            cm.grid->data[dst_idx] = c;
+          }
+        }
       }
     }
   }
@@ -8772,6 +8822,7 @@ private:
   core::OrderReport order_report_;
   bool edge_supervision_ = false, in_edge_leg_ = false;
   int coverage_edge_side_ = 0;
+  bool coverage_use_app_map_area_ = true;
   core::EdgeSupervisor edge_guard_, coverage_edge_guard_;
   core::EdgeCleaningState coverage_edge_state_;
   struct CoveragePlan {

@@ -234,11 +234,31 @@ double clampPercent(double value)
   return std::max(0.0, std::min(1.0, value));
 }
 
+bool parseMapAreaIfPresent(const std::string & text,
+                           std::vector<core::Pose2D> * map_area)
+{
+  if (map_area == nullptr) { return true; }
+  map_area->clear();
+  size_t i = 0;
+  if (!findKey(text, i, "map_area")) { return true; }
+  if (!expectChar(text, i, '[')) { return true; }
+  std::vector<core::Pose2D> polygon;
+  if (!parseFlatSegmentBody(text, i, polygon)) {
+    // 区域字段格式不对时只忽略区域, 保留 path 跟踪兜底.
+    return true;
+  }
+  if (polygon.size() >= 3) { *map_area = std::move(polygon); }
+  return true;
+}
+
 bool parsePathJson(const std::string & text,
                    std::vector<std::vector<core::Pose2D>> & segments,
-                   std::string * error)
+                   std::string * error,
+                   std::vector<core::Pose2D> * map_area)
 {
   segments.clear();
+  if (map_area != nullptr) { map_area->clear(); }
+  parseMapAreaIfPresent(text, map_area);
   size_t i = 0;
   if (!findKey(text, i, "path")) {
     setError(error, "缺少 \"path\" 键");
@@ -298,7 +318,8 @@ bool parsePathJson(const std::string & text,
 
 bool loadPathFile(const std::string & file,
                   std::vector<std::vector<core::Pose2D>> & segments,
-                  std::string * error)
+                  std::string * error,
+                  std::vector<core::Pose2D> * map_area)
 {
   if (file.empty()) {
     setError(error, "文件名为空");
@@ -315,7 +336,7 @@ bool loadPathFile(const std::string & file,
     setError(error, "文件内容为空: " + file);
     return false;
   }
-  if (!parsePathJson(buffer.str(), segments, error)) {
+  if (!parsePathJson(buffer.str(), segments, error, map_area)) {
     if (error != nullptr && !error->empty()) { *error = file + ": " + *error; }
     return false;
   }

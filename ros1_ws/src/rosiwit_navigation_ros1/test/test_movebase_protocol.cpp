@@ -199,6 +199,53 @@ TEST(MovebaseProtocol, PathJsonParsesSegmentsAndFillsYaw)
   EXPECT_DOUBLE_EQ(segments[1][1].x, -2.5);
 }
 
+TEST(MovebaseProtocol, PathJsonParsesMapAreaPolygon)
+{
+  const std::string text =
+      "{\n"
+      "  \"area\": 4.0,\n"
+      "  \"map_area\": [\n"
+      "    {\"x\": -1.0, \"y\": -2.0},\n"
+      "    {\"x\": 1.0, \"y\": -2.0},\n"
+      "    {\"x\": 1.0, \"y\": 2.0},\n"
+      "    {\"x\": -1.0, \"y\": 2.0}\n"
+      "  ],\n"
+      "  \"path\": [[{\"x\": 0, \"y\": 0}, {\"x\": 1, \"y\": 0}]]\n"
+      "}\n";
+  std::vector<std::vector<Pose2D>> segments;
+  std::vector<Pose2D> area;
+  std::string error;
+  ASSERT_TRUE(parsePathJson(text, segments, &error, &area)) << error;
+  ASSERT_EQ(segments.size(), 1u);
+  ASSERT_EQ(segments[0].size(), 2u);
+  ASSERT_EQ(area.size(), 4u);
+  EXPECT_DOUBLE_EQ(area[0].x, -1.0);
+  EXPECT_DOUBLE_EQ(area[0].y, -2.0);
+  EXPECT_DOUBLE_EQ(area[2].x, 1.0);
+  EXPECT_DOUBLE_EQ(area[2].y, 2.0);
+}
+
+TEST(MovebaseProtocol, PathJsonWithoutMapAreaLeavesAreaEmpty)
+{
+  const std::string text = "{\"path\": [[{\"x\": 0, \"y\": 0}, {\"x\": 1, \"y\": 0}]]}";
+  std::vector<std::vector<Pose2D>> segments;
+  std::vector<Pose2D> area = {makePose(9.0, 9.0)};
+  ASSERT_TRUE(parsePathJson(text, segments, nullptr, &area));
+  EXPECT_TRUE(area.empty());
+}
+
+TEST(MovebaseProtocol, PathJsonMalformedMapAreaFallsBackToPath)
+{
+  const std::string text =
+      "{\"map_area\": [{\"x\": 1}], "
+      "\"path\": [[{\"x\": 0, \"y\": 0}, {\"x\": 1, \"y\": 0}]]}";
+  std::vector<std::vector<Pose2D>> segments;
+  std::vector<Pose2D> area;
+  ASSERT_TRUE(parsePathJson(text, segments, nullptr, &area));
+  ASSERT_EQ(segments.size(), 1u);
+  EXPECT_TRUE(area.empty());
+}
+
 TEST(MovebaseProtocol, PathJsonAcceptsFlatPointArray)
 {
   const std::string text = "{\"path\": [{\"x\": 0, \"y\": 0}, {\"x\": 0, \"y\": 1}]}";

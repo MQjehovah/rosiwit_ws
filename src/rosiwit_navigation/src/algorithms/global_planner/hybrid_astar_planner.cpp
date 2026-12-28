@@ -409,11 +409,12 @@ bool HybridAStarPlanner::checkPose(const core::Pose2D & pose) const
   // Orientation-aware: check the actual polygon when supplied.  The radius
   // circle remains the fallback for callers that only know a robot radius.
   if (!footprint_samples_.empty()) {
-    // 搜索期用粗采样: 43 点/pose x 8 基元 是 Hybrid A* 的主要开销
-    // (0.8m 门洞实测 4s). 粗采样 0.20m 仍有 ~15 点, 墙体必然被跨到;
-    // 最后一段由调用方用细采样复核, 不会放过窄门.
+    // 先做便宜的粗边界采样快速拒绝; 通过后再用精确 footprint 覆盖检查
+    // (含 footprint 内部格心), 与执行前的 pathFootprintClear 判定对齐.
+    // 只检查边界粗采样会漏掉穿过 footprint 内部的薄障碍 (1 格扫描墙/局部
+    // costmap 障碍), 规划出不可执行路径后在执行前被拒 -> 反复恢复/卡死.
     if (core::footprintCost(*costmap_->grid, pose, coarse_footprint_samples_) < 100)
-      return true;
+      return checkPoseExact(pose);
     // Recovery-only start clearance: the robot is already standing inside the
     // occupied cells (stale map / charger / self-projection).  Ignore both the
     // footprint and the centre cell inside start_relax_radius so a reverse path
