@@ -66,6 +66,7 @@
 #include "rosiwit_navigation/nav_core/velocity_shaper.hpp"
 #include "rosiwit_navigation/nav_core/obstacle_tracker.hpp"
 #include "rosiwit_navigation/nav_core/voxel_layer.hpp"
+#include "rosiwit_navigation/nav_core/rgbd_obstacle_filter.hpp"
 #include "rosiwit_navigation/nav_core/costmap_layer.hpp"
 #include "rosiwit_navigation/nav_core/layered_costmap.hpp"
 #include "rosiwit_navigation/nav_core/costmap_layers.hpp"
@@ -493,6 +494,37 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     voxel_cfg.decay_time = voxel_decay_;
     voxel_cfg.inflation = voxel_inflation_;
     voxel_layer_.setConfig(voxel_cfg);
+
+    // ---- RGB-D 点云辅助障碍源 (导航自己订阅 /camera_0X/depth/points) ----
+    // 出厂关闭; 只进局部代价地图, 不进全局/安全停车/fail-safe.
+    pnh_.param<bool>("rgbd_obstacle_enabled", rgbd_obstacle_enabled_, false);
+    pnh_.param<std::vector<std::string>>("rgbd_obstacle_cameras", rgbd_camera_ids_,
+                                         std::vector<std::string>());
+    pnh_.param<std::string>("rgbd_obstacle_topic_prefix", rgbd_obstacle_topic_prefix_,
+                            "/camera_");
+    pnh_.param<double>("rgbd_obstacle_rate", rgbd_obstacle_rate_, 5.0);
+    pnh_.param<double>("rgbd_obstacle_min_range", rgbd_obstacle_min_range_, 0.3);
+    pnh_.param<double>("rgbd_obstacle_max_range", rgbd_obstacle_max_range_, 3.0);
+    pnh_.param<double>("rgbd_obstacle_min_height", rgbd_obstacle_min_height_, 0.10);
+    pnh_.param<double>("rgbd_obstacle_max_height", rgbd_obstacle_max_height_, 1.20);
+    pnh_.param<double>("rgbd_obstacle_voxel", rgbd_obstacle_voxel_, 0.05);
+    pnh_.param<int>("rgbd_obstacle_min_cell_points", rgbd_obstacle_min_cell_points_, 2);
+    pnh_.param<int>("rgbd_obstacle_confirm_hits", rgbd_obstacle_confirm_hits_, 2);
+    pnh_.param<int>("rgbd_obstacle_confirm_window", rgbd_obstacle_confirm_window_, 3);
+    pnh_.param<double>("rgbd_obstacle_self_margin", rgbd_obstacle_self_margin_, 0.05);
+    pnh_.param<double>("rgbd_obstacle_decay", rgbd_obstacle_decay_, 1.5);
+    pnh_.param<int>("rgbd_obstacle_max_points", rgbd_obstacle_max_points_, 2000);
+    if (rgbd_obstacle_enabled_) {
+      core::VoxelLayerConfig rgbd_voxel_cfg;
+      rgbd_voxel_cfg.resolution = rgbd_obstacle_voxel_;
+      // 高度已在 core::RgbdObstacleFilter 里按相对车体高度过滤; 这里不重复卡 z.
+      rgbd_voxel_cfg.min_height = -1e6;
+      rgbd_voxel_cfg.max_height = 1e6;
+      rgbd_voxel_cfg.decay_time = rgbd_obstacle_decay_;
+      rgbd_voxel_cfg.inflation = 0.0;
+      rgbd_voxel_cfg.max_voxels = 50000;
+      rgbd_voxel_layer_ = std::make_unique<core::VoxelLayer>(rgbd_voxel_cfg);
+    }
 
     // ---- 分层代价地图 (B1): 同一个层集合, 不同视图 ----
     pnh_.param<bool>("keepout_enabled", keepout_enabled_, true);
@@ -1612,6 +1644,38 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
       voxel_sub_ = nh_.subscribe(voxel_cloud_topic_, 1,
                                  &RosiwitNavigationRos1Node::voxelCallback, this);
     }
+    if (rgbd_obstacle_enabled_ && !rgbd_camera_ids_.empty()) {
+      core::RgbdObstacleConfig rgbd_cfg;
+      rgbd_cfg.min_range = rgbd_obstacle_min_range_;
+      rgbd_cfg.max_range = rgbd_obstacle_max_range_;
+      rgbd_cfg.min_height = rgbd_obstacle_min_height_;
+      rgbd_cfg.max_height = rgbd_obstacle_max_height_;
+      rgbd_cfg.voxel_size = rgbd_obstacle_voxel_;
+      rgbd_cfg.min_cell_points = rgbd_obstacle_min_cell_points_;
+      rgbd_cfg.confirm_hits = rgbd_obstacle_confirm_hits_;
+      rgbd_cfg.confirm_window = rgbd_obstacle_confirm_window_;
+      rgbd_cfg.self_margin = rgbd_obstacle_self_margin_;
+      rgbd_cfg.footprint = configured_footprint_;
+      rgbd_cfg.max_points = static_cast<size_t>(std::max(0, rgbd_obstacle_max_points_));
+      rgbd_cameras_.reserve(rgbd_camera_ids_.size());
+      for (const auto & id : rgbd_camera_ids_) {
+        RgbdCameraState cam;
+        cam.id = id;
+        cam.topic = rgbd_obstacle_topic_prefix_ + id + "/depth/points";
+        cam.filter.setConfig(rgbd_cfg);
+        rgbd_cameras_.push_back(std::move(cam));
+      }
+      for (size_t i = 0; i < rgbd_cameras_.size(); ++i) {
+        rgbd_cameras_[i].sub = nh_.subscribe<sensor_msgs::PointCloud2>(
+          rgbd_cameras_[i].topic, 2,
+          boost::bind(&RosiwitNavigationRos1Node::rgbdCloudCallback, this, _1, i));
+        ROS_INFO("[rosiwit_navigation_ros1] rgbd obstacle source: %s (rate %.1fHz)",
+                 rgbd_cameras_[i].topic.c_str(), rgbd_obstacle_rate_);
+      }
+    } else if (rgbd_obstacle_enabled_) {
+      ROS_WARN("[rosiwit_navigation_ros1] rgbd_obstacle_enabled=true but "
+               "rgbd_obstacle_cameras is empty");
+    }
     goal_sub_ = nh_.subscribe(goal_topic_, 1, &RosiwitNavigationRos1Node::goalCallback, this);
     if (!rviz_goal_topic_.empty() && rviz_goal_topic_ != "/goal_pose") {
       rviz_goal_sub_ = nh_.subscribe(
@@ -2178,6 +2242,91 @@ private:
     voxel_layer_.update(points, stamp.toSec());
     last_cloud_stamp_ = stamp;
     cloud_receive_ms_.store(steadyMs());
+  }
+
+  void rgbdCloudCallback(const sensor_msgs::PointCloud2::ConstPtr & msg, size_t index)
+  {
+    if (!rgbd_obstacle_enabled_ || index >= rgbd_cameras_.size()) return;
+    if (!rgbd_voxel_layer_) return;
+    const auto stamp = msg->header.stamp;
+    if (stamp.isZero() || msg->header.frame_id.empty() || msg->is_bigendian ||
+        msg->point_step < 12 || !msg->width || !msg->height ||
+        size_t(msg->point_step) * msg->width != msg->row_step ||
+        size_t(msg->row_step) * msg->height != msg->data.size()) return;
+    bool has_x = false, has_y = false, has_z = false;
+    for (const auto & f : msg->fields) {
+      if (f.datatype != sensor_msgs::PointField::FLOAT32 || f.count != 1 ||
+          f.offset > msg->point_step - 4) continue;
+      if (f.name == "x") has_x = true;
+      else if (f.name == "y") has_y = true;
+      else if (f.name == "z") has_z = true;
+    }
+    if (!has_x || !has_y || !has_z) return;
+
+    RgbdCameraState & cam = rgbd_cameras_[index];
+    const int64_t now_ms = steadyMs();
+    const double min_period_ms = 1000.0 / std::max(0.1, rgbd_obstacle_rate_);
+    if (cam.last_process_ms != 0 && now_ms - cam.last_process_ms < min_period_ms) return;
+
+    geometry_msgs::TransformStamped sensor_tf;
+    geometry_msgs::TransformStamped robot_tf;
+    try {
+      sensor_tf = tf_buffer_.lookupTransform(map_frame_, msg->header.frame_id,
+                                             stamp, ros::Duration(0.05));
+      robot_tf = tf_buffer_.lookupTransform(map_frame_, robot_frame_,
+                                            stamp, ros::Duration(0.05));
+    } catch (tf2::TransformException &) {
+      return;
+    }
+    const auto & q = sensor_tf.transform.rotation;
+    const double xx = 1.0 - 2.0 * (q.y * q.y + q.z * q.z);
+    const double xy = 2.0 * (q.x * q.y - q.z * q.w);
+    const double xz = 2.0 * (q.x * q.z + q.y * q.w);
+    const double yx = 2.0 * (q.x * q.y + q.z * q.w);
+    const double yy = 1.0 - 2.0 * (q.x * q.x + q.z * q.z);
+    const double yz = 2.0 * (q.y * q.z - q.x * q.w);
+    const double zx = 2.0 * (q.x * q.z - q.y * q.w);
+    const double zy = 2.0 * (q.y * q.z + q.x * q.w);
+    const double zz = 1.0 - 2.0 * (q.x * q.x + q.y * q.y);
+    const double tx = sensor_tf.transform.translation.x;
+    const double ty = sensor_tf.transform.translation.y;
+    const double tz = sensor_tf.transform.translation.z;
+
+    std::vector<core::Point3D> map_points;
+    map_points.reserve(static_cast<size_t>(msg->width) * msg->height);
+    sensor_msgs::PointCloud2ConstIterator<float> ix(*msg, "x");
+    sensor_msgs::PointCloud2ConstIterator<float> iy(*msg, "y");
+    sensor_msgs::PointCloud2ConstIterator<float> iz(*msg, "z");
+    for (; ix != ix.end(); ++ix, ++iy, ++iz) {
+      const double px = *ix, py = *iy, pz = *iz;
+      if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz)) continue;
+      core::Point3D p;
+      p.x = xx * px + xy * py + xz * pz + tx;
+      p.y = yx * px + yy * py + yz * pz + ty;
+      p.z = zx * px + zy * py + zz * pz + tz;
+      if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z)) {
+        map_points.push_back(p);
+      }
+    }
+    if (map_points.empty()) return;
+
+    core::RgbdRobotPose robot_pose;
+    robot_pose.x = robot_tf.transform.translation.x;
+    robot_pose.y = robot_tf.transform.translation.y;
+    robot_pose.z = robot_tf.transform.translation.z;
+    robot_pose.yaw = yawFromQuat(robot_tf.transform.rotation);
+    core::Point3D sensor_origin;
+    sensor_origin.x = tx;
+    sensor_origin.y = ty;
+    sensor_origin.z = tz;
+
+    std::lock_guard<std::mutex> lock(layers_mu_);
+    if (!cam.last_stamp.isZero() && stamp <= cam.last_stamp) return;
+    cam.last_stamp = stamp;
+    cam.last_process_ms = now_ms;
+    const auto confirmed = cam.filter.process(map_points, sensor_origin, robot_pose);
+    if (confirmed.empty()) return;
+    rgbd_voxel_layer_->update(confirmed, stamp.toSec());
   }
 
   bool transformGoalToMap(geometry_msgs::PoseStamped & goal, const char * source)
@@ -5422,7 +5571,13 @@ private:
     }
     {
       std::lock_guard<std::mutex> lk(layers_mu_);
-      voxel_points = voxel_layer_.occupancyPoints();
+      if (voxel_enabled_) voxel_points = voxel_layer_.occupancyPoints();
+      if (rgbd_obstacle_enabled_ && rgbd_voxel_layer_) {
+        // 相机停发时没有新回调, 由这里按时间衰减清掉辅助体素.
+        rgbd_voxel_layer_->prune(ros::Time::now().toSec());
+        const auto rgbd_points = rgbd_voxel_layer_->occupancyPoints();
+        voxel_points.insert(voxel_points.end(), rgbd_points.begin(), rgbd_points.end());
+      }
     }
     if (!local_static_layer_ || !local_scan_layer_ || !local_track_layer_ ||
         !local_voxel_layer_ || !keepout_layer_) { return; }
@@ -5491,7 +5646,7 @@ private:
     } else {
       local_track_layer_->clear();
     }
-    if (voxel_enabled_) {
+    if (voxel_enabled_ || (rgbd_obstacle_enabled_ && rgbd_voxel_layer_)) {
       local_voxel_layer_->setPoints(voxel_points);
     } else {
       local_voxel_layer_->clear();
@@ -6603,6 +6758,8 @@ private:
     {
       std::lock_guard<std::mutex> lk(layers_mu_);
       voxel_layer_.clear();
+      if (rgbd_voxel_layer_) rgbd_voxel_layer_->clear();
+      for (auto & cam : rgbd_cameras_) cam.filter.reset();
     }
     global_dirty_.store(true);
     updateCostmap();
@@ -8571,6 +8728,35 @@ private:
   double voxel_max_height_ = 2.00;
   double voxel_decay_ = 2.0;
   double voxel_inflation_ = 0.15;
+
+  // ---- RGB-D 点云辅助障碍源 (只进局部代价地图) ----
+  struct RgbdCameraState
+  {
+    std::string id;
+    std::string topic;
+    core::RgbdObstacleFilter filter;
+    ros::Subscriber sub;
+    ros::Time last_stamp;
+    int64_t last_process_ms = 0;
+  };
+  bool rgbd_obstacle_enabled_ = false;
+  std::vector<std::string> rgbd_camera_ids_;
+  std::string rgbd_obstacle_topic_prefix_ = "/camera_";
+  double rgbd_obstacle_rate_ = 5.0;
+  double rgbd_obstacle_min_range_ = 0.3;
+  double rgbd_obstacle_max_range_ = 3.0;
+  double rgbd_obstacle_min_height_ = 0.10;
+  double rgbd_obstacle_max_height_ = 1.20;
+  double rgbd_obstacle_voxel_ = 0.05;
+  int rgbd_obstacle_min_cell_points_ = 2;
+  int rgbd_obstacle_confirm_hits_ = 2;
+  int rgbd_obstacle_confirm_window_ = 3;
+  double rgbd_obstacle_self_margin_ = 0.05;
+  double rgbd_obstacle_decay_ = 1.5;
+  int rgbd_obstacle_max_points_ = 2000;
+  std::unique_ptr<core::VoxelLayer> rgbd_voxel_layer_;
+  std::vector<RgbdCameraState> rgbd_cameras_;
+
   bool tracking_enabled_ = true;
   double tracking_horizon_ = 0.5;
   double tracking_cluster_distance_ = 0.35;

@@ -267,6 +267,24 @@ voxel_max_height: 1.60
 voxel_decay: 2.0
 voxel_inflation: 0.05
 
+# RGB-D 点云辅助障碍源 (导航自己订阅 /camera_0X/depth/points; 出厂关闭)
+# 只进局部代价地图, 不进全局/安全停车/fail-safe; 超时按 decay 自然消失.
+rgbd_obstacle_enabled: false
+rgbd_obstacle_cameras: []            # 逐路相机号, 例如 ["02", "04", "05"]
+rgbd_obstacle_topic_prefix: "/camera_"
+rgbd_obstacle_rate: 5.0              # 每路最高处理频率 Hz
+rgbd_obstacle_min_range: 0.3         # 距相机原点 3D 距离 m
+rgbd_obstacle_max_range: 3.0
+rgbd_obstacle_min_height: 0.10       # 相对车体基准高度 m (map z - robot z)
+rgbd_obstacle_max_height: 1.20
+rgbd_obstacle_voxel: 0.05            # xy 体素格边长 m
+rgbd_obstacle_min_cell_points: 2     # 单帧单格最少点数
+rgbd_obstacle_confirm_hits: 2        # 连续 confirm_window 周期内最少命中次数
+rgbd_obstacle_confirm_window: 3
+rgbd_obstacle_self_margin: 0.05      # 车体 footprint 外扩 m
+rgbd_obstacle_decay: 1.5             # 辅助体素衰减 s
+rgbd_obstacle_max_points: 2000       # 输出点数上限 (离车体最近优先)
+
 # ---- 动态覆盖清洁 (navi_cmd=20) ----
 coverage_controller_name: "pure_pursuit"  # 覆盖模式单独控制器
 coverage_sweep_width: 0.5          # 清扫宽度 m
