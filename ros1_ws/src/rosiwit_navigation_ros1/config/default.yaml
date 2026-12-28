@@ -78,7 +78,7 @@ dwa_weight_stall: 0.5
 # 加权 A* 倍率: 膨胀代价大时防搜索退化 (窄通道实测 12.8s->3.4s)
 planner_heuristic_weight: 2.0
 planner_max_iterations: 200000
-planner_timeout: 2.0   # hybrid 主规划预算 (实车 2s; 仿真 3s, 因为 15° 基元分支翻倍)
+planner_timeout: 2.5   # hybrid 主规划预算 (实车 2.5s; 仿真 3s, 因为 15° 基元分支翻倍)
 # 目标点容错 (m): 目标压在墙脚/膨胀带/未建图边时, 在半径内吸附到最近的
 # footprint-free 格 (对齐 nav2_navfn_planner 的 tolerance 语义); 0 = 关闭.
 planner_goal_tolerance: 0.50
@@ -303,8 +303,9 @@ dock_approach_speed: 0.15            # 驶向中继点最大速度 m/s
 dock_forward_speed: 0.05             # 最后直线前怼速度 m/s
 dock_turn_speed: 0.30                # 对桩原地转向最大角速度 rad/s
 dock_jump_threshold: 0.20            # 桩位姿跳变超过该值重新等感知 m
-dock_timeout: 60.0                   # 对桩总超时 s
-dock_charger_timeout: 0.8            # 桩检测结果过期时间 s
+dock_timeout: 25.0                   # 对桩总超时 s (需小于 App 侧 30s 超时, 留失败回传余量)
+dock_charger_timeout: 0.8            # 连续无效帧时保留上次有效桩位的时间 s
+dock_max_push_distance: 1.2          # PUSH 阶段最大前推距离 m, 超过仍未 dock 判失败
 dock_set_dist: 2.3                   # 退桩目标点最远距离 m
 dock_check_reach_dist: 0.3           # 退桩到达目标判定 m
 dock_undock_max_yaw_diff: 0.64       # 退桩目标朝向与车头最大差 rad

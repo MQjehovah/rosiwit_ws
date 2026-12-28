@@ -225,12 +225,21 @@ core::VelocityCommand PurePursuitController::computeVelocityCommand(
   const double sample_arc = std::max(0.05, std::min(s_goal, s_proj + window) - s_proj);
   const double local_kappa = std::fabs(normAngle(h1.theta - h0.theta)) / sample_arc;
 
-  double dynamic_lookahead = config_.max_lookahead_distance;
-  if (!(dynamic_lookahead > 0.0)) dynamic_lookahead = lookahead_distance_;
+  const double la_min = config_.min_lookahead_distance > 0.0
+    ? std::max(0.05, config_.min_lookahead_distance)
+    : std::max(0.05, 0.5 * lookahead_distance_);
+  const double la_max = config_.max_lookahead_distance > 0.0
+    ? std::max(la_min, config_.max_lookahead_distance)
+    : std::max(la_min, 1.5 * lookahead_distance_);
+  double dynamic_lookahead = lookahead_distance_;
+  if (config_.use_velocity_scaled_lookahead_dist && config_.lookahead_time > 0.0) {
+    // 旧实现直接取 max_lookahead(.9m): 覆盖速度只有 0.4m/s 时前瞻仍是 0.9m,
+    // 直线画龙/弯道切角. 按 nav2 语义用 v*lookahead_time, 再按曲率收缩.
+    const double speed_now = std::fabs(current_velocity.linear_x);
+    dynamic_lookahead = config_.lookahead_time * speed_now;
+  }
   dynamic_lookahead = std::clamp(
-    dynamic_lookahead / (1.0 + 1.5 * local_kappa),
-    std::max(0.05, config_.min_lookahead_distance),
-    std::max(0.05, dynamic_lookahead));
+    dynamic_lookahead / (1.0 + 1.5 * local_kappa), la_min, la_max);
 
   double target_s = std::min(s_goal, s_proj + dynamic_lookahead);
   // For a coarse two-point path, the endpoint encodes the requested arc;

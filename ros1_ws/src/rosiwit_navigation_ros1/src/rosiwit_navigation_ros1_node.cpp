@@ -550,8 +550,9 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     pnh_.param<double>("dock_forward_speed", dock_forward_speed_, 0.05);
     pnh_.param<double>("dock_turn_speed", dock_turn_speed_, 0.30);
     pnh_.param<double>("dock_jump_threshold", dock_jump_threshold_, 0.20);
-    pnh_.param<double>("dock_timeout", dock_timeout_, 60.0);
+    pnh_.param<double>("dock_timeout", dock_timeout_, 25.0);
     pnh_.param<double>("dock_charger_timeout", dock_charger_timeout_, 0.8);
+    pnh_.param<double>("dock_max_push_distance", dock_max_push_distance_, 1.2);
     pnh_.param<double>("dock_set_dist", dock_set_dist_, 2.3);
     pnh_.param<double>("dock_check_reach_dist", dock_check_reach_dist_, 0.3);
     pnh_.param<double>("dock_undock_max_yaw_diff", dock_undock_max_yaw_diff_, 0.64);
@@ -1089,6 +1090,8 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
       ccfg.lookahead_gain = lookahead_gain_;
       ccfg.max_lookahead_distance = max_lookahead_distance_;
       ccfg.min_lookahead_distance = min_lookahead_distance_;
+      ccfg.use_velocity_scaled_lookahead_dist = use_velocity_scaled_lookahead_dist_;
+      ccfg.lookahead_time = lookahead_time_;
       ccfg.max_linear_velocity = std::max(0.1, coverage_max_speed_);
       ccfg.max_angular_velocity = max_velocity_theta_;
       ccfg.max_accel_x = max_accel_x_;
@@ -2797,7 +2800,9 @@ private:
       shaped.angular_z = std::clamp(shaped.angular_z,-w,w);
     }
     core::VelocityCommand safe_cmd = shaped;
-    if (ensureCbfInitialized()) {
+    // 对桩前怼阶段显式 bypass_safety: 充电桩本身就落在前向安全区内, CBF 若仍
+    // 参与会把最后前怼指令压成 0, 导致对桩卡在中继点. 只在 PUSH 阶段跳过.
+    if (!bypass_safety && ensureCbfInitialized()) {
       core::CostmapGrid cm;
       core::ObstacleArray obs;
       {
@@ -3897,6 +3902,8 @@ private:
   void startActionDocking()
   {
     docking_controller_.start(ros::Time::now().toSec());
+    last_docking_phase_ = core::DockPhase::IDLE;
+    docking_push_anchor_valid_ = false;
     docking_active_ = true;
     action_task_.reset();
     planning_active_ = false;
@@ -3955,9 +3962,16 @@ private:
           static_cast<int64_t>(std::max(0.05, dock_charger_timeout_) * 1000.0);
     }
     const bool charger_valid = charger.valid && charger_fresh;
+    const bool dock_now = chassis_dock_.load();
     const core::DockingOutput out = docking_controller_.step(
       toCorePose(current_pose_), charger_valid ? charger : core::ChargerPose(),
-      chassis_dock_.load(), ros::Time::now().toSec());
+      dock_now, ros::Time::now().toSec());
+    if (out.phase != last_docking_phase_) {
+      ROS_INFO("[movebase_iface] docking phase %d -> %d (charger=%d dock=%d)",
+               static_cast<int>(last_docking_phase_), static_cast<int>(out.phase),
+               charger_valid ? 1 : 0, dock_now ? 1 : 0);
+      last_docking_phase_ = out.phase;
+    }
     if (out.finished) {
       if (out.success) {
         ROS_INFO("[movebase_iface] 对桩成功 (底盘 dock 信号置位)");
@@ -3967,6 +3981,21 @@ private:
         failTask(out.result_code, "FAILED_DOCK_TIMEOUT");
       }
       return;
+    }
+    const core::Pose2D dock_pose = toCorePose(current_pose_);
+    if (out.phase == core::DockPhase::PUSH) {
+      if (!docking_push_anchor_valid_) {
+        docking_push_anchor_ = dock_pose;
+        docking_push_anchor_valid_ = true;
+      } else if (dock_pose.distanceTo(docking_push_anchor_) >
+                 std::max(0.4, dock_max_push_distance_)) {
+        ROS_WARN("[movebase_iface] 对桩前推超过 %.2fm 仍未收到 dock 信号, 中止",
+                 dock_pose.distanceTo(docking_push_anchor_));
+        failTask(movebase::RESULT_DOCKING_POSE_ERROR, "FAILED_DOCK_PUSH_DISTANCE");
+        return;
+      }
+    } else {
+      docking_push_anchor_valid_ = false;
     }
     geometry_msgs::Twist cmd;
     cmd.linear.x = out.linear_x;
@@ -4440,6 +4469,32 @@ private:
     return true;
   }
 
+  // 覆盖规划/保护用的实时障碍点: 只取 App 多边形内部的当前激光点 +
+  // 跟踪目标; 区域边界外的墙体由覆盖边环和安全层处理, 避免边环被墙点
+  // 全部堵死导致 buildRoute 失败.
+  std::vector<core::Pose2D> collectCoverageDynamicPoints()
+  {
+    std::vector<core::Pose2D> points;
+    std::lock_guard<std::mutex> dk(data_mu_);
+    if (tracking_enabled_) {
+      for (const auto & t : tracker_.tracked(true)) {
+        if (coverage_grid_.ready() && coverage_grid_.contains(core::Pose2D(t.x, t.y, 0.0))) {
+          points.emplace_back(t.x, t.y, 0.0);
+        }
+      }
+    }
+    if (coverage_grid_.ready()) {
+      points.reserve(points.size() + laser_points_.size() / 3);
+      for (const auto & p : laser_points_) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y)) { continue; }
+        if (coverage_grid_.contains(core::Pose2D(p.x, p.y, 0.0))) {
+          points.emplace_back(p.x, p.y, 0.0);
+        }
+      }
+    }
+    return points;
+  }
+
   void coverageControlStep()
   {
     std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
@@ -4499,13 +4554,7 @@ private:
       // 静态墙也标成 dynamic_; 而 markDisk() 用 skip_dynamic=true 记录覆盖,
       // 于是靠墙的格子永远标记不成 "已覆盖" -> 同一行反复规划, 最后到
       // 81% 就放弃 (2026-10-25 实测: 同一行被规划 3 次).
-      std::vector<core::Pose2D> dynamic_points;
-      if (tracking_enabled_) {
-        std::lock_guard<std::mutex> dk(data_mu_);
-        for (const auto & t : tracker_.tracked(true)) {
-          dynamic_points.emplace_back(t.x, t.y, 0.0);
-        }
-      }
+      std::vector<core::Pose2D> dynamic_points = collectCoverageDynamicPoints();
       coverage_grid_.updateDynamicObstacles(dynamic_points);
       coverage_last_dynamic_ = now;
     }
@@ -4885,20 +4934,45 @@ private:
 
     std::vector<core::CleaningLeg> legs;
     bool have_route = false;
+    // 规划用带实时障碍叠加的副本: 覆盖过程中出现未建图障碍(人/椅子/局部墙)
+    // 时, 后续路线会绕开而不是一直贴上去被安全层 STOP.
+    core::CoverageGrid plan_grid = coverage_grid_;
+    const std::vector<core::Pose2D> live_points = collectCoverageDynamicPoints();
+    plan_grid.updateDynamicObstacles(live_points);
     if (!coverage_async_) {
-      have_route = coverage_grid_.buildRoute(pose,route,&legs,&order_report_) && route.size() >= 2;
+      have_route = plan_grid.buildRoute(pose,route,&legs,&order_report_) && route.size() >= 2;
+      if (!have_route && !live_points.empty()) {
+        route.clear();
+        legs.clear();
+        order_report_ = {};
+        coverage_grid_.updateDynamicObstacles(std::vector<core::Pose2D>());
+        have_route = coverage_grid_.buildRoute(pose,route,&legs,&order_report_) &&
+          route.size() >= 2;
+        if (have_route) {
+          ROS_WARN("[coverage] live obstacle overlay blocked all routes (%zu pts), "
+                   "fallback to static-map route", live_points.size());
+        }
+      }
     } else if (!coverage_future_.valid()) {
       const auto epoch = coverage_epoch_;
       const auto revision = layout_revision_.load();
       coverage_state_ = "PLANNING";
       try {
         coverage_future_ = std::async(std::launch::async,
-          [grid=coverage_grid_,pose,epoch,revision]() {
+          [grid=plan_grid, static_grid=coverage_grid_, has_live=!live_points.empty(),
+           pose,epoch,revision]() mutable {
             CoveragePlan plan;
             plan.start = pose;
             plan.epoch = epoch;
             plan.revision = revision;
             plan.ok = grid.buildRoute(pose,plan.route,&plan.legs,&plan.order);
+            if (!plan.ok && has_live) {
+              plan.route.clear();
+              plan.legs.clear();
+              plan.order = {};
+              static_grid.updateDynamicObstacles(std::vector<core::Pose2D>());
+              plan.ok = static_grid.buildRoute(pose,plan.route,&plan.legs,&plan.order);
+            }
             return plan;
           });
       } catch (...) {
@@ -4917,11 +4991,6 @@ private:
       route.swap(plan.route);
       legs.swap(plan.legs);
       have_route = plan.ok && route.size() >= 2;
-      auto prev = pose;
-      for (const auto & p : route) {
-        if (!coverage_grid_.sweptClear(prev,p)) { have_route = false; break; }
-        prev = p;
-      }
     }
 
     if (!have_route) {
@@ -7448,8 +7517,10 @@ private:
     action_task_.noteMotion(now_pose, ros::Time::now().toSec());
     // 预算只在"真的换了个位置"时清零: 逃逸本身是 0.4 m, 所以 >=0.5 m 才算进展。
     // 否则原地打转 (恢复->判卡死->恢复) 会无限循环而不是如实报失败。
-    // Recovery attempts are a continuous budget from task entry; escape
-    // displacement alone must not reset it (only a new task does).
+    // 恢复完成后先记录锚点, 等车沿任务路线真正前进 >=1m 再归还恢复预算,
+    // 避免长任务前段两次小恢复后后段完全不能再脱困.
+    recovery_progress_anchor_ = now_pose;
+    recovery_progress_anchor_valid_ = true;
     resetRecovery();
     if (task_active_ && kind == core::ActionKind::FOLLOW_PATH) {
       startActionFollowPath();
@@ -7666,10 +7737,19 @@ private:
     const double yaw = yawFromQuat(current_pose_.pose.orientation);
     const double moved = std::hypot(p.x - last_motion_pose_.x, p.y - last_motion_pose_.y);
     const double turned = std::fabs(normalizeAngle(yaw - last_motion_yaw_));
+    // 整体运动计时保留“转动也算动”, 给合法原地转向用.
     if (last_motion_stamp_.isZero() || moved > 0.03 || turned > 0.05) {
       last_motion_pose_ = p;
       last_motion_yaw_ = yaw;
       last_motion_stamp_ = now;
+    }
+    // 平移进展单独计时: 持续原地转圈也算 yaw 在变, 旧逻辑永远不触发 no-motion.
+    const double trans_moved = last_translation_stamp_.isZero()
+      ? 1.0
+      : std::hypot(p.x - last_translation_pose_.x, p.y - last_translation_pose_.y);
+    if (last_translation_stamp_.isZero() || trans_moved > 0.03) {
+      last_translation_pose_ = p;
+      last_translation_stamp_ = now;
     }
   }
 
@@ -8293,12 +8373,22 @@ private:
       }
       return;
     }
+    // 恢复后真正沿任务前进超过 1m -> 归还一次连续脱困预算.
+    if (task_active_ && recovery_stage_ == RecoveryStage::NONE &&
+        recovery_attempts_ > 0 && recovery_progress_anchor_valid_ &&
+        toCorePose(current_pose_).distanceTo(recovery_progress_anchor_) > 1.0) {
+      ROS_INFO("[recovery] robot made >=1m progress after recovery, reset budget");
+      recovery_attempts_ = 0;
+      recovery_progress_anchor_valid_ = false;
+    }
 
     // Do not advance path cursors, interpolate sweeps or trigger recovery
     // from apparent odometry progress while the localization gate is held.
     if (motion_gate_ == "apply" && !teleopActive() && !slamHealthLost() &&
         motionHealth() == core::LocalizationHealth::HOLD) {
       last_motion_stamp_ = ros::Time::now();
+      last_translation_stamp_ = ros::Time::now();
+      last_translation_pose_ = current_pose_.pose.position;
       safety_stop_since_ = ros::Time();
       if (coverage_active_) {
         coverage_last_progress_ = last_motion_stamp_;
@@ -8355,6 +8445,8 @@ private:
       safety_waiting_ = false;
       safety_stop_since_ = ros::Time();
       last_motion_stamp_ = ros::Time::now();
+      last_translation_stamp_ = ros::Time::now();
+      last_translation_pose_ = current_pose_.pose.position;
       if (task_active_) {
         action_task_.noteMotion(toCorePose(current_pose_), ros::Time::now().toSec());
       }
@@ -8402,9 +8494,12 @@ private:
       } else {
         safety_stop_since_ = ros::Time();
       }
-      if (!safety_stopped && !safety_waiting_ && !last_motion_stamp_.isZero() &&
-          (now - last_motion_stamp_).toSec() > no_progress_timeout_) {
+      const bool explicit_rotate = task_active_ && action_task_.rotating();
+      if (!safety_stopped && !safety_waiting_ && !explicit_rotate &&
+          !last_translation_stamp_.isZero() &&
+          (now - last_translation_stamp_).toSec() > no_progress_timeout_) {
         last_motion_stamp_ = now;   // 防止重复触发
+        last_translation_stamp_ = now;
         std::string diag = "n/a";
         if (controller_strategy_) {
           std::lock_guard<std::mutex> cl(controller_mu_);
@@ -8977,6 +9072,8 @@ private:
     }
     current_core_path_.points.clear();
     last_motion_stamp_ = ros::Time();
+    last_translation_stamp_ = ros::Time();
+    recovery_progress_anchor_valid_ = false;
     safety_stop_since_ = ros::Time();
     safety_waiting_ = false;
     safety_wait_poly_.clear();
@@ -9409,12 +9506,15 @@ private:
   double dock_forward_speed_ = 0.05;
   double dock_turn_speed_ = 0.30;
   double dock_jump_threshold_ = 0.20;
-  double dock_timeout_ = 60.0;
+  double dock_timeout_ = 25.0;
   double dock_charger_timeout_ = 0.8;
+  double dock_max_push_distance_ = 1.2;
   double dock_set_dist_ = 2.3;
   double dock_check_reach_dist_ = 0.3;
   double dock_undock_max_yaw_diff_ = 0.64;
   bool docking_active_ = false;
+  core::Pose2D docking_push_anchor_;
+  bool docking_push_anchor_valid_ = false;
   core::DockPhase last_docking_phase_ = core::DockPhase::IDLE;
   ros::Subscriber chassis_info_sub_;
   std::atomic<bool> chassis_dock_{false};
@@ -9558,7 +9658,11 @@ private:
   ros::Time last_motion_stamp_;
   geometry_msgs::Point last_motion_pose_;
   double last_motion_yaw_ = 0.0;
+  ros::Time last_translation_stamp_;
+  geometry_msgs::Point last_translation_pose_;
   double no_progress_timeout_ = 8.0;
+  core::Pose2D recovery_progress_anchor_;
+  bool recovery_progress_anchor_valid_ = false;
   ros::Time safety_stop_since_;
   double safety_stop_timeout_ = 2.0;
   bool safety_waiting_ = false;

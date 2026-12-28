@@ -933,7 +933,11 @@ bool CoverageGrid::sweptClear(const Pose2D & a, const Pose2D & b) const
       for (int i=mx-span; i<=mx+span; ++i) {
         if (cellInBounds(i,j)) {
           const int n = index(i,j);
-          if (!obstacle_mask_[n] && !unknown_mask_[n] && !dynamic_[n]) continue;
+          // 不把 OUTSIDE/inset 当障碍: 边环拐角/原地转向时矩形车角允许短暂
+          // 扫出 App 区域多边形(实际墙在区域外还有余量), 否则整条路线恒定
+          // sweptClear 失败 -> route_ok=0. 只拒绝明确标记 BLOCKED 的条带.
+          const bool not_blocked = cells_[n] != CoverageCell::BLOCKED;
+          if (not_blocked && !obstacle_mask_[n] && !unknown_mask_[n] && !dynamic_[n]) continue;
         }
         const double dx = info_.origin.position.x+(i+.5)*r-x;
         const double dy = info_.origin.position.y+(j+.5)*r-y;
@@ -1893,9 +1897,11 @@ Pose2D CoverageGrid::centroid() const
 void CoverageGrid::markBlockedAround(const Pose2D & pose, double radius)
 {
   if (!ready_ || radius <= 0.0) { return; }
-  // only_uncovered=true: 不能把已覆盖格改成 BLOCKED, 否则统计里的 covered
-  // 会往下掉 (实测 89.8% -> 89.0%).
-  markDisk(pose.x, pose.y, radius, CoverageCell::BLOCKED, true, false);
+  // 必须把已覆盖格也标 BLOCKED: 旧实现 only_uncovered=true 时, 若卡住点
+  // 落在已覆盖/已清扫条带上, 标记没有任何效果, 下一轮 buildRoute 仍生成
+  // 相同路线 -> 每 10s "no progress -> mark strip blocked" 空循环.
+  // 仅极小半径(默认 0.25m)的条带会转为 blocked, 对覆盖率影响可控.
+  markDisk(pose.x, pose.y, radius, CoverageCell::BLOCKED, false, false);
 }
 
 void CoverageGrid::markUnreachable(const Pose2D & pose)

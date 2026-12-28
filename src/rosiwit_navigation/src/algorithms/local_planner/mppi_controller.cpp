@@ -717,6 +717,46 @@ core::VelocityCommand MppiController::computeVelocityCommand(
     align_dir_ = 0;
   }
 
+  // 大航向偏差先原地对正: MPPI 采样在 |err|>0.5 后方向梯度弱, 且上一拍
+  // 若残留角速度, 容易沿远路绕整圈. 这里用最短带符号误差锁定方向, 转到
+  // 0.15rad 窗口内再交回采样跟踪; 不按 base_w 限加速 (节点速度整形器会按
+  // 角加速度限幅), 否则大 residual 时第一拍仍只能输出原方向.
+  {
+    const double path_yaw = refYawAt(idx_);
+    const double align_err = normAngle(path_yaw - pose.theta);
+    if (std::fabs(align_err) > 1.0 && std::fabs(base_v) < 0.25) {
+      if (std::fabs(align_err) >= 0.15) {
+        if (align_dir_ == 0) { align_dir_ = align_err > 0.0 ? 1 : -1; }
+        const double w = static_cast<double>(align_dir_) * std::min(max_vw_,
+            std::max(0.20, 2.0 * std::fabs(align_err)));
+        core::Pose2D predicted = integrate(pose, 0.0, w, dt);
+        bool hit = false;
+        const double d = clearanceAt(predicted, &hit, true);
+        last_nearest_idx_ = idx_;
+        last_goal_error_ = pose.distanceTo(goal);
+        last_clearance_ = clearanceAt(pose, &last_in_collision_);
+        last_best_v_ = 0.0;
+        last_best_w_ = w;
+        last_samples_used_ = 0;
+        last_ess_ = 0.0;
+        warm_ = false;
+        if (hit || d <= 1e-6) {
+          hard_stop_requested_ = true;
+          last_validation_failed_ = true;
+          last_fallback_reason_ = "align_blocked";
+          last_output_v_ = last_output_w_ = 0.0;
+          return {0.0, 0.0, 0.0};
+        }
+        last_output_v_ = 0.0;
+        last_output_w_ = w;
+        return {0.0, 0.0, w};
+      }
+      align_dir_ = 0;
+    } else {
+      align_dir_ = 0;
+    }
+  }
+
   // Gate docking by remaining arc so dense sampling and coincident turn
   // points cannot delay braking, and closed paths cannot finish at the start.
   const double remaining = arcBetween(idx_, np - 1);
@@ -779,6 +819,12 @@ core::VelocityCommand MppiController::computeVelocityCommand(
   // "按剖面本应走到的地方": 只罚落后, 不奖励超前 (见终端项).
   const double s_expect = s_[std::min(idx_, s_.size() - 1)] + ramp_travel;
   const double look = std::max(1.5, max_vx_ * static_cast<double>(H) * dt + 0.5);
+  // 大航向偏差时锁定“最短路方向”: heading 误差 = 车头 - 期望, 因此朝误差
+  // 同方向继续转只会把误差转向 ±π 再绕远路; 对反向角速度加罚, 即使上一拍
+  // 正在朝错误方向满速旋转, 采样也会选择先制动/掉头而不是继续绕整圈.
+  const double err0 = normAngle(pose.theta - refYawAt(idx_));
+  const double err0_sign = err0 >= 0.0 ? 1.0 : -1.0;
+  const bool large_heading_err = std::fabs(err0) > 0.5;
 
   // 参考轨迹可通行时, 间隙代价的目标 = 参考轨迹自己的间隙 (窄门/窄走廊里
   // 不再按 0.35m 硬收): 否则"停在门前"比"穿过去"便宜 (固定时域的后向性).
@@ -892,10 +938,19 @@ core::VelocityCommand MppiController::computeVelocityCommand(
       const double e_lat = lateralErrorAt(p, ni);
       // 航向偏差同样封顶: 绕行必然要有 30~45 度的航向偏差, 不封顶的话
       // 提高航向权重 (为了贴线) 就等于惩罚绕行.
-      const double e_th = std::clamp(normAngle(p.theta - refYawAt(ni)), -kHeadingCap, kHeadingCap);
+      const double e_raw = normAngle(p.theta - refYawAt(ni));
+      const double e_th = std::clamp(e_raw, -kHeadingCap, kHeadingCap);
+      // 封顶平方项在 |err|>0.5 后失去方向梯度, 目标在正后方时左右转代价完全
+      // 相同, 采样器会随机选远路甚至绕整圈. 叠加一个不封顶、周期有界的
+      // (1-cos) 项: 始终指向最短转向方向, 最大代价只有 2*heading_weight.
       const double rel = e_lat / kPathDevCap;
       cost += dt * (path_weight_ * kPathDevCap * kPathDevCap * (1.0 - std::exp(-rel * rel)) +
-                    heading_weight_ * e_th * e_th);
+                    heading_weight_ * e_th * e_th +
+                    heading_weight_ * 0.6 * (1.0 - std::cos(e_raw)));
+      if (large_heading_err) {
+        const double wrong_dir = std::max(0.0, w * err0_sign);
+        cost += dt * heading_weight_ * 1.2 * wrong_dir * wrong_dir;
+      }
 
       // ---- 障碍: 碰撞 + 间隙梯度 ----
       // 第 0 步就是当前位姿, 不判: 车体上的自回波/残点不该让所有样本同归于尽.
