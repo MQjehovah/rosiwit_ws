@@ -392,6 +392,7 @@ void FastGICP<PointSource, PointTarget, SearchMethodSource, SearchMethodTarget>:
   std::vector<int> hit_pt;                      // 命中的点下标
   std::vector<float> hit_d20;                   // 命中点当初的第 k 近邻距离平方 (持锁时拷出来, 之后不再碰缓存)
   uint32_t gen = 0;
+  bool deleted = false;
   {
     std::lock_guard<std::mutex> lock(cache.mu);
     if (cache.k != k_correspondences_) {
@@ -417,37 +418,46 @@ void FastGICP<PointSource, PointTarget, SearchMethodSource, SearchMethodTarget>:
       covariances[i].setZero();
       covariances[i].block<3, 3>(0, 0) = Eigen::Matrix3d::Identity() - (1.0 - eps) * e.normal * e.normal.transpose();
     }
+    // 上一代用过的条目本代没再出现 = 目标点被删除/替换；仅检查"新增点"不足以
+    // 发现近邻集合缩小，必须让所有命中点按当前完整点云重算协方差/法向。
+    for (const auto& e : cache.entries) {
+      if (e.used != gen && e.used + 1 >= gen) { deleted = true; break; }
+    }
     cache.last_hits = hit_pt.size();
     cache.last_miss = miss.size();
     cache.last_redo = 0;
   }
 
-  if (miss.empty()) return;                     // 没有新点: 所有近邻集合都不可能变, 全部沿用
+  if (miss.empty() && !deleted) return;          // 没有新点也没有删点: 近邻集合不变, 全部沿用
 
-  // 2a) 命中点里, 近邻半径内落了新点的挑出来重算 (新点 = 上面未命中的那些点)
   const int nth = std::max(1, num_threads_);
-  typename pcl::PointCloud<PointT>::Ptr fresh(new pcl::PointCloud<PointT>());
-  fresh->reserve(miss.size());
-  for (int i : miss) fresh->push_back(cloud->points[i]);
-  pcl::search::KdTree<PointT> fresh_tree;
-  fresh_tree.setInputCloud(fresh);
-  {
-    std::vector<int> warm_i;
-    std::vector<float> warm_d;
-    fresh_tree.nearestKSearch(fresh->points[0], 1, warm_i, warm_d);   // 索引若懒建, 在单线程里先建好
-  }
-  std::vector<std::vector<int>> redo_parts(nth);
-#pragma omp parallel for num_threads(num_threads_) schedule(guided, 8)
-  for (int j = 0; j < static_cast<int>(hit_pt.size()); j++) {
-    const float r = std::sqrt(hit_d20[j]);
-    std::vector<int> idx;
-    std::vector<float> d2;
-    if (r > 0.f && fresh_tree.radiusSearch(cloud->points[hit_pt[j]], r, idx, d2) > 0) {
-      redo_parts[std::min(nth - 1, omp_get_thread_num())].push_back(hit_pt[j]);
+  std::vector<int> redo;                         // 近邻集合变了的命中点 (点下标)
+  if (deleted) {
+    redo = hit_pt;                               // 目标有删除: 全部命中点按完整当前点云重算
+  } else {
+    // 2a) 命中点里, 近邻半径内落了新点的挑出来重算 (新点 = 上面未命中的那些点)
+    typename pcl::PointCloud<PointT>::Ptr fresh(new pcl::PointCloud<PointT>());
+    fresh->reserve(miss.size());
+    for (int i : miss) fresh->push_back(cloud->points[i]);
+    pcl::search::KdTree<PointT> fresh_tree;
+    fresh_tree.setInputCloud(fresh);
+    {
+      std::vector<int> warm_i;
+      std::vector<float> warm_d;
+      fresh_tree.nearestKSearch(fresh->points[0], 1, warm_i, warm_d);   // 索引若懒建, 在单线程里先建好
     }
+    std::vector<std::vector<int>> redo_parts(nth);
+#pragma omp parallel for num_threads(num_threads_) schedule(guided, 8)
+    for (int j = 0; j < static_cast<int>(hit_pt.size()); j++) {
+      const float r = std::sqrt(hit_d20[j]);
+      std::vector<int> idx;
+      std::vector<float> d2;
+      if (r > 0.f && fresh_tree.radiusSearch(cloud->points[hit_pt[j]], r, idx, d2) > 0) {
+        redo_parts[std::min(nth - 1, omp_get_thread_num())].push_back(hit_pt[j]);
+      }
+    }
+    for (const auto& v : redo_parts) redo.insert(redo.end(), v.begin(), v.end());
   }
-  std::vector<int> redo;                        // 近邻集合变了的命中点 (点下标)
-  for (const auto& v : redo_parts) redo.insert(redo.end(), v.begin(), v.end());
 
   // 2b) 算: 新位置 + 近邻集合变了的命中点 (并行, 不碰缓存)
   std::vector<float> d_k(cloud->size(), 0.f);

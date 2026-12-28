@@ -388,10 +388,13 @@ bool CeresBackend::optimize() {
     size_t dropped = 0;
     if (!constraints_.empty()) {
         dropped = dropInconsistentLoops(trans_blocks, rot_blocks, last_success_before, true);
-        // 新约束都在尾部, 剔除 k 个后起点前移 k
-        const size_t first_new = last_success_before - dropped;
+        // 新约束都在尾部; 第一轮只删除新约束, 旧约束数量不变, 第二轮检查旧约束的
+        // 起点仍是 last_success_before（不能减去 dropped, 否则跳过尾部旧约束并可能下溢）。
+        const size_t first_new = last_success_before;
         if (dropped > 0) {
             if (!build_and_solve(summary)) {
+                constraints_ = constraints_before;
+                last_success_constraints_ = last_success_before;
                 std::cerr << "[CeresBackend] Optimization failed after dropping new loops: "
                           << summary.message << std::endl;
                 return false;
@@ -402,6 +405,8 @@ bool CeresBackend::optimize() {
             dropped += dropped_old;
             if (dropped_old > 0) {
                 if (!build_and_solve(summary)) {
+                    constraints_ = constraints_before;
+                    last_success_constraints_ = last_success_before;
                     std::cerr << "[CeresBackend] Optimization failed after dropping old loops: "
                               << summary.message << std::endl;
                     return false;

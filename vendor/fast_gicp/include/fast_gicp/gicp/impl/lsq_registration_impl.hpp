@@ -64,23 +64,25 @@ void LsqRegistration<PointTarget, PointSource>::computeTransformation(PointCloud
     std::cout << "********************************************" << std::endl;
   }
 
-  // 时间预算: 第一轮总是执行 (保证至少做一次步); 之后每轮开始前看表。
+  // 时间预算: 第一轮总是执行 (保证至少做一次步); 之后每轮开始前和 LM 每次
+  // trial 评估前后都检查，避免单轮 LM 内层多次全量评估明显超出预算。
   time_limited_ = false;
   const auto t_start = std::chrono::steady_clock::now();
+  has_deadline_ = time_limit_ms_ > 0.0;
+  if (has_deadline_) {
+    deadline_ = t_start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+        std::chrono::duration<double, std::milli>(time_limit_ms_));
+  }
   for (int i = 0; i < max_iterations_ && !converged_; i++) {
-    if (i > 0 && time_limit_ms_ > 0.0) {
-      const double elapsed_ms = std::chrono::duration<double, std::milli>(
-          std::chrono::steady_clock::now() - t_start).count();
-      if (elapsed_ms >= time_limit_ms_) {
-        time_limited_ = true;
-        break;
-      }
+    if (i > 0 && timeExpired()) {
+      time_limited_ = true;
+      break;
     }
     nr_iterations_ = i;
 
     Eigen::Isometry3d delta;
     if (!step_optimize(x0, delta)) {
-      std::cerr << "lm not converged!!" << std::endl;
+      if (!time_limited_) std::cerr << "lm not converged!!" << std::endl;
       break;
     }
 
@@ -123,6 +125,10 @@ bool LsqRegistration<PointTarget, PointSource>::step_gn(Eigen::Isometry3d& x0, E
   Eigen::Matrix<double, 6, 6> H;
   Eigen::Matrix<double, 6, 1> b;
   double y0 = linearize(x0, &H, &b);
+  if (timeExpired()) {
+    time_limited_ = true;
+    return false;
+  }
 
   Eigen::LDLT<Eigen::Matrix<double, 6, 6>> solver(H);
   Eigen::Matrix<double, 6, 1> d = solver.solve(-b);
@@ -140,6 +146,10 @@ bool LsqRegistration<PointTarget, PointSource>::step_lm(Eigen::Isometry3d& x0, E
   Eigen::Matrix<double, 6, 6> H;
   Eigen::Matrix<double, 6, 1> b;
   double y0 = linearize(x0, &H, &b);
+  if (timeExpired()) {
+    time_limited_ = true;
+    return false;
+  }
 
   if (lm_lambda_ < 0.0) {
     lm_lambda_ = lm_init_lambda_factor_ * H.diagonal().array().abs().maxCoeff();
@@ -147,6 +157,10 @@ bool LsqRegistration<PointTarget, PointSource>::step_lm(Eigen::Isometry3d& x0, E
 
   double nu = 2.0;
   for (int i = 0; i < lm_max_iterations_; i++) {
+    if (timeExpired()) {
+      time_limited_ = true;
+      return false;
+    }
     Eigen::LDLT<Eigen::Matrix<double, 6, 6>> solver(H + lm_lambda_ * Eigen::Matrix<double, 6, 6>::Identity());
     Eigen::Matrix<double, 6, 1> d = solver.solve(-b);
 
@@ -154,6 +168,10 @@ bool LsqRegistration<PointTarget, PointSource>::step_lm(Eigen::Isometry3d& x0, E
 
     Eigen::Isometry3d xi = delta * x0;
     double yi = compute_error(xi);
+    if (timeExpired()) {
+      time_limited_ = true;
+      return false;
+    }
     double rho = (y0 - yi) / (d.dot(lm_lambda_ * d - b));
 
     if (lm_debug_print_) {

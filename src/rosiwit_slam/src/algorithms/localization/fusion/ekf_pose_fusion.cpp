@@ -67,6 +67,7 @@ void EkfPoseFusion::reset(const PoseStamped& pose) {
     m_have_imu = false;
     m_last_imu_time = -1.0;
     m_gyro_z = 0.0;
+    m_w_s.setZero();
     m_have_odom = false;
     m_odom_vel.reset();
     m_last_odom_time = -1.0;
@@ -127,18 +128,66 @@ void EkfPoseFusion::onImu(const IMUSample& s) {
     // 二者差 (b·up - b_z), 静止即以该差值自转 (2026-11-26 实机 5.9°/s)。
     // 再扣在线估计的残余零偏 b_yaw (2026-12-02): 走廊里匹配每帧给 +0.12° 的修正被
     // 固定增益吃掉, 陀螺残余零偏直接变成 yaw 自转 (0.7°/s)。
-    const double yaw_rate = imuYawRate(s.gyro - m_gyro_bias, m_up_body) - m_bg_yaw;
+    // 有效角速度：去静态零偏后再扣在线残余零偏 (沿重力轴)。杆臂轨道项和 predict
+    // 外推都必须用同一个 w_eff，否则残余零偏会在静止时产生 b×lever 幻影平移。
+    const V3D w_eff = (s.gyro - m_gyro_bias) - m_bg_yaw * m_up_body;
+    const double yaw_rate = w_eff.dot(m_up_body);
 
     if (!m_have_imu) {
         m_last_imu_time = s.time;
         m_have_imu = true;
         m_gyro_z = yaw_rate;
+        m_w_s = w_eff;
         return;
     }
     const double dt = s.time - m_last_imu_time;
     if (dt <= 0.0 || dt > 0.2) {
+        // IMU 断流/重置后的首包：把断流期间按上限 0.2s 外推的位姿补进状态，
+        // 保持输出连续；随后用新包角速度，不再拿断流前的旧 m_w_s 外推。
+        if (dt > 0.0) {
+            const double old_time = m_last_imu_time;
+            const double stale_dt = std::min(dt, 0.2);
+            // 断流期间按实际时长扩散协方差，恢复后不能保持断流前的过度自信。
+            m_P_rot.array() += m_cfg.process_rot * dt;
+            m_Pt.diagonal().array() += m_cfg.process_trans * dt;
+            m_v_cov += Eigen::Matrix2d::Identity() * (0.5 * dt);
+            m_P_bg += kBgYawRw * dt;
+            m_theta.z() = normAngle(m_theta.z() + m_gyro_z * stale_dt);
+            m_R = rpyToRot(m_theta);
+            const V3D v_sensor = m_cfg.lever_valid
+                ? m_cfg.r_base_lidar.transpose() * V3D(m_v.x(), m_v.y(), 0.0)
+                : V3D(m_v.x(), m_v.y(), 0.0);
+            const V3D orbit = m_cfg.lever_valid ? m_w_s.cross(m_cfg.lever_arm)
+                                                : V3D::Zero();
+            m_p += m_R * (v_sensor + orbit) * stale_dt;
+            // 平台段历史：外推封顶点 (old_time+stale_dt) 与恢复时刻 s.time 都写入
+            // 同一状态，避免 histAt 跨断流区间线性插值把 0.2s 外推压缩到整个 gap。
+            const double t_cap = std::min(s.time, old_time + stale_dt);
+            auto push_hist = [&](double th) {
+                PoseStamped h;
+                h.time = th;
+                h.trans = m_p;
+                h.rot = m_R;
+                if (!m_hist.empty() && th <= m_hist.back().first + 1e-6) {
+                    m_hist.back().second = h;
+                    m_hist.back().first = th;
+                } else {
+                    m_hist.emplace_back(th, h);
+                }
+            };
+            push_hist(t_cap);
+            if (s.time > t_cap + 1e-6) push_hist(s.time);
+            while (m_hist.size() > 600) m_hist.pop_front();
+            m_last_imu_time = s.time;
+            m_time = s.time;
+            m_gyro_z = yaw_rate;
+            m_w_s = w_eff;
+            return;
+        }
         m_last_imu_time = s.time;
+        m_time = s.time;
         m_gyro_z = yaw_rate;
+        m_w_s = w_eff;
         return;
     }
     // 姿态: 只积分 yaw; roll/pitch 由匹配与重力约束保持 (v1 简化, 见设计文档)
@@ -159,7 +208,7 @@ void EkfPoseFusion::onImu(const IMUSample& s) {
     // 位置: ṗ_lidar = R·(R_blᵀ·v_base + ω_s×ρ) —— 与 EkfMotionPrior 同款杆臂轨道项
     // (slam_types.h: leverArmSensorFrame). 缺它时原地转 180° 位置误差 ≈0.83m.
     // ω_s 必须去零偏 (与运动先验同口径): 原始陀螺的零偏 × 杆臂是常值的幻影速度。
-    m_w_s = s.gyro - m_gyro_bias;
+    m_w_s = w_eff;
     {
         const Eigen::Vector3d v_sensor = m_cfg.lever_valid
             ? m_cfg.r_base_lidar.transpose() * Eigen::Vector3d(m_v.x(), m_v.y(), 0.0)
@@ -284,16 +333,21 @@ void EkfPoseFusion::onWheel(const PoseStamped& odom, const WheelAid& aid) {
 void EkfPoseFusion::onMatch(const PoseStamped& pose,
                             const Eigen::Matrix<double, 6, 6>& cov,
                             const MatchResult& res) {
+    if (!m_valid) {
+        reset(pose);
+        return;
+    }
+    // 迟到超过历史窗口的乱序观测：先拒收，不能触碰打滑门控锚点或其他状态。
+    if (!m_hist.empty() && pose.time < m_hist.front().first - 1e-6) {
+        ++m_diag.rejected_stale;
+        return;
+    }
     const bool comparable = res.trans_observability_valid &&
         res.trans_ratio >= m_cfg.degenerate_trans_ratio && !m_axis_hold &&
         m_have_odom && std::abs(pose.time - m_last_odom.time) <= .025;
     if (!comparable) {
         m_odom_slip_weight = 1.0;
         m_have_prev_match = false;
-    }
-    if (!m_valid) {
-        reset(pose);
-        return;
     }
     // ---- 延迟观测: 先把状态退回到匹配时刻 t_a (2026-11-23) ----
     // IMU 从回调线程实时积分, 匹配到达时状态已在 now = 最新 IMU 时刻, 晚于帧末
@@ -406,7 +460,7 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
         ++m_diag.rejected_chi2;
         m_Pt.diagonal().array() += 0.02;   // 拒收后放宽, 让下一帧更容易通过
         m_P_rot.array() += 0.005;
-        m_time = pose.time;
+        // 拒收不改变状态时钟；延迟观测被拒时不能把 m_time 回退到旧观测时间。
         return;
     }
     // ---- 增益 (协方差决定, 上限 gain_*) ----
@@ -715,7 +769,40 @@ void EkfPoseFusion::onRelative(const PoseStamped& pose,
     if (d.norm() > m_cfg.max_correction_trans && d.norm() > 1e-12) {
         d *= m_cfg.max_correction_trans / d.norm();
     }
-    m_p += m_rel_prev_state_R * d;
+    const Eigen::Vector3d dp_rel = m_rel_prev_state_R * d;
+    // 先在修正前的历史里取观测时刻状态，再把观测时刻之后的条目平移，并在
+    // pose.time 处插入/覆盖一条修正后的状态，避免跨相邻条目插值时只得到部分修正。
+    PoseStamped state_at_obs;
+    const bool have_state_at_obs = histAt(pose.time, state_at_obs);
+    m_p += dp_rel;
+    for (auto& e : m_hist) {
+        if (e.first > pose.time + 1e-6) e.second.trans += dp_rel;
+    }
+    if (have_state_at_obs) {
+        state_at_obs.trans += dp_rel;
+        state_at_obs.time = pose.time;
+        auto it = std::lower_bound(m_hist.begin(), m_hist.end(), pose.time,
+            [](const std::pair<double, PoseStamped>& e, double t) { return e.first < t; });
+        if (it != m_hist.end() && std::fabs(it->first - pose.time) <= 1e-6) {
+            it->second = state_at_obs;
+        } else {
+            m_hist.insert(it, std::make_pair(pose.time, state_at_obs));
+        }
+    } else if (!m_hist.empty() && pose.time >= m_hist.back().first - 1e-6) {
+        PoseStamped h;
+        h.time = pose.time;
+        h.trans = m_p;
+        h.rot = m_R;
+        if (pose.time > m_hist.back().first + 1e-6)
+            m_hist.emplace_back(pose.time, h);
+        else
+            m_hist.back().second = h;
+    }
+    while (m_hist.size() > 600) m_hist.pop_front();
+    m_Pt = (1.0 - k) * m_Pt +
+           Eigen::Matrix3d::Identity() * m_cfg.trans_cov_floor;
+    m_Pt = 0.5 * (m_Pt + m_Pt.transpose());
+    m_time = std::max(m_time, pose.time);
 
     ++m_diag.relative_accepted;
     m_diag.last_rel_residual = e.norm();
@@ -771,15 +858,19 @@ PoseStamped EkfPoseFusion::predict(double t) const {
         : Eigen::Vector3d(m_v.x(), m_v.y(), 0.0);
     out.vel = out.rot * v_sensor;
     const double dt = (m_last_imu_time > 0.0) ? (t - m_last_imu_time) : 0.0;
-    if (!past && dt > 0.0 && dt < 0.5) {
+    // 外推有界 (最多 0.2s) 且连续：超过上限后保持最后有效外推值，不再在 0.5s
+    // 处突然回退到未外推状态。onImu 的长间隔分支按同一上限把状态推进到该点。
+    const double dt_ext = std::min(dt, 0.2);
+    if (!past && dt_ext > 0.0) {
         const Eigen::Vector3d orbit = m_cfg.lever_valid
             ? m_w_s.cross(m_cfg.lever_arm) : Eigen::Vector3d::Zero();
         // 姿态同样外推: 帧末比最新 IMU 晚几 ms~几十 ms, 不外推 = 每帧固定落后 ω·dt
-        const Eigen::Vector3d dw = m_w_s * dt;
+        const Eigen::Vector3d dw = m_w_s * dt_ext;
         const double an = dw.norm();
         if (an > 1e-12)
             out.rot = m_R * Eigen::AngleAxisd(an, dw / an).toRotationMatrix();
-        out.trans += m_R * (v_sensor + orbit) * dt;
+        out.trans += m_R * (v_sensor + orbit) * dt_ext;
+        if (dt > 0.2) out.vel = Eigen::Vector3d::Zero();
     }
     return out;
 }

@@ -119,11 +119,11 @@ public:
         // 这种帧既不算退化也不算恢复, 并打断连续恢复计数.
         if (!in.trans_valid) {
             m_good_frames = 0;
+            m_deg_frames = 0;   // 未知帧打断"连续退化"计数
             if (teleport) {
                 // 未知帧上的跳变仍然要作废旧累计, 否则重定位前的里程会留到下一段.
                 m_travel = 0.0;
                 m_since_anchor = 0.0;
-                m_deg_frames = 0;
             }
             return out;
         }
@@ -146,7 +146,12 @@ public:
             // 沿弱轴的有向位移取绝对值: 往返走也算走过 (里程碑间距不分方向)。
             // Maximum excursion from the segment origin, not total variation
             // of a noisy stationary pose. Axis sign flips are immaterial.
-            if (m_deg_frames == 1 && m_travel == 0) m_origin = in.pos - dp;
+            // 每段新的连续退化序列都从当前帧重新起算原点与累计量，不能复用上一段的旧值。
+            if (m_deg_frames == 1) {
+                m_origin = in.pos - dp;
+                m_travel = 0.0;
+                m_since_anchor = 0.0;
+            }
             const Eigen::Vector2d net = (in.pos - m_origin).head<2>();
             m_travel = std::max(m_travel, std::fabs(net.dot(m_dir)));
             m_since_anchor = std::max(m_since_anchor, net.norm());
@@ -158,8 +163,9 @@ public:
             // 原地退化直接凭旧里程进入 Corridor.
             if (m_state == CorridorState::Normal) m_travel = 0.0;
         } else {
-            // 中间地带/未收敛: 不累计、不计数, 并打断连续恢复计数。
+            // 中间地带/未收敛: 不累计、不计数, 并打断连续恢复与连续退化计数。
             m_good_frames = 0;
+            m_deg_frames = 0;
         }
 
         if (in.abs_anchor) {

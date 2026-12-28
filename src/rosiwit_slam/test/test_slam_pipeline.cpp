@@ -1555,11 +1555,12 @@ struct LocalizationTestAccess {
         MapData data;
         data.meta.map_id = "/tmp/rosiwit_regression_missing/floor2";
         EXPECT_FALSE(loc.setMapData(data));
-        EXPECT_FALSE(loc.elevator2dLidarPose(10.2, out));
-        EXPECT_FALSE(loc.m_has_abs);
-        EXPECT_FALSE(loc.m_elevator_lock.load());
+        // 新地图加载失败必须保留旧地图与旧跟踪状态（原子提交，不再先清空再失败）。
+        EXPECT_TRUE(loc.elevator2dLidarPose(10.2, out));
+        EXPECT_TRUE(loc.m_has_abs);
+        EXPECT_TRUE(loc.m_elevator_lock.load());
         EXPECT_TRUE(loc.m_elevator_2d_primary.load());
-        EXPECT_EQ(loc.m_handover_good.load(), 0);
+        EXPECT_EQ(loc.m_handover_good.load(), 14);
     }
     static void verifyEnvironmentRefresh() {
         char root[] = "/tmp/rosiwit_envrefresh_XXXXXX";
@@ -1621,10 +1622,10 @@ struct LocalizationTestAccess {
         EXPECT_EQ(raw->updates, 1);
         EXPECT_EQ(raw->last_size, 0);
 
-        // 未升格的新结构不能作为全局证据。
+        // 从未升格的新结构仍要交给重定位器（只有"曾经升格后又降格"的才跳过）。
         merge(V3D(2.0, 0.0, 0.0));
         lifelong();
-        EXPECT_EQ(raw->last_size, 0);
+        EXPECT_GT(raw->last_size, 0);
         for (int i = 1; i < 16; ++i) merge(V3D(2.0, 0.0, 0.0));
         lifelong();
         EXPECT_GT(raw->updates, 1);

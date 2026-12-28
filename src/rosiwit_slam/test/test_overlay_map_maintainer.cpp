@@ -894,20 +894,19 @@ TEST(OverlayMaintainerWeights, MaxVoxelsResetKeepsBaseBitmapAndKillsOverlay)
     EXPECT_EQ(m.overlaySize(), 1u);
     const auto dead = m.deadBaseVoxels();
     ASSERT_TRUE(dead);
-    EXPECT_NE(dead->count(k_a), 0u);
-    EXPECT_NE(dead->count(k_b), 0u);
+    // 容量重置时 overlay 点已从共享模型物理回收，不再保留无用的非底图 dead_base 键。
+    EXPECT_EQ(dead->count(k_a), 0u);
+    EXPECT_EQ(dead->count(k_b), 0u);
     EXPECT_EQ(dead->count(k_c), 0u);
     EXPECT_EQ(dead->count(k_base), 0u) << "底图体素不能被重置判死";
     EXPECT_EQ(m.persistencyTicksAt(V3D(2.0, 1.0, 0.0)), -1) << "升格点的账本条目应已删除";
     EXPECT_EQ(m.getOverlay(pose)->size(), 1u);
 
-    // 升格点仍在工作图里 (向量不能中途删), 但 meta.w 必须归零 (落盘丢弃)
+    // 重置后工作模型只保留底图 + 新提交的 k_c（旧 overlay 死点已回收，内存有界）。
     MapModelPtr snap = m.snapshotBaseModel();
-    ASSERT_TRUE(snap && snap->size() == 4);
-    EXPECT_EQ(snap->meta[1].w, 0.0f);
-    EXPECT_EQ(snap->meta[2].w, 0.0f);
-    EXPECT_GT(snap->meta[3].w, 0.0f);
+    ASSERT_TRUE(snap && snap->size() == 2);
     EXPECT_FLOAT_EQ(snap->meta[0].w, 128.0f * kT);
+    EXPECT_GT(snap->meta[1].w, 0.0f);
 
     // ★底图位图还在: 端点落在底图体素上 -> 记到 hit 票 (128 -> 136)。
     //   旧实现在这里拿不到候选, w 永远停在 128。

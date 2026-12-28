@@ -172,8 +172,21 @@ void Ros1SlamInterface::lidarCloudCB(const sensor_msgs::PointCloud2::ConstPtr& m
         else if (f.name == "y") oy = static_cast<int>(f.offset);
         else if (f.name == "z") oz = static_cast<int>(f.offset);
     }
-    if (ox < 0 || oy < 0 || oz < 0 || msg->point_step < sizeof(float)) return;
+    if (ox < 0 || oy < 0 || oz < 0) return;
     if (msg->data.empty() || msg->width == 0 || msg->height == 0) return;
+    const size_t step = msg->point_step;
+    if (step < sizeof(float) ||
+        static_cast<size_t>(ox) + sizeof(float) > step ||
+        static_cast<size_t>(oy) + sizeof(float) > step ||
+        static_cast<size_t>(oz) + sizeof(float) > step) {
+        return;
+    }
+    const size_t width = msg->width;
+    const size_t height = msg->height;
+    if (width > msg->data.size() / step) return;
+    const size_t packed_row = width * step;
+    const size_t row_step = msg->row_step >= packed_row ? msg->row_step : packed_row;
+    if (row_step > msg->data.size() / height) return;
 
     // TF base_link <- 点云坐标系 (完整旋转: 3D 雷达是斜装的)
     geometry_msgs::TransformStamped tf;
@@ -219,11 +232,12 @@ void Ros1SlamInterface::lidarCloudCB(const sensor_msgs::PointCloud2::ConstPtr& m
     const int bins = std::max(1, static_cast<int>(std::lround(2.0 * M_PI / std::max(1e-3, ndt_scan_bin_rad_))));
     std::vector<float> best_r(static_cast<size_t>(bins), 1e30f);
     std::vector<rosiwit_slam::PlanarPoint> best_pt(static_cast<size_t>(bins));
-    const size_t n = static_cast<size_t>(msg->width) * msg->height;
-    const size_t step = msg->point_step;
+    const size_t n = width * height;
     const uint8_t* base = msg->data.data();
     for (size_t i = 0; i < n; ++i) {
-        const uint8_t* p = base + i * step;
+        const size_t row = i / width;
+        const size_t col = i % width;
+        const uint8_t* p = base + row * row_step + col * step;
         float fx, fy, fz;
         std::memcpy(&fx, p + ox, sizeof(float));
         std::memcpy(&fy, p + oy, sizeof(float));

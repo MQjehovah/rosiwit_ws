@@ -270,14 +270,12 @@ bool BbsGlobalLocalizer::refineCandidate(const Node& n, const CloudType::Ptr& sc
     m_gicp.align(aligned, poseToMatrix(guess).cast<float>());
 
     Eigen::Matrix4d T = poseToMatrix(guess);
-    double score = static_cast<double>(n.score);
-    if (m_gicp.hasConverged()) {
-        T = m_gicp.getFinalTransformation().cast<double>();
-        const CoverageStats cs = evaluateCoverage(m_kdtree, *scan_down, T, m_res);
-        score = cs.coverage;
-    }
+    if (m_gicp.hasConverged()) T = m_gicp.getFinalTransformation().cast<double>();
+    // 无论 GICP 是否收敛都使用统一 [0,1] coverage 口径；不能把 2D 金字塔的原始
+    // 命中点数 (可达几十~几百) 当成覆盖率参与 min_score 门限和候选排序。
+    const CoverageStats cs = evaluateCoverage(m_kdtree, *scan_down, T, m_res);
     out.pose = matrixToPose(T);
-    out.score = score;
+    out.score = cs.coverage;
     out.id = -1;
     return true;
 }

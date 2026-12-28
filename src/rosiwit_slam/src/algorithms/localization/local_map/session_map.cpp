@@ -32,10 +32,10 @@ void SessionMap::reset(const PoseStamped& robot, double now_s) {
     have_robot_ = true;
     capacity_warned_ = false;
     confirmed_ = newest_only_ = 0;
-    publishSize();
     m_kfs.clear();
     m_frame = 0;
     vox_rep_.clear();
+    publishSize();
     view_.reset();
     view_dirty_ = true;
     // 开图即建第一个关键帧 (锚定在当前估计位姿)
@@ -296,6 +296,25 @@ void transformKfCloud(SessionMap::EpKf& k, const Eigen::Matrix3d& R, const Eigen
 }  // namespace
 
 void SessionMap::publishSize() {
+    // 从 vox_rep_ 精确统计可见体素：增量计数器在“跨 min_kf_hits 门槛”和
+    // forgetKfVoxels 删除时会漏减/重复计数，不能用它做抽样分母和 BRIDGING 触发。
+    if (!active_ || m_kfs.empty()) {
+        confirmed_ = newest_only_ = 0;
+        m_cached_size.store(0);
+        return;
+    }
+    const uint32_t min_hits = static_cast<uint32_t>(std::max(1, cfg_.min_kf_hits));
+    const bool filter_transient = cfg_.min_kf_hits > 1;
+    const uint32_t newest_seq = m_kfs.empty() ? 0u : m_kfs.back().seq;
+    size_t confirmed = 0, newest = 0;
+    for (const auto& kv : vox_rep_) {
+        const VoxRep& e = kv.second;
+        if (e.n == 0) continue;
+        if (e.n >= min_hits) ++confirmed;
+        else if (!filter_transient || e.last_kf == newest_seq) ++newest;
+    }
+    confirmed_ = confirmed;
+    newest_only_ = newest;
     const size_t n = confirmed_ + newest_only_;
     m_cached_size.store(cfg_.max_points ? std::min(n, cfg_.max_points) : n);
 }
@@ -430,8 +449,16 @@ CloudType::Ptr SessionMap::pointsWorld() const {
     //   顺便修了 M6: 旧帧的瞬态点先占住体素导致最新帧同体素的点被去重掉、什么都不发。
     const bool filter_transient = (cfg_.min_kf_hits > 1);
     const uint32_t newest_seq = m_kfs.back().seq;
-    const size_t total = confirmed_ + newest_only_;
-    const size_t limit = sizeCached();
+    // 用与下方过滤完全相同的口径统计可见体素数（不依赖可能滞后的增量计数）。
+    size_t total = 0;
+    for (const auto& kv : vox_rep_) {
+        const VoxRep& e = kv.second;
+        if (e.n == 0) continue;
+        if (filter_transient && e.n < static_cast<uint32_t>(cfg_.min_kf_hits) &&
+            e.last_kf != newest_seq) continue;
+        ++total;
+    }
+    const size_t limit = cfg_.max_points ? std::min(total, cfg_.max_points) : total;
     out->reserve(limit);
     size_t sample = 0;
     if (limit < total && !capacity_warned_) {

@@ -231,6 +231,50 @@ void OverlayMapMaintainer::addPoint(const PointType& point, uint32_t unit, const
             killVoxelLocked(it->first, it->second, false);
             it = m_persistency.erase(it);
         }
+        // 真正回收工作模型里被删掉的 overlay 点（只做 kDrop 标记会让 points/meta 随重置次数
+        // 无限增长）；剩余都是底图条目，同步重映射它们的 pi。
+        if (m_base_model && m_base_model->points) {
+            auto& pts = m_base_model->points->points;
+            auto& meta = m_base_model->meta;
+            if (meta.size() < pts.size()) meta.resize(pts.size());
+            std::vector<uint8_t> keep(pts.size(), 0);
+            for (const auto& kv : m_persistency) {
+                if (kv.second.pi < keep.size()) keep[kv.second.pi] = 1;
+            }
+            std::vector<int32_t> remap(pts.size(), -1);
+            size_t out = 0;
+            for (size_t i = 0; i < pts.size(); ++i) {
+                if (!keep[i]) continue;
+                if (out != i) {
+                    pts[out] = pts[i];
+                    meta[out] = meta[i];
+                }
+                remap[i] = static_cast<int32_t>(out++);
+            }
+            pts.resize(out);
+            meta.resize(out);
+            m_base_model->points->width = static_cast<uint32_t>(out);
+            m_base_model->points->height = 1;
+            for (auto& kv : m_persistency) {
+                if (kv.second.pi < remap.size() && remap[kv.second.pi] >= 0)
+                    kv.second.pi = static_cast<uint32_t>(remap[kv.second.pi]);
+            }
+            // 清理不再对应任何模型点的 dead_base 键（overlay 死点键；底图死键仍在模型里则保留）
+            std::unordered_set<int64_t> live_vox;
+            live_vox.reserve(out / 4 + 16);
+            const double vox = m_voxel > 1e-6 ? m_voxel : 0.3;
+            for (size_t i = 0; i < out; ++i) {
+                const auto& p = pts[i];
+                live_vox.insert(voxelKey(static_cast<int>(std::floor(p.x / vox)),
+                                         static_cast<int>(std::floor(p.y / vox)),
+                                         static_cast<int>(std::floor(p.z / vox))));
+            }
+            for (auto it = m_dead_base.begin(); it != m_dead_base.end();) {
+                if (live_vox.count(*it) == 0) it = m_dead_base.erase(it);
+                else ++it;
+            }
+            m_dead_dirty = true;
+        }
         m_cells.clear();
         m_last_world.reset();
         m_pending_store.clear();
@@ -1971,7 +2015,8 @@ CloudType::Ptr OverlayMapMaintainer::snapshotOverlayLocked(bool skip_demoted) {
             auto wit = m_persistency.find(vk);
             if (wit == m_persistency.end() || wit->second.from_base) continue;
             if (!sameRepresentative(wit->second, p)) continue;  // 同体素旧死点   // 已衰减/被雕刻
-            if (skip_demoted && !wit->second.promoted) continue;   // 升过又退出: 不交重定位器
+            // 只跳过“曾经升格又退出匹配”的点；从未升格的新结构仍交给重定位器。
+            if (skip_demoted && wit->second.was_promoted && !wit->second.promoted) continue;
             // intensity 保持点自己的值 (反射率)。W 不再经由 intensity 交给在线模块:
             // 这份快照的消费者 (全局重定位器的环境更新) 只投影 xyz。
             out->push_back(p);

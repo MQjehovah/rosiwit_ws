@@ -103,7 +103,10 @@ CloudType::Ptr voxelDownsample(const CloudType::Ptr& in, float voxel) {
 
 // 相对上一输出位姿的限速：10Hz 帧输出和 50Hz predictAt 共用同一套数学，
 // 保证同一时刻两个接口给出同一位姿（修正量按连续预测限幅）。
-bool limitPoseStep(const PoseStamped& prev, double v_max, double wz_max, PoseStamped& p) {
+// base_r = base<-lidar 安装旋转: yaw 用世界/车体系求差并绕世界 z 左乘，
+// 避免对倾斜安装姿态做传感器 z 右乘破坏 roll/pitch。
+bool limitPoseStep(const PoseStamped& prev, double v_max, double wz_max, PoseStamped& p,
+                   const M3D* base_r = nullptr) {
     const double dt = p.time - prev.time;
     if (!(dt > 1e-3 && dt < 0.5)) return false;
     bool clamped = false;
@@ -116,15 +119,17 @@ bool limitPoseStep(const PoseStamped& prev, double v_max, double wz_max, PoseSta
             clamped = true;
         }
     }
-    const M3D Rrel = prev.rot.transpose() * p.rot;
-    const double dyaw = std::atan2(Rrel(1, 0), Rrel(0, 0));
+    const M3D R_prev_base = base_r ? prev.rot * base_r->transpose() : prev.rot;
+    const M3D R_p_base = base_r ? p.rot * base_r->transpose() : p.rot;
+    const double yaw_prev = std::atan2(R_prev_base(1, 0), R_prev_base(0, 0));
+    const double yaw_p = std::atan2(R_p_base(1, 0), R_p_base(0, 0));
+    double dyaw = yaw_p - yaw_prev;
+    while (dyaw > M_PI) dyaw -= 2.0 * M_PI;
+    while (dyaw < -M_PI) dyaw += 2.0 * M_PI;
     const double wz = dyaw / dt;
     if (std::fabs(wz) > wz_max) {
         const double dyc = std::copysign(wz_max * dt, dyaw);
-        Eigen::Quaterniond qo(p.rot);
-        qo = qo * Eigen::Quaterniond(Eigen::AngleAxisd(dyc - dyaw, V3D::UnitZ()));
-        qo.normalize();
-        p.rot = qo.toRotationMatrix();
+        p.rot = Eigen::AngleAxisd(dyc - dyaw, V3D::UnitZ()).toRotationMatrix() * p.rot;
         clamped = true;
     }
     return clamped;
@@ -2783,16 +2788,20 @@ bool LocalizationPipeline::elevator2dLidarPose(double frame_time, PoseStamped& o
         !std::isfinite(b.rot(1, 0))) {
         return false;
     }
-    const double yaw = std::atan2(b.rot(1, 0), b.rot(0, 0));
+    // onAbsolute 收到的是已经换算到核心体系 (map<-lidar/imu) 的位姿，不是 base 位姿。
+    // 先还原 base 足迹，再用平面化的 base->lidar 变换重建输出，绝不二次叠加安装外参。
+    const M3D R_obs_base = b.rot * m_base_r.transpose();
+    const double yaw = std::atan2(R_obs_base(1, 0), R_obs_base(0, 0));
     const M3D R_base = Eigen::AngleAxisd(yaw, V3D::UnitZ()).toRotationMatrix();
+    const V3D base_pos = b.trans - R_obs_base * m_mount_t;
     double gz = 0.0;
-    if (!m_planar.groundZAt(b.trans.x(), b.trans.y(), gz)) {
+    if (!m_planar.groundZAt(base_pos.x(), base_pos.y(), gz)) {
         // 没有地面模型: 用当前位姿反推 base 高度, 至少不产生跳变
         gz = m_pose.trans.z() - (R_base * m_mount_t).z();
     }
     out = b;
     out.rot = R_base * m_base_r;
-    out.trans = V3D(b.trans.x(), b.trans.y(), gz) + R_base * m_mount_t;
+    out.trans = V3D(base_pos.x(), base_pos.y(), gz) + R_base * m_mount_t;
     out.time = frame_time;
     return true;
 }
@@ -3015,9 +3024,7 @@ static bool classifyWorkingMapLoad(const WorkingMapLoadResult& wr, const std::st
 bool LocalizationPipeline::setMap(const std::string& map_name) {
     std::lock_guard<std::mutex> state_lk(m_state_mu);
     m_cancel_set_map.store(false);
-    resetMapTrackingState();
-    m_working_map_rejected.store(false);
-    m_working_map_needs_rewrite.store(false);
+    // 旧图的 reject/rewrite 标志保持到新图真正提交时再写，失败/取消不能清掉保护。
     const auto t_total0 = std::chrono::steady_clock::now();
     auto stage_ms = [](const std::chrono::steady_clock::time_point& t) {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
@@ -3026,32 +3033,14 @@ bool LocalizationPipeline::setMap(const std::string& map_name) {
     auto mark = [&timing, &t_total0, &stage_ms](const char* name) {
         timing += std::string(" ") + name + "=" + std::to_string(stage_ms(t_total0));
     };
-    m_map_path = map_name;
-    resetIntensityLandmarks();
-    // ---- 工作图 = map.overlay.pcd (底图 0.3 + overlay, points + meta[w/flags]) ----
-    //   首次载入: 把 map.pcd 降采样到 0.3 + 赋 w 初值 -> 生成工作图;
-    //   之后每次只加载工作图 (0.3 体素 + w), 不再碰稠密的 map.pcd。
-    //   map.pcd 只做原图备份, 永不修改 —— 回滚随时可行。
-    //   工作图比原图旧 (同名地图被重新导入) 时自动作废重生成。
+    // 先在局部对象完成全部加载/校验，成功后才 resetMapTrackingState 并原子替换；
+    // 失败/取消时保持旧地图、旧跟踪状态和旧保护标志不变。
     const std::string working_map = workingMapPath(map_name);
-    // 清理旧版本残留 (现在只有一张全量工作图):
-    //   <stem>.overlay.map     —— 旧工作图名
-    //   <map>.overlay.pcd      —— 旧的 overlay 增量日志 (map.pcd.overlay.pcd)
-    {
-        std::string legacy_map = working_map;
-        if (legacy_map.size() > 4) {
-            legacy_map = legacy_map.substr(0, legacy_map.size() - 4) + ".map";
-            std::remove(legacy_map.c_str());
-        }
-        std::remove((map_name + ".overlay.pcd").c_str());
-    }
-    m_map.reset(new CloudType());
-    m_model.reset();             // 载图失败时不能留着上一张图的模型
+    std::atomic<bool> load_rejected{false};
+    std::atomic<bool> load_needs_rewrite{false};
     MapModelPtr model;
     bool loaded_working = false;
     {
-        // 工作图比原图旧 (同名地图被重新导入) -> 工作图作废, 从原图重新生成。
-        // 2026-12-02: 底图 mtime 用真实存在的 <base>.pcd/.xzmap (原来 stat(<base>) 永远失败)
         const bool work_fresh = workingMapIsFresh(map_name);
         struct stat sb_work{};
         const bool has_work = (stat(working_map.c_str(), &sb_work) == 0);
@@ -3067,8 +3056,7 @@ bool LocalizationPipeline::setMap(const std::string& map_name) {
             } else {
                 model.reset();
             }
-            // 文件不存在 = 首次生成; 认不出 = 拒绝 (下面的生成与写盘都不做)
-            classifyWorkingMapLoad(wr, working_map, m_working_map_rejected, m_working_map_needs_rewrite);
+            classifyWorkingMapLoad(wr, working_map, load_rejected, load_needs_rewrite);
         } else if (has_work) {
             std::cout << "[LocPipeline] working map older than original map -> regenerate"
                       << std::endl;
@@ -3078,15 +3066,32 @@ bool LocalizationPipeline::setMap(const std::string& map_name) {
         CloudType::Ptr raw(new CloudType());
         if (pcl::io::loadPCDFile(map_name, *raw) == -1 || raw->empty()) {
             std::cerr << "[LocPipeline] failed to load PCD map: " << map_name << std::endl;
-            m_map.reset();
-            return false;
+            return false;   // 旧地图/跟踪状态保持不动
         }
         model = std::make_shared<MapModel>(raw);   // 原图: 没有 w, meta 全 0
+    }
+    if (m_cancel_set_map.load()) {
+        std::cout << "[LocPipeline] setMap canceled before commit" << std::endl;
+        return false;
+    }
+    // ---- 提交点：新地图已完整加载并通过校验，此后不再有失败返回 ----
+    m_map_path = map_name;
+    m_working_map_rejected.store(load_rejected.load());
+    m_working_map_needs_rewrite.store(load_needs_rewrite.load());
+    resetMapTrackingState();
+    resetIntensityLandmarks();
+    // 清理旧版本残留
+    {
+        std::string legacy_map = working_map;
+        if (legacy_map.size() > 4) {
+            legacy_map = legacy_map.substr(0, legacy_map.size() - 4) + ".map";
+            std::remove(legacy_map.c_str());
+        }
+        std::remove((map_name + ".overlay.pcd").c_str());
     }
     m_model = model;
     m_map = m_model->points;      // 别名: 运行期消费者仍按点云用
     mark("parse");
-    if (m_cancel_set_map.load()) { std::cout << "[LocPipeline] setMap canceled after parse" << std::endl; return false; }
     // 后台重锚探测与建目标也会读取 provider 和 store。
     std::unique_lock<std::mutex> local_lock(m_local_map_mu);
     if (m_local_map) m_local_map->setModel(map_name, m_model);
@@ -3145,7 +3150,7 @@ bool LocalizationPipeline::setMap(const std::string& map_name) {
     mark("maintainer");
 
     mark("kfs");
-    if (m_cancel_set_map.load() || !m_map || m_map->empty()) return false;
+    if (!m_map || m_map->empty()) return false;   // 提交后理论上不可达；保持防御
     // 全局重定位库**后台**预建: FPFH 对全图算特征+建树实测 ~45s(aarch64)。
     // 演进史: ①最初 setMap 里同步建(切图 48.5s) ②改懒建(切图 3.2s, 但构建被推迟到
     // 首次冷启动的 onLidar 回调里 —— 2026-10-17 推行丢失事故: 判丢后回调内构建
@@ -3177,41 +3182,35 @@ bool LocalizationPipeline::setMap(const std::string& map_name) {
 bool LocalizationPipeline::setMapData(const MapData& data) {
     std::lock_guard<std::mutex> state_lk(m_state_mu);
     m_cancel_set_map.store(false);
-    resetMapTrackingState();
-    m_working_map_rejected.store(false);
-    m_working_map_needs_rewrite.store(false);
-    m_map_path = data.meta.map_id;
-    resetIntensityLandmarks();
-    // ★先探工作图 (2026-11-29 内存优化): 工作图存在且不比底图旧就直接用它,
-    //   不再"先 exportCloud 拷一份底图、再被工作图覆盖" —— 那是一次 124 MB 的白拷。
-    //   (工作图文件语义: points + meta[w], intensity 只表示反射率)
+    // 旧图的 reject/rewrite 标志保持到新图真正提交时再写，失败/取消不能清掉保护。
+    const std::string map_path = data.meta.map_id;
+    std::atomic<bool> load_rejected{false};
+    std::atomic<bool> load_needs_rewrite{false};
     bool using_working_map = false;
-    m_map.reset();
-    m_model.reset();
+    MapModelPtr model;
+    CloudType::Ptr cloud;
     {
-        const std::string working_map = workingMapPath(m_map_path);
-        // 2026-12-02: 同上 —— 扩展建图保存后 map.pcd 比旧工作图新, 必须重建而不是用旧图
-        const bool work_fresh = workingMapIsFresh(m_map_path);
+        const std::string working_map = workingMapPath(map_path);
+        const bool work_fresh = workingMapIsFresh(map_path);
         if (work_fresh) {
             MapModelPtr wm = std::make_shared<MapModel>();
             WorkingMapLoadResult wr;
             if (wm->load(working_map, &wr) && !wm->empty()) {
-                m_model = wm;
-                m_map = m_model->points;
+                model = wm;
+                cloud = model->points;
                 using_working_map = true;
                 std::cout << "[LocPipeline] setMapData: using WORKING map " << working_map
-                          << " (" << m_map->size() << " pts, w in meta"
+                          << " (" << cloud->size() << " pts, w in meta"
                           << (wr.needs_rewrite ? ", LEGACY format -> rewritten on next save" : "")
                           << ")" << std::endl;
             }
-            // 文件不存在 = 首次生成 (内存里); 认不出 = 拒绝, 之后也不保存
-            classifyWorkingMapLoad(wr, working_map, m_working_map_rejected, m_working_map_needs_rewrite);
+            classifyWorkingMapLoad(wr, working_map, load_rejected, load_needs_rewrite);
         }
     }
-    if (!m_map) {
-        if (data.points) m_map = data.points->exportCloud();
-        if (!m_map) m_map.reset(new CloudType());
-        m_model = std::make_shared<MapModel>(m_map);
+    if (!cloud) {
+        if (data.points) cloud = data.points->exportCloud();
+        if (!cloud) cloud.reset(new CloudType());
+        model = std::make_shared<MapModel>(cloud);
     }
 
     std::vector<LocalKeyframe> lkfs;
@@ -3223,8 +3222,6 @@ bool LocalizationPipeline::setMapData(const MapData& data) {
             return false;
         }
         if (!kf.cloud || kf.cloud->empty()) {
-            // 2026-11-29: 载图侧可以只给位姿 (关键帧点云不再常驻); 位姿仍要保留,
-            // 全局重定位建库只用到关键帧位置 (见 ScanContextGlobalLocalizer::setMapWithKeyframes)。
             LocalKeyframe lk;
             lk.pose = kf.pose;
             lkfs.push_back(std::move(lk));
@@ -3241,38 +3238,44 @@ bool LocalizationPipeline::setMapData(const MapData& data) {
             T.block<3,3>(0,0) = kf.pose.rot.cast<float>();
             T.block<3,1>(0,3) = kf.pose.trans.cast<float>();
             pcl::transformPointCloud(*kf.cloud, *world, T);
-            *m_map += *world;
+            *cloud += *world;
         }
     }
-    if (m_map->empty()) {
+    if (cloud->empty()) {
         std::cerr << "[LocPipeline] setMapData: empty map" << std::endl;
-        m_map.reset();
         return false;
     }
-    // 关键帧拼装路径会直接往 m_map 里 append (points 与 meta 必须重新对齐)
-    m_model->syncMeta();
-    // ★统一工作图消费 (w-map P1, 2026-11-25): 工作图已在函数开头探测/加载,
-    //   这里只处理"首次载入 (xzmap/MapData 路径)"的内存生成。
-    //   内存内生成工作图 = 0.3 降采样 + w 初值 (meta), 本次会话直接用它;
-    //   不在这里写盘, 由 mapSaveWorker 按 working_map_save_min 周期统一落盘。
-    //   否则底图点没有 w -> w_support=0 -> anchorOk 永远不过 -> 写图死锁
-    //   (2026-11-29 14004361 实机)。
+    model->syncMeta();
     if (!using_working_map) {
         const double vox = m_maintainer_cfg.voxel > 0 ? m_maintainer_cfg.voxel : 0.3;
-        MapModelPtr gen = m_model->downsampleVoxel(static_cast<float>(vox));
+        MapModelPtr gen = model->downsampleVoxel(static_cast<float>(vox));
+        if (!gen || gen->empty()) {
+            std::cerr << "[LocPipeline] setMapData: working map generation failed" << std::endl;
+            return false;
+        }
         seedFreshMap(*gen, m_maintainer_cfg.base_voxel_w);
-        m_model = gen;
-        m_map = m_model->points;
+        model = gen;
+        cloud = model->points;
         using_working_map = true;
         std::cout << "[LocPipeline] setMapData: working map generated in memory ("
-                  << m_map->size() << " pts @ " << vox << "m, "
+                  << cloud->size() << " pts @ " << vox << "m, "
                   << (m_maintainer ? "w in meta" : "no maintainer")
                   << "), saved later by mapSaveWorker" << std::endl;
     }
+    if (m_cancel_set_map.load()) {
+        std::cout << "[LocPipeline] setMapData canceled before commit" << std::endl;
+        return false;
+    }
+    // ---- 提交点：新地图已完整加载并通过校验，此后不再有失败返回 ----
+    m_map_path = map_path;
+    m_working_map_rejected.store(load_rejected.load());
+    m_working_map_needs_rewrite.store(load_needs_rewrite.load());
+    resetMapTrackingState();
+    resetIntensityLandmarks();
+    m_model = model;
+    m_map = cloud;
     std::cout << "[LocPipeline] setMapData: " << m_map->size() << " pts, "
               << lkfs.size() << " keyframes" << std::endl;
-
-    if (m_cancel_set_map.load() || !m_map || m_map->empty()) return false;
     std::unique_lock<std::mutex> local_lock(m_local_map_mu);
     if (m_local_map) m_local_map->setModel(m_map_path, m_model);
     m_planar.setMap(m_map);
@@ -3320,7 +3323,6 @@ bool LocalizationPipeline::setMapData(const MapData& data) {
         m_local_map->setKeyframes(lkfs);
         std::cout << "[LocPipeline] setMapData keyframes=" << lkfs.size() << std::endl;
     }
-    if (m_cancel_set_map.load() || !m_map || m_map->empty()) return false;
 
     {
         std::lock_guard<std::mutex> lk(m_reloc_mu);
@@ -3821,7 +3823,7 @@ bool LocalizationPipeline::buildDeskewModel(const LidarFrame& f, const PoseStamp
     const double angle = 2.0 * std::acos(std::min(1.0, std::fabs(qrel.w())));
     // 只看帧内运动。直行时陀螺几乎为零，100 ms 的扫描仍可横跨数厘米。
     const V3D frame_start = (1.0 - a0) * s_pose.trans + a0 * e_pose.trans;
-    const double travel = (e_pose.trans - frame_start).head<2>().norm();
+    const double travel = (e_pose.trans - frame_start).norm();   // 含 z：电梯/坡道垂直运动同样需要去畸变
     if (!std::isfinite(angle) || !std::isfinite(travel) ||
         (m_motion_cfg.max_odom_speed > 0.0 && travel > span * m_motion_cfg.max_odom_speed))
         return false;
@@ -4802,7 +4804,10 @@ void LocalizationPipeline::adoptPoseRelock(const PoseStamped& pose, const char* 
     }
     {
         std::lock_guard<std::mutex> fk(m_fusion_mu);
-        if (m_fusion) m_fusion->reset(m_pose);
+        if (m_fusion) {
+            m_fusion->reset(m_pose);
+            m_fusion->setChi2Bypass(m_maha_bypass_frames);
+        }
     }
     {
         std::lock_guard<std::mutex> lk(m_session_map_mu);
@@ -5388,6 +5393,14 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     // 传感器时间倒退 (use_sim_time 时钟重置 / 回放循环) 时基准跟着重置: 否则之后所有观测的时间戳
     // 都小于旧基准, 全被当成"换图前的旧观测"丢弃.
     if (m_abs_map_t0 < 0.0 || f.end_time < m_abs_map_t0) {
+        if (m_abs_map_t0 >= 0.0 && f.end_time < m_abs_map_t0 && m_has_abs) {
+            // 时间轴倒退：只清属于旧轴的待消费观测；新轴先于首帧 onLidar 到达的
+            // onAbsolute (m_abs_time 已接近新轴时间) 不能误删。
+            if (m_abs_time >= m_abs_map_t0 && m_abs_time > f.end_time) {
+                m_has_abs = false;
+                m_abs_time = -1.0;
+            }
+        }
         m_abs_map_t0 = (f.start_time >= 0.0 && f.start_time <= f.end_time) ? f.start_time : f.end_time;
     }
     // 快照守卫：任何 return（包括长时间全局重定位）都会把最后状态发布给 ROS 层，
@@ -5490,7 +5503,10 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             }
             {
                 std::lock_guard<std::mutex> fk(m_fusion_mu);
-                if (m_fusion) m_fusion->reset(pending_pose);
+                if (m_fusion) {
+                    m_fusion->reset(pending_pose);
+                    m_fusion->setChi2Bypass(m_maha_bypass_frames);
+                }
             }
             // 不 reset 创新监视器: 它统计的是"传感器 vs 地图"的固有创新特性
             // (含 3D 匹配与 IMU 在 roll/pitch 上约 12° 的固有偏差), 与位姿无关.
@@ -5801,6 +5817,15 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     bool accepted = false;
     const char* reject_reason = "not_run";
     PoseStamped out_pose = guess;
+    // 融合层 chi2/stale 拒收发生在 consensus/belief/landmark 学习更新之后：
+    // 保存前态，若融合拒收则回滚这些已提交的副作用。
+    PlanarMatchConsensus consensus_snapshot;
+    CorridorLongitudinalBelief belief_snapshot;
+    bool belief_have_guess_snapshot = false;
+    double belief_last_guess_s_snapshot = 0.0;
+    double belief_origin_x_snapshot = 0.0, belief_origin_y_snapshot = 0.0;
+    int belief_release_snapshot = 0;
+    double belief_3d_log_s_snapshot = 0.0;
 
     if (m_hyp.ambiguous()) {
         // 进入多假设的那一帧清一次会话图/子图锚 (位姿可能属于错误假设, 不能写图).
@@ -6144,6 +6169,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         const bool belief_managed_consensus =
             m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
             m_corridor_belief.active();
+        consensus_snapshot = m_match_consensus;
         bool consensus_pending = false;
         if (accepted && !keep_prior && res.converged &&
             m_corridor_out.state != CorridorState::Normal && m_strong_anchor_frames <= 0 &&
@@ -6426,14 +6452,20 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         m_snapshot_2d_fresh = true;
         bool handover = false;
         bool timed_out = false;
+        // 与接管时使用同一份锁定后位姿做一致性判定：主模式期间 res.pose 的 z/roll/pitch
+        // 弱观测漂移不应阻塞水平已稳定的 3D 接管（接管时本来就会锁回 2D 高度/姿态）。
+        PoseStamped locked_res = res.pose;
+        lockPoseToAttitude(locked_res, ep.rot, ep.trans.z());
+        locked_res.time = f.end_time;
         if (wait3d) {
             ElevatorHandoverInput in;
             in.have_2d = true;
-            const bool res_ok = res.converged && res.fitness >= 0.80 && res.inliers >= 300;
+            const bool res_ok = accepted && res.converged && res.fitness >= 0.80 &&
+                                res.inliers >= 300;
             if (res_ok) {
                 in.threed_good = true;
-                in.dxy = (res.pose.trans.head<2>() - ep.trans.head<2>()).norm();
-                const M3D dR = res.pose.rot * ep.rot.transpose();
+                in.dxy = (locked_res.trans.head<2>() - ep.trans.head<2>()).norm();
+                const M3D dR = locked_res.rot * ep.rot.transpose();
                 const double c = std::max(-1.0, std::min(1.0, (dR.trace() - 1.0) * 0.5));
                 in.dyaw_deg = std::acos(c) * 57.2957795;
             }
@@ -6446,7 +6478,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         }
         if (handover) {
             // 3D 连续稳定: 一次性接管 (不是用 2D 持续压 3D)
-            adoptPoseRelock(res.pose, "elevator-3d");
+            const PoseStamped& ho = locked_res;
+            adoptPoseRelock(ho, "elevator-3d");
             m_elevator_2d_primary.store(false);
             m_elevator_phase.store(static_cast<int>(ElevatorHandoverPhase::Off));
             m_handover_result.store(static_cast<int>(ElevatorHandoverOutcome::kTakenOver));
@@ -6454,8 +6487,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             m_elevator_lock.store(false, std::memory_order_relaxed);
             if (m_maintainer && m_status != LOCALIZED) m_maintainer->noteTrackingInterrupted();   // 变化学习: 访问按重启处理
             m_status = LOCALIZED;
-            out_pose = res.pose;
-            out_pose.time = f.end_time;
+            out_pose = ho;
             std::cout << "[elevator] 3D handover ok fitness=" << res.fitness
                       << " inl=" << res.inliers << std::endl;
         } else {
@@ -6494,19 +6526,33 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     bool abs_weak_conflict = false;
     // 长走廊 multi_hypothesis: 在 2D/融合之前，把 3D 匹配的纵向分量按"可观+有区分度"证据
     // 更新进 belief (不直接改位姿; 位置修正在融合块用 onAxisObservation 有界注入).
+    belief_snapshot = m_corridor_belief;
+    belief_have_guess_snapshot = m_corridor_belief_have_guess;
+    belief_last_guess_s_snapshot = m_corridor_belief_last_guess_s;
+    belief_origin_x_snapshot = m_corridor_belief_origin_x;
+    belief_origin_y_snapshot = m_corridor_belief_origin_y;
+    belief_release_snapshot = m_corridor_belief_release_streak;
+    belief_3d_log_s_snapshot = m_corridor_belief_3d_log_s;
     updateCorridorBeliefAfterMatch(res, guess, match_scan, accepted, f.end_time);
     // L19 绝对约束 (2026-11-30): 按协方差的主方向采纳 —— 只跟随可信方向。
     // 反光板/2D 约束常各向异性 (同一横截面的反光板: 横向准、沿视线方向弱),
     // 各向同性混合会把沿廊位置一起拽偏; 修正量大时直接重锚, 而不是"慢慢混"。
     // 换图前采样的观测属于旧图 (E03 消费校验, 2026-12-25): ROS 层晚返回的 2D 任务可能带着换图前的
     // 时间戳送到. 新图第一帧之后才允许消费; 早于它的直接丢弃并计数.
-    if (m_abs_cfg.enabled && m_has_abs && m_abs_map_t0 >= 0.0 &&
-        m_abs_time < m_abs_map_t0 - 1e-6) {
-        ++m_abs_stale_n;
-        m_has_abs = false;
-        diag::log('W', "LocPipeline",
-                  "absolute observation older than map load dropped: t=" +
-                      std::to_string(m_abs_time) + " < " + std::to_string(m_abs_map_t0));
+    if (m_abs_cfg.enabled && m_has_abs) {
+        const bool older_than_map = m_abs_map_t0 >= 0.0 && m_abs_time < m_abs_map_t0 - 1e-6;
+        const bool expired = f.end_time - m_abs_time > m_abs_cfg.window;
+        const bool future_out_of_window = m_abs_time - f.end_time > m_abs_cfg.window;
+        if (older_than_map || expired || future_out_of_window) {
+            ++m_abs_stale_n;
+            if (older_than_map) {
+                diag::log('W', "LocPipeline",
+                          "absolute observation older than map load dropped: t=" +
+                              std::to_string(m_abs_time) + " < " + std::to_string(m_abs_map_t0));
+            }
+            // 过期/超窗观测必须无条件消费掉，不能留着等时间轴回绕后再次生效。
+            m_has_abs = false;
+        }
     }
     if (m_abs_cfg.enabled && m_has_abs &&
         std::fabs(f.end_time - m_abs_time) < m_abs_cfg.window) {
@@ -7233,6 +7279,10 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                         m_session_map.reset(out_pose, now_s);
                     }
                     m_maha_bypass_frames = 5;
+                    {
+                        std::lock_guard<std::mutex> fk(m_fusion_mu);
+                        if (m_fusion) m_fusion->setChi2Bypass(m_maha_bypass_frames);
+                    }
                     reanchor_applied_this_frame = true;
                     bumpSubmapEpoch();   // 旧联合目标不能再把位姿/子图拉回修正前
 
@@ -7550,8 +7600,25 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 } else {
                     m_fusion->setAlongAxisHoldAxis(Eigen::Vector3d::Zero());
                 }
+                const FusionDiag diag_before = m_fusion->diag();
                 m_fusion->onMatch(out_pose, res.cov, res);
-                if (belief_active_fusion && m_corridor_belief.confident() &&
+                const FusionDiag diag_after = m_fusion->diag();
+                if (m_fusion->name() != "direct" &&
+                    (diag_after.rejected_chi2 > diag_before.rejected_chi2 ||
+                     diag_after.rejected_stale > diag_before.rejected_stale)) {
+                    accepted = false;
+                    reject_reason = (diag_after.rejected_stale > diag_before.rejected_stale)
+                                        ? "fusion_stale" : "fusion_chi2";
+                    m_match_consensus = consensus_snapshot;
+                    m_corridor_belief = belief_snapshot;
+                    m_corridor_belief_have_guess = belief_have_guess_snapshot;
+                    m_corridor_belief_last_guess_s = belief_last_guess_s_snapshot;
+                    m_corridor_belief_origin_x = belief_origin_x_snapshot;
+                    m_corridor_belief_origin_y = belief_origin_y_snapshot;
+                    m_corridor_belief_release_streak = belief_release_snapshot;
+                    m_corridor_belief_3d_log_s = belief_3d_log_s_snapshot;
+                }
+                if (accepted && belief_active_fusion && m_corridor_belief.confident() &&
                     m_fusion->name() != "direct") {
                     const double ax = m_corridor_belief.axisX();
                     const double ay = m_corridor_belief.axisY();
@@ -7572,7 +7639,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             }
             const FusionDiag fdg = m_fusion ? m_fusion->diag() : FusionDiag{};
             // 沿弱轴 landmark: 在匹配观测之后、predict 之前做标量更新 (不 reset)。
-            if (have_landmark && !m_landmark_cfg.shadow) {
+            if (accepted && have_landmark && !m_landmark_cfg.shadow) {
                 if (!m_fusion || m_fusion->name() == "direct") {
                     const double step = std::max(
                         -m_landmark_cfg.max_step_m,
@@ -7662,17 +7729,19 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 57.2957795;
             m_sm_match_gap_m = (out_pose.trans - res.pose.trans).norm();
         }
-        // 先验锚定融合输出 (yaw 已被互补增益过滤, 原始匹配不再驱动闭环)
-        {
-            std::lock_guard<std::mutex> prior_lk(m_prior_mu);
-            auto* ekf = dynamic_cast<EkfMotionPrior*>(m_prior.get());
-            if (ekf && (belief_active_fusion || (res.trans_observability_valid &&
-                       res.trans_ratio < m_fusion_cfg.degenerate_trans_ratio)))
-                ekf->onWeakMatch(out_pose);
-            else m_prior->onMatch(out_pose);
+        if (accepted) {
+            // 先验锚定融合输出 (yaw 已被互补增益过滤, 原始匹配不再驱动闭环)
+            {
+                std::lock_guard<std::mutex> prior_lk(m_prior_mu);
+                auto* ekf = dynamic_cast<EkfMotionPrior*>(m_prior.get());
+                if (ekf && (belief_active_fusion || (res.trans_observability_valid &&
+                           res.trans_ratio < m_fusion_cfg.degenerate_trans_ratio)))
+                    ekf->onWeakMatch(out_pose);
+                else m_prior->onMatch(out_pose);
+            }
+            m_last_accepted = out_pose;      // 逸出保护用的回退锚点
+            m_have_last_accepted = true;
         }
-        m_last_accepted = out_pose;      // 逸出保护用的回退锚点
-        m_have_last_accepted = true;
     }
     // 匹配被拒帧没有上面 accepted 段的融合输出; 时序确认后的沿轴 landmark 观测
     // 仍必须经融合限幅后体现在本帧输出位姿, 不能只更新内部状态.
@@ -7763,7 +7832,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     }
     // 学习用最终融合/锚定后的位姿写入 map（不再用融合前原始匹配位姿），
     // 避免弱轴方向上的漂移被烘进自学习 landmark 地图.
-    if (landmark_learn_allowed && m_intensity_landmarks && !landmark_learn_pts.empty()) {
+    if (accepted && landmark_learn_allowed && m_intensity_landmarks && !landmark_learn_pts.empty()) {
         m_intensity_landmarks->addBodyScan(landmark_learn_pts, out_pose);
     }
     m_frame_perf->mark(1);     // post 子阶段: 子图探测 / 位姿融合 / 先验更新 之后
@@ -7797,7 +7866,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         const double dtl = out_pose.time - m_out_lim_prev.time;
         if (dtl > 1e-3 && dtl < 0.5) {
             const double v = (out_pose.trans - m_out_lim_prev.trans).norm() / dtl;
-            if (limitPoseStep(m_out_lim_prev, m_out_v_max, m_out_wz_max, out_pose) &&
+            if (limitPoseStep(m_out_lim_prev, m_out_v_max, m_out_wz_max, out_pose,
+                              m_base_r_valid ? &m_base_r : nullptr) &&
                 v > m_out_v_max) {
                 static double s_lv = 0.0;
                 if (out_pose.time - s_lv > 2.0) {
@@ -8143,7 +8213,12 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         //    几何一致, 否则会岔成两层). LIO/S2M 不矛盾.
         const bool rmse_ok = (res.rmse < 0.0 || m_maintainer_cfg.max_rmse <= 0.0 ||
                               res.rmse <= m_maintainer_cfg.max_rmse);
-        const bool pose_stable = (corr_m <= 0.10 && corr_deg <= 1.0 && rmse_ok);
+        const M3D R_om = out_pose.rot * res.pose.rot.transpose();
+        const double out_match_deg =
+            std::acos(std::max(-1.0, std::min(1.0, (R_om.trace() - 1.0) * 0.5))) * 57.2957795;
+        const double out_match_m = (out_pose.trans - res.pose.trans).norm();
+        const bool pose_stable = (corr_m <= 0.10 && corr_deg <= 1.0 &&
+                                  out_match_m <= 0.10 && out_match_deg <= 1.0 && rmse_ok);
         const bool quality_ok =
             allowMapInsert(mode_ok, accepted, divergence, m_maintainer_cfg) &&
             m_coast_count == 0 && pose_stable;
@@ -9312,7 +9387,8 @@ bool LocalizationPipeline::predictAt(double t, PoseStamped& out) {
         out = published;
         out.time = t;
     } else if (published.time >= 0.0 && dt > 1e-3 && dt < 0.5) {
-        limitPoseStep(published, m_out_v_max, m_out_wz_max, out);
+        limitPoseStep(published, m_out_v_max, m_out_wz_max, out,
+                      m_base_r_valid ? &m_base_r : nullptr);
     }
     return true;
 }

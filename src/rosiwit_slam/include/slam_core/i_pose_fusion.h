@@ -10,6 +10,7 @@ namespace rosiwit_slam {
 struct FusionDiag {
     int    accepted = 0;          // 接受并应用的匹配数
     int    rejected_chi2 = 0;     // 新息卡方门控拒收
+    int    rejected_stale = 0;    // 早于历史窗口的迟到/乱序观测拒收数
     int    rejected_in_place = 0; // 原地旋转时丢弃平移分量
     double last_chi2 = -1.0;      // 最近一次观测的 χ²
     double last_gain_trans = 0.0; // 最近一次平移增益 (0~1)

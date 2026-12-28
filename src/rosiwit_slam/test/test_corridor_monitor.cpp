@@ -292,6 +292,65 @@ TEST(CorridorMonitor, UnconvergedBreaksRecoveryStreak) {
     EXPECT_EQ(out.state, CorridorState::Corridor) << "未收敛帧应打断恢复计数";
 }
 
+// 退化帧必须连续：中间插入一个中间地带/未收敛/未知可观测性帧就打断计数，不能凑满 suspect_frames。
+TEST(CorridorMonitor, DegenerateFramesMustBeConsecutive) {
+    auto c = makeCfg();
+    c.suspect_frames = 3;
+    c.enter_travel_m = 10.0;
+    CorridorMonitor m;
+    m.configure(c);
+    m.reset();
+    // 首帧也参与退化计数，先用可观测帧建立位置参考。
+    m.update(makeIn(0.20, 0.0, 0.0, 0.0));
+    CorridorOutput out;
+    // 2 帧退化 (差 1 帧到 Suspect)
+    out = m.update(makeIn(0.02, 0.1, 0.0, 0.1));
+    out = m.update(makeIn(0.02, 0.2, 0.0, 0.2));
+    EXPECT_EQ(out.state, CorridorState::Normal);
+    EXPECT_EQ(out.degenerate_frames, 2);
+    // 中间地带打断计数
+    out = m.update(makeIn(0.10, 0.3, 0.0, 0.3));
+    EXPECT_EQ(out.degenerate_frames, 0);
+    out = m.update(makeIn(0.02, 0.4, 0.0, 0.4));
+    EXPECT_EQ(out.state, CorridorState::Normal);
+    EXPECT_EQ(out.degenerate_frames, 1);
+    // 未知可观测性同样打断
+    auto unknown = makeIn(0.02, 0.5, 0.0, 0.5);
+    unknown.trans_valid = false;
+    out = m.update(unknown);
+    EXPECT_EQ(out.degenerate_frames, 0);
+    out = m.update(makeIn(0.02, 0.6, 0.0, 0.6));
+    EXPECT_EQ(out.state, CorridorState::Normal);
+    EXPECT_EQ(out.degenerate_frames, 1);
+    // 未收敛也打断
+    auto unconv = makeIn(0.02, 0.7, 0.0, 0.7);
+    unconv.converged = false;
+    out = m.update(unconv);
+    EXPECT_EQ(out.degenerate_frames, 0);
+    out = m.update(makeIn(0.02, 0.8, 0.0, 0.8));
+    EXPECT_EQ(out.state, CorridorState::Normal);
+    EXPECT_EQ(out.degenerate_frames, 1);
+}
+
+// 新退化序列从当前帧重新起算原点和累计量，不沿用上一段退化序列的旧原点/旧里程。
+TEST(CorridorMonitor, NewDegenerateSegmentResetsOrigin) {
+    auto c = makeCfg();
+    c.suspect_frames = 5;
+    c.enter_travel_m = 100.0;
+    CorridorMonitor m;
+    m.configure(c);
+    m.reset();
+    m.update(makeIn(0.02, 0.0, 0.0, 0.0));
+    CorridorOutput out;
+    for (int i = 1; i <= 3; ++i) out = m.update(makeIn(0.02, 0.2 * i, 0.0, 0.1 * i));
+    ASSERT_NEAR(out.axis_travel, 0.6, 1e-9);
+    // 中间帧移动 1.9 m，不触发 3 m 跳变清零。新序列从 x=2.5 开始。
+    out = m.update(makeIn(0.10, 2.5, 0.0, 0.5));
+    out = m.update(makeIn(0.02, 2.5, 0.0, 0.6));
+    EXPECT_NEAR(out.axis_travel, 0.0, 1e-9);
+    EXPECT_EQ(out.degenerate_frames, 1);
+}
+
 TEST(CorridorMonitor, SuspectNeedsCurrentDegenerateFrameToEnter) {
     auto c = makeCfg();
     c.enter_travel_m = 10.0;

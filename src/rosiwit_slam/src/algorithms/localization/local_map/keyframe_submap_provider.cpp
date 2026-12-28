@@ -103,9 +103,11 @@ void KeyframeSubmapProvider::setKeyframes(const std::vector<LocalKeyframe>& keyf
             k.world->push_back(q);
             k.normals.push_back(packNormal(p));
         }
-        m_kfs.push_back(std::move(k));
+        if (k.world && !k.world->empty() && k.w.size() == k.world->size())
+            m_kfs.push_back(std::move(k));
     }
-    m_have_injected = true;
+    // 过滤后全部为空时不能标记已注入，否则 getLocalMap 会跳过 map fallback 永远返回空目标。
+    m_have_injected = !m_kfs.empty();
     buildPoseTree();
 }
 

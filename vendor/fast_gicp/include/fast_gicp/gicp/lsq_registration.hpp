@@ -4,6 +4,8 @@
 #include <Eigen/Core>
 #include <Eigen/Geometry>
 
+#include <chrono>
+
 #include <pcl/point_types.h>
 #include <pcl/point_cloud.h>
 #include <pcl/registration/registration.h>
@@ -93,6 +95,11 @@ protected:
   bool lm_debug_print_;
   double time_limit_ms_ = 0.0;   // 单帧求解预算 (ms), 0=off
   bool   time_limited_ = false;  // 上一次 align 是否因预算停止
+  bool   has_deadline_ = false;
+  std::chrono::steady_clock::time_point deadline_;
+  bool timeExpired() const {
+    return has_deadline_ && std::chrono::steady_clock::now() >= deadline_;
+  }
 
   Eigen::Matrix<double, 6, 6> final_hessian_;
 };

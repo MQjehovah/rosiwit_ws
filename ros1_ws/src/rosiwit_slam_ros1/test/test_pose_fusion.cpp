@@ -447,6 +447,106 @@ TEST(PoseFusion, CorridorMatchJumpDoesNotSpikeVelocity) {
     EXPECT_LT(std::abs(out.trans.x()), 0.5);
 }
 
+// 断流/重置后不得复用旧角速度外推，且外推在 0.2s 上限后保持连续（不在 0.5s 处突然回退）。
+TEST(PoseFusion, ImuGapAndResetDoNotReuseStaleAngularVelocity) {
+    EkfPoseFusion f;
+    PoseFusionConfig cfg;
+    cfg.up_body = V3D::UnitZ();
+    cfg.up_body_valid = true;
+    f.configure(cfg);
+    f.reset(MakePose(0.0));
+    double t = 0.0;
+    for (int i = 0; i < 200; ++i) {     // 1s @200Hz, 绕 z 0.6 rad/s
+        t += 0.005;
+        IMUSample s;
+        s.time = t;
+        s.gyro = V3D(0.0, 0.0, 0.6);
+        s.acc = V3D(0.0, 0.0, 9.81);
+        f.onImu(s);
+    }
+    auto yawOf = [](const PoseStamped& p) {
+        return std::atan2(p.rot(1, 0), p.rot(0, 0));
+    };
+    const double y21 = yawOf(f.predict(1.21));
+    const double y50 = yawOf(f.predict(1.50));
+    const double y52 = yawOf(f.predict(1.52));
+    // 超过 0.2s 上限后冻结在最后有效外推值，不因跨越 0.5s 突然回退
+    EXPECT_NEAR(y50, y21, 1e-9);
+    EXPECT_NEAR(y52, y21, 1e-9);
+    // 断流后首包到达：状态补齐到同一外推点，输出连续
+    IMUSample still;
+    still.time = 1.60;
+    still.gyro = V3D::Zero();
+    still.acc = V3D(0.0, 0.0, 9.81);
+    f.onImu(still);
+    EXPECT_NEAR(yawOf(f.predict(1.60)), y52, 1e-6);
+
+    // 重置到零航向后首条静态 IMU：不得沿用重置前 0.6 rad/s 的旧角速度
+    f.reset(MakePose(2.0));
+    IMUSample s0;
+    s0.time = 2.005;
+    s0.gyro = V3D::Zero();
+    s0.acc = V3D(0.0, 0.0, 9.81);
+    f.onImu(s0);
+    EXPECT_NEAR(yawOf(f.predict(2.055)), 0.0, 1e-9);
+}
+
+// 相对观测修正后必须同步历史缓冲与协方差，predict 在观测时刻与后续时刻连续。
+TEST(PoseFusion, RelativeMeasurementUpdatesHistoryAndCovariance) {
+    EkfPoseFusion f;
+    PoseFusionConfig cfg;
+    cfg.chi2_gate = 0.0;
+    cfg.up_body = V3D::UnitZ();
+    cfg.up_body_valid = true;
+    f.configure(cfg);
+    f.reset(MakePose(1.0));
+    double t = 1.0;
+    for (int i = 0; i < 20; ++i) {       // 供历史条目到 1.10
+        t += 0.005;
+        IMUSample s;
+        s.time = t;
+        s.acc = V3D(0.0, 0.0, 9.81);
+        f.onImu(s);
+    }
+    Eigen::Matrix<double, 6, 6> cov_before;
+    ASSERT_TRUE(f.getCov(cov_before));
+    f.onRelative(MakePose(1.0), SmallCov());
+    f.onRelative(MakePose(1.1, 0.10), SmallCov());
+    // 历史尾部已同步：观测时刻 (1.1) 的预测位姿已包含相对修正，且不跳到旧值
+    const PoseStamped at_obs = f.predict(1.1);
+    EXPECT_GT(at_obs.trans.x(), 0.01);
+    Eigen::Matrix<double, 6, 6> cov_after;
+    ASSERT_TRUE(f.getCov(cov_after));
+    const double trace_before = cov_before.block<3, 3>(3, 3).trace();
+    const double trace_after = cov_after.block<3, 3>(3, 3).trace();
+    EXPECT_LT(trace_after, trace_before);
+}
+
+// 早于历史窗口的迟到/乱序观测必须拒绝，不能退回当前状态当新观测应用。
+TEST(PoseFusion, StaleMatchOlderThanHistoryIsRejected) {
+    EkfPoseFusion f;
+    PoseFusionConfig cfg;
+    cfg.chi2_gate = 0.0;
+    cfg.up_body = V3D::UnitZ();
+    cfg.up_body_valid = true;
+    f.configure(cfg);
+    f.reset(MakePose(1.0));
+    double t = 1.0;
+    for (int i = 0; i < 40; ++i) {
+        t += 0.005;
+        IMUSample s;
+        s.time = t;
+        s.acc = V3D(0.0, 0.0, 9.81);
+        f.onImu(s);
+    }
+    const int acc_before = f.diag().accepted;
+    // 0.5s 早于缓冲起点的旧观测
+    f.onMatch(MakePose(0.5, 5.0), SmallCov(), MatchResult{});
+    EXPECT_EQ(f.diag().rejected_stale, 1);
+    EXPECT_EQ(f.diag().accepted, acc_before);
+    EXPECT_NEAR(f.predict(t).trans.x(), 0.0, 1e-9);
+}
+
 // 普通区域 (非走廊) 同样不能让单帧离谱错解 (6.8m/0.1s) 变成匹配速度观测。
 TEST(PoseFusion, OutlierMatchJumpDoesNotSpikeVelocity) {
     EkfPoseFusion f;

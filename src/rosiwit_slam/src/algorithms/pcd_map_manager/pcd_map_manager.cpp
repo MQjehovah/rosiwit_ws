@@ -13,6 +13,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <cstdio>
 
 // [可移植性] gcc 7 / Ubuntu 18.04 (机器人 bionic) 没有 <filesystem>，
 // 这里用 POSIX mkdir 递归创建目录，替代 std::filesystem::create_directories。
@@ -362,6 +363,9 @@ bool PcdMapManager::saveMap(const std::string& name) {
         return false;
     }
 
+    // 全部过滤/纠偏在局部工作副本上完成；只有写临时文件并成功 rename 后才提交到
+    // global_map_，写盘失败不破坏当前会话正在使用的地图。
+    CloudType::Ptr work(new CloudType(*global_map_));
     // 动态点剔除: 统计每个体素在多少帧观测里出现过, 只保留 >= dynamic_min_views 的.
     // 单帧瞬态(行人/门/反光)在多帧统计里会被自然淘汰; 静态结构在多帧里重复出现.
     if (dynamic_min_views_ > 1 && observations_truncated_) {
@@ -371,7 +375,7 @@ bool PcdMapManager::saveMap(const std::string& name) {
     if (dynamic_min_views_ > 1 && !observations_.empty() && !observations_truncated_) {
         const float leaf = static_cast<float>(std::max(0.10, save_voxel_ * 2.0));
         std::unordered_map<int64_t, uint8_t> hits;
-        hits.reserve(static_cast<size_t>(global_map_->size()) * 2 + 1);
+        hits.reserve(static_cast<size_t>(work->size()) * 2 + 1);
         auto vkey = [&](float x, float y, float z) -> int64_t {
             const int64_t ix = static_cast<int64_t>(std::floor(x / leaf)) & 0x1FFFFF;
             const int64_t iy = static_cast<int64_t>(std::floor(y / leaf)) & 0x1FFFFF;
@@ -393,9 +397,9 @@ bool PcdMapManager::saveMap(const std::string& name) {
             }
         }
         CloudType::Ptr filtered(new CloudType());
-        filtered->reserve(global_map_->size());
+        filtered->reserve(work->size());
         size_t removed = 0;
-        for (const auto& p : global_map_->points) {
+        for (const auto& p : work->points) {
             if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
             const auto it = hits.find(vkey(p.x, p.y, p.z));
             if (it != hits.end() && it->second >= dynamic_min_views_) {
@@ -407,29 +411,37 @@ bool PcdMapManager::saveMap(const std::string& name) {
         filtered->width = static_cast<uint32_t>(filtered->size());
         filtered->height = 1;
         filtered->is_dense = false;
-        global_map_ = filtered;
-        rebuildVoxels(save_voxel_);
+        work = filtered;
         std::cout << "[PcdMapManager] dynamic filter: kept "
-                  << global_map_->size() << ", removed " << removed
+                  << work->size() << ", removed " << removed
                   << " single-view points (min_views=" << dynamic_min_views_ << ")" << std::endl;
     }
 
     // [开关] 手持建图: 保存前用后端 z-only 地面位姿图把地面锁到 z=0.
+    bool ground_applied_now = false;
     if (ground_posegraph_enable_ && !ground_posegraph_applied_ && !observations_.empty()) {
-        if (applyGroundPosegraph(observations_, global_map_)) {
-            rebuildVoxels(save_voxel_);
-            ground_posegraph_applied_ = true;
-        }
+        if (applyGroundPosegraph(observations_, work)) ground_applied_now = true;
     }
 
     // 服务接口文档允许绝对路径; 之前无条件拼 map_dir_ 会把
     // /tmp/map.pcd 变成 ./tmp/map.pcd 这类错误路径.
     const std::string path = (!name.empty() && name[0] == '/')
         ? name : map_dir_ + "/" + name;
-    if (pcl::io::savePCDFileBinary(path, *global_map_) == -1) {
+    // 原子保存: 先写唯一临时文件，成功后 rename 覆盖目标；失败不截断正式地图。
+    const std::string tmp = path + ".tmp." + std::to_string(static_cast<long long>(::getpid()));
+    if (pcl::io::savePCDFileBinary(tmp, *work) == -1) {
+        std::remove(tmp.c_str());
         std::cerr << "[PcdMapManager] Save failed: " << path << std::endl;
         return false;
     }
+    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+        std::remove(tmp.c_str());
+        std::cerr << "[PcdMapManager] Save rename failed: " << path << std::endl;
+        return false;
+    }
+    global_map_ = work;
+    rebuildVoxels(save_voxel_);
+    if (ground_applied_now) ground_posegraph_applied_ = true;
     std::cout << "[PcdMapManager] Saved: " << path
               << " (" << global_map_->size() << " pts)" << std::endl;
     return true;

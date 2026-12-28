@@ -301,10 +301,17 @@ bool BackendWorker::refineAllLoops() {
         return false;
     }
     std::vector<PoseStamped> corrected;
-    if (!m_backend->getUpdatedPoses(corrected) || corrected.empty()) return false;
+    if (!m_backend->getUpdatedPoses(corrected) || corrected.empty()) {
+        m_backend->rollbackLastOptimize();
+        return false;
+    }
     // 建图结束: 之后不再有新帧靠锚点续接, 这次修正不受单帧跳变门限限制
     if (!m_map_mgr->onBackendOptimized(corrected, /*final_pass=*/true)) {
-        std::cout << "[BackendWorker] batch loop refine: map manager rejected the rebuild" << std::endl;
+        // 地图管理器拒绝重建时必须把后端位姿/约束回滚到优化前, 否则后端/地图/回环库
+        // 长期处于两套坐标系 (普通优化路径在 optimizeAndPublishAnchor 已有同样处理)。
+        m_backend->rollbackLastOptimize();
+        std::cout << "[BackendWorker] batch loop refine: map manager rejected the rebuild, rolled back"
+                  << std::endl;
         return false;
     }
     m_loop->updatePoses(corrected);
@@ -538,7 +545,9 @@ bool SlamPipeline::init(const std::string& config_path) {
     // 建图模式: 每 5 分钟落一次 PCD checkpoint。路径固定覆盖, 不产生大量文件;
     // 最终仍由 save_map 写正式地图。进程被 OOM/kill 时至少保留最近 checkpoint。
     if (m_backend_worker && m_mode == PipelineMode::MAPPING) {
-        m_backend_worker->setAutosave(0.0, "/tmp/rosiwit_slam_autosave_map.pcd");
+        m_backend_worker->setAutosave(300.0, "/tmp/rosiwit_slam_autosave_map.pcd");
+        std::cout << "[SlamPipeline] mapping autosave every 300s -> /tmp/rosiwit_slam_autosave_map.pcd"
+                  << std::endl;
     }
 
     if (!module_errors.empty()) {
@@ -1520,7 +1529,12 @@ bool SlamPipeline::saveMap(const std::string& path) {
     merged.height = 1;
     merged.is_dense = false;
 
-    const int ret = pcl::io::savePCDFileBinary(path, merged);
+    // 颜色版本同样原子覆盖：先写临时文件再 rename，失败保留 map_manager 已写好的
+    // xyz+intensity 正式地图，不留下截断的 RGB 文件。
+    const std::string tmp = path + ".rgb.tmp." + std::to_string(static_cast<long long>(::getpid()));
+    int ret = pcl::io::savePCDFileBinary(tmp, merged);
+    if (ret == 0 && std::rename(tmp.c_str(), path.c_str()) != 0) ret = -1;
+    if (ret != 0) std::remove(tmp.c_str());
     std::cerr << "[SlamPipeline] map saved (xyz+intensity+rgb): " << path
               << " points=" << merged.size() << " colored=" << colored << "/" << merged.size()
               << " (rgb frames=" << frames << ", raw=" << raw

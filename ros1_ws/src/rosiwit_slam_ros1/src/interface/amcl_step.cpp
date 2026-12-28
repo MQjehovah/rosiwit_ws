@@ -155,26 +155,18 @@ void Ros1SlamInterface::amclStep() {
     const char* tag = use_ndt ? "[ndt]" : "[amcl]";
     // 核心没开绝对约束 (localization.absolute.enabled=false) 时 onAbsolute 是空操作: 提供了也白提供.
     static bool warned_no_absolute = false;
-    if (!engine_.useAbsolute() && !warned_no_absolute) {
-        warned_no_absolute = true;
-        ROS_WARN("[ros1_slam] localization.elevator.mode=%s but localization.absolute.enabled=false:"
-                 " the 2D pose is ignored by the core", elevator_mode_.c_str());
+    if (!engine_.useAbsolute()) {
+        if (!warned_no_absolute) {
+            warned_no_absolute = true;
+            ROS_WARN("[ros1_slam] localization.elevator.mode=%s but localization.absolute.enabled=false:"
+                     " the 2D pose is ignored by the core", elevator_mode_.c_str());
+        }
         return;
     }
 
     // ---- 0. 开关 ----
     // provider != none 且对应线 enabled 时: 2D 辅助定位常驻维护 (即使不在电梯场景, 也低频更新,
     // 可在电梯 / 长走廊 / 全局辅助定位场景提供观测); 是否把 2D 位姿提供给核心由下面的场景门控 phase / feed_ok 决定.
-    const auto st = engine_.localizationStatus();
-    // "3D 健康" = 已锁定且匹配度不低于降级线. 轿厢内 fitness ~0.13, 属于不健康.
-    // 2D 主模式 (mode=amcl_primary): 核心输出的 confidence 是 2D 的, 3D 只跑影子 —— 这里按
-    // "3D 不健康"处理, 每次滤波器更新都喂 2D 位姿 (否则主输出停在旧位姿, 车动人不动).
-    bool healthy3d = (st == rosiwit_slam::ILocalization::LOCALIZED &&
-                      engine_.getMatchingDegree() >= loc_degrade_matching_);
-    if (rosiwit_slam::elevator2dTreats3dAsUnhealthy(
-            rosiwit_slam::parseElevator2dMode(elevator_mode_))) {
-        healthy3d = false;
-    }
     const double wall = ros::WallTime::now().toSec();
     bool feed_ok = false;
     Elevator2dPhase phase = Elevator2dPhase::Off;
@@ -185,6 +177,19 @@ void Ros1SlamInterface::amclStep() {
         feed_ok = amcl_gate_.feedAllowed(rosiwit_slam::elevatorCorePending(ediag.phase), wall);
         phase = amcl_gate_.phase;
         amcl_area_type_ = amcl_gate_.area_type;
+    }
+    const auto parsed_mode = rosiwit_slam::parseElevator2dMode(elevator_mode_);
+    const bool primary_mode = rosiwit_slam::elevator2dTreats3dAsUnhealthy(parsed_mode);
+    const auto st = engine_.localizationStatus();
+    // "3D 健康" = 已锁定且匹配度不低于降级线. 轿厢内 fitness ~0.13, 属于不健康.
+    // 2D 主模式 (mode=amcl_primary): 核心输出的 confidence 是 2D 的, 3D 只跑影子 ——
+    // 在核心确认接管前 (Active/Handover 所有非 Off 阶段) 都必须按"3D 不健康"处理，
+    // 每次滤波器更新都喂 2D 位姿；否则 Handover 阶段 healthy3d=true 会降频并走偏差门控，
+    // 2D 时间戳超过核心 0.5s 窗口后核心会清 handover_good、2d-expired 退出主模式。
+    bool healthy3d = (st == rosiwit_slam::ILocalization::LOCALIZED &&
+                      engine_.getMatchingDegree() >= loc_degrade_matching_);
+    if (primary_mode && phase != Elevator2dPhase::Off) {
+        healthy3d = false;
     }
     // 应用层刚打开 -> 从当前位姿重新播种 (每次乘梯重新开始, 不沿用上一次的粒子云)
     if (amcl_want_seed_.exchange(false)) {
@@ -594,9 +599,10 @@ void Ros1SlamInterface::amclStep() {
     // 没有观测支撑的位姿不提供: 扫描没被地图解释 (图里没有 2D 雷达看到的墙, 或位姿错了) 时似然平坦,
     // 粒子云不散开、协方差照样很小, 但位姿其实只是里程计推算 —— 不能当成"各方向可信"交给核心.
     // 回放实测 (map3d 的 PGM 里电梯厅没有墙): 电梯厅里 explained ~0.05, 轿厢内 ~0.9, 出舱 1s 内掉到 ~0.1.
-    // 电梯窗口例外: 轿厢/电梯厅本来就可能没墙, 2D 是主定位, 不能因为 explained 低就整段丢掉.
+    // 2D 主模式在核心确认接管前 (Active 与 Handover) 都是"没墙也要靠 2D 主定位"的电梯窗口；
+    // 非 primary 模式仍要求至少一定解释度（避免低解释度里程计推算位姿当强锚）。
     const bool elevator_window =
-        (phase == Elevator2dPhase::Active || phase == Elevator2dPhase::Handover);
+        primary_mode && (phase == Elevator2dPhase::Active || phase == Elevator2dPhase::Handover);
     if (!elevator_window && e.explained < amcl_min_explained_) return;
     // 主簇权重过低说明粒子云弥散/错锁在少数簇上, 位姿不可信. 2026-12-17 录包回放:
     // 走廊内两次异常 (cw=0.007 / cw≈0.45 但沿廊偏 2.8m) 的 2D 观测仍因"至少一个方向紧"

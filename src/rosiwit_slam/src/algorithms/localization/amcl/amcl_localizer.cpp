@@ -371,7 +371,12 @@ void AmclLocalizer::sampleMotion(double dx, double dy, double dyaw)
     // 抓的错 (回放实测 2026-12-05, 两张图): 原来按 |drot1| 线性相加, 倒车时 = alpha1 * pi = 36deg ——
     // 每个粒子的航向 / 平移方向被随机打乱, 出舱倒车起步的第一帧 (门还关着) 粒子云就散了.
     const double rot1 = std::min(std::fabs(drot1), std::fabs(wrapPi(drot1 - kPi)));
-    const double rot2 = std::min(std::fabs(drot2), std::fabs(wrapPi(drot2 - kPi)));
+    // 只有 drot1 处于倒车表示(|drot1|≈π)时，drot2 的 π 对称折叠才表示"倒车时的小航向变化"；
+    // 正常前进/原地旋转下 drot2≈π 是真实的 180° 转向，不能折叠成 0。
+    const bool reverse_repr = std::fabs(wrapPi(std::fabs(drot1) - kPi)) < 0.5 * kPi;
+    const double rot2 = reverse_repr
+        ? std::min(std::fabs(drot2), std::fabs(wrapPi(drot2 - kPi)))
+        : std::fabs(drot2);
     const AmclConfig & c = cfg_;
     const double s1 = std::sqrt(c.odom_alpha1 * rot1 * rot1 + c.odom_alpha2 * dtrans * dtrans);
     const double st = std::sqrt(c.odom_alpha3 * dtrans * dtrans +
@@ -779,6 +784,9 @@ bool AmclLocalizer::update(const std::vector<PlanarPoint> & pts_base, double sen
     if (odom_jump) { dx = dy = dyaw = 0.0; }
     const bool moved = !ever_updated_ || std::hypot(dx, dy) >= cfg_.update_min_d ||
                        std::fabs(dyaw) >= cfg_.update_min_a;
+    // 未达到最小位移/转角阈值时保留参考点，让增量跨帧累积；只有真正执行更新
+    // 或里程计发生跳变(复位参考系)时才推进参考点。
+    if (!moved && !odom_jump) return false;
     if (have_odom_) {
         ref_odom_x_ = odom_x_;
         ref_odom_y_ = odom_y_;

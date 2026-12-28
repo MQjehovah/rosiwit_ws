@@ -79,7 +79,9 @@ void EkfMotionPrior::resetPose(const PoseStamped& pose) {
     m_last_match_rot = pose.rot;
     m_last_match_time = pose.time;
     m_last_match_trans = pose.trans;
-    m_up_body = V3D::UnitZ();
+    // m_up_body 与 m_calibrated 同属安装/标定结果：保留已标定的重力轴，
+    // 否则无安装外参配置时重定位后不再重新标定，yaw 投影会退回错误 z 轴。
+    if (!m_calibrated) m_up_body = V3D::UnitZ();
     // m_gyro_bias / m_acc_bias / m_calibrated / m_cal_*: 保留
 }
 
@@ -116,10 +118,46 @@ void EkfMotionPrior::onImu(const IMUSample& s) {
     if (!m_first_imu) {
         m_last_imu_time = s.time;
         m_first_imu = true;
+        m_last_w = s.gyro - m_gyro_bias;
         return;
     }
     const double dt = s.time - m_last_imu_time;
-    if (dt <= 0.0 || dt > m_cfg.max_dt) { m_last_imu_time = s.time; return; }
+    if (dt <= 0.0 || dt > m_cfg.max_dt) {
+        // 断流/重置后的首包：按 predict 的同一外推上限 0.2s 把旧角速度的预测
+        // 补进状态以保持输出连续，随后改用新样本角速度，不再沿用断流前旧值。
+        if (dt > 0.0) {
+            const double old_time = m_last_imu_time;
+            const double stale_dt = std::min(dt, 0.2);
+            // 断流时长为过程噪声扩散，避免恢复后先验过度自信。
+            m_P += Eigen::Matrix2d::Identity() * (m_cfg.ekf_q_v * dt);
+            const V3D angle_inc = m_last_w * stale_dt;
+            const double an = angle_inc.norm();
+            if (an > 1e-12) {
+                const M3D dR = Eigen::AngleAxisd(an, angle_inc / an).toRotationMatrix();
+                m_pose.rot = m_pose.rot * dR;
+                m_q_free = (m_q_free * Eigen::Quaterniond(dR)).normalized();
+            }
+            const V3D v_sensor = m_cfg.lever_valid
+                ? m_cfg.r_base_lidar.transpose() * V3D(m_v.x(), m_v.y(), 0.0)
+                : V3D(m_v.x(), m_v.y(), 0.0);
+            const V3D orbit = m_cfg.lever_valid ? m_last_w.cross(m_cfg.lever_arm)
+                                                : V3D::Zero();
+            m_pose.trans += m_pose.rot * (v_sensor + orbit) * stale_dt;
+            // 外推封顶点 + 恢复时刻平台段: 不把 0.2s 外推压缩到整个断流区间。
+            const double t_cap = std::min(s.time, old_time + stale_dt);
+            m_hist.emplace_back(t_cap, m_pose);
+            m_qhist.emplace_back(t_cap, m_q_free);
+            if (s.time > t_cap + 1e-6) {
+                m_hist.emplace_back(s.time, m_pose);
+                m_qhist.emplace_back(s.time, m_q_free);
+            }
+            while (m_hist.size() > 500) m_hist.pop_front();
+            while (m_qhist.size() > 500) m_qhist.pop_front();
+        }
+        m_last_imu_time = s.time;
+        m_last_w = s.gyro - m_gyro_bias;
+        return;
+    }
 
     // ---- 静止陀螺零偏自吸收 (2026-11-25) ----
     // 万集 722 内置 IMU 的 z 零偏会漂 (实测静止机器 gz 匀速 ~0.03rad/s, 还有 -8/-87 的
@@ -416,14 +454,16 @@ PoseStamped EkfMotionPrior::predict(double t) {
                              ? m_cfg.r_base_lidar.transpose() * V3D(m_v.x(), m_v.y(), 0.0)
                              : V3D(m_v.x(), m_v.y(), 0.0);
     const V3D orbit = m_cfg.lever_valid ? m_last_w.cross(m_cfg.lever_arm) : V3D::Zero();
-    if (dt > 0.0 && dt < 0.5) {
+    const double dt_ext = std::min(dt, 0.2);
+    if (dt_ext > 0.0) {
         // 姿态也必须外推 (2026-11-23): 帧末比最新 IMU 晚几 ms~几十 ms 是常态,
         // 姿态原样返回 = 每帧固定落后 ω·dt (45°/s × 20ms ≈ 1°), 白白抬高 GICP 初值误差.
-        const V3D dw = m_last_w * dt;
+        // 外推有界 0.2s 且连续（与融合层同一约定）。
+        const V3D dw = m_last_w * dt_ext;
         const double an = dw.norm();
         if (an > 1e-12)
             p.rot = m_pose.rot * Eigen::AngleAxisd(an, dw / an).toRotationMatrix();
-        p.trans += m_pose.rot * (v_sensor + orbit) * dt;
+        p.trans += m_pose.rot * (v_sensor + orbit) * dt_ext;
     }
     p.time = t;
     p.vel = m_pose.rot * v_sensor;
