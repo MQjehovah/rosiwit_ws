@@ -907,7 +907,7 @@ localization:
     belief_max_predict_step_m: 1.0  # 单帧运动预测位移上限, 超过视为跳变重置 (m)
     belief_consistency_m: 0.8       # 3D 纵向观测与后验一致性窗口 (m)
     belief_release_frames: 10       # 连续可观且一致的 3D 帧数 -> 释放保持
-    use_2d_assist: true      # 长走廊独立开关: false = 走廊退化态不接入 2D(AMCL/NDT) 绝对观测
+    use_2d_assist: false     # 长走廊独立开关: false = 走廊退化态不接入 2D(AMCL/NDT) 绝对观测 (默认关闭常规 2D)
     ratio_enter: 0.06        # trans_ratio (λmin/λmax, 平移块) 低于此判退化
     suspect_frames: 10       # 连续退化帧数 -> Suspect
     enter_travel_m: 2.0      # 退化期间沿弱轴累计位移 (m) -> Corridor
@@ -1173,14 +1173,14 @@ localization:
 
   # ---- 电梯 (elevator): 电梯期间的 2D 定位 (2026-12-05) ----
   # mode: none          = 关闭, 不做 2D 定位, 定位全程只靠 3D.
-  #       amcl          = 之前的行为 (默认): 2D 激光粒子滤波 (仓库自实现 algorithms/localization/amcl)
+  #       amcl          = 之前的行为: 2D 激光粒子滤波 (仓库自实现 algorithms/localization/amcl)
   #                       用 /scan 对栅格图 (切图载入的 PGM, 0.05m) 定位, 位姿经上面的绝对约束通路
   #                       进入核心 (absolute.enabled 必须为 true); 3D 主导, 进梯锁 z/roll/pitch.
   #       amcl_primary  = 2D 主模式 (方案 B, 2026-12-10): 电梯期间 AMCL 位姿直接当主输出, 3D 只跑
   #                       影子, z 取当前地图地面 (不锁 z); 出梯后状态 INIT 等 3D, 3D 连续 15 帧
   #                       稳定 (fitness>=0.8, inliers>=300, 与 2D 差<=0.3m/3deg) 才一次性接管.
   #                       同样要求 absolute.enabled=true; 否则核心告警并退回 amcl 的行为.
-  #       ndt           = 试验模式 (2026-12-21): 扫描不用 /scan, 而是把 3D 雷达点云按高度带压扁成
+  #       ndt           = 默认 (2026-12-21): 扫描不用 /scan, 而是把 3D 雷达点云按高度带压扁成
   #                       虚拟 2D 扫描 (见下面的 ndt 段), 匹配器用 2D NDT (确定性 Gauss-Newton,
   #                       对齐旧 xz_3d_slam 的 2D NDT 做法); 角色与提供策略同 amcl (3D 主导,
   #                       位姿经绝对约束喂核心, 非主模式). absolute.enabled 同样要 true.
@@ -1201,7 +1201,7 @@ localization:
   # 单测: test_amcl_localizer / test_ndt2d_localizer / test_absolute_anchor / test_elevator_gate;
   # 诊断: 日志 [amcl] / [ndt] 行 (1Hz), 话题 slam/debug/amcl_pose (每次更新) / amcl_particles (debug_publish).
   elevator:
-    mode: amcl
+    mode: ndt
     handover_timeout: 3.0       # 应用层关闭后, 等 3D 接管的最多时间 (s)
     init_sigma_xy: 0.3           # 播种位置 sigma (m): 切图初值 / 核心位姿的位置精度
     init_sigma_yaw_deg: 10.0     # 播种航向 sigma (deg): 航向由上层给, 先验可信. 不要设大:
