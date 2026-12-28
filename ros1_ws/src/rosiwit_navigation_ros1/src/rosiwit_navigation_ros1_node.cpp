@@ -4915,6 +4915,39 @@ private:
     // yaw=-85°, 首段却朝西). 节点随后要求原地转 ~90~180°, 车头长悬伸在墙边
     // 被安全层判撞/原地不动. 若首段与当前朝向夹角大, 直接在当前朝向上找后续
     // 最近航点直线接入, 裁掉横向并线段; 前进清扫本身会扫过被裁掉区域.
+    auto apply_start_trim = [&](size_t pick, const char * why) {
+      if (pick >= route.size() || pick == 0) { return false; }
+      const core::Pose2D target = route[pick];
+      const double dist = std::hypot(target.x - pose.x, target.y - pose.y);
+      if (dist < 0.05) { return false; }
+      const double bearing = std::atan2(target.y - pose.y, target.x - pose.x);
+      std::vector<core::Pose2D> trimmed;
+      std::vector<core::CleaningLeg> trimmed_legs;
+      trimmed.push_back(pose);
+      trimmed.front().theta = pose.theta;
+      trimmed_legs.push_back(core::CleaningLeg::Transit);
+      const int steps = std::max(1, static_cast<int>(std::ceil(dist / 0.10)));
+      for (int s = 1; s < steps; ++s) {
+        const double t = static_cast<double>(s) / static_cast<double>(steps);
+        core::Pose2D p;
+        p.x = pose.x + t * (target.x - pose.x);
+        p.y = pose.y + t * (target.y - pose.y);
+        p.theta = bearing;
+        trimmed.push_back(p);
+        trimmed_legs.push_back(core::CleaningLeg::Transit);
+      }
+      for (size_t j = pick; j < route.size(); ++j) {
+        trimmed.push_back(route[j]);
+        trimmed_legs.push_back(legs[j]);
+      }
+      ROS_INFO("[coverage] 起步裁掉%s: 沿 %.1fdeg 直达 (%.2f,%.2f), 共 %.2fm (%zu -> %zu 点)",
+               why, bearing * 57.2957795, target.x, target.y, dist,
+               route.size(), trimmed.size());
+      route.swap(trimmed);
+      legs.swap(trimmed_legs);
+      return true;
+    };
+    bool start_trimmed = false;
     if (route.size() >= 4 && legs.size() == route.size()) {
       const double first_hd = std::atan2(route[1].y - route[0].y,
                                          route[1].x - route[0].x);
@@ -4935,35 +4968,57 @@ private:
           pick = k;
           break;
         }
-        if (pick < route.size()) {
-          const core::Pose2D target = route[pick];
-          const double dist = std::hypot(target.x - pose.x, target.y - pose.y);
-          const double bearing = std::atan2(target.y - pose.y, target.x - pose.x);
-          std::vector<core::Pose2D> trimmed;
-          std::vector<core::CleaningLeg> trimmed_legs;
-          trimmed.push_back(pose);
-          trimmed.front().theta = pose.theta;
-          trimmed_legs.push_back(core::CleaningLeg::Transit);
-          const int steps = std::max(1, static_cast<int>(std::ceil(dist / 0.10)));
-          for (int s = 1; s < steps; ++s) {
-            const double t = static_cast<double>(s) / static_cast<double>(steps);
-            core::Pose2D p;
-            p.x = pose.x + t * (target.x - pose.x);
-            p.y = pose.y + t * (target.y - pose.y);
-            p.theta = bearing;
-            trimmed.push_back(p);
-            trimmed_legs.push_back(core::CleaningLeg::Transit);
+        start_trimmed = apply_start_trim(pick, "横向并线段");
+      }
+      // 贴边重规划时即使当前朝向与横向并线同向, 先朝墙挪几厘米再 90° 拐弯
+      // 也会被前向停止余量卡死 (结果每 10s 标一次 blocked 重规划同一路线).
+      // 若第一段是 <0.35m 的短并线且紧接着明显折角, 直接从车位置接到折角
+      // 之后沿新走向的航点; 需要原地转向时安全层用旋转圆判定.
+      if (!start_trimmed && route.size() >= 8) {
+        double acc = 0.0;
+        bool sharp = false;
+        size_t turn_i = 0;
+        const size_t scan_max = std::min<size_t>(route.size() - 2, 20);
+        for (size_t i = 1; i <= scan_max; ++i) {
+          acc += std::hypot(route[i].x - route[i - 1].x,
+                            route[i].y - route[i - 1].y);
+          if (acc > 0.35) { break; }
+          const double hd = std::atan2(route[i + 1].y - route[i].y,
+                                       route[i + 1].x - route[i].x);
+          if (std::fabs(normalizeAngle(hd - first_hd)) > 0.60) {
+            sharp = true;
+            turn_i = i;
+            break;
           }
-          for (size_t j = pick; j < route.size(); ++j) {
-            trimmed.push_back(route[j]);
-            trimmed_legs.push_back(legs[j]);
+        }
+        if (sharp) {
+          double total = 0.0;
+          size_t k0 = turn_i + 1;
+          for (size_t j = 1; j < route.size(); ++j) {
+            total += std::hypot(route[j].x - route[j - 1].x,
+                                route[j].y - route[j - 1].y);
+            if (total >= 0.45) { k0 = j; break; }
           }
-          ROS_INFO("[coverage] 起步裁掉横向并线段: 沿当前朝向 %.1fdeg 直达 (%.2f,%.2f), "
-                   "共 %.2fm (%zu 点 -> %zu 点)",
-                   pose.theta * 57.2957795, target.x, target.y, dist,
-                   route.size(), trimmed.size());
-          route.swap(trimmed);
-          legs.swap(trimmed_legs);
+          size_t pick = route.size();
+          for (size_t k = k0; k < route.size() && k <= k0 + 12; ++k) {
+            const double dx = route[k].x - pose.x;
+            const double dy = route[k].y - pose.y;
+            if (std::hypot(dx, dy) < 0.35) { continue; }
+            const double bearing = std::atan2(dy, dx);
+            double seg_hd = route[k].theta;
+            if (k + 1 < route.size()) {
+              const double sx = route[k + 1].x - route[k].x;
+              const double sy = route[k + 1].y - route[k].y;
+              if (std::hypot(sx, sy) > 1e-3) { seg_hd = std::atan2(sy, sx); }
+            }
+            if (std::fabs(normalizeAngle(bearing - seg_hd)) > 0.60) { continue; }
+            core::Pose2D target = route[k];
+            target.theta = bearing;
+            if (!coverage_grid_.sweptClear(pose, target)) { continue; }
+            pick = k;
+            break;
+          }
+          if (apply_start_trim(pick, "贴边短并线+折角")) { start_trimmed = true; }
         }
       }
     }
@@ -8183,7 +8238,9 @@ private:
       return;
     }
     // An unresponsive chassis must not transition into spin/backoff recovery.
-    if (motionBlocked()) {
+    // 对桩前怼到桩面后 0.05m/s 低速可能短暂压不出里程计速度, 等 dock 信号
+    // 期间不能按"底盘无响应"中止任务; 对桩自身有 dock_timeout 兜底.
+    if (!docking_active_ && motionBlocked()) {
       ROS_ERROR("[nav] no odometry response for %.2fs, aborting motion", motion_response_timeout_);
       publishHardStop();
       if (task_active_) failTask(movebase::RESULT_NO_PROGRESS, "FAILED_MOTION_BLOCKED");
@@ -9322,6 +9379,7 @@ private:
   double dock_check_reach_dist_ = 0.3;
   double dock_undock_max_yaw_diff_ = 0.64;
   bool docking_active_ = false;
+  core::DockPhase last_docking_phase_ = core::DockPhase::IDLE;
   ros::Subscriber chassis_info_sub_;
   std::atomic<bool> chassis_dock_{false};
   core::ChargerPose charger_pose_;                 // protected by data_mu_
