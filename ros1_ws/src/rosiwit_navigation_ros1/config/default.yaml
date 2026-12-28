@@ -197,7 +197,8 @@ safety_source_timeout: 0.5
 # 车身内的点由 body_polygon 排除 (footprint 包围盒 + safety_body_margin),
 # 所以下面三个 STOP 区都从车体边缘之外开始. 以前用 "包围盒内不判定 + 大矩形自过滤"
 # 的组合, 结果 safety_stop_polygon 整个落在自过滤框里, STOP 永远进不去.
-safety_body_margin: 0.02
+safety_body_margin: 0.02  # m，仅滤车体自回波，不能叠加停车距离或侧向余量
+motion_response_timeout: 0.8  # s，实际输出持续非零但里程计静止时终止任务，0 禁用
 # 前进: 实车标定 -0.37 ~ +0.67m (含车体), 侧 ±0.45
 safety_stop_polygon: [-0.37, -0.45, 0.67, -0.45, 0.67, 0.45, -0.37, 0.45]   # 实车标定: 前 0.67 / 后 -0.37 / 侧 ±0.45
 # 后退: 车尾后 0.35 ~ 0.75m, 侧 ±0.45 (与前进区同宽; 实机 yaml 原先未设, 走代码默认 ±0.345)
@@ -208,10 +209,9 @@ safety_rotation_radius_margin: 0.03   # 原地旋转圆的额外余量: 0.727+0.
 safety_stop_polygon_rotation: [-0.50, -0.55, 0.80, -0.55, 0.80, 0.55, -0.50, 0.55]
 # 减速: 实车标定 -0.55 ~ +0.85m, 侧 ±0.63
 safety_slowdown_polygon: [-0.55, -0.63, 0.85, -0.63, 0.85, 0.63, -0.55, 0.63]
-# 滞回 (20Hz 下 2/3 帧 = 100/150ms)
-safety_stop_trigger_frames: 2
-# 点数阈值: 0.8m 处 10cm 障碍约 20 个点, 稀疏伪回波只有 3~4 个
-safety_stop_max_points: 4
+# 停车区首帧命中即停，连续 3 帧无障碍再释放。单束细障碍也计入。
+safety_stop_trigger_frames: 1
+safety_stop_max_points: 0
 safety_slowdown_max_points: 6
 safety_stop_release_frames: 3
 safety_slowdown_trigger_frames: 2
@@ -228,7 +228,7 @@ safety_side_margin: 0.12
 safety_turn_margin: 0.05     # m; 转向时附加侧向余量
 safety_scale_slew_rate: 1.0  # 1/s; 减速比例每秒最多变化量
 safety_scale_dt: 0.1         # s
-nav_safety_stop_timeout: 4.0 # s; 持续被挡多久才进入后退恢复 (原 2.0 偏激进)
+nav_safety_stop_timeout: 4.0 # s，持续安全停车后终止任务，不自动旋转或后退
 
 # ---- 指令整形 / 死手 / 遥控仲裁 (nav2 velocity_smoother + twist_mux) ----
 velocity_timeout: 0.6          # 单调时钟超时立即停车，0 关闭
@@ -298,17 +298,12 @@ drive_wheel_limit: 0.0             # 单轮上限 m/s，0 禁用
 drive_wheel_dynamics: false        # 需标定轮距、轮速上限
 drive_wheel_accel: 0.6             # m/s²
 drive_wheel_jerk: 2.0              # m/s³，0 禁用 jerk 限制
-drive_left_m_per_tick: 0.0
-drive_right_m_per_tick: 0.0
-drive_gyro_scale: 0.0              # gyro_z 转 rad/s 的有符号系数
 drive_slip_yaw_limit: 0.0          # rad/s，0 禁用
 drive_slip_linear_limit: 0.0       # m/s，需独立 ground_velocity
-drive_brush_current_limit: 0.0     # CleanInfo.motor_current_brush 原始单位
-drive_adaptive_limits: false       # 使用已标定的偏航、地速或电流反馈
-clean_feedback_required: false
+drive_load_feedback: false         # 业务层提供归一化负载，1 表示达到额定上限
+drive_adaptive_limits: false       # 使用已标定的偏航、地速或负载反馈
+clean_feedback_required: false     # 启用后覆盖任务要求业务层 nav/coverage_permit 授权
 clean_feedback_timeout: 0.5        # s
-clean_brush_down: -1000            # 未标定，须配置实际下放枚举
-clean_bar_down: -1000
 coverage_recovery_width: 0.0       # 0 禁用收水估算
 coverage_recovery_x: 0.0
 coverage_recovery_y: 0.0
@@ -369,7 +364,7 @@ replan_skip_distance: 0.5      # 跳过车体附近 0.5m
 replan_blocked_frames: 2       # 连续 2 次 blocked 才重规划 (单帧噪声不触发)
 costmap_update_rate: 10.0
 
-# ---- 激光孤立点滤波 ----
+# ---- 激光孤立点滤波，仅用于代价地图、跟踪等，停车与限速保留孤立点 ----
 laser_filter_enabled: true
 laser_filter_radius: 0.15
 laser_filter_min_neighbors: 1

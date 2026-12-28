@@ -33,6 +33,64 @@ core::Costmap makeMap(int w, int h, double res)
   return cm;
 }
 
+TEST(HybridAStar, ShortForwardGoalsBehindRobotHaveExecutableConnectors)
+{
+  auto planner = nav_core::NavigationFactory::createPlanner("hybrid_astar");
+  core::PlannerConfig cfg;
+  cfg.name = "hybrid_astar";
+  cfg.resolution = 0.05;
+  cfg.allow_reverse = false;
+  cfg.goal_tolerance = 0.50;
+  cfg.turn_step_deg = 30;
+  ASSERT_TRUE(planner->initialize(cfg));
+  auto cm = makeMap(400, 400, .05);
+  cm.origin_x = cm.origin_y = cm.grid->info.origin.position.x = cm.grid->info.origin.position.y = -10;
+  planner->setRobotRadius(.262);
+  planner->setInflationRadius(.32);
+  planner->setRobotFootprint({{-.262,-.338},{.644,-.338},{.644,.338},{-.262,.338}});
+  planner->setCostmap(cm);
+  const core::Pose2D goal{-3.4919,-3.0005,-1.486};
+  for (const auto start : {core::Pose2D{-3.4249,-3.1628,-.626},core::Pose2D{-3.4355,-3.0734,3.118}}) {
+    auto result = planner->plan(start, goal);
+    ASSERT_TRUE(result.is_ok());
+    const auto & pts = result.value().points;
+    ASSERT_GE(pts.size(), 3u);
+    EXPECT_NEAR(pts.back().pose.distanceTo(goal), 0, 1e-8);
+    EXPECT_NEAR(pts.back().pose.theta, goal.theta, 1e-8);
+    for (size_t i = 1; i < pts.size(); ++i) {
+      const auto & a = pts[i-1].pose;
+      const auto & b = pts[i].pose;
+      if (a.distanceTo(b) < 1e-8) {
+        EXPECT_EQ(pts[i].velocity_x, 0);
+      } else {
+        EXPECT_GT(pts[i].velocity_x, 0);
+        EXPECT_NEAR((b.x-a.x)*std::cos(a.theta)+(b.y-a.y)*std::sin(a.theta), a.distanceTo(b), 1e-7);
+      }
+    }
+  }
+}
+
+TEST(HybridAStar, BlockedPivotCannotBeSkippedByNearGoalTolerance)
+{
+  auto planner = nav_core::NavigationFactory::createPlanner("hybrid_astar");
+  core::PlannerConfig cfg;
+  cfg.name = "hybrid_astar";
+  cfg.resolution = .05;
+  cfg.allow_reverse = false;
+  cfg.max_iterations = 1;  // Only the direct connector is available.
+  cfg.goal_tolerance = 0;
+  ASSERT_TRUE(planner->initialize(cfg));
+  auto cm = makeMap(200, 200, .05);
+  // Both endpoints clear. The front overhang hits an obstacle halfway
+  // through either possible half-turn to face the goal.
+  for (int y : {89, 110}) cm.grid->data[200*y+100] = cm.data[200*y+100] = 100;
+  planner->setRobotRadius(.262);
+  planner->setInflationRadius(.32);
+  planner->setRobotFootprint({{-.262,-.338},{.644,-.338},{.644,.338},{-.262,.338}});
+  planner->setCostmap(cm);
+  EXPECT_FALSE(planner->plan({5.,5.,0}, {4.84,5.,0}).is_ok());
+}
+
 TEST(HybridAStar, ThinWallRejectsGoalShiftedByOneCentimeter)
 {
   for (double gx : {4.50, 4.51}) {

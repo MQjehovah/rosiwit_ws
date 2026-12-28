@@ -9,7 +9,7 @@
 // 结果现场"只停不绕"在离线完全复现不出来.
 //
 // 这里 1:1 复刻节点链路:
-//   setVelocityLimit -> MPPI -> applyClearanceSpeedLimit -> VelocityShaper
+//   setVelocityLimit -> MPPI -> VelocityShaper -> applyClearanceSpeedLimit
 //   -> SafetyMonitor
 // 以及 updateCostmap()/publishLocalCostmap() 送给控制器的数据 (raw 栅格 + 分块圆).
 #include <gtest/gtest.h>
@@ -494,7 +494,7 @@ Metrics runChain(const ChainParams & p, const std::string & scen, double t_max =
   mc.stop_polygon = {{-0.37, -0.45}, {0.67, -0.45}, {0.67, 0.45}, {-0.37, 0.45}};
   mc.stop_polygon_backward = {{-0.75, -0.45}, {-0.35, -0.45}, {-0.35, 0.45}, {-0.75, 0.45}};
   mc.stop_polygon_rotation = {{-0.50, -0.55}, {0.80, -0.55}, {0.80, 0.55}, {-0.50, 0.55}};
-  mc.stop_max_points = 4;
+  mc.stop_max_points = 0;
   mc.slowdown_polygon = {{-0.55, -0.63}, {0.85, -0.63}, {0.85, 0.63}, {-0.55, 0.63}};
   mc.slowdown_max_points = 6;
   mc.slowdown_ratio = 0.5;
@@ -503,7 +503,7 @@ Metrics runChain(const ChainParams & p, const std::string & scen, double t_max =
   mc.simulation_time_step = 0.1;
   mc.footprint = kFootprint;
   mc.stop_radius_rotation = 0.727 + 0.03;
-  mc.stop_trigger_frames = 2; mc.stop_release_frames = 3;
+  mc.stop_trigger_frames = 1; mc.stop_release_frames = 3;
   mc.slowdown_trigger_frames = 2; mc.slowdown_release_frames = 3;
   mc.dynamic_geometry = true;
   mc.brake_decel = 1.0; mc.reaction_time = 0.2;
@@ -529,7 +529,7 @@ Metrics runChain(const ChainParams & p, const std::string & scen, double t_max =
     // 节点把"上一拍实际下发的指令"作为当前速度交给控制器 (里程计滞后/被限速时
     // 控制器仍按真实状态采样).
     ctl.setVelocityLimit(std::max(0.05, p.vmax * safety_speed_scale), p.wmax);
-    VelocityCommand cmd = ctl.computeVelocityCommand(pose, published);
+    VelocityCommand cmd = shaper.shape(ctl.computeVelocityCommand(pose, published), kDt);
 
     // applyClearanceSpeedLimit (前进方向; 倒车由安全层的后退区负责)
     if (p.clearance_limit && cmd.linear_x > 1e-3 && !pts.empty()) {
@@ -554,8 +554,7 @@ Metrics runChain(const ChainParams & p, const std::string & scen, double t_max =
       }
     }
 
-    // publishCommand: 整形 -> 安全层
-    const VelocityCommand shaped = shaper.shape(cmd, kDt);
+    const VelocityCommand shaped = cmd;
     VelocityCommand out = shaped;
     if (p.safety && !(std::fabs(shaped.linear_x) < 1e-4 && std::fabs(shaped.angular_z) < 1e-4)) {
       std::vector<std::pair<double, double>> base_pts;
@@ -580,6 +579,7 @@ Metrics runChain(const ChainParams & p, const std::string & scen, double t_max =
         safety_speed_scale = 1.0;
       }
     }
+    shaper.reconcile(out);
     published = out;
 
     m.t = (tick + 1) * kDt;

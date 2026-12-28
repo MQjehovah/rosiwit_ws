@@ -676,6 +676,46 @@ core::Result<core::Path> HybridAStarPlanner::plan(
   best_g[stateKey(sx, sy, start_node.itheta)] = 0.0;
   open.push({start_node.f, 0});
 
+  // A nearby goal can be behind the last node. Validate the entire
+  // turn / straight / turn connector, including the offset body sweep.
+  core::Path connector;
+  double reach = 0.1;
+  for (const auto & p : footprint_) reach = std::max(reach, std::hypot(p.first, p.second));
+  auto connect = [&](const Node & from, double distance, double heading, bool reverse) {
+    connector.points.clear();
+    const double step = std::max(1e-4, 0.5 * resolution_);
+    core::Pose2D p{from.x, from.y, from.theta};
+    auto append = [&](double direction) {
+      core::PathPoint pt;
+      pt.pose = p;
+      pt.velocity_x = direction;
+      connector.points.push_back(pt);
+    };
+    auto rotate = [&](double target) {
+      const double initial = p.theta;
+      const double delta = normalizeAngle(target - initial);
+      if (std::fabs(delta) < 1e-8) return true;
+      const int count = static_cast<int>(std::ceil(std::fabs(delta) / std::min(0.04, step / reach)));
+      for (int i = 1; i <= count; ++i) {
+        p.theta = normalizeAngle(initial + delta * i / count);
+        if (!checkPoseExact(p)) return false;
+      }
+      append(0.0);
+      return true;
+    };
+    if (distance > 1e-8) {
+      if (!rotate(heading)) return false;
+      const int n = static_cast<int>(std::ceil(distance / step));
+      for (int i = 1; i <= n; ++i) {
+        const double t = static_cast<double>(i) / n;
+        p.x = from.x + t * (goal_used.x - from.x);
+        p.y = from.y + t * (goal_used.y - from.y);
+        if (!checkPoseExact(p)) return false;
+        append(reverse ? -1.0 : 1.0);
+      }
+    }
+    return rotate(goal_used.theta);
+  };
   int goal_index = -1;
   int iterations = 0;
   while (!open.empty() && iterations++ < max_iterations) {
@@ -691,13 +731,25 @@ core::Result<core::Path> HybridAStarPlanner::plan(
     const Node current = nodes[item.index];
     if (current.f > item.f + 1e-9) continue;
 
-    const double dx = current.x - goal_used.x;
-    const double dy = current.y - goal_used.y;
-    const double dtheta = std::fabs(normalizeAngle(current.theta - goal_used.theta));
-    if (std::hypot(dx, dy) <= std::max(0.18, 3.0 * resolution_) &&
-        dtheta <= 0.45) {
-      goal_index = item.index;
-      break;
+    const double dx = goal_used.x - current.x, dy = goal_used.y - current.y;
+    const double distance = std::hypot(dx, dy);
+    const double near = std::max(0.18, 3.0 * resolution_);
+    if (distance <= std::max(near, 0.5)) {
+      const double bearing = std::atan2(dy, dx);
+      const bool backwards = std::cos(bearing - current.theta) < 0;
+      for (bool reverse : {backwards, !backwards}) {
+        if (reverse && (!config_.allow_reverse ||
+            (config_.max_reverse_distance > 0 && distance > config_.max_reverse_distance))) continue;
+        if (!reverse && config_.reverse_only) continue;
+        const double heading = normalizeAngle(bearing + (reverse ? M_PI : 0.0));
+        // Prefer an aligned straight finish before the next fixed-length primitive overshoots.
+        if (distance > near && std::fabs(normalizeAngle(heading - current.theta)) > 0.12) continue;
+        if (connect(current, distance, heading, reverse)) {
+          goal_index = item.index;
+          break;
+        }
+      }
+      if (goal_index >= 0) break;
     }
 
     for (const auto & primitive : primitives_) {
@@ -772,10 +824,9 @@ core::Result<core::Path> HybridAStarPlanner::plan(
   }
 
   core::Path path = reconstruct(nodes, goal_index);
-  core::PathPoint last;
-  last.pose = goal_used;
-  path.points.push_back(last);
-  if (path.points.size() < 2) path.points.push_back(last);
+  path.points.insert(path.points.end(), connector.points.begin(), connector.points.end());
+  if (path.points.size() < 2) path.points.push_back(path.points.front());
+  path.points.back().pose = goal_used;
   LOG_INFO(logger_, "Hybrid A* path: %zu points, %d iterations", path.points.size(), iterations);
   {
     const double ms = std::chrono::duration<double, std::milli>(

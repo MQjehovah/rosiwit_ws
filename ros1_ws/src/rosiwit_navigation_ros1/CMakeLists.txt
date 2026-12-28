@@ -22,6 +22,7 @@ find_package(catkin REQUIRED COMPONENTS
 #   msg / dynamic_reconfigure 在本包生成, 因此命名空间是 rosiwit_navigation_ros1。
 set(TEB_VENDOR_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../../vendor/teb_local_planner)
 
+add_message_files(FILES CoveragePermit.msg MotionFeedback.msg)
 add_message_files(
     DIRECTORY ${TEB_VENDOR_DIR}/msg
     FILES

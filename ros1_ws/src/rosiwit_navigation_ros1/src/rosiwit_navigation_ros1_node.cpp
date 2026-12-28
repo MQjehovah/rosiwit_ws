@@ -34,8 +34,8 @@
 #include <visualization_msgs/MarkerArray.h>
 #include <boost/property_tree/json_parser.hpp>
 #include <std_msgs/String.h>
-#include <xzrobot_ros_dependency/CleanInfo.h>
-#include <xzrobot_ros_dependency/RobotInfo.h>
+#include <rosiwit_navigation_ros1/CoveragePermit.h>
+#include <rosiwit_navigation_ros1/MotionFeedback.h>
 #include "rosiwit_navigation/nav_core/cleaning_motion.hpp"
 #include "rosiwit_navigation/nav_core/cleaning_supervision.hpp"
 #include <geometry_msgs/TwistStamped.h>
@@ -75,6 +75,7 @@
 #include "rosiwit_navigation/nav_core/action_task.hpp"
 #include "rosiwit_navigation/nav_core/coverage_grid.hpp"
 #include "rosiwit_navigation/nav_core/motion_metrics.hpp"
+#include "rosiwit_navigation/nav_core/motion_guard.hpp"
 #include "rosiwit_navigation/nav_core/pose_ekf.hpp"
 #include "rosiwit_navigation/nav_core/speed_profile.hpp"
 #include "rosiwit_navigation/nav_core/cbf_safety_filter.hpp"
@@ -390,7 +391,7 @@ private:
     pnh_.param<int>("safety_stop_max_points", safety_stop_max_points_, safety_stop_max_points_);
     pnh_.param<int>("safety_slowdown_max_points", safety_slowdown_max_points_,
                     safety_slowdown_max_points_);
-    pnh_.param<int>("safety_stop_trigger_frames", safety_stop_trigger_frames_, 2);
+    pnh_.param<int>("safety_stop_trigger_frames", safety_stop_trigger_frames_, 1);
     pnh_.param<int>("safety_stop_release_frames", safety_stop_release_frames_, 3);
     pnh_.param<int>("safety_slowdown_trigger_frames", safety_slowdown_trigger_frames_, 1);
     pnh_.param<int>("safety_slowdown_release_frames", safety_slowdown_release_frames_, 2);
@@ -418,7 +419,8 @@ private:
     pnh_.param<double>("clearance_stop_margin", clearance_stop_margin_, 0.15);
     pnh_.param<double>("clearance_side_buffer", clearance_side_buffer_, 0.02);
     // 车身轮廓外扩: 只排除轮廓内的点 (nav2 exclusion_zones.robot_body)
-    pnh_.param<double>("safety_body_margin", safety_body_margin_, 0.05);
+    pnh_.param<double>("safety_body_margin", safety_body_margin_, 0.02);
+    pnh_.param<double>("motion_response_timeout", motion_response_timeout_, 0.8);
     std::vector<double> stop_poly, slow_poly, footprint;
     // 侧向 0.345 = 车体半宽 0.33 + 15mm: 0.8m 门洞 (±0.40) 能过, 车体扫掠内仍有保护
     std::vector<double> default_stop{0.55, -0.345, 0.95, -0.345, 0.95, 0.345, 0.55, 0.345};
@@ -590,19 +592,14 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     pnh_.param("coverage_post_pass_inspection", coverage_config_.post_pass_inspection, false);
     pnh_.param("coverage_resweep_dirt", coverage_config_.resweep_dirt, false);
     pnh_.param("clean_feedback_required", clean_required_, false);
-    pnh_.param("clean_brush_down", brush_down_, -1000);
-    pnh_.param("clean_bar_down", bar_down_, -1000);
     pnh_.param("clean_feedback_timeout", clean_timeout_, 0.5);
     pnh_.param("drive_track", track_, 0.0);
     pnh_.param("drive_wheel_limit", wheel_limit_, 0.0);
     pnh_.param("drive_wheel_dynamics", wheel_dynamics_, false);
     pnh_.param("drive_wheel_accel", wheel_accel_, 0.6);
     pnh_.param("drive_wheel_jerk", wheel_jerk_, 2.0);
-    pnh_.param("drive_left_m_per_tick", left_scale_, 0.0);
-    pnh_.param("drive_right_m_per_tick", right_scale_, 0.0);
-    pnh_.param("drive_gyro_scale", gyro_scale_, 0.0);
     pnh_.param("drive_slip_yaw_limit", slip_limit_, 0.0);
-    pnh_.param("drive_brush_current_limit", load_limit_, 0.0);
+    pnh_.param("drive_load_feedback", load_feedback_, false);
     pnh_.param("drive_adaptive_limits", adaptive_enabled_, false);
     pnh_.param("mppi_smooth_weight", smooth_weight_, 0.0);
     pnh_.param("mppi_increment_sampling", increment_sampling_, false);
@@ -1373,37 +1370,36 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     return true;
   }
 
-  void cleanInfoCallback(const xzrobot_ros_dependency::CleanInfo::ConstPtr & m)
+  void permitCallback(const rosiwit_navigation_ros1::CoveragePermit::ConstPtr & m)
   {
     std::lock_guard<std::recursive_mutex> lock(state_mu_);
-    clean_received_ = ros::Time::now();
-    tools_.valid = !m->clean_error;
-    tools_.brushing = m->motor_position_brush == brush_down_ && m->motor_speed_brush != 0;
-    tools_.spraying = m->motor_speed_spray != 0;
-    tools_.collecting = m->motor_position_scratcher == bar_down_ && m->motor_speed_suction != 0;
+    const auto now = ros::Time::now();
+    if (m->header.frame_id != robot_frame_ || m->header.stamp <= clean_received_ ||
+        m->header.stamp > now || (now-m->header.stamp).toSec() > clean_timeout_) return;
+    clean_received_ = m->header.stamp;
+    tools_.valid = m->valid;
+    tools_.brushing = m->primary_pass;
+    tools_.spraying = m->wet_pass;
+    tools_.collecting = m->recovery_pass;
     if (!tools_.valid || !tools_.brushing) coverage_grid_.breakSweep();
-    if (load_limit_ > 0 && tools_.valid)
-      load_monitor_.observe(clean_received_.toSec(), 0, 0, m->motor_current_brush, 0, load_limit_);
+    if (load_feedback_ && m->valid && m->load_ratio >= 0)
+      load_monitor_.observe(clean_received_.toSec(), 0, 0, m->load_ratio, 0, 1.0);
   }
 
-  void driveCallback(const xzrobot_ros_dependency::RobotInfo::ConstPtr & m)
+  void driveCallback(const rosiwit_navigation_ros1::MotionFeedback::ConstPtr & m)
   {
     std::lock_guard<std::recursive_mutex> lock(state_mu_);
-    const double now = ros::Time::now().toSec(), dt = now-last_ticks_time_;
-    if (last_ticks_time_ > 0 && dt > 0.001 && dt < 0.25 && !m->drv_error) {
-      const double left = core::CleaningMotion::ticks(m->drv_wheel_encoder_left, left_ticks_)*left_scale_;
-      const double right = core::CleaningMotion::ticks(m->drv_wheel_encoder_right, right_ticks_)*right_scale_;
-      if (slip_limit_ > 0 && track_ > 0 && gyro_scale_)
-        slip_monitor_.observe(now, (right-left)/(track_*dt), m->gyro_z*gyro_scale_, 0, slip_limit_, 0);
-      if (linear_slip_limit_ > 0 && ground_stamp_ > ground_used_ &&
-          ground_stamp_ <= now && now-ground_stamp_ < .15) {
-        linear_monitor_.observe(ground_stamp_,(right+left)/(2*dt),ground_speed_,0,linear_slip_limit_,0);
-        ground_used_ = ground_stamp_;
-      }
+    const double now = ros::Time::now().toSec(), stamp = m->header.stamp.toSec();
+    if (m->header.frame_id != robot_frame_ || stamp <= drive_stamp_ ||
+        stamp > now || now-stamp > .15) return;
+    drive_stamp_ = stamp;
+    if (slip_limit_ > 0)
+      slip_monitor_.observe(stamp, m->wheel_yaw_rate, m->inertial_yaw_rate, 0, slip_limit_, 0);
+    if (linear_slip_limit_ > 0 && ground_stamp_ > ground_used_ &&
+        ground_stamp_ <= stamp && stamp-ground_stamp_ < .15) {
+      linear_monitor_.observe(ground_stamp_,m->wheel_speed,ground_speed_,0,linear_slip_limit_,0);
+      ground_used_ = ground_stamp_;
     }
-    left_ticks_ = m->drv_wheel_encoder_left;
-    right_ticks_ = m->drv_wheel_encoder_right;
-    last_ticks_time_ = m->drv_error ? 0 : now;
   }
 
   void groundCallback(const geometry_msgs::TwistStamped::ConstPtr & m) {
@@ -1592,19 +1588,20 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     // 运行时切换运动 profile / 控制器: std_msgs/String "clean|free[,controller]"
     profile_sub_ = nh_.subscribe("/set_motion_profile", 1,
                                  &RosiwitNavigationRos1Node::profileCallback, this);
-    if (clean_required_ || load_limit_ > 0)
-      clean_sub_ = nh_.subscribe("clean_info", 1, &RosiwitNavigationRos1Node::cleanInfoCallback, this);
+    // Optional business decisions and calibrated motion estimates only.
+    if (clean_required_ || load_feedback_)
+      permit_sub_ = nh_.subscribe("nav/coverage_permit", 1, &RosiwitNavigationRos1Node::permitCallback, this);
     if (swing_feedback_)
-      swing_sub_ = nh_.subscribe("squeegee_angle",1,&RosiwitNavigationRos1Node::swingCallback,this);
+      swing_sub_ = nh_.subscribe("nav/coverage_offset",1,&RosiwitNavigationRos1Node::swingCallback,this);
     if (linear_slip_limit_ > 0)
       ground_sub_ = nh_.subscribe("ground_velocity",1,&RosiwitNavigationRos1Node::groundCallback,this);
     if (confirm_candidates_ && coverage_config_.quality_feedback)
-      candidate_sub_ = nh_.subscribe("cleaning_candidate",32,&RosiwitNavigationRos1Node::candidateCallback,this);
-    if (left_scale_ && right_scale_ && (linear_slip_limit_ > 0 ||
-        (slip_limit_ > 0 && track_ > 0 && gyro_scale_)))
-      drive_sub_ = nh_.subscribe("robot_info", 1, &RosiwitNavigationRos1Node::driveCallback, this);
+      candidate_sub_ = nh_.subscribe("nav/revisit_candidate",32,&RosiwitNavigationRos1Node::candidateCallback,this);
+    if (linear_slip_limit_ > 0 || slip_limit_ > 0)
+      drive_sub_ = nh_.subscribe("nav/motion_feedback", 1, &RosiwitNavigationRos1Node::driveCallback, this);
     if (coverage_config_.quality_feedback)
-      quality_sub_ = nh_.subscribe("cleaning_defect", coverage_config_.post_pass_inspection ? 256 : 16, &RosiwitNavigationRos1Node::qualityCallback, this);
+      quality_sub_ = nh_.subscribe("nav/cell_status", coverage_config_.post_pass_inspection ? 256 : 16,
+        &RosiwitNavigationRos1Node::qualityCallback, this);
     if (edge_cleaning_enabled_) {
       edge_cmd_sub_ = nh_.subscribe("/edge_cleaning_cmd", 1,
                                     &RosiwitNavigationRos1Node::edgeCleaningCallback, this);
@@ -2047,7 +2044,9 @@ private:
       p.z = 0.0;
       new_scan_points.push_back(p);
     }
-    // 孤立点滤波: 真实障碍在相邻扫描束上会有邻居; 单点噪声/反光点没有.
+    // Thin obstacles may return just one beam. Keep the self-filtered scan
+    // for braking, independently of costmap/tracker noise suppression.
+    std::vector<geometry_msgs::Point> safety_points;
     if (laser_filter_enabled_ && new_scan_points.size() >= 3) {
       std::vector<geometry_msgs::Point> filtered;
       filtered.reserve(new_scan_points.size());
@@ -2066,7 +2065,10 @@ private:
         }
         if (neighbors >= min_neighbors) { filtered.push_back(new_scan_points[i]); }
       }
-      new_scan_points.swap(filtered);
+      if (new_scan_points.size() != filtered.size()) {
+        safety_points.swap(new_scan_points);
+        new_scan_points.swap(filtered);
+      }
     }
     {
       std::unique_lock<std::mutex> data_lk(data_mu_);
@@ -2074,8 +2076,9 @@ private:
           msg->header.stamp <= last_scan_source_stamp_) {
         return;
       }
-      if (!finite_ranges || (self_filtered && new_scan_points.empty())) return;
+      if (!finite_ranges || (self_filtered && new_scan_points.empty() && safety_points.empty())) return;
       {
+        safety_scan_override_.swap(safety_points);
         new_scan_points.swap(laser_points_);
         last_scan_stamp_ = msg->header.stamp;
         scan_receive_ms_ = steadyMs();
@@ -2383,6 +2386,7 @@ private:
     {
       std::lock_guard<std::mutex> lk(data_mu_);
       tick_scan_ = laser_points_;
+      tick_safety_override_ = safety_scan_override_;
       tick_scan_stamp_ = last_scan_stamp_;
       tick_scan_seq_ = scan_observation_seq_;
       tick_scan_ms_ = scan_receive_ms_;
@@ -2395,7 +2399,7 @@ private:
     tick_scan_ready_ = true;
   }
 
-  void publishCommand(const geometry_msgs::Twist & cmd_in)
+  void publishCommand(const geometry_msgs::Twist & cmd_in, bool limit_clearance = false)
   {
     const uint64_t gen = control_tick_gen_;
     const ros::Time now = ros::Time::now();
@@ -2407,7 +2411,7 @@ private:
     if (!teleopActive() && adaptive_enabled_) {
       if (slip_limit_>0) adaptive_.include(slip_monitor_,now.toSec());
       if (linear_slip_limit_>0) adaptive_.include(linear_monitor_,now.toSec());
-      if (load_limit_>0) adaptive_.include(load_monitor_,now.toSec());
+      if (load_feedback_) adaptive_.include(load_monitor_,now.toSec());
       cmd.linear.x *= adaptive_.speed;
       cmd.angular.z *= adaptive_.turn;
     } else if (!teleopActive() &&
@@ -2477,7 +2481,17 @@ private:
     geometry_msgs::Twist shaped_ros = applySpeedLimit(toRosTwist(safe_cmd));
     core::limitWheels(track_, wheel_limit_, shaped_ros.linear.x, shaped_ros.angular.z);
     snapshotScan();
+    // Limit the velocity actually sent, including residual motion from shaping.
+    const double before_clearance = shaped_ros.linear.x;
+    if (limit_clearance && !teleopActive()) shaped_ros = applyClearanceSpeedLimit(shaped_ros);
     auto out = applySafety(shaped_ros, teleopActive());
+    if (std::abs(before_clearance) >= 1e-3 && shaped_ros.linear.x == 0.0 &&
+        std::abs(out.angular.z) < 1e-4 && !last_safety_hard_stop_) {
+      out = geometry_msgs::Twist();
+      last_safety_state_ = "CLEARANCE_STOP";
+      last_safety_scale_ = 0.0;
+      last_safety_hard_stop_ = true;
+    }
     if (sample_used_ && (out.linear.x || out.angular.z)) {
       std::lock_guard<std::mutex> lk(controller_mu_);
       auto * mppi = dynamic_cast<controllers::MppiController *>(activeController());
@@ -2616,11 +2630,8 @@ private:
       y0 = std::min(y0, p.second);
       y1 = std::max(y1, p.second);
     }
-    // 至少再放大 stop_margin/side_margin 并留 3cm 余量: 动态停障框前沿是
-    // max_x + stop_margin, 车身排除框必须**严格包含**它, 否则边界点会在
-    // "排除框内/外"之间反复跳, 表现为偶发 STOP。
-    const double m = std::max(0.0, safety_body_margin_) +
-                     std::max(std::max(safety_stop_margin_, safety_side_margin_), 0.03);
+    // Self echoes only. Adding the braking envelope here masks real obstacles.
+    const double m = std::max(0.0, safety_body_margin_);
     body_polygon_ = {{x0 - m, y0 - m}, {x1 + m, y0 - m}, {x1 + m, y1 + m}, {x0 - m, y1 + m}};
     ROS_INFO("[safety] body exclusion box x[%.2f, %.2f] y[%.2f, %.2f] (margin %.2f)",
              x0 - m, x1 + m, y0 - m, y1 + m, m);
@@ -2632,7 +2643,9 @@ private:
     cfg.enabled = safety_enabled_;
     cfg.stop_enabled = safety_enabled_;
     cfg.slowdown_enabled = safety_slowdown_enabled_;
-    cfg.body_polygon = body_polygon_;
+    // Filtering twice could drop a valid obstacle that moved inside the
+    // body mask between acquisition and the decision-time transform.
+    if (!scan_self_filter_enabled_) cfg.body_polygon = body_polygon_;
     cfg.stop_polygon = toPolygon(safety_stop_poly_);
     cfg.stop_polygon_backward = toPolygon(safety_back_poly_);
     cfg.stop_polygon_rotation = toPolygon(safety_rot_poly_);
@@ -3245,6 +3258,7 @@ private:
     // 换路径必须同时刷新 ROS 与 core 两份 (见 2026-11-03 20:34:45 的旧路径坑).
     current_path_ = ros_path;
     current_core_path_ = core_path;
+    rotation_tracker_.reset();
     ++path_seq_;   // 作废在途的避障重规划结果
     motion_metrics_.setPath(current_core_path_);
 
@@ -3823,8 +3837,7 @@ private:
         (coverage_config_.post_pass_inspection &&
           (!clean_required_ || !verify_clean_ || !coverage_config_.quality_feedback)) ||
         (coverage_config_.resweep_dirt && !(retry_seconds_ > 0)) ||
-        (coverage_config_.recovery_width > 0 && (!clean_required_ || bar_down_ == -1000)) ||
-        (clean_required_ && brush_down_ == -1000)) {
+        (coverage_config_.recovery_width > 0 && !clean_required_)) {
       failTask(movebase::RESULT_POSE_ERROR, "FAILED_COVERAGE_CONFIG");
       return;
     }
@@ -6027,7 +6040,8 @@ private:
         goal_snapped_ = true;
       }
     }
-    current_core_path_ = planned;   // 旋转段执行器读取 velocity_x==0 标记
+    current_core_path_ = planned;
+    rotation_tracker_.reset();
     motion_metrics_.setPath(current_core_path_);
 
     // 直接把核心路径交给控制器, 不能用 toCorePath(ROS Path) 转一圈: ROS
@@ -6060,7 +6074,11 @@ private:
       const auto & b = planned.points.back().pose;
       path_span = std::hypot(b.x - a.x, b.y - a.y);
     }
-    if (allow_initial_rotate && initial_rotate_enabled_ && planned.points.size() > 2 &&
+    // A planned pivot already defines the start direction. Never infer it
+    // from atan2(0,0) or rotate twice via the separate initial-turn policy.
+    const bool planned_pivot = planned.points.size() > 1 &&
+      planned.points[0].pose.distanceTo(planned.points[1].pose) < 1e-6;
+    if (!planned_pivot && allow_initial_rotate && initial_rotate_enabled_ && planned.points.size() > 2 &&
         !first_reverse && path_span > 0.6 && !goal_pose_.header.frame_id.empty()) {
       const double current_yaw = yawFromQuat(current_pose_.pose.orientation);
       const double dx = planned.points[1].pose.x - planned.points[0].pose.x;
@@ -7139,44 +7157,15 @@ private:
                                         slam_degrade_matching_, slam_degrade_scale_, mode);
   }
 
-  // 旋转段执行器: Hybrid A* 前进-only 模式用"原地旋转基元"掉头/对正, 路径点
-  // 标记 velocity_x==0 且位置不变. MPPI 无法跟踪原地旋转, 这里显式执行.
-  // 旋转段执行器: Hybrid A* 前进-only 模式用"原地旋转基元"掉头/对正, 路径点
-  // 标记 velocity_x==0 且位置不变. MPPI 无法跟踪原地旋转, 这里显式执行.
-  bool executeRotationSegment(const core::Pose2D & pose, geometry_msgs::Twist & out)
+  bool motionBlocked()
   {
-    if (current_core_path_.points.size() < 2) return false;
-    size_t nearest = 0;
-    double best = std::numeric_limits<double>::max();
-    for (size_t i = 0; i < current_core_path_.points.size(); ++i) {
-      const auto & q = current_core_path_.points[i].pose;
-      const double d = std::hypot(q.x - pose.x, q.y - pose.y);
-      if (d < best) { best = d; nearest = i; }
-    }
-    if (best > 0.25) return false;
-    if (std::fabs(current_core_path_.points[nearest].velocity_x) > 0.1) return false;
-    const auto & base = current_core_path_.points[nearest].pose;
-    size_t end = nearest;
-    while (end + 1 < current_core_path_.points.size()) {
-      const auto & q = current_core_path_.points[end + 1].pose;
-      if (std::hypot(q.x - base.x, q.y - base.y) > 0.03) break;
-      ++end;
-    }
-    // A* 路径点位置连续变化, end==nearest, 不会误判成旋转段
-    if (end == nearest) return false;
-    const double target = current_core_path_.points[end].pose.theta;
-    const double err = normalizeAngle(target - pose.theta);
-    if (std::fabs(err) < std::max(0.05, movebase_rotate_tolerance_)) {
-      rot_dir_ = 0;
+    std::lock_guard<std::mutex> lk(output_mu_);
+    if (teleopActive()) {
+      response_guard_.reset();
       return false;
     }
-    // 方向只在旋转开始时锁存一次, 中途绝不反转; 到位才释放.
-    if (rot_dir_ == 0) rot_dir_ = err > 0.0 ? 1 : -1;
-    out.linear.x = 0.0;
-    // 最小角速度 0.15: 接近目标时 2*err 太小会被底盘死区吃掉, 表现为"转一下停"
-    out.angular.z = rot_dir_ * std::min(max_velocity_theta_,
-                                        std::max(0.15, 2.0 * std::fabs(err)));
-    return true;
+    return response_guard_.blocked(steadyMs(), motion_response_timeout_,
+      toCoreVelocity(last_published_cmd_), toCoreVelocity(current_velocity_));
   }
 
   // 局部路径: 只发布机器人前方 ~4m 的切片 (之前把整条全局路径发到
@@ -7595,6 +7584,14 @@ private:
       }
       return;
     }
+    // An unresponsive chassis must not transition into spin/backoff recovery.
+    if (motionBlocked()) {
+      ROS_ERROR("[nav] no odometry response for %.2fs, aborting motion", motion_response_timeout_);
+      publishHardStop();
+      if (task_active_) failTask(movebase::RESULT_NO_PROGRESS, "FAILED_MOTION_BLOCKED");
+      else { setGoalStatus("FAILED_MOTION_BLOCKED"); stopNavigation(); }
+      return;
+    }
     if (!updateCurrentPose()) {
       // 定位/TF 失效时必须主动发零, 不能保留上一条 cmd_vel.
       if (task_active_) {
@@ -7689,9 +7686,8 @@ private:
             setGoalStatus("WAITING_LOC");
             return;
           }
-          ROS_WARN("[rosiwit_navigation_ros1] safety stop %.1fs, start recovery",
+          ROS_WARN("[rosiwit_navigation_ros1] safety stop %.1fs, terminating task",
                    safety_stop_timeout_);
-          if (startRecovery()) { return; }
           if (task_active_) {
             failTask(movebase::RESULT_NO_PROGRESS, "FAILED_SAFETY_STOP");
           } else {
@@ -7828,43 +7824,19 @@ private:
       }
     }
 
-    // 末端完全交给 MPPI: 不再用 <0.6m 的独立 P 控制器切换
-    // (会造成前进/停/转反复, 且与 MPPI 的速度/加速度约束不一致)。
-    auto cmd = computeVelocityCommand();
-    if (sample_waiting_) { publishHardStop(false); return; }
-    if (controller_strategy_ && controller_strategy_->hardStopRequested()) {
-      publishHardStop();
-      return;
-    }
-    // 旋转段: 先原地转到位, 再交回 MPPI 跟踪前进段 (控制器自带原地旋转能力时
-    // 由控制器自己执行)
-    if (!(controller_strategy_ && controller_strategy_->supportsInPlaceRotation())) {
-      geometry_msgs::Twist rot_cmd;
-      // 旋转刚完成时给 1.5s 冷却: 否则机器人还站在旋转点上, 下一拍又满足
-      // "err > tolerance" 条件 -> 反复 rotate/re-seed (实车 2026-11-04
-      // 13:18:20 一秒内出现 4 次 "rotation done -> controller re-seeded").
-      const bool rotation_cooling =
-        !rotation_cooldown_until_.isZero() && ros::Time::now() < rotation_cooldown_until_;
-      if (!rotation_cooling && executeRotationSegment(toCorePose(current_pose_), rot_cmd)) {
-        rotation_active_ = true;
-        publishCommand(rot_cmd);
-        recordActionTraveled();
-        if (task_active_) { publishActionOutputs(); }
+    geometry_msgs::Twist cmd;
+    const bool pivot = !(controller_strategy_ && controller_strategy_->supportsInPlaceRotation()) &&
+      rotation_tracker_.step(current_core_path_, toCorePose(current_pose_),
+        movebase_rotate_tolerance_, max_velocity_theta_, max_accel_theta_, cmd.angular.z);
+    if (!pivot) {
+      cmd = computeVelocityCommand();
+      if (sample_waiting_) { publishHardStop(false); return; }
+      if (controller_strategy_ && controller_strategy_->hardStopRequested()) {
+        publishHardStop();
         return;
       }
-      // 旋转刚结束: MPPI 的进度索引还停在旋转点(旋转时位置不变, 索引不前进),
-      // 重新播种整条路径让参考点推进到旋转段之后, 否则会停在半转姿态.
-      if (rotation_active_) {
-        rotation_active_ = false;
-        rotation_cooldown_until_ = ros::Time::now() + ros::Duration(1.5);
-        if (!current_core_path_.points.empty()) {
-          controller_strategy_->setPath(current_core_path_);
-        }
-        ROS_INFO("[rosiwit_navigation_ros1] rotation done -> controller re-seeded (%zu pts)",
-                 current_core_path_.points.size());
-      }
     }
-    publishCommand(cmd);
+    publishCommand(cmd, true);
     recordActionTraveled();
     if (task_active_) { publishActionOutputs(); }
   }
@@ -7955,8 +7927,7 @@ private:
     if (!clearance_speed_limit_ || std::fabs(cmd.linear.x) < 1e-3) return cmd;
     if (current_pose_.header.frame_id.empty()) return cmd;
 
-    snapshotScan();
-    const auto & pts = tick_scan_;
+    const auto & pts = tick_safety_override_.empty() ? tick_scan_ : tick_safety_override_;
     if (pts.empty()) return cmd;
     const double yaw = yawFromQuat(current_pose_.pose.orientation);
     const double cy = std::cos(yaw);
@@ -8057,7 +8028,7 @@ private:
       }
       const auto cmd = trackCommand(*controller_strategy_,core_pose,core_vel);
       if (controller_strategy_->hardStopRequested()) return geometry_msgs::Twist();
-      return applyClearanceSpeedLimit(toRosTwist(cmd));
+      return toRosTwist(cmd);
     }
 
     geometry_msgs::Twist cmd_vel;
@@ -8072,7 +8043,7 @@ private:
     cmd_vel.angular.z = 2.0 * angle_diff;
     cmd_vel.linear.x = std::max(min_velocity_x_, std::min(max_velocity_x_, cmd_vel.linear.x));
     cmd_vel.angular.z = std::max(-max_velocity_theta_, std::min(max_velocity_theta_, cmd_vel.angular.z));
-    return applyClearanceSpeedLimit(cmd_vel);
+    return cmd_vel;
   }
 
   geometry_msgs::Twist applySpeedLimit(const geometry_msgs::Twist & cmd)
@@ -8127,7 +8098,7 @@ private:
       return cmd;
     }
     const ros::Time now = ros::Time::now();
-    const auto & scan_snapshot = tick_scan_;
+    const auto & scan_snapshot = tick_safety_override_.empty() ? tick_scan_ : tick_safety_override_;
     const uint64_t scan_obs_seq = tick_scan_seq_;
     if (safety_fail_safe_on_timeout_ && (tick_scan_stamp_.isZero() ||
         tick_scan_stamp_ > now || (now-tick_scan_stamp_).toSec() > safety_source_timeout_))
@@ -8246,6 +8217,7 @@ private:
   {
     std::lock_guard<std::mutex> olk(output_mu_);
     if (invalidate) ++motion_generation_;
+    response_guard_.reset();
     velocity_shaper_.reset();
     wheels_.reset();
     geometry_msgs::Twist z;
@@ -8439,11 +8411,13 @@ private:
   std::vector<double> safety_rot_poly_;
   std::vector<double> safety_footprint_poly_;
   std::vector<std::pair<double, double>> body_polygon_;   // 车身排除区 (只排除轮廓内)
-  double safety_body_margin_ = 0.05;
+  double safety_body_margin_ = 0.02;
+  double motion_response_timeout_ = 0.8;
+  core::MotionResponseGuard response_guard_;  // protected by output_mu_
   double safety_rotation_radius_margin_ = 0.10;
-  int safety_stop_max_points_ = 4;   // nav2 collision_monitor 默认
+  int safety_stop_max_points_ = 0;
   int safety_slowdown_max_points_ = 6;
-  int safety_stop_trigger_frames_ = 2;
+  int safety_stop_trigger_frames_ = 1;
   int safety_stop_release_frames_ = 3;
   int safety_slowdown_trigger_frames_ = 1;
   int safety_slowdown_release_frames_ = 2;
@@ -8495,7 +8469,7 @@ private:
   geometry_msgs::Twist teleop_cmd_;
   ros::Time teleop_stamp_;
   ros::Subscriber teleop_sub_;
-  ros::Subscriber clean_sub_, drive_sub_, quality_sub_;
+  ros::Subscriber permit_sub_, drive_sub_, quality_sub_;
   ros::Subscriber swing_sub_, ground_sub_, candidate_sub_;
   ros::Time swing_stamp_, last_defect_, first_retry_;
   double ground_speed_ = 0, ground_stamp_ = 0, ground_used_ = 0;
@@ -8527,13 +8501,11 @@ private:
   core::CleaningMotion slip_monitor_, load_monitor_;
   ros::Time clean_received_, quality_epoch_, last_sweep_time_;
   core::Pose2D last_sweep_pose_;
-  int brush_down_ = -1000, bar_down_ = -1000;
   bool clean_required_ = false, retry_pending_ = false;
   bool increment_sampling_ = false;
   double clean_timeout_ = 0.5, track_ = 0, wheel_limit_ = 0, smooth_weight_ = 0;
-  double left_scale_ = 0, right_scale_ = 0, gyro_scale_ = 0, slip_limit_ = 0, load_limit_ = 0;
-  double last_ticks_time_ = 0;
-  uint32_t left_ticks_ = 0, right_ticks_ = 0;
+  double slip_limit_ = 0, drive_stamp_ = 0;
+  bool load_feedback_ = false;
   size_t coverage_cursor_ = 0;
   ros::Subscriber edge_cmd_sub_;
   ros::Timer edge_timer_;
@@ -8565,6 +8537,7 @@ private:
   uint64_t tick_layout_ = 0, tick_scan_seq_ = 0;
   ros::Time tick_scan_stamp_;
   std::vector<geometry_msgs::Point> tick_scan_;
+  std::vector<geometry_msgs::Point> tick_safety_override_;
   std::atomic<int64_t> last_cmd_steady_ms_{0};
 
   bool scan_self_filter_enabled_ = true;
@@ -8753,9 +8726,7 @@ private:
   std::string clean_planner_ = "hybrid_astar";
   // 当前主路径 (核心坐标系): 供旋转段执行器读取 velocity_x 标记
   core::Path current_core_path_;
-  bool rotation_active_ = false;
-  ros::Time rotation_cooldown_until_;
-  int rot_dir_ = 0;   // 旋转方向锁存 (避免 ±π 附近左右摆)
+  core::PathRotationTracker rotation_tracker_;
   ros::Time last_slam_info_stamp_;
   int last_slam_status_ = -1;
   int last_slam_pipeline_mode_ = -1;   // SlamInfo.slam_state: 0=MAPPING 1=LOCALIZATION 2=ERROR
@@ -8832,6 +8803,7 @@ private:
   bool goal_snapped_ = false;
   nav_msgs::Path current_path_;
   std::vector<geometry_msgs::Point> laser_points_;
+  std::vector<geometry_msgs::Point> safety_scan_override_;  // empty when identical to laser_points_
 
   bool is_navigating_;
   bool is_paused_;

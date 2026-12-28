@@ -11,6 +11,21 @@
 - 看门狗与控制回调只在复制整形状态、提交速度时短暂共享输出锁。CBF、车体预测和安全计算在锁外。超时后两个速度话题归零，过期计算按代次丢弃，恢复要求新观测。保留已有安全参数，不能通过切换规划算法绕过停车。
 - 覆盖用配置轮廓的轴对齐外包矩形做保守扫掠检查。按平移量和角度乘外接半径细分，在格心加上投影半格与采样间补偿。检查静态、未知、禁区、动态和越图，含原地旋转。覆盖区域边界限制参考点，硬禁区单独栅格化。过窄通道可能因此拒绝整条候选，应检查实际车体尺寸与禁区，禁止缩小车体换通过。
 
+## 业务层接口迁移
+
+防撞、急停、跌落和设备故障由业务层处理。触发后应在所有速度源共用的出口禁止运动并取消导航任务，解除和重新派单也由业务层决定。单独调用 `/nav_stop` 无法拦住调试桥或其他发布端。导航不解析底盘状态位、刷盘枚举、原始电流或编码器计数。
+
+以下为相对话题名。原接入 `clean_info`、`robot_info` 等的部署需要同步迁移，不能靠改话题名转换消息类型。默认不开启这些可选输入。
+
+| 话题 | 合约 |
+| --- | --- |
+| `nav/coverage_permit` | [CoveragePermit](../../ros1_ws/src/rosiwit_navigation_ros1/msg/CoveragePermit.msg) 使用车体系和采样时间。业务层确认本帧是否有效，以及主覆盖、湿作业、收水面积是否可计入。启用 `clean_feedback_required` 后必须收到本任务开始后的有效新样本，超时停车。负载通道独立开启。 |
+| `nav/motion_feedback` | [MotionFeedback](../../ros1_ws/src/rosiwit_navigation_ros1/msg/MotionFeedback.msg) 使用车体系，业务层完成标定、时间对齐和故障剔除。仅启用滑移检测时需要。 |
+| `nav/coverage_offset` | 业务层确认的覆盖几何偏角，见下表。 |
+| `nav/revisit_candidate`、`nav/cell_status` | 业务层确认可进入规划的候选点、格子状态，见质量闭环。感知节点的原始输出留给业务层审核。 |
+
+旧参数 `clean_brush_down`、`clean_bar_down`、`drive_left_m_per_tick`、`drive_right_m_per_tick`、`drive_gyro_scale`、`drive_brush_current_limit` 移到业务层处理。启用负载限制时改用 `drive_load_feedback`。业务层缺少标定或数据无效时不得伪造授权和零负载。
+
 ## 独立开关
 
 参数从 [default.yaml](../../ros1_ws/src/rosiwit_navigation_ros1/config/default.yaml) 在启动时读取。每项按默认值关闭，单独试验时只改该项及必要的标定或输入。回退时恢复对应参数并重启节点。运行中修改参数服务器不会热切换算法。
@@ -25,13 +40,13 @@
 | 换行 | `coverage_turn_radius>0` 和 `coverage_smooth_turns=true` | 曲率按升余弦变化，两端趋零。可用 `coverage_max_turn_curvature` 约束峰值。空间或曲率不足时保留停车转向，扫掠不通过拒绝路线 |
 | 行序、偏心 | `coverage_optimize_order`、`coverage_skip_rows`、`coverage_compensate_tool` 分别开关 | 行序在各分区比较相邻、隔行及有限步距遍历的连接总代价。按行驶方向反算刷具偏置，移位不可通行时保留原行。关闭路径补偿不影响按工具实际位置记账 |
 | 贴边 | 独立任务用 `edge_cleaning_enabled` 与 `/edge_cleaning_cmd`。边界环用 `coverage_headland_width>0`、`coverage_edge_side=1/-1` 选择左/右，0 关闭 | `edge_predictive` 选预测跟踪。独立任务可开 `edge_supervision`，嵌入覆盖时强制监督。三帧不同时间戳确认，墙方向突变重新捕获，空窗停车。超时后独立任务退出，覆盖回到已验证的环线路径。未实现门洞语义识别 |
-| 纵向打滑 | `drive_slip_linear_limit>0` 与左右轮有符号米/脉冲 | `ground_velocity` 为机器人坐标系下的 `TwistStamped`，linear.x 单位 m/s，必须来自独立地速测量。只消费 150 ms 内且未使用的样本。偏航差和刷盘电流分别由原有阈值控制，异常降速不叠乘 |
-| 摆动水扒 | 启用清洁反馈、标定刷盘和水扒下放枚举，设置 `coverage_recovery_width`、中心偏移、`coverage_recovery_arm`，开启 `coverage_swing_feedback` | `squeegee_angle` 为机器人坐标系的 `PointStamped`，z 表示相对车体逆时针弧度，限 ±π/2。收水按铰点和摆角插值。超时断开面积插值并停车。关闭时按刚性水扒估算 |
+| 纵向打滑 | `drive_slip_linear_limit>0` 与 `nav/motion_feedback` | `ground_velocity` 为机器人坐标系下的 `TwistStamped`，linear.x 单位 m/s，必须来自独立地速测量。只消费 150 ms 内且未使用的样本。偏航差和归一化负载分别由独立开关控制，异常降速不叠乘 |
+| 摆动水扒 | 启用业务层覆盖授权，设置 `coverage_recovery_width`、中心偏移、`coverage_recovery_arm`，开启 `coverage_swing_feedback` | `nav/coverage_offset` 为机器人坐标系的 `PointStamped`，z 表示相对车体逆时针弧度，限 ±π/2。收水按铰点和摆角插值。超时断开面积插值并停车。关闭时按刚性水扒估算 |
 
 ## 质量闭环
 
-1. `coverage_quality_feedback` 允许消费已确认的 `cleaning_defect`。消息为全局坐标系 `PointStamped`，x、y 是地图米制坐标，z 的 1、2 分别表示污渍和残水。过期、任务前、定位异常等数据不受理。未开启刷盘真实反馈时，面积仅代表几何扫过。
-2. `coverage_confirm_candidates` 单独控制 `cleaning_candidate` 接入。同位置一格内、1 s 内、至少三帧、跨度不小于 80 ms，最多维护 256 个候选。跨帧确认只能减少孤立误检。后视灰度检测仍需按地材、光照和拼缝标注评估。
+1. `coverage_quality_feedback` 允许消费业务层确认的 `nav/cell_status`。消息为全局坐标系 `PointStamped`，x、y 是地图米制坐标，z 的 1、2 分别表示污渍和残水。过期、任务前、定位异常等数据不受理。未开启刷盘真实反馈时，面积仅代表几何扫过。
+2. `coverage_confirm_candidates` 单独控制业务层 `nav/revisit_candidate` 接入。同位置一格内、1 s 内、至少三帧、跨度不小于 80 ms，最多维护 256 个候选。跨帧确认只能减少孤立误检。后视灰度检测仍需按地材、光照和拼缝标注评估。
 3. `coverage_resweep_dirt` 允许在已扫可达区域登记污渍复扫。每格最多一次，任务最多 `coverage_retry_cells` 格，只剩复扫格时才启动 `coverage_retry_seconds` 附加时间预算。残水和待回收格不触发复扫，后到的残水可撤销未执行的污渍复扫。导航不控制喷淋硬件。
 4. `coverage_verify_clean` 启用显式复检。z=0 表示上游确实复检干净，要求重新扫过且无待收水。没有检测结果不会清除告警。报告中 `verified_cells`、`unresolved_cells`、`retry_cells` 与几何覆盖面积分别统计。结束时仍有待回收或要求复检而未通过，返回部分完成。默认后视灰度检测只报候选。明确干净需要独立观测源，可通过下文的语义标签接口接入。
 
@@ -144,8 +159,8 @@ TSAN_OPTIONS=history_size=5:halt_on_error=0:second_deadlock_stack=1 \
 | NAV-03 | `coverage_joint_progress`，需 `coverage_controller_name=nmpc`。配置 `coverage_tool_weight`、工具偏置、`coverage_wheel_jerk_weight` 和有效轮距 | 优先级从高到低为联合、连续分步、离散、常规。正的 `coverage_nmpc_budget_ms` 限制求解时间，超时、非有限解或首段碰撞要求停车。默认 0 不限制求解时间 |
 | NAV-04 | `coverage_joint_order`，`coverage_order_budget_ms` 默认 20 ms。与异步规划、平滑换行、偏置补偿分别控制 | 超时、无完整解、规模超限或整条路线扫掠失败时回到原行序策略，包括已开启的隔行或分区内优化。回退路线仍需通过扫掠 |
 | NAV-05 | `edge_boundary_transitions`，需车体轮廓。独立任务开启 `edge_cleaning_enabled`，覆盖环配置 `coverage_edge_side` 与正的地头宽度 | 自动要求连续三帧确认，方向突变重捕获。观测不足停车，超时独立任务退出，覆盖环回到已验证路径。关闭后恢复原贴边控制和监督配置 |
-| NAV-06 | `drive_adaptive_limits`，至少配置一个正的 `drive_slip_yaw_limit`、`drive_slip_linear_limit` 或 `drive_brush_current_limit` 及其输入 | 取各通道限制最严者。未配置通道不参与，已配置但缺样本会限速。关闭后沿用固定降速。遥控沿用原有处理 |
-| NAV-07 | `coverage_post_pass_inspection` 需 `clean_feedback_required`、已标定的 `clean_brush_down`、`coverage_quality_feedback` 与 `coverage_verify_clean`。复扫另开 `coverage_resweep_dirt` | 配置不全拒绝任务。关闭后恢复仅对已报缺陷的显式复检。后视节点的 `semantic_bev` 独立控制标签输入，默认仍用灰度候选 |
+| NAV-06 | `drive_adaptive_limits`，至少配置一个正的 `drive_slip_yaw_limit`、`drive_slip_linear_limit` 或开启 `drive_load_feedback` 并提供对应输入 | 取各通道限制最严者。未配置通道不参与，已配置但缺样本会限速。关闭后沿用固定降速。遥控沿用原有处理 |
+| NAV-07 | `coverage_post_pass_inspection` 需 `clean_feedback_required`、业务层覆盖授权、`coverage_quality_feedback` 与 `coverage_verify_clean`。复扫另开 `coverage_resweep_dirt` | 配置不全拒绝任务。关闭后恢复仅对已报缺陷的显式复检。后视节点的 `semantic_bev` 独立控制标签输入，默认仍用灰度候选 |
 
 ### NAV-03 控制对照
 
@@ -185,14 +200,14 @@ TSAN_OPTIONS=history_size=5:halt_on_error=0:second_deadlock_stack=1 \
 
 ### NAV-06 滑移和负载
 
-偏航差依赖有效轮距、左右轮有符号米/脉冲及陀螺仪比例。纵向差依赖轮速与独立地速。电流来自有效的 CleanInfo。按各自阈值归一化，0.75 倍至 2.25 倍之间线性映射严重度，升降时间常数为 0.12 和 1.5 s。置信度按样本数和时效估计，超过 0.5 s 无新样本降为零。没有新证据时保留已有严重度，并施加缺测限制。
+业务层负责原始编码器、陀螺仪与电流的标定和转换。导航在 `nav/motion_feedback`（`MotionFeedback`）接收车体系 m/s 轮速、rad/s 轮速差换算的角速度与独立惯性角速度，使用 150 ms 内的新样本。纵向差依赖轮速与独立地速。`nav/coverage_permit`（`CoveragePermit`）提供归一化负载 `load_ratio`，1 为额定负载，负值表示不可用。按各自阈值归一化，0.75 倍至 2.25 倍之间线性映射严重度，升降时间常数为 0.12 和 1.5 s。置信度按样本数和时效估计，超过 0.5 s 无新样本降为零。没有新证据时保留已有严重度，并施加缺测限制。
 
 诊断中查看 `drive_severity`、`drive_confidence`、`drive_speed_scale`、`drive_turn_scale` 与 `drive_accel_scale`。加速度限制只作用于提速请求，制动和硬停沿用原链路。专项测试分别注入偏航、线速和电流异常，覆盖断流和恢复。该方法根据实时残差调节，不能识别具体地材或测出摩擦系数。
 
 ### NAV-07 视觉输入和复检
 
 1. 语义节点配置 `semantic_bev=true`、`pixel_m` 和负的 `front_x_m`。输入 `rear_floor_labels` 是已校正的后视地面俯视图，`mono8`，header 为底盘坐标系和曝光时间。像素 0 未知、1 污渍、2 残水、3 干净。禁止把普通灰度图重映射到此话题。
-2. 默认 `label_tile_px=8`，一帧最多 128 块，超限整帧拒绝。残水占至少一半报残水，无残水且污渍过半报污渍，全部干净才报干净。其他情况不输出。按曝光时刻 TF 投影每块中心，输出 `cleaning_defect`，**此处干净编码改为 z=0**。仅确认投影中心所在格，按地图分辨率、车速和相机帧率检查逐格可观测性。
+2. 默认 `label_tile_px=8`，一帧最多 128 块，超限整帧拒绝。残水占至少一半报残水，无残水且污渍过半报污渍，全部干净才报干净。其他情况不输出。按曝光时刻 TF 投影每块中心，输出 `cleaning_defect` 供业务层审核，再由业务层发布 `nav/cell_status`，**此处干净编码改为 z=0**。仅确认投影中心所在格，按地图分辨率、车速和相机帧率检查逐格可观测性。
 3. 严格模式下首次刷过、复扫、喷淋和收水会使对应格需要复检。污渍需要更新的刷盘反馈，旧反馈配新位姿也不能通过。残水阻止复扫，待收水阻止确认。缺陷超预算仍待处理。干净观测必须晚于该格的处理时间，两帧间隔 80 ms 至 1 s。缺帧、重复帧和过期帧不会增加已确认面积。
 4. 完成阶段若仅待复检，停车等待最多 1 s 任务时间。有复扫任务时回到原预算逻辑。未解决则报告 `PARTIAL`、`-16` 和 `inspection_unverified`，核对 `unresolved_cells`。工具反馈时间取 ROS 接收时间，需核对设备延迟和图像时钟。
 5. [评估脚本](../../ros1_ws/src/rosiwit_navigation_ros1/scripts/evaluate_floor_labels.py) 读取 `scene,truth,prediction` 三列 CSV，每行代表一个对齐区域，使用图像端 0 至 3 编码。保留无输出样本并填预测 0。按场景和总体输出混淆矩阵、误检率、漏检率、精确率、残水判污率及误报干净率。真实缺陷上的弃判计入漏检。分母为零输出 null。已用合成和非法输入检查统计逻辑，未获得实景准确率。

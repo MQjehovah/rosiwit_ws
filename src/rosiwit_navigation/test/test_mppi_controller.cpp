@@ -63,6 +63,29 @@ CostmapGrid makeLocalGrid(int value)
   return grid;
 }
 
+TEST(MppiController, DockingTurnsBeforeDrivingTowardGoalBehind)
+{
+  auto controller = makeController();
+  controller.setLocalCostmap(makeLocalGrid(0));
+  controller.setPath(makeStraightPath());
+  const Pose2D pose(2.25, 0, 0);
+  const auto cmd = controller.computeVelocityCommand(pose, {});
+  EXPECT_DOUBLE_EQ(cmd.linear_x, 0);
+  EXPECT_GT(std::abs(cmd.angular_z), 0);
+  EXPECT_FALSE(controller.hardStopRequested());
+}
+
+TEST(MppiController, DockingDoesNotBypassCollisionCheck)
+{
+  auto controller = makeController();
+  controller.setLocalCostmap(makeLocalGrid(100));
+  controller.setPath(makeStraightPath());
+  const auto cmd = controller.computeVelocityCommand({1.75, 0, 0}, {});
+  EXPECT_DOUBLE_EQ(cmd.linear_x, 0);
+  EXPECT_DOUBLE_EQ(cmd.angular_z, 0);
+  EXPECT_TRUE(controller.hardStopRequested());
+}
+
 TEST(MppiController, EmptyPathIsNotGoalReached)
 {
   auto controller = makeController();

@@ -35,7 +35,7 @@ core::Path resamplePath(const core::Path& in, double max_step) {
       // the driving direction; for a reverse segment the robot still faces
       // a.theta/b.theta, so interpolate the supplied heading instead of
       // turning the reference 180 degrees backwards.
-      if (i + 1 == in.points.size() && k == n) {
+      if (dist < 1e-6 || (i + 1 == in.points.size() && k == n)) {
         p.pose.theta = b.theta;
       } else if (in.points[i].velocity_x < -0.1) {
         double da = b.theta - a.theta;
@@ -553,7 +553,7 @@ core::VelocityCommand MppiController::computeVelocityCommand(
   last_pose_ = pose;
   has_last_pose_ = true;
 
-  if (idx_ + 3 >= np && pose.distanceTo(goal) < goal_tol_) {
+  if (isGoalReached(pose)) {
     return {0.0, 0.0, 0.0};
   }
 
@@ -636,24 +636,39 @@ core::VelocityCommand MppiController::computeVelocityCommand(
   const double dv_win = std::max(1e-6, max_ax_ * dt);
   const double dw_win = std::max(1e-6, max_aw_ * dt);
 
-  // ---- 终点靠泊 ----
-  // 覆盖/闭环路径的终点常常就在起点附近, 而 timed trajectory 在末点的 v=0,
-  // 前向采样很容易冲过终点后回不来. 进度到末端后直接朝终点点驶入.
-  // 停车阈值必须和 isGoalReached 用同一个容差: 以前这里写的是
-  // max(goal_tol_, 0.10), 容差配 0.05 时靠泊停在 0.10 处, 永远判不到达.
-  if (idx_ + 3 >= np) {
-    const double rem = pose.distanceTo(goal);
-    if (rem < goal_tol_) return {0.0, 0.0, 0.0};
+  // Gate docking by remaining arc so dense sampling and coincident turn
+  // points cannot delay braking, and closed paths cannot finish at the start.
+  const double remaining = arcBetween(idx_, np - 1);
+  const double rem = pose.distanceTo(goal);
+  const double brake_distance = std::max(0.0, std::max(remaining, rem) - 0.5 * goal_tol_);
+  const double lag = 2 * dt * max_ax_;
+  const double brake_cap = std::sqrt(lag * lag + 2 * max_ax_ * brake_distance) - lag;
+  if (isGoalReached(pose)) return {0.0, 0.0, 0.0};
+  if (remaining <= 0.35 && remaining <= rem + 0.06 && rem >= goal_tol_) {
     const double sgn = reverse_mode_ ? -1.0 : 1.0;
-    const double vg = sgn * std::clamp(0.8 * rem, 0.06, 0.30);
-    const double alpha = normAngle(std::atan2(goal.y - pose.y, goal.x - pose.x) - pose.theta);
-    const double wg = std::clamp(2.0 * vg * std::sin(alpha) / std::max(0.15, rem),
-                                 -max_vw_, max_vw_);
+    const double alpha = normAngle(std::atan2(sgn * (goal.y - pose.y),
+                                                sgn * (goal.x - pose.x)) - pose.theta);
+    const double align = std::clamp((0.65 - std::fabs(alpha)) / 0.4, 0.0, 1.0);
+    const double vg = sgn * align * std::min({max_vx_, brake_cap, std::clamp(0.8 * rem, 0.04, 0.30)});
+    const double wg = std::clamp(1.8 * alpha, -max_vw_, max_vw_);
     const double vg_lim = std::clamp(vg, base_v - dv_win, base_v + dv_win);
     const double wg_lim = std::clamp(wg, base_w - dw_win, base_w + dw_win);
+    warm_ = false;
+    // The docking branch bypasses the sampler. Check the actual bounded
+    // command against the local map, including the robot corners during yaw.
+    auto predicted = pose;
+    for (int i = 0; i < 4; ++i) {
+      predicted = integrate(predicted, vg_lim, wg_lim, dt * 0.5);
+      bool hit = false;
+      if (clearanceAt(predicted, &hit, true) <= 1e-6 || hit) {
+        hard_stop_requested_ = last_validation_failed_ = true;
+        last_fallback_reason_ = "docking_blocked";
+        last_output_v_ = last_output_w_ = 0.0;
+        return {0.0, 0.0, 0.0};
+      }
+    }
     last_output_v_ = vg_lim;
     last_output_w_ = wg_lim;
-    warm_ = false;
     return {vg_lim, 0.0, wg_lim};
   }
 
@@ -984,6 +999,7 @@ core::VelocityCommand MppiController::computeVelocityCommand(
     for (int t = 0; t < steps; ++t) {
       const size_t ti = static_cast<size_t>(t);
       double v = std::clamp(seq[ti].v, vmin, vmax);
+      if (t == 0) v = std::clamp(v, -brake_cap, brake_cap);
       v = std::clamp(v, v_prev - dv_win, v_prev + dv_win);
       double w = std::clamp(seq[ti].w, -max_vw_, max_vw_);
       w = std::clamp(w, w_prev - dw_win, w_prev + dw_win);
@@ -1089,7 +1105,7 @@ bool MppiController::isGoalReached(const core::Pose2D& pose) const {
   if (path_.points.empty()) return false;
   // 往返式清洁路径的终点在空间上离起点只有 ~0.1m: 只看"到终点的欧氏距离"
   // 会在起步阶段就判到达. 必须同时确认沿路径的进度已经走到末端.
-  if (idx_ + 3 < path_.points.size()) return false;
+  if (arcBetween(idx_, path_.points.size() - 1) > goal_tol_ + 0.06) return false;
   return pose.distanceTo(path_.points.back().pose) < goal_tol_;
 }
 
