@@ -68,6 +68,7 @@ private:
     // 状态标志
     bool initialized_;
     bool goal_reached_;
+    int rotate_dir_ = 0;   // pp rotate 方向锁存: 目标在正后方时避免 ±π 翻转导致左右摆
     core::TimedTrajectory trajectory_;
     std::vector<double> s_;
     double progress_s_ = 0.0;

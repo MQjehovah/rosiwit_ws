@@ -48,6 +48,7 @@ bool PurePursuitController::initialize(const core::ControllerConfig& config)
   max_angular_velocity_ = config.max_angular_velocity > 0.0
     ? config.max_angular_velocity : config.kinematics.max_velocity_theta;
   initialized_ = true;
+  rotate_dir_ = 0;
   LOG_INFO(logger_, "Pure Pursuit Controller initialized with lookahead=%.2f, tolerance=%.2f, vmax=%.2f",
            lookahead_distance_, goal_tolerance_, max_linear_velocity_);
   return true;
@@ -69,6 +70,7 @@ void PurePursuitController::setPath(const core::Path& path)
   path_ = path;
   current_waypoint_idx_ = 0;
   goal_reached_ = false;
+  rotate_dir_ = 0;
   progress_s_ = 0.0;
   rebuildArcLength();
   trajectory_ = core::TimedTrajectory();
@@ -255,13 +257,17 @@ core::VelocityCommand PurePursuitController::computeVelocityCommand(
   // moved out of the normal tracking range and smoothly blended.
   const double rotate_threshold = 1.2;
   if (std::fabs(heading_err) > rotate_threshold) {
+    // 目标在正后方时 heading_err≈±π; 穿过分界线时 atan2 变号会让方向每拍
+    // 左右翻转 (现场 yaw 在 -54° ↔ -175° 来回摆 6s). 开始转时锁存方向,
+    // 直到转回前方区间再释放.
+    if (rotate_dir_ == 0) { rotate_dir_ = heading_err > 0.0 ? 1 : -1; }
     const double ramp = std::min(1.0, (std::fabs(heading_err) - rotate_threshold) / 0.25);
     const double w_mag = std::min(max_angular_velocity_,
       std::max(0.15, 2.0 * std::fabs(heading_err))) * std::max(0.15, ramp);
     diagnostics_ = "pp rotate";
-    return core::VelocityCommand(0.0, 0.0,
-      (heading_err > 0.0 ? 1.0 : -1.0) * w_mag);
+    return core::VelocityCommand(0.0, 0.0, static_cast<double>(rotate_dir_) * w_mag);
   }
+  rotate_dir_ = 0;
 
   double speed = max_linear_velocity_;
   double curvature = curvature_pp;
@@ -351,6 +357,7 @@ double PurePursuitController::getProgress() const
 
 void PurePursuitController::reset()
 {
+  rotate_dir_ = 0;
   path_.points.clear();
   current_waypoint_idx_ = 0;
   goal_reached_ = false;

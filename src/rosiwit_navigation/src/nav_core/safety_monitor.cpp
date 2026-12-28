@@ -377,8 +377,12 @@ SafetyResult SafetyMonitor::filterWithObservation(
     }
   }
 
+  // 纯旋转判定阈值不能太高: velocity_shaper 从 0 起按角加速度斜坡输出,
+  // 首拍约 0.08rad/s (0.8*0.1s); 旧阈值 0.15 会让"原地转"首拍被当成前进,
+  // 前方角落障碍触发前进多边形 STOP -> 复位 shaper -> 每拍都回到 0.08,
+  // 永远进不了 rotation_sweep, 表现为执行原地旋转时长时间僵住.
   const bool rotating = std::fabs(cmd.linear_x) < 0.02 &&
-                        std::fabs(cmd.angular_z) > 0.15;
+                        std::fabs(cmd.angular_z) > 0.03;
 
   const std::vector<std::pair<double, double>> * stop_poly = &config_.stop_polygon;
   if (rotating && !config_.stop_polygon_rotation.empty()) {
