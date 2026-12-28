@@ -68,6 +68,8 @@
 #include "rosiwit_navigation/nav_core/obstacle_tracker.hpp"
 #include "rosiwit_navigation/nav_core/voxel_layer.hpp"
 #include "rosiwit_navigation/nav_core/rgbd_obstacle_filter.hpp"
+#include "rosiwit_navigation/nav_core/charger_detector.hpp"
+#include "rosiwit_navigation/nav_core/docking_controller.hpp"
 #include "rosiwit_navigation/nav_core/costmap_layer.hpp"
 #include "rosiwit_navigation/nav_core/layered_costmap.hpp"
 #include "rosiwit_navigation/nav_core/costmap_layers.hpp"
@@ -88,6 +90,7 @@
 #include "rosiwit_navigation/nav_core/path_centering.hpp"
 #include <xzrobot_ros_dependency/SlamInfo.h>
 #include <xzrobot_ros_dependency/VirtualObstacles.h>
+#include <xzrobot_ros_dependency/ChassisInfo.h>
 #include "path_smoother.hpp"
 #include "trajectory_parameterizer.hpp"
 #include "movebase_protocol.h"
@@ -534,6 +537,41 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
       rgbd_voxel_cfg.inflation = 0.0;
       rgbd_voxel_cfg.max_voxels = 50000;
       rgbd_voxel_layer_ = std::make_unique<core::VoxelLayer>(rgbd_voxel_cfg);
+    }
+
+    // ---- 充电桩识别 / 对桩退桩 (action navi_cmd=10 对桩 / 11 退桩; 旧 robot_movebase 移植) ----
+    pnh_.param<double>("charge_intensity_threshold", charge_intensity_threshold_, 450.0);
+    pnh_.param<double>("charge_distance_threshold", charge_distance_threshold_, 1.8);
+    pnh_.param<double>("charge_angle_threshold", charge_angle_threshold_, 0.85);
+    pnh_.param<std::string>("chassis_info_topic", chassis_info_topic_,
+                            "/driver/chassis/info");
+    pnh_.param<double>("dock_approach_distance", dock_approach_distance_, 1.0);
+    pnh_.param<double>("dock_approach_speed", dock_approach_speed_, 0.15);
+    pnh_.param<double>("dock_forward_speed", dock_forward_speed_, 0.05);
+    pnh_.param<double>("dock_turn_speed", dock_turn_speed_, 0.30);
+    pnh_.param<double>("dock_jump_threshold", dock_jump_threshold_, 0.20);
+    pnh_.param<double>("dock_timeout", dock_timeout_, 60.0);
+    pnh_.param<double>("dock_charger_timeout", dock_charger_timeout_, 0.8);
+    pnh_.param<double>("dock_set_dist", dock_set_dist_, 2.3);
+    pnh_.param<double>("dock_check_reach_dist", dock_check_reach_dist_, 0.3);
+    pnh_.param<double>("dock_undock_max_yaw_diff", dock_undock_max_yaw_diff_, 0.64);
+    {
+      core::ChargerDetectorConfig ccfg;
+      ccfg.intensity_threshold = charge_intensity_threshold_;
+      ccfg.max_distance = charge_distance_threshold_;
+      ccfg.max_angle = charge_angle_threshold_;
+      charger_detector_.setConfig(ccfg);
+      core::DockingConfig dcfg;
+      dcfg.approach_distance = dock_approach_distance_;
+      dcfg.approach_speed = dock_approach_speed_;
+      dcfg.forward_speed = dock_forward_speed_;
+      dcfg.turn_speed = dock_turn_speed_;
+      dcfg.jump_threshold = dock_jump_threshold_;
+      dcfg.perception_timeout = dock_timeout_;
+      dcfg.dock_set_dist = dock_set_dist_;
+      dcfg.check_reach_dist = dock_check_reach_dist_;
+      dcfg.undock_max_yaw_diff = dock_undock_max_yaw_diff_;
+      docking_controller_.setConfig(dcfg);
     }
 
     // ---- 分层代价地图 (B1): 同一个层集合, 不同视图 ----
@@ -1648,6 +1686,10 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     odom_sub_ = nh_.subscribe(odom_topic_, 1, &RosiwitNavigationRos1Node::odomCallback, this);
     map_sub_ = nh_.subscribe(map_topic_, 1, &RosiwitNavigationRos1Node::mapCallback, this);
     scan_sub_ = nh_.subscribe(scan_topic_, 1, &RosiwitNavigationRos1Node::scanCallback, this);
+    if (!chassis_info_topic_.empty()) {
+      chassis_info_sub_ = nh_.subscribe(chassis_info_topic_, 1,
+                                        &RosiwitNavigationRos1Node::chassisInfoCallback, this);
+    }
     // 禁行区 (App/遥控器画的虚拟墙): 多边形列表, 直接进入两个代价地图视图.
     if (!virtual_obstacles_topic_.empty()) {
       virtual_obstacles_sub_ = nh_.subscribe(
@@ -1877,6 +1919,12 @@ private:
   }
 
   // ---- 回调 ----
+  void chassisInfoCallback(const xzrobot_ros_dependency::ChassisInfo::ConstPtr & msg)
+  {
+    if (!msg) return;
+    chassis_dock_.store(msg->dock);
+  }
+
   void odomCallback(const nav_msgs::Odometry::ConstPtr & msg)
   {
     std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
@@ -2183,6 +2231,46 @@ private:
         new_scan_points.swap(filtered);
       }
     }
+    // 充电桩反光板识别: 用原始扫描索引/强度, 点转到 map 系后交给 core::ChargerDetector.
+    core::ChargerPose charger_pose;
+    {
+      geometry_msgs::TransformStamped robot_tf;
+      bool have_robot_tf = false;
+      try {
+        robot_tf = tf_buffer_.lookupTransform(map_frame_, robot_frame_,
+                                              msg->header.stamp, ros::Duration(0.05));
+        have_robot_tf = true;
+      } catch (tf2::TransformException &) {
+        try {
+          robot_tf = tf_buffer_.lookupTransform(map_frame_, robot_frame_,
+                                                ros::Time(0), ros::Duration(0.05));
+          have_robot_tf = true;
+        } catch (tf2::TransformException &) {}
+      }
+      if (have_robot_tf) {
+        core::Pose2D robot_pose;
+        robot_pose.x = robot_tf.transform.translation.x;
+        robot_pose.y = robot_tf.transform.translation.y;
+        robot_pose.theta = yawFromQuat(robot_tf.transform.rotation);
+        std::vector<core::ChargerScanPoint> samples(total_ranges);
+        double a = msg->angle_min;
+        for (size_t i = 0; i < total_ranges; ++i, a += msg->angle_increment) {
+          core::ChargerScanPoint & sp = samples[i];
+          const float r = msg->ranges[i];
+          if (!std::isfinite(r) || r < msg->range_min || r > msg->range_max || r <= 0) {
+            continue;
+          }
+          const double lx = r * std::cos(a);
+          const double ly = r * std::sin(a);
+          sp.x = tx + lx * cy - ly * sy;
+          sp.y = ty + lx * sy + ly * cy;
+          sp.range = r;
+          sp.intensity = i < msg->intensities.size() ? msg->intensities[i] : 0.0;
+          sp.valid = true;
+        }
+        charger_pose = charger_detector_.detect(samples, robot_pose);
+      }
+    }
     {
       std::unique_lock<std::mutex> data_lk(data_mu_);
       if (!msg->header.stamp.isZero() && !last_scan_source_stamp_.isZero() &&
@@ -2196,6 +2284,8 @@ private:
         last_scan_stamp_ = msg->header.stamp;
         scan_receive_ms_ = steadyMs();
         last_scan_source_stamp_ = msg->header.stamp;
+        charger_pose_ = charger_pose;
+        charger_pose_receive_ms_ = scan_receive_ms_;
         ++scan_observation_seq_;
       }
       if (tracking_enabled_) {
@@ -2606,7 +2696,8 @@ private:
     tick_scan_ready_ = true;
   }
 
-  void publishCommand(const geometry_msgs::Twist & cmd_in, bool limit_clearance = false)
+  void publishCommand(const geometry_msgs::Twist & cmd_in, bool limit_clearance = false,
+                      bool bypass_safety = false)
   {
     const uint64_t gen = control_tick_gen_;
     const ros::Time now = ros::Time::now();
@@ -2691,7 +2782,14 @@ private:
     // Limit the velocity actually sent, including residual motion from shaping.
     const double before_clearance = shaped_ros.linear.x;
     if (limit_clearance && !teleopActive()) shaped_ros = applyClearanceSpeedLimit(shaped_ros);
-    auto out = applySafety(shaped_ros, teleopActive());
+    geometry_msgs::Twist out = bypass_safety ? shaped_ros : applySafety(shaped_ros, teleopActive());
+    if (bypass_safety) {
+      // 对桩最后直线前怼: 充电桩本身就在前向安全停车区内, 按旧实现跳过前向停障;
+      // odom/scan 超时、任务 goal 校验和速度整形仍然生效.
+      last_safety_scale_ = 1.0;
+      last_safety_state_ = "DOCK_PUSH";
+      last_safety_hard_stop_ = false;
+    }
     // 近障限速把线速度压零后，MPPI 仍可能留下一个很小的角速度（如 0.04rad/s），
     // 低于底盘死区/运动响应看门狗阈值，机器人实际上不动；旧条件要求角速度 <1e-4，
     // 因此不会进入 CLEARANCE_STOP，也不会触发倒车恢复，表现为原地卡死。
@@ -3084,6 +3182,12 @@ private:
         break;
       case movebase::Command::BACK_OFF:
         startActionBackOff();
+        break;
+      case movebase::Command::DOCKING:
+        startActionDocking();
+        break;
+      case movebase::Command::UNDOCKING:
+        startActionUndocking();
         break;
       case movebase::Command::COVERAGE:
         startActionCoverage();
@@ -3754,6 +3858,88 @@ private:
              action_cmd_.back_distance, movebase_back_speed_);
   }
 
+  void startActionDocking()
+  {
+    docking_controller_.start(ros::Time::now().toSec());
+    docking_active_ = true;
+    action_task_.reset();
+    planning_active_ = false;
+    is_navigating_ = true;
+    is_paused_ = false;
+    m_need_initial_rotate_ = false;
+    current_path_.poses.clear();
+    current_core_path_.points.clear();
+    global_path_pub_.publish(current_path_);
+    ROS_INFO("[movebase_iface] 开始对桩 (等待激光强度识别充电桩)");
+  }
+
+  void startActionUndocking()
+  {
+    const core::UndockPlan plan = core::planUndocking(
+      docking_controller_.config(), toCorePose(current_pose_), action_cmd_.target);
+    if (!plan.ok) {
+      ROS_WARN("[movebase_iface] 退桩目标非法: %s (target %.2f,%.2f yaw=%.1fdeg)",
+               plan.error.c_str(), action_cmd_.target.x, action_cmd_.target.y,
+               action_cmd_.target.theta * 57.2957795);
+      failTask(movebase::RESULT_DOCKING_POSE_ERROR, "FAILED_DOCK_POSE");
+      return;
+    }
+    if (plan.already_reached) {
+      ROS_INFO("[movebase_iface] 退桩目标已在 %.2fm 内, 直接完成", plan.distance);
+      finishTask(movebase::RESULT_SUCCESS);
+      return;
+    }
+    core::ActionTaskCommand task_command;
+    task_command.kind = core::ActionKind::BACK_OFF;
+    task_command.back_distance = plan.distance;
+    if (!action_task_.start(task_command, toCorePose(current_pose_),
+                            ros::Time::now().toSec())) {
+      failTask(movebase::RESULT_PLAN_FAILED, "FAILED_PLAN");
+      return;
+    }
+    planning_active_ = false;
+    is_navigating_ = true;
+    is_paused_ = false;
+    m_need_initial_rotate_ = false;
+    current_path_.poses.clear();
+    global_path_pub_.publish(current_path_);
+    ROS_INFO("[movebase_iface] 退桩 %.2f m (速度 %.2f m/s)", plan.distance,
+             movebase_back_speed_);
+  }
+
+  void dockingControlStep()
+  {
+    core::ChargerPose charger;
+    bool charger_fresh = false;
+    {
+      std::lock_guard<std::mutex> dk(data_mu_);
+      charger = charger_pose_;
+      charger_fresh = charger_pose_receive_ms_ > 0 &&
+        steadyMs() - charger_pose_receive_ms_ <=
+          static_cast<int64_t>(std::max(0.05, dock_charger_timeout_) * 1000.0);
+    }
+    const bool charger_valid = charger.valid && charger_fresh;
+    const core::DockingOutput out = docking_controller_.step(
+      toCorePose(current_pose_), charger_valid ? charger : core::ChargerPose(),
+      chassis_dock_.load(), ros::Time::now().toSec());
+    if (out.finished) {
+      if (out.success) {
+        ROS_INFO("[movebase_iface] 对桩成功 (底盘 dock 信号置位)");
+        finishTask(movebase::RESULT_SUCCESS);
+      } else {
+        ROS_WARN("[movebase_iface] 对桩失败 result=%d", out.result_code);
+        failTask(out.result_code, "FAILED_DOCK_TIMEOUT");
+      }
+      return;
+    }
+    geometry_msgs::Twist cmd;
+    cmd.linear.x = out.linear_x;
+    cmd.angular.z = out.angular_z;
+    publishCommand(cmd, /*limit_clearance=*/false, /*bypass_safety=*/out.bypass_safety);
+    recordActionTraveled();
+    publishActionOutputs();
+  }
+
   void clearActionState()
   {
     final_rotate_since_ = ros::Time();
@@ -3761,6 +3947,8 @@ private:
     coverage_state_ = "IDLE";
     last_coverage_rate_ = 0.0;
     last_clean_area_ = 0.0;
+    docking_active_ = false;
+    docking_controller_.reset();
     task_active_ = false;
     action_interface_active_ = false;
     action_task_.reset();
@@ -7975,7 +8163,7 @@ private:
     // ---- 阻塞兜底: 安全层持续停住 / 有指令但底盘不动 -> 等待或恢复 ----
     const bool safety_stopped = safety_enabled_ && !last_cmd_input_zero_ &&
       (last_safety_scale_ <= 0.01 || last_safety_state_ == "CLEARANCE_STOP");
-    if (recovery_stage_ == RecoveryStage::NONE && !coverage_active_) {
+    if (recovery_stage_ == RecoveryStage::NONE && !coverage_active_ && !docking_active_) {
       const ros::Time now = ros::Time::now();
       if (safety_stopped) {
         if (safety_stop_since_.isZero()) {
@@ -8042,6 +8230,11 @@ private:
 
     if (recovery_stage_ != RecoveryStage::NONE) {
       recoveryControlStep();
+      return;
+    }
+
+    if (docking_active_) {
+      dockingControlStep();
       return;
     }
 
@@ -8509,6 +8702,8 @@ private:
     // 安全层滞回状态 (stop_active_/slow_active_) 不能跨任务残留:
     // 上一次停车/切图时的 STOP 会让新目标前几拍继续零速, 表现为"起步一顿"。
     safety_monitor_.reset();
+    docking_active_ = false;
+    docking_controller_.reset();
     is_navigating_ = false;
     is_paused_ = false;
     if (motion_metrics_enabled_ && motion_metrics_.summary().samples > 0) {
@@ -8941,6 +9136,29 @@ private:
   int rgbd_obstacle_max_points_ = 2000;
   std::unique_ptr<core::VoxelLayer> rgbd_voxel_layer_;
   std::vector<RgbdCameraState> rgbd_cameras_;
+
+  // ---- 充电桩识别 / 对桩退桩 (action navi_cmd=10/11) ----
+  core::ChargerDetector charger_detector_;
+  core::DockingController docking_controller_;
+  double charge_intensity_threshold_ = 450.0;
+  double charge_distance_threshold_ = 1.8;
+  double charge_angle_threshold_ = 0.85;
+  std::string chassis_info_topic_ = "/driver/chassis/info";
+  double dock_approach_distance_ = 1.0;
+  double dock_approach_speed_ = 0.15;
+  double dock_forward_speed_ = 0.05;
+  double dock_turn_speed_ = 0.30;
+  double dock_jump_threshold_ = 0.20;
+  double dock_timeout_ = 60.0;
+  double dock_charger_timeout_ = 0.8;
+  double dock_set_dist_ = 2.3;
+  double dock_check_reach_dist_ = 0.3;
+  double dock_undock_max_yaw_diff_ = 0.64;
+  bool docking_active_ = false;
+  ros::Subscriber chassis_info_sub_;
+  std::atomic<bool> chassis_dock_{false};
+  core::ChargerPose charger_pose_;                 // protected by data_mu_
+  int64_t charger_pose_receive_ms_ = 0;            // protected by data_mu_
 
   bool tracking_enabled_ = true;
   double tracking_horizon_ = 0.5;

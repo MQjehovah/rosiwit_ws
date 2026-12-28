@@ -38,6 +38,8 @@ enum class Command : int
   EXIT_ELEVATOR = 5,   // 出梯 (核心不支持)
   ROTATE_180 = 6,      // 原地旋转 180°
   BACK_OFF = 7,        // 倒车
+  DOCKING = 10,        // 对桩 (激光强度识别反光板 -> 桩前中点 -> 低速前怼)
+  UNDOCKING = 11,      // 退桩 (tracking_path[path_index] 为趴窝点, 直线后退)
   COVERAGE = 20,       // 动态覆盖清洁 (tracking_path=区域多边形)
   UNKNOWN = 100,
 };

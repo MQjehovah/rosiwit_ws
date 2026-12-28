@@ -446,12 +446,27 @@ Decoded decodeGoal(const Goal & goal)
       out.supported = true;
       return out;
 
+    case 10:
+    case 11: {
+      out.command = (goal.navi_cmd == 10) ? Command::DOCKING : Command::UNDOCKING;
+      if (goal.tracking_path.empty()) {
+        out.reject_result = RESULT_POSE_ERROR;
+        return out;
+      }
+      size_t index = static_cast<size_t>(out.path_index);
+      if (index >= goal.tracking_path.size()) {
+        index = goal.tracking_path.size() - 1;
+      }
+      out.target = goal.tracking_path[index];
+      out.valid = true;
+      out.supported = true;
+      return out;
+    }
+
     case 4:
     case 5:
     case 8:
     case 9:
-    case 10:
-    case 11:
     case 12:
     case 13:
       // 电梯/沥水/延边/禁行区等命令需要旧框架的外部模块, 当前核心不具备.

@@ -167,11 +167,44 @@ TEST(MovebaseProtocol, CoverageNeedsAtLeastThreeVertices)
 
 TEST(MovebaseProtocol, ElevatorAndCleaningCommandsFailExplicitly)
 {
-  for (int cmd : {4, 5, 8, 9, 10, 11, 12, 13, 42}) {
+  for (int cmd : {4, 5, 8, 9, 12, 13, 42}) {
     const Decoded decoded = decodeGoal(makeGoal(cmd));
     EXPECT_FALSE(decoded.supported) << "navi_cmd=" << cmd << " 不应被静默接受";
     EXPECT_EQ(decoded.reject_result, RESULT_PLAN_FAILED);
   }
+}
+
+TEST(MovebaseProtocol, DockingAndUndockingDecodeTarget)
+{
+  Goal dock = makeGoal(10);
+  dock.tracking_path = {makePose(2.0, 3.0, 0.5)};
+  const Decoded d = decodeGoal(dock);
+  EXPECT_TRUE(d.valid);
+  EXPECT_TRUE(d.supported);
+  EXPECT_EQ(d.command, Command::DOCKING);
+  EXPECT_DOUBLE_EQ(d.target.x, 2.0);
+  EXPECT_DOUBLE_EQ(d.target.y, 3.0);
+
+  const Decoded d_empty = decodeGoal(makeGoal(10));
+  EXPECT_FALSE(d_empty.valid);
+  EXPECT_FALSE(d_empty.supported);
+  EXPECT_EQ(d_empty.reject_result, RESULT_POSE_ERROR);
+
+  Goal undock = makeGoal(11);
+  undock.tracking_path = {makePose(0.0, 0.0, 0.0), makePose(1.0, 2.0, 0.1),
+                          makePose(3.0, 4.0, 0.0)};
+  undock.path_index = 1;
+  const Decoded u = decodeGoal(undock);
+  EXPECT_TRUE(u.valid);
+  EXPECT_TRUE(u.supported);
+  EXPECT_EQ(u.command, Command::UNDOCKING);
+  EXPECT_DOUBLE_EQ(u.target.x, 1.0);
+  EXPECT_DOUBLE_EQ(u.target.y, 2.0);
+
+  const Decoded u_empty = decodeGoal(makeGoal(11));
+  EXPECT_FALSE(u_empty.valid);
+  EXPECT_FALSE(u_empty.supported);
+  EXPECT_EQ(u_empty.reject_result, RESULT_POSE_ERROR);
 }
 
 TEST(MovebaseProtocol, PathJsonParsesSegmentsAndFillsYaw)

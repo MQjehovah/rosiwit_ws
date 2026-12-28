@@ -11,7 +11,7 @@
 | robot_movebase 兼容 | action `/RobotNaviCmdAction`（`xzrobot_ros_dependency/NaviCmdActionAction`）+ `/movebase_cmd_vel`、`/local_map`、`/makeplan_map`、`/robot_footprint`、`/prediction_robot_footprint`、`/prediction_path`、`/movebae_robot_path`、`/back_off_path`、`/docking_path`、`/re_point` 等旧话题 |
 
 两套入口共用同一个控制循环，兼容层由参数 `movebase_compat_enabled`（默认 `true`）控制。
-兼容语义、支持的命令（`navi_cmd` 1/2/3/6/7）与有意偏差见
+兼容语义、支持的命令（`navi_cmd` 1/2/3/6/7/10/11）与有意偏差见
 [`docs/superpowers/specs/2026-10-21-ros1-movebase-interface-compat-design.md`](../../../docs/superpowers/specs/2026-10-21-ros1-movebase-interface-compat-design.md)。
 
 ## 长方形车体 / footprint-aware 控制

@@ -293,6 +293,22 @@ rgbd_obstacle_self_margin: 0.05      # 车体 footprint 外扩 m
 rgbd_obstacle_decay: 1.5             # 辅助体素衰减 s
 rgbd_obstacle_max_points: 2000       # 输出点数上限 (离车体最近优先)
 
+# ---- 充电桩识别 / 对桩退桩 (action navi_cmd=10 对桩 / 11 退桩; 旧 robot_movebase 移植) ----
+charge_intensity_threshold: 450.0    # 激光强度 >= 该值视为反光板
+charge_distance_threshold: 1.8       # 反光板检测距离上限 m
+charge_angle_threshold: 0.85         # 车头前向检测半角 rad
+chassis_info_topic: "/driver/chassis/info"  # 底盘信息 (dock=在桩信号)
+dock_approach_distance: 1.0          # 桩前中继点距离 m
+dock_approach_speed: 0.15            # 驶向中继点最大速度 m/s
+dock_forward_speed: 0.05             # 最后直线前怼速度 m/s
+dock_turn_speed: 0.30                # 对桩原地转向最大角速度 rad/s
+dock_jump_threshold: 0.20            # 桩位姿跳变超过该值重新等感知 m
+dock_timeout: 60.0                   # 对桩总超时 s
+dock_charger_timeout: 0.8            # 桩检测结果过期时间 s
+dock_set_dist: 2.3                   # 退桩目标点最远距离 m
+dock_check_reach_dist: 0.3           # 退桩到达目标判定 m
+dock_undock_max_yaw_diff: 0.64       # 退桩目标朝向与车头最大差 rad
+
 # ---- 动态覆盖清洁 (navi_cmd=20) ----
 coverage_controller_name: "pure_pursuit"  # 覆盖模式单独控制器
 coverage_sweep_width: 0.5          # 清扫宽度 m
