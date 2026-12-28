@@ -101,29 +101,35 @@ void AmclMap::setGrid(const PlanarGrid & grid)
     if (!grid.ready()) return;
     const int w = grid.width, h = grid.height;
     const size_t n = static_cast<size_t>(w) * h;
-    // 第一遍: 每列沿 y; 第二遍: 每行沿 x. 距离单位 = 格.
-    std::vector<double> tmp(n), out(n);
-    const int m = std::max(w, h);
-    std::vector<double> f(m), d(m), z(m + 1);
-    std::vector<int> v(m);
-    for (int x = 0; x < w; ++x) {
-        for (int y = 0; y < h; ++y) {
-            // PlanarGrid 约定: >=100 障碍, <0 未知, 其它 free
-            f[y] = grid.data[static_cast<size_t>(y) * w + x] >= 100 ? 0.0 : kInf;
-        }
-        edt1d(f.data(), h, d.data(), v.data(), z.data());
-        for (int y = 0; y < h; ++y) tmp[static_cast<size_t>(y) * w + x] = d[y];
+    // Binary occupancy: exact vertical distance in two row-major sweeps.
+    // Empty columns use h as a sentinel and never contribute a parabola.
+    std::vector<int> vertical(n);
+    for (int x = 0; x < w; ++x) vertical[x] = grid.data[x] >= 100 ? 0 : h;
+    for (size_t i = w; i < n; ++i) {
+        const int above = vertical[i - w];
+        vertical[i] = grid.data[i] >= 100 ? 0 : above + (above < h);
     }
-    for (int y = 0; y < h; ++y) {
-        for (int x = 0; x < w; ++x) f[x] = tmp[static_cast<size_t>(y) * w + x];
-        edt1d(f.data(), w, d.data(), v.data(), z.data());
-        for (int x = 0; x < w; ++x) out[static_cast<size_t>(y) * w + x] = d[x];
-    }
+
     dist_.resize(n);
     const double cap_cells = max_occ_dist_ / grid.resolution;
     const double cap_sq = cap_cells * cap_cells;
-    for (size_t i = 0; i < n; ++i) {
-        dist_[i] = static_cast<float>(std::sqrt(std::min(out[i], cap_sq)) * grid.resolution);
+    std::vector<double> f(w), d(w), z(static_cast<size_t>(w) + 1);
+    std::vector<int> v(w);
+    for (int y = h - 1; y >= 0; --y) {
+        const size_t row = static_cast<size_t>(y) * w;
+        if (y + 1 < h) {
+            for (int x = 0; x < w; ++x) {
+                const int below = vertical[row + w + x];
+                vertical[row + x] = std::min(vertical[row + x], below + (below < h));
+            }
+        }
+        for (int x = 0; x < w; ++x) {
+            const int dy = vertical[row + x];
+            f[x] = dy == h ? kInf : static_cast<double>(dy) * dy;
+        }
+        edt1d(f.data(), w, d.data(), v.data(), z.data());
+        for (int x = 0; x < w; ++x)
+            dist_[row + x] = static_cast<float>(std::sqrt(std::min(d[x], cap_sq)) * grid.resolution);
     }
     for (size_t i = 0; i < n; ++i) {
         if (grid.data[i] >= 0 && grid.data[i] < 100) free_cells_.push_back(static_cast<int>(i));
@@ -163,19 +169,34 @@ bool AmclMap::rayPassesThroughObstacle(double x0, double y0, double x1, double y
     int err = adx - ady;
     bool seen_occ = false;
     if (ends_inside) {
-        // 起点/终点都在矩形地图内 -> 线段经过的格也全在矩形内, 无需逐格边界判断
+        // Encode the original strict Bresenham ties as an integer remainder.
+        // Every major step moves at most sqrt(2) cells. A capped Euclidean
+        // distance still gives a lower bound, so we can jump across empty
+        // space without skipping a wall. Inspect the landing cell as usual.
         long long idx = static_cast<long long>(cy) * w + cx;
-        const long long x_step = stepx;
         const long long y_step = static_cast<long long>(stepy) * w;
-        for (int i = 0; i < steps; ++i) {
-            const int e2 = 2 * err;
-            if (e2 > -ady) { err -= ady; idx += x_step; }
-            if (e2 < adx) { err += adx; idx += y_step; }
-            if (data[idx] >= 100) {
-                seen_occ = true;
-            } else if (seen_occ) {
-                return true;
+        const long long major_step = adx >= ady ? stepx : y_step;
+        const long long minor_step = adx >= ady ? y_step : stepx;
+        const int minor = std::min(adx, ady);
+        int rem = (steps - 1) / 2;
+        const double safe_steps = inv_res * 0.707106;  // rounded down for float dist_
+        for (int left = steps; left > 0;) {
+            const double jump = dist_[idx] * safe_steps;
+            if (jump >= 5.0) {
+                if (jump > left) return false;
+                const int count = static_cast<int>(jump);
+                const long long sum = rem + static_cast<long long>(count) * minor;
+                idx += count * major_step + (sum / steps) * minor_step;
+                rem = static_cast<int>(sum % steps);
+                left -= count;
+            } else {
+                idx += major_step;
+                rem += minor;
+                if (rem >= steps) { rem -= steps; idx += minor_step; }
+                --left;
             }
+            if (data[idx] >= 100) seen_occ = true;
+            else if (seen_occ) return true;
         }
         return false;
     }
@@ -401,7 +422,7 @@ void AmclLocalizer::measurementUpdate(const std::vector<PlanarPoint> & pts_base,
             double pz = cfg_.laser_z_hit * std::exp(-(d * d) / denom) + z_rand_mult;
             // 射线占用一致性: 端点贴合但射线先穿过地图障碍再继续走 -> 该束不能作为命中证据.
             // 终点前 0.10m 内碰到障碍不算穿障 (允许贴墙/轨道端面误差).
-            if (map_.rayPassesThroughObstacle(ox, oy, ex, ey, 0.10)) {
+            if (pz != z_rand_mult && map_.rayPassesThroughObstacle(ox, oy, ex, ey, 0.10)) {
                 pz = z_rand_mult;
             }
             pz_sum += pz * pz * pz;
@@ -459,7 +480,7 @@ double AmclLocalizer::explainedAt(double x, double y, double yaw,
         const double ey = y + s * pts_base[j].x + c * pts_base[j].y;
         const double d = map_.distanceAt(ex, ey);
         double pz = cfg_.laser_z_hit * std::exp(-(d * d) / denom) + z_rand_mult;
-        if (map_.rayPassesThroughObstacle(ox, oy, ex, ey, 0.10)) pz = z_rand_mult;
+        if (pz != z_rand_mult && map_.rayPassesThroughObstacle(ox, oy, ex, ey, 0.10)) pz = z_rand_mult;
         pz_sum += pz * pz * pz;
     }
     const double pz_max = cfg_.laser_z_hit + z_rand_mult;

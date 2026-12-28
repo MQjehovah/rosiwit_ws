@@ -14,16 +14,38 @@ bool isFinite(const RawPoint& p) {
 }
 
 // 一条线内的相邻方位角之差里，真正属于两条不同光束的那些（大于 kRealGap）的中位数。
-double beamSpacing(const std::vector<double>& az, const std::vector<size_t>& order, size_t begin, size_t end) {
-    std::vector<double> gaps;
+double beamSpacing(const std::vector<double>& az, const std::vector<size_t>& order, size_t begin,
+                   size_t end, std::vector<double>& gaps) {
+    gaps.clear();
+    gaps.reserve(end - begin);
     for (size_t k = begin; k < end; ++k) {
         const double g = az[order[k + 1]] - az[order[k]];
         if (g > kRealGap) gaps.push_back(g);
     }
     if (gaps.empty()) return 0.0;
-    std::sort(gaps.begin(), gaps.end());
-    const size_t m = gaps.size() / 2;
-    return gaps.size() % 2 == 1 ? gaps[m] : 0.5 * (gaps[m - 1] + gaps[m]);
+    const auto mid = gaps.begin() + gaps.size() / 2;
+    std::nth_element(gaps.begin(), mid, gaps.end());
+    if (gaps.size() % 2) return *mid;
+    return 0.5 * (*std::max_element(gaps.begin(), mid) + *mid);
+}
+
+// A rotating scanner usually produces one ordered run split at +/-pi.
+// Check both directions; shuffled data still takes the exact total-order sort.
+template<class It, class Less>
+void sortRing(It first, It last, Less less) {
+    if (last - first < 2) return;
+    auto split = std::is_sorted_until(first, last, less);
+    if (split == last) return;
+    if (split == first + 1) {
+        std::reverse(first, last);
+        split = std::is_sorted_until(first, last, less);
+        if (split == last) return;
+    }
+    if (less(*(last - 1), *first) && std::is_sorted(split, last, less)) {
+        std::rotate(first, split, last);
+    } else {
+        std::sort(first, last, less);
+    }
 }
 
 }  // namespace
@@ -37,10 +59,12 @@ BeamTable buildBeamTable(const RawPoint* pts, size_t n,
     std::vector<size_t> finite;
     finite.reserve(n);
     bool all_ring = true;   // 整帧都有线号才能证明首回波
+    uint16_t max_ring = 0;
     for (size_t i = 0; i < n; ++i) {
         if (!isFinite(pts[i])) continue;
         finite.push_back(i);
         if (pts[i].ring == kNoRing) all_ring = false;
+        else max_ring = std::max(max_ring, pts[i].ring);
     }
 
     auto emit = [&](const RawPoint& nearest) {
@@ -63,62 +87,69 @@ BeamTable buildBeamTable(const RawPoint* pts, size_t n,
         table.beams.push_back(b);
     };
 
+    table.beams.reserve(finite.size());
     if (!all_ring) {
         // 没有线号：无法把点归到光束，每个有限点自成一束，只支持命中与遮挡判定。
         for (size_t i : finite) emit(pts[i]);
         return table;
     }
 
-    // 有线号：按线号分桶，桶内按方位角升序。方位角和距离每个点只算一次（2026-12-27 评审：以前比较子里
-    // 每次比较算两次 atan2，整帧 57600 点要四十多毫秒，而且这是在跟踪线程上做的）。
-    std::vector<double> az(n, 0.0), rg(n, 0.0);
+    // Count by ring first. Equal azimuths always retain the original index
+    // tie-breaker, irrespective of the direction or order of the input scan.
+    std::vector<size_t> ends(static_cast<size_t>(max_ring) + 1, 0);
+    std::vector<double> az(n);
     for (size_t i : finite) {
+        ++ends[pts[i].ring];
         az[i] = std::atan2(static_cast<double>(pts[i].y), static_cast<double>(pts[i].x));
-        const double x = pts[i].x, y = pts[i].y, z = pts[i].z;
-        rg[i] = std::sqrt(x * x + y * y + z * z);
     }
-    std::vector<size_t> order = finite;
-    std::sort(order.begin(), order.end(), [pts, &az](size_t a, size_t b) {
-        if (pts[a].ring != pts[b].ring) return pts[a].ring < pts[b].ring;
-        if (az[a] != az[b]) return az[a] < az[b];
-        return a < b;
-    });
+    size_t offset = 0;
+    for (size_t& cursor : ends) {
+        const size_t count = cursor;
+        cursor = offset;
+        offset += count;
+    }
+    std::vector<size_t> order(finite.size());
+    for (size_t i : finite) order[ends[pts[i].ring]++] = i;
+    const auto less = [&az](size_t a, size_t b) {
+        return az[a] != az[b] ? az[a] < az[b] : a < b;
+    };
+    const auto range = [pts](size_t i) {
+        const double x = pts[i].x, y = pts[i].y, z = pts[i].z;
+        return std::sqrt(x*x + y*y + z*z);
+    };
 
-    const size_t total = order.size();
-    std::vector<std::pair<size_t, size_t>> groups;
+    std::vector<double> gaps;
     size_t s = 0;
-    while (s < total) {
-        size_t e = s;
-        while (e + 1 < total && pts[order[e + 1]].ring == pts[order[s]].ring) ++e;   // 桶 [s, e]
-
-        const double base = beamSpacing(az, order, s, e);
+    for (const size_t end : ends) {
+        if (end == s) continue;
+        const size_t e = end - 1;
+        sortRing(order.begin() + s, order.begin() + end, less);
+        const double base = beamSpacing(az, order, s, e, gaps);
         const double tol = base > 0.0 ? std::min(kMaxTol, std::max(kMinTol, 0.5 * base)) : kMinTol;
         // 首尾相接（跨越 ±π）也算相邻：相连时从第二个点开始分组，最后把第一个点并回最后一束。
         const bool wrap_join = e > s && (az[order[s]] + 2.0 * kPi) - az[order[e]] <= tol;
-        groups.clear();
         size_t k = wrap_join ? s + 1 : s;
         while (k <= e) {
             size_t j = k;
             while (j < e && az[order[j + 1]] - az[order[j]] <= tol) ++j;
-            groups.emplace_back(k, j);
+            size_t best = order[k];
+            // Most groups are single returns. Only compute ranges for a
+            // competition, comparing the seam point last as in the original.
+            if (j != k || (wrap_join && j == e)) {
+                double best_range = range(best);
+                for (size_t i = k + 1; i <= j; ++i) {
+                    const double r = range(order[i]);
+                    if (r < best_range) {
+                        best_range = r;
+                        best = order[i];
+                    }
+                }
+                if (wrap_join && j == e && range(order[s]) < best_range) best = order[s];
+            }
+            emit(pts[best]);
             k = j + 1;
         }
-        for (size_t gi = 0; gi < groups.size(); ++gi) {
-            size_t best = groups[gi].first;
-            double best_range = rg[order[best]];
-            for (size_t j = groups[gi].first + 1; j <= groups[gi].second; ++j) {
-                const double r = rg[order[j]];
-                if (r < best_range) {
-                    best_range = r;
-                    best = j;
-                }
-            }
-            // 接缝那束多看一个点：第一个点（方位角最小）与最后一个点属于同一束光。只比这一个点，
-            // 不能把区间起点改成 s（那会把整条线都并进最后一束，接缝处的真实首回波被别处的近点顶替）。
-            if (wrap_join && gi + 1 == groups.size() && rg[order[s]] < best_range) best = s;
-            emit(pts[order[best]]);
-        }
-        s = e + 1;
+        s = end;
     }
     return table;
 }

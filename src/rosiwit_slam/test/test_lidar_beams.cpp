@@ -10,6 +10,7 @@
 #include <cmath>
 #include <functional>
 #include <iostream>
+#include <random>
 #include <vector>
 
 #include <Eigen/Geometry>
@@ -175,6 +176,47 @@ TEST(LidarBeams, ToWorldAppliesThePose) {
     EXPECT_NEAR(w.rays[0].origin.x(), 10.0, 1e-6);
     EXPECT_NEAR(w.rays[0].origin.y(), 0.25, 1e-6);
     EXPECT_FLOAT_EQ(w.rays[0].range, 5.f);
+}
+
+TEST(LidarBeams, InterleavedSparseRingsAndScrambledScansPreserveFirstReturns) {
+    std::vector<RawPoint> points;
+    for (int i = 0; i < 181; ++i) {
+        const double angle = 2 * M_PI * i / 181;
+        const float x = float(std::cos(angle)), y = float(std::sin(angle));
+        for (const uint16_t ring : {0, 5, 65534}) {
+            points.push_back(pt(x, y, 0.f, float(i), ring));
+            if (i % 3 == 0) points.push_back(pt(2*x, 2*y, 0.f, float(i+1), ring));
+        }
+    }
+    points.push_back(pt(NAN, 0, 0, 0, kNoRing));
+    const auto filter = [](const RawPoint& p) { return p.t_ms == 10.f; };
+    std::mt19937 rng(3588);
+    for (int mode = 0; mode < 3; ++mode) {
+        if (mode == 1) std::reverse(points.begin(), points.end());
+        if (mode == 2) std::shuffle(points.begin(), points.end(), rng);
+        const BeamTable table = buildBeamTable(points.data(), points.size(), filter);
+        ASSERT_EQ(3u * 181, table.beams.size());
+        EXPECT_EQ(3u * 180, table.carveable);
+        size_t k = 0;
+        for (const uint16_t ring : {0, 5, 65534}) {
+            for (int j = 0; j < 181; ++j) {
+                const int i = (j + 91) % 181;
+                const Beam& b = table.beams[k++];
+                EXPECT_EQ(ring, b.ring);
+                EXPECT_EQ(float(i), b.t_ms);
+                EXPECT_NEAR(1.f, rangeOf(b), 1e-6);
+                EXPECT_EQ(i == 10 ? kBeamFiltered : kBeamValid | kBeamCarve, b.flags);
+            }
+        }
+    }
+}
+
+TEST(LidarBeams, EqualAngleAndRangePreferOriginalIndex) {
+    const RawPoint points[] = {pt(0, -1, 0, 2, 7), pt(1, 0, 0, 9, 7),
+                               pt(1, 0, 0, 5, 7), pt(0, 1, 0, 3, 7)};
+    auto table = buildBeamTable(points, 4, kKeepAll);
+    ASSERT_EQ(3u, table.beams.size());
+    EXPECT_EQ(9.f, table.beams[1].t_ms);
 }
 
 // 合成帧上的耗时 (x86, WSL; 不代表设备)。只防退化成平方级。

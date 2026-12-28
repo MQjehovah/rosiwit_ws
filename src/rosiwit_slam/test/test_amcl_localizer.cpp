@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <random>
 #include <vector>
 #include <iostream>
 #include "algorithms/localization/amcl/amcl_localizer.h"
@@ -129,6 +130,90 @@ std::vector<PlanarPoint> makeArcScan(double r) {
 }
 
 }  // namespace
+
+namespace {
+// Original step-by-step Bresenham, including strict ties, end margin, and
+// "occupied then non-occupied" semantics. Use as the oracle for accelerated rays.
+bool referenceRay(const PlanarGrid& g, double x, double y, double ex, double ey, double margin)
+{
+    const double dx = ex - x, dy = ey - y;
+    const double len = std::hypot(dx, dy);
+    if (!(len > margin + g.resolution)) return false;
+    const double f = std::max(0., (len - margin) / len);
+    const double inv = 1. / g.resolution;
+    int ix = int(std::floor((x - g.origin_x) * inv));
+    int iy = int(std::floor((y - g.origin_y) * inv));
+    const int tx = int(std::floor((x + dx*f - g.origin_x) * inv));
+    const int ty = int(std::floor((y + dy*f - g.origin_y) * inv));
+    const int ax = std::abs(tx - ix), ay = std::abs(ty - iy);
+    const int sx = tx > ix ? 1 : -1, sy = ty > iy ? 1 : -1;
+    int err = ax - ay;
+    bool hit = false;
+    while (ix != tx || iy != ty) {
+        int twice = 2 * err;
+        if (twice > -ay) { err -= ay; ix += sx; }
+        if (twice < ax) { err += ax; iy += sy; }
+        if (ix >= 0 && iy >= 0 && ix < g.width && iy < g.height &&
+            g.data[iy * g.width + ix] >= 100) hit = true;
+        else if (hit) return true;
+    }
+    return false;
+}
+}  // namespace
+
+TEST(AmclMap, RaysMatchCellTraversalAtWallsCornersAndMapEdges)
+{
+    std::mt19937 rng(3588);
+    for (double res : {0.025, 0.05, 0.1}) {
+        PlanarGrid g;
+        g.width = 181; g.height = 149;
+        g.origin_x = -2.; g.origin_y = -1.; g.resolution = res;
+        g.data.resize(g.width * g.height);
+        for (int y = 0; y < g.height; ++y) {
+            for (int x = 0; x < g.width; ++x) {
+                const bool wall = (x == 110 && y != 86) || (y == x && x < 75);
+                g.data[y*g.width+x] = wall || rng()%400 == 0 ? 100 : (rng()%9 ? 0 : -1);
+            }
+        }
+        AmclMap map;
+        map.setGrid(g);
+        for (int i = 0; i < 50000; ++i) {
+            auto coord = [&](int n) { return (int(rng() % (n + 8)) - 4 + (i%2)*.5) * res; };
+            const double x = g.origin_x + coord(g.width), y = g.origin_y + coord(g.height);
+            const double ex = i%13 == 0 ? x : g.origin_x + coord(g.width);
+            const double ey = i%17 == 0 ? y : g.origin_y + coord(g.height);
+            const double margin = i%3 == 0 ? .10 : 0.;
+            ASSERT_EQ(referenceRay(g, x, y, ex, ey, margin),
+                      map.rayPassesThroughObstacle(x, y, ex, ey, margin))
+                << res << " (" << x << "," << y << ") to (" << ex << "," << ey << ")";
+        }
+    }
+}
+
+TEST(AmclMap, MatchesNearestObstacleAndPreservesFreeCellOrder)
+{
+    std::mt19937 rng(42);
+    AmclMap map;
+    for (int w : {1, 19, 47}) for (int h : {1, 16, 45}) {
+        PlanarGrid g;
+        g.width = w; g.height = h; g.resolution = .125;
+        g.data.resize(w * h);
+        std::vector<int> occupied, free;
+        for (int i = 0; i < w * h; ++i) {
+            g.data[i] = rng()%31 == 0 ? 100 : (rng()%4 ? 0 : -1);
+            if (g.data[i] >= 100) occupied.push_back(i);
+            else if (g.data[i] >= 0) free.push_back(i);
+        }
+        map.setGrid(g);
+        EXPECT_EQ(free, map.freeCellIndex());
+        for (int i = 0; i < w*h; ++i) {
+            double best = map.maxOccDist();
+            for (int k : occupied)
+                best = std::min(best, std::hypot(i%w - k%w, i/w - k/w)*g.resolution);
+            EXPECT_EQ(static_cast<float>(best), map.distanceAt((i%w+.5)*g.resolution, (i/w+.5)*g.resolution));
+        }
+    }
+}
 
 // ---- 地图: 似然场 ----
 
