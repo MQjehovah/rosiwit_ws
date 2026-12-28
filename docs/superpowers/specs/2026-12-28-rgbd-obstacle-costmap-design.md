@@ -12,7 +12,8 @@
 - 输入用 `/camera_0X/depth/points`，不用深度图。本机实测每帧 2500～5500 点、
   `point_step=16`（x/y/z 在 offset 0/4/8，float32）、约 10 Hz、单帧 40～90 KB，
   已有 `camera_0X_depth_optical_frame` 和 TF。
-- 参数前缀统一 `rgbd_*`，默认打开（`rgbd_obstacle_enabled: true`，默认相机 `["02", "04", "05"]`）。
+- 参数前缀统一 `rgbd_*`，默认打开（`rgbd_obstacle_enabled: true`，默认五路相机
+  `["01", "02", "03", "04", "05"]`；后视 03 默认只在倒车时计入障碍）。
 - 处理核心放 ROS 无关的 `src/rosiwit_navigation` 核心库；ROS1 节点只做解析、
   TF 转换、限频和接线，方便以后整体迁移到感知节点。
 - 只进局部代价地图（与激光体素层同一条 `local_voxel_layer_` 路径），不进全局
@@ -83,7 +84,8 @@ public:
 
 ```yaml
 rgbd_obstacle_enabled: true
-rgbd_obstacle_cameras: ["02", "04", "05"]
+rgbd_obstacle_cameras: ["01", "02", "03", "04", "05"]
+rgbd_obstacle_reverse_only_cameras: ["03"]   # 只在倒车 (发布指令 vx < -0.02) 时处理
 rgbd_obstacle_topic_prefix: "/camera_"
 rgbd_obstacle_rate: 5.0              # 每路最高处理频率 Hz
 rgbd_obstacle_min_range: 0.3

@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- 参数前缀 `rgbd_*`，默认 `rgbd_obstacle_enabled: true`、`rgbd_obstacle_cameras: ["02", "04", "05"]`。
+- 参数前缀 `rgbd_*`，默认 `rgbd_obstacle_enabled: true`、`rgbd_obstacle_cameras: ["01", "02", "03", "04", "05"]`、`rgbd_obstacle_reverse_only_cameras: ["03"]`。
 - 只进局部代价地图，不进全局、不接安全停车/减速、不影响 `require_cloud`。
 - 不动其他会话在 `rosiwit_navigation_ros1_node.cpp` / `default.yaml` 的既有改动；
   提交时只提交本功能相关文件和 hunk。

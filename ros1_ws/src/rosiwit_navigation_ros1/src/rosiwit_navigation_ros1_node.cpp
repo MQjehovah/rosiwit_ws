@@ -501,10 +501,13 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     voxel_layer_.setConfig(voxel_cfg);
 
     // ---- RGB-D 点云辅助障碍源 (导航自己订阅 /camera_0X/depth/points) ----
-    // 默认打开 (前下 02 + 左 04 + 右 05); 只进局部代价地图, 不进全局/安全停车/fail-safe.
+    // 默认五路全开; 后视 03 只在倒车时计入; 只进局部代价地图, 不进全局/安全停车/fail-safe.
     pnh_.param<bool>("rgbd_obstacle_enabled", rgbd_obstacle_enabled_, true);
     pnh_.param<std::vector<std::string>>("rgbd_obstacle_cameras", rgbd_camera_ids_,
-                                         std::vector<std::string>{"02", "04", "05"});
+                                         std::vector<std::string>{"01", "02", "03", "04", "05"});
+    pnh_.param<std::vector<std::string>>("rgbd_obstacle_reverse_only_cameras",
+                                         rgbd_reverse_only_ids_,
+                                         std::vector<std::string>{"03"});
     pnh_.param<std::string>("rgbd_obstacle_topic_prefix", rgbd_obstacle_topic_prefix_,
                             "/camera_");
     pnh_.param<double>("rgbd_obstacle_rate", rgbd_obstacle_rate_, 5.0);
@@ -1682,6 +1685,9 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
         RgbdCameraState cam;
         cam.id = id;
         cam.topic = rgbd_obstacle_topic_prefix_ + id + "/depth/points";
+        cam.reverse_only = std::find(rgbd_reverse_only_ids_.begin(),
+                                     rgbd_reverse_only_ids_.end(), id) !=
+                           rgbd_reverse_only_ids_.end();
         cam.filter.setConfig(rgbd_cfg);
         rgbd_cameras_.push_back(std::move(cam));
       }
@@ -2284,6 +2290,15 @@ private:
     if (!has_x || !has_y || !has_z) return;
 
     RgbdCameraState & cam = rgbd_cameras_[index];
+    if (cam.reverse_only) {
+      // 后视相机只在倒车时考虑: 当前发布的指令不是倒车就跳过, 旧体素按时间衰减.
+      double cmd_vx = 0.0;
+      {
+        std::lock_guard<std::mutex> olk(output_mu_);
+        cmd_vx = last_published_cmd_.linear.x;
+      }
+      if (cmd_vx > -0.02) return;
+    }
     const int64_t now_ms = steadyMs();
     const double min_period_ms = 1000.0 / std::max(0.1, rgbd_obstacle_rate_);
     if (cam.last_process_ms != 0 && now_ms - cam.last_process_ms < min_period_ms) return;
@@ -8826,13 +8841,15 @@ private:
   {
     std::string id;
     std::string topic;
+    bool reverse_only = false;
     core::RgbdObstacleFilter filter;
     ros::Subscriber sub;
     ros::Time last_stamp;
     int64_t last_process_ms = 0;
   };
   bool rgbd_obstacle_enabled_ = true;
-  std::vector<std::string> rgbd_camera_ids_ = {"02", "04", "05"};
+  std::vector<std::string> rgbd_camera_ids_ = {"01", "02", "03", "04", "05"};
+  std::vector<std::string> rgbd_reverse_only_ids_ = {"03"};
   std::string rgbd_obstacle_topic_prefix_ = "/camera_";
   double rgbd_obstacle_rate_ = 5.0;
   double rgbd_obstacle_min_range_ = 0.3;

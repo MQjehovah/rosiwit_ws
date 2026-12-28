@@ -271,7 +271,8 @@ voxel_inflation: 0.05
 # RGB-D 点云辅助障碍源 (导航自己订阅 /camera_0X/depth/points; 默认打开)
 # 只进局部代价地图, 不进全局/安全停车/fail-safe; 超时按 decay 自然消失.
 rgbd_obstacle_enabled: true
-rgbd_obstacle_cameras: ["02", "04", "05"]   # 逐路相机号; 01 前平视 / 03 后视默认关
+rgbd_obstacle_cameras: ["01", "02", "03", "04", "05"]   # 五路全开
+rgbd_obstacle_reverse_only_cameras: ["03"]             # 后视相机: 只在倒车 (cmd vx<0) 时计入障碍
 rgbd_obstacle_topic_prefix: "/camera_"
 rgbd_obstacle_rate: 5.0              # 每路最高处理频率 Hz
 rgbd_obstacle_min_range: 0.3         # 距相机原点 3D 距离 m
