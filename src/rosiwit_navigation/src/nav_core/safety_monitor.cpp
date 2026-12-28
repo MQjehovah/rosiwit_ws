@@ -389,11 +389,11 @@ SafetyResult SafetyMonitor::filterWithObservation(
   std::vector<std::pair<double, double>> dynamic_stop;
   std::vector<std::pair<double, double>> dynamic_slow;
   if (config_.dynamic_geometry && !rotating && config_.footprint.size() >= 3) {
-    // 倒车脱困时侧向余量收紧到 2cm: 现场车体贴墙/贴障碍仅 2.9cm 时,
-    // 3cm 余量会让整条侧边上的点把"直倒"每拍判 STOP (恢复 20s 原地不动超时),
-    // 实际车体轮廓并未碰撞. 前进仍保留 3cm, 车体排除框也保证 2cm 内的点已滤掉.
-    double stop_side = std::min(std::max(0.0, config_.side_margin), 0.03);
-    if (cmd.linear_x < 0.0) { stop_side = std::min(stop_side, 0.02); }
+    // 侧向余量收紧到 2cm: 现场车体/覆盖边环贴墙仅 2.8cm 时, 3cm 余量会把
+    // 整条侧边上的墙点判成 STOP, 前进沿墙 / 倒车脱困都会每拍归零 (覆盖只走
+    // 11.7% 就原地不动超时, 恢复 20s 卡死). 车体排除框本身已滤掉 2cm 内的
+    // 自回波, 这里 2cm 与之对齐; 实际车身轮廓仍完整参与停止区判定.
+    double stop_side = std::min(std::max(0.0, config_.side_margin), 0.02);
     buildDynamicStopPolygon(cmd, config_.footprint, config_.brake_decel,
                             config_.reaction_time, config_.stop_margin,
                             stop_side, config_.turn_margin, dynamic_stop);
