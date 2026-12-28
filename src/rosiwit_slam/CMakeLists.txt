@@ -187,6 +187,8 @@ if(ROSIWIT_SLAM_STANDALONE)
     # 走廊打滑诊断仅显式构建，不加入默认产物或 ROS 节点。
     add_executable(corridor_slip_probe EXCLUDE_FROM_ALL tools/corridor_slip_probe.cpp)
     target_link_libraries(corridor_slip_probe PRIVATE rosiwit_slam)
+    add_executable(localization_straight_probe EXCLUDE_FROM_ALL tools/localization_straight_probe.cpp)
+    target_link_libraries(localization_straight_probe PRIVATE rosiwit_slam)
 
     # ---- 测试 (算法独立验证) ----
     enable_testing()
