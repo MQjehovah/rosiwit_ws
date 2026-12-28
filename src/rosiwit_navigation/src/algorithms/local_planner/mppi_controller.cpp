@@ -127,6 +127,7 @@ bool MppiController::initialize(const core::ControllerConfig& config) {
   has_last_pose_ = false;
   has_progress_pose_ = false;
   commit_side_ = 0;
+  align_dir_ = 0;
   idx_ = 0;
   last_ess_ = 0.0;
   last_samples_used_ = 0;
@@ -216,6 +217,7 @@ void MppiController::setPath(const core::Path& path) {
       last_pose.distanceTo(path_in.points[old_idx].pose) < 1.0;
   }
   path_ = path_in;
+  align_dir_ = 0;
   rebuildArcLength();
   const bool was_reverse = reverse_mode_;
   reverse_mode_ = false;
@@ -637,6 +639,80 @@ core::VelocityCommand MppiController::computeVelocityCommand(
   const double dv_win = std::max(1e-6, max_ax_ * dt);
   const double dw_win = std::max(1e-6, max_aw_ * dt);
 
+  // ---- 路径原地旋转段 (velocity_x==0 且位置不变) ----
+  // Hybrid A* 会在起步/中途/终点插入原地旋转基元 (velocity_x=0). 旧实现仍按
+  // 前进采样/速度剖面推演: 路径弧长不增加, 参考点会瞬间跳过整段旋转, 而车被
+  // "必须贴住同一点 + 转向后方"同时拉扯, 输出 0.06m/s 的小圆原地打转, 安全层
+  // 扫掠区随后反复 STOP, 现场表现为"一直转圈圈". 这里对齐 RPP 的语义: 原地
+  // 旋转段只发角速度、不前进, 转到段末朝向后推进到下一段.
+  auto is_rotate_point = [&](size_t i) {
+    return i < np && std::fabs(path_.points[i].velocity_x) < 0.1;
+  };
+  // 当前进度点前一个点若已经是原地旋转, 但车已到达旋转点附近, 推进进度.
+  while (idx_ + 1 < np && is_rotate_point(idx_ + 1) &&
+         pose.distanceTo(path_.points[idx_ + 1].pose) < 0.10) {
+    ++idx_;
+  }
+  if (is_rotate_point(idx_)) {
+    size_t end = idx_;
+    const auto & base = path_.points[idx_].pose;
+    while (end + 1 < np && is_rotate_point(end + 1) &&
+           std::hypot(path_.points[end + 1].pose.x - base.x,
+                      path_.points[end + 1].pose.y - base.y) < 0.03) {
+      ++end;
+    }
+    const double target = path_.points[end].pose.theta;
+    const double err = normAngle(target - pose.theta);
+    if (std::fabs(err) < 0.05) {
+      align_dir_ = 0;
+      idx_ = std::min(end + 1, np - 1);
+      const double clearance_now = clearanceAt(pose, &last_in_collision_);
+      last_goal_error_ = pose.distanceTo(goal);
+      last_nearest_idx_ = idx_;
+      last_clearance_ = clearance_now;
+      last_output_v_ = 0.0;
+      last_output_w_ = 0.0;
+      last_best_v_ = 0.0;
+      last_best_w_ = 0.0;
+      warm_ = false;
+      if (idx_ == end || is_rotate_point(idx_)) {
+        return {0.0, 0.0, 0.0};
+      }
+      // 已推进到下一段运动点, 同拍继续正常跟踪.
+    } else {
+      // 方向只在旋转开始时锁存一次, 中途不反转 (避免过冲后 err 反号来回转).
+      if (align_dir_ == 0) { align_dir_ = err > 0.0 ? 1 : -1; }
+      const double w_raw = align_dir_ * std::min(max_vw_,
+          std::max(0.15, 2.0 * std::fabs(err)));
+      // 按角加速度窗口从上一拍实际下发角速度爬升/收敛.
+      const double w = std::clamp(w_raw, base_w - dw_win, base_w + dw_win);
+      core::Pose2D predicted = integrate(pose, 0.0, w, dt);
+      bool hit = false;
+      const double d = clearanceAt(predicted, &hit, true);
+      last_nearest_idx_ = idx_;
+      last_goal_error_ = pose.distanceTo(goal);
+      last_clearance_ = clearanceAt(pose, &last_in_collision_);
+      last_best_v_ = 0.0;
+      last_best_w_ = w;
+      last_samples_used_ = 0;
+      last_ess_ = 0.0;
+      warm_ = false;
+      if (hit || d <= 1e-6) {
+        hard_stop_requested_ = true;
+        last_validation_failed_ = true;
+        last_fallback_reason_ = "rotation_blocked";
+        last_output_v_ = 0.0;
+        last_output_w_ = 0.0;
+        return {0.0, 0.0, 0.0};
+      }
+      last_output_v_ = 0.0;
+      last_output_w_ = w;
+      return {0.0, 0.0, w};
+    }
+  } else {
+    align_dir_ = 0;
+  }
+
   // Gate docking by remaining arc so dense sampling and coincident turn
   // points cannot delay braking, and closed paths cannot finish at the start.
   const double remaining = arcBetween(idx_, np - 1);
@@ -649,7 +725,10 @@ core::VelocityCommand MppiController::computeVelocityCommand(
     const double sgn = reverse_mode_ ? -1.0 : 1.0;
     const double alpha = normAngle(std::atan2(sgn * (goal.y - pose.y),
                                                 sgn * (goal.x - pose.x)) - pose.theta);
-    const double align = std::clamp((0.65 - std::fabs(alpha)) / 0.4, 0.0, 1.0);
+    // 航向偏差大时不要给极小前进速度 + 最大角速度 (半径几厘米 -> 原地转圈,
+    // 且安全层按前进动态多边形把前右角 2~3cm 外的回波判 STOP). 先原地对准,
+    // 对准后再前进; 小偏差用较宽的线性区, 避免进入"蹭着转"的极限环.
+    const double align = std::clamp((0.45 - std::fabs(alpha)) / 0.30, 0.0, 1.0);
     const double vg = sgn * align * std::min({max_vx_, brake_cap, std::clamp(0.8 * rem, 0.04, 0.30)});
     const double wg = std::clamp(1.8 * alpha, -max_vw_, max_vw_);
     const double vg_lim = std::clamp(vg, base_v - dv_win, base_v + dv_win);
@@ -1136,6 +1215,7 @@ void MppiController::reset() {
   has_progress_pose_ = false;
   has_last_pose_ = false;
   warm_ = false;
+  align_dir_ = 0;
   commit_side_ = 0;
   ref_v_profile_.clear();
   ref_w_profile_.clear();

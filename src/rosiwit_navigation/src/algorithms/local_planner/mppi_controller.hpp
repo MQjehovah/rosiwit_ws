@@ -118,6 +118,7 @@ private:
   bool reverse_mode_{false};
   bool allow_reverse_{true};
   bool warm_{false};                  // nominal_/resid_w_ 是上一拍的解 (可左移热启动)
+  int align_dir_{0};                  // 路径原地旋转段: 锁存转向方向, 避免过冲后来回翻
   int commit_side_{0};                // 选边: +1 右绕 / -1 左绕 / 0 未选
   bool ref_blocked_{false};           // 参考轨迹 (贴剖面不转向) 被障碍挡住
   size_t idx_{0};

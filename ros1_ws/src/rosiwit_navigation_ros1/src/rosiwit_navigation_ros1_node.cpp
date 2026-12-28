@@ -7348,7 +7348,7 @@ private:
           ROS_WARN("[recovery] safety-stop reverse escape unavailable, holding for obstacle clear");
           resetRecovery();
           safety_stop_since_ = ros::Time::now();
-          safety_waiting_ = true;
+          beginSafetyWait();
           publishHardStop();
         }
         return;
@@ -8186,6 +8186,21 @@ private:
       }
     }
 
+    // ---- 安全等待态: 障碍仍在触发区内就保持硬停, 不跑控制器 ----
+    if (safety_waiting_ && recovery_stage_ == RecoveryStage::NONE) {
+      if (safetyWaitBlocked()) {
+        publishHardStop();
+        return;
+      }
+      safety_waiting_ = false;
+      safety_stop_since_ = ros::Time();
+      last_motion_stamp_ = ros::Time::now();
+      if (task_active_) {
+        action_task_.noteMotion(toCorePose(current_pose_), ros::Time::now().toSec());
+      }
+      ROS_INFO("[rosiwit_navigation_ros1] safety obstacle cleared, resuming task");
+    }
+
     // ---- 阻塞兜底: 安全层持续停住 / 有指令但底盘不动 -> 等待或恢复 ----
     const bool safety_stopped = safety_enabled_ && !last_cmd_input_zero_ &&
       (last_safety_scale_ <= 0.01 || last_safety_state_ == "CLEARANCE_STOP");
@@ -8218,20 +8233,16 @@ private:
             safety_stop_since_ = ros::Time();
             return;
           }
-          if (!safety_waiting_) {
-            safety_waiting_ = true;
-            ROS_WARN("[rosiwit_navigation_ros1] safety stop %.1fs, waiting for obstacle to clear",
-                     safety_stop_timeout_);
-          }
+          beginSafetyWait();
+          ROS_WARN("[rosiwit_navigation_ros1] safety stop %.1fs, holding until obstacle clears",
+                   safety_stop_timeout_);
+          publishHardStop();
+          return;
         }
       } else {
         safety_stop_since_ = ros::Time();
-        if (safety_waiting_) {
-          safety_waiting_ = false;
-          ROS_INFO("[rosiwit_navigation_ros1] safety stop cleared, resuming task");
-        }
       }
-      if (!safety_stopped && !last_motion_stamp_.isZero() &&
+      if (!safety_stopped && !safety_waiting_ && !last_motion_stamp_.isZero() &&
           (now - last_motion_stamp_).toSec() > no_progress_timeout_) {
         last_motion_stamp_ = now;   // 防止重复触发
         std::string diag = "n/a";
@@ -8242,8 +8253,9 @@ private:
         ROS_WARN("[rosiwit_navigation_ros1] no motion for %.1fs, start reverse recovery (%s)",
                  no_progress_timeout_, diag.c_str());
         if (startRecovery(/*direct_reverse=*/true, /*allow_blind_reverse=*/true)) { return; }
-        // 恢复预算用完后不直接判死，保持等待（障碍移走/人工干预后可继续）。
-        safety_waiting_ = true;
+        // 恢复预算用完后先保持等待, 避免每拍继续输出控制器原地转圈指令;
+        // 若没有可等待的安全区 (例如纯卡死), 下一拍复核为已清除后继续尝试.
+        beginSafetyWait();
         publishHardStop();
         return;
       }
@@ -8320,8 +8332,9 @@ private:
         }
         ROS_WARN("[movebase_iface] 超过 %.0f 秒没有进展且恢复预算用完，等待障碍清除",
                  movebase_stuck_timeout_);
-        safety_waiting_ = true;
+        beginSafetyWait();
         action_task_.noteMotion(toCorePose(current_pose_), ros::Time::now().toSec());
+        publishHardStop();
         return;
       }
       // 原地旋转 (navi_cmd=6 / 单点末端对齐) 与倒车 (navi_cmd=7):
@@ -8716,6 +8729,63 @@ private:
     return toRosTwist(out);
   }
 
+  // 安全停车/恢复预算耗尽后进入真正的等待态: 记住触发 STOP 的安全区,
+  // 每拍直接用最新 scan 复核障碍是否仍在区内. 旧实现只设 safety_waiting_ 标志,
+  // 下一拍 publishHardStop 把最后输入变成 0 -> applySafety 直接 PASS ->
+  // safety_stopped 变 false -> 误清标志并继续跑控制器, 形成"停一下又原地
+  // 转圈/蹭动"的循环.
+  void beginSafetyWait()
+  {
+    safety_waiting_ = true;
+    safety_wait_poly_ = safety_monitor_.lastStopPolygon();
+    safety_wait_kind_ = safety_monitor_.lastGeometryKind();
+    safety_wait_clear_frames_ = 0;
+  }
+
+  bool safetyWaitBlocked()
+  {
+    if (!safety_enabled_) { return false; }
+    snapshotScan();
+    const auto & pts = tick_safety_override_.empty() ? tick_scan_ : tick_safety_override_;
+    const ros::Time now = ros::Time::now();
+    if (pts.empty() || tick_scan_stamp_.isZero() || tick_scan_stamp_ > now ||
+        (now - tick_scan_stamp_).toSec() > safety_source_timeout_) {
+      safety_wait_clear_frames_ = 0;
+      return true;
+    }
+    const core::SafetyMonitorConfig & cfg = safety_monitor_.config();
+    const double px = current_pose_.pose.position.x;
+    const double py = current_pose_.pose.position.y;
+    const double yaw = yawFromQuat(current_pose_.pose.orientation);
+    const double cy = std::cos(yaw), sy = std::sin(yaw);
+    const bool use_circle = safety_wait_kind_ == "rotation_sweep" &&
+      cfg.stop_radius_rotation > 0.0;
+    if (!use_circle && safety_wait_poly_.empty()) { return false; }
+    const double r2 = use_circle ? cfg.stop_radius_rotation * cfg.stop_radius_rotation : 0.0;
+    int hits = 0;
+    for (const auto & p : pts) {
+      if (!std::isfinite(p.x) || !std::isfinite(p.y)) { continue; }
+      const double dx = p.x - px;
+      const double dy = p.y - py;
+      const double bx = cy * dx + sy * dy;
+      const double by = -sy * dx + cy * dy;
+      if (bx * bx + by * by < safety_self_filter_radius_ * safety_self_filter_radius_) { continue; }
+      if (!body_polygon_.empty() && core::pointInPolygon(bx, by, body_polygon_)) { continue; }
+      if (use_circle) {
+        if (bx * bx + by * by <= r2) { ++hits; }
+      } else if (core::pointInPolygon(bx, by, safety_wait_poly_)) {
+        ++hits;
+      }
+    }
+    if (hits > cfg.stop_max_points) {
+      safety_wait_clear_frames_ = 0;
+      return true;
+    }
+    const int need = std::max(1, cfg.stop_release_frames);
+    if (++safety_wait_clear_frames_ < need) { return true; }
+    return false;
+  }
+
   void stopNavigation()
   {
     std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
@@ -8749,6 +8819,9 @@ private:
     last_motion_stamp_ = ros::Time();
     safety_stop_since_ = ros::Time();
     safety_waiting_ = false;
+    safety_wait_poly_.clear();
+    safety_wait_kind_.clear();
+    safety_wait_clear_frames_ = 0;
     // 取消/结束导航时必须同时作废在途的异步规划, 否则 pollPlanning 会把这个
     // 结果 applyPlanningResult() 回来, 让已经停止的任务重新跑起来.
     // ⚠ 2026-10-28: 只作废 generation 不够 —— pollPlanning 在"generation 不匹配"分支里
@@ -9325,6 +9398,9 @@ private:
   ros::Time safety_stop_since_;
   double safety_stop_timeout_ = 2.0;
   bool safety_waiting_ = false;
+  std::vector<std::pair<double, double>> safety_wait_poly_;
+  std::string safety_wait_kind_;
+  int safety_wait_clear_frames_ = 0;
 
   // 定位健康: 丢失 -> 停车, 匹配度低 -> 限速
   ros::Subscriber slam_info_sub_;
