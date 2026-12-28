@@ -170,6 +170,7 @@ localization:
   motion_quality:
     mode: "apply"                   # 轮速置信度策略，可选 off、observe、apply
     ground_vo: "off"                # 地面 VO 辅助，启用还需 global.input.use_vo_odom
+    body_fixed_guard: "apply"       # 随车回波保护，需里程计。off 关闭，observe 只统计，apply 有背景证据才滤点，疑似帧禁写图
     max_axis_error_m: 0.5           # 沿轴误差预算
 
   # ── 2.4  配准 · 局部目标与点云存储

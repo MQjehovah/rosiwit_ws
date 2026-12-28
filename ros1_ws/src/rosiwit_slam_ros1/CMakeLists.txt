@@ -177,8 +177,8 @@ if(CATKIN_ENABLE_TESTING)
 
     # ---- 核心算法库 (src/rosiwit_slam) 的单测 ----
     # 以前只在核心的 STANDALONE 构建里跑 (需要单独 cmake), catkin_make run_tests 看不到。
-    # 这里接入与工作图 / 定位流水线相关的单测 (随各批新增, 现为 22 个): 从 test_slam_base_sync 到 test_voxel_trace。
-    foreach(slam_test test_slam_base_sync test_slam_pipeline test_map_store test_pcd_map_manager test_working_map_io test_map_model test_grid_map_io test_map_policy test_w_channel test_map_evidence test_lidar_beams test_ray_surface test_view_voting test_unit_settlement test_observation_ledger test_working_map_visits test_change_learning test_stable_structure_verifier test_bridge_controller test_voxel_trace)
+    # 这里接入与工作图 / 定位流水线相关的单测。
+    foreach(slam_test test_slam_base_sync test_slam_pipeline test_map_store test_pcd_map_manager test_working_map_io test_map_model test_grid_map_io test_map_policy test_w_channel test_map_evidence test_lidar_beams test_ray_surface test_view_voting test_unit_settlement test_observation_ledger test_working_map_visits test_change_learning test_stable_structure_verifier test_bridge_controller test_voxel_trace test_body_fixed_guard)
         catkin_add_gtest(${slam_test}
             ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_slam/test/${slam_test}.cpp)
         if(TARGET ${slam_test})

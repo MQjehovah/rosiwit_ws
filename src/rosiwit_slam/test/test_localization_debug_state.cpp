@@ -66,6 +66,8 @@ TEST(LocalizationDebugState, DefaultPipelineReportsReadableState) {
     expectContains(js, "\"map_maintainer\": \"none\"");
     expectContains(js, "\"corridor_relock\": true");          // CorridorRelockConfig 默认开
     expectContains(js, "\"dynamic_removal\": false");
+    expectContains(js, "\"body_fixed_guard\": \"off\"");
+    expectContains(js, "\"body_fixed_block_write\": false");
     expectContains(js, "\"pose_fusion\": \"direct\"");
     expectContains(js, "\"relocalizer\": \"none\"");
 
@@ -81,6 +83,9 @@ TEST(LocalizationDebugState, SwitchesReflectEffectiveConfig) {
     {
         std::ofstream f(cfg);
         f << "localization:\n"
+             "  odom_mode: fuse\n"
+             "  motion_quality:\n"
+             "    body_fixed_guard: apply\n"
              "  pipeline:\n"
              "    relocalizer: none\n"
              "    motion_prior: constant_velocity\n"
@@ -121,6 +126,7 @@ TEST(LocalizationDebugState, SwitchesReflectEffectiveConfig) {
     ASSERT_TRUE(reindentJson(js, 0, false, re)) << js;
 
     expectContains(js, "\"session_submap\": false");
+    expectContains(js, "\"body_fixed_guard\": \"apply\"");
     expectContains(js, "\"self_update\": true");             // 配了 overlay 维护器且不是影子模式
     expectContains(js, "\"self_update_shadow\": false");
     expectContains(js, "\"map_maintainer\": \"overlay\"");

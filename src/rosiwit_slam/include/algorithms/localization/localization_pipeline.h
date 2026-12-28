@@ -36,6 +36,7 @@
 #include "algorithms/localization/bridge_controller.h"
 #include "algorithms/localization/local_map/stable_structure_verifier.h"
 #include "algorithms/localization/dynamic/voxel_visibility_filter.h"
+#include "algorithms/localization/dynamic/body_fixed_guard.h"
 #include "algorithms/localization/landmark/landmark_axis_tracker.h"
 #include "algorithms/localization/landmark/intensity_landmark_map.h"
 #include "slam_core/i_map_store.h"
@@ -403,6 +404,10 @@ private:
     // 动态点剔除 (experimental.dynamic_removal, 默认关): 只影响**匹配用**扫描,
     // 写图仍用原始 scan —— 否则新静态结构会被自己的过滤挡住, 永远确认不了。
     DynamicRemovalConfig m_dynamic_removal_cfg;
+    SlipMode m_body_fixed_mode = SlipMode::Off;
+    BodyFixedGuard m_body_fixed;
+    std::atomic<bool> m_body_fixed_block{false};
+    std::atomic<size_t> m_body_candidates{0}, m_body_background{0}, m_body_removed{0};
     std::unique_ptr<VoxelVisibilityFilter> m_dynamic_filter;
     // 沿弱轴 landmark 连续跟踪 (experimental.corridor_landmark, 默认关):
     // 每帧一维观测 -> 只挪沿轴分量; 不 reset 先验/融合/子图, 不重锚。

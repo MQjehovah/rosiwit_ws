@@ -519,6 +519,7 @@ bool LocalizationPipeline::init(const std::string& config_path) {
         if (auto mq = loc["motion_quality"]) {
             m_quality_mode = slipMode(getv<std::string>(mq,"mode","off"));
             m_ground_mode = slipMode(getv<std::string>(mq,"ground_vo","off"));
+            m_body_fixed_mode = slipMode(getv<std::string>(mq,"body_fixed_guard","off"));
             m_slip_limit = std::max(.05, getv<double>(mq,"max_axis_error_m",.5));
         }
         if (auto cc = loc["corridor"]) {
@@ -2135,7 +2136,7 @@ bridge::Forbidden LocalizationPipeline::bridgeForbidden(bool corridor_weak_hold)
     f.rollback_window = m_reanchor_rollback.valid;
     f.elevator = m_elevator_2d_primary.load() || m_elevator_lock.load() ||
                  m_elevator_phase.load() != static_cast<int>(ElevatorHandoverPhase::Off);
-    f.corridor_degenerate = corridor_weak_hold || m_slip_block.load();     // 走廊态 != Normal 或多假设 belief 激活
+    f.corridor_degenerate = corridor_weak_hold || m_slip_block.load() || m_body_fixed_block.load();
     f.lost = (m_status.load() == LOST);
     f.false_lock = m_hyp.ambiguous();
     return f;
@@ -3619,6 +3620,7 @@ void LocalizationPipeline::onOdom(const PoseStamped& odom) {
     // 单一开关: localization.odom_mode: fuse. none 时既不给运动先验, 也不给融合层.
     if (m_quality_enabled) m_quality.onWheel(odom);
     if (!m_odom_fuse) return;
+    if (m_body_fixed_mode != SlipMode::Off) m_body_fixed.onOdom(odom);
     WheelAid aid;
     if (m_quality_mode == SlipMode::Apply) {
         const bool ground = m_ground_mode == SlipMode::Apply;
@@ -4507,6 +4509,9 @@ bool LocalizationPipeline::corridorBaseOnlyActive() const {
 }
 
 void LocalizationPipeline::resetCorridorState() {
+    m_body_fixed.reset();
+    m_body_fixed_block.store(false);
+    m_body_candidates = m_body_background = m_body_removed = 0;
     if (m_corridor_worker) m_corridor_worker->cancel();   // 换图/绝对重锚: 在途旧结果作废
     ++m_corridor_epoch;
     ++m_corridor_pose_version;
@@ -5257,7 +5262,8 @@ void LocalizationPipeline::kickGlobalReloc() {
 // 同时"回桩/切图"这种最该结算的时刻根本没人管。
 // 现在四类理由都进同一个函数, 各自计数, 现场用 loc_stats 就能看出谁在触发。
 size_t LocalizationPipeline::settleSubmap(SettleReason why, const PoseStamped& at) {
-    if (m_slip_block.load() && why != SettleReason::Untrusted && why != SettleReason::MapSwitch)
+    if ((m_slip_block.load() || m_body_fixed_block.load()) &&
+        why != SettleReason::Untrusted && why != SettleReason::MapSwitch)
         return 0;
     const int idx = static_cast<int>(why);
     ++m_settle_calls[idx];
@@ -5596,6 +5602,25 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     // 帧首/帧末位姿先补偿到帧末坐标系.
     CloudType::Ptr ground_scan;   // 裁剪前 (含地面), 只给 ground_plane 用
     CloudType::Ptr scan = prepareScan(f, guess, &ground_scan);
+    // Compare in the same body frame as onOdom(), before any map-based
+    // filtering. A suspect raw frame must not re-enter via re-deskew or rays.
+    BodyFixedGuard::Result body;
+    if (m_body_fixed_mode != SlipMode::Off && m_odom_fuse && !have_elevator_pose) {
+        body = m_body_fixed.inspect(scan, f.end_time, std::max(50, m_matcher_cfg.min_match_points),
+                                   m_body_fixed_mode == SlipMode::Apply, m_matcher_cfg.scanVoxel());
+        scan = body.scan;
+    }
+    m_body_candidates = body.candidates;
+    m_body_background = body.background;
+    m_body_removed = body.removed;
+    if (m_body_fixed_block.exchange(body.block_write) != body.block_write) {
+        ++m_probe_segment;
+        m_reanchor_arbiter.reset();
+        if (m_maintainer) m_maintainer->noteTrackingInterrupted();
+        diag::log('I',"LocPipeline","body_fixed block_write="+std::to_string(body.block_write)+
+                  " cells="+std::to_string(body.candidates)+" background="+std::to_string(body.background)+
+                  " removed="+std::to_string(body.removed));
+    }
     // 动态点剔除只作用于**匹配用**扫描; 写图/子图仍用原始 scan。
     // (否则新静态结构会被自己的过滤挡住, 永远确认不了 -> 动态区无法清除。)
     CloudType::Ptr match_scan = scan;
@@ -6077,7 +6102,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         // keep_prior: "预测位姿本身就是证据" 的被接收帧 —— 位姿按预测走, 不采纳 ICP 修正
         // (localization_accept.h). 融合层把它当零新息的观测: 位姿不动, 协方差按可观测方向收缩.
         bool keep_prior = false;
-        accepted = ok && acceptMatch(res, scan, guess, &reject_reason, &keep_prior);
+        accepted = ok && acceptMatch(res, match_scan, guess, &reject_reason, &keep_prior);
         const bool belief_managed_consensus =
             m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
             m_corridor_belief.active();
@@ -7847,7 +7872,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         (m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
          m_corridor_belief.active());
     const bool corridor_write_ok =
-        !m_slip_block.load() && !(m_corridor_block_write && corridor_weak_hold);
+        !body.block_write && !m_slip_block.load() && !(m_corridor_block_write && corridor_weak_hold);
     m_frame_perf->mark(2);     // post 子阶段: 输出限速 之后
     // ---- 子图窗口锚 (2026-11-25) ----
     // 判据都不看点数(对接工位只有 ~200 点但位姿是对的):
@@ -8046,7 +8071,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     obs_ledger::ObservationRef frame_obs = makeFrameObservation(out_pose, f.end_time, false);
     DeskewModel deskew_model;
     std::shared_ptr<const BeamRays> rays_write;     // 写图门放行时才计算
-    if ((m_maintainer || m_session_map_enabled) && res.converged) {
+    if (!body.block_write && (m_maintainer || m_session_map_enabled) && res.converged) {
         // ★写图用融合输出位姿 (与发布/闭环一致): res.pose 在弱观测区是谷底自由量,
         //   按它写入会把棘轮/侧偏烙进子图与 w 账本 (2026-11-26 扇形根因)。
         // 去畸变模型只建一次: 写图点云和光束表共用同一套插值 (光心 = 同一变换作用在雷达原点上)。
@@ -8113,7 +8138,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             const bool forbidden_clear = !bridgeForbidden(corridor_weak_hold).any();
             verified_pass = m_policy.canWriteVerifiedFrame(forbidden_clear, true, !bd.over_budget, quality_verified);
         }
-        const bool wg_pass = origin_pass || verified_pass;
+        const bool wg_pass = !body.block_write && (origin_pass || verified_pass);
         write_pending = wg_pass;
         if (verified_pass && !origin_pass) frame_obs.area = m_bridge_stable.area;
         // [write_gate] 诊断 (5s 限频): 直接看是哪一组卡住
@@ -8972,7 +8997,7 @@ std::string LocalizationPipeline::debugStatsJson() {
         w.num("last_anchor", s.last_anchor, 3);
         w.integer("recovery_frames", s.recovery);
         w.boolean("would_block", s.blocked);
-        w.boolean("write_blocked", m_slip_block.load());
+        w.boolean("write_blocked", m_slip_block.load() || m_body_fixed_block.load());
         w.endObject();
     }
     w.beginObject("switches");
@@ -8985,6 +9010,12 @@ std::string LocalizationPipeline::debugStatsJson() {
     w.boolean("corridor_blocks_map_write", m_corridor_block_write);
     w.boolean("corridor_base_only", m_corridor_base_only);
     w.boolean("dynamic_removal", m_dynamic_removal_cfg.enabled);
+    w.str("body_fixed_guard", m_body_fixed_mode == SlipMode::Apply ? "apply" :
+          (m_body_fixed_mode == SlipMode::Observe ? "observe" : "off"));
+    w.boolean("body_fixed_block_write", m_body_fixed_block.load());
+    w.integer("body_fixed_cells", m_body_candidates.load());
+    w.integer("body_fixed_background", m_body_background.load());
+    w.integer("body_fixed_removed", m_body_removed.load());
     w.boolean("elevator_active", m_elevator_active.load());
     w.boolean("elevator_lock", m_elevator_lock.load());
     w.num("elevator_z", m_elevator_z.load(), 3);
