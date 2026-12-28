@@ -175,6 +175,9 @@ let controls: OrbitControls | null = null
 let raf = 0
 let resizeObserver: ResizeObserver | null = null
 let floorGrid: THREE.GridHelper | null = null
+let originAxes: THREE.AxesHelper | null = null
+let groundZ = 0
+let appliedGroundZ = NaN
 
 /** 本地 PCD 文件不再单独占用固定图层，全部作为显示项渲染 */
 const robotLayer = new RobotLayer()
@@ -290,6 +293,33 @@ const warnedIntensity = new Set<string>()
 const pendingGroup = new THREE.Group()
 const groundPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0)
 const raycaster = new THREE.Raycaster()
+
+/**
+ * 机器人 base_footprint 的 z 不一定等于 0（设备 TF map→base_footprint 约 0.16m）。
+ * 2D 栅格、地面网格、轨迹、路径和导航叠加层都统一跟随这个地面高度，
+ * 避免地图/路径与地面网格、机器人本体分层。
+ */
+function applyGroundZ(z: number): void {
+  if (!Number.isFinite(z)) return
+  if (Number.isFinite(appliedGroundZ) && Math.abs(appliedGroundZ - z) < 0.0005) {
+    groundZ = z
+    return
+  }
+  groundZ = z
+  appliedGroundZ = z
+  if (floorGrid) floorGrid.position.z = z - 0.005
+  if (originAxes) originAxes.position.z = z + 0.03
+  groundPlane.constant = -z
+  trailLayer.object.position.z = z
+  navDebugLayer.object.position.z = z
+  for (const entry of dynamicLayers.values()) {
+    if (entry.layer instanceof GridMapLayer) {
+      entry.layer.object.position.z = z
+    } else if (entry.layer instanceof PathLayer && entry.layer.object.userData.mapGround) {
+      entry.layer.object.position.z = z
+    }
+  }
+}
 
 const measureGroup = new THREE.Group()
 const MAX_MEASURE_DOTS = 32
@@ -568,6 +598,7 @@ function ensureDynamic(topic: string, rendererKind: string): DynamicLayer | null
     return null
   }
   const entry = { renderer: rendererKind, layer }
+  if (layer instanceof GridMapLayer) layer.object.position.z = groundZ
   dynamicLayers.set(topic, entry)
   if (scene) scene.add(layer.object)
   return entry
@@ -739,6 +770,9 @@ function applyTopicPath(p: { stream: string; frame: string; poses: Array<{ x: nu
   entry.layer.setColor(hexColor(d.color))
   entry.layer.setVisible(true)
   placeInMap(entry.layer.object, p.frame)
+  const mapGround = !p.frame || p.frame === 'map' || p.frame === 'world'
+  entry.layer.object.userData.mapGround = mapGround
+  if (mapGround) entry.layer.object.position.z = groundZ
 }
 
 function applyTopicPolygon(p: { stream: string; frame: string; xy: Float32Array }): void {
@@ -761,6 +795,9 @@ function applyTopicPolygon(p: { stream: string; frame: string; xy: Float32Array 
   entry.layer.setColor(hexColor(d.color))
   entry.layer.setVisible(true)
   placeInMap(entry.layer.object, p.frame)
+  const mapGround = !p.frame || p.frame === 'map' || p.frame === 'world'
+  entry.layer.object.userData.mapGround = mapGround
+  if (mapGround) entry.layer.object.position.z = groundZ
 }
 
 function bindTopics(): void {
@@ -861,9 +898,9 @@ function setupScene(): void {
   ;(grid.material as THREE.Material).opacity = 0.7
   scene.add(grid)
 
-  const origin = new THREE.AxesHelper(2)
-  origin.position.z = 0.03
-  scene.add(origin)
+  originAxes = new THREE.AxesHelper(2)
+  originAxes.position.z = groundZ + 0.03
+  scene.add(originAxes)
 
   scene.add(new THREE.HemisphereLight(0xd8ecff, 0x091018, 1.4))
   const sun = new THREE.DirectionalLight(0xffffff, 1.2)
@@ -1057,7 +1094,7 @@ function runProbe(event: PointerEvent): void {
     colorMode: '',
     grid,
   }
-  probeGroup.position.set(ground.x, ground.y, 0.05)
+  probeGroup.position.set(ground.x, ground.y, groundZ + 0.05)
   probeGroup.visible = true
 }
 
@@ -1252,10 +1289,7 @@ function animate(): void {
     const [roll, pitch, yaw] = quatToRpy(tf.q)
     // base_footprint 才是接地点；用它的 z 把模型放到地面，而不是 base_link 车体中心
     robotLayer.setPose(tf.t[0], tf.t[1], yaw, tf.t[2])
-    if (floorGrid) {
-      const z = tf.t[2] - 0.005
-      if (Math.abs(floorGrid.position.z - z) > 0.002) floorGrid.position.z = z
-    }
+    applyGroundZ(tf.t[2])
     if (now - lastRobotPublish > 100) {
       lastRobotPublish = now
       state.robot = {
@@ -1272,6 +1306,7 @@ function animate(): void {
   } else if (state.slamTime > 0) {
     const pose = state.slam.robot_pose
     robotLayer.setPose(pose.x, pose.y, pose.theta)
+    applyGroundZ(0)
     if (now - lastRobotPublish > 100) {
       lastRobotPublish = now
       state.robot = {
@@ -1406,7 +1441,7 @@ watch(
   (pose) => {
     pendingGroup.visible = !!pose
     if (pose) {
-      pendingGroup.position.set(pose.x, pose.y, 0.06)
+      pendingGroup.position.set(pose.x, pose.y, groundZ + 0.06)
       pendingGroup.rotation.z = pose.theta
     }
   },

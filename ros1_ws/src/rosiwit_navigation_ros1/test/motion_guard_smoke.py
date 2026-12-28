@@ -96,11 +96,22 @@ assert abs(math.atan2(math.sin(a+1.486),math.cos(a+1.486))) < .06
 send(x+1.2*math.cos(a),y+1.2*math.sin(a),a)
 step(1.3,True)
 assert cmds and max(c[1] for c in cmds)>.01
-# A single isolated beam must reach the safety layer.
+# A single isolated beam must reach the safety layer.  A safety stop timeout
+# must run reverse recovery (linear.x < 0), not fail the task; after the
+# obstacle clears the same task resumes and succeeds.
 s.ranges[400] = .70
 started = time.time()
-step(5.3,True)
+step(6.0,True)
 after = [c for c in cmds if c[0]>started+.3]
 print('near obstacle',events[-6:],len(after),cmds[-2:])
-assert after and max(abs(c[1])+abs(c[2]) for c in after)<1e-6
-assert 'FAILED_SAFETY_STOP' in events
+assert 'FAILED_SAFETY_STOP' not in events
+reverse_cmds = [c for c in cmds if c[0]>started+.3 and c[1] < -0.01]
+print('reverse recovery cmds',len(reverse_cmds))
+assert reverse_cmds
+s.ranges[400] = 4.0
+resumed = time.time()
+step(12.,True)
+resumed_cmds = [c for c in cmds if c[0]>resumed+.1 and (abs(c[1])>.01 or abs(c[2])>.01)]
+print('resumed',events[-6:],len(resumed_cmds),cmds[-2:])
+assert resumed_cmds
+assert 'SUCCEEDED' in events

@@ -235,6 +235,11 @@ private:
     pnh_.param<double>("regulated_linear_scaling_min_speed", regulated_linear_scaling_min_speed_, 0.2);
     pnh_.param<double>("approach_velocity_scaling_dist", approach_velocity_scaling_dist_, 0.6);
     pnh_.param<double>("min_approach_linear_velocity", min_approach_linear_velocity_, 0.05);
+    // RPP path-following obstacle avoidance must see obstacles before the safety
+    // stop margin (front footprint + safety_stop_margin) is entered. Otherwise
+    // the controller follows a path with only footprint clearance, safety stop
+    // triggers, and the robot deadlocks close to the obstacle.
+    pnh_.param<double>("rpp_front_safety_margin", rpp_front_safety_margin_, 0.15);
     // 门区直穿 (窄口 lane / door mode)
     pnh_.param<bool>("door_lane_enabled", door_lane_enabled_, true);
     pnh_.param<double>("lane_width", lane_width_, 0.95);
@@ -1134,6 +1139,18 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     c.dwa_weight_stall = dwa_weight_stall_;
   }
 
+  static core::Footprint extendFrontFootprint(const core::Footprint & poly, double margin)
+  {
+    if (poly.empty() || margin <= 1e-6) return poly;
+    double max_x = poly.front().first;
+    for (const auto & p : poly) max_x = std::max(max_x, p.first);
+    core::Footprint out = poly;
+    for (auto & p : out) {
+      if (p.first >= max_x - 1e-6) p.first += margin;
+    }
+    return out;
+  }
+
   bool initController(const std::string & name,
                       std::unique_ptr<core::IControllerStrategy> & out,
                       bool allow_reverse)
@@ -1189,6 +1206,9 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     cfg.kinematics.max_velocity_x = max_velocity_x_;
     cfg.kinematics.max_velocity_theta = max_velocity_theta_;
     cfg.footprint = controller_footprint_;
+    if (name == "rpp" && !cfg.footprint.empty() && rpp_front_safety_margin_ > 1e-6) {
+      cfg.footprint = extendFrontFootprint(cfg.footprint, rpp_front_safety_margin_);
+    }
     // 模型型控制器 (LQR) 的离散 dt 由控制频率决定, 不在控制器里硬编码
     cfg.control_dt = 1.0 / std::max(1.0, controller_frequency_);
     // ---- TEB 参数 (从 yaml 同名键读取; 未配置时用 ControllerConfig 的默认值) ----
@@ -2634,8 +2654,13 @@ private:
     const double before_clearance = shaped_ros.linear.x;
     if (limit_clearance && !teleopActive()) shaped_ros = applyClearanceSpeedLimit(shaped_ros);
     auto out = applySafety(shaped_ros, teleopActive());
+    // 近障限速把线速度压零后，MPPI 仍可能留下一个很小的角速度（如 0.04rad/s），
+    // 低于底盘死区/运动响应看门狗阈值，机器人实际上不动；旧条件要求角速度 <1e-4，
+    // 因此不会进入 CLEARANCE_STOP，也不会触发倒车恢复，表现为原地卡死。
+    const double clearance_angular_deadband =
+        std::max(0.06, std::abs(deadband_velocity_w_));
     if (std::abs(before_clearance) >= 1e-3 && shaped_ros.linear.x == 0.0 &&
-        std::abs(out.angular.z) < 1e-4 && !last_safety_hard_stop_) {
+        std::abs(out.angular.z) < clearance_angular_deadband && !last_safety_hard_stop_) {
       out = geometry_msgs::Twist();
       last_safety_state_ = "CLEARANCE_STOP";
       last_safety_scale_ = 0.0;
@@ -2951,9 +2976,10 @@ private:
   {
     std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
     if (!mb_ || !mb_->hasGoal(goal.request_id)) return;
-    ROS_INFO("[movebase_iface] 收到 navi_cmd=%d vel=%.2f poses=%zu file='%s'",
+    ROS_INFO("[movebase_iface] 收到 navi_cmd=%d vel=%.2f poses=%zu file='%s' "
+             "path_segment_index=%ld path_index=%ld",
              goal.navi_cmd, goal.robot_vel, goal.tracking_path.size(),
-             goal.file_path.c_str());
+             goal.file_path.c_str(), goal.path_segment_index, goal.path_index);
     // 把起点/终点打出来: 只有这样才能区分"APP 让车去远处"和"APP 发了个原地目标"
     // (实测 2026-10-31: 连续几条 navi_cmd 都在同一个点 '到达', 车其实没动)。
     if (!goal.tracking_path.empty()) {
@@ -3484,10 +3510,21 @@ private:
       // 这些点串起来的下标).
       follow_progress_.setSegments(segments);
       // path_index 只作用于起始段 (厂商语义), 切片后回写这一段.
+      const size_t segment_points_before = follow_segments_[start].size();
       follow_segments_[start] = movebase::slicePath(
         follow_segments_[start], std::max<long>(0, action_cmd_.path_index));
       if (follow_segments_[start].size() < 2) {
-        failTask(movebase::RESULT_POSE_ERROR, "FAILED_POSE");
+        // path_index 落在段末/段外：没有剩余路径可跟踪。旧实现返回
+        // RESULT_POSE_ERROR(-1)，业务层会误报 0x30400002“导航侧位姿获取异常”。
+        // 没有剩余路径时按“该段已完成”返回成功，而不是伪造定位故障。
+        if (segment_points_before > 0 && action_cmd_.path_index >=
+            static_cast<long>(segment_points_before) - 1) {
+          ROS_INFO("[movebase_iface] path_segment=%zu path_index=%ld 已到段末 (%zu 点)，按该段完成处理",
+                   start, action_cmd_.path_index, segment_points_before);
+          finishTask(movebase::RESULT_SUCCESS);
+          return;
+        }
+        failTask(movebase::RESULT_PLAN_FAILED, "FAILED_PATH_EMPTY");
         return;
       }
       follow_progress_.beginSegment(
@@ -4812,6 +4849,7 @@ private:
     if (coverage_active_) { return coverage_state_; }
     if (recovery_stage_ != RecoveryStage::NONE) { return "RECOVERY"; }
     if (planning_active_) { return "PLANNING"; }
+    if (safety_waiting_) { return "WAITING_OBSTACLE"; }
     if (is_navigating_) { return "NAVIGATING"; }
     if (goal_status_.rfind("FAILED", 0) == 0) { return "FAILED"; }
     if (goal_status_.rfind("STOPPED", 0) == 0) { return "STOPPED"; }
@@ -6377,6 +6415,8 @@ private:
     ++recovery_plan_gen_;
     discardRecoveryPlan();
     recovery_stage_ = RecoveryStage::NONE;
+    recovery_direct_reverse_ = false;
+    recovery_allow_blind_reverse_ = false;
     recovery_core_path_.points.clear();
     if (recovery_controller_) { recovery_controller_->reset(); }
     recovery_started_ = ros::Time(0);
@@ -6701,7 +6741,7 @@ private:
     return out;
   }
 
-  bool startRecovery()
+  bool startRecovery(bool direct_reverse = false, bool allow_blind_reverse = false)
   {
     if (!recovery_enabled_ || coverage_active_ ||
         recovery_attempts_ >= recovery_max_attempts_) {
@@ -6735,14 +6775,21 @@ private:
       --recovery_attempts_;
       return false;
     }
-    // 先做 nav2 式系统级恢复: 清代价地图 -> 原地转 -> 等待,
-    // 然后才用反向 Hybrid A* 找逃逸路径 (原来的唯一手段).
+    // 安全停车触发的恢复直接倒车退出，不再先原地旋转（近障时旋转扫掠区
+    // 必然被安全层挡住，白等 2s+ 且无法脱困）。普通无运动恢复保持原流程。
+    recovery_direct_reverse_ = direct_reverse;
+    recovery_allow_blind_reverse_ = allow_blind_reverse;
     recovery_spin_angle_ = recovery_spin_angle_deg_ * M_PI / 180.0;
     recovery_stage_ = RecoveryStage::CLEAR;
     recovery_phase_since_ = ros::Time::now();
-    ROS_WARN("[recovery] %d/%d: clear costmaps -> spin %.0fdeg -> wait %.1fs -> reverse escape",
-             recovery_attempts_, recovery_max_attempts_,
-             recovery_spin_angle_ * 180.0 / M_PI, recovery_wait_sec_);
+    if (direct_reverse) {
+      ROS_WARN("[recovery] %d/%d: clear costmaps -> direct reverse escape (safety stop)",
+               recovery_attempts_, recovery_max_attempts_);
+    } else {
+      ROS_WARN("[recovery] %d/%d: clear costmaps -> spin %.0fdeg -> wait %.1fs -> reverse escape",
+               recovery_attempts_, recovery_max_attempts_,
+               recovery_spin_angle_ * 180.0 / M_PI, recovery_wait_sec_);
+    }
     return true;
   }
 
@@ -6768,7 +6815,7 @@ private:
   }
 
   // 倒车前用实时点云校验倒车走廊 (nav2 BackUp 的 simulate_ahead_time 思路).
-  bool rearClearForBackoff(double dist)
+  bool rearClearForBackoff(double dist, bool allow_unobserved = false)
   {
     snapshotScan();
     const auto & pts = tick_scan_;
@@ -6795,7 +6842,15 @@ private:
         if (++hits > 3) { return false; }
       }
     }
-    return observed > 2;
+    if (observed > 2) { return true; }
+    if (allow_unobserved) {
+      // 2D 雷达前置且扫描扇区不覆盖车后，observed==0 表示"看不到后方"
+      // 而不是"确认有障碍"。安全停车恢复按用户要求倒车脱困；后方仍由
+      // 代价地图 footprint 检查把关，未知/静态障碍会拒绝倒车。
+      ROS_WARN("[recovery] rear unobserved by lidar (FOV), allowing bounded reverse using costmap clearance");
+      return true;
+    }
+    return false;
   }
 
   bool launchReverseEscape()
@@ -6847,7 +6902,7 @@ private:
       targets.push_back(behind(back * 2.0, wide));
       targets.push_back(behind(back * 2.0, -wide));
 
-      if (!rearClearForBackoff(back * 2.0)) {
+      if (!rearClearForBackoff(back * 2.0, recovery_allow_blind_reverse_)) {
         ROS_WARN("[recovery] 倒车走廊被实时点云挡住 (%.2fm), 放弃反向逃逸", back);
         return false;
       }
@@ -6887,7 +6942,7 @@ private:
   {
     if (!recovery_controller_) { return false; }
     const double dist = std::max(0.30, recovery_back_distance_);
-    if (!rearClearForBackoff(dist)) {
+    if (!rearClearForBackoff(dist, recovery_allow_blind_reverse_)) {
       ROS_WARN("[recovery] straight-reverse fallback blocked (rear %.2fm, %s)",
                dist, why);
       return false;
@@ -6985,6 +7040,21 @@ private:
         (ros::Time::now()-tick_scan_stamp_).toSec() <= safety_source_timeout_;
       if (!fresh_after_entry) {
         publishCommand(geometry_msgs::Twist());
+        return;
+      }
+      if (recovery_direct_reverse_) {
+        recovery_direct_reverse_ = false;
+        recovery_stage_ = RecoveryStage::NONE;
+        bool ok = startStraightReverseFallback("safety stop reverse");
+        if (!ok) { ok = launchReverseEscape(); }
+        if (!ok) {
+          // 后方也不可退时不要直接判死：回到安全等待，障碍移除后可原地续跑。
+          ROS_WARN("[recovery] safety-stop reverse escape unavailable, holding for obstacle clear");
+          resetRecovery();
+          safety_stop_since_ = ros::Time::now();
+          safety_waiting_ = true;
+          publishHardStop();
+        }
         return;
       }
       recovery_spin_target_ = normalizeAngle(
@@ -7812,23 +7882,16 @@ private:
       }
     }
 
-    // ---- 阻塞兜底: 安全层持续停住 / 有指令但底盘不动 -> 立即恢复 ----
+    // ---- 阻塞兜底: 安全层持续停住 / 有指令但底盘不动 -> 等待或恢复 ----
+    const bool safety_stopped = safety_enabled_ && !last_cmd_input_zero_ &&
+      (last_safety_scale_ <= 0.01 || last_safety_state_ == "CLEARANCE_STOP");
     if (recovery_stage_ == RecoveryStage::NONE && !coverage_active_) {
       const ros::Time now = ros::Time::now();
-      const bool safety_stopped = safety_enabled_ && last_safety_scale_ <= 0.01 &&
-                                  !last_cmd_input_zero_;
       if (safety_stopped) {
         if (safety_stop_since_.isZero()) {
           safety_stop_since_ = now;
         } else if ((now - safety_stop_since_).toSec() > safety_stop_timeout_) {
-          safety_stop_since_ = ros::Time();
-          // 定位质量差的时候不要进恢复: 安全层是拿"当前位姿"把 /scan 换到 map 系的,
-          // 位姿偏 20~30cm 时真墙会落到地图的空白处 -> 幻影障碍 -> 停 -> 恢复也改不了
-          // 位姿 -> 预算烧完直接 FAILED_SAFETY_STOP (实测 matching=0.635 那次就是这样,
-          // 而 matching>=0.78 的两次都是 3/3)。这里改为"保持停车等定位恢复"。
-          // matching==0 表示根本没有定位 (纯建图), 不能算退化 —— 否则建图模式会永远停住。
-          // 只在 LOCALIZATION 模式判: MAPPING 下 health 恒 INIT / matching 恒 0,
-          // 按状态停车会让建图模式永久停住 (本轮回归前踩过一次)。
+          // 定位质量差的时候保持停车等定位恢复 (与是否进入等待无关)。
           const bool loc_fresh = !last_slam_info_stamp_.isZero() &&
             (now - last_slam_info_stamp_).toSec() <= slam_info_timeout_;
           const bool loc_degraded = loc_fresh && last_slam_pipeline_mode_ == 1 &&
@@ -7843,20 +7906,28 @@ private:
             setGoalStatus("WAITING_LOC");
             return;
           }
-          ROS_WARN("[rosiwit_navigation_ros1] safety stop %.1fs, terminating task",
-                   safety_stop_timeout_);
-          if (task_active_) {
-            failTask(movebase::RESULT_NO_PROGRESS, "FAILED_SAFETY_STOP");
-          } else {
-            setGoalStatus("FAILED_SAFETY_STOP");
-            stopNavigation();
+          // 安全停车超时先走倒车恢复 (直接反向逃逸，不先原地旋转)；
+          // 若恢复预算用完/被禁用，则保持任务等待障碍清除，不再直接
+          // FAILED_SAFETY_STOP 把任务打死。
+          if (startRecovery(/*direct_reverse=*/true, /*allow_blind_reverse=*/true)) {
+            safety_waiting_ = false;
+            safety_stop_since_ = ros::Time();
+            return;
           }
-          return;
+          if (!safety_waiting_) {
+            safety_waiting_ = true;
+            ROS_WARN("[rosiwit_navigation_ros1] safety stop %.1fs, waiting for obstacle to clear",
+                     safety_stop_timeout_);
+          }
         }
       } else {
         safety_stop_since_ = ros::Time();
+        if (safety_waiting_) {
+          safety_waiting_ = false;
+          ROS_INFO("[rosiwit_navigation_ros1] safety stop cleared, resuming task");
+        }
       }
-      if (!last_motion_stamp_.isZero() &&
+      if (!safety_stopped && !last_motion_stamp_.isZero() &&
           (now - last_motion_stamp_).toSec() > no_progress_timeout_) {
         last_motion_stamp_ = now;   // 防止重复触发
         std::string diag = "n/a";
@@ -7864,15 +7935,12 @@ private:
           std::lock_guard<std::mutex> cl(controller_mu_);
           diag = controller_strategy_->getDiagnostics();
         }
-        ROS_WARN("[rosiwit_navigation_ros1] no motion for %.1fs, start recovery (%s)",
+        ROS_WARN("[rosiwit_navigation_ros1] no motion for %.1fs, start reverse recovery (%s)",
                  no_progress_timeout_, diag.c_str());
-        if (startRecovery()) { return; }
-        if (task_active_) {
-          failTask(movebase::RESULT_NO_PROGRESS, "FAILED_NO_MOTION");
-        } else {
-          setGoalStatus("FAILED_NO_MOTION");
-          stopNavigation();
-        }
+        if (startRecovery(/*direct_reverse=*/true, /*allow_blind_reverse=*/true)) { return; }
+        // 恢复预算用完后不直接判死，保持等待（障碍移走/人工干预后可继续）。
+        safety_waiting_ = true;
+        publishHardStop();
         return;
       }
     }
@@ -7889,10 +7957,30 @@ private:
 
     // ---- movebase action: 状态/进度/到位/卡死全部交给算法层 ----
     if (task_active_) {
+      // 安全停车是暂停而不是任务失败: 保持任务看门狗的进度锚点，
+      // 否则等待障碍期间会被判 FAILED_STUCK。
+      if (safety_stopped) {
+        action_task_.noteMotion(toCorePose(current_pose_), ros::Time::now().toSec());
+      }
       // 到点判定只依赖当前位姿/路径终点; 以前加了 !planning_active_ 门控,
       // Hybrid A* 单次规划可达数秒, 期间到点也不停 -> 冲过目标点.
-      const bool xy_reached =
-        !current_path_.poses.empty() && isGoalReached();
+      bool xy_reached = !current_path_.poses.empty() && isGoalReached();
+      // 近障限速/安全停车在终点前 0.1~0.2m 处把车压停时（终点本身靠近墙角，
+      // 但末端朝向可通过原地旋转对齐），不要反复倒车-重规划撞回来；接受位置
+      // 并进入末端航向对齐，由安全层判断旋转扫掠是否安全。
+      if (!xy_reached && !action_task_.rotating() && safety_stopped &&
+          action_cmd_.command == movebase::Command::SINGLE_POINT) {
+        const auto & cg = has_effective_goal_ ? effective_goal_pose_ : goal_pose_;
+        if (!cg.header.frame_id.empty()) {
+          const double gdx = cg.pose.position.x - current_pose_.pose.position.x;
+          const double gdy = cg.pose.position.y - current_pose_.pose.position.y;
+          const double gdist = std::hypot(gdx, gdy);
+          if (gdist <= 0.20) {
+            xy_reached = true;
+            ROS_WARN_THROTTLE(2.0, "[nav] clearance blocked %.2fm from goal, accept position and rotate to final yaw", gdist);
+          }
+        }
+      }
       const double controller_progress =
         controller_strategy_ ? controller_strategy_->getProgress() : 0.0;
       const core::ActionTaskStatus task_status = action_task_.update(
@@ -7917,13 +8005,14 @@ private:
         return;
       }
       if (task_status == core::ActionTaskStatus::FAILED_STUCK) {
-        if (startRecovery()) {
-          ROS_WARN("[movebase_iface] 判定卡死, 尝试后退/转向恢复");
+        if (startRecovery(/*direct_reverse=*/true, /*allow_blind_reverse=*/true)) {
+          ROS_WARN("[movebase_iface] 判定卡死, 直接倒车恢复");
           return;
         }
-        ROS_ERROR("[movebase_iface] 超过 %.0f 秒没有进展, 判定卡死",
-                  movebase_stuck_timeout_);
-        failTask(movebase::RESULT_NO_PROGRESS, "FAILED_STUCK");
+        ROS_WARN("[movebase_iface] 超过 %.0f 秒没有进展且恢复预算用完，等待障碍清除",
+                 movebase_stuck_timeout_);
+        safety_waiting_ = true;
+        action_task_.noteMotion(toCorePose(current_pose_), ros::Time::now().toSec());
         return;
       }
       // 原地旋转 (navi_cmd=6 / 单点末端对齐) 与倒车 (navi_cmd=7):
@@ -7937,7 +8026,8 @@ private:
           final_rotate_since_ = now;
           best_rotate_error_ = error;
         }
-        if (action_task_.kind() != core::ActionKind::ROTATE && final_rotate_timeout_ > 0 &&
+        if (!safety_stopped &&
+            action_task_.kind() != core::ActionKind::ROTATE && final_rotate_timeout_ > 0 &&
             (now-final_rotate_since_).toSec() > final_rotate_timeout_) {
           ROS_WARN("[nav] final yaw stalled, remaining error %.3f rad",error);
           failTask(movebase::RESULT_NO_PROGRESS,"FAILED_FINAL_YAW");
@@ -8347,6 +8437,7 @@ private:
     current_core_path_.points.clear();
     last_motion_stamp_ = ros::Time();
     safety_stop_since_ = ros::Time();
+    safety_waiting_ = false;
     // 取消/结束导航时必须同时作废在途的异步规划, 否则 pollPlanning 会把这个
     // 结果 applyPlanningResult() 回来, 让已经停止的任务重新跑起来.
     // ⚠ 2026-10-28: 只作废 generation 不够 —— pollPlanning 在"generation 不匹配"分支里
@@ -8496,6 +8587,7 @@ private:
   double regulated_linear_scaling_min_speed_ = 0.2;
   double approach_velocity_scaling_dist_ = 0.6;
   double min_approach_linear_velocity_ = 0.05;
+  double rpp_front_safety_margin_ = 0.15;
   bool door_lane_enabled_ = true;
   double lane_width_ = 0.95;
   double lane_engage_dist_ = 1.0;
@@ -8893,6 +8985,7 @@ private:
   double no_progress_timeout_ = 8.0;
   ros::Time safety_stop_since_;
   double safety_stop_timeout_ = 2.0;
+  bool safety_waiting_ = false;
 
   // 定位健康: 丢失 -> 停车, 匹配度低 -> 限速
   ros::Subscriber slam_info_sub_;
@@ -9025,6 +9118,8 @@ private:
   // 之后才进我们自己的反向逃逸规划 (PLANNING -> FOLLOW).
   enum class RecoveryStage { NONE, CLEAR, SPIN, WAIT, PLANNING, FOLLOW };
   RecoveryStage recovery_stage_ = RecoveryStage::NONE;
+  bool recovery_direct_reverse_ = false;
+  bool recovery_allow_blind_reverse_ = false;
   ros::Time recovery_phase_since_;
   double recovery_spin_target_ = 0.0;
   double recovery_spin_angle_ = 1.05;   // 60deg

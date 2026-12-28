@@ -264,6 +264,11 @@ export class GridMapLayer {
 
 // ------------------------------------------------------------------ robot
 
+// Navigation footprint is x[-0.262, 0.644], y[-0.338, 0.338] in base_footprint.
+// The robot GLB is symmetric around its own body center, so centering it at
+// base_footprint puts it ~0.19m too far back relative to the footprint/TF.
+export const ROBOT_MODEL_FORWARD_OFFSET = (0.644 - 0.262) / 2
+
 export class RobotLayer {
   readonly object = new THREE.Group()
   private footprint: THREE.LineLoop
@@ -281,7 +286,7 @@ export class RobotLayer {
       depthWrite: false,
     })
     this.groundShadow = new THREE.Mesh(new THREE.CircleGeometry(0.62, 48), this.groundShadowMat)
-    this.groundShadow.position.z = 0.002
+    this.groundShadow.position.set(ROBOT_MODEL_FORWARD_OFFSET, 0, 0.002)
     this.groundShadow.renderOrder = 1
     this.object.add(this.groundShadow)
 
@@ -291,7 +296,7 @@ export class RobotLayer {
       opacity: 0.85,
     })
     const body = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.62, 0.32), bodyMat)
-    body.position.z = 0.16
+    body.position.set(ROBOT_MODEL_FORWARD_OFFSET, 0, 0.16)
     const edges = new THREE.LineSegments(
       new THREE.EdgesGeometry(body.geometry),
       new THREE.LineBasicMaterial({ color: 0x67e8f9 }),
@@ -304,14 +309,14 @@ export class RobotLayer {
       new THREE.MeshLambertMaterial({ color: 0x22d3ee }),
     )
     nose.rotation.z = -Math.PI / 2
-    nose.position.set(0.62, 0, 0.16)
+    nose.position.set(ROBOT_MODEL_FORWARD_OFFSET + 0.34, 0, 0.16)
     this.placeholder.add(nose)
 
     const mast = new THREE.Mesh(
       new THREE.CylinderGeometry(0.05, 0.05, 0.55, 8),
       new THREE.MeshLambertMaterial({ color: 0x94a3b8 }),
     )
-    mast.position.set(0.05, 0, 0.45)
+    mast.position.set(ROBOT_MODEL_FORWARD_OFFSET, 0, 0.45)
     this.placeholder.add(mast)
 
     this.object.add(this.placeholder)
@@ -344,10 +349,15 @@ export class RobotLayer {
     wrapper.add(root)
     wrapper.updateMatrixWorld(true)
 
-    // 旋转后再把脚底对齐 z=0、水平居中
+    // 旋转后再把脚底对齐 z=0、水平居中；GLB 自身按车体中心建模，
+    // 需前移到导航 footprint 的中心 (base_footprint 前方约 0.191m)。
     const wbox = new THREE.Box3().setFromObject(wrapper)
     const wcenter = wbox.getCenter(new THREE.Vector3())
-    wrapper.position.set(-wcenter.x, -wcenter.y, -wbox.min.z)
+    wrapper.position.set(
+      -wcenter.x + ROBOT_MODEL_FORWARD_OFFSET,
+      -wcenter.y,
+      -wbox.min.z,
+    )
     wrapper.updateMatrixWorld(true)
 
     wrapper.traverse((obj) => {

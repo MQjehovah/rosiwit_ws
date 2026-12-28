@@ -8281,10 +8281,23 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                              (m_bridge_last.stage == bridge::Stage::LocalBridging ||
                               m_bridge_last.stage == bridge::Stage::Prepare) &&
                              !m_bridge_last.isolate;
+    const double base_probe_age_s = m_fitness_base_t.load() > 0
+        ? std::chrono::duration<double>(
+              std::chrono::steady_clock::now().time_since_epoch() -
+              std::chrono::steady_clock::duration(
+                  static_cast<int64_t>(m_fitness_base_t.load()))).count()
+        : 1e9;
+    const bool base_probe_fresh = fitness_base_now >= 0.0 && base_probe_age_s <= 3.0;
+    // 底图支撑不足不能只在桥接态(m_on_submap)才生效: 子图/会话地图一旦
+    // 以错误位姿开图并持续写入, 会抬高 joint fitness 自我确认，掩盖底图
+    // 已经锚不住的事实，导致永远不进入 LOST / 全局重定位。这里对
+    // “底图低于丢失线”以及“已有会话子图但底图低于降级线”都计入不健康。
+    const bool session_map_built = m_session_map_enabled && m_session_map.sizeCached() > 0;
     const bool base_unhealthy =
-        !bridge_keep && m_on_submap && fitness_base_now >= 0.0 &&
-        fitness_base_now < m_monitor_cfg.lost_fitness &&
-        (fitness_base_after < 0.0 || fitness_base_after < m_monitor_cfg.lost_fitness);
+        !bridge_keep && base_probe_fresh &&
+        ((fitness_base_now < m_monitor_cfg.lost_fitness &&
+          (fitness_base_after < 0.0 || fitness_base_after < m_monitor_cfg.lost_fitness)) ||
+         (session_map_built && fitness_base_now < m_monitor_cfg.degraded_fitness));
     // 状态机判定隔离 (预算耗尽 / 计数超限): 走既有的判丢路径 (清子图、INIT、重定位)。
     const bool bridge_isolate = correction_failed || (m_bridge_enabled && m_bridge_last.isolate);
     // 桥接期间 (准备或局部桥接、本帧不隔离) “底图证据不足”这一项不计硬不健康：帧收敛、运动一致、分数过桥接写入下限时，
@@ -8405,7 +8418,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         } else {
             // 关键: 本帧不硬坏 (fitness >= lost_fitness) 时必须归零, 否则在 INIT 里
             // 间歇性坏帧会一直累计, 几十秒后"凭空"判 LOST (实机 13:48 就是这样丢的).
-            if (hard_unhealthy && !m_abs_strong) {
+            // 底图支撑不足同样算不健康, 否则 INIT 里弱匹配会被永远接受、不触发全局重定位。
+            if ((hard_unhealthy || base_unhealthy) && !m_abs_strong) {
                 ++m_unhealthy_streak;
             } else {
                 m_unhealthy_streak = 0;
@@ -8421,6 +8435,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                     m_global_cooldown = 0;
                 }
                 if (!was_lost) {
+                    resetSessionMap();   // INIT 判丢也要清掉可能被弱位姿污染的会话子图
                     std::ostringstream os;
                     os << "unhealthy frames=" << m_unhealthy_streak
                        << " >= " << m_monitor_cfg.lost_patience << " -> LOST";
@@ -8616,14 +8631,34 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                                                     (m_bridge.stage() == bridge::Stage::Prepare ||
                                                      m_bridge.stage() == bridge::Stage::LocalBridging);
                          const double write_bar = m_policy.writeBar(m_on_submap || bridge_active);
-                        if (!m_session_map.active() && m_status.load() == LOCALIZED &&
+                        // 诚实覆盖率（动态滤除前全帧）与新鲜底图探测值：
+                        // 开子图和开图态写子图不能只看 joint fitness，否则弱位姿一旦
+                        // 跨过 0.85 单帧就会持续写入错误子图并自我确认。
+                        const double sm_cov_honest =
+                            (res.fitness_all >= 0.0) ? res.fitness_all : res.fitness;
+                        double sm_fb = m_fitness_base.load();
+                        {
+                            const double age_s = std::chrono::duration<double>(
+                                std::chrono::steady_clock::now().time_since_epoch() -
+                                std::chrono::steady_clock::duration(
+                                    static_cast<int64_t>(m_fitness_base_t.load()))).count();
+                            if (sm_fb >= 0.0 && age_s > 3.0) sm_fb = -1.0;
+                        }
+                        const bool sm_base_credible =
+                            sm_fb >= m_monitor_cfg.credible_fitness;
+                        if (!m_session_map.active() && !m_on_submap &&
+                            m_status.load() == LOCALIZED &&
                             res.fitness >= m_monitor_cfg.credible_fitness &&
-                            corridor_write_ok) {
+                            sm_cov_honest >= m_monitor_cfg.credible_fitness &&
+                            sm_base_credible && corridor_write_ok) {
                             m_session_map.reset(m_pose, now_s);
                             std::cout << "[submap_state] CLOSED->OPEN fitness=" << res.fitness
+                                      << " cov=" << sm_cov_honest
+                                      << " base=" << sm_fb
                                       << " (credible, building ahead)" << std::endl;
                             std::cout << "[session_map] open (base anchored, building ahead) fitness="
-                                      << res.fitness << std::endl;
+                                      << res.fitness << " cov=" << sm_cov_honest
+                                      << " base=" << sm_fb << std::endl;
                         }
                         // 自更新: 匹配被接受且置信度达标就写 (锚定态也写, 供"底图低"时桥接)
                         // 与 overlay 同理: 用匹配位姿 res.pose 落点, 保证会话地图与先验
@@ -8652,8 +8687,13 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                          // 永远凑不出有效帧。每次进入准备最多一帧。
                          const bool force_kf = accepted_local && !m_bridge_forced_kf &&
                                                res.fitness < m_bridge.params().local_min_fitness;
+                         const bool sm_base_write_ok =
+                             m_on_submap || bridge_active || sm_base_credible;
+                         const bool sm_honest_write_ok =
+                             m_on_submap || bridge_active ||
+                             sm_cov_honest >= m_policy.c.write_min_fitness;
                          if ((bridge_active ? accepted_local : accepted) && res.converged && pose_stable_sm && corridor_write_ok &&
-                             submap_write_fresh &&
+                             submap_write_fresh && sm_base_write_ok && sm_honest_write_ok &&
                              res.fitness >= write_bar && scan_map && !scan_map->empty()) {
                             // 关键帧记下这一帧的观测身份 (2026-12-27): 结算时原样带回, 同一扫描只记一次。
                             // 重锚观察窗内登记的关键帧不可信: 修正后的位姿还没被确认。
@@ -8679,13 +8719,8 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                         // ★"锚回底图"的准确判据: 桥接态 (m_on_submap) 下 res.fitness 是
                         //   **联合目标**的支撑度, 不代表底图锚定, 不能拿它结算。优先用
                         //   后台底图探测 fitness_base; 没有探测值时退回"非桥接 + 联合即底图"。
-                        double fb = m_fitness_base.load();
-                        {   // 2026-12-02 C-I4: 探测值超过 3 s 未更新 -> 视为无效
-                            const double age_s = std::chrono::duration<double>(
-                                std::chrono::steady_clock::now().time_since_epoch() -
-                                std::chrono::steady_clock::duration(static_cast<int64_t>(m_fitness_base_t.load()))).count();
-                            if (fb >= 0.0 && age_s > 3.0) fb = -1.0;
-                        }
+                        // 2026-12-02 C-I4: 探测值超过 3 s 未更新 -> 已在上面置为 -1
+                        const double fb = sm_fb;
                         // 结算用判据: 优先后台底图探测 (桥接态下联合 fitness 是自证)
                         const bool anchor_settle = m_policy.baseAnchored(
                             m_status.load() == LOCALIZED, corridor_write_ok, m_on_submap,

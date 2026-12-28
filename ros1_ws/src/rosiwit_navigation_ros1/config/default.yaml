@@ -141,6 +141,7 @@ path_avoidance: true
 avoid_max_offset: 0.70
 avoid_trigger_dist: 1.50
 avoid_rate: 0.35
+rpp_front_safety_margin: 0.15  # m，RPP 绕障把停车区前向余量算进 footprint，避免贴障后进 STOP 死锁
 # 横向偏移无解 (0.7m 内左右都过不去) 时的兜底: 全局 A* 沿原路径往后
 # 找重入点 (障碍远端之后第一个可达点), 拼接 "A* 绕行段 + 原路径剩余段"
 # 后继续交给 RPP. 冷却 1.5s, 后台线程执行, 不阻塞控制环.
@@ -228,7 +229,7 @@ safety_side_margin: 0.12
 safety_turn_margin: 0.05     # m; 转向时附加侧向余量
 safety_scale_slew_rate: 1.0  # 1/s; 减速比例每秒最多变化量
 safety_scale_dt: 0.1         # s
-nav_safety_stop_timeout: 4.0 # s，持续安全停车后终止任务，不自动旋转或后退
+nav_safety_stop_timeout: 4.0 # s，持续安全停车超过该时间进入等待障碍清除；任务保持，不自动旋转或盲退
 
 # ---- 指令整形 / 死手 / 遥控仲裁 (nav2 velocity_smoother + twist_mux) ----
 velocity_timeout: 0.6          # 单调时钟超时立即停车，0 关闭
