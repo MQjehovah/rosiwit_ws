@@ -319,7 +319,7 @@ coverage_tool_x: 0.0
 coverage_tool_y: 0.0
 coverage_overlap: 0.0
 coverage_turn_radius: 0.0          # 换行横向间距的一半上限，0 禁用弧形换行
-coverage_headland_width: 0.0
+coverage_headland_width: 0.6   # 大区域边环宽度 m（小区域自动关闭）；保证行端/掉头 footprint 不顶区域边界外障碍
 coverage_skip_rows: false
 coverage_async_plan: false
 coverage_smooth_turns: false

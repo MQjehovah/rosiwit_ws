@@ -4297,7 +4297,20 @@ private:
 
     coverage_config_.sweep_width = coverage_sweep_width_;
     coverage_config_.turn_radius = coverage_turn_radius_;
-    coverage_config_.headland_width = coverage_headland_width_;
+    double headland_width = coverage_headland_width_;
+    // 大区域加边环路径，让车体中心离区域边界 >= 边环宽度/2；否则行端/掉头
+    // footprint 容易顶到区域边界外的墙/未知区，导致整条路线 sweptClear 失败。
+    // 小区域（合成/局部小任务）自动关闭边环，保持原行为。
+    {
+      double min_x = action_cmd_.polygon[0].x, max_x = action_cmd_.polygon[0].x;
+      double min_y = action_cmd_.polygon[0].y, max_y = action_cmd_.polygon[0].y;
+      for (const auto & p : action_cmd_.polygon) {
+        min_x = std::min(min_x, p.x); max_x = std::max(max_x, p.x);
+        min_y = std::min(min_y, p.y); max_y = std::max(max_y, p.y);
+      }
+      if (std::min(max_x - min_x, max_y - min_y) < 1.5) { headland_width = 0.0; }
+    }
+    coverage_config_.headland_width = headland_width;
     coverage_config_.doorway_width = coverage_doorway_width_;
     coverage_config_.obstacle_dilation = coverage_blocked_inflation_;
     // v1: 允许目标到区域边缘, 由下面的“预测位姿越界即停”守卫防止车体中心跑出.
@@ -4342,6 +4355,7 @@ private:
                 pose.x, pose.y);
       return failCoverage(movebase::RESULT_PLAN_FAILED, "FAILED_COVERAGE_START");
     }
+    coverage_display_polygon_ = action_cmd_.polygon;
     coverage_grid_.breakSweep();
     quality_epoch_ = ros::Time::now();
     order_report_ = {};
@@ -4816,6 +4830,7 @@ private:
           coverage_last_progress_ = now;
           coverage_route_.clear();
           current_path_.poses.clear();
+          current_core_path_.points.clear();
           coverage_controller_->reset();
         }
         return;
@@ -4877,6 +4892,7 @@ private:
         } else {
           coverage_state_ = "WAITING_OBSTACLE";
           current_path_.poses.clear();
+          current_core_path_.points.clear();
           coverage_controller_->reset();
         }
       } else {
@@ -4905,6 +4921,7 @@ private:
     }
     if (path.points.size() < 2) {
       current_path_.poses.clear();
+      current_core_path_.points.clear();
       coverage_controller_->reset();
       return;
     }
@@ -4924,6 +4941,8 @@ private:
     coverage_has_target_ = true;
     const core::TimedTrajectory cov_profile = applySpeedProfile(path, action_speed_);
     current_path_ = toRosPath(path, map_frame_, now);
+    current_core_path_ = path;
+    global_path_pub_.publish(current_path_);
     // Keep the original event geometry independent of the timed velocity profile.
     if (coverage_controller_->getName()=="nmpc") {
       loadCoverageLeg(0);
@@ -5406,6 +5425,13 @@ private:
        << ",\"tool_offset_x\":" << jnum(coverage_config_.tool_offset_x)
        << ",\"tool_offset_y\":" << jnum(coverage_config_.tool_offset_y)
        << ",\"tool_width\":" << jnum(coverage_config_.tool_width)
+       << ",\"polygon\":[";
+    for (size_t i = 0; i < coverage_display_polygon_.size(); ++i) {
+      if (i) { os << ","; }
+      os << "[" << jnum(coverage_display_polygon_[i].x) << ","
+         << jnum(coverage_display_polygon_[i].y) << "]";
+    }
+    os << "]"
        << "}"
        << ",\"edge\":{\"enabled\":" << (edge_cleaning_enabled_ ? "true" : "false")
        << ",\"active\":" << ((edge_side_ != 0 || (coverage_active_ && coverage_edge_side_ != 0)) ? "true" : "false")
@@ -9018,6 +9044,7 @@ private:
   bool edge_supervision_ = false, in_edge_leg_ = false;
   int coverage_edge_side_ = 0;
   bool coverage_use_app_map_area_ = true;
+  std::vector<core::Pose2D> coverage_display_polygon_;
   core::EdgeSupervisor edge_guard_, coverage_edge_guard_;
   core::EdgeCleaningState coverage_edge_state_;
   struct CoveragePlan {

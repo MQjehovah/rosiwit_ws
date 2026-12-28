@@ -916,6 +916,11 @@ export class NavDebugLayer {
     }
     this.object.visible = true
 
+    // coverage cleaning region (map_area / navi_cmd=20 polygon)
+    if ((data.coverage.active || data.coverage.ready) && data.coverage.polygon.length >= 3) {
+      this.addZone(data.coverage.polygon, 0x22c55e, 0.10, 0.9, 0.032)
+    }
+
     // safety zones (map frame polygons from nav node)
     if (data.safety.slowdownEnabled) {
       this.addZone(data.safety.slowPolygon, 0xfbbf24, 0.12, 0.75, 0.035)

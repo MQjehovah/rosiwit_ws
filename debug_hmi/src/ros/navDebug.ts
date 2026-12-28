@@ -105,6 +105,7 @@ export interface NavCoverage {
   toolOffsetX: Num
   toolOffsetY: Num
   toolWidth: Num
+  polygon: NavPoint[]
 }
 
 export interface NavEdge {
@@ -325,6 +326,7 @@ export function parseNavDebug(raw: string): NavDebugState | null {
       toolOffsetX: num(cov.tool_offset_x),
       toolOffsetY: num(cov.tool_offset_y),
       toolWidth: num(cov.tool_width),
+      polygon: parsePolygon(cov.polygon),
     },
     edge: {
       enabled: bool(edge.enabled),

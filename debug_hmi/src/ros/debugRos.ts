@@ -51,6 +51,7 @@ const TOPIC_STREAM: Record<string, StreamMap> = {
   '/tf_static': { stream: 'tf', opts: { throttle: 50, queue: 1 } },
   '/slam/info': { stream: 'status', opts: { throttle: 100, queue: 1 } },
   '/rosout_agg': { stream: 'logs', opts: { throttle: 200, queue: 50 } },
+  '/clean_map': { stream: '/clean_map', opts: { throttle: 1000, queue: 1 } },
 }
 
 const REQUEST_ONLY = new Set(['/global_map', '/vanjee_points722', '/map', '/initialpose'])
