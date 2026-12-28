@@ -121,6 +121,40 @@ TEST(RppAlignment, MisalignedStartCrossesDoorAligned)
       << "door heading err = " << r.heading_err_at_door * 180.0 / M_PI << " deg";
 }
 
+// 起步位置横向偏离路径时，不能按"到前瞻点的视线角"先猛转再反向切回；
+// 应按路径切线起步并把前瞻距离随横向偏差外推，避免左右扭。
+TEST(RppAlignment, OffPathStartSettlesWithoutSwerve)
+{
+  Path p;
+  for (double x = 0.0; x <= 8.0 + 1e-9; x += 0.05) {
+    PathPoint pp(Pose2D(x, 0.0, 0.0));
+    pp.velocity_x = 0.4;
+    p.points.push_back(pp);
+  }
+  std::unique_ptr<RppController> c = makeController();
+  c->setPath(p);
+  Pose2D pose(0.0, 0.30, 0.0);
+  double max_abs_yaw = 0.0;
+  int w_sign_changes = 0;
+  double last_w = 0.0;
+  for (int i = 0; i < 80; ++i) {
+    const VelocityCommand cmd = c->computeVelocityCommand(pose, VelocityCommand(0, 0, 0));
+    if (i < 25) max_abs_yaw = std::max(max_abs_yaw, std::fabs(pose.theta));
+    if (std::fabs(cmd.angular_z) > 0.05) {
+      if (last_w * cmd.angular_z < 0.0) ++w_sign_changes;
+      last_w = cmd.angular_z;
+    }
+    const double dt = 0.1;
+    const double mid = pose.theta + 0.5 * cmd.angular_z * dt;
+    pose.x += cmd.linear_x * dt * std::cos(mid);
+    pose.y += cmd.linear_x * dt * std::sin(mid);
+    pose.theta += cmd.angular_z * dt;
+  }
+  EXPECT_LT(max_abs_yaw, 0.75) << "off-path start turns too sharply";
+  EXPECT_LE(w_sign_changes, 2) << "left/right wiggle at startup";
+  EXPECT_LT(std::fabs(pose.y), 0.05) << "did not settle onto path, y=" << pose.y;
+}
+
 // reset() 必须清路径和速度剖面; 否则重规划失败/定位跳变后会继续执行旧路径.
 TEST(RppAlignment, ResetClearsPathAndProfile)
 {

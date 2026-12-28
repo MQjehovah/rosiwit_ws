@@ -539,6 +539,20 @@ core::VelocityCommand RppController::computeVelocityCommand(
   const double v_preview = std::min(max_vx_, speedLimitAhead(brake_dist));
   double L = cfg_.lookahead_distance > 0.0 ? cfg_.lookahead_distance : 0.6;
   if (cfg_.use_velocity_scaled_lookahead_dist) { L = std::fabs(last_v_) * la_time; }
+  // 起步横向偏离路径时，若仍用 v*lookahead_time 会得到很短的前瞻距离
+  // (min=0.3m)，视线角接近 60°：先猛打方向贴上路径，再反向修正，表现为
+  // 左右扭。按当前横向偏差把最小前瞻距离外推，等同主动把接近点放远。
+  double lateral_for_la = 0.0;
+  if (idx_ + 1 < path_.points.size()) {
+    const auto & c0 = path_.points[idx_].pose;
+    const auto & c1 = path_.points[idx_ + 1].pose;
+    const size_t i0 = (idx_ == 0) ? 0 : idx_ - 1;
+    const auto & cprev = path_.points[i0].pose;
+    const double t0 = std::atan2(c1.y - cprev.y, c1.x - cprev.x);
+    lateral_for_la = std::fabs(std::sin(t0) * (cp.x - c0.x) -
+                               std::cos(t0) * (cp.y - c0.y));
+  }
+  L = std::max(L, la_min + lateral_for_la);
   L = std::min(std::max(L, la_min), la_max);
   const size_t la = lookaheadIndex(s_cur_ + L);
   const auto & ref = path_.points[la].pose;
@@ -635,14 +649,15 @@ core::VelocityCommand RppController::computeVelocityCommand(
                      std::cos(tang) * (cp.y - (cur.y + cur_off_y));
 
   // rotate_to_heading (等价 nav2 rotation_shim / RPP use_rotate_to_heading):
-  // 航向差超过 rotate_to_heading_min_angle 且车还没在走 -> 原地转到路径朝向,
-  // 不要用"边转边走"的弧去消化几十度 (那会把车甩出 0.2m, 窄门收不回来)。
+  // 起步偏离路径时，朝向前瞻点的视线角并不等于路径切线角；用视线角原地转
+  // 会让车斜着切入路径甚至左右扭。这里按路径切线方向对齐（倒车段加 π）。
+  const double rot_err = normAngle(tang + (dir < 0 ? M_PI : 0.0) - cp.theta);
   if (cfg_.use_rotate_to_heading && std::fabs(last_v_) < 0.05 &&
-      std::fabs(e_theta) > cfg_.rotate_to_heading_min_angle) {
-    if (align_dir_ == 0) { align_dir_ = e_theta > 0.0 ? 1 : -1; }
+      std::fabs(rot_err) > cfg_.rotate_to_heading_min_angle) {
+    if (align_dir_ == 0) { align_dir_ = rot_err > 0.0 ? 1 : -1; }
     const double w_max = cfg_.rotate_to_heading_angular_vel > 0.0
         ? cfg_.rotate_to_heading_angular_vel : 1.8;
-    const double w = align_dir_ * std::min(w_max, std::max(0.15, 2.0 * std::fabs(e_theta)));
+    const double w = align_dir_ * std::min(w_max, std::max(0.15, 2.0 * std::fabs(rot_err)));
     last_v_ = 0.0;
     last_w_ = w;
     return {0.0, 0.0, w};
