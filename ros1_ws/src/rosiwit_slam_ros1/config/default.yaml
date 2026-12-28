@@ -1,912 +1,463 @@
-# rosiwit_slam - 出厂默认配置 (2026-10-18 分层重构; 2026-12-09 清理无效键)
-# 启动模式见 global.startup_mode (出厂 idle: 不自建图也不定位, 等 App 切模式); 运行中由 service 切换
-#
-# ★★ 配置分层 (2026-12-07 起, 现场差异一律走现场配置文件) ★★
-#   本文件 = **出厂默认值**, 随 deb 安装/升级会被整体覆盖 —— 不要在设备上改安装目录里的它。
-#   现场调参写机器自带的现场配置 (随机器走、不随版本刷掉):
-#       /opt/xzrobot/configs/rosiwit_slam/config.yaml
-#       键路径与本文件相同 (如 "localization.matcher.inlier_dist"); 仓库样例 dist/site_config_<sn>.json
-#       启动日志 [slam_algo] config: 会打印 site=... applied=N unknown=N rejected=N
-#   只有用户**明确说"在仓库调整"**时才改这里。
-#   ★2026-11-30 事故: 把整份 default.yaml 覆盖到 AO7, 带过去 radius 20 /
-#     max_keyframes 96, 目标拼接方式变了 -> fit 1.000 掉到 0.690, 走两步判丢。
-#     结论: 升级只换程序; 配置差异走现场配置文件按 key 叠加, 不整份覆盖。
-#   叠加顺序 (高 -> 低):
-#     ROS 参数 (launch: 帧名 / extrinsic_frame_fix / 线程数 / 标定开关等部署项)
-#     -> ROS1 运行时注入的安装外参 (定位管线: setMountExtrinsic, 不经过本文件)
-#     -> 现场配置 config.json -> 本文件 -> 代码默认值。
-#   安装外参只从 global.extrinsics 读 (2026-12-09), 没有新旧位置回退。
-#   注意: 输入类参数在解析器里仍接受 mapping.frontend 下的同名键 (且优先于 global.input),
-#   同一参数只写一处, 别依赖它。
-#
-# 分段导航:
-#   ① 全局(共享)  —— 算法选择 / 输入话题与雷达参数 / 帧名 / 分辨率 / ScanContext
-#   ② 建图        —— LIO 前端 / 回环 / 地图管理 / 2D 栅格 (含 realtime_* 实时栅格)
-#   ③ 定位        —— 可编排定位管线 / 实验特性 / 旧 GicpLocalization
-#   ④ scan_f_map  —— 发布给导航的扫描点云 z 带 (在 global 段: global.output.scan_f_map)
-#   ⑤ 视觉        —— 视觉松耦合 (默认关)
-#   ⑥ 诊断        —— 飞行记录仪
-#   在线标定不走本文件: 由 ROS 参数 online_calibration / online_calibration_apply / calib_* 配置。
-#
-# ============================================================================
-# ★ 参数联动关系表 (改一个必须想一圈; 不变量由 LocPipeline 启动时校验并告警)
-# ============================================================================
-#  [fitness 阈值链 —— 2026-10-17 僵尸带事故的教训]
-#   accept.min_coverage(0.60) = monitor.lost_fitness(0.60)
-#     < monitor.degraded_fitness(0.70)       ← 定位降级线: 连续 patience 个 1Hz tick 后桥接
-#     < monitor.credible_fitness(0.85)       ← 健康线/桥接退出线
-#   注: 2026-11-29 用 0.85/0.90 做过一轮桥接验证 (15 进/14 出全部正确)，已恢复基线。
-#   注: global.relocation_fitness 目前是 0.80 (2026-12-03 现场确认; 2026-11-26 曾因
-#   工作图侵蚀临时下调到 0.70)，仍低于 credible_fitness(0.85)，"relocation >= credible"
-#   这条不变量当前不满足 (启动会告警)，本次不动它。
-#   2026-12-02: 低覆盖率帧若被 accept.mode=1 的"残差改善 + 多帧一致性"仲裁接受, 且内点
-#     达到 matcher.min_inliers_full_score, 算**弱观测**、不计入丢失计数 —— 覆盖率是地图
-#     属性(这片底图点稀), 不是位姿可信度; 只有"没有可用证据"才累计 lost_patience。
-#   2026-12-02 (写图门): 同样的道理, 写图只留**一个**覆盖率下限
-#     maintainer.write_min_fitness(0.60, 对 fitness_all), 与 lost_fitness 解耦;
-#     其余判据都是质量/证据 (accepted 的新息检验、corr/rmse、内点数、w_support、走廊)。
-#   2026-11-19: 阈值链保持原值(0.35 / 0.75 / 0.85 / 0.85);
-#   本次只新增 GenZ 加权开关与地面约束开关的显式写法, 不动阈值。
-#   - min_coverage: 单帧匹配被接受的最低覆盖率。过高 -> 有效匹配被拒, 位姿冻结;
-#     过低 -> 错位姿被放行"散步"(事故: 0.35 放行 0.6 的垃圾匹配走了 18m)。
-#   - degraded_fitness: 定位降级线。对底图支撑 < 它连续 submap.anchor_patience 个
-#     1Hz tick -> 进入桥接(子图锚定)。必须 lost < degraded < credible。
-#   - credible_fitness: 健康线。低于它连续 lost_patience 帧 -> 判丢重定位
-#     (统一替代原 mediocre_patience / lost_patience_low / coast_patience 三条路径);
-#     有界恢复必须达到此线才算成功, 否则放行全局重定位。
-#   - relocation_fitness: 冷启动接受线。低于它宁可保持 LOST(界面如实), 不接受弱锁。
-#     ★ 想"只接受高置信"改这里, 不要改 min_coverage —— 对应厂家 th_fitness_relocalization。
-#   观察 min_coverage 是否卡得太死: grep 'LocProbe' <log> | grep -i reject
-#  [匹配捕获-滤波螺旋]
-#   matcher.dynamic_dist(0.4) ↔ matcher.max_correspondence_dist(1.2) ↔ local_map.cache_move(15.0, 2026-11-26 双缓冲):
-#   预测滞后一旦超过 dynamic_dist, 动态滤波开始删"离目标太远"的点 —— 删掉的恰是
-#   证明真实位置的证据(2026-10-17 推行螺旋: src 393→130)。推行场景靠 motion_prior
-#   融合 odom 让预测跟上(见 odom_mode: fuse)。
-#   2026-11-22 补充: 位姿自己偏了的结构(天花板/地面偏 1.2m)也会被这样删掉, 于是
-#   fitness 只统计留下来的墙(152 点 0.92), 全点其实是 0.47 —— 评分别用删后的点。
-#   matcher.min_match_points(50): 调小有 PCL GICP 段错误风险(<20 点必崩, 有单测)。
-#  [odom 开关]
-#   global.input.use_odom            = 接口层是否订阅 /odom;
-#   localization.odom_mode: fuse     = 定位链路是否消费它 (motion_prior + pose_fusion 一起).
-#   两个开关是"订阅"与"消费"的分工; use_odom 只决定有没有数据进来.
-#   fuse 下由 motion_quality.mode=apply 统一判断横摆差，保留物理限速和先验卡方门。
-#   legacy profile 由 Ros1SlamInterface 无条件订阅 /odom 并喂核心,
-#   非 legacy profile 才由 SlamEngine 根据 use_odom 订阅。
-#  [重定位节流]
-#   global.retry_interval(出厂 300 帧) ≈ 单次冷启动预算(FPFH topk 6s + 精配 3s/候选)再放宽,
-#   调太小会把单线程 spinner 独占, 服务排队数十秒 (45 帧那版的教训, 见该键处注释)。
-#  [z 带口径]
-#   grid_min/max_height 与 global.bbs_z_min/max 同为"相对地面"口径(车体系 z=0 即地面)。
-#  [叠加层 ↔ 重定位]
-#   maintainer.refresh_frames: 叠加层有变化时后台刷新全局重定位库, 防环境改变后
-#   重定位失效。
-# ============================================================================
-# 关键参数表 (实测依据见右侧; 改动必须写进提交信息, 见 docs/superpowers/specs/
-# 2026-10-17-slam-dev-constraints.md 第 4 条)
-#   planar.mode                lock_zrp  核心每帧锁 body 的 z/roll/pitch (先扣安装角再锁, 2026-11-23 起); none = 不约束
-#   accept.min_coverage        0.60   = monitor.lost_fitness (2026-11-24 起与写图门解耦); 过低会放行错位姿
-#   matcher.max_iterations     12     32 迭代单帧 0.7s(输出 1.4Hz); 12 -> 10Hz 且精度 0.99
-#   matcher.voxel_resolution   0.3    (2026-11-26 回到已知良好值)
-#   matcher.max_correspondence_dist 1.2  (2026-11-26; 重定位初始误差大的现场在 site config 里放大)
-#   pipeline.relocalizer       fpfh_ransac 3D 特征匹配(雷达俯装, BBS 的 2D 假设不成立); none = 关闭
-#   reset_on_mode_switch       true   速建图清上一轮残留(旧实现语义)
-# ============================================================================
+# rosiwit_slam | ROS1 出厂配置
+# 升级会替换本文件。现场只在 global.external_config 指向的文件里写差异项，键路径与这里相同。
+# 启动时检查 [slam_algo] 的 applied、unknown 和 rejected。安装外参还可能由 TF 或运行时标定提供。
+# 建图与定位分别选择里程计模式。地面 VO 和视觉松耦合是两条独立链路，默认均关闭。
+# 长度用 m，时间用 s，角度用 rad。带单位后缀或行内说明的参数按标注读取。
 
-# ############################################################################
-# ① 全局 (建图 / 定位共享)
-# ############################################################################
-
+# ═════════════════════════════════════════════════════════════════
+# 1  全局设置 · global
+# ═════════════════════════════════════════════════════════════════
 global:
-  startup_mode: idle # 启动模式 mapping|localization|idle (idle = 不自建图也不定位, 等 App 切模式)
-  # 外部配置覆写文件路径 (随版本更新本文件生效)
-  # ROS 参数 ~external_config 显式设置时优先 (兼容旧参数 ~site_config); 设为空串可禁用现场覆盖
-  external_config: "/opt/xzrobot/configs/rosiwit_slam/config.yaml"
-  is_debug: false # 调试日志开关
-  debug_publish: true # 发布调试话题 (world_cloud/body_cloud 等)
-  modules:
-    frontend: "fast_lio2_frontend"
-    backend: "ceres_pose_graph" # 机器人上没有 gtsam (apt 里也没有 libgtsam-dev), gtsam_isam2 会解析成 null;
-                               # ceres_pose_graph 用机器人上已有的 Ceres 1.13, 是"真实后端" 见计划 §14
-    loop_closure: "scan_context"
-    map_manager: "pcd_map_manager"
-    localization: "localization_pipeline" # 可编排流水线 | gicp_localization | scan_context_localization
 
-  # ---- 话题 / 坐标系 ----
+  # ── 启动与算法选择
+  startup_mode: idle                # idle 等待切换，也可选 mapping 或 localization
+  external_config: "/opt/xzrobot/configs/rosiwit_slam/config.yaml"  # 现场文件仅覆盖差异项
+  modules:
+    frontend: "fast_lio2_frontend"  # 建图前端
+    backend: "ceres_pose_graph"     # 位姿图后端
+    loop_closure: "scan_context"    # 回环候选检索
+    map_manager: "pcd_map_manager"  # 点云地图管理
+    localization: "localization_pipeline"  # 也可选 gicp_localization 或 scan_context_localization
+
+  # ── 传感器输入与预处理
   input:
+    lidar_topic: /vanjee_points722  # 雷达点云话题 (实车万集 722)
+    lidar_filter_num: 3             # 输入点云抽稀步长
+    lidar_min_range: 0.5            # 雷达最小有效距离(m)
+    lidar_max_range: 100.0          # 雷达最大有效距离(m)
+    scan_period_ms: 100.0           # 单帧扫描周期(ms)
     imu_topic: /vanjee_lidar_imu_packets  # IMU话题 (实车万集 722)
-    lidar_topic: /vanjee_points722 # 雷达点云话题 (实车万集 722)
-    odom_topic: /odom # 轮式里程计话题
-    lidar_filter_num: 3 # 雷达点抽稀倍数 (对齐 Livox)
-    lidar_min_range: 0.5 # 雷达最小有效距离(m)
-    lidar_max_range: 100.0 # 雷达最大有效距离(m)
-    scan_period_ms: 100.0 # 单帧扫描周期(ms)
-    acc_scale: 1.0 # IMU加速度单位换算 (万集 722 IMU 为 m/s^2; Livox 内置 IMU 是 g, 要 9.81 —— 换传感器必改)
-    # ---- 地面量测 (2026-12-07 重做, 设计文档 D7); 由 mapping.frontend.planar.mode: ground_plane 开启 ----
-    # 用本帧扫描估计脚下地面 (法向 + 离地高度), 施加运动学约束"传感器沿地面平行移动" (n·v = 0):
-    # 平地即 v.z ≈ 0, 坡道自动是 v·tan(坡度), 与位姿、与地图都无关.
-    # 旧实现 ("天底夹角 60~84°" 选点 + 锚定平面 + 门控) 在平地上 92% 选到的是车体自身 (离地 0.27 m 而不是
-    # ~0.97 m), 坡度恒报 7~10° —— 这就是"地面估计没生效"的原因; 现在的选点是分扇区取最低点 + 最低层做
-    # 初值, 平地坡度 0.1~0.6°, 不再拟合到车体. 旧键 ground_anchor_dt / ground_drift_max /
-    # ground_tilt_only 已删除, 配置里残留时忽略.
-    # 这个量测出厂不开 (2026-12-07 同一二进制 A/B; 旧开关 ground_follow_z 已由 planar.mode 取代): 稠密扫描下激光自己的 z 已经对 —— 那段 0.37 m 的下降是
-    # 真实坡道 (去回同一位置 z 重合 1~2 cm, 地面法向在车头调转前后同向倾斜); 开着后坡道上的 z 变成
-    # "坡度 x 路程"的积分, 坡度里 0.3~0.5° 的姿态误差在 38 m 坡道上就是 0.2~0.3 m (fuse 0.375 -> 0.64 m,
-    # none 0.278 -> 0.41 m); 稀疏扫描下 z 漂 2.1 m 的根源是姿态误差 (1~3°), 开关两种结果相同.
-    ground_vz_sigma: 0.02 # 沿地面法向的速度量测噪声 (m/s): 法向 0.3~1° 的误差 x 车速; 手持摆动大时放大
-    ground_min_range: 1.2  # 参与地面拟合的最近距离 (m): 要超过车体自身在扫描里的范围
-    ground_max_range: 12.0 # 最远距离 (m): 更远的地面点入射角小、入图位姿误差大
-    ground_min_height: 0.3 # 传感器离地至少这么高 (m): 更近的"平面"是车体自身 (本车车体在 0.27 m)
-    physical_clamp_enable: false # 物理限幅(v/vz/bg/ba/z 全部限幅); false=官方语义
-    flat_z_max: 0.0      # |z| 硬钳位上限 (m), 0=关
-    # 陀螺尖峰过滤 (rad/s): 任一轴 |gyro| 超限的 IMU 样本整包丢弃。万集 722 内置
-    # IMU 间歇性输出 ±8~10 rad/s 尖峰 (静止机器物理不可能, 实测 200 样本 std=6.4),
-    # 会积分成幻影旋转 (位姿原地转/丢定位)。6.0 ≈ 0.95 圈/秒, 正常运动远低于此。
-    gyro_spike_max: 5.0
-    # 加速度合理性窗口 (m/s², 会先按 acc_scale 换算): 同一颗 IMU 过坎/受冲击时会吐
-    # 2~3g 尖峰甚至瞬时掉零。这种样本直接进 EKF 会把速度/零偏顶到 200 m/s² 量级,
-    # 位姿飞掉后点云全部配不上 (实机 2026-12-01 建图模式发散)。窗口外整包丢弃,
-    # 空洞由 SlamBase 插值。与 ROS2 vanjee722.yaml 的 imu_acc_min/max 同口径。
-    # <=0 关闭对应边界。
-    imu_acc_min: 5.0
-    imu_acc_max: 20.0
-    gyro_scale: 1.0   # 陀螺尺度: 出厂默认 1.0 (不校准)。
-                      # 现场标定值 (如某台车实测偏低 3.5% -> 1.036) 只写设备端配置,
-                      # 不回写仓库 (见文件头的"参数修改纪律")。
-                      # 1.0 = 不校准; 标定方法: 原地转 360° 对比 IMU 积分 yaw。
-    max_state_velocity: 3.0 # 状态速度物理上限(m/s, <=0关闭): 坏配准把速度打爆后的刹车
-    use_odom: true # 是否订阅并使用轮式odom（legacy 由接口订阅；非 legacy 由引擎订阅）
-    use_vo_odom: false # 是否订阅并使用下视地面3DoF VO相对里程（同 use_odom；发到 /slam/vo_odom）
-    vo_odom_topic: /slam/vo_odom # 下视VO相对里程话题 (geometry_msgs/PoseWithCovarianceStamped)
-    rt_grid_map_publish_hz: 0.5 # 实时栅格地图发布频率(Hz)
-                                # 2026-12-08 14003AO7: 0.05 栅格 1Hz 在 ARM 上和建图前端
-                                # 抢 CPU（台架: 1Hz 67 次过载/丢156帧, 0.5Hz 2次/0丢帧），
-                                # 建图积压时前端还会直接发散。降为 0.5Hz 作为出厂值；
-                                # 跟踪积压时 assembly.cpp 还会暂停重建，健康时自动恢复。
+    acc_scale: 1.0                  # 将加速度换算为 m/s²
+    gyro_scale: 1.0                 # 陀螺仪尺度系数
+    gyro_spike_max: 5.0             # 陀螺单轴尖峰剔除阈值 (rad/s)
+    imu_acc_min: 5.0                # 加速度模长下限 (m/s²)
+    imu_acc_max: 20.0               # 加速度模长上限 (m/s²)
+    use_odom: true                  # 轮速输入。定位是否融合由 localization.odom_mode 控制
+    odom_topic: /odom               # 轮式里程计话题
+    use_vo_odom: false              # 订阅下视地面 VO，相应策略见 motion_quality.ground_vo
+    vo_odom_topic: /slam/vo_odom    # 地面相对里程计话题
+
+    # 建图前端的地面观测与状态限幅
+    ground_vz_sigma: 0.02           # 地面法向速度观测噪声 (m/s)
+    ground_min_range: 1.2           # 地面拟合最近距离
+    ground_max_range: 12.0          # 地面拟合最远距离
+    ground_min_height: 0.3          # 地面到传感器的最小高度
+    physical_clamp_enable: false    # 启用速度、零偏与高度限幅
+    flat_z_max: 0.0                 # |z| 硬钳位上限 (m), 0=关
+    max_state_velocity: 3.0         # 状态速度上限 (m/s)，非正值关闭
+    rt_grid_map_publish_hz: 0.5     # 实时栅格地图发布频率(Hz)
+
+  # ── 坐标系与安装外参
   frames:
-    body_frame: base_link  # 车体frame
-    use_tf: true # 是否按 TF 自动推导雷达-IMU 外参 (false 则用本文件写死值)
-  # 安装外参 (2026-12-09 起唯一位置: 根节点 r_il/t_il/esti_il、mapping.frontend 下同名键都不再读)。
-  # 外参一般从 TF 读取 (ROS1 层启动时解析), TF 没有时采用这里的值。
-  # 建图前端 / 定位管线 / livo 共用这一处。本机型: 雷达与内置 IMU 同一坐标系、点云已在水平系 -> 单位阵 / 零。
+    body_frame: base_link           # 车体坐标系
+    use_tf: true                    # 允许通过 TF 解析安装外参
   extrinsics:
-    imu_lidar_rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]   # imu <- lidar 旋转 (行优先 3x3)
-    imu_lidar_translation: [0.0, 0.0, 0.0]                               # imu <- lidar 平移 (m)
-    estimate_imu_lidar_extrinsic: false   # 不在线估计雷达-IMU 外参
-    # 可选 (本机型不需要): base_link <- lidar 的安装旋转 (行优先 3x3), 键名 mount_r_base_lidar 或 bbs_mount_r,
-    # 只给 BBS 重定位的车体系投影和 up_body 用; ROS1 运行时会按 TF 解析并注入, 不用在这里写。
+    imu_lidar_rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]  # imu <- lidar 旋转 (行优先 3x3)
+    imu_lidar_translation: [0.0, 0.0, 0.0]  # imu <- lidar 平移 (m)
+    estimate_imu_lidar_extrinsic: false  # 在线估计 IMU 与雷达外参
+
+  # ── 共享点云地图与 Scan Context 描述子
   map:
-    voxel_resolution: 0.3 # 3D 点云地图降采样体素(m), 前端 IKD-Tree/局部地图
-    save_voxel: 0.3 # 地图/点云保存降采样体素(m) (对齐 Livox)
+    voxel_resolution: 0.3           # 建图端地图体素边长
+    save_voxel: 0.3                 # 保存点云的体素边长
   scan_context:
-    num_rings: 20 # ScanContext环数
-    num_sectors: 60 # ScanContext扇区数
-    max_radius: 80.0 # ScanContext最大半径(m)
-    dist_thresh: 0.4 # ScanContext距离阈值
-    candidate_ratio: 0.3 # 候选比例
-  # ============================================================================
-  # /scan_f_map 输出 (ROS1 接口层, 核心不读): 高度带按 base_footprint 系过滤,
-  # 即"机器人当前姿态下的离地高度", 坡道/俯仰时跟着车体走。
-  # 2026-11-28 现场: 0.15 ~ 2.5 m (旧实现用地图系常量地面 z + 上界 1.5, 车体一倾斜就切错)。
-  # 输出点仍然是 map 系, 只是筛选条件换到 footprint 系; z_min/z_max 可现场改。
-  # 2026-12-09: 从顶层移入 global.output (配置随版本走, 旧位置不再读;
-  #             现场覆盖路径 = global.output.scan_f_map.*)。
-  # ============================================================================
+    num_rings: 20                   # ScanContext环数
+    num_sectors: 60                 # ScanContext扇区数
+    max_radius: 80.0                # ScanContext最大半径(m)
+    dist_thresh: 0.4                # ScanContext距离阈值
+    candidate_ratio: 0.3            # 候选比例
+
+  # ── 导航点云与视觉约束
   output:
     scan_f_map:
-      z_min: 0.15               # 高度下界 (m, base_footprint 系)
-      z_max: 2.5                # 高度上界 (m, base_footprint 系)
-mapping:
-  # 建图前端怎么用轮式里程计 (/odom):
-  #   fuse   = 轮速速度观测进 IESKF (行驶时沿行进方向的速度标量 + 停车零速), 每帧在激光更新之后、入图之前施加.
-  #            有 /odom 的轮式底盘用这个. 收不到 /odom 时等同于 none, 手持建图仪误配成 fuse 也安全.
-  #   factor = 只给后端 pose graph 加轮速因子, 前端不用.
-  #   none   = 前端不用轮速 (手持建图仪这类没有里程计的设备).
-  # 现场调参写 /opt/xzrobot/configs/rosiwit_slam/config.yaml 的 mapping.odom_mode, 不要改本文件.
-  odom_mode: fuse
-  frontend:
-    gravity_align: true # 是否用重力方向初始化姿态 (fast_lio2/point_lio 直接读; faster_lio 前端在适配层用它做世界系重力对齐, 见设计文档 §15.9)
-    # ---- 地面/姿态约束 (2026-12-10; 键名与定位的 localization.planar.* 一致, 两边分别配置) ----
-    #   lock_zrp:     锁 z + roll/pitch, 保留 yaw (平地假设, 坡道会被压平)。footprint 锁在 z = planar.z、地面在 z = 0 (footprint 坐标系)。
-    #   ground_plane: 跟地面走 (地面法向速度约束 n·v = 0), 保留坡度, 不锁高度。参数见 global.input.ground_*。
-    #   none:         不约束。手持建图用这个, 保存时由 map_manager.ground_posegraph_enable 把地面锁到 z=0。
-    # sensor_height = 传感器 (IMU body) 离地高度 (m): 实机由 ROS 层按 TF (base_footprint <- 传感器) 推导并注入,
-    # 不用在这里填; 只有没有 TF (离线回放) 时才用这里的值。lock_zrp 需要 z + sensor_height > 0; 没有可用的高度时告警并按 none 处理 (不挡启动)。
-    planar:
-      mode: lock_zrp
-      z: 0.0
-      sensor_height: 0.0
-    lidar_cov_inv: 5000.0 # 激光观测信息矩阵权重
-    robust_kernel: cauchy # 鲁棒核类型 none|huber|cauchy|tukey
-    robust_scale: 0.5 # 鲁棒核尺度
-    robust_floor: 0.1 # 鲁棒权重下限
-    # ---- 轮速量测 (mapping.odom_mode: fuse 时生效) ----
-    # 轮速 = 里程计"位置发生更新"的事件之间的差分 (不用轮速航向, 不需要安装外参):
-    #   wheel_speed_sigma  行驶时速度标量的量测噪声 (m/s)
-    #   wheel_zero_sigma   停车零速观测噪声 (m/s)
-    #   odom_vel_min_span / odom_vel_max_span  差分窗口的最短/最长时距 (s, >= 2 个编码器周期; 键名与定位一致)
-    #   wheel_stop_span    距最近一次位置更新超过它判停车 (s)
-    #   wheel_min_speed    低于它行进方向没有意义, 不出速度 (m/s)
-    wheel_speed_sigma: 0.05
-    wheel_zero_sigma: 0.03
-    odom_vel_min_span: 0.10
-    odom_vel_max_span: 0.20
-    wheel_stop_span: 0.25
-    wheel_min_speed: 0.05
-    # ---- 激光量测噪声按后验方差因子定标 ----
-    # IEKF 收敛后 chi2/(rows-6) (加权威残差平方和 / 自由度) 比配置的噪声大 s2 倍时, 本帧激光信息按 1/s2 缩放 (只放大不缩小).
-    # 配置的 lidar_cov_inv 是测距白噪声, 不含配准/关联误差; 不定标时滤波器认为速度 sigma 0.0065 m/s,
-    # 实际每帧被改 0.02~0.03 m/s (2026-12-05 回放实测), 帧间位置差分直接变成速度.
-    scale_lidar_noise_by_residuals: true
-    # ---- GenZ 加权 (2026-11-19 从 genz_noclamp 那次移植; 2026-12-07 按论文修订) ----
-    # GenZ-ICP (Lee, Lim, Han, RA-L 2025): 按邻域协方差的平面度分类, 平面点走点到面, 非平面点 (含邻居
-    # 不足的点) 走点到点. 协方差平面度是尺度无关的, 稀疏扫描里共面的 5 近邻也能当平面用 (关掉后稀疏
-    # 扫描直接发散). 官方非 GenZ 等价于 near_dist_sq=5.0.
-    enable_genz_weight: true
-    genz_planarity_threshold: 0.1
-    # 2026-12-08: 同一帧的 IEKF 第 2..N 轮迭代复用第 0 轮的对应关系 (kNN 邻居 / 平面度 / 选点),
-    # 只按当前位姿重算残差 (点-面 n·(p-nearest), 点-点 |p-nearest|)。迭代之间状态只差几毫米,
-    # 每轮重做 5k 点 x k=5 的 kNN + 3x3 特征分解是纯浪费。
-    # 14003AO3 单变量 A/B (同一二进制, 90 s 同一段): 单帧 93.9->39.6 ms (-58%), 丢帧 839->0,
-    # 过载秒数 32%->0%, 前端 1.23->0.43 核; 轨迹刚体对齐后残差 mean 0.8 cm / max 3.2 cm
-    # (整体偏航约 0.9 度, 形状一致, 不产生双墙)。现场要退回完整搜索: 置 false。
-    reuse_correspondences: true
-    # 平面点的 Geman-McClure 权重 k²/(k²+r²)² (移植时的形状, 只去掉了此前多开的平方根). 官方 GenZ-ICP 代码
-    # (Registration.cpp) 是 k²/(k+r²)², 等价于这里的 k=0.707. 实测 (2026-12-07, 同一二进制 A/B): 官方形状把
-    # 真实坡道压平 (z 范围 0.08 m) 并让 none 模式卡 4 段; 旧的 sqrt、k=1/2、不用核不是压平坡道就是在平地
-    # 漂出 0.3~0.9 m 假平台. 0.5 是唯一"平地无假象、又跟上坡道"的值 (设计文档 6.1), 不要改.
-    genz_kernel: 0.5
-    genz_near_dist_sq: 1.0
-    # 非平面点做点到点残差 —— GenZ 自适应切换的一半, 不设开关 (enable_genz_weight: false 才退回 FAST-LIO
-    # 原始语义: 丢点). 残差的形式与权重按作者自己的 LIO 版本 GenZ-LIO (Lee et al., IEEE T-FR 2026, §V-D):
-    #   - 沿残差方向的标量范数 (1 行), 不是 3 行向量;
-    #   - 协方差 = genz_p2p_cov_scale × (两个点的测距噪声 + 地图离散化方差), 离散化方差 = 地图邻居间距².
-    #     "最近的地图点"和扫描点不是同一个物理点, 0.3 m 体素地图上差 10~20 cm, 由地图采样决定.
-    # 此前的移植把点到点做成 3 行、与点到面同样的噪声 (比 GenZ-LIO 官方权重重两个数量级): 长走廊里
-    # 55~65% 的沿车头"信息"是它, 把速度一路往回拖 (出厂配置 17 段卡住).
-    # λ_po (GenZ-LIO 式 (30) 的默认值): 补偿单条点到点对应与多点拟合平面之间的协方差尺度差.
-    genz_p2p_cov_scale: 0.05
-    dynamic_removal: false # 是否剔除动态障碍物点 (对齐 Livox)
-    persist_thresh: 2 # 动态点持久确认帧数
-    persist_window: 20 # 动态点确认窗口帧数
-    dynamic_residual_thresh: 1.0 # 动态点残差阈值
-    free_space_carving: false # 是否启用自由空间雕刻
-    carve_free_thresh: 3 # 雕刻空体素命中次数阈值
-    carve_stride: 20          # 自由空间雕刻抽样步长 (看到空 -> 从叠加层移除鬼影)
-    local_map_size: 300 # 局部地图立方体边长(m)
-    detection_range: 60 # 雷达有效检测距离(m)
-    map_move_threshold: 1.5 # 局部地图滑动窗口阈值比例
-    # IMU 噪声是 FAST-LIO 的 Livox 默认值, 不是这颗万集 IMU 的实测值; 标定后在这里或现场配置里改.
-    # (2026-12-07 之前这两个键名被误替换成 *_random_persistencyalk, 解析不到, 一直在用代码默认值)
-    acc_noise: 0.05 # 加速度计白噪声
-    gyro_noise: 0.05 # 陀螺白噪声
-    acc_bias_random_walk: 0.001 # 加速度计零偏随机游走
-    gyro_bias_random_walk: 0.001 # 陀螺零偏随机游走
-    imu_calib_samples: 100 # IMU静止初始化样本数 (对齐 Livox; 键名与定位的 motion_prior.imu_calib_samples 一致)
-    nearest_search_points: 5 # 近邻搜索点数
-    iekf_max_iterations: 5 # IEKF最大迭代次数
-    min_effective_points: 50 # 有效平面点下限: 不足则本帧不做EKF更新(纯预测)。
-                             # legacy=50; 退化场景(窄区)几个点更新会拖偏状态(2026-11修复)
-    trace_frames: false # [诊断] 建图前端逐帧日志 [MAPTR]: IMU预测 -> LiDAR更新 -> 轮速约束 -> 关键帧判定。
-                        # 只打印不改行为; 排查建图漂移/关键帧异常时置 true (日志量大, 平时关)
-    scan_voxel: 0.3 # 前端扫描降采样体素(m) (对齐 Livox)
-    # 雷达-IMU 外参在 global.extrinsics 配置 (建图前端 / 定位管线 / livo 共用), 这里不放。
-    # 机身自过滤: base_link 下的机体包围盒, 删除万集低层 ring 打到车体的回波.
-    # 只过滤机身内部, 不影响机体外的近处障碍物.
-    self_filter:
-      enabled: true
-      x_min: -0.45 # 车体后缘(m)
-      x_max: 0.75 # 车体前缘(m)
-      y_min: -0.55 # 车体左缘(m)
-      y_max: 0.55 # 车体右缘(m)
-      z_min: 0.05 # 车体底部(m)
-      z_max: 1.40 # 车体顶部(m)
-  # ---- FASTER-LIO 前端 (Phase 2 离线链路已验证; 出厂默认仍是 fast_lio2) ----
-  # 2026-12-11 离线 bag 结论: modules.frontend 可切换, odom/关键帧/全局图正常, IMU 无双积分。
-  #   上游核心本身没有重力对齐 (world = 首帧 IMU 机体系), 适配层按 mapping.frontend.gravity_align
-  #   冻结常量 R_align 后世界系 z 朝上 (Task 6 复验: 地面法向与 z 夹角 1.07°); 出厂默认仍
-  #   不切 faster_lio_frontend, 等 AO3 站点验证 (详见设计文档 §15/§15.9)。
-  # 只有 modules.frontend: "faster_lio_frontend" 时才读本块。这里只放上游特有调参:
-  # 外参/IMU 尺度/噪声仍取 global.extrinsics.* / global.input.acc_scale,gyro_scale /
-  # 上面 mapping.frontend.*, 本块不重复 extrinsic_T/R (重复时 global.extrinsics 优先并告警)。
-  #
-  # Phase 2 离线 harness 验证方式 (2026-12-11): 从本文件生成一份临时 YAML, 只覆盖
-  #   global.startup_mode: mapping
-  #   global.modules.frontend: "faster_lio_frontend"
-  #   mapping.odom_mode: none            # FASTER-LIO 不用轮速
-  #   mapping.frontend.planar.mode: none # 纯 LIO 对照, 避免锁 z/roll/pitch
-  #   modules.backend: "" / loop_closure: ""  # 前端 A/B 隔离, 不掺后端/回环修正
-  # 并取消下面 faster_lio 块的注释; 站点配置等 AO3 (Task 7) 再定, 本文件不改出厂默认。
-  # IMU 走 SlamBase 既有同步 (与 fast_lio2 相同), 不需要 fast_livo2 的 m_direct_imu 特判:
-  # SlamBase 每包给"帧窗内样本 + 1 个前瞻样本", 与上游 FAST-LIO sync_packages 语义一致。
-  # 注意: mapping.frontend.gravity_align 与 fast_lio2/point_lio 共用 (faster_lio 前端在适配层读它);
-  #   mapping.faster_lio 不放该键, 重复时只告警且不读。
-  # 需要启用时取消下面注释, 并把 global.modules.frontend 改为 "faster_lio_frontend":
-  # faster_lio:
-  #   ivox_grid_resolution: 0.5   # iVox 体素(m)
-  #   ivox_nearby_type: 18        # 0=center | 6 | 18 | 26
-  #   filter_size_surf: 0.5       # 当前帧降采样(m)
-  #   filter_size_map: 0.5        # 地图降采样(m)
-  #   max_iteration: 4            # IEKF 最大迭代
-  #   esti_plane_threshold: 0.1   # 平面拟合阈值(m)
-  #   det_range: 300.0            # 检测半径(m)
-  #   cube_side_length: 200       # 地图立方体边长(m)
-  #   keyframe_trans_thresh: 1.0  # 关键帧平移阈值(m)
-  #   keyframe_rot_thresh: 0.17   # 关键帧旋转阈值(rad)
-  loop_closure:
-    # ---- 2D 近距匹配验证 (2026-12-16, 取代 3D GICP; 原理见 scan_matcher_2d.h) ----
-    # 全部是几何量 (m/deg/比例), 不含任何场地相关的坐标或特判.
-    match_range: 8.0            # 近点半径(m): 俯装雷达在此半径内 360° 都有覆盖, 两趟必重叠
-    match_zmin: 0.25            # 高度带下限(m): 去地面
-    match_zmax: 2.0             # 高度带上限(m)
-    match_t_max: 3.0            # 平移全局搜索半径(m): 覆盖两趟之间 2~3m 级的里程计漂移
-    match_yaw_max_deg: 8.0      # yaw 全局搜索半径(deg)
-    match_inlier_min: 0.50      # 源点 (最新帧子图) 内点率下限 (最近邻<=0.10m 的点比例)
-    match_inlier_rev_min: 0.35  # 目标点内点率下限 (反向); 动态物体/视角遮挡会让它明显低于正向
-    match_obs_min_drop: 0.10    # (弱)可观测门限: 偏 2deg / 0.3m 时内点率相对下降 >= 10% 的方向才算可观测
-    match_obs_strong_drop: 0.50 # 强可观测门限: 下降 >= 50% 才完全采信测量 (sigma_tight); 10%~50% 为弱可观测 (软约束).
-                                # 长走廊沿走廊方向只有零星门框/柱子 (下降 0.1~0.3), 相邻回环给出的纵向修正实测能差 2m,
-                                # 按 6cm 权重采信会把整段轨迹拉扯变形; 墙线 (横向+yaw) 才是强可观测的
-    match_sigma_tight_m: 0.06   # 强可观测方向 (drop >= 50%) 的约束 sigma (m)
-    match_sigma_weak_tight_m: 0.15 # 弱可观测方向 + 同一次检测里 >=3 个子图不重叠的候选给出一致修正量
-    match_sigma_loose_soft_m: 0.5  # 弱可观测方向 + 2 个独立候选一致
-    match_sigma_loose_m: 2.0    # 不可观测方向, 或只有 1 个独立证据的弱可观测方向: 近似不约束 (修正量用里程计).
-                                # 实测长走廊里相邻回环给出的纵向修正量能差 2m, 按 6cm 权重采信会把整段轨迹拉扯变形;
-                                # 墙线 (横向+yaw) 才是强可观测的
-    match_loose_far_max: 0.75   #   (诊断) 沿 loose 轴偏 1.5m 后剩余内点率比例 <= 0.75 视为米级尺度上有结构
-    match_loose_gain_min: 2.0   # (实验性, 默认关闭: 增益属于 [-1,1], 2.0 永不触发) loose 轴测量相对里程计先验多解释的源点比例 >= 此值
-                                # 时也视为可信. 长直走廊里门洞/岔口只占少量点 (loose_far 接近 1), 试图用它补上纵向约束;
-                                # 2026-12-16 新包离线验证: 各配对的纵向极值相互差 1~2 m, 启用后回访对齐率反而下降, 先关闭
-    match_sigma_yaw_deg: 0.5    # 强可观测 yaw (下降 >= match_yaw_strong_drop) 的 sigma (deg)
-    match_sigma_yaw_weak_tight_deg: 1.0 # 弱可观测 yaw + >=3 个独立候选一致
-    match_sigma_yaw_soft_deg: 2.0    # 弱可观测 yaw + 2 个独立候选一致
-    match_yaw_strong_drop: 0.25
-    match_yaw_free_cap_deg: 5.0 # 不可观测 yaw: 超过 5deg 的修正量视为噪声, 改用里程计
-    match_sigma_yaw_loose_deg: 20.0
-    match_seq_consist_m: 0.20   # 同一回访的多个候选必须在可观测方向上给出一致的修正量 (m)
-    match_seq_consist_deg: 1.0  # 同上 (deg)
-    match_min_consist: 2        # 普通修正: 至少 2 个候选一致 (只有 1 个候选时仅接受小修正+强匹配)
-    match_large_trans_m: 1.0    # 大修正阈值(m): 需要 match_large_min_consist 个候选一致
-    match_large_yaw_deg: 3.0    # 大修正阈值(deg)
-    match_large_min_consist: 3
-    max_loops_per_detect: 3     # 一次检测最多接受的回环数 (同一回访里互相隔开的候选)
-    loop_min_index_gap: 3
-    sc_z_cap: 4.0 # ScanContext 描述子(已水平化点云)高度上限(m), 过滤天花板/远点高度
-    min_keyframe_gap: 30 # 回环最小关键帧间隔
-    max_candidates: 10 # 每轮验证的 RingKey 外观候选上限
-    max_relative_trans_m: 8.0 # 进入后端的回环相对平移上限(m); 相对 yaw 不限 (两趟航向可差 180°)
-    max_consistency_trans_m: 8.0 # 一致性软尺度(m); 实际超过 2.5 倍(20m)的明显假回环才拒绝
-    max_consistency_rot_deg: 30.0 # 一致性软尺度(deg); 实际超过 2.5 倍(75deg)的明显假回环才拒绝
-    submap_half_window: 3 # 2D 匹配子图: 前后各 3 个关键帧 (~6m 轨迹), 单帧太容易沿走廊滑动
-    odom_gate_m: 10.0 # 里程计门控: 相距超过此距离的候选不做匹配
-    spatial_loop_radius_m: 3.0 # 空间近邻候选: 位姿距离<=此值的历史帧全部进入匹配 (补外观 top-N 漏检)
-    max_spatial_candidates: 24 # 空间近邻候选上限 (按位姿距离排序); 以前只取最近 4 个, 漂移 2m 时真正对得上的帧排不进前 4
-    # ---- 建图结束、存图前的批量回环精化 (batch_loop_refine.h) ----
-    # 在线回环每次只能看当前帧附近的几个候选, 大修正要凑够多个独立证据; 凑不够的回访 (例如两趟错开 2~3m
-    # 的走廊) 一直进不了后端, 地图里同一面墙被画成几条线. 存图前把全部关键帧两两匹配一遍, 用鲁棒位姿图
-    # 剔除不自洽的回环, 再做最后一次优化并重建地图. 门限沿用上面的 match_*; 这里只列批量专用的参数.
-    batch:
-      enabled: true # 2026-12-23 默认打开: 存图前批量回环精化+最终优化; 解决在线回环证据不足留下的双层墙/叠图 (扩展建图也会先精化本会话再合并)。如现场大图保存耗时不可接受，可临时改回 false。
-      radius: 4.0 # 候选: 位姿距离 <= radius 的两帧 (间隔 >= gap) 都做匹配
-      gap: 30 # 候选: 关键帧间隔下限
-      stride: 2 # 候选抽稀: 每 2 帧取 1 (相邻配对高度冗余, 配对数降到约 1/4)
-      time_budget_s: 120.0 # 匹配阶段时间预算(s), 超时后只保留已完成的配对; 0=不限. 保证大图存图 5 分钟内完成
-      t_max: 4.0 # 匹配平移搜索半径(m, 相对里程计先验); 要盖住两趟之间最大的错位
-      yaw_max_deg: 10.0 # 匹配 yaw 搜索半径(deg)
-      resid_thr: 5.0 # 归一化残差(σ)超过此值的回环剔除, 重解直到没有
-      drop_frac: 0.05 # 每轮最多剔除的回环比例 (至少 3 条), 避免首轮被带偏后误杀好回环
-      odom_sigma: 0.10 # 位姿图里相邻关键帧相对位移噪声(m); 与 backend.odom_sigma_m 同量级
-      odom_yaw_deg: 0.3 # 位姿图里相邻关键帧相对 yaw 噪声(deg)
-      submap_half: 3 # 子图: 中心帧前后各取几帧 (默认沿用 submap_half_window)
-      submap_voxel: 0.10 # 子图抽稀间距(m). 节点内部点云比导出的密 4 倍多, 0.05 m 时 1 万对匹配要 55 分钟;
-                       # 匹配内点门限是 0.10 m, 0.10 m 抽稀不改变结果, 13 分钟跑完
-      threads: 0 # 匹配线程数 (0 = OpenMP 默认, 即 OMP_NUM_THREADS / 核数)
-      # ---- 远距回环 (实验性, 默认关闭 = 0): 大厅/开阔区域里近处 (<=8m) 没有可匹配的结构, 两趟之间只靠里程计链相连,
-      # 相对误差 0.5~1m, 远处的墙/柱子在栅格里被画成两套. 思路: 位姿距离 <= far_radius 的配对额外做一次远距 (6~30m,
-      # 0.3m 抽稀) 子图匹配, 只在很可信时才建约束. 2026-12-16: 远距匹配确实能找到大厅里 4~5m 的相对误差, 但点太稀
-      # (每帧 ~150 个), 离线结果不稳定, 还不能默认打开.
-      far_radius: 0.0
-      far_half: 6 # 远距子图: 中心帧前后各取几帧
-      far_t_max: 6.0 # 远距匹配平移搜索半径(m, 相对里程计先验)
-      # dump_dir: /tmp # (调试, 默认关闭) 非空时把精化前的关键帧写成 <dump_dir>/batch_keyframes.bin, 供离线评估精化前后
-  map_manager:
-    directory: "/"   # 地图目录 (2026-12-09 起唯一位置, 原根节点 map_directory 不再读): ROS1 的地图读写
-                    # 传绝对路径的地图名, 置 "/" 让"目录/名字"的拼接退化为绝对路径
-    max_correction_trans_m: 4.0 # 后端修正允许的最大平移跳变(m); 比后端单次优化门限 3.5m 略宽, 避免接受修正却拒绝更新锚点/重建地图
-    max_correction_rot_deg: 9 # 后端修正允许的最大旋转跳变(deg); 比后端单次优化门限 8° 略宽
-  backend:
-    loop_loss_scale: 5.0 # 回环因子 Cauchy 核尺度(m); 尺度内保留拉力, 几十米假回环强降权
-    rotation_residual_scale: 10.0 # 旋转残差(rad)等效杠杆臂(m/rad); 避免姿态约束过弱导致优化靠扭转中段凑平移
-    odom_sigma_m: 0.10 # 里程计边平移噪声(m/关键帧, 相邻关键帧约 1m). 原为单位权重(≈1m/帧),
-                      # 几条互相矛盾的回环能把一段轨迹在十几帧内拉扯 1~2m; 按噪声加权后只会让矛盾回环的残差变大
-    max_optimization_trans_m: 3.5 # 含新约束的单次优化最大平移修正; 超过则回滚本次约束 (回环搜索半径 3m + 余量)
-    max_optimization_rot_deg: 8.0 # 含新约束的单次优化最大旋转修正; 超过则回滚本次约束 (原60°过松)
-  grid:
-    generator: ray_casting # 2D栅格生成策略 (统一射线方案, 0.05m)
-    resolution: 0.05 # 最终 2D 栅格/PGM 分辨率(m)
-    realtime_resolution: 0.05 # 实时 /map 分辨率(m); 必须与最终图一致, 否则建图中导航只能看到粗栅格
-    min_height: 0.15 # 地面以上障碍最低高度(m) (2026-12-25 按现场要求 0.15~2.0 投影)
-    max_height: 2.0 # 地面以上障碍最高高度(m)
-    occupied_thresh: 1 # 每格最少点数判占据
-    dilate_radius: 0 # 障碍膨胀半径(格); 0=不膨胀. 原 1 会让每个障碍每侧长 1 格(5cm),
-                     # 0.78m 门洞的自由宽度因此只剩 ~0.68m (< 车宽+10cm), 窄通道会被规划器拒.
-                     # 需要余量时优先用规划器/costmap 的膨胀, 不要写进静态地图.
-    close_radius: 1 # 形态学闭运算半径(格)
-    min_component_cells: 3 # 最终 0.05m 图去噪最小连通域格数; 30 会把立柱/短障碍(<0.075m²)整块删掉
-    max_range: 40.0 # 射线有效距离(m),0=不限 (限制远处扇形/稀疏点)
-    ground_method: ransac # 地面提取方法 ransac|percentile
-    ransac_dist_thr: 0.10 # RANSAC地面距离阈值(m)
-    min_hits: 1                 # 占用格最少命中帧数 (ray_casting/occupancy_logodds). 壁后鬼影改由 occlusion_filter 处理, 这里保持 1 不剔墙
-    occlusion_filter: true     # 2026-12-03 同帧遮挡截断: 射线经过本帧更近的命中格就丢弃点 (不锈钢/玻璃墙后的多径鬼影)
-    dynamic_clear: false       # 2026-12-25 关闭动态擦除: 3D 高处/地面点的 2D 射线会穿过矮障碍把静态障碍误清光;
-                               # false = z 在 [min_height,max_height] 的点全部累积投影为占据 (仍保留 free/unknown 射线)
-    min_misses: 2 # occupancy_logodds自由未命中次数
-    mark_radius: 0 # 栅格标记半径(格)
-    post_pipeline: unknown_free,denoise,close # 最终 PGM: 清小块 unknown 噪点 + 去噪 + 闭运算
-    connectivity: 8 # 后处理连通性 4|8
-    open_radius: 0 # 开运算半径(格)
-    fill_max_hole_cells: 0 # 填洞最大格数
-    unknown_free_max_cells: 30 # 被 free 包围的 <=30 格 unknown 连通块清成 free (0=关闭)
-    skeleton_width: 0 # 骨架化关闭; 旧值 3 在 0.3m 实时图上等于 0.9m 粗线
-    realtime_post_pipeline: unknown_free,denoise,close # 实时 /map 后处理
-    realtime_min_component_cells: 3 # 0.05m 实时图与最终图同分辨率, 去噪阈值与最终图一致
-    realtime_close_radius: 1 # 实时闭运算半径(格)
-    realtime_skeleton_width: 0 # 实时图不做骨架化
-    realtime_window_m: 15.0     # 2026-12-03 实时 /map 局部窗口半径 (m): 每秒只重推机器人周围 R+2m 内的
-                                # 观测并并进常驻整图, 窗外保留上次值; 0 = 全量重建 (ARM 上整站图每次数秒).
-                                # 落盘 map.pgm 仍是全量重建, 不受此参数影响.
-    line_min_len_m: 0.0 # Hough线段最小长度(m)
-    axis_snap: false # Hough线段吸附水平/垂直
+      z_min: 0.15                   # 高度下界 (m, base_footprint 系)
+      z_max: 2.5                    # 高度上界 (m, base_footprint 系)
+  vision:
+    enabled: false                  # 视觉松耦合总开关 (false 时不订阅 VO 话题)
+    vo_topic: /visual_odometry      # 视觉松耦合位姿话题
+    assoc_dt: 0.05                  # VO 与关键帧时间关联容差(s)
+    vo_trans_noise: 0.05            # 视觉相对位移的平移噪声
+
+  # ── 调试输出
+  is_debug: false                   # 调试日志开关
+  debug_publish: true               # 发布调试点云等额外话题
+
+# ═════════════════════════════════════════════════════════════════
+# 2  定位 · localization
+# ═════════════════════════════════════════════════════════════════
 localization:
-  # ---- 2D 辅助定位的两条独立线 (2026-12-28) ----
-  # AMCL 线: 2D 激光 (/scan) + 粒子滤波; 可用于电梯/长走廊/全局辅助定位.
-  # NDT 线 : 2D NDT 配准; source=2d_laser 用 /scan, source=3d_projection 用 3D 点云压扁的虚拟扫描.
-  # 两条线都有独立的 enabled; 场景内二选一, 由 localization.elevator.provider 指定.
-  # 默认关闭 AMCL (常规 2D 激光定位), 开启 NDT (电梯用 3d_projection).
-  amcl:
-    enabled: false
-  ndt:
-    enabled: true
-    source: 3d_projection     # 2d_laser | 3d_projection
-  # 定位链路的 odom 用法: none | fuse. 单一开关 (合并原 motion_prior.use_odom):
-  # fuse = motion_prior 吸收 /odom 平移 + pose_fusion=eskf 吸收 odom 速度观测.
-  # 仍需 global.input.use_odom 负责订阅.
-  # 2026-11-23 教训: 排查转弯问题时临时改成 none 后忘了恢复 —— 没有 odom 速度, 先验只能
-  # 从激光位移慢学(观测噪声 0.8m/s), 推车一加速预测位置就以 1~2m/s 跑飞, 差 1.9m 后被
-  # 马氏门限拒掉并死锁. 推行场景必须 fuse (见文件头 [匹配捕获-滤波螺旋]).
-  odom_mode: fuse
-  # 自转中心 (转动瞬心) 在 base 系的 xy (m). 差速轮速模型假设 base 原点就是瞬心; 杆臂/轨道项
-  # 从瞬心量起, 否则每帧预测差 |瞬心偏移| × 帧内转角 (二阶量, 本机每帧 2~6cm).
-  # 标定方法: **用遥控/程序让机器人自己原地转一圈** (手动推的轨迹瞬心随手法漂移, 不能当标定),
-  # 用匹配位姿(雷达)拟合圆, 圆心相对 base 的位置. URDF 里没有轮子, 只能这样标.
-  # 2026-11-23 手动转的 bag 拟合出 "原点后方 0.13m" (半径 0.535 对 URDF 的 0.414, 残差 1.5cm),
-  # 但手动动作不作数, 暂按 base 原点; 待自转一圈的干净数据确认.
-  rotation_center: [0.0, 0.0]
-  # ---- LIO 相对观测 (LIO 常开作预测源; 默认关闭 = 改造前行为) ----
-  # frontend 必须已配置 (modules.frontend); 缺失时自动退回 odom + S2M。
-  use_lio_relative: false
-  lio_rel_cov_trans: 0.02   # 相对观测平移噪声 (m^2) —— 只表达"走了多少"
-  lio_rel_cov_rot: 0.002    # 相对观测旋转噪声 (rad^2)
-  lio_frontend_hz: 10       # 前端喂帧上限 (Hz); CPU 超预算时降低
-  # ---- 大变化区 (2026-12-27, 任务书 5.2; 桥接设计): 底图分数掉下来时的桥接状态机与新写门 ----
-  # 两个开关出厂都关。enabled=false 时状态机只在旁算: [quality] 行里 bridge=...(shadow) 是它“如果开着会怎么判”, 不改任何
-  # 行为 (旁算时独立验证每 5 帧做一次, 只为诊断)。enabled=true:
-  #   准备: 底图分数低于 monitor.degraded_fitness 持续 0.5 s、或单帧低于 accept.min_coverage → 切到联合目标, 冻结进入变化区前
-  #     的稳定点集 (手里的纯底图目标; 优先学习锚, 没有时退回 W >= 锚门的点), 从这一刻起不写长期图。
-  #   局部桥接: 连续 3 个有效帧 (运动一致、联合分数 >= accept.min_coverage, 不要求被全局接受) → 之后。
-  #   准备与局部桥接期间“底图证据不足”不再计入判丢 (帧收敛、运动一致、分数 >= write_fitness_bridging 时), 由状态机自己
-  #     决定何时隔离 —— 五个来源: 准备 3 s 内凑不够有效帧 (联合目标迟迟建不好, no_valid_candidate)、局部不健康 3 s
-  #     (匹配不被接受或联合分数 < accept.min_coverage)、全局不确定度 3 s (新鲜的底图探测 < monitor.lost_fitness)、
-  #     误差预算超限、失锁。隔离走原来的判丢路径 (清子图、作废旧联合目标、LOST、重定位)。
-  #   回到可信跟踪: 纯底图连续支撑 (credible_fitness, 开关打开时不低于 degraded_fitness) 或探测重锚落地 —— 这两条在 1 Hz
-  #     的探测节拍上判定, 不是逐帧; 独立验证通过的帧刷新误差预算、清全局不确定度 (有独立支撑时桥接可以远长于 3 s;
-  #     验证不通过且底图探测持续低分才会 3 s 隔离; 探测停更时不计也不清, 由预算兜底)。
-  # new_write_gate: 局部桥接期间允不允许写长期工作图。要求原有禁写条件 (失锁、假锁、乘梯、走廊退化、回滚窗口、shadow)
-  #   都没触发、独立稳定结构验证连续 3 帧通过、误差预算没超、位姿稳且被接受、机器人离冻结点集的中心不超过 10 m, 并且
-  #   冻结点集有来源证明 (学习锚; 没有学习锚时退回的底图点只用来刷新预算, 不授权)。只开 new_write_gate 不开 enabled 没有作用。
-  # 预算: 误差估计 = 0.05 + 未验证里程 × (0.02 + sin 1°), 独立验证通过才刷新; 严格大于任一上限 → 隔离。
-  # 三个数必须 > 0; 非法 (不是数或不为正) 时只拒绝那个键, 回落默认值并在启动时报错。enabled / new_write_gate 不是布尔时同样
-  # 报错并回落 false。new_write_gate=true 而预算键里有被拒绝的 → 新写门保持关闭 (参数未标定时保持关闭)。
-  # 桥接要求子图开着 (session_map.enabled: true, 出厂就是) 且有维护器 (map_maintainer: overlay): 没有联合目标可切 / 取不到
-  # 稳定点集时 enabled 会被拒绝并在启动时报错, 两个开关都保持关闭。
-  bridge:
-    enabled: false
-    new_write_gate: false
-    beam_visibility: false       # FastGICP 单帧遮挡屏蔽。仅匹配，独立评分与负票不复用
-    independent_motion: false   # 累计轮速与去偏陀螺复核，开后缺数据或机体竖轴未标定则不确认桥接
-    budget_tolerance_m: 0.30     # 误差估计容差 (m), 按路径净空与停靠精度标定; 0.30 m 约等于 6.7 m 未验证里程
-    max_unverified_m: 20.0       # 最长未验证里程 (m); 比容差先触发要配到 6.7 m 以下
-    max_unverified_s: 60.0       # 最长未验证时长 (s)
-  # 各阶段按名选择算法, 便于对同一阶段的不同算法做横向性能验证.
-  # 可用实现 (见 algorithms/localization/localization_factory.cpp):
-  #   relocalizer : none | scan_context | bbs | fpfh_ransac
-  #   motion_prior: constant_velocity | imu | imu_ekf
-  #   local_map   : global | radius_submap | keyframe_submap
-  #   matcher     : gicp | pp_icp | p2p_icp | vgicp
-  #   monitor     : threshold | windowed
+
+  # ── 2.1  流水线与输出限速
   pipeline:
-    # **按需全局重定位**: /global_localization 服务或判丢后自动触发; 切图带 initpose 直接跟踪不触发。
-    #
-    # 为什么不用 bbs: 本机雷达**俯装 41.67°**, 而 BBS 的模型是"点云投影到 xy + 只搜 yaw",
-    # 俯仰分量的存在使 2D 假设不成立 —— 实机候选稳定卡在 0.62。
-    #
-    # 2026-11-26 结论 (本仓库录包实测, 详见 docs/archive/details/localization/GLOBAL_RELOC_2026-11-26.md):
-    #   1) relocalizer: none 时全局重定位是**死代码**, 判丢后只剩 27 起点 × 3s 的局部穷举
-    #      (FitSweep), 帧率 10Hz -> 1.4Hz 且回不来;
-    #   2) 本轮补齐了与算法无关的基础设施: 描述子库改为切图后**后台用地图关键帧自动建**
-    #      (1607 关键帧 ~260ms, 缓存 <map>.reloc.scdb), 查询云统一转到车体系, 召回失败
-    #      退回"按 ringkey 取前 K 再由覆盖率+精配+歧义裁决", 精配够好就提前停;
-    #   3) scan_context 在这张图上**召回还不够**: 同地点描述子距离 0.75~0.81 (阈值 0.4),
-    #      召回候选精配只有 0.29~0.35 -> 暂不建议开(现场用 [SCProbe] 复核).
-    #
-    # 可选: fpfh_ransac = 3D 特征匹配, 不受俯装影响(历史实测 0.99+), 但慢(建库 ~11s,
-    #       单次 topk ~6s + 3s/候选). 判丢后按 retry_interval 重试: 能回来, 但要几十秒.
-    #       scan_context 要真正可用, 下一步是把描述子库改成"按关键帧位姿从全局图切视野"来建.
-    relocalizer: fpfh_ransac   # 2026-11-26 现场: none 时判丢后无法全局恢复 (死代码); 本机俯装 41.67°, BBS 不适用
-    motion_prior: imu_ekf   # odom+IMU 误差状态EKF (2026-10-17); 退回旧版改 imu
-    local_map: keyframe_submap   # 关键帧点云常驻 (PointXYZI 32B, 保留 w); radius_submap 为可选零拷贝模式
-    matcher: fast_gicp   # 2026-11-27 03:1x: gicp -> fast_gicp. 20:5x 回退是怀疑匹配器导致静止自转;
-                        #   根因已确认在零偏学习/融合层坐标系 (23c790f), 与匹配器无关. 离线基准: 结果一致
-                        #   (0.9cm/0.0°), 单帧 117ms -> 66ms; 实机行驶帧耗时 p50 194ms (PCL gicp).
-                    # -> 车一移动后反复报 "NO Effective Points!", 位姿冻结。
-                    # gicp 不需要法向量。若后续给子图补上法向量, 可再切回 pp_icp 对比。
-    monitor: windowed
-    map_maintainer: overlay       # A/B: 恢复自更新, 雕刻关闭
-    # 工作图落盘周期 (分钟, revision 有变化才写盘)。2026-11-25 临时 10 分钟验证, 验证完回 60。
-    working_map_save_min: 60   # 2026-11-26: 10 分钟验证期结束 —— 失败期账本会被落盘固化, 回 60
-    # 子图 → 底图 周期结算 (秒): 位姿锚回底图 (status=LOCALIZED + fitness_base>=credible
-    #   + 走廊可写) 持续这么多秒, 就把子图里的关键帧并进 w 账本 (保留最新一帧)。
-    # 2026-12-01: 原来只有关键帧**走出子图覆盖区**才 mergeChunk —— 原地跑/小范围活动
-    #   永远不结算 (AO7 实测跑 21h, cells/dead_base/model.pts 全没变, 失电即丢)。
-    #   0 = 关闭 (旧行为)。
-    session_flush_anchor_s: 30
-    # ---- 工作图 2D 栅格 (同一张地图的另一种格式) ----
-    # 与点云同一次落盘、同一个目录 (<dir>/map.grid.pgm + map.grid.yaml, map_server 兼容)、
-    # 同一个版本号 (geo)。只把 w>0 的点投进栅格: 判死/未确认结构不进导航栅格。
-    # 栅格生成失败不影响点云落盘 (点云先写, 栅格是派生)。
-    # ★默认关: 地图自更新**不**自动改栅格。栅格什么时候变由显式操作决定
-    #   (建图保存 / repair_map_grid / 导航侧), 避免"跑一圈回来导航地图悄悄变了"。
-    working_grid: false
-    working_grid_generator: height_projection   # 建图侧同名策略 (grid_map_factory)
-    working_grid_resolution: 0.05
-    working_grid_min_height: 0.1                # 地面以上 (m)
-    working_grid_max_height: 2.0
-    # ---- 输出位姿限速 (安全): 匹配振荡导致的位姿跳变按上限滑移, 不直通导航 ----
-    output_v_max: 2.0           # m/s
-    output_wz_max: 1.6          # rad/s (≈91°/s)
+    motion_prior: imu_ekf           # IMU 与轮速运动先验
+    local_map: keyframe_submap      # 局部地图提供器
+    matcher: fast_gicp              # 点云配准器
+    pose_fusion: eskf               # eskf 融合观测，direct 直通
+    monitor: windowed               # 定位健康监测器
+    relocalizer: fpfh_ransac        # 全局恢复策略，none 禁用
+    map_maintainer: overlay         # 工作图维护器
+    output_v_max: 2.0               # 最大输出线速度 (m/s)
+    output_wz_max: 1.6              # 最大输出角速度 (rad/s)
 
-    pose_fusion: eskf         # eskf(限幅 + 多源加权, 默认) | direct(直通, 可回退)
-
-  # ---- 位姿融合参数 (localization.fusion.*), 只在 pose_fusion=eskf 时生效 ----
-  fusion:
-    # 重力加速度: 用于从加速度估计 IMU 系 up_body (俯装 IMU 的偏航轴 = ω·up_body)
-    gravity: 9.81
-    gravity_tol: 0.5
-    # odom 打滑门控: 打滑是常态, odom 不删, 只连续降权
-    # 以下三个旧版轮速参数在 motion_quality.mode 非 apply 时使用。
-    slip_ratio_lo: 0.5          # |d_pose|/|d_odom| 低于此开始降权
-    slip_ratio_hi: 2.0          # 高于此开始降权
-    slip_yaw_thresh_deg: 20.0   # odom 横摆率与陀螺横摆率差的阈值 (deg/s)
-    odom_weight_min: 0.05       # 权重下限 (保底, 不归零)
-    # odom 速度观测的窗口差分 (2026-12-03, odom_vel_window.h): 只在"位置发生更新的
-    # 时刻"之间差分 —— 这台车的 odom 经常一帧不动、下一帧走双倍, 单帧差分得到 0/2v
-    # 交替的伪观测 (卡方门控大量拒收)。窗口不够长时不产生观测。
-    odom_vel_min_span: 0.08     # s: 产生观测的最小时距 (约 2 个编码器更新周期)
-    odom_vel_max_span: 0.15     # s: 参与差分的最老样本时距上限
-    rel_max_gap: 0.6            # 最大时间间隔 (s)
-    rel_max_step: 3.0           # 单步相对位移上限 (m); 检出跳变用, 不是速度限制
-    match_vel_r: 0.3            # 激光位移速度观测噪声(m/s): 相邻被接受匹配的位移->体系速度.
-                                # odom_mode=none 时这是融合层唯一的速度来源 (没有它位置只能靠
-                                # 每帧 0.15m 限幅修正挪动, 1~2m/s 推行必然落后); 有 odom 时权重低. 0=关
-    # 只有平移可观性 >= 此值才用匹配位移当速度 (trans_ratio=λmin/λmax)。
-    # 走廊里匹配沿轴滑移, 把滑移当速度会形成正反馈 (位姿先冲出去再回撤)。
-    match_vel_min_ratio: 0.10   # 1.0 = 关闭该门 (旧行为)
-    # 2026-12-02 长走廊: 平移退化帧 (trans_ratio < 此值) 里暂停"位姿 vs odom"打滑门控。
-    # 位姿被匹配冻住 ≠ 轮子打滑; 这时必须以 odom/IMU 为主。<=0 = 关闭该行为。
-    degenerate_trans_ratio: 0.06
-    # (2026-12-02) yaw 更新: 不再有 yaw_gain 固定互补增益。yaw 与 roll/pitch 同口径按
-    # 协方差取 K=P/(P+R) (R=匹配 Hessian 的 yaw 块), 并在线估计陀螺残余零偏 b_yaw
-    # (随机游走, 用 yaw 新息吸收)。弱可观由协方差自动识别, 不靠阈值。
-    # 平移观测更新方式 (2026-11-30 长走廊):
-    #   0 = legacy (按世界轴取协方差对角线; 出厂默认, 与历史行为一致)
-    #   1 = directional (在平移协方差特征基里逐方向增益: 沿廊弱方向自动不跟)
-    #   2 = shadow (两种都算, 只用 legacy, 差异进诊断: 上线前的对照观察)
-    # 现场先跑 2 观察, 确认后再切 1。
-    trans_update_mode: 0
-
-  # ---- 配准器 (matcher: gicp | pp_icp | p2p_icp | vgicp) ----
-  matcher:
-    # 实机 aarch64: gicp(32 迭代, 11k 扫描点 vs 12k 目标点) 单帧约 0.7s,
-    # 导致位姿输出只有 ~1.4Hz(雷达 10Hz), 界面"频率很低"。
-    # 降迭代 + 放大体素, 目标单帧 < 150ms; 精度用下面的 inlier_dist/max_corr 兜住。
-    voxel_resolution: 0.3
-    # 2026-12-02: 源扫描与目标可分开降采样 (配合"关键帧原始点云"局部地图):
-    #   scan_voxel   保持 0.3  -> 源仍 ~575 点, 帧耗时不大
-    #   target_voxel = 0       -> 目标用 provider 给的原始点云, 不再降采样
-    # <0 = 回退到 voxel_resolution (旧行为)。
-    scan_voxel: -1.0
-    target_voxel: -1.0
-    max_iterations: 12            # 2026-11-26 20:5x: 回到 12 (下午改 8 后静止自转回归)
-    # 退化输入守卫: 降采样+动态滤除后点数低于该值直接判配准失败, 不进 GICP。
-    # 依据: 2026-10-17 20:06 节点死亡 —— 错误位姿下 dynamic_filter 把扫描滤到 16 点,
-    #        PCL 1.8 GICP computeCovariances(点数<k_correspondences=20) 段错误(单测复现 exit 139)。
-    # 调小 -> 更容易进 GICP(有崩溃风险); 调大 -> 更保守(稀疏但有效帧可能被拒)。
-    min_match_points: 50
-    max_correspondence_dist: 1.2   # 2026-11-26 20:5x: 回到 1.2 (下午 2.5 后静止自转回归: 谷内远点误配)
-    # 收敛阈值 (2026-11-27 语义修正): "本轮迭代让**雷达自身位置**移动 < 该值 (m), 且旋转 < 2e-3 rad"。
-    # fast_gicp 上游比的是绕地图原点的 LM 步长里的平移分量: 雷达离原点 |p| 远时, 一个很小的残余
-    # 转动在里面带着 |p|·δθ (46m 外 0.00036 rad = 17mm) —— 雷达自己早已不动了也判"没收敛",
-    # 每帧 12 轮跑满 (本图 366m x 289m, 越远离原点越严重)。真实扫描回放: 解平均第 6~9 轮收敛。
-    # 旧值 1e-6 等于不提前停。5mm 时停下时的解与跑满 12 轮差: 位置中位 0 / p90 9 / 最大 12 mm,
-    # 姿态 p90 0.13°; 锁 roll/pitch 时整帧 157 -> 111ms。
-    transformation_epsilon: 0.005
-    # 单帧求解时间预算 (ms): 到点停止外层迭代 (第一轮总会执行), 0=关闭。
-    # 2026-11-28: 把"没收敛也跑满 12 轮"的长尾 (实测 p99 178 / max 435ms) 压到预算内;
-    # 代价函数 / 源点 / 目标都不变, 只在超预算的异常帧少迭代。触发率看 [quality] 的 tlim=。
-    time_limit_ms: 80
-    num_threads: 2               # fast_gicp 的 OpenMP 线程数 (含跟踪线程)。2026-11-27: 4 -> 2。
-                                 # 本机 8 核在 SLAM 之外常驻就占约一半 (5 个相机节点 / 雷达驱动 / 底盘 / move_base /
-                                 # 录包 ...), SLAM 能用的只有 3 个多核。真实数据回放 (负载相近): 2 线程 求解 p50 53ms,
-                                 # 4 线程 56ms; 跟踪线程等调度 6% vs 12%; 每帧被抢占 126 vs 163 次; 最差窗口 p90
-                                 # 181ms vs 244ms —— 少占一半 CPU 反而更快 (每轮 9~10ms 的工作拆给 4 个核, 并行
-                                 # 效率只有 ~58%, 还和后台建目标 / 其它进程抢核)。
-    # 目标协方差按点位置复用 (2026-11-27)。重建目标时, 位置和 20 近邻都没变的点沿用上次算的协方差;
-    # 新位置 (新提交的体素 / 窗口挪动进来的边缘) 和近邻里落了新点的老点照常重算 —— 结果与全量计算
-    # 一致到 1e-15 (只有裁剪窗口边缘一圈例外: 用的是它们还在窗口内部时算的值, 离机器人 45m 以外)。
-    # 实测 9 万点目标: 全量重算 ~0.8s CPU / 200ms; 复用后 (账本提交触发的重建) ~0.1s CPU / 65ms。
-    # 账本每提交一次目标就重建一次, 提交密集区后台线程因此连续满载、和求解器抢 CPU —— 这是那些
-    # 区域窗口 p90 到 280ms 的主因。false = 关闭, 每次全量重算 (原行为)。
-    target_cov_reuse: true
-    # 同一帧内，位移小于最近与次近距离差的一半时复用索引，距离仍逐次重算。
-    # 遮挡掩码启用时自动走原搜索。关闭可单独对照，不影响目标协方差复用。
-    correspondence_reuse: true
-    inlier_dist: 0.3               # 算"配上"的距离(m), 比上面更严。
-    # 出厂默认 0.3: 与 persistency_sigma_hit(0.25)*1.2 = 0.30 对齐 —— w 账本的"命中"
-    # 窗口与匹配内点窗口同宽; accept/lost/credible 阈值也是按 0.3 标定的。
-    # 设备端特调 (只在设备上改, 见文件头"参数修改纪律"):
-    #   14004361 = 0.4 (2026-11-29 现场, 对齐厂商 sqrt(vf_scan_res)≈0.447) —— 放宽后
-    #              fitness 整体上移、门限等效变松, 该机需观察是否假锁。
-    # 平移退化方向 (2026-11-29): 长走廊沿廊方向不可观测时, 用内点法向的信息矩阵
-    # 把该方向协方差放大, ESKF 降权、交给 odom/IMU 先验 (软 solution remapping)。
-    # 弱方向信息量下限: λ_weak 不低于 λmax·此值 (防 λ≈0 方差爆掉)。
-    # 0=关闭各向异性 (λ 统一取 λmax -> 各向同性, 原行为)。实测走廊里弱方向 λ/λmax ~0.03~0.1。
-    trans_cov_floor_ratio: 0.01
-    # 注: 平移"方向性"更新在 localization.fusion.trans_update_mode (0/1/2)。
-    # pp_icp 专用
-    use_corr_decay: true
-    corr_dist_init: 4.0
-    corr_dist_min: 1.0
-    use_huber: true
-    huber_delta: 0.25
-    robust_kernel: cauchy       # 工厂: 动态点降权
-    gnc_mu0: 10000.0            # GNC(robust_kernel=gnc) 初始 mu
-    gnc_decay: 0.6              # GNC 每迭代衰减
-    use_edge_feature: true     # 工厂: 长直墙/货架补充 yaw
-    edge_line_ratio: 0.12
-    edge_valid_thr: 0.10
-    edge_min_extent: 0.20
-    edge_vertical_cos: 0.866
-    degeneracy_gate: true
-    degeneracy_eig_ratio: 0.001
-    min_correspondences: 20
-    # 2026-11-23 关闭: 实机(14003AO7)错位姿在 27m 外, 删点后仍显示 96 分
-    # (152 点自匹配), 全点参与后如实显示 12 分并触发重定位 —— 分数必须诚实。
-    # 代价: 人/叉车会参与匹配 (robust_kernel=cauchy 有一定抑制); 人多的现场
-    # 若发现位姿被动态物拉走, 优先调小 dynamic_dist 或恢复此开关, 而不是改评分。
-    dynamic_filter: false      # 是否删除远离静态地图的离群点(人/叉车/新堆货)
-    dynamic_dist: 0.4          # 多远算"远离"(m): 离地图超过它就从源点云删掉
-    # 参与匹配的高度带裁剪 (map 系, 相对地面; 2026-11-23 现场要求)
-    # 地图没有地面点 -> 扫描地面点永远配不上, 只会撑大 coverage 分母 (实测占降采样源点 ~13%)
-    match_z_filter: true       # 参与配准前按 map 系 z 裁剪
-    match_z_min: 0.15          # 下界(m): 本图地面在地图系 z≈0, 0.15 去掉地面/贴地点
-    match_z_max: 10000         # 上界(m): 默认不裁天花板
-    # 退化扫描打折: 裁剪后参与配准的点数低于该值, fitness 按点数比例下调 (正常 4400~5100).
-    # 雷达被近处物体包围时 (实测 240 点) 任何位姿都能拿 1.000, 节点会误判 "已定位". 0=关
-    min_coverage_points: 800
-    # 打折豁免: 绝对内点 >= 此值时不打折。小房间降采样后可能只剩 ~380 点,
-    # 但内点 374、覆盖率 0.99 是可信的; 11-23 那次"240 点满分"的内点只有一百多。
-    min_inliers_full_score: 150
-    # 注意: 位姿本身偏了的结构(天花板/地面)也会被当离群点删掉 -> 评分别用删后的点
-    # 2.5D 平面 NDT (matcher: ndt2d)
-    ndt2d_cell: 0.5
-    ndt2d_z_min: -1.0
-    ndt2d_z_max: 1.0
-
-  # ---- 局部地图 (local_map: global | radius_submap | keyframe_submap) ----
-  local_map:
-    voxel_resolution: 0.3
-    # 2026-12-02: 工作图模式下也用 xzmap 的真实关键帧组局部地图 (而不是把工作图
-    # 按 10m 切块的虚拟关键帧)。与 voxel_resolution 组合:
-    #   use_map_keyframes=true + voxel_resolution=0   -> 关键帧原始点云 (最细)
-    #   use_map_keyframes=true + voxel_resolution=0.1 -> 0.1m
-    #   默认 false = 旧行为 (从工作图分块)。
-    use_map_keyframes: false
-    radius: 60.0   # radius_submap 裁剪半径(m): 约等于原 96 个关键帧的覆盖, 实测按目标点数再调
-    cell_size: 10.0
-    max_keyframes: 24   # keyframe_submap: 最近关键帧数上限 (15->24: 兼顾子图覆盖与单帧耗时)
-    cache_move: 15.0    # 目标重建触发半径(m): 距当前目标中心 >= 此值 -> 后台预建新目标,
-                       # 建好帧边界切换 (2026-11-26 双缓冲; 原 0.5 = 跟踪线程同步重建)
-    # ---- 子图窗口锚 (2026-11-25, 默认关闭) ----
-    # 想法: 只让"已验证帧"挪窗口中心, 防弱匹配把子图窗口带偏.
-    # 同包对照(见 docs/archive/LOCALIZATION_ANCHOR_2026-11-25.md):
-    #   关闭 98.5~99.8%; 打开 lag=1m 99.4%; 打开 lag=8m+可信门限 85.6%(单次).
-    # 没有证据显示更好, 而窗口滞后本身有"把匹配往后拽"的风险 -> 默认关, 仅留实验.
-    anchor_hold: false
-    anchor_max_lag: 1.0          # 窗口中心允许滞后(m); 超了强制拉回预测位姿
-    anchor_min_fitness: 0.0      # 可信帧最低 fitness (0=不看; 本环境正常帧只有 0.6~0.88)
-    anchor_min_eig_ratio: 0.001  # 视为可观测的最小 λmin/λmax (gicp 未填 Hessian 时跳过)
-
-  # ---- 定位扫描运动补偿 (逐点时间戳 -> 帧末位姿) ----
-  # 建图前端已有 IMU 去畸变; 定位路径原来直接用原始点云, 转圈时扫描被拉斜,
-  # 表现为 fitness 0.4~0.7、inlier 比例下降. 这里按上一接受帧/当前先验插值补偿.
+  # ── 2.2  数据处理 · 去畸变与平面约束
   deskew:
-    enabled: true
-    max_gap: 1.0         # 上一接受帧到当前帧起始的最大时间间隔(s); 帧被丢时也别跳过去畸变
-    min_angle_deg: 0.2   # 小于此旋转量不补偿
+    enabled: true                   # 按帧内运动补偿扫描畸变
+    max_gap: 1.0                    # 去畸变允许的最大时间间隔
+    min_angle_deg: 0.2              # 转角小于此值时跳过补偿
+  planar:
+    mode: lock_zrp                  # lock_zrp 锁车体高度和姿态，none 关闭
+    z: 0.0                          # lock_zrp 目标高度
+    sensor_height: 0.0              # 传感器离地高度，0 允许自动估计
+    cell: 1.0                       # 地面估计网格边长
+    ground_band: 0.3                # 地面高度带
+    max_tilt_deg: 35.0              # 超过该倾角时跳过本帧约束
+    max_correction_deg: 15.0        # 单帧最大转动修正(超过视为跳变)
+    floor_min_points: 80            # 车体系地面带最少点数, 不足判"地面不可观测"
+    max_z_step: 0.30                # 单帧高度修正限幅
+    ground_spread: 0.15             # 邻域地图地面高度离散上限(m), 超过则地图地面不可信
+    lock_roll_pitch: false          # 严格锁定横滚和俯仰，关闭时慢估计地图倾斜
+    tilt_sigma_deg: 0.03            # 倾角观测标准差
+    tilt_output: false              # 输出位姿是否携带估计的地图倾斜
 
-  # ---- 运动先验 (motion_prior: constant_velocity | imu | imu_ekf) ----
+  # ── 2.3  运动估计 · 轮速、IMU 与可选 LIO 相对观测
+  # rotation_center 为 base 系下的轮轴转动中心。用机器人主动原地自转的数据拟合，避免手推轨迹引入偏差。
+  odom_mode: fuse                   # fuse 融合轮速，none 关闭定位轮速输入
+  rotation_center: [0.0, 0.0]       # 轮轴中心相对 base 原点的 [x, y] (m)
+  use_lio_relative: false           # 额外运行 LIO 前端，提供相对位姿观测
+  lio_rel_cov_trans: 0.02           # 相对平移方差 (m²)
+  lio_rel_cov_rot: 0.002            # 相对观测旋转噪声 (rad^2)
+  lio_frontend_hz: 10               # LIO 前端最高输入频率
+
+  # ── 先验与融合共享的传感器参数。单独配置 motion_prior 或 fusion 的同名键可覆盖对应阶段。
+  motion:
+    gravity: 9.81                   # 重力加速度 (m/s²)
+    odom_vel_min_span: 0.08         # 轮速差分最短时间窗
+    odom_vel_max_span: 0.15         # 轮速差分最长时间窗
+
+  # ── 运动先验与静止标定
   motion_prior:
-    max_dt: 0.2
-    max_vel: 10.0
-    use_odom: false           # [已废弃] 统一用 localization.odom_mode: fuse;
-                              # 仅在旧配置(没有 odom_mode)时作为兼容回落保留
-    slip_yaw_thresh: 0.3      # 旧模式下 |odom_yaw_rate - imu_yaw_rate| 超此值判打滑并丢弃 odom(rad/s)
-    max_odom_speed: 3.0       # odom 平移速度物理上限(m/s), 超出=打滑/毛刺, 整包丢弃
-    # 窗口差分 (2026-12-03): 阶梯里程计("一帧不动、下一帧双倍")下也能得到真实速度。
-    # 与 localization.fusion 同名项同义, 分别给运动先验与融合层的 odom 观测用。
-    odom_vel_min_span: 0.08   # s
-    odom_vel_max_span: 0.15   # s
-    # ---- imu_ekf 参数 (误差状态 EKF, 状态=[vx,vy] 体系速度) ----
-    ekf_q_v: 1.0              # 速度过程噪声 (m/s)²/s —— 越大跟得越快越抖
-    ekf_r_odom: 0.15          # odom 速度观测噪声 (m/s)
-    ekf_r_match: 0.8          # 激光位移速度观测噪声 (m/s, 低频弱观测)
-    ekf_chi2: 5.99            # 卡方门控 (2 自由度 95 分位; 0=关)
-    # IMU 零偏在线估计 (L11)
-    imu_calib_samples: 200    # 静止标定窗口样本数
-    static_gyro_std: 0.02     # 静止判据: gyro 标准差(rad/s)
-    static_accel_std: 0.15    # 静止判据: acc 标准差 / ‖acc‖-g (m/s^2)
-    gyro_bias_gain: 1.0
-    gyro_bias_max: 0.5        # rad/s
-    acc_bias_gain: 0.5
-    acc_bias_max: 5.0         # m/s^2
-    use_gravity: true         # 重力姿态校正(roll/pitch)
-    gravity: 9.81
-    gravity_gain: 0.05
+    max_dt: 0.2                     # 预测时间步长上限
+    max_vel: 10.0                   # 先验速度上限 (m/s)
+    slip_yaw_thresh: 0.3            # 旧轮速门控的横摆率差阈值 (rad/s)
+    max_odom_speed: 3.0             # 里程计速度上限 (m/s)
+    ekf_q_v: 1.0                    # 速度过程噪声 (m/s)²/s
+    ekf_r_odom: 0.15                # odom 速度观测噪声 (m/s)
+    ekf_r_match: 0.8                # 激光位移速度观测噪声 (m/s, 低频弱观测)
+    ekf_chi2: 5.99                  # 速度观测卡方阈值，0 关闭
+    imu_calib_samples: 200          # 静止标定窗口样本数
+    static_gyro_std: 0.02           # 静止检测的角速度标准差 (rad/s)
+    static_accel_std: 0.15          # 静止检测的加速度容差 (m/s²)
+    gyro_bias_gain: 1.0             # 陀螺零偏学习增益
+    gyro_bias_max: 0.5              # rad/s
+    acc_bias_gain: 0.5              # 加速度计零偏学习增益
+    acc_bias_max: 5.0               # m/s^2
+    use_gravity: true               # 重力姿态校正(roll/pitch)
+    gravity_gain: 0.05              # 重力方向校正增益
 
-  # ---- 全局重定位 (relocalizer: scan_context | bbs | fpfh_ransac) ----
-  global:
-
-    # ---- 一阶段: 网格搜索恢复 (判丢后先于全局重定位; 替代原 27 起点有界恢复) ----
-    # 以当前位姿为中心 ±radius, 扫描对工作图 2D 栅格暴力打分 (±180° yaw 全覆盖),
-    # 前 K 个候选做 GICP 精配; 接受线 = relocation_fitness。粗筛 ~0.1s, 精配 ~1s。
-    grid_recovery_radius: 12.0        # 平移搜索半径 (m): 给的位姿偏差在此范围内可修回 (2026-11-26 现场: App 注入偏差>6m, 临时 12)
-    grid_recovery_cell: 0.3           # 工作图 2D 栅格 (m)
-    grid_recovery_step_xy: 0.4        # 平移搜索步长 (m)
-    grid_recovery_yaw_step_deg: 8.0   # yaw 搜索步长 (deg)
-    grid_recovery_candidates: 6       # 精配候选数
-    grid_recovery_min_score: 0.35     # 粗筛最低命中率
-    # 候选合理性 (2026-12-03): 3×3 邻域占据格数 >= 此值判"落在货架/实心结构里"并剔除;
-    # 精配前后都检查。<=0 = 关闭。
-    recovery_solid_cells: 6
-    # fitness 相近时优先离预测近的候选: score = fitness - recovery_near_weight·dist/R。
-    # 0 = 只看 fitness (旧行为)。
-    recovery_near_weight: 0.03
-    min_score: 0.5
-    # 2026-11-26 临时 0.85 -> 0.70: 工作图经一晚行驶有侵蚀, 该区域 fitness 上限
-    # ~0.74, 0.85 会让种子永远被拒 (INIT 无法恢复)。位姿放准后 0.70 可锁;
-    # 工作图重新生成/重 mapping 后改回 0.85。
-    # 2026-12-03: 0.70 -> 0.80 (现场确认)。注意它同时是 bounded/grid recovery 的接受线:
-    # 覆盖率上限只有 ~0.6 的未建图区域仍然锁不上, 这是预期的 (宁可保持 LOST 也不弱锁)。
-    relocation_fitness: 0.80    # 2026-11-26 临时 0.85 -> 0.70: 工作图一晚行驶有侵蚀,
-                                # 该区域 fitness 上限 ~0.74, 位姿放准后 0.70 可锁;
-                                # 工作图重生成/重 mapping 后改回 0.85
-    top_k: 5                    # 全局重定位多候选数 (按分数降序精配, 命中 0.95+ 即停)
-    # 种子/重定位"邻域最优性"校验: 接受前在 ±trans/±yaw 候选里各做一次匹配,
-    # 若存在明显更优解(>margin), 说明种子落在局部最优(实车: 偏 0.5m 也能拿 0.9 分),
-    # 拒绝并保持 INIT。宁可让现场重给位姿, 也不锁死在一张偏了的地图上。
-    seed_neighbor_check: true
-    seed_check_trans_m: 0.5
-    seed_check_yaw_deg: 5.0
-    seed_check_margin: 0.03
-    # 丢失后重定位尝试间隔(帧, 节流)。每次尝试含多起点 GICP(预算 3s), 太密会把单线程 spinner 独占,
-    # /relocation 等服务排队数十秒 (2026-11 重定位风暴的教训)。出厂 300 帧; 现场按需在 site config 调小。
-    retry_interval: 300
-    voxel_resolution: 0.3      # BBS 搜索栅格(不是 pgm 的 0.05; 0.2 实测反而更差)
-    ambiguity_margin: 0.02     # 冷启动 top1-top2 精配分差 < 此值 => 保留多假设(重复结构消歧)
-    reseed_radius: 5.0         # 跟踪期重播种候选离当前位姿的最大距离(m, 0=不限制; 31m 瞬移教训)
-    icp_max_corr_dist: 2.0
-    icp_fitness_thresh: 1.0
-    icp_max_iter: 32
-    # ScanContext 的环数/扇区/半径/距离门限/候选比例统一在 global.scan_context (回环与全局重定位共用)。
-    sc_z_cap: 4.0              # 描述子高度截断(m): 俯装雷达远处点高度差异大, 0=不截断
-    # ---- 描述子库 (2026-11-26) ----
-    # 库要按"关键帧位姿从全局图切视野"来建并与查询同口径(降采样/水平系/高度截断),
-    # 否则同地点描述子距离 0.75+(阈值 0.4), 召回不到. 现场用 [SCProbe] 复核 best_d.
-    sc_db_from_map: true       # true=从全局图切视野(实测比关键帧原始点云好); false=用关键帧点云
-    sc_db_radius: 30.0         # 每个地点的模拟视野半径(m)
-    sc_db_spacing: 5.0         # 位姿抽稀(m): 太密反而互相混淆(实测 365 地点比 1345 召回好)
-    sc_db_max_places: 800      # 库条目上限
-    # bbs 专用
-    # **安装变换只有一个来源: TF(base_link <- lidar), 由 ROS 层注入 `bbs_mount_r`(3x3 矩阵)**。
-    # 这里不再提供欧拉角配置: 那样会出现第二份来源, 且 rpy 顺序易错
-    # (URDF 是 roll,pitch,yaw; Eigen eulerAngles(2,1,0) 是 yaw,pitch,roll —— 已踩过两次坑)。
-    # 注入项写在 override YAML(~/.ros/rosiwit_slam_ros1/compat_legacy.yaml), 由 slam_engine 生成。
-    # ⚠ z 带是**相对地面**的(车体系里 z=0 即地面), 与栅格 grid_min/max_height 同口径。
-    # 之前写 -1.0..1.0 是"相对雷达"的口径, 转到车体系后只切到薄薄一层,
-    # 地图 2D 足迹从 85x82m 缩到 36x11m -> 候选只能到 0.53~0.84。
-    bbs_z_min: 0.1
-    bbs_z_max: 2.0
-    bbs_theta_bins: 120         # 角分辨率 6deg -> 3deg (重定位精度)
-    bbs_max_levels: 6
-    bbs_min_points_per_cell: 5.0
-    # fpfh_ransac 专用
-    # 注意: 不要复用上面的 voxel_resolution(0.3) 做 FPFH; 6M 点地图 + 8m 邻域
-    # 在 aarch64 上会跑数小时. 1m 降采样 + 1m/3m 半径 + 2 线程 = 几十秒.
-    fpfh_voxel_resolution: 1.0
-    fpfh_normal_radius: 1.0
-    fpfh_feature_radius: 3.0
-    fpfh_threads: 2
-    fpfh_max_iter: 10000
-    fpfh_inlier_fraction: 0.25
-    fpfh_similarity: 0.9
-
-    # ---- 三角形描述子地点识别 (relocalizer: triangle_desc, 纯内存无落盘) ----
-    # 切到 triangle_desc 才启用; 其余时候本段只是预留参数, 不影响现有 localizer.
-    # 特点: 旋转/平移不变, 形状匹配 + 平移×yaw 投票; 连续 temporal_frames 帧
-    # 指向同一地点才输出候选 (不依赖里程计, 也不会单帧误锁重复货架).
-    triangle:
-      enabled: false
-      max_keypoints: 80          # 单帧/单视野关键点上限
-      neighbors: 4               # 每个关键点取几个近邻组合三角形
-      keypoint_voxel: 1.0        # 关键点体素(m)
-      min_side: 1.0              # 三角形最短边(m)
-      max_side: 20.0             # 三角形最长边(m)
-      min_angle_deg: 8.0         # 过滤狭长/退化三角形
-      min_side_diff: 0.05        # 边长区分度: 防止等腰/近等边时顶点标记翻转
-      max_triangles: 400         # 单帧/单视野三角形上限
-      shape_bin: 0.02            # 归一化边长比例量化步长
-      vote_xy: 1.0               # 投票栅格: 平移(m)
-      vote_yaw_deg: 5.0          # 投票栅格: yaw(deg)
-      min_votes: 3               # 位姿簇最少票数
-      max_matches: 20000         # 单次查询最大三角形配对(防稀疏场景爆炸)
-      db_radius: 30.0            # 每个地点从全局图裁的视野半径(m)
-      db_spacing: 5.0            # 地点抽稀间距(m)
-      db_max_places: 400         # 地点数量上限 (内存: ~十几 MB)
-      temporal_enabled: true
-      temporal_frames: 3         # 连续 N 帧同一地点才输出
-      temporal_place_tol: 12.0   # "同一地点"容忍半径(m)
-
-  # ---- 健康监测 (monitor: threshold | windowed) —— ★联动(阈值链)见文件头 ----
-    min_radius: 2.0 # 重定位候选最小半径(m)
-  # 基于已有 IMU 和轮速，策略支持 off / observe / apply。
+  # ── 位姿融合与打滑判断
+  fusion:
+    gravity_tol: 0.5                # 估计重力方向时允许的幅值偏差 (m/s²)
+    slip_ratio_lo: 0.5              # |d_pose|/|d_odom| 低于此开始降权
+    slip_ratio_hi: 2.0              # 高于此开始降权
+    slip_yaw_thresh_deg: 20.0       # odom 横摆率与陀螺横摆率差的阈值 (deg/s)
+    odom_weight_min: 0.05           # 权重下限 (保底, 不归零)
+    rel_max_gap: 0.6                # 相对观测最大间隔
+    rel_max_step: 3.0               # 相对位移跳变上限
+    match_vel_r: 0.3                # 激光位移推算速度的观测噪声 (m/s)
+    match_vel_min_ratio: 0.10       # 匹配速度门限，1 关闭
+    degenerate_trans_ratio: 0.06    # 平移退化时暂停位姿与轮速的打滑比较
+    trans_update_mode: 0            # 0 按坐标轴更新，1 按可观方向更新，2 只对比两者
   motion_quality:
-    mode: "apply"               # EKF 先验、融合器共享轮速置信度
-    ground_vo: "off"            # 不启用相机。启用另需 global.input.use_vo_odom 并按 rotation_center 补偿
-    max_axis_error_m: 0.5       # 误差预算门限，单位 m
+    mode: "apply"                   # 轮速置信度策略，可选 off、observe、apply
+    ground_vo: "off"                # 地面 VO 辅助，启用还需 global.input.use_vo_odom
+    max_axis_error_m: 0.5           # 沿轴误差预算
 
-  # ---- 长走廊模式 (2026-11-30) ----
-  # fit 高不代表纵向可信 (两面平行墙一直对得上, 误差静默累积), 判据用
-  # 方向性退化 (trans_ratio) + 退化期间沿弱轴累计位移, 不看 fitness。
-  # Corridor 状态下禁止退化帧写图: 错位姿的扫描会把"错走廊"固化成自洽错图。
-  # 沿轴搜索在后台 worker (Step 3), 不在跟踪线程。
+  # ── 2.4  配准 · 局部目标与点云存储
+  map_store: none                   # none | pcd | voxel，供支持直接查询的匹配器使用
+  map_store_leaf: 0.3               # 体素存储的叶节点边长
+  local_map:
+    voxel_resolution: 0.3           # 局部目标体素边长
+    use_map_keyframes: false        # 使用地图已有关键帧
+    radius: 60.0                    # radius_submap 的裁剪半径
+    cell_size: 10.0                 # 空间索引单元边长
+    max_keyframes: 24               # keyframe_submap 的关键帧数上限
+    cache_move: 15.0                # 相对缓存中心移动此距离后重建目标
+    anchor_hold: false              # 用可信位姿保持局部目标中心
+    anchor_max_lag: 1.0             # 窗口中心相对当前位姿的最大滞后
+    anchor_min_fitness: 0.0         # 更新中心的最低匹配分数
+    anchor_min_eig_ratio: 0.001     # 更新中心的最小特征值比
+
+  # ── 扫描匹配。扫描和目标默认共用 voxel_resolution，可按需单设 scan_voxel 或 target_voxel。
+  matcher:
+    voxel_resolution: 0.3           # 扫描与目标的默认体素边长
+    max_iterations: 12              # 单次配准迭代上限
+    min_match_points: 50            # 参与配准的最少点数
+    max_correspondence_dist: 1.2    # 建立对应点对的距离上限
+    transformation_epsilon: 0.005   # 变换增量收敛阈值
+    time_limit_ms: 80               # 单帧求解时间预算
+    num_threads: 2                  # FastGICP 的 OpenMP 总线程数
+    target_cov_reuse: true          # 复用目标点协方差
+    correspondence_reuse: true      # 同一次配准内复用已验证的近邻
+    inlier_dist: 0.3                # 内点评分距离
+    trans_cov_floor_ratio: 0.01     # 平移协方差下限比例
+
+    # 点对、鲁棒核和退化检测。边线特征用于 pp_icp。
+    use_corr_decay: true            # 迭代中逐步收紧对应距离
+    corr_dist_init: 4.0             # 初始对应距离
+    corr_dist_min: 1.0              # 收紧后的最小对应距离
+    robust_kernel: cauchy           # none | huber | cauchy | tukey | gnc
+    huber_delta: 0.25               # 鲁棒核尺度
+    gnc_mu0: 10000.0                # GNC 初始参数 μ
+    gnc_decay: 0.6                  # GNC 每迭代衰减
+    use_edge_feature: true          # 使用边线特征约束航向
+    edge_line_ratio: 0.12           # 主方向特征值比门限
+    edge_valid_thr: 0.10            # 边线拟合误差门限
+    edge_min_extent: 0.20           # 最小边线跨度
+    edge_vertical_cos: 0.866        # 竖直线方向余弦门限
+    degeneracy_gate: true           # 按特征值比识别退化方向
+    degeneracy_eig_ratio: 0.001     # 退化判定的特征值比
+    min_correspondences: 20         # 有效点对数下限
+
+    # 源云筛选与覆盖率评分
+    dynamic_filter: false           # 配准前剔除远离地图的点
+    dynamic_dist: 0.4               # 动态点剔除距离
+    match_z_filter: true            # 参与配准前按 map 系 z 裁剪
+    match_z_min: 0.15               # 地图系配准高度下限
+    match_z_max: 10000              # 地图系配准高度上限
+    min_coverage_points: 800        # 覆盖率评分的点数门槛
+    min_inliers_full_score: 150     # 内点数达到此值后不再折减分数
+
+    # 仅用于 ndt2d 匹配器，电梯投影另见 elevator.ndt
+    ndt2d_cell: 0.5                 # 二维 NDT 网格边长
+    ndt2d_z_min: -1.0               # 二维匹配高度下限
+    ndt2d_z_max: 1.0                # 二维匹配高度上限
+
+  # ── 2.5  观测采纳、健康监测与平滑
+  # 健康分级应满足 lost_fitness < degraded_fitness < credible_fitness。单帧采纳、重定位和工作图写入各有独立门限。
+  accept:
+    mode: 0                         # 0 按覆盖率判定，1 允许低覆盖率帧参与残差和多帧仲裁
+    min_coverage: 0.6               # 单帧采纳的最低覆盖率
+    residual_margin: 0.10           # 低覆盖率仲裁的残差改善量
+    consistent_frames: 2            # 仲裁要求的连续一致帧数
+    max_rot_innov_deg: 0            # 单帧旋转新息上限，0 关闭
+    mahalanobis_gate: true          # 用匹配协方差做 Mahalanobis 门控
+    mahalanobis_chi2: 16.81         # 6DoF 99% 卡方阈值
+    mahalanobis_trans_floor: 0.20   # 马氏距离计算的平移噪声下限 (m)
+    mahalanobis_rot_floor: 0.05     # 马氏距离计算的旋转噪声下限 (rad)
+    mahalanobis_coast_widen: 0.5    # 连续拒绝后的门限放宽系数
+    max_trans_innov: 0.6            # 单帧平移新息上限，0 关闭
+    degenerate_trans_ratio: 0.06    # 弱轴新息处理的退化判据
+    anchor_innov_sigma: 3.0         # 重锚时沿弱轴放宽到预测标准差的倍数
+    degeneracy_partial_update: true  # 按可观测性缩小弱方向的修正
+    degeneracy_ratio_soft: 0.05     # 特征值比低于此值逐步忽略该方向
+
+    # 连续拒绝后的恢复门限
+    escape_enabled: true            # 允许在连续一致拒绝后重新采纳候选
+    escape_frames: 6                # 需要连续一致的被拒帧数 (~0.6s @10Hz)
+    escape_min_coast: 8             # 先连续拒绝这么多帧才允许逃逸(不和正常门控抢)
+    escape_consist_trans: 0.20      # 相邻两帧匹配位姿允许差(m)
+    escape_consist_rot_deg: 5.0     # 相邻两帧匹配姿态允许差(deg)
+    escape_max_spread: 0.45         # 候选相对首个候选的最大离散(m)
+    escape_max_jump: 8.0            # 单次逃逸最大位移(m), 防跨图乱跳
+    escape_cooldown_s: 3.0          # 两次逃逸最小间隔(s)
+
+  monitor:
+    enabled: true                   # 启用定位健康监测
+    lost_fitness: 0.60              # 底图支撑丢失线
+    degraded_fitness: 0.70          # 底图支撑降级线
+    credible_fitness: 0.85          # 健康与重锚恢复线
+    localized_patience: 3           # 确认定位所需连续健康帧数
+    scrutiny_frames: 0              # 刚定位后的额外审查帧数，0 关闭
+    weak_lock_frames: 30            # 初始化期间允许的弱锁定等待帧数
+    lost_patience: 30               # 判丢等待帧数
+    consensus_trans_m: 1.0          # 多候选平移一致性范围
+    consensus_yaw_deg: 20.0         # 航向一致性范围
+    window_length: 20               # 统计窗口帧数
+    window_std_k: 2.0               # 窗口标准差倍数
+    max_trans_step: 1.0             # 单帧平移上限
+    max_yaw_step_deg: 20.0          # 单帧航向变化上限
+    nees_threshold: 50.0            # 滑窗平均 NEES 超限时降级
+
+  smoother:
+    enabled: false                  # 启用固定滞后平滑
+    lag_sec: 2.0                    # 平滑时间窗
+    motion_trans_sigma: 0.05        # 平移运动噪声
+    motion_rot_sigma: 0.02          # 旋转运动噪声
+
+  # ── 2.6  重定位 · localization.global 只控制定位恢复，与顶层 global 分开
+  global:
+    min_score: 0.5                  # 全局候选最低分数
+    relocation_fitness: 0.80        # 全局重定位接受线，独立于健康恢复线
+    top_k: 5                        # 进入精配的候选数
+    retry_interval: 300             # 重定位重试间隔 (帧)
+    voxel_resolution: 0.3           # 全局搜索网格边长
+    ambiguity_margin: 0.02          # 前两名精配分差小于此值时保留多假设
+    reseed_radius: 5.0              # 跟踪期重播种范围，0 不限制
+    min_radius: 2.0                 # 重定位候选最小半径(m)
+
+    # 初始位姿复核与附近栅格搜索
+    seed_neighbor_check: true       # 检查初始位姿周边的竞争解
+    seed_check_trans_m: 0.5         # 邻域复核平移偏移量
+    seed_check_yaw_deg: 5.0         # 邻域复核航向偏移量
+    seed_check_margin: 0.03         # 候选间分数裕量
+    grid_recovery_radius: 12.0      # 初值附近的平移搜索半径
+    grid_recovery_cell: 0.3         # 恢复搜索栅格边长
+    grid_recovery_step_xy: 0.4      # 平移搜索步长 (m)
+    grid_recovery_yaw_step_deg: 8.0  # yaw 搜索步长 (deg)
+    grid_recovery_candidates: 6     # 精配候选数
+    grid_recovery_min_score: 0.35   # 粗筛最低命中率
+    recovery_solid_cells: 6         # 有效结构格数门槛
+    recovery_near_weight: 0.03      # 距离先验权重
+
+    # ICP 精配与 Scan Context 检索库
+    icp_max_corr_dist: 2.0          # ICP 对应距离上限
+    icp_fitness_thresh: 1.0         # 独立 scan_context_localization 的 ICP 门限
+    icp_max_iter: 32                # ICP 迭代上限
+    sc_z_cap: 4.0                   # 描述子高度截断，0 不截断
+    sc_db_from_map: true            # 从全局点云裁取模拟视野
+    sc_db_radius: 30.0              # 每个地点的模拟视野半径(m)
+    sc_db_spacing: 5.0              # 地点采样间距
+    sc_db_max_places: 800           # 库条目上限
+
+    # BBS 搜索与 FPFH 特征
+    bbs_z_min: 0.1                  # BBS 投影下界，相对地面
+    bbs_z_max: 2.0                  # BBS 投影上界，相对地面
+    bbs_theta_bins: 120             # 一周的航向离散格数
+    bbs_max_levels: 6               # 分支定界搜索层级上限
+    bbs_min_points_per_cell: 5.0    # 每格最低点数
+    fpfh_voxel_resolution: 1.0      # 特征提取体素边长
+    fpfh_normal_radius: 1.0         # 法向估计半径
+    fpfh_feature_radius: 3.0        # 特征邻域半径
+    fpfh_threads: 2                 # 特征计算线程数
+    fpfh_max_iter: 10000            # RANSAC 迭代上限
+    fpfh_inlier_fraction: 0.25      # 最低内点比例
+    fpfh_similarity: 0.9            # 几何相似度门限
+
+    # 三角形描述子与跨帧投票
+    triangle:                       # 用于 triangle_desc
+      enabled: false                # 启用三角形候选
+      max_keypoints: 80             # 单帧/单视野关键点上限
+      neighbors: 4                  # 每个关键点取几个近邻组合三角形
+      keypoint_voxel: 1.0           # 关键点体素(m)
+      min_side: 1.0                 # 三角形最短边(m)
+      max_side: 20.0                # 三角形最长边(m)
+      min_angle_deg: 8.0            # 过滤狭长/退化三角形
+      min_side_diff: 0.05           # 最小边长差，排除近等腰歧义
+      max_triangles: 400            # 单帧/单视野三角形上限
+      shape_bin: 0.02               # 归一化边长比例量化步长
+      vote_xy: 1.0                  # 平移投票格宽
+      vote_yaw_deg: 5.0             # 航向投票格宽
+      min_votes: 3                  # 位姿簇最少票数
+      max_matches: 20000            # 单次查询最大三角形配对(防稀疏场景爆炸)
+      db_radius: 30.0               # 每个地点从全局图裁的视野半径(m)
+      db_spacing: 5.0               # 地点抽稀间距(m)
+      db_max_places: 400            # 地点库容量
+      temporal_enabled: true        # 启用跨帧地点确认
+      temporal_frames: 3            # 连续 N 帧同一地点才输出
+      temporal_place_tol: 12.0      # 跨帧判定同一地点的容差
+
+  hypothesis:
+    max: 4                          # 同时保留的假设数
+    margin: 0.25                    # 假设间分数裕量
+    stale: 10                       # 过期帧数
+    reseed_frames: 0                # 连续拒绝后重新生成假设，0 关闭
+
+  # ── 2.7  外部绝对位姿 · 反光板与二维辅助定位
+  absolute:
+    enabled: true                   # 接收绝对位姿修正
+    topic: /absolute_pose           # 绝对位姿话题
+    window: 0.5                     # 观测有效窗口(s)
+    alpha: 0.5                      # 小幅修正时的混合权重
+    sigma_max: 0.4                  # 平移方向采纳上限 (m)
+    yaw_sigma_max: 0.10             # yaw 采纳上限 (rad)
+    reset_trans: 0.5                # 超过此平移量时重置先验并重锚
+    max_yaw_deg: 30.0               # 航向修正上限
+    strong_sigma: 0.15              # m
+    strong_yaw_sigma: 0.06          # rad (≈ 3.4°)
+    trusted_max_step: 0.35          # m / 帧
+    trusted_max_yaw_deg: 2.0        # deg / 帧
+
+    # 走廊弱轴修正。连续观测通过一致性检查后才有限步长地更新。
+    corridor_weak_confirm_frames: 2  # 同方向/一致修正连续帧数
+    corridor_weak_timeout_s: 2.5    # 超过该间隔重新计数
+    corridor_weak_consistency_m: 0.5  # 相邻两次原始沿轴修正差异上限 (m)
+    corridor_weak_gain_max: 0.10    # direct 模式的单次增益上限
+    corridor_weak_max_offset_m: 2.0  # 沿轴残差超过此值按坏观测拒收 (m)
+    corridor_weak_min_sigma_m: 0.15  # 弱轴观测 sigma 下限 (m)
+    corridor_weak_max_step_m: 0.25  # 单次确认更新的沿轴步长上限 (m)
+
+  # ── 2.8  电梯 · 二维定位来源、进梯初始化与出梯交接
+  # amcl 和 ndt 分别控制二维定位源。电梯通过 provider 选择来源，走廊另有 use_2d_assist 开关。
+  amcl:
+    enabled: false                  # 允许使用 AMCL
+  ndt:
+    enabled: true                   # 允许使用二维 NDT
+    source: 3d_projection           # 2d_laser | 3d_projection
+  elevator:
+    provider: ndt                   # none | amcl | amcl_primary | ndt
+    handover_timeout: 3.0           # 等待三维定位重新接管的最长时间
+    init_sigma_xy: 0.3              # 初始化平移标准差
+    init_sigma_yaw_deg: 10.0        # 初始化航向标准差
+    min_updates: 5                  # 向核心提供位姿前的最少更新帧数
+    healthy_update_hz: 5.0          # 3D 健康时滤波器更新频率上限 (省 CPU)
+    healthy_feed_hz: 1.0            # 3D 健康时向核心提供位姿的频率上限
+    feed_min_trans: 0.15            # 健康时触发反馈的最小平移偏差
+    feed_min_yaw: 0.12              # 健康时触发反馈的最小航向偏差 (rad)
+    min_cluster_weight: 0.20        # AMCL 主簇最低权重
+    min_explained: 0.4              # 最低扫描解释比例
+    ndt:                            # 3d_projection 将三维扫描按方位分箱，每箱取最近点
+      z_min: 0.20                   # base_link 系投影高度下限
+      z_max: 2.20                   # base_link 系投影高度上限
+      scan_min_range: 0.25          # 相对雷达原点的水平距离下限
+      scan_max_range: 12.0          # 相对雷达原点的水平距离上限
+      bin_deg: 0.5                  # 方位角分箱宽度
+      resolution: 0.5               # 二维 NDT 网格边长
+      min_score: 0.5                # NDT 平均响应门限
+    amcl:                           # 粒子滤波参数
+      min_particles: 500            # 粒子数下限
+      max_particles: 3000           # 粒子数上限
+      sigma_hit: 0.1                # 似然场标准差
+      max_beams: 60                 # 参与打分的最多光束数
+      odom_alpha: 0.2               # 里程计运动模型噪声
+      recovery: true                # 失锁后尝试注入随机粒子
+
+  # ── 2.9  长走廊 · 退化检测、打滑保护与沿轴重定位
   corridor:
-    enabled: true
-    relock_stall_probe: "apply"   # legacy，位移冻结时允许限频搜索
-    relock_axis_evidence: "observe" # legacy，饱和时要求分离纵向峰 + 两个视角
-    slip_write_guard: "apply"     # 独立于 block_map_write
-    slip_belief: "apply"          # 仅 multi_hypothesis，默认 legacy 不启用该分支
-    # 长走廊纵向估计模式:
-    #   legacy           = 现状方案 (走廊状态机 + 2D 弱轴点观测 confirm/streak + Escape)
-    #   multi_hypothesis = 纵向一维多假设贝叶斯滤波: 走廊弱轴由 belief 管理, 3D 匹配只取
-    #                      可观测(横向/航向)分量; 纵向融合运动先验、2D 鲁棒似然和通过
-    #                      残差证据门的可区分 3D 观测, 仅后验单峰置信时才限幅注入 ESKF。
-    #                      掉头/出口 trans_ratio 恢复后仍保持, 直到 3D 纵向既可观又一致。
-    # 回退: 改回 mode: legacy 即可 (其余 belief_* 键仅在新模式使用)。
-    mode: legacy
+    enabled: true                   # 启用走廊退化检测
+    mode: legacy                    # legacy | multi_hypothesis
+    use_2d_assist: false            # 走廊退化时接入二维定位
+    ratio_enter: 0.06               # 平移特征值比低于此值视为退化
+    suspect_frames: 10              # 进入疑似退化状态的连续帧数
+    enter_travel_m: 2.0             # 确认走廊所需的沿弱轴累计位移
+    ratio_exit: 0.15                # 平移特征值比恢复门限
+    exit_frames: 10                 # 退出走廊所需连续帧数
+    lost_patience_scale: 3.0        # 走廊内判丢等待帧数倍率
+    max_step_m: 3.0                 # 超过此位移的跳变不计入行程
+    sigma_axis_enter: 0.0           # 沿轴标准差门限，0 关闭
+    base_only_target: true          # 退化期间只用底图目标
+    block_map_write: true           # 退化时阻止写入工作图与会话子图
+    slip_write_guard: "apply"       # 独立的打滑写图保护
+
+    # legacy 模式下的局部重定位
+    relock_enabled: true            # 启用后台沿轴搜索
+    relock_period_s: 3.0            # 搜索周期
+    relock_min_travel_m: 2.0        # 两次搜索间最小行程
+    relock_radius_m: 3.0            # 沿轴搜索半径
+    relock_step_m: 0.2              # 沿轴搜索步长
+    relock_yaw_deg: 3.0             # 航向搜索范围
+    relock_candidates: 2            # 复核候选数
+    relock_gain: 0.05               # 重定位分数增益门限
+    relock_max_age_s: 2.0           # 候选结果最大有效时长
+    relock_stall_probe: "apply"     # 位移冻结时允许限频搜索
+    relock_axis_evidence: "observe"  # 观察沿轴候选峰与跨视角证据
+
+    # multi_hypothesis 模式下的沿轴多假设估计
+    slip_belief: "apply"            # 打滑证据参与多假设更新
     belief_range_m: 6.0             # 纵向网格半幅 (m)
     belief_step_m: 0.1              # 纵向网格分辨率 (m)
     belief_init_sigma_m: 0.5        # 激活/重置先验 sigma (m)
     belief_process_sigma_m: 0.06    # 每帧过程噪声下限 (m)
-    belief_process_ratio: 0.05      # 过程噪声 = sigma + ratio*|预测沿轴位移|
+    belief_process_ratio: 0.05      # 随预测位移增长的过程噪声比例
     belief_min_sigma_m: 0.15        # 观测 sigma 下限 (m)
     belief_student_nu: 3.0          # Student-t 自由度 (厚尾抗离群)
     belief_outlier_prob: 0.03       # 观测似然均匀底噪声
@@ -916,580 +467,336 @@ localization:
     belief_max_step_m: 0.25         # 单帧沿轴注入 ESKF 上限 (m)
     belief_max_predict_step_m: 1.0  # 单帧运动预测位移上限, 超过视为跳变重置 (m)
     belief_consistency_m: 0.8       # 3D 纵向观测与后验一致性窗口 (m)
-    belief_release_frames: 10       # 连续可观且一致的 3D 帧数 -> 释放保持
-    use_2d_assist: false     # 长走廊独立开关: false = 走廊退化态不接入 2D(AMCL/NDT) 绝对观测; 用哪条线由 elevator.provider 二选一 (默认关闭常规 2D)
-    ratio_enter: 0.06        # trans_ratio (λmin/λmax, 平移块) 低于此判退化
-    suspect_frames: 10       # 连续退化帧数 -> Suspect
-    enter_travel_m: 2.0      # 退化期间沿弱轴累计位移 (m) -> Corridor
-    ratio_exit: 0.15         # 高于此算恢复可观
-    exit_frames: 10          # 连续恢复帧数 -> Normal
-    # 长走廊弱轴退化且匹配仍收敛、无持续分歧时, 低覆盖率帧的 LOST 耐心倍数
-    # (effective_patience = lost_patience * scale). 底图稀疏段短时低覆盖率不应
-    # 在 3s 内判丢触发有界恢复跳到走廊自相似别名; 1.0 = 关闭.
-    lost_patience_scale: 3.0
-    max_step_m: 3.0          # 单帧位移上限: 超过按跳变/换图处理, 不累计
-    # 弱方向绝对不确定度 (m) 下限: >0 时, 除 ratio 低之外还要求沿轴确实不确定
-    # (matcher 的 sigma_axis 大) 才判退化, 避免墙密的小房间误入走廊。0=只看 ratio。
-    sigma_axis_enter: 0.0
-    # 走廊退化帧的匹配目标**排除会话子图**, 只用工作图 (底图+已提交静态结构)。
-    # 子图是"自己刚走过时写的点", 沿廊不可观测时会自证并把位姿往回拉 (回撤)。
-    base_only_target: true
-    # 沿轴重锁 (后台 worker, 只做一维搜索): Corridor 内每 period / 每走 min_travel
-    # 提交一次; 要求粗筛单峰 + 精配 fitness 比当前高 gain 才采纳; 结果是修正量。
-    relock_enabled: true
-    relock_period_s: 3.0
-    relock_min_travel_m: 2.0
-    relock_radius_m: 3.0
-    relock_step_m: 0.2
-    relock_yaw_deg: 3.0
-    relock_candidates: 2
-    relock_gain: 0.05
-    relock_max_age_s: 2.0
-    block_map_write: true    # Corridor 内禁止 overlay / session map 写入
+    belief_release_frames: 10       # 解除保持所需的连续可观测且一致的帧数
 
-  # ---- B 阶段: 突变场景滚动子图 ----
-  # 状态机 (2026-11-29 最终版):
-  #   OPEN:   首次 status==LOCALIZED && fitness >= monitor.credible_fitness 才开图, 之后常驻自更新。
-  #   BRIDGING: 对底图支撑 (fitness) < monitor.degraded_fitness 连续 anchor_patience
-  #            个 1Hz tick 才切; 目标 = 底图 crop ∪ 子图 (只剔判死点, 不硬切纯子图)。
-  #   退出:   后台探测重锚 fitness_base >= monitor.credible_fitness (每 1s, 帧边界采纳);
-  #            [relocation_fitness, credible) 只做一次段级漂移修正, 保持桥接; 或 LOST。
-  #   fitness_base: 只对底图评分 (不含子图/不自证), 同时用于桥接健康检查与 UI 诚实置信度。
-  #   anchorOk(accepted/inliers/eig/w_support) 只用在写图门槛, 不再决定桥接。
+  # ── 2.10  会话子图 · 内存窗口、写入与锚定
   session_map:
-    enabled: true
-    # 2026-11-24: 25 -> 35. 实测雷达点水平距离 p50=27.6 / p90=33.0 / p95=35.6,
-    # 25m 只用上 36% 的点 (25~35m 的长墙对抑制 yaw 漂移最有用); 35m 覆盖 94.5%.
-    radius_m: 35.0            # 存储半径: 子图保留机器人周围这么大的点
-    match_radius_m: 35.0      # 参与匹配的半径(<=0=全部), 源云也裁到同一半径
-    # 动态点剔除: 体素至少被 N 个关键帧看到才进子图/融合 (0/1=关闭).
-    # 行人/门/反光等单关键帧瞬态自然淘汰; 静态结构在沿途多个关键帧里重复出现.
-    # 最新关键帧不过滤 (保证子图刚开/刚移动时视图不为空), 所以瞬态最多滞后 1 个关键帧 (~1m).
-    min_kf_hits: 2
-    max_keyframes: 400         # 关键帧硬上限: 半径内原地来回开时 FIFO 丢最老 (每帧 ~0.5MB)
-    # 锚回底图后的周期结算 (session_flush_anchor_s) 保留的最近关键帧数:
-    # 原来只保留最新 1 帧 -> 重锚后子图被清到 ~3k 点, 下次进桥接子图为空/太薄,
-    # 必须重建 (AO7 2026-12-09 现场)。留最近 N 帧作为桥接滚动窗口, 更老的才并回账本。
-    # 1 = 旧行为 (只留最新一帧)。
-    settle_keep_kfs: 30
-    # 子图写入(瞬时补丁)专用门槛: 桥接态对先验的 fitness 天然只有 0.4~0.5,
-    # 若沿用 overlay 的门槛(0.85/rmse 6cm), 子图永远写不进去 -> 桥接态没图可配。
-    write_fitness_bridging: 0.35
-    write_max_corr_m: 0.25
-    write_max_corr_deg: 3.0
-    # 子图↔先验一致性观测 ([submap-prior] 日志, 只测不改) 的周期 (秒)。
-    # 原代码写死每 30 秒 (计数器在 1Hz 状态块里累加), 且在**跟踪线程**上同步跑: 整图裁剪 + 两次降采样 +
-    # 建 KD 树 + 几万次最近邻, 恒等分数 >= 0.12 时再跑 PCL GICP (30 轮) —— 真实数据回放里单帧卡
-    # 1.2~3.3s (190s 里走到 GICP 分支两次, 间隔正好 30s)。
-    # 2026-11-27 起在后台线程跑 (与跟踪线程抢 CPU 时让路), 上一轮没跑完就丢弃新一轮 (诊断不排队)。
-    # 周期: 原 30s -> 300s。走到 GICP 分支的一次观测要 2.6~3.2s 吃满一个核, 实测即使放到后台 (nice +10),
-    # 它运行的窗口里跟踪线程仍有单帧到 280ms (不运行时最差 186ms) —— 抢的是内存/三级缓存, 不只是 CPU。
-    # 它的输出只是一行日志, 代码里没有谁消费这个结果, 5 分钟一次足够回看。
-    # 日志: "[submap-prior] check X ms (background)" 每次一条, 之后是分类结果 (如有)。
-    consistency_period_s: 300
-    voxel: 0.3                # 0.2->0.3: 半径 1.96x 面积增长由 2.25x 体素减点抵消
+    enabled: true                   # 统一控制会话子图
+    radius_m: 35.0                  # 内存保留半径
+    match_radius_m: 35.0            # 匹配裁剪半径，非正值使用全部
+    voxel: 0.3                      # 子图体素边长
+    min_kf_hits: 2                  # 体素参与融合所需的最少关键帧数
+    max_keyframes: 400              # 超限时先淘汰最旧帧
+    write_fitness_bridging: 0.35    # 桥接期间写入子图的最低分数
+    write_max_corr_m: 0.25          # 写入允许的平移修正
+    write_max_corr_deg: 3.0         # 写入允许的旋转修正
+    anchor_min_inliers: 50          # 锚定需要的最少内点数
+    anchor_min_eig_ratio: 0.001     # 锚定所需的最小特征值比
+    anchor_patience: 5              # 底图支撑不足的连续检查次数 (1 Hz)
+    target_refresh_s: 2.0           # 后台重建联合目标的周期
+    consistency_period_s: 300       # 子图一致性检查周期
+    session_flush_anchor_s: 30      # 持续锚定后结算子图的周期，0 关闭
+    settle_keep_kfs: 30             # 周期结算后保留的最近关键帧数
 
-  monitor:
-    enabled: true
-    credible_fitness: 0.85   # 健康线: ≥ 此为健康帧; 开图/桥接退出也用它。
-                             # 2026-11-23: 0.80 -> 0.85。2026-11-29 验证完从 0.90 恢复。
-    # (2026-12-04 去掉 min_evidence_points / low_evidence_limit) 健康只看接收判据: 低分帧被接收
-    # (ICP 明显更优, 或预测位姿本身已被地图解释并通过新息检验) 就算可用证据, 否则计入丢失计数。
-    # 点数不再参与: 轿厢这类封闭小空间经 0.4m 体素降采样后只有 ~110 个内点, 位姿稳在 6cm 却被判丢;
-    # 靠站/贴墙时扫描与墙吻合同样会被接收, 对不上则 lost_patience 帧后照常判丢 (不会无限 coast)。
-    # 低分接收的前提 (2026-12-04): 整帧扫描 (动态滤波前) 至少 accept.min_coverage 被地图解释。
-    # 低分帧的匹配与打分都在动态滤波之后, 离地图远的点已被删掉 —— 实测位姿偏 5m 时走廊里
-    # 89~98% 的帧照样 "被接收", 位姿错着也永远不判丢。
-    weak_lock_frames: 30      # 弱证据锁定: 初始化阶段, 低分但被接收、且不打折的覆盖率 >=
-                              # relocation_fitness 的帧记 +1, 没有证据的帧记 -1 (不为负),
-                              # 收支累计到这个值即锁定 (不进观察期)。验证率高于一半才攒得起来。
-                              # 舱内切图后扫描被地图解释 98% 以上, 但点数少得分只有 ~0.13,
-                              # 原来要等出舱才恢复定位 (实测切图后 10 s 锁定)。0 = 关闭 (只认强证据)。
-    degraded_fitness: 0.70    # 定位降级线: 对底图支撑 < 此值连续 submap.anchor_patience 个
-                              # 1Hz tick -> 进入桥接(子图锚定); 桥接退出用 credible_fitness。
-                              # 2026-11-29 验证完从 0.85 恢复基线。
-    lost_fitness: 0.60        # 2026-11-24: 0.75 -> 0.60, 与 accept.min_coverage 对齐。
-                              # 语义: "匹配还能被采用就继续定位, 连续 lost_patience 帧连
-                              # 接受线都拿不到才判丢". 原来 0.75 会把 0.65~0.74 这种
-                              # 位姿正常、只是场景变了的过渡段直接判丢。
-    localized_patience: 3     # 连续健康帧数达到此值 -> LOCALIZED
-    scrutiny_frames: 0        # 进入 LOCALIZED 后前 N 帧仍要求 >= relocation_fitness, 撑不住退回 INIT
-                              # (治"0.80~0.84 局部自洽假锁"); 0=关闭
-                              # 2026-11-21 实机: 本站稳态 fitness 0.80~0.87, 用 0.85 复核会在
-                              # 0.80~0.85 抖动时反复 LOCALIZED<->INIT, 反而把定位抖丢, 故默认关闭.
-    lost_patience: 30         # 连续不健康帧数达到此值 -> LOST (约3s, 避免LOST后HMI仍显示成功10s)
-                              # (统一替代原 mediocre_patience / lost_patience_low / coast_patience;
-                              #  2026-10-17 僵尸带事故: fitness 长期 0.5~0.67 时必须能判丢)
-    # 匹配位姿 vs 融合输出长期分歧 -> 判不健康(定位错了但界面仍显示成功).
-    # 现场: GICP 每帧给出 ~10m 外匹配, 但 ESKF 卡方门控一直拒收, 发布位姿靠 IMU 推算
-    # 不动、z 甚至掉到地下几米; fitness 仍 0.8+, 只看覆盖率永远判不了丢.
-    # 连续 lost_patience 帧超过下面阈值即判 LOST.
-    consensus_trans_m: 1.0
-    consensus_yaw_deg: 20.0
-    window_length: 20
-    window_std_k: 2.0
-    max_trans_step: 1.0
-    max_yaw_step_deg: 20.0
-    nees_threshold: 50.0      # NEES 滑窗均值超此判不一致(降级)
+  # ── 桥接依赖 session_map.enabled 和 pipeline.map_maintainer 选择 overlay。
+  # 开启桥接不自动授权写入工作图。预算超限或验证失败会限制继续使用局部结果。
+  bridge:
+    enabled: false                  # 启用有误差预算的桥接状态机
+    new_write_gate: false           # 仅在桥接开启且独立验证通过时放行长期写入
+    beam_visibility: false          # 仅用于 FastGICP 单帧遮挡屏蔽
+    independent_motion: false       # 用轮速与陀螺独立复核运动
+    budget_tolerance_m: 0.30        # 未验证行程的误差预算
+    max_unverified_m: 20.0          # 未验证里程上限
+    max_unverified_s: 60.0          # 未验证时长上限
 
-  # ---- s2m 配准接受判据 (mode: 0=仅覆盖率, 1=残差+多帧一致性) ----
-  accept:
-    mode: 0    # 0=只认覆盖率(严格); 1=低覆盖率还会用残差+多帧一致性仲裁(会放行错帧)
-    # min_coverage = 单帧配准的**重叠率下限**（不是"可信度"，也不是"健康线"）:
-    #   coverage = 扫描点中"离地图最近点 <= matcher.inlier_dist(0.3m)"的比例
-    #   （registration_metrics: evaluateCoverage, 最多采样 3000 点）
-    #   低于它 -> 本帧配准结果**不采纳**，位姿靠 odom/预测顶（不报丢失，但也不更新）
-    # 实测覆盖率典型 0.43（范围 0.43~0.99）。0.5 就会拒掉有效匹配 -> 保持 0.35。
-    # 想"只接受高置信重定位"改 localization.global.relocation_fitness，
-    # 对应厂家 xz_3d_slam 的 th_fitness_relocalization(=0.89)。
-    min_coverage: 0.6    # ★2026-11-24: 0.7->0.6 (0.65~0.7 不再冻结位姿); 2026-11-23: 正确匹配实测 0.93~0.96, 转弯错帧 0.39~0.54
-    residual_margin: 0.10
-    consistent_frames: 2
-    max_rot_innov_deg: 0        # yaw 创新上限/帧 (deg), 0=关. 默认不靠门控: 匹配器的 yaw 方差按可观测性诚实报出 (gicp_matcher kRotVarCap), 融合增益自动收敛; 这里只作最后防线
-    mahalanobis_gate: true    # 用匹配协方差做 Mahalanobis 门控
-    mahalanobis_chi2: 16.81   # 6DoF 99% 卡方阈值
-    mahalanobis_trans_floor: 0.20  # m; GICP 残差协方差的平移下限
-    mahalanobis_rot_floor: 0.05    # rad; GICP 残差协方差的旋转下限
-    mahalanobis_coast_widen: 0.5   # 连续拒绝后马氏门限 ×(1+k·coast) 放宽 (防死锁: 预测偏出
-                                   # 门限后匹配再准也进不来, 实车卡死到人工重锁). 0=关
-    max_trans_innov: 0.6           # 2026-11-26 20:5x: 回到 0.6 (单帧位置创新量绝对上限, 随 coast 放宽)
-                                   # 在点云充分时允许 ~1.9m, 挡不住相似结构间 0.5~0.9m 的中间解). 0=关
-    # 2026-12-02: 平移退化帧 (trans_ratio < 此值) 里, max_trans_innov 只卡可观测方向,
-    # 沿弱轴的位移不参与 —— 否则走廊里每帧 innov_trans 拒收, 位姿冻结后判丢。
-    # 只在 pose_fusion=eskf 且 fusion.trans_update_mode=1 时生效 (方向性更新负责压沿轴)。
-    # <=0 = 关闭 (各向同性, 旧行为)。
-    degenerate_trans_ratio: 0.06
-    # 2026-12-03 锚回: 沿弱轴的允许新息按预测沿轴不确定度 k·σ 放宽, 不用固定米数。
-    # 走廊里 P 随过程噪声增长, 出走廊/特征处的沿轴新息就是累计漂移; 固定 0.6m 会把
-    # 锚回拒掉。可观测方向仍用 max_trans_innov。0 = 关闭。
-    anchor_innov_sigma: 3.0
-    # ★退化方向部分更新 (2026-11-19 打开): 用 JtJ 特征分解按可观测度缩放修正量,
-    # 弱观测方向(长廊的沿墙方向)增益趋 0 => 只信先验, 不再让"沿长墙滑动"整体生效。
-    # 实测未开时: 转弯单帧修正 2.5~5.8m 仍被判 accepted, fitness 0.75~0.87。
-    degeneracy_partial_update: true
-    degeneracy_ratio_soft: 0.05   # 特征值比低于此值逐步忽略该方向
-    # ★冻结逃逸 (2026-11-25): 位姿偏出创新量门限后, 匹配每帧都稳定指向真值却被永久
-    # 拒收 -> 速度先验衰减 + odom 判 slip -> 冻在原地, 只能靠重定位(relocalizer=none 时
-    # 永不恢复). 连续 escape_frames 帧匹配彼此一致(相邻 <=0.20m/5deg, 累计离散 <=0.45m)
-    # 且 fitness 已过 min_coverage 时, 放行一次并把先验/融合重置到该位姿.
-    # 不新增 fitness 门限, 不看点数; 错误匹配帧间乱跳, 过不了"彼此一致".
-    # 验证: 真实失败日志回放 -> 在出事那一帧触发 1 次; 4 次正常跑(8000+帧) -> 0 次。
-    escape_enabled: true
-    escape_frames: 6              # 需要连续一致的被拒帧数 (~0.6s @10Hz)
-    escape_min_coast: 8           # 先连续拒绝这么多帧才允许逃逸(不和正常门控抢)
-    escape_consist_trans: 0.20    # 相邻两帧匹配位姿允许差(m)
-    escape_consist_rot_deg: 5.0   # 相邻两帧匹配姿态允许差(deg)
-    escape_max_spread: 0.45       # 候选相对首个候选的最大离散(m)
-    escape_max_jump: 8.0         # 单次逃逸最大位移(m), 防跨图乱跳
-    escape_cooldown_s: 3.0        # 两次逃逸最小间隔(s)
-
-  # ---- 地面/平面约束 (适配平地+坡道): none | lock_zrp | ground_plane ----
-  planar:
-    # scan_plane: 每帧把倾斜的地面/天花板拧回水平, 并把点云地板对齐到地图地面
-    # none: 不约束 (但电梯期间由应用层 lift_type=1 自动锁 z/roll/pitch, 见下)
-    # lock_zrp: 先扣安装角 -> 锁 body 的 z/roll/pitch -> 再贴回安装角 (核心每帧执行)
-    #           只解 x/y/yaw; 本机雷达 39° 俯装, 不能直接令 roll=pitch=0
-    # ground_plane: 用安装外参把扫描换到车体系拟合地面, 对齐姿态并贴到地图地面;
-    #               地面被遮挡时保持车体水平、z 不动; 不再假设雷达 +Z 朝上
-    mode: lock_zrp
-    z: 0.0                    # lock_zrp 目标高度
-    sensor_height: 0.0        # 传感器离地高(m); 0=首帧自动标定 (仅 scan_plane 参考)
-    cell: 1.0
-    ground_band: 0.3
-    max_tilt_deg: 35.0        # 平面与水平夹角超此值 -> 本帧不约束
-    max_correction_deg: 15.0  # 单帧最大转动修正(超过视为跳变)
-    # ---- ground_plane: 车体系地面估计 ----
-    floor_min_points: 80      # 车体系地面带最少点数, 不足判"地面不可观测"
-    max_z_step: 0.30          # 单帧 z 修正限幅(m); |dz|>5m 视为异常, 整帧不修 z
-    ground_spread: 0.15       # 邻域地图地面高度离散上限(m), 超过则地图地面不可信
-    # ---- 电梯 z/roll/pitch 锁 (2026-12-09) ----
-    # 应用层 lift_type=1 (电梯前准备点) 期间: 2D 位姿只解 x/y/yaw, z/roll/pitch
-    # 保持**进梯瞬间的姿态** (不依赖标称安装角; 安装角不准时也能保持);
-    # lift_type=0/-1 立即解除. 不依赖 planar.mode, none 下同样生效.
-    # ---- roll/pitch 锁 (2026-11-27) ----
-    # true  (原行为): 给匹配器的猜测位姿恒为"车体在地图系里水平 + 雷达安装角"。
-    # false: 交给匹配器的猜测位姿带上"倾斜量" = 匹配器解的姿态相对"水平"的稳定偏转 (估计方法见 tilt_sigma_deg)。
-    #        只加在匹配器的初始值上; 管线内部用于写入门/子图锚点/去畸变的预测位姿仍是水平, 与输出同基准。
-    # 实测 (真实扫描回放, 本图): 行驶时 2.0~3.3° (绕地图 x 轴为主), 掉头后不变号。
-    #   锁住时每帧"猜测 -> 解"差 1.6~5.1° / 5~23cm, 求解器 12 轮跑满且多数帧到第 12 轮仍未收敛;
-    #   不锁 + 5mm 停机: 迭代 12 -> 5.6, 整帧 157 -> 95ms, fitness 不变。
-    # 注意它不是"地图相对重力的真实倾斜": 用雷达 IMU 的重力方向核对, 本图竖直与重力只差 ~1.3° (停靠位
-    # 1.32°, 行驶路线 1.38°), 匹配器的 roll/pitch 解沿"倾斜 + 高度"的斜沟偏离它。它的作用只是预测
-    # "匹配器这一帧会转到哪", 所以只进猜测 (tilt_output=false), 不进输出。
-    lock_roll_pitch: false
-    # 倾斜量的估计 = 逐帧精度加权融合 (不是时间低通): 每帧测量的不确定度取自求解器自己的 Hessian。
-    #   行驶帧 (3000+ 点, 40m+ 远点) σ≈0.07°; 被近处物体包围的停靠帧 (280 点, 3.6m 内) σ≈1°, 且解偏离
-    #   真值 5.8° (同时高度抬高 14cm)。按时间低通时两者同权: 停靠久了估计被拽到 5.4°, 出库后 20~40s 才回得来。
-    # 本值 = 当前估计的等效不确定度 σ0; 每帧增益 K = I/(I0+I): 行驶帧采信 6~30%, 停靠帧 <0.2%。
-    #   回放 (停靠 55s 后出库): 停靠期间估计 0.15~0.5° (低通版 5.4°), 行驶数据一来 2s 内到 2.8°。
-    tilt_sigma_deg: 0.03
-    # 地图倾斜量要不要也带进**输出**姿态。false (默认): 只进猜测, 输出姿态仍和原来一样是"水平"
-    # (/curr_localization_pose 发布的四元数与原行为逐位相同, 下游无感知)。
-    # true: 输出姿态与地图一致 (带 ~2.5° 倾斜), 对外可见 —— 确认下游不依赖"姿态水平"之后再开。
-    tilt_output: false
-
-  # ---- 多假设跟踪 (aliasing): 重定位歧义时保留 Top-K 并按每帧适应度淘汰 ----
-  hypothesis:
-    max: 4
-    margin: 0.25
-    stale: 10
-    reseed_frames: 0          # 跟踪期连续未采纳 N 帧后重定位重播多假设 (0=关)
-
-  # ---- 固定滞后平滑器 (L4): 融合运动先验 + 扫描匹配(带协方差), 替代逐帧硬替换 ----
-  smoother:
-    enabled: false
-    lag_sec: 2.0
-    motion_trans_sigma: 0.05
-    motion_rot_sigma: 0.02
-
-  # ---- 绝对约束融合 (L19): 门控互补融合 ----
-  absolute:
-    enabled: true   # 是否启用绝对约束 (反光板节点发 /absolute_pose; 2D 激光 AMCL 也走这条通路)
-    topic: /absolute_pose # 绝对位姿话题
-    window: 0.5               # 观测有效窗口(s)
-    alpha: 0.5                # 融合权重 (只用于: 未被接收的帧 / direct 模式的小修正混合, 以及"大修正"的判定)
-    # max_trans 已删除 (2026-12-05): 自 a46802a 起就没有代码使用它. 核心不对绝对观测做平移创新门限.
-    # 方向性采纳 (2026-11-30): 只跟随 σ<=sigma_max 的平移方向; 大修正直接重锚。
-    sigma_max: 0.4            # 平移方向采纳上限 (m)
-    yaw_sigma_max: 0.10       # yaw 采纳上限 (rad)
-    reset_trans: 0.5          # 修正量超过此值: 完整重锚 (reset 先验/融合/子图)
-    max_yaw_deg: 30.0
-    # ---- 绝对强锚 (2026-12-05, 电梯期间 2D 激光 AMCL) ----
-    # 被本帧消费的绝对观测, 若平面内所有方向的 sigma <= strong_sigma 且航向 sigma <=
-    # strong_yaw_sigma, 本帧位姿就算由它支撑 —— 算强证据: 初始化中连续 monitor.localized_patience
-    # 帧即锁定, 已锁定时不因 3D 匹配失败而计丢失. 不看 3D 匹配的得分.
-    # 为什么需要: 轿厢里斜装 3D 雷达对底图的 fitness 只有 ~0.13, 3D 匹配给不出证据, 切图后
-    # 整个乘梯过程锁不上 (靠弱证据收支要 ~10s); 而 2D 激光对三面墙的位姿是准的.
-    # 取值依据: AMCL 回放实测 (轿厢内原地转 + 倒车出舱): 平面 sigma 中位 3~4cm、最大 5~7cm; 航向中位 2~3deg,
-    #   转动瞬间 5~6deg. 任一 <= 0 = 关闭.
-    strong_sigma: 0.15            # m
-    strong_yaw_sigma: 0.06        # rad (≈ 3.4°)
-    # 可信绝对观测 (反光贴) 非电梯期间单帧最大修正量: 首次锚定 1~2m 误差按帧渐进拉回,
-    # 不再单帧硬重锚跳变; <=0 关闭限幅.
-    trusted_max_step: 0.35        # m / 帧
-    trusted_max_yaw_deg: 2.0      # deg / 帧
-    # ---- 长走廊纵向弱轴融合 (2026-12-23 重做) ----
-    # 2D 绝对观测按观测时间与 3D 估计对齐, 并检查 2D/3D 同期沿轴位移是否一致
-    # (拒收冻结/滞后的 2D 源); 连续一致确认后经 ESKF onAxisObservation 协方差更新,
-    # 单拍步长由 corridor_weak_max_step_m 硬限幅. 独立开关见 localization.corridor.use_2d_assist.
-    corridor_weak_confirm_frames: 2   # 同方向/一致修正连续帧数
-    corridor_weak_timeout_s: 2.5      # 超过该间隔重新计数
-    corridor_weak_consistency_m: 0.5  # 相邻两次原始沿轴修正差异上限 (m)
-    corridor_weak_robust_scale: 0.25  # 已废弃: 新流程由时序/运动/offset 门限负责 (保留键名)
-    corridor_weak_gain_max: 0.10      # direct 回退单次最大增益; ESKF 走协方差/max_step
-    corridor_weak_max_offset_m: 2.0   # 沿轴残差超过此值按坏观测拒收 (m)
-    corridor_weak_min_sigma_m: 0.15   # 弱轴观测 sigma 下限 (m)
-    corridor_weak_max_step_m: 0.25    # 单次确认更新的沿轴步长上限 (m)
-
-  # ---- 2D 辅助定位 provider (localization.elevator, 2026-12-05 / 2026-12-28) ----
-  # provider: none          = 关闭, 不做 2D 辅助定位, 定位全程只靠 3D.
-  #           amcl          = AMCL 线 (需 localization.amcl.enabled=true): 2D 激光粒子滤波
-  #                           (仓库自实现 algorithms/localization/amcl) 用 /scan 对栅格图
-  #                           (切图载入的 PGM, 0.05m) 定位, 位姿经上面的绝对约束通路进入核心
-  #                           (absolute.enabled 必须为 true); 3D 主导, 进梯锁 z/roll/pitch.
-  #           amcl_primary  = 2D 主模式 (方案 B, 2026-12-10): 电梯期间 AMCL 位姿直接当主输出,
-  #                           3D 只跑影子, z 取当前地图地面 (不锁 z); 出梯后状态 INIT 等 3D,
-  #                           3D 连续 15 帧稳定 (fitness>=0.8, inliers>=300, 与 2D 差<=0.3m/3deg)
-  #                           才一次性接管. 同样要求 absolute.enabled=true; 否则核心告警并退回
-  #                           amcl 的行为.
-  #           ndt           = 默认: NDT 线 (需 localization.ndt.enabled=true); 扫描来源由
-  #                           localization.ndt.source 决定 (2d_laser = /scan, 3d_projection =
-  #                           3D 雷达点云压扁的虚拟 2D 扫描), 匹配器用 2D NDT (确定性
-  #                           Gauss-Newton); 角色与提供策略同 amcl (3D 主导, 位姿经绝对约束
-  #                           喂核心, 非主模式). absolute.enabled 同样要 true.
-  # 两条线独立启用/关闭; provider 场景内二选一, 对应线 enabled=false 时退化为 none.
-  # 开机读一次, 整轮跑同一种方案; 改完重启 slam 生效. 旧键 localization.elevator.mode 兼容读取.
-  # 写错的值按 amcl 处理并告警.
-  # 为什么需要: 轿厢里斜装的 3D 雷达对底图的匹配度只有 ~0.13, 3D 定位给不出证据; 2D 激光在离地
-  #   0.115m 看到轿厢完整的三面墙. (实测数据见 docs/superpowers/plans/2026-12-05-scan-grid-elevator-localization.md)
-  # 开关由应用层的 lift_type 控制 (沿用旧 xz_3d_slam 的协议, std_msgs/String, 纯数字或
-  #   {"area_type": N}): 1 = 到达电梯前准备点 -> 打开 (进梯 / 乘梯 / 退梯期间由它维持定位);
-  #   0 = 出梯后到达电梯前的点, -1 = 正常状态 -> 关闭, 3D 接管. 关闭时若 3D 定位还没恢复健康
-  #   (刚出舱门), 2D 位姿最多再提供 handover_timeout 秒, 期间一旦 3D 健康就停.
-  # 打开时从核心当前位姿重新播种; 切图 / 重定位后自动重新播种. 关着时不占 CPU.
-  # 提供位姿的策略:
-  #   3D 不健康 (未锁定, 或匹配度 < 降级线; 轿厢内就是这种) -> 每次滤波器更新都提供给核心,
-  #     各方向可信的 2D 位姿 = 核心的"绝对强锚", 3D 匹配失败的帧也算强证据;
-  #   3D 健康 -> 滤波器降频只为发现偏差; 2D 位姿自身可信 (absolute.strong_*) 且连续两次与
-  #              核心位姿偏差超过 feed_min_* 时才以 healthy_feed_hz 提供 (纠偏), 平时不干扰 3D 的解.
-  # 需要 TF: base_link <- /scan 的 frame_id (把扫描点换到车体系).
-  # 单测: test_amcl_localizer / test_ndt2d_localizer / test_absolute_anchor / test_elevator_gate;
-  # 诊断: 日志 [amcl] / [ndt] 行 (1Hz), 话题 slam/debug/amcl_pose (每次更新) / amcl_particles (debug_publish).
-  elevator:
-    provider: ndt               # none | amcl | amcl_primary | ndt (场景内二选一; 需对应线 enabled)
-    handover_timeout: 3.0       # 应用层关闭后, 等 3D 接管的最多时间 (s)
-    init_sigma_xy: 0.3           # 播种位置 sigma (m): 切图初值 / 核心位姿的位置精度
-    init_sigma_yaw_deg: 10.0     # 播种航向 sigma (deg): 航向由上层给, 先验可信. 不要设大:
-                                 # 轿厢近正方形, 航向差 90° 的解同样 100% 贴墙, 只能靠先验区分
-    min_updates: 5               # 播种后至少更新这么多帧才向核心提供位姿
-    healthy_update_hz: 5.0       # 3D 健康时滤波器更新频率上限 (省 CPU)
-    healthy_feed_hz: 1.0         # 3D 健康时向核心提供位姿的频率上限
-    feed_min_trans: 0.15         # 3D 健康时: 与核心位姿偏差超过它才提供 (m)
-    feed_min_yaw: 0.12           #   同上 (rad)
-    min_cluster_weight: 0.20     # 主簇权重 (cw) 低于它不提供绝对位姿 (低置信度粒子云)
-    min_explained: 0.4           # 扫描被地图解释的程度 (0~1, 与环境无关) 低于它就不提供:
-                                 # 图里没有 2D 雷达看到的墙时 (回放实测: 轿厢内 0.81~0.92, 倒车出舱降到
-                                 # 0.57~0.66, 某测试图没建墙的电梯厅 ~0.05) 粒子云不散开、协方差照样小,
-                                 # 但位姿只是里程计推算, 不能当"可信"交给核心
-    amcl:                        # 滤波器参数 (不配的用代码默认值)
-      min_particles: 500
-      max_particles: 3000        # 从偏 0.3m/15° 的种子收敛到 ~5cm/1.3° 实测约 10 帧 (15Hz 扫描)
-      sigma_hit: 0.1             # 似然场 sigma (m). 参考实现默认 0.2; 实测 0.1 位置偏差最小, 收敛速度相同
-      max_beams: 60              # 参与打分的束数 (等间隔抽稀; 参考实现默认 30)
-      odom_alpha: 0.2            # 里程计模型噪声 alpha1..4 (同一个值; 前进 / 倒车对称, 同参考实现)
-      recovery: true             # 丢失后注入随机粒子找回 (主模式似然比基线降 >15% 才注入; 回放里轿厢内
-                                 #   和倒车出舱全程为 0)
-    ndt:                         # provider=ndt (source=3d_projection) 时生效的压扁/配准参数 (不配的用代码默认值)
-      z_min: 0.20                # 压扁高度带 (base_link z, m): 去掉地面 (0) / 天花板
-      z_max: 2.20
-      scan_min_range: 0.25       # 虚拟扫描水平距离范围 (m, 从 3D 雷达原点算)
-      scan_max_range: 12.0
-      bin_deg: 0.5               # 方位角分箱宽 (deg): 每箱取最近点, 像一帧 2D 激光扫描
-      resolution: 0.5            # NDT 格边长 (m): 对齐旧实现 0.5
-      min_score: 0.5             # 平均 NDT 响应 (0~1) 下限: 低于它判配准没收敛, 不提供位姿
-
-  # ---- 地图维护 (map_maintainer: overlay) —— 非破坏性: 原图冻结, 变化存为叠加层 ----
+  # ── 2.11  地图自更新 · 工作图与长期证据
   maintainer:
-    # w 的计票单位: frame(每帧, 与扫描频率耦合, 仅 A/B) | view(每次重新进入视野)
-    #              | session(每个任务会话) | day(每个自然日)
-    persistency_unit: view      # 2026-11-24: session -> view (要写进去, 不能等 3 个会话)
-    # ---- W 的单位 (2026-12-26) ----
-    # weight_scale 声明下面这些 w 键 (base_voxel_w / persistency_anchor / match_w_min /
-    # persistency_hit_gain / target_w_min) 用什么刻度: unit = 0~1; legacy255 (或不写) = 旧的 0~255,
-    # 读入时除以 255。现场覆盖文件 (/opt/xzrobot/configs/rosiwit_slam/config.yaml) 按它自己那一层
-    # 的单位换算后再叠加。写错单位的键 (例如 unit 下写 8) 会被拒绝, 回落到默认值并报错。
-    # 写 0~1 的值必须同时写 weight_scale: unit —— 没有这一行, 这一层里的值按旧刻度除以 255。
-    weight_scale: unit
-    # 满票: 每个计票单位加多少 (= 观测正好落在地图点上)。当前 8/255。
-    # 依据: anchor 128/255 = 16 个视角的确认; 实机 2026-11 起沿用 8 未改。
-    # 调大: 新结构确认更快, 鬼影也删得更快 (误删风险上升); 调小: 反之 (不足半格 0.00196 会被拒绝)。
-    persistency_hit_gain: 0.03137254901960784
-    # view 的定义 (2026-12-02): 位姿相对上一个视角位移 >= view_min_trans (m) 或旋转
-    # >= view_min_rot_deg 才算新视角。原硬编码 0.2m/2°: 走廊里 0.5m/s 每秒就是 2~3 个
-    # "视角", 同一个错位姿 6s 就能把刚提交的墙确认到 match_w_min, 然后它进匹配目标自证。
-    # hit 与 free 对称 (同一个视角推进): 鬼影/判死的衰减也按这个间距计票。
-    # 代价: 新结构确认到 match_w_min、鬼影 (w=128) 判死都要 16 个视角 (沿射线 ~32m)。
-    # 位姿一直不越过阈值 (原地打转 / <2m 往返) = 没有新视角: 既不确认也不衰减。<= 0 回落到 0.2m/2°。
-    view_min_trans: 2.0
-    view_min_rot_deg: 30.0
-    # ---- w 证据模型 (2026-11-27, 移植 ELite 式 5/6; docs/architecture/SCHEME_PERSISTENT_MAP.md §3.1) ----
-    # 一票的强度随"观测到地图点的距离 x"指数衰减, 到 1.2σ 归零; 同一计票单位内有端点落在地图点
-    # inlier_dist 内的体素不再叠加自由证据 (占据优先)。旧实现是"落在体素里就记满票": free 票对掠过
-    # 墙面 30cm 内的射线全记满, 命中票却只认与地图点同体素 —— 实机沿走廊跑 3 分钟判死 1.06 万个
-    # 底图点, 23 分钟 1.6 万个, fitness 越跑越低。
-    persistency_sigma_hit: 0.25     # 占据证据 (扫描端点): 1.2σ = 0.30 = matcher.inlier_dist。账本的"命中"
-                                     # 与匹配器的"内点"是同一个距离判据 —— 地图点不再支撑任何扫描点
-                                     # (= 不再是内点) 时才开始衰减。
-    persistency_sigma_free: 0.05    # 自由证据 (射线采样点): voxel/6。只有贴着地图点 6cm 内经过的射线才算。
-                                     # ELite 自己用 2.5cm, 但它离线处理全部射线; 我们在线、每视角一票,
-                                     # 仿真里 2.5cm 时鬼影删不掉。放宽到 0.075/0.10 鬼影删得更快 (经过后
-                                     # 2m / 0.5m), 但狭窄走廊里从远处接近墙面时, 还没开到的掠射段会被
-                                     # free 票拖低 20+ (测试 CorridorApproachDoesNotErodeFarWall)。
-    persistency_miss_confirm: 3      # (2026-11-25 起废弃: miss 已与 hit 对称, 按票衰减)
-    persistency_miss_action: 1       # 每个计票单位的 free 证据票 w -= hit_gain, 减到 0 删除。
-                                     # 2026-11-25: 0 -> 1。旧的"3 帧 free 硬删"在静止场景下
-                                     # 会把掠射射线扫到的真实墙/天花板删掉 (实测静止 10min
-                                     # 匹配目标 126k->119k); 对称化后真墙有命中票对冲, net 0 稳定
-    persistency_session_hours: 12    # 会话超时自动换新
-    # 匹配目标里 overlay 点的最低 w: 当前 16/255。此键目前只读不用 (保留兼容), 调大调小暂无影响。
-    target_w_min: 0.06274509803921569
-    # ---- 统一工作图: 底图点也进同一套 w 账本 (工作图文件里 w 是独立字段, intensity 是反射率) ----
-    # 底图点初始 w: 128 = 16 次"射线穿过"证据才判死 (miss 去抖 3 帧 -> 约 5s 连续穿过)。
-    # 调大更保守(墙要更久才被吸收), 调小更容易改图。原图 map.pcd 永不修改, 可回滚。
-    # 底图点的初始 w: 当前 128/255 (= 16 次满票穿透才判死)。依据: 实机 2026-11 实测沿用。
-    # 调大更保守 (墙要更久才被吸收); 调小更容易改图 (误删风险上升)。
-    base_voxel_w: 0.5019607843137255
-    fitness_trigger: 0.5      # fitness 低于此判为环境变化
-    min_keyframe_dist: 1.0    # 叠加关键帧最小间距(m)
-    min_confirm: 2            # 连续确认帧数
-    radius: 60.0            # 叠加关键帧最大距离(m)
-    voxel: 0.3
-    cell: 10.0
-    persist_hits: 3           # 新结构确认票数(按 persistency_unit 计): 1->3 (2026-11-26)
-                            # 动态过滤最小实现: 瞬时物/行人单帧观测不再提交进 w 账本,
-                            # 静态结构 3 帧 (~0.2s) 确认无感; 站立者靠对称雕刻自愈;
-                              # 1 = 首次看到即提交 (质量由 rmse/corr/fitness 门兜底)
-    # 工作图落盘: 只有一张全量工作图 (map.overlay.pcd), 1 小时一次, 没变化不写。
-    refresh_frames: 300       # ★联动: 周期性用叠加层刷新全局重定位库(环境变化防失效)
-    decay_frames: 0            # ★A 阶段: 交给体素可信度 w 软删除, 不再按帧龄硬删 (0=不衰减)
-    override_base: true       # 结构被移除/替换时压制原图旧点
-    # ---- A 阶段: 体素可信度 w (影子模式, 只统计不决策) ----
-    # 高可信静态几何的门: 当前 128/255 (= 16 个视角的确认)。只用于覆盖率统计与 kStatic 标记。
-    # 调大: 更少结构算高可信; 调小: 更多结构算高可信。
-    persistency_anchor: 0.5019607843137255
-    shadow: false            # 2026-11-25: 实写模式 —— overlay 参与匹配(w>=match_w_min)并落盘
-    # 参与匹配的最低可信度 w: 低于它只当"虚影"(只留在调试云/工作图里, 可落盘), 不进匹配目标;
-    # 高 w 的结构通过密度占比自然"多算"。128 = persistency_anchor(≈16 次确认)。
-    # 2026-12-02: 这条门在 w-map 路径上真正生效 —— 新提交的点 (w=8) 只记账, w 首次达到
-    # match_w_min 才进 provider/store; 重启后同样: 带 kNovel 标记的提交点 (随工作图落盘)
-    # 没到 match_w_min 的不进目标, 底图点不受它约束 (只按历史口径 w>=64, 偶尔挨一两张
-    # 自由票不会因为重启掉出目标)。
-    # 当前 128/255 (= persistency_anchor, 约 16 个视角确认后才进匹配目标)。调大: 新结构更晚参与
-    # 匹配; 调小: 更早参与 (错位风险上升); 0 = 关闭新点的附加门 (只保留底图的 64/255 基础门)。
-    match_w_min: 0.5019607843137255
-    # 旧即时升格的兼容开关 (2026-12-27, 任务书 2.2): 当前关。
-    # 依据: match_w_min = 0 现在只关闭新点的附加门 —— 新提交的点仍要达到底图的基础门 (64/255) 才进
-    # 匹配目标, 与重启后的载图门一致; 旧行为是入账即进目标、重启后却要 64/255, 前后不一致。
-    # 打开: 恢复旧行为 (match_w_min = 0 时入账即进匹配目标)。只影响 match_w_min = 0 的配置。
-    legacy_match_w_min_zero_immediate: false
-    # ---- 变化学习 (2026-12-27, 任务书 5.1、5.2): 每个表面的变化率 V 与由它决定的资格 ----
-    # volatility_mode 三档。off (代码默认): 保留已存的 V, 不学习, 不用 V 调整匹配。
-    # observe (出厂): 只在内存里旁算 V 和资格, 不提交, 不改定位和写门; [quality] 行里 vol= 后面就是它。
-    # apply: 发布 V、状态位与易变标记, 易变结构 (V >= volatility_enter) 退出匹配和锚资格。
-    # 调整: 从 observe 改 apply 前先看 [quality] 里 volatile 的数 —— 它就是 apply 后会退出匹配的表面数。
-    volatility_mode: observe
-    # volatility_half_life: V 的半衰期, 单位是有效比较次数 (相邻两次可信访问之间各比较一次)。
-    # 默认 8: 同态 8 次后 V 减半 (0.5 -> 0.25), 翻转 8 次后升到 0.75。必须 > 0; 非法时回落到 8 并报错。
-    # 调小: 学得快, 偶尔几次变化就把结构判成易变; 调大: 学得慢, 真正易变的结构要更多次访问才退出匹配。
-    volatility_half_life: 8.0
-    # volatility_enter: V 到这里确认易变 (0~1, 必须大于 volatility_exit)。默认 0.6: 连续翻转约 3 次确认。
-    # volatility_exit: V 回到这里、且这次结论一致时解除易变 (0~1, 必须小于 volatility_enter)。默认 0.2:
-    # 同态约 11 次解除, 也是学习锚的上限 (V <= exit 才能当锚)。调低 exit: 更少结构能当锚, 解除更慢。
-    # 非法 (越界, 或 exit >= enter) 时拒绝显式写出的那个键, 回落到 0.6 / 0.2 并报错。
-    volatility_enter: 0.6
-    volatility_exit: 0.2
-    # volatility_range: 学习半径 (m)。只统计离机器人这么远的表面的证据; 机器人离开一个 5 m 块
-    # 超过 学习半径 + 2 m、再行驶 2 m 才算一次访问结束。任务书要求随现场量程标定, 初值 15。
-    # 调大: 远处的墙也能学到, 但离开更难判定 (要走得更远), 访问次数变少; 调小: 只学近处, 访问更频繁。
-    # 必须 > 0; 非法时回落到 15 并报错。
-    volatility_range: 15.0
-    # ---- 指定体素的逐项追踪 (2026-12-27, 任务书 7.3): 回放工具, 出厂关 ----
-    # trace_voxel: 最多 16 个体素的世界坐标 [[x, y, z], ...]。指定后对它们打印每次证据事件 (观测身份、计票单位、访问块、
-    # 表面代号、HIT / FREE 与投影距离、W / V / 状态 / 匹配资格的前后、版本前后) 和每个被拒绝的观测的原因, 行以 [trace] 开头;
-    # 每次观测最多 64 行, 超出只记一条 truncated。空列表 = 什么都不打。按任务书 7.3 回放时用 (见 docs/dev/slam-working-map-wv-replay.md)。
-    trace_voxel: []
-    # 写图要求匹配残差(平均最近邻,m) <= 此值; 0=关闭。
-    # 2026-11-25 实测校准: 0.3 体素地图完美匹配的 rmse 地板 ~0.14 ([InsProbe] 实测
-    # 0.13~0.14), 0.06 物理上达不到 -> 写图门 stable=0 每帧被拒 (novel 恒 0 的真因)。
-    # 0.20: 正常帧放行, 位姿真歪 (fitness 掉到 0.6 以下) 时 rmse 0.3+ 照样挡住。
-    max_rmse: 0.20
-    # 写图的唯一覆盖率下限 (2026-12-02): 比较对象是 res.fitness_all —— 分母用
-    # 动态滤除前的可见点, 比 fitness 诚实。原 anchored/tracking(各 0.85) +
-    # anchor_min_ratio(0.5) 是同一个覆盖率判了三遍, 已合并到这一个值。
-    # 与 monitor.lost_fitness 解耦: 调丢定位阈值不会连带卡死写图。
-    write_min_fitness: 0.60
-    # 插入门控: LIO 相对观测与 S2M 残差超过此值则不写入 (0=关闭该条)
-    max_insert_divergence: 0.2
-    delta_min: 0.5            # 2026-11-24: 0.3 -> 0.5。底图 z p50=6.38m(70% 在 4m 以上),
-                              # 高远处点受 39° 外参/测距误差影响, 最近邻常态 >0.3m,
-                              # 0.3 会把天花板/高货架反复判成"新结构"(虚影)。
-    novel_min_cluster: 3      # 新结构最小簇(26 邻域内本帧新颖体素数), 滤孤立噪点
-    carve_stride: 5                 # 自由证据射线的抽样步长 (按点序, 相位逐帧轮转): 20 -> 5。
-                                     # 自由证据变严 (贴着地图点才算) 后需要更多射线才能及时删掉鬼影:
-                                     # 墙前 0.5m 的鬼影, 1/20 删不掉, 1/5 在经过后 ~9m 删除。
-                                     # 代价: 射线采样点 x4; 位图预筛后每个采样点只是一次位测试。
-    # L13 位姿图维护 (可选): 变化关键帧缓冲后用 GTSAM 平滑再写入
-    # (min_keyframe_dist / min_confirm / fitness_trigger 只服务这条 pose_graph 路径;
-    #  普通叠加层沉淀已改为"与 fitness 解耦、按计票单位确认")
-    pose_graph: false
-    pg_min_keyframes: 3
-    # 动态点剔除的证据窗口 (experimental.dynamic_removal 开启时才有意义)
-    dynamic_ttl_frames: 600    # 被 free 证据删掉的叠加层体素保留为动态候选的帧数
-    dynamic_max_keys: 20000    # 动态候选上限 (超出直接清空重建, 防无界)
+    shadow: false                   # true 只观察，false 允许工作图参与定位
+    fitness_trigger: 0.5            # 低分变化触发线
+    min_keyframe_dist: 1.0          # 叠加关键帧的最小间距
+    min_confirm: 2                  # 确认变化的连续帧数
+    radius: 60.0                    # 叠加层查询半径
+    voxel: 0.3                      # 工作图体素边长
+    cell: 10.0                      # 空间分块边长
+    refresh_frames: 300             # 全局重定位库刷新间隔 (帧)
+    decay_frames: 0                 # 按帧龄衰减，0 关闭
 
-  # ---- 会话地图 / 锚质量 (B 阶段, 影子) ----
-  # anchor 判据 = 收敛+采纳 + (有 Hessian 时)最小/最大特征值比 + 内点数下限
-  #              + w_support 下限(位姿被已确认结构支撑的比例)。
-  # 2026-12-02: 删掉"内点数 >= anchor_min_ratio × 可见点数" —— 它和覆盖率高重复,
-  #   现在由 maintainer.write_min_fitness 对 res.fitness_all 统一判 (诚实覆盖率).
-  submap:
-    enabled: true
-    anchor_min_inliers: 50     # 绝对下限(防 3 个点也当锚)
-    anchor_min_eig_ratio: 0.001
-    anchor_patience: 5         # 支撑不足的连续 1Hz 计数 -> 进入桥接
-                               # (进入阈值用 monitor.degraded_fitness;
-                               #  退出用探测重锚 fitness_base >= monitor.credible_fitness)
-    target_refresh_s: 2.0      # 桥接联合目标(底图∪子图)的后台重建周期(秒)。
-                               # 子图是局部补丁，目标滞后 1~2s 够用；
-                               # 绝不能放回跟踪线程同步重建 (2026-11-29 实车 400~800ms/次)。
+    # 持久度 W。现场使用 0～1 刻度时须在同一份覆盖文件写 weight_scale 为 unit，否则按旧 0～255 刻度解析。
+    weight_scale: unit              # unit 使用归一化权重，legacy255 使用旧刻度
+    persistency_unit: view          # 按独立视角计票，另可选 frame、session、day
+    view_min_trans: 2.0             # 独立视角的平移基线
+    view_min_rot_deg: 30.0          # 原地转动产生新视角的角度门限
+    persistency_session_hours: 12   # 会话超时自动换新
+    persistency_hit_gain: 0.03137254901960784  # 单次满票增量 (8/255)
+    persistency_sigma_hit: 0.25     # 端点命中证据的距离标准差
+    persistency_sigma_free: 0.05    # 射线穿透证据的距离标准差
+    base_voxel_w: 0.5019607843137255  # 底图体素的初始 W
+    persistency_anchor: 0.5019607843137255  # 可信静态结构的 W 门限
+    match_w_min: 0.5019607843137255  # 新结构参与匹配的 W 门限
+    legacy_match_w_min_zero_immediate: false  # 仅 match_w_min 为 0 时兼容即时升格
 
-  # ---- 统一地图存储底座 (L8): none | pcd | voxel ----
-  # 设为 pcd/voxel 时, 支持 store 的配准器(pp_icp/p2p_icp)直接从 store 取近邻, 与存储解耦
-  map_store: none
-  map_store_leaf: 0.3
+    # 变化频率 V。observe 只统计，apply 才参与工作图决策。
+    volatility_mode: observe        # off | observe | apply
+    volatility_half_life: 8.0       # 变化统计半衰期
+    volatility_enter: 0.6           # 进入高变化状态的阈值
+    volatility_exit: 0.2            # 退出高变化状态的阈值
+    volatility_range: 15.0          # 变化统计范围
+    trace_voxel: []                 # 可选的体素追踪列表
 
-  # ---- 实验特性 (默认全关; 独立组件 + 配置开关, 关闭时行为逐位不变) ----
+    # 写入门限、结构确认与自由空间射线
+    max_rmse: 0.20                  # 允许写入的最大配准均方根误差
+    write_min_fitness: 0.60         # 写入工作图所需的全点覆盖率
+    max_insert_divergence: 0.2      # 写入时允许的最大偏离
+    delta_min: 0.5                  # 判定结构新增的最小距离
+    persist_hits: 3                 # 新结构提交所需独立票数
+    novel_min_cluster: 3            # 新结构簇的最少体素数
+    carve_stride: 5                 # 自由空间射线抽样步长，逐帧轮换相位
+    pose_graph: false               # 叠加层位姿图优化
+    pg_min_keyframes: 3             # 启用优化所需的最少关键帧数
+    dynamic_ttl_frames: 600         # 动态候选保留帧数
+    dynamic_max_keys: 20000         # 动态候选容量上限
+
+    # 工作图保存与可选二维栅格。默认不随工作图更新导航栅格。
+    working_map_save_min: 60        # 工作图变更后的周期保存间隔 (分钟)，非正值关闭
+    working_grid: false             # 保存工作图时同时生成二维栅格
+    working_grid_generator: height_projection  # 建图侧同名策略 (grid_map_factory)
+    working_grid_resolution: 0.05   # 派生栅格分辨率
+    working_grid_min_height: 0.1    # 地面以上 (m)
+    working_grid_max_height: 2.0    # 派生栅格的障碍最高高度
+
+  # ── 2.12  实验功能 · 动态点剔除与走廊地标
   experimental:
-    dynamic_removal:
-      enabled: false          # 打开后维护器才构建动态体素快照
-      shadow: true            # 只统计不删; 先 shadow 观察再切 false
-      apply_to_scan: true     # 匹配前剔除当前扫描里的动态点 (写图仍用原始扫描)
-      apply_to_target: false  # 预留
-      voxel: 0.3              # 与 maintainer.voxel 一致
-      max_removed_ratio: 0.6  # 单帧删除比例超此值 -> 判证据异常, 本帧不删
-      log_interval_s: 2.0     # [dynfilter] 统计日志节流
+    dynamic_removal:                # 动态剔除只作用于扫描点
+      enabled: false                # 启用动态剔除
+      shadow: true                  # 只统计剔除效果
+      apply_to_scan: true           # 匹配前剔除当前扫描里的动态点 (写图仍用原始扫描)
+      voxel: 0.3                    # 与 maintainer.voxel 一致
+      max_removed_ratio: 0.6        # 删除比例超限时保留本帧原始点云
+      log_interval_s: 2.0           # [dynfilter] 统计日志节流
 
-    # 长走廊沿弱轴 landmark 跟踪 (纯内存, 无缓存文件; 连续跟踪, 不是重锚)
-    # 每帧从 1D 签名相关得到一个沿轴修正量, 只挪沿轴一维; 不 reset 先验/融合/子图。
-    # 2026-12-21: 不标定强度 landmark: 定位置信时把 2D/3D 激光的高强回波 (反光贴)
-    # 在线累积成 map 系 landmark 云 (不依赖底图反射率/无需人工标定), 退化走廊里用
-    # 当前高强回波 vs landmark 云做 1D 强度/占用签名相关 -> 沿弱轴修正。
-    corridor_landmark:
+    corridor_landmark:              # 走廊地标匹配，可独立于走廊检测配置
       enabled: false
-      shadow: true            # 只统计不应用
-      gain: 0.35              # direct 模式每帧走误差比例; eskf 由协方差/σ 决定
-      max_step_m: 0.15        # 单帧沿轴修正上限
-      max_offset_m: 2.5       # 最终安全门: 观测偏移超过此值不采用 (不再限制关联搜索窗)
-      sigma_scale: 1.0
-      bin_m: 0.10             # 1D 签名 bin
-      window_m: 25.0          # 以当前位姿为中心的窗口 (单侧)
-      use_intensity: true     # 地图没有反射率时自动退回占用通道
-      intensity_weight: 0.55  # 高强 landmark 用反射率权重（越高越只看反光贴尖峰）
-      search_radius_m: 3.0    # 沿轴联合配准搜索半径 (与 max_offset_m 解耦)
-      min_score: 0.45         # 最低 ZNCC
-      min_margin: 0.12        # 主峰 - 次峰 (排除 ±0.5m)
-      min_overlap: 0.35
-      min_input_points: 5     # 强度 landmark 点数下限 (3D/2D 高强回波)
-      min_sig_points: 5
+      shadow: true                  # 只记录结果，不施加修正
+      gain: 0.35                    # 沿轴修正增益
+      max_step_m: 0.15              # 单帧沿轴修正上限
+      max_offset_m: 2.5             # 允许的最大偏移
+      sigma_scale: 1.0              # 观测噪声缩放系数
+      bin_m: 0.10                   # 沿轴投影分箱宽度
+      window_m: 25.0                # 以当前位姿为中心的窗口 (单侧)
+      use_intensity: true           # 地图没有反射率时自动退回占用通道
+      intensity_weight: 0.55        # 强度特征权重
+      search_radius_m: 3.0          # 沿轴匹配搜索范围
+      min_score: 0.45               # 最低 ZNCC
+      min_margin: 0.12              # 主峰 - 次峰 (排除 ±0.5m)
+      min_overlap: 0.35             # 最小重叠比例
+      min_input_points: 5           # 输入点数下限
+      min_sig_points: 5             # 有效特征点数下限
       use_intensity_landmarks: true  # 用实时高强回波自学习 map 系 landmark 云
-      use_scan3d: true               # 3D lidar high-intensity returns as landmarks
-      scan3d_intensity_min: 200.0    # 3D reflector threshold (normal wall <=135, reflectors 254; 150~163 is non-reflector)
-      learn_min_fitness: 0.70        # 只在这以上且 accepted 时学习 landmark
-      learn_voxel_m: 0.35            # landmark 去重体素 (m)
-      learn_min_hits: 3              # 至少被独立帧观测多少次才确认可用 (防单帧噪点)
-      learn_conflict_m: 0.30         # 现有地图观测与位姿冲突超过此值时不继续学习
-      learn_max_axis_sigma_m: 0.35   # 纵向位姿不确定度超过此值时不写地图 (防把弱轴漂移烙进 map)
-      max_landmark_points: 20000
-      min_landmark_points: 8
-      confirm_frames: 2              # 沿轴 landmark 观测需连续一致帧数才应用
-      confirm_timeout_s: 0.8         # 观测间隔超过此值重新确认
-      confirm_consistency_m: 0.25    # 相邻帧偏移一致容差 (m)
-      min_match_landmarks: 2         # at least N consistent landmark clusters to accept
-      match_lateral_tol_m: 0.5       # lateral tolerance perpendicular to weak axis
-      match_cluster_m: 0.25          # cluster radius for current-frame landmark points
-      match_inlier_m: 0.30           # consensus tolerance between matched cluster offsets
-      joint_vote_tol_m: 0.10         # joint multi-anchor voting tolerance (dense reflectors)
-      joint_min_margin: 1            # best votes minus second-best distinct offset votes
-      use_scan2d: true               # ROS1 层透传 2D 激光 /scan 高强回波
-      scan2d_intensity_min: 200.0    # 2D 激光反光贴阈值 (现场反光贴饱和 1000)
+      use_scan3d: true              # 使用三维点云
+      scan3d_intensity_min: 200.0   # 三维点云最低反射强度
 
-  # ---- 旧独立定位器 gicp_localization (modules.localization=gicp_localization 时) ----
+      # 地标学习与确认
+      learn_min_fitness: 0.70       # 学习地标的最低匹配分数
+      learn_voxel_m: 0.35           # landmark 去重体素 (m)
+      learn_min_hits: 3             # 至少被独立帧观测多少次才确认可用 (防单帧噪点)
+      learn_conflict_m: 0.30        # 现有地图观测与位姿冲突超过此值时不继续学习
+      learn_max_axis_sigma_m: 0.35  # 允许学习的沿轴标准差上限
+      max_landmark_points: 20000    # 地标点数上限
+      min_landmark_points: 8        # 匹配所需的最少地标点数
+      confirm_frames: 2             # 施加修正前所需连续确认帧数
+      confirm_timeout_s: 0.8        # 观测间隔超过此值重新确认
+      confirm_consistency_m: 0.25   # 相邻帧偏移一致容差 (m)
+      min_match_landmarks: 2        # 最少匹配地标数
+      match_lateral_tol_m: 0.5      # 横向匹配容差
+      match_cluster_m: 0.25         # 偏移聚类距离
+      match_inlier_m: 0.30          # 内点判定距离
+      joint_vote_tol_m: 0.10        # 联合投票容差
+      joint_min_margin: 1           # 联合投票的最小票差
+      use_scan2d: true              # ROS1 层透传 2D 激光 /scan 高强回波
+      scan2d_intensity_min: 200.0   # 2D 激光反光贴阈值 (现场反光贴饱和 1000)
+
+  # ── 2.13  备用定位算法 · 仅 global.modules.localization 选 gicp_localization 时生效
   gicp_localization:
-    voxel_resolution: 0.3  # GICP降采样体素(m)
-    fitness_threshold: 10.0 # GICP适应度阈值
-    max_iterations: 64 # GICP最大迭代次数
-    transformation_epsilon: 0.00000001 # GICP变换收敛阈值
-    max_correspondence_dist: 2.0 # GICP最大对应点距离(m)
-    euclid_epsilon: 0.01 # GICP欧氏收敛阈值
-    output_filter:
-      enabled: true  # 是否启用位姿输出滤波
-      alpha: 0.6 # 滤波融合系数
-      max_xy_m: 0.5 # 位置修正门限(m)
-      max_yaw_deg: 20.0 # 航向修正门限(deg)
-vision:
-  enabled: false            # 视觉松耦合总开关 (false 时不订阅 VO 话题)
-  vo_topic: /visual_odometry  # 外部 VO 库发布的里程计话题 (nav_msgs/Odometry)
-  assoc_dt: 0.05            # VO 与关键帧时间关联容差(s)
-  vo_trans_noise: 0.05      # VO between 平移噪声(std)
-  vo_rot_noise: 0.02        # VO between 旋转噪声(std)
+    voxel_resolution: 0.3           # GICP降采样体素(m)
+    fitness_threshold: 10.0         # GICP适应度阈值
+    max_iterations: 64              # GICP最大迭代次数
+    transformation_epsilon: 0.00000001  # GICP变换收敛阈值
+    max_correspondence_dist: 2.0    # GICP最大对应点距离(m)
+    euclid_epsilon: 0.01            # GICP欧氏收敛阈值
+    output_filter:                  # 输出平滑与跳变限制
+      enabled: true                 # 是否启用位姿输出滤波
+      alpha: 0.6                    # 滤波融合系数
+      max_xy_m: 0.5                 # 位置修正门限(m)
+      max_yaw_deg: 20.0             # 航向修正门限(deg)
 
-# ############################################################################
-# ⑤ 诊断 (日志 / 飞行记录仪, 2026-10-18 日志重构)
-# ############################################################################
+# ═════════════════════════════════════════════════════════════════
+# 3  建图 · mapping
+# ═════════════════════════════════════════════════════════════════
+mapping:
+
+  # ── 3.1  前端数据处理与平面约束
+  odom_mode: fuse                   # fuse 前端融合，factor 后端约束，none 关闭
+  frontend:
+    gravity_align: true             # 利用重力方向初始化姿态
+    planar:
+      mode: lock_zrp                # 车体平面约束模式
+      z: 0.0                        # 约束目标高度
+      sensor_height: 0.0            # 传感器离地高度
+    scan_voxel: 0.3                 # 建图扫描体素边长
+    self_filter:
+      enabled: true                 # 按下方包围盒去除车身回波
+      x_min: -0.45                  # 车体后缘(m)
+      x_max: 0.75                   # 车体前缘(m)
+      y_min: -0.55                  # 车体 y 下界
+      y_max: 0.55                   # 车体 y 上界
+      z_min: 0.05                   # 车体底部(m)
+      z_max: 1.40                   # 车体顶部(m)
+
+    # IMU 初始化与轮速观测
+    acc_noise: 0.05                 # 加速度计白噪声
+    gyro_noise: 0.05                # 陀螺白噪声
+    acc_bias_random_walk: 0.001     # 加速度计零偏随机游走
+    gyro_bias_random_walk: 0.001    # 陀螺零偏随机游走
+    imu_calib_samples: 100          # 静止初始化样本数
+    wheel_speed_sigma: 0.05         # 轮速观测标准差 (m/s)
+    wheel_zero_sigma: 0.03          # 静止速度观测标准差 (m/s)
+    odom_vel_min_span: 0.10         # 建图轮速差分最短时间窗
+    odom_vel_max_span: 0.20         # 建图轮速差分最长时间窗
+    wheel_stop_span: 0.25           # 静止检测时间窗
+    wheel_min_speed: 0.05           # 轮速有效下限 (m/s)
+
+    # 激光残差与迭代求解
+    lidar_cov_inv: 5000.0           # 激光观测信息矩阵权重
+    robust_kernel: cauchy           # none | huber | cauchy | tukey
+    robust_scale: 0.5               # 鲁棒核尺度
+    robust_floor: 0.1               # 鲁棒权重下限
+    nearest_search_points: 5        # 近邻搜索点数
+    iekf_max_iterations: 5          # IEKF最大迭代次数
+    min_effective_points: 50        # 有效平面点不足时仅预测
+    scale_lidar_noise_by_residuals: true  # 按残差调整激光观测噪声
+    enable_genz_weight: true        # 启用 GenZ 几何加权
+    genz_planarity_threshold: 0.1   # 平面判定阈值
+    genz_kernel: 0.5                # GenZ 加权核尺度
+    genz_near_dist_sq: 1.0          # 近距离阈值的平方 (m²)
+    genz_p2p_cov_scale: 0.05        # 点对点观测协方差比例
+    reuse_correspondences: true     # 迭代间复用对应点
+
+    # 局部地图、动态点过滤与自由空间雕刻
+    local_map_size: 300             # 局部地图立方体边长(m)
+    detection_range: 60             # 雷达有效检测距离(m)
+    map_move_threshold: 1.5         # 局部地图滑动窗口阈值比例
+    dynamic_removal: false          # 建图阶段的动态点过滤
+    persist_thresh: 2               # 动态点持久确认帧数
+    persist_window: 20              # 动态点确认窗口帧数
+    dynamic_residual_thresh: 1.0    # 动态点残差阈值
+    free_space_carving: false       # 是否启用自由空间雕刻
+    carve_free_thresh: 3            # 雕刻空体素命中次数阈值
+    carve_stride: 20                # 建图射线抽样步长
+    trace_frames: false             # 输出建图逐帧诊断日志
+
+  # ── 3.2  在线回环 · 候选检索与匹配范围
+  loop_closure:
+    sc_z_cap: 4.0                   # 描述子高度截断
+    min_keyframe_gap: 30            # 回环最小关键帧间隔
+    max_candidates: 10              # 每轮验证的 RingKey 外观候选上限
+    max_relative_trans_m: 8.0       # 后端允许的回环相对平移上限
+    max_consistency_trans_m: 8.0    # 一致性平移软尺度
+    max_consistency_rot_deg: 30.0   # 一致性旋转软尺度
+    submap_half_window: 3           # 匹配子图中心前后各取的关键帧数
+    odom_gate_m: 10.0               # 两候选位姿的里程计距离上限
+    spatial_loop_radius_m: 3.0      # 空间近邻候选搜索半径
+    max_spatial_candidates: 24      # 空间候选数上限
+    match_range: 8.0                # 近点匹配半径
+    match_zmin: 0.25                # 匹配高度下限
+    match_zmax: 2.0                 # 高度带上限(m)
+    match_t_max: 3.0                # 平移搜索半径
+    match_yaw_max_deg: 8.0          # yaw 全局搜索半径(deg)
+    match_inlier_min: 0.50          # 正向内点率下限
+    match_inlier_rev_min: 0.35      # 反向内点率下限
+
+    # 可观测性与约束噪声
+    match_obs_min_drop: 0.10        # 弱可观测方向的内点率下降门限
+    match_obs_strong_drop: 0.50     # 强可观测方向的内点率下降门限
+    match_sigma_tight_m: 0.06       # 强可观测方向的平移标准差
+    match_sigma_weak_tight_m: 0.15  # 弱方向有至少三个独立候选一致
+    match_sigma_loose_soft_m: 0.5   # 弱可观测方向 + 2 个独立候选一致
+    match_sigma_loose_m: 2.0        # 弱证据或不可观测方向
+    match_loose_far_max: 0.75       # 远离弱轴后的内点率比例上限
+    match_loose_gain_min: 2.0       # 取值大于 1 时禁用实验性增益门
+    match_sigma_yaw_deg: 0.5        # 强可观测航向标准差
+    match_sigma_yaw_weak_tight_deg: 1.0  # 弱可观测 yaw + >=3 个独立候选一致
+    match_sigma_yaw_soft_deg: 2.0   # 弱可观测 yaw + 2 个独立候选一致
+    match_yaw_strong_drop: 0.25     # 航向强可观测性门限
+    match_yaw_free_cap_deg: 5.0     # 航向不可观测时的修正上限
+    match_sigma_yaw_loose_deg: 20.0  # 不可观测方向的航向标准差
+
+    # 多候选一致性与大修正保护
+    match_seq_consist_m: 0.20       # 独立候选允许的平移差
+    match_seq_consist_deg: 1.0      # 独立候选允许的航向差
+    match_min_consist: 2            # 一般修正需要的一致候选数
+    match_large_trans_m: 1.0        # 大修正的平移门限
+    match_large_yaw_deg: 3.0        # 大修正阈值(deg)
+    match_large_min_consist: 3      # 大修正要求的一致候选数
+    max_loops_per_detect: 3         # 单轮检测最多接受的回环数
+    loop_min_index_gap: 3           # 独立回环最小索引间隔
+
+    # 保存地图前的批量回环优化
+    batch:
+      enabled: true                 # 存图前批量精化回环
+      radius: 4.0                   # 候选位姿距离上限
+      gap: 30                       # 候选关键帧间隔下限
+      stride: 2                     # 候选关键帧抽样间隔
+      time_budget_s: 120.0          # 匹配时间预算，0 不限
+      t_max: 4.0                    # 相对里程计先验的平移搜索半径
+      yaw_max_deg: 10.0             # 匹配 yaw 搜索半径(deg)
+      resid_thr: 5.0                # 归一化残差的剔除门限
+      drop_frac: 0.05               # 每轮回环剔除比例
+      odom_sigma: 0.10              # 相邻关键帧的平移噪声
+      odom_yaw_deg: 0.3             # 位姿图里相邻关键帧相对 yaw 噪声(deg)
+      submap_half: 3                # 中心前后各取的关键帧数
+      submap_voxel: 0.10            # 批量回环子图体素边长
+      threads: 0                    # 0 使用 OpenMP 默认值
+      far_radius: 0.0               # 远距回环半径，0 关闭
+      far_half: 6                   # 远距子图中心前后各取的关键帧数
+      far_t_max: 6.0                # 远距匹配平移搜索半径(m, 相对里程计先验)
+
+  # ── 3.3  后端优化与地图管理
+  backend:
+    loop_loss_scale: 5.0            # 回环因子 Cauchy 核尺度
+    rotation_residual_scale: 10.0   # 旋转残差的等效杠杆臂 (m/rad)
+    odom_sigma_m: 0.10              # 相邻关键帧里程计边的平移噪声
+    max_optimization_trans_m: 3.5   # 单次优化平移超限时回滚
+    max_optimization_rot_deg: 8.0   # 单次优化旋转超限时回滚
+  map_manager:
+    directory: "/"                  # 地图目录
+    max_correction_trans_m: 4.0     # 允许应用的最大平移修正
+    max_correction_rot_deg: 9       # 允许应用的最大旋转修正
+
+  # ── 3.4  二维栅格 · 地面分割、射线与后处理
+  grid:
+    generator: ray_casting          # 2D栅格生成策略 (统一射线方案, 0.05m)
+    resolution: 0.05                # 最终地图与实时地图的默认分辨率
+    min_height: 0.15                # 相对地面的障碍物最低高度
+    max_height: 2.0                 # 地面以上障碍最高高度(m)
+    occupied_thresh: 1              # 每格最少点数判占据
+    max_range: 40.0                 # 射线有效距离，0 不限
+    ground_method: ransac           # 地面提取方法 ransac|percentile
+    ransac_dist_thr: 0.10           # RANSAC地面距离阈值(m)
+    min_hits: 1                     # 占用格最少命中帧数
+    occlusion_filter: true          # 按同帧近处命中截断遮挡后的射线
+    dynamic_clear: false            # 用自由空间证据擦除动态障碍
+    min_misses: 2                   # occupancy_logodds自由未命中次数
+    mark_radius: 0                  # 栅格标记半径(格)
+
+    # 最终地图与实时地图共用后处理。现场可用 realtime_ 前缀单独覆盖分辨率、流水线、去噪、闭运算和骨架宽度。
+    post_pipeline: unknown_free,denoise,close  # 按从左到右的顺序执行
+    connectivity: 8                 # 后处理连通性 4|8
+    dilate_radius: 0                # 膨胀半径 (格)，0 关闭
+    close_radius: 1                 # 形态学闭运算半径(格)
+    min_component_cells: 3          # 去噪保留的最小连通域 (格)
+    open_radius: 0                  # 开运算半径(格)
+    fill_max_hole_cells: 0          # 填洞最大格数
+    unknown_free_max_cells: 30      # 清理被自由空间包围的小块未知区域 (格)
+    skeleton_width: 0               # 骨架宽度 (格)，0 关闭
+    line_min_len_m: 0.0             # Hough线段最小长度(m)
+    axis_snap: false                # Hough线段吸附水平/垂直
+    realtime_window_m: 15.0         # 实时地图局部更新半径
+
+# ═════════════════════════════════════════════════════════════════
+# 4  诊断 · diagnostics
+# ═════════════════════════════════════════════════════════════════
 diagnostics:
-  flight_max_frames: 3600         # 环形缓冲帧数 (10Hz 下 6 分钟)
-  flight_auto_dump_dir: /tmp/slam_flight   # LOST 翻转自动落盘目录; 手动: /slam/dump_recorder 服务
 
-# 在线标定闭环不走本文件: ROS1 层只读 ROS 参数 online_calibration / online_calibration_apply /
-# calib_min_confidence / calib_stable_windows / calib_rollback_windows / calib_max_time_offset /
-# calib_max_yaw_offset / calib_max_step (launch 里配置, 默认只估计不应用)。
+  # ── 飞行记录仪
+  flight_max_frames: 3600           # 环形缓冲容量 (帧)
+  flight_auto_dump_dir: /tmp/slam_flight  # 丢失时自动保存目录，手动导出用 /slam/dump_recorder

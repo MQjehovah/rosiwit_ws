@@ -165,16 +165,18 @@ bool LocalizationPipeline::init(const std::string& config_path) {
     m_matcher_name     = getv<std::string>(pipe, "matcher", m_matcher_name);
     m_monitor_name     = getv<std::string>(pipe, "monitor", m_monitor_name);
     m_maintainer_name  = getv<std::string>(pipe, "map_maintainer", m_maintainer_name);
-    // 工作图落盘周期 (分钟, <=0 = 关闭周期落盘); 现场临时 10 分钟验证
-    m_working_map_save_min = getv<double>(pipe, "working_map_save_min", m_working_map_save_min);
+    // Read the old pipeline keys first, then the dedicated maintainer settings.
+    for (const char* section : {"pipeline", "maintainer"}) {
+        const auto save = loc[section];
+        m_working_map_save_min = getv<double>(save, "working_map_save_min", m_working_map_save_min);
+        m_working_grid = getv<bool>(save, "working_grid", m_working_grid);
+        m_working_grid_gen = getv<std::string>(save, "working_grid_generator", m_working_grid_gen);
+        m_working_grid_res = getv<double>(save, "working_grid_resolution", m_working_grid_res);
+        m_working_grid_min_h = getv<double>(save, "working_grid_min_height", m_working_grid_min_h);
+        m_working_grid_max_h = getv<double>(save, "working_grid_max_height", m_working_grid_max_h);
+    }
     // 子图 → 底图 周期结算: 锚定持续 N 秒就把剩余关键帧并进账本 (0=关闭)
     m_session_flush_anchor_s = getv<double>(pipe, "session_flush_anchor_s", m_session_flush_anchor_s);
-    // 工作图栅格: 同一张地图的 2D 格式, 走同一次落盘
-    m_working_grid = getv<bool>(pipe, "working_grid", m_working_grid);
-    m_working_grid_gen = getv<std::string>(pipe, "working_grid_generator", m_working_grid_gen);
-    m_working_grid_res = getv<double>(pipe, "working_grid_resolution", m_working_grid_res);
-    m_working_grid_min_h = getv<double>(pipe, "working_grid_min_height", m_working_grid_min_h);
-    m_working_grid_max_h = getv<double>(pipe, "working_grid_max_height", m_working_grid_max_h);
     // 输出位姿限速 (安全防护): 超物理上限的位姿跳变按上限滑移, 不直通导航
     m_out_v_max  = getv<double>(pipe, "output_v_max", m_out_v_max);
     m_out_wz_max = getv<double>(pipe, "output_wz_max", m_out_wz_max);
@@ -186,6 +188,16 @@ bool LocalizationPipeline::init(const std::string& config_path) {
     std::cout << "[LocPipeline] pose_fusion=" << m_fusion_name
               << (m_fusion_name == "direct" ? " (LIO relative observations ignored)" : "")
               << std::endl;
+    // Shared defaults. Old stage-specific settings below override only that stage.
+    if (auto motion = loc["motion"]) {
+        const auto apply = [&](auto& cfg) {
+            cfg.gravity = getv<double>(motion, "gravity", cfg.gravity);
+            cfg.odom_vel_min_span = getv<double>(motion, "odom_vel_min_span", cfg.odom_vel_min_span);
+            cfg.odom_vel_max_span = getv<double>(motion, "odom_vel_max_span", cfg.odom_vel_max_span);
+        };
+        apply(m_motion_cfg);
+        apply(m_fusion_cfg);
+    }
     {
         // 融合层参数 (localization.fusion.*), 只在 pose_fusion=eskf 时生效
         auto fc = loc["fusion"];
@@ -713,11 +725,9 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         m_maintainer_cfg.persist_hits     = getv<int>(mtc, "persist_hits", m_maintainer_cfg.persist_hits);
         m_maintainer_cfg.refresh_frames   = getv<int>(mtc, "refresh_frames", m_maintainer_cfg.refresh_frames);
         m_maintainer_cfg.decay_frames     = getv<int>(mtc, "decay_frames", m_maintainer_cfg.decay_frames);
-        m_maintainer_cfg.override_base    = getv<bool>(mtc, "override_base", m_maintainer_cfg.override_base);
         m_maintainer_cfg.delta_min        = getv<double>(mtc, "delta_min", m_maintainer_cfg.delta_min);
         m_maintainer_cfg.novel_min_cluster = getv<int>(mtc, "novel_min_cluster", m_maintainer_cfg.novel_min_cluster);
         m_maintainer_cfg.carve_stride     = getv<int>(mtc, "carve_stride", m_maintainer_cfg.carve_stride);
-        m_maintainer_cfg.target_w_min     = getv<double>(mtc, "target_w_min", m_maintainer_cfg.target_w_min);
         m_maintainer_cfg.base_voxel_w     = getv<double>(mtc, "base_voxel_w", m_maintainer_cfg.base_voxel_w);
         m_maintainer_cfg.pose_graph       = getv<bool>(mtc, "pose_graph", m_maintainer_cfg.pose_graph);
         m_maintainer_cfg.pg_min_keyframes = getv<int>(mtc, "pg_min_keyframes", m_maintainer_cfg.pg_min_keyframes);
@@ -759,8 +769,6 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         m_maintainer_cfg.persistency_hit_gain      = getv<double>(mtc, "persistency_hit_gain", m_maintainer_cfg.persistency_hit_gain);
         m_maintainer_cfg.persistency_sigma_hit  = getv<double>(mtc, "persistency_sigma_hit", m_maintainer_cfg.persistency_sigma_hit);
         m_maintainer_cfg.persistency_sigma_free = getv<double>(mtc, "persistency_sigma_free", m_maintainer_cfg.persistency_sigma_free);
-        m_maintainer_cfg.persistency_miss_confirm  = getv<int>(mtc, "persistency_miss_confirm", m_maintainer_cfg.persistency_miss_confirm);
-        m_maintainer_cfg.persistency_miss_action   = getv<int>(mtc, "persistency_miss_action", m_maintainer_cfg.persistency_miss_action);
         m_maintainer_cfg.persistency_session_hours = getv<int>(mtc, "persistency_session_hours", m_maintainer_cfg.persistency_session_hours);
         m_maintainer_cfg.dynamic_ttl_frames = getv<int>(mtc, "dynamic_ttl_frames", m_maintainer_cfg.dynamic_ttl_frames);
         m_maintainer_cfg.dynamic_max_keys   = getv<int>(mtc, "dynamic_max_keys", m_maintainer_cfg.dynamic_max_keys);
@@ -941,7 +949,6 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
             m_dynamic_removal_cfg.enabled          = getv<bool>(dr, "enabled", m_dynamic_removal_cfg.enabled);
             m_dynamic_removal_cfg.shadow           = getv<bool>(dr, "shadow", m_dynamic_removal_cfg.shadow);
             m_dynamic_removal_cfg.apply_to_scan    = getv<bool>(dr, "apply_to_scan", m_dynamic_removal_cfg.apply_to_scan);
-            m_dynamic_removal_cfg.apply_to_target  = getv<bool>(dr, "apply_to_target", m_dynamic_removal_cfg.apply_to_target);
             m_dynamic_removal_cfg.voxel            = getv<double>(dr, "voxel", m_dynamic_removal_cfg.voxel);
             m_dynamic_removal_cfg.max_removed_ratio = getv<double>(dr, "max_removed_ratio", m_dynamic_removal_cfg.max_removed_ratio);
             m_dynamic_removal_cfg.log_interval_s   = getv<double>(dr, "log_interval_s", m_dynamic_removal_cfg.log_interval_s);
@@ -1012,9 +1019,10 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
     }
     // 快照只在 enabled 时构建 (shadow 也需要快照才能统计)。
     m_maintainer_cfg.dynamic_enabled = m_dynamic_removal_cfg.enabled;
-    // ---- B 阶段: 突变场景滚动子图 (shadow) ----
-    auto subc = loc["submap"];
-    if (subc) {
+    // Read legacy keys first. Only session_map is needed in new files.
+    for (const char* section : {"submap", "session_map"}) {
+        const auto subc = loc[section];
+        if (!subc) continue;
         m_session_map_enabled = getv<bool>(subc, "enabled", m_session_map_enabled);
         m_anchor_min_inliers = getv<int>(subc, "anchor_min_inliers", m_anchor_min_inliers);
         m_anchor_min_eig_ratio = getv<double>(subc, "anchor_min_eig_ratio", m_anchor_min_eig_ratio);
@@ -1027,15 +1035,8 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
             getv<double>(subc, "match_radius_m", m_session_map_match_radius);
         m_session_map_voxel = getv<double>(subc, "voxel", m_session_map_voxel);
     }
-    // ★2026-11-24 修正: radius_m / voxel / match_radius_m 在
-    // yaml 里写在 `localization.session_map`, 但这里原来只读 `submap` 段 ->
-    // 一直是代码默认值 (radius 25 / voxel 0.15), 改 yaml 根本不生效.
     if (auto smc = loc["session_map"]) {
-        m_session_map_enabled = getv<bool>(smc, "enabled", m_session_map_enabled);
-        m_session_map_radius = getv<double>(smc, "radius_m", m_session_map_radius);
-        m_session_map_voxel = getv<double>(smc, "voxel", m_session_map_voxel);
-        m_session_map_match_radius =
-            getv<double>(smc, "match_radius_m", m_session_map_match_radius);
+        m_session_flush_anchor_s = getv<double>(smc, "session_flush_anchor_s", m_session_flush_anchor_s);
         m_session_map_max_kfs =
             getv<int>(smc, "max_keyframes", static_cast<int>(m_session_map_max_kfs));
         m_sm_write_fitness = getv<double>(smc, "write_fitness_bridging", m_sm_write_fitness);
@@ -1175,8 +1176,6 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
             getv<double>(abc, "corridor_weak_timeout_s", m_abs_cfg.corridor_weak_timeout_s);
         m_abs_cfg.corridor_weak_consistency_m =
             getv<double>(abc, "corridor_weak_consistency_m", m_abs_cfg.corridor_weak_consistency_m);
-        m_abs_cfg.corridor_weak_robust_scale =
-            getv<double>(abc, "corridor_weak_robust_scale", m_abs_cfg.corridor_weak_robust_scale);
         m_abs_cfg.corridor_weak_gain_max =
             getv<double>(abc, "corridor_weak_gain_max", m_abs_cfg.corridor_weak_gain_max);
         m_abs_cfg.corridor_weak_max_offset_m =
@@ -1298,7 +1297,6 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         std::cout << "[maintainer] w unit=1 (0~1): base_voxel_w=" << m_maintainer_cfg.base_voxel_w
                   << " persistency_anchor=" << m_maintainer_cfg.persistency_anchor
                   << " match_w_min=" << m_maintainer_cfg.match_w_min
-                  << " target_w_min=" << m_maintainer_cfg.target_w_min
                   << " persistency_hit_gain=" << m_maintainer_cfg.persistency_hit_gain
                   << " (" << map_evidence::gainTicks(m_maintainer_cfg.persistency_hit_gain)
                   << "/255 格)" << std::endl;

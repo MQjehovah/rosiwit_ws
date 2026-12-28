@@ -577,12 +577,12 @@ bool SlamPipeline::init(const std::string& config_path) {
         if (m_mode == PipelineMode::LOCALIZATION) createLioFrontend();
     }
 
-    // 视觉松耦合: 读 vision 节点, 启用时创建 VO 因子源
-    if (cfg["vision"] && cfg["vision"]["enabled"].as<bool>(false)) {
+    // Older standalone and ROS2 files still put vision at the root.
+    const YAML::Node vision = glob && glob["vision"] ? glob["vision"] : cfg["vision"];
+    if (vision && vision["enabled"].as<bool>(false)) {
         m_visual_cfg.enabled       = true;
-        m_visual_cfg.assoc_dt      = cfg["vision"]["assoc_dt"].as<double>(m_visual_cfg.assoc_dt);
-        m_visual_cfg.vo_trans_noise = cfg["vision"]["vo_trans_noise"].as<double>(m_visual_cfg.vo_trans_noise);
-        m_visual_cfg.vo_rot_noise  = cfg["vision"]["vo_rot_noise"].as<double>(m_visual_cfg.vo_rot_noise);
+        m_visual_cfg.assoc_dt = vision["assoc_dt"].as<double>(m_visual_cfg.assoc_dt);
+        m_visual_cfg.vo_trans_noise = vision["vo_trans_noise"].as<double>(m_visual_cfg.vo_trans_noise);
         m_visual = std::make_unique<VisualConstraintSource>();
         m_visual->configure(m_visual_cfg);
         std::cout << "[SlamPipeline] vision loose-coupling enabled" << std::endl;

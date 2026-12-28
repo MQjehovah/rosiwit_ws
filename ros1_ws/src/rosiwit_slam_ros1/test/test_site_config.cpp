@@ -550,7 +550,8 @@ TEST(SiteConfig, RealFactoryAndRealSiteConfigApplyCleanly) {
     const std::string factory = std::string(ROSIWIT_ROS1_CONFIG_DIR) + "/default.yaml";
     ASSERT_TRUE(loadEffectiveConfig(factory, site, merged, report));
     EXPECT_EQ(report.state, SiteConfigReport::State::Applied);
-    EXPECT_EQ(report.applied, 15) << "现场配置的 15 项都应生效";
+    // submap.enabled and session_map.enabled address the same switch.
+    EXPECT_EQ(report.applied, 14);
     EXPECT_TRUE(report.unknownKeys.empty())
         << (report.unknownKeys.empty() ? std::string() : report.unknownKeys[0]);
     EXPECT_TRUE(report.rejected.empty())
@@ -559,7 +560,7 @@ TEST(SiteConfig, RealFactoryAndRealSiteConfigApplyCleanly) {
     EXPECT_DOUBLE_EQ(merged["localization"]["matcher"]["inlier_dist"].as<double>(), 0.4);
     EXPECT_EQ(merged["localization"]["matcher"]["match_z_min"].as<double>(), -10.0);
     EXPECT_FALSE(merged["localization"]["session_map"]["enabled"].as<bool>());
-    EXPECT_FALSE(merged["localization"]["submap"]["enabled"].as<bool>());
+    EXPECT_FALSE(merged["localization"]["submap"]);
     EXPECT_EQ(merged["localization"]["accept"]["mode"].as<int>(), 1);
     EXPECT_TRUE(merged["localization"]["experimental"]["corridor_landmark"]["enabled"].as<bool>());
     // 写成 YAML (核心读的那份) 再读回来, 覆盖值不变、没提到的键仍是出厂值
@@ -601,6 +602,62 @@ TEST(SiteConfig, FactoryDefaultUsesNdtForElevatorWithAmclOff) {
     EXPECT_EQ(loc["ndt"]["source"].as<std::string>(), "3d_projection");
     EXPECT_EQ(loc["elevator"]["provider"].as<std::string>(), "ndt");
     EXPECT_FALSE(loc["corridor"]["use_2d_assist"].as<bool>());
+}
+
+TEST(SiteConfig, FactoryGroupsAndLegacySiteOverrides) {
+    const std::string factory = std::string(ROSIWIT_ROS1_CONFIG_DIR) + "/default.yaml";
+    const auto f = YAML::LoadFile(factory);
+    ASSERT_EQ(f.size(), 4u);
+    for (const char* section : {"global", "localization", "mapping", "diagnostics"})
+        ASSERT_TRUE(f[section].IsMap());
+    EXPECT_FALSE(f["global"]["vision"]["enabled"].as<bool>());
+    const auto loc = f["localization"];
+    EXPECT_FALSE(loc["submap"]);
+    EXPECT_FALSE(loc["motion_prior"]["use_odom"]);
+    EXPECT_FALSE(loc["matcher"]["use_huber"]);
+    EXPECT_EQ(loc["session_map"]["anchor_patience"].as<int>(), 5);
+    EXPECT_EQ(loc["maintainer"]["working_map_save_min"].as<int>(), 60);
+    EXPECT_DOUBLE_EQ(loc["motion"]["odom_vel_min_span"].as<double>(), 0.08);
+    Fixture fx;
+    const auto site = fx.dir + "/config.yaml";
+    writeFile(site, R"(
+vision: {enabled: true, vo_topic: /old}
+global:
+  vision: {vo_topic: /new}
+localization:
+  submap: {enabled: false, anchor_patience: 7}
+  maintainer: {override_base: true, persistency_miss_confirm: 4}
+  session_map: {enabled: true}
+  pipeline: {working_map_save_min: 12, session_flush_anchor_s: 45, working_grid: true}
+  motion_prior: {odom_vel_min_span: 0.12}
+  fusion: {gravity: bad}
+  matcher: {target_voxel: 0.45}
+mapping:
+  grid: {realtime_resolution: 0.08, realtime_close_radius: bad}
+)");
+    SiteConfigReport report;
+    YAML::Node merged;
+    ASSERT_TRUE(loadEffectiveConfig(factory, site, merged, report));
+    ASSERT_EQ(report.state, SiteConfigReport::State::Applied) << report.error;
+    EXPECT_TRUE(report.unknownKeys.empty());
+    EXPECT_EQ(report.rejected.size(), 2u);
+    const auto m = merged["localization"];
+    EXPECT_TRUE(merged["global"]["vision"]["enabled"].as<bool>());
+    EXPECT_EQ(merged["global"]["vision"]["vo_topic"].as<std::string>(), "/new");
+    EXPECT_TRUE(m["session_map"]["enabled"].as<bool>());
+    EXPECT_EQ(m["session_map"]["anchor_patience"].as<int>(), 7);
+    EXPECT_EQ(m["session_map"]["session_flush_anchor_s"].as<int>(), 45);
+    EXPECT_EQ(m["maintainer"]["working_map_save_min"].as<int>(), 12);
+    EXPECT_TRUE(m["maintainer"]["working_grid"].as<bool>());
+    EXPECT_FALSE(m["maintainer"]["override_base"]);
+    EXPECT_FALSE(m["maintainer"]["persistency_miss_confirm"]);
+    EXPECT_DOUBLE_EQ(m["motion_prior"]["odom_vel_min_span"].as<double>(), 0.12);
+    EXPECT_FALSE(m["fusion"]["gravity"]);
+    EXPECT_DOUBLE_EQ(m["motion"]["gravity"].as<double>(), 9.81);
+    EXPECT_DOUBLE_EQ(m["matcher"]["target_voxel"].as<double>(), 0.45);
+    EXPECT_DOUBLE_EQ(merged["mapping"]["grid"]["realtime_resolution"].as<double>(), 0.08);
+    EXPECT_FALSE(merged["mapping"]["grid"]["realtime_close_radius"]);
+    std::remove(site.c_str());
 }
 
 // ---------------- 落盘: 决定核心/接口层读哪个文件 ----------------
@@ -1081,7 +1138,7 @@ TEST(SiteConfigWeightUnits, SimulationKeepsExplicitOneMeaning) {
     const YAML::Node dm = d["localization"]["maintainer"];
     ASSERT_TRUE(dm["weight_scale"]) << "default.yaml 必须标明单位";
     EXPECT_EQ(dm["weight_scale"].as<std::string>(), "unit");
-    for (const char* key : {"base_voxel_w", "persistency_anchor", "match_w_min", "persistency_hit_gain", "target_w_min"}) {
+    for (const char* key : {"base_voxel_w", "persistency_anchor", "match_w_min", "persistency_hit_gain"}) {
         ASSERT_TRUE(dm[key]) << key;
         const double v = dm[key].as<double>();
         EXPECT_GE(v, 0.0) << key;
@@ -1091,7 +1148,7 @@ TEST(SiteConfigWeightUnits, SimulationKeepsExplicitOneMeaning) {
     EXPECT_NEAR(dm["match_w_min"].as<double>(), 128.0 / 255.0, 1e-12);
     EXPECT_NEAR(dm["base_voxel_w"].as<double>(), 128.0 / 255.0, 1e-12);
     EXPECT_NEAR(dm["persistency_anchor"].as<double>(), 128.0 / 255.0, 1e-12);
-    EXPECT_NEAR(dm["target_w_min"].as<double>(), 16.0 / 255.0, 1e-12);
+    EXPECT_FALSE(dm["target_w_min"]);
 }
 
 // 出厂层也可能是旧刻度 (现场手改过 default.yaml、或用 simulation.yaml 当出厂配置):

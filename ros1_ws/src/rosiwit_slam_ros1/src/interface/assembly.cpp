@@ -86,6 +86,7 @@ Ros1SlamInterface::Ros1SlamInterface(ros::NodeHandle& nh, ros::NodeHandle& pnh,
                                     ? yc["mapping"]["grid"] : YAML::Node();
         if (grid && grid["resolution"]) {
             grid_resolution_ = grid["resolution"].as<double>();   // 存 pgm/yaml 用
+            realtime_grid_resolution_ = grid_resolution_;
         }
         if (grid && grid["realtime_resolution"]) {
             realtime_grid_resolution_ = grid["realtime_resolution"].as<double>();

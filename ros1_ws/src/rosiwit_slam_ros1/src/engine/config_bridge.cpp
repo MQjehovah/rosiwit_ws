@@ -341,9 +341,10 @@ void SlamAlgorithm::loadInputConfig(bool& vo_enabled, bool& odom_enabled,
                     cfg_.absolute_topic = a["topic"].as<std::string>(cfg_.absolute_topic);
                     absolute_enabled = a["enabled"].as<bool>(false);
                 }
-                if (c["vision"]) {
-                    vo_enabled = c["vision"]["enabled"].as<bool>(false);
-                    cfg_.vo_topic = c["vision"]["vo_topic"].as<std::string>(cfg_.vo_topic);
+                const YAML::Node vision = glob && glob["vision"] ? glob["vision"] : c["vision"];
+                if (vision) {
+                    vo_enabled = vision["enabled"].as<bool>(false);
+                    cfg_.vo_topic = vision["vo_topic"].as<std::string>(cfg_.vo_topic);
                 }
                 odom_enabled = (inp && inp["use_odom"])
                                    ? inp["use_odom"].as<bool>(false)

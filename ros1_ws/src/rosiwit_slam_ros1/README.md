@@ -26,6 +26,27 @@ ros2_ws/src/rosiwit_slam_ros2   (ROS2/ament 薄接口)
 避免与底盘驱动/launch 配置脱节。`/odom` 由 `Ros1SlamInterface` 统一订阅并喂给核心，定位模式下的
 `imu_ekf` 直接使用。
 
+## 实机配置与旧键迁移
+
+实机的 [default.yaml](config/default.yaml) 按 `global`、`localization`、`mapping` 和 `diagnostics` 分组。
+现场只在 `global.external_config` 指定的文件里写差异项。升级前若直接修改过安装目录的文件，请先提取差异。
+
+| 用途 | 统一入口 | 兼容规则 |
+| --- | --- | --- |
+| 视觉松耦合 | `global.vision` | 兼容旧顶层 `vision`，地面相对里程计仍由 `global.input.use_vo_odom` 控制 |
+| 定位轮速与鲁棒核 | `localization.odom_mode`、`localization.matcher.robust_kernel` | 出厂已指定这两项，调整 `motion_prior.use_odom` 或 `matcher.use_huber` 不会覆盖它们 |
+| 先验与融合 | `localization.motion` | 共用 `gravity`、`odom_vel_min_span`、`odom_vel_max_span`。原 `motion_prior` 和 `fusion` 下的同名值仍可分开设置 |
+| 配准体素 | `localization.matcher.voxel_resolution` | 仍可用 `scan_voxel` 和 `target_voxel` 单独覆盖 |
+| 子图与结算 | `localization.session_map` | 合并旧 `localization.submap` 的开关与锚定参数，以及 `localization.pipeline.session_flush_anchor_s` |
+| 工作图落盘 | `localization.maintainer` | 接收旧 `localization.pipeline` 下的 `working_map_save_min` 和 `working_grid*` |
+| 二维地图 | `mapping.grid` | 实时图继承 `resolution`、`post_pipeline`、`min_component_cells`、`close_radius` 和 `skeleton_width`。给相应键加 `realtime_` 前缀可单独覆盖实时图 |
+
+同一现场文件中，迁移到新位置的键优先于旧位置。旧文件如果只设置了 `submap.enabled`，现在会控制会话子图。
+若现场只改过最终栅格参数，实时图也会继承这些修改。需要保持两套取值时，请显式写出实时图的差异项。
+
+工作图的命中与穿透由独立观测计票。旧的 `persistency_miss_confirm`、`persistency_miss_action`、`override_base` 和 `target_w_min` 不参与决策。
+新结构的匹配准入看 `match_w_min`。使用归一化 W 的现场文件须在同一层写 `weight_scale: unit`。
+
 ## 构建本包（ROS1）
 
 本工作区含 `COLCON_IGNORE`，不被 colcon(ROS2) 处理。放进 **ROS1 工作区**：
@@ -108,7 +129,7 @@ vir_obs: ''"
 ## 接口速览
 
 **新接口**（`RosiwitInterface`）
-- 订阅：`imu`/`lidar`（由 `config_file` 指定）、`/initialpose`、可选 `odom_topic`/`vision.vo_topic`/`localization.absolute.topic`
+- 输入话题包括 `global.input.imu_topic`、`global.input.lidar_topic`、`/initialpose`，以及可选的 `global.input.odom_topic`、`global.vision.vo_topic` 和 `localization.absolute.topic`
 - 发布：`lio_odom`/`odom`、`lio_path`、`body_cloud`/`world_cloud`/`cloud_map`、`grid_map`/`map`
 - TF：`world_frame->body_frame`（动态）、`map->odom`（静态）
 - 服务：`save_map`/`load_map`/`save_grid_map`/`set_slam_mode`
@@ -124,4 +145,4 @@ vir_obs: ''"
 - `origin_point` / `or_curr_scan_point` 以 `frame_id="map"` 发布（照抄旧实现）；点其实是**未配准**的
   输入点，frame_id 仅作兼容标记。
 - 点云不做逐点去畸变（curvature 置 0）；如需 deskew，请在驱动层/前端处理。
-- 配置为 YAML，键名与 ROS2 `config/default.yaml` 同一核心解析。
+- ROS1 与 ROS2 共用核心 YAML 解析器，各自维护出厂配置。

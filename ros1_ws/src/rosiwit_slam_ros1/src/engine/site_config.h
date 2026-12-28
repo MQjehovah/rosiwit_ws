@@ -145,6 +145,64 @@ inline std::string describe(const YAML::Node& n) {
     return "scalar '" + n.Scalar() + "'";
 }
 
+// Convert old site files before overlay so the destination's type check still
+// applies. Leave old factory layouts (e.g. simulation) alone.
+inline void migrateSitePaths(const YAML::Node& factory, YAML::Node& site, SiteConfigReport& report) {
+    const YAML::Node& view = site;
+    if (factory["global"] && factory["global"].IsMap() && factory["global"]["vision"] && view["vision"] &&
+        (!view["global"] || view["global"].IsMap())) {
+        const auto legacy = view["vision"];
+        if (!view["global"] || !view["global"]["vision"]) {
+            site["global"]["vision"] = legacy;
+        } else if (legacy.IsMap() && view["global"]["vision"].IsMap()) {
+            for (const auto& kv : legacy) {
+                const auto k = kv.first.as<std::string>();
+                if (!view["global"]["vision"][k]) site["global"]["vision"][k] = kv.second;
+            }
+        }
+        site.remove("vision");
+        report.notes.push_back("vision -> global.vision");
+    }
+    const auto defaults = factory["localization"];
+    if (!defaults || !defaults.IsMap() || !view["localization"] || !view["localization"].IsMap()) return;
+    auto loc = site["localization"];
+    const YAML::Node& current = loc;
+    const auto move = [&](const char* from, const char* to, const char* key) {
+        if (!defaults[to] || !defaults[to].IsMap() || !defaults[to][key] || !current[from] ||
+            !current[from].IsMap() || !current[from][key]) return;
+        if (current[to] && !current[to].IsMap()) return;
+        const bool duplicate = current[to] && current[to][key];
+        if (!duplicate) loc[to][key] = current[from][key];
+        loc[from].remove(key);
+        if (!loc[from].size()) loc.remove(from);
+        report.notes.push_back(std::string("localization.") + from + "." + key + " -> " +
+                               to + "." + key + (duplicate ? " (new key wins)" : ""));
+    };
+    for (const char* key : {"enabled", "radius_m", "voxel", "match_radius_m", "anchor_min_inliers",
+                            "anchor_min_eig_ratio", "anchor_patience", "target_refresh_s"})
+        move("submap", "session_map", key);
+    move("pipeline", "session_map", "session_flush_anchor_s");
+    for (const char* key : {"working_map_save_min", "working_grid", "working_grid_generator",
+                            "working_grid_resolution", "working_grid_min_height", "working_grid_max_height"})
+        move("pipeline", "maintainer", key);
+}
+
+// A stage may still supply its own value instead of inheriting the shared one.
+inline Kind optionalOverrideKind(const std::string& path, const std::string& key) {
+    if ((path == "localization.motion_prior" || path == "localization.fusion") &&
+        (key == "gravity" || key == "odom_vel_min_span" || key == "odom_vel_max_span"))
+        return Kind::Double;
+    if (path == "localization.matcher" && (key == "scan_voxel" || key == "target_voxel"))
+        return Kind::Double;
+    if (path == "mapping.grid") {
+        if (key == "realtime_resolution") return Kind::Double;
+        if (key == "realtime_post_pipeline") return Kind::String;
+        if (key == "realtime_min_component_cells" || key == "realtime_close_radius" ||
+            key == "realtime_skeleton_width") return Kind::Int;
+    }
+    return Kind::Null;
+}
+
 /// 把 ov 叠到 def 上 (def 被原地修改)
 inline void overlay(YAML::Node& def, const YAML::Node& ov, const std::string& path,
                     SiteConfigReport& r) {
@@ -159,9 +217,24 @@ inline void overlay(YAML::Node& def, const YAML::Node& ov, const std::string& pa
             const std::string key = it.first.as<std::string>();
             const std::string child = path.empty() ? key : path + "." + key;
             const YAML::Node constView = def;          // const 访问: 查缺失键不会顺手创建
+            const auto optional = optionalOverrideKind(path, key);
             if (constView[key]) {
                 YAML::Node childNode = def[key];
                 overlay(childNode, it.second, child, r);
+            } else if (optional != Kind::Null) {
+                if (readableAs(it.second, optional)) {
+                    def[key] = it.second;
+                    ++r.applied;
+                } else {
+                    r.rejected.push_back(child + ": expected " + kindName(optional) + " (shared value kept)");
+                }
+            } else if (child == "localization.absolute.corridor_weak_robust_scale" ||
+                       child == "localization.experimental.dynamic_removal.apply_to_target" ||
+                       child == "global.vision.vo_rot_noise" ||
+                       (path == "localization.maintainer" &&
+                        (key == "override_base" || key == "target_w_min" ||
+                         key == "persistency_miss_action" || key == "persistency_miss_confirm"))) {
+                r.notes.push_back(child + " is obsolete and was ignored");
             } else {
                 def[key] = it.second;
                 r.applied += countLeaves(it.second);
@@ -251,6 +324,7 @@ inline bool loadEffectiveConfig(const std::string& factoryPath, const std::strin
             site_config_detail::normalizeMaintainerLayer(merged, report, "出厂配置", "使用代码默认值");
             return true;
         }
+        site_config_detail::migrateSitePaths(merged, ov, report);
         // 现场层同样按它自己的单位换算, 再叠加。现场没有声明单位时不替它声明 (不计入"已应用");
         // 出厂层没有 maintainer 段时合并结果的单位标识来自现场层, 所以叠加之后再保证它是 unit。
         namespace mwc = rosiwit_slam::map_weight_config;
