@@ -496,10 +496,10 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     voxel_layer_.setConfig(voxel_cfg);
 
     // ---- RGB-D 点云辅助障碍源 (导航自己订阅 /camera_0X/depth/points) ----
-    // 出厂关闭; 只进局部代价地图, 不进全局/安全停车/fail-safe.
-    pnh_.param<bool>("rgbd_obstacle_enabled", rgbd_obstacle_enabled_, false);
+    // 默认打开 (前下 02 + 左 04 + 右 05); 只进局部代价地图, 不进全局/安全停车/fail-safe.
+    pnh_.param<bool>("rgbd_obstacle_enabled", rgbd_obstacle_enabled_, true);
     pnh_.param<std::vector<std::string>>("rgbd_obstacle_cameras", rgbd_camera_ids_,
-                                         std::vector<std::string>());
+                                         std::vector<std::string>{"02", "04", "05"});
     pnh_.param<std::string>("rgbd_obstacle_topic_prefix", rgbd_obstacle_topic_prefix_,
                             "/camera_");
     pnh_.param<double>("rgbd_obstacle_rate", rgbd_obstacle_rate_, 5.0);
@@ -8729,7 +8729,7 @@ private:
   double voxel_decay_ = 2.0;
   double voxel_inflation_ = 0.15;
 
-  // ---- RGB-D 点云辅助障碍源 (只进局部代价地图) ----
+  // ---- RGB-D 点云辅助障碍源 (默认打开, 只进局部代价地图) ----
   struct RgbdCameraState
   {
     std::string id;
@@ -8739,8 +8739,8 @@ private:
     ros::Time last_stamp;
     int64_t last_process_ms = 0;
   };
-  bool rgbd_obstacle_enabled_ = false;
-  std::vector<std::string> rgbd_camera_ids_;
+  bool rgbd_obstacle_enabled_ = true;
+  std::vector<std::string> rgbd_camera_ids_ = {"02", "04", "05"};
   std::string rgbd_obstacle_topic_prefix_ = "/camera_";
   double rgbd_obstacle_rate_ = 5.0;
   double rgbd_obstacle_min_range_ = 0.3;

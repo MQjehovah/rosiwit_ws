@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 导航进程自己订阅 5 路 `/camera_0X/depth/points`，过滤并时间确认后投影进局部代价地图的体素层，出厂关闭。
+**Goal:** 导航进程自己订阅 5 路 `/camera_0X/depth/points`，过滤并时间确认后投影进局部代价地图的体素层，默认打开。
 
 **Architecture:** ROS 无关的 `core::RgbdObstacleFilter` 做三维过滤/车体排除/体素格时间确认；ROS1 节点每路相机一个 filter，解析点云、查 TF 转 map、限频处理后写入独立的 `core::VoxelLayer`，在 `publishLocalCostmap` 里与激光体素点合并。以后迁移感知节点时整体搬走 filter 和回调逻辑，导航改为订阅稀疏云。
 
@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- 参数前缀 `rgbd_*`，出厂 `rgbd_obstacle_enabled: false`。
+- 参数前缀 `rgbd_*`，默认 `rgbd_obstacle_enabled: true`、`rgbd_obstacle_cameras: ["02", "04", "05"]`。
 - 只进局部代价地图，不进全局、不接安全停车/减速、不影响 `require_cloud`。
 - 不动其他会话在 `rosiwit_navigation_ros1_node.cpp` / `default.yaml` 的既有改动；
   提交时只提交本功能相关文件和 hunk。
