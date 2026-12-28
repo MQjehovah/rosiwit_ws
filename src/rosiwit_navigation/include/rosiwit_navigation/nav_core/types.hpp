@@ -257,6 +257,8 @@ struct ControllerConfig
   /// 控制器内部周期性调试输出 ([RPPProbe]/[RPPClr] 等). 默认关:
   /// 以前这两处 std::cout 常驻, 每 ~5s 往控制线程的 stdout 写一次, 仿真日志上百 MB.
   bool debug_probe = false;
+  bool straight_tracking = false;  // MPPI / RPP 前进直线小偏差反馈
+  bool resume_replan_speed = false;  // RPP 重规划首拍衔接非零起速
 };
 
 struct CostmapGridInfo

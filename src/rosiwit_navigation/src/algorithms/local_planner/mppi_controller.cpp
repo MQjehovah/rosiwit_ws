@@ -8,6 +8,7 @@
 #include <string>
 
 #include "rosiwit_navigation/nav_core/distance_field.hpp"
+#include "rosiwit_navigation/nav_core/straight_tracking.hpp"
 
 namespace rosiwit_navigation {
 namespace controllers {
@@ -981,6 +982,14 @@ core::VelocityCommand MppiController::computeVelocityCommand(
     } else {
       nominal_[ti] = Control{ref_v_[0], ref_w_[0]};
     }
+  }
+  // 无障碍直线上的样本左右不完全对称。只修正首拍转向，保留采样速度、
+  // 后续规划及下方整条序列的加速度、制动和碰撞验证。
+  if (cfg_.straight_tracking && !reverse_mode_ && !ref_blocked_ && !currently_colliding &&
+      commit_side_ == 0 && current_clearance >= clearance_ref_ &&
+      *std::min_element(ref_clear_.begin(), ref_clear_.end()) >= clearance_ref_) {
+    const auto line = core::straightTrack(path_, idx_, pose, base_v);
+    nominal_[0].w = line.steer(nominal_[0].w, base_w, dt);
   }
   for (int t = 0; t < H; ++t) {
     const size_t ti = static_cast<size_t>(t);

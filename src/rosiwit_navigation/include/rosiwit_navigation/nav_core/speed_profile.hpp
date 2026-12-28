@@ -32,6 +32,7 @@ struct SpeedProfileLimits
   double max_lat_accel = 0.8;     // m/s^2
   double max_w = 1.2;             // rad/s
   double curvature_window_m = 0.25;  // 曲率估计的弧长窗口 (m)
+  double start_speed = 0.0;  // 同向重规划的起速上限，仍受曲率和反向制动剖面约束
 };
 
 struct SpeedProfilePoint

@@ -251,8 +251,10 @@ SpeedProfileResult computeSpeedProfile(const Path & path, const SpeedProfileLimi
   // 规划用 jerk 留 50% 余量: 空间离散 (ds≈2cm) 下, 理论 jerk 与
   // 由 (v,t) 差分得到的 jerk 有 ~2x 的离散误差, 取一半可确保后者不越界.
   const double jerk_plan = 0.5 * max_jerk;
+  const double start = path.points.front().velocity_x > 0.0
+      ? std::min(vmax.front(), sanitizeNonNegative(limits.start_speed)) : 0.0;
   const std::vector<double> v_fwd =
-    planJerkLimited(s, vmax, max_accel, max_decel, jerk_plan, 0.0);
+    planJerkLimited(s, vmax, max_accel, max_decel, jerk_plan, start);
 
   std::vector<double> s_rev(n, 0.0);
   std::vector<double> vcap_rev(n, 0.0);
@@ -269,7 +271,7 @@ SpeedProfileResult computeSpeedProfile(const Path & path, const SpeedProfileLimi
     v[i] = std::min(v[i], vmax[i]);
   }
   applyCusps(v);
-  v[0] = 0.0;
+  // v[0] 已取起速、曲率和终端制动包络的最小值。迭代只调整内部点。
   v[n - 1] = 0.0;
 
   // ---- 5b) 时域 jerk 投影 ----
@@ -323,7 +325,6 @@ SpeedProfileResult computeSpeedProfile(const Path & path, const SpeedProfileLimi
       }
     }
     applyCusps(v);
-    v[0] = 0.0;
     v[n - 1] = 0.0;
   }
 

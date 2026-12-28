@@ -64,6 +64,7 @@
 #include "rosiwit_navigation/nav_core/types.hpp"
 #include "rosiwit_navigation/nav_core/safety_monitor.hpp"
 #include "rosiwit_navigation/nav_core/velocity_shaper.hpp"
+#include "rosiwit_navigation/nav_core/straight_tracking.hpp"
 #include "rosiwit_navigation/nav_core/obstacle_tracker.hpp"
 #include "rosiwit_navigation/nav_core/voxel_layer.hpp"
 #include "rosiwit_navigation/nav_core/rgbd_obstacle_filter.hpp"
@@ -360,6 +361,7 @@ private:
 
     // 重规划滞回
     pnh_.param<double>("replan_max_interval", replan_max_interval_, 30.0);
+    pnh_.param<bool>("resume_replan_speed", resume_replan_speed_, true);
     pnh_.param<double>("replan_min_interval", replan_min_interval_, 1.5);
     pnh_.param<bool>("replan_on_blocked", replan_on_blocked_, true);
     // 阻塞只检查机器人前方一段, 且连续 N 次才重规划 (避免单帧噪声/身后路径触发)
@@ -1060,6 +1062,7 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
       ccfg.footprint = configured_footprint_;
       ccfg.footprint_sample_spacing = footprint_sample_spacing_;
       applyMppiParams(ccfg);
+      applyStraightParams(ccfg, cov_ctrl);
       applyNmpcParams(ccfg);
       ccfg.control_dt = 1.0/std::max(1., controller_frequency_);
       ccfg.tool_x = coverage_config_.tool_offset_x;
@@ -1088,6 +1091,14 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
   }
 
   // 控制器/规划器的统一装配 (启动与运行时切换共用)
+  void applyStraightParams(core::ControllerConfig & c, const std::string & name)
+  {
+    if (name == "mppi" || name == "rpp") {
+      c.straight_tracking = pnh_.param<bool>(name + "_straight_tracking", true);
+      c.resume_replan_speed = resume_replan_speed_;
+    }
+  }
+
   void applyMppiParams(core::ControllerConfig & c)
   {
     c.mppi_horizon = mppi_horizon_;
@@ -1262,6 +1273,7 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     cfg.allow_reverse = allow_reverse;
     cfg.debug_probe = controller_debug_probe_;
     applyMppiParams(cfg);
+    applyStraightParams(cfg, name);
     applyNmpcParams(cfg);
     applyDwaParams(cfg);
     out->initialize(cfg);
@@ -3292,11 +3304,13 @@ private:
 
   /// 给路径写一份速度剖面 (曲率/角速度/加减速), 存回每个点的 velocity_x:
   /// 符号保留 (倒车为负), 幅值 = 该点的参考速度. LQR 直接跟随.
-  core::TimedTrajectory applySpeedProfile(core::Path & path, double vmax) const
+  core::TimedTrajectory applySpeedProfile(
+      core::Path & path, double vmax, double start_speed = 0.0) const
   {
     if (path.points.size() < 2) { return core::TimedTrajectory(); }
     if (speed_profile_backend_ == "jerk") {
       core::SpeedProfileLimits limits;
+      limits.start_speed = start_speed;
       limits.max_v = std::max(0.05, vmax);
       limits.max_accel = std::max(0.10, max_accel_x_);
       limits.max_decel = std::max(0.10, path_max_decel_);
@@ -6262,7 +6276,18 @@ private:
     {
       const double vmax = action_speed_ > 0.01
           ? std::min(action_speed_, max_velocity_x_) : max_velocity_x_;
-      const core::TimedTrajectory traj = applySpeedProfile(current_core_path_, vmax);
+      double start_speed = 0.0;
+      if (resume_replan_speed_ && speed_profile_backend_ == "jerk" &&
+          planning_is_replan_ && !plan_truncated_ &&
+          controller_strategy_ && (controller_strategy_->getName() == "mppi" ||
+                                   controller_strategy_->getName() == "rpp")) {
+        std::lock_guard<std::mutex> lk(output_mu_);
+        if (steadyMs() - last_cmd_steady_ms_.load() <= 250) {
+          start_speed = core::prepareStraightReplan(
+              current_core_path_, toCorePose(current_pose_), toCoreVelocity(last_published_cmd_));
+        }
+      }
+      const core::TimedTrajectory traj = applySpeedProfile(current_core_path_, vmax, start_speed);
       if (controller_strategy_ && traj.valid &&
           traj.points.size() == current_core_path_.points.size()) {
         std::lock_guard<std::mutex> cl(controller_mu_);
@@ -8928,6 +8953,7 @@ private:
   bool require_scan_ = true;
   bool require_cloud_ = false;
   double replan_max_interval_ = 30.0;
+  bool resume_replan_speed_ = true;
   double replan_min_interval_ = 1.5;
   bool replan_on_blocked_ = true;
   double replan_lookahead_ = 3.0;

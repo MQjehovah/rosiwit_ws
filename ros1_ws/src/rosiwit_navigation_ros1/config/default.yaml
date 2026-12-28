@@ -44,6 +44,7 @@ mppi_angular_weight: 2.0  # (w - 曲率前馈)^2
 mppi_goal_weight: 15.0    # 终端延误 (秒): 停车等 3s 必须比绕行更贵
 mppi_clearance_ref: 0.35  # 参考间隙 (m): 居中 0.35m 障碍实离 ~0.28m 通过
 mppi_twirl_weight: 0.1
+mppi_straight_tracking: true  # 空旷直线用横偏和航向反馈，保留整段碰撞验证
 
 # NMPC (path_controller_name=nmpc 时生效)
 nmpc_horizon: 25
@@ -142,6 +143,7 @@ avoid_max_offset: 0.70
 avoid_trigger_dist: 1.50
 avoid_rate: 0.35
 rpp_front_safety_margin: 0.15  # m，RPP 绕障把停车区前向余量算进 footprint，避免贴障后进 STOP 死锁
+rpp_straight_tracking: true   # 直线小偏差平滑纠偏，绕障和门区沿用原控制
 # 横向偏移无解 (0.7m 内左右都过不去) 时的兜底: 全局 A* 沿原路径往后
 # 找重入点 (障碍远端之后第一个可达点), 拼接 "A* 绕行段 + 原路径剩余段"
 # 后继续交给 RPP. 冷却 1.5s, 后台线程执行, 不阻塞控制环.
@@ -382,6 +384,7 @@ require_cloud: false
 # ---- 重规划滞回 / costmap 节流 ----
 replan_max_interval: 30.0      # 周期重规划: 5s 太频繁, 每次换路径都会扰动控制
 replan_min_interval: 1.5
+resume_replan_speed: true     # MPPI/RPP 同向直线重规划衔接已发速度，仅 jerk 剖面
 replan_on_blocked: true
 replan_lookahead: 3.0          # 只检查前方 3m; 身后/已走过路径不触发
 replan_skip_distance: 0.5      # 跳过车体附近 0.5m

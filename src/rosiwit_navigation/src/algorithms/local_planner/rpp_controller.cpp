@@ -1,4 +1,5 @@
 #include "rosiwit_navigation/nav_core/rpp_controller.hpp"
+#include "rosiwit_navigation/nav_core/straight_tracking.hpp"
 
 #include "rosiwit_navigation/nav_core/costmap_layer.hpp"   // kCostLethal
 
@@ -219,6 +220,8 @@ double RppController::offsetClearance(double offset, double dist) const
 
 void RppController::setPath(const core::Path & path)
 {
+  traj_ = core::TimedTrajectory();
+  first_command_ = true;
   path_ = path;
   avoid_offset_ = 0.0;
   avoid_target_ = 0.0;
@@ -430,6 +433,7 @@ void RppController::reset()
 
 void RppController::setVelocityLimit(double linear_x, double angular_z)
 {
+  if (linear_x == max_vx_ && angular_z == max_vw_) return;
   max_vx_ = linear_x > 0.0 ? linear_x : max_vx_;
   max_vw_ = angular_z > 0.0 ? angular_z : max_vw_;
   // 限速变化后旧的速度剖面作废, 用新上限重建.
@@ -483,10 +487,17 @@ size_t RppController::lookaheadIndex(double s) const
 core::VelocityCommand RppController::computeVelocityCommand(
     const core::Pose2D & pose, const core::VelocityCommand & current_velocity)
 {
-  (void)current_velocity;
   collision_blocked_ = false;
   if (path_.points.size() < 2) return {0.0, 0.0, 0.0};
   updateProgress(pose);
+  // 重规划的非零起速由节点根据已下发速度生成，再用实测速度约束。
+  // 只在换路首拍衔接，停车/避障后不能从旧的起速重新起步。
+  if (first_command_ && cfg_.resume_replan_speed && traj_.valid &&
+      traj_.points.size() == path_.size() && dirAt(idx_) > 0 &&
+      traj_.points.front().v > 0.0 && current_velocity.linear_x > 0.0) {
+    last_v_ = std::min({traj_.points.front().v, current_velocity.linear_x, max_vx_});
+  }
+  first_command_ = false;
 
   // ---- 原地旋转段 (velocity_x==0 且位置不变) ----
   if (dirAt(idx_) == 0) {
@@ -734,7 +745,12 @@ core::VelocityCommand RppController::computeVelocityCommand(
   }
 
   const double w_ff = (L > 1e-3) ? 2.0 * v * std::sin(e_theta) / L : 0.0;
-  const double w_des = std::max(-max_vw_, std::min(max_vw_, w_ff + 0.8 * e_y * v));
+  double w_des = std::max(-max_vw_, std::min(max_vw_, w_ff + 0.8 * e_y * v));
+  if (cfg_.straight_tracking && dir > 0 && lane_zone == 0 && !avoid_active_ &&
+      !avoid_no_solution_ && std::fabs(avoid_offset_) < 1e-6) {
+    const auto line = core::straightTrack(path_, idx_, cp, v);
+    w_des = std::clamp(line.steer(w_des, last_w_, ctrl_dt), -max_vw_, max_vw_);
+  }
   double w = std::max(last_w_ - max_aw_ * ctrl_dt,
                       std::min(last_w_ + max_aw_ * ctrl_dt, w_des));
 

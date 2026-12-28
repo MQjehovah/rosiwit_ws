@@ -88,6 +88,7 @@ private:
   double max_aw_ = 0.2;
   double goal_tol_ = 0.2;
   double last_v_ = 0.0;
+  bool first_command_ = true;
   double last_w_ = 0.0;
   mutable int clr_probe_ = 0;   // 诊断日志节流
   bool map_logged_ = false;     // 首次收到 raw 障碍层时打一条 (确认链路接上)

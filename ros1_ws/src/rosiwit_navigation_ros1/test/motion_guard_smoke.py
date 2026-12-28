@@ -2,10 +2,11 @@
 from __future__ import print_function
 import math
 import os
+import sys
 import time
 import rospy, tf
 from geometry_msgs.msg import PoseStamped, Twist
-from nav_msgs.msg import Odometry, OccupancyGrid
+from nav_msgs.msg import Odometry, OccupancyGrid, Path
 from sensor_msgs.msg import LaserScan
 from std_msgs.msg import String
 
@@ -73,6 +74,35 @@ def send(gx,gy,ga):
     p.pose.position.x,p.pose.position.y = gx,gy
     p.pose.orientation.w,p.pose.orientation.z = math.cos(.5*ga),math.sin(.5*ga)
     goal.publish(p)
+
+
+if '--straight' in sys.argv:
+    # Exercise real Hybrid A* start markers and periodic replans on a private ROS master.
+    x, y, a = -4., 0., 0.
+    s.ranges = [float('inf')]*801
+    s.ranges[86] = s.ranges[714] = 3.5  # finite returns outside the driving corridor
+    starts = []
+    rospy.Subscriber('/global_path', Path,
+                     lambda path: starts.append(path.poses[0].pose.position.x) if path.poses else None)
+    step(2., False)
+    assert goal.get_num_connections()
+    send(4., 0., 0.)
+    cruise = []
+    for _ in range(250):
+        step(.095, True)
+        if -2.5 <= x <= 2.5 and cmds:
+            cruise.append((cmds[-1][1], abs(cmds[-1][2]), abs(y)))
+        if 'SUCCEEDED' in events:
+            break
+    print('straight', events[-4:], 'pose', x, y, a, 'plan starts', starts[-8:])
+    assert len(cruise) >= 45 and len(set(round(p, 1) for p in starts)) >= 3
+    low = min(c[0] for c in cruise)
+    peak = max(c[1] for c in cruise)
+    error = max(c[2] for c in cruise)
+    print('cruise min v', low, 'peak abs w', peak, 'max lateral error', error)
+    assert low > .72 and peak < .03 and error < .02
+    assert 'SUCCEEDED' in events and math.hypot(x-4., y) < .1
+    sys.exit(0)
 
 
 # No odometry response to a nonzero command must terminate this task.

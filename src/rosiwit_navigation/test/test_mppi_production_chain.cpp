@@ -24,6 +24,8 @@
 #include <vector>
 
 #include "mppi_controller.hpp"
+#include "rosiwit_navigation/nav_core/rpp_controller.hpp"
+#include "rosiwit_navigation/nav_core/straight_tracking.hpp"
 #include "rosiwit_navigation/nav_core/types.hpp"
 #include "rosiwit_navigation/nav_core/velocity_shaper.hpp"
 #include "rosiwit_navigation/nav_core/safety_monitor.hpp"
@@ -263,9 +265,10 @@ CostmapGrid buildLocalRaw(
 }
 
 // 节点 applySpeedProfile(): 同一个 jerk 后端
-TimedTrajectory applySpeedProfile(Path & path, double vmax)
+TimedTrajectory applySpeedProfile(Path & path, double vmax, double start_speed = 0.0)
 {
   core::SpeedProfileLimits limits;
+  limits.start_speed = start_speed;
   limits.max_v = std::max(0.05, vmax);
   limits.max_accel = 0.8;
   limits.max_decel = 0.6;
@@ -291,9 +294,8 @@ TimedTrajectory applySpeedProfile(Path & path, double vmax)
       tp.w = 0.0;
       continue;
     }
-    // 与节点一致: 保方向 (倒车段 velocity_x 仍为负), 速度下限 0.12.
     const double sign = orig > 0.0 ? 1.0 : -1.0;
-    const double v = std::max(std::fabs(prof.points[i].v), 0.12);
+    const double v = std::fabs(prof.points[i].v);
     path.points[i].velocity_x = sign * v;
     tp.v = sign * v;
     tp.w = v * prof.points[i].kappa;
@@ -437,15 +439,11 @@ std::string makePath(const std::string & scen, Path & path, World & w, double vm
   return scen;
 }
 
-// 生产链路闭环
-Metrics runChain(const ChainParams & p, const std::string & scen, double t_max = 30.0,
-                 bool with_traj = true, double start_theta = 0.0)
+ControllerConfig chainConfig(const ChainParams & p)
 {
-  Path path;
-  World w;
-  makePath(scen, path, w, p.vmax);
-
   ControllerConfig cfg;
+  cfg.straight_tracking = true;
+  cfg.resume_replan_speed = true;
   cfg.max_linear_velocity = p.vmax;
   cfg.max_angular_velocity = p.wmax;
   cfg.max_accel_x = p.ax;
@@ -473,7 +471,17 @@ Metrics runChain(const ChainParams & p, const std::string & scen, double t_max =
   cfg.allow_reverse = false;
   cfg.kinematics.max_velocity_x = p.vmax;
   cfg.kinematics.max_velocity_theta = p.wmax;
+  return cfg;
+}
 
+// 生产链路闭环
+Metrics runChain(const ChainParams & p, const std::string & scen, double t_max = 30.0,
+                 bool with_traj = true, double start_theta = 0.0)
+{
+  Path path;
+  World w;
+  makePath(scen, path, w, p.vmax);
+  const auto cfg = chainConfig(p);
   MppiController ctl;
   EXPECT_TRUE(ctl.initialize(cfg));
   ctl.setVelocityLimit(p.vmax, p.wmax);
@@ -905,6 +913,114 @@ TEST(MppiController, DockingUsesSameToleranceAsGoalReached)
   EXPECT_DOUBLE_EQ(stop.linear_x, 0.0);
   EXPECT_DOUBLE_EQ(stop.angular_z, 0.0);
   EXPECT_TRUE(c.isGoalReached(Pose2D(1.97, 0.0, 0.0)));
+}
+
+// 直线巡航阶段叠加定位抖动和两次同向重规划。按最终下发值积分，避免把
+// 控制器输出的抖动与速度整形后的车体响应混在一起。
+template<class Controller>
+void checkCruise(double speed, double offset)
+{
+  ChainParams p;
+  p.vmax = speed;
+  Controller ctl;
+  ASSERT_TRUE(ctl.initialize(chainConfig(p)));
+  core::VelocityShaperConfig sc;
+  sc.max_v = speed;
+  sc.max_w = p.wmax;
+  sc.max_acc_v = p.ax;
+  sc.max_acc_w = p.aw;
+  sc.max_jerk_v = 4.0;
+  sc.max_jerk_w = 8.0;
+  core::VelocityShaper shaper;
+  shaper.configure(sc);
+
+  Pose2D pose(0, offset, 0);
+  VelocityCommand cmd;
+  double min_speed = speed, max_w = 0, max_y = 0, variation = 0;
+  int count = 0;
+  for (int t = 0; t < 300 && (t == 0 || !ctl.isGoalReached(pose)); ++t) {
+    if (t == 0 || t == 40 || t == 68) {
+      Path path = pathFromCurvature({{8.0 - pose.x, 0.0}}, speed);
+      for (auto & pt : path.points) pt.pose.x += pose.x;
+      path.points.front().velocity_x = 0.0;  // Hybrid A* 的起点标记
+      const auto start = core::prepareStraightReplan(path, pose, cmd);
+      if (t > 0) EXPECT_GT(start, 0.9 * speed);
+      auto traj = applySpeedProfile(path, speed, start);
+      ASSERT_TRUE(traj.valid);
+      ctl.setPath(path);
+      ctl.setTrajectory(traj);
+    }
+    Pose2D measured = pose;
+    measured.y += 0.010 * std::sin(1.75 * t);
+    measured.theta += 0.009 * std::sin(2.178 * t);
+    measured.x += 0.008 * std::sin(2.89 * t);
+    ctl.setVelocityLimit(speed, p.wmax);
+    const auto next = shaper.shape(ctl.computeVelocityCommand(measured, cmd), kDt);
+    if (pose.x >= 1.5 && pose.x <= 6.5) {
+      ++count;
+      min_speed = std::min(min_speed, next.linear_x);
+      max_y = std::max(max_y, std::fabs(pose.y));
+      max_w = std::max(max_w, std::fabs(next.angular_z));
+      variation += std::fabs(next.angular_z - cmd.angular_z);
+    }
+    cmd = next;
+    shaper.reconcile(cmd);
+    const double heading = pose.theta + 0.5 * kDt * cmd.angular_z;
+    pose.x += kDt * cmd.linear_x * std::cos(heading);
+    pose.y += kDt * cmd.linear_x * std::sin(heading);
+    pose.theta += kDt * cmd.angular_z;
+  }
+  EXPECT_TRUE(ctl.isGoalReached(pose));
+  ASSERT_GE(count, 60);
+  EXPECT_GE(min_speed, 0.95 * speed);
+  EXPECT_LT(max_y, 0.012);
+  EXPECT_LT(max_w, 0.03);
+  EXPECT_LT(variation / count, 0.009);
+}
+
+TEST(StraightTracking, CruiseAndReplanWithPoseNoise)
+{
+  checkCruise<MppiController>(0.8, 0.05);
+  checkCruise<controllers::RppController>(0.8, 0.05);
+  checkCruise<MppiController>(0.4, 0.0);
+  checkCruise<controllers::RppController>(0.4, 0.0);
+}
+
+TEST(StraightTracking, RejectsTurnsStopsReversalsAndLargeErrors)
+{
+  const VelocityCommand v(0.8, 0.0, 0.0);
+  auto line = pathFromCurvature({{3.0, 0.0}}, 0.8);
+  EXPECT_DOUBLE_EQ(core::straightReplanSpeed(line, {}, v), 0.8);
+  auto pivot = line;
+  pivot.points.front().velocity_x = 0.0;
+  pivot.points[1].pose = pivot.points.front().pose;
+  pivot.points[1].pose.theta = 0.5;
+  EXPECT_EQ(core::prepareStraightReplan(pivot, {}, v), 0.0);
+  EXPECT_EQ(pivot.points.front().velocity_x, 0.0);
+  EXPECT_EQ(core::straightReplanSpeed(line, {0.0, 0.0, 0.3}, v), 0.0);
+  EXPECT_EQ(core::straightReplanSpeed(line, {0.0, 0.20, 0.0}, v), 0.0);
+  EXPECT_EQ(core::straightReplanSpeed(line, {}, {-0.4, 0.0, 0.0}), 0.0);
+  EXPECT_EQ(core::straightReplanSpeed(line, {}, {0.5, 0.0, 0.5}), 0.0);
+  EXPECT_EQ(core::straightReplanSpeed(pathFromCurvature({{3.0, 1.0}}, 0.8), {}, v), 0.0);
+  EXPECT_EQ(core::straightReplanSpeed(pathFromCurvature({{0.4, 0.0}}, 0.8), {}, v), 0.0);
+  line.points[10].velocity_x = 0.0;
+  EXPECT_EQ(core::straightReplanSpeed(line, {}, v), 0.0);
+  line.points[10].velocity_x = -0.8;
+  EXPECT_EQ(core::straightReplanSpeed(line, {}, v), 0.0);
+}
+
+TEST(StraightTracking, ReplanStillHonorsSpeedAndBrakingLimits)
+{
+  auto line = pathFromCurvature({{4.0, 0.0}}, 0.8);
+  auto traj = applySpeedProfile(line, 0.4, 0.8);
+  ASSERT_TRUE(traj.valid);
+  EXPECT_DOUBLE_EQ(traj.points.front().v, 0.4);
+  EXPECT_EQ(traj.points.back().v, 0.0);
+  auto short_path = pathFromCurvature({{0.1, 0.0}}, 0.8);
+  traj = applySpeedProfile(short_path, 0.8, 0.8);
+  ASSERT_TRUE(traj.valid);
+  EXPECT_LE(traj.points.front().v, std::sqrt(2 * 0.6 * 0.1));
+  EXPECT_EQ(traj.points.back().v, 0.0);
 }
 
 }  // namespace
