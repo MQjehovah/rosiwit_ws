@@ -127,16 +127,15 @@ void HybridAStarPlanner::buildPrimitives()
 
 void HybridAStarPlanner::setCostmap(const core::Costmap & costmap)
 {
-  costmap_ = std::make_shared<core::Costmap>(costmap);
-  const auto & info = costmap_->grid ? costmap_->grid->info : core::CostmapGridInfo{};
+  const auto & info = costmap.grid ? costmap.grid->info : core::CostmapGridInfo{};
   const size_t nx = info.width, ny = info.height;
-  const bool valid_geom = costmap_->grid && nx > 0 && ny > 0 &&
+  const bool valid_geom = costmap.grid && nx > 0 && ny > 0 &&
     nx <= (std::numeric_limits<size_t>::max() / ny) &&
     std::isfinite(info.resolution) && info.resolution > 0.0 &&
     std::isfinite(info.origin.position.x) && std::isfinite(info.origin.position.y);
   const size_t cells = valid_geom ? nx * ny : 0;
-  const bool valid_grid_data = valid_geom && costmap_->grid->data.size() == cells;
-  const bool data_ok = costmap_->data.empty() || costmap_->data.size() == cells;
+  const bool valid_grid_data = valid_geom && costmap.grid->data.size() == cells;
+  const bool data_ok = costmap.data.empty() || costmap.data.size() == cells;
   if (!valid_geom || !valid_grid_data || !data_ok) {
     LOG_ERROR(logger_, "Invalid costmap geometry/data");
     costmap_.reset();
@@ -144,48 +143,66 @@ void HybridAStarPlanner::setCostmap(const core::Costmap & costmap)
     nx_ = ny_ = 0;
     return;
   }
+  // The private merged grid cannot be mutated by a caller reusing its
+  // input buffer. Compare both sources, including unknown and keepout cells.
+  const bool same_geometry = costmap_ && nx_ == nx && ny_ == ny &&
+    resolution_ == info.resolution && costmap_->grid->info.resolution == info.resolution &&
+    origin_x_ == info.origin.position.x && origin_y_ == info.origin.position.y;
+  if (same_geometry && costmap.grid->data == costmap_data_ &&
+      (costmap.data.empty() || costmap.data == costmap_data_)) { return; }
+
+  auto merged = std::make_shared<core::Costmap>(costmap);
   nx_ = info.width;
   ny_ = info.height;
   resolution_ = info.resolution;
   origin_x_ = info.origin.position.x;
   origin_y_ = info.origin.position.y;
 
-  costmap_data_.assign(static_cast<size_t>(nx_) * ny_, 0);
-  // 全链路统一语义 (nav_msgs/OccupancyGrid): -1 unknown / 0..99 代价 / 100 lethal.
-  // 不做换算: 层、Costmap、消息、planner 内部数组是同一套数值.
-  const bool use_data = costmap_->data.size() == costmap_data_.size();
-  const bool use_grid = costmap_->grid->data.size() == costmap_data_.size();
-  for (size_t i = 0; i < costmap_data_.size(); ++i) {
-    const int g = use_grid ? static_cast<int>(costmap_->grid->data[i]) : 0;
-    const int d = use_data ? static_cast<int>(costmap_->data[i]) : g;
+  const bool use_data = !costmap.data.empty();
+  merged->data.resize(cells);
+  for (size_t i = 0; i < cells; ++i) {
+    const int g = costmap.grid->data[i];
+    const int d = use_data ? costmap.data[i] : g;
     if (g >= 100 || d >= 100) {
-      costmap_data_[i] = 100;
+      merged->data[i] = 100;
     } else if (g < 0 || d < 0) {
-      costmap_data_[i] = -1;
+      merged->data[i] = -1;
     } else {
-      costmap_data_[i] = static_cast<int8_t>(std::max(g, d));
+      merged->data[i] = static_cast<int8_t>(std::max(g, d));
     }
   }
-
-  // Keep the grid used by footprintCost and the merged semantic data identical.
-  costmap_->grid = std::make_shared<core::CostmapGrid>(*costmap_->grid);
-  costmap_->grid->data = costmap_data_;
-  costmap_->data = costmap_data_;
+  if (same_geometry && merged->data == costmap_data_) { return; }
+  costmap_data_ = merged->data;
+  merged->grid = std::make_shared<core::CostmapGrid>();
+  merged->grid->info = info;
+  merged->grid->data = costmap_data_;
+  costmap_ = std::move(merged);
   step_length_ = std::max(0.25, 8.0 * resolution_);
   buildInflationField();
   LOG_INFO(logger_, "Costmap set: %ux%u res=%.3f step=%.3f",
            nx_, ny_, resolution_, step_length_);
 }
 
+void HybridAStarPlanner::setInscribedRadius(double radius)
+{
+  const double value = std::max(0.0, radius);
+  if (value == inscribed_radius_) { return; }
+  inscribed_radius_ = value;
+  if (costmap_) { buildInflationField(); }
+}
+
 void HybridAStarPlanner::setInflationRadius(double radius_meters)
 {
-  inflation_radius_ = std::max(0.0, radius_meters);
+  const double value = std::max(0.0, radius_meters);
+  if (value == inflation_radius_) { return; }
+  inflation_radius_ = value;
   if (costmap_ && costmap_data_.size() == static_cast<size_t>(nx_) * ny_)
     buildInflationField();
 }
 
 void HybridAStarPlanner::setCostScalingFactor(double factor)
 {
+  if (factor == cost_scaling_factor_) { return; }
   cost_scaling_factor_ = factor;
   if (costmap_ && costmap_data_.size() == static_cast<size_t>(nx_) * ny_)
     buildInflationField();

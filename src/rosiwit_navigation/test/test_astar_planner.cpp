@@ -300,4 +300,105 @@ TEST(AStarPlanner, GoalInObstacleFailsWhenToleranceDisabled)
             rosiwit_navigation::core::ErrorCode::GOAL_IN_OBSTACLE);
 }
 
+TEST(AStarPlanner, RepeatedPlansMatchColdSearchAfterMapChanges)
+{
+  auto planner = makePlanner(makeCostmap(3, 3, 1., std::vector<unsigned char>(9, 0)));
+  for (int w : {55, 40, 7, 55}) {
+    const int h = 2200 / w;
+    for (int gap : {-1, h - 2, 1}) {
+      std::vector<unsigned char> cells(w * h, 0);
+      for (int y = 0; y < h; ++y) {
+        if (y != gap) { cells[y*w + w/2] = 100; }
+      }
+      const auto map = makeCostmap(w, h, 1., cells);
+      planner->setCostmap(map);
+      for (int i = 0; i < 3; ++i) {
+        const Pose2D start(1.5, 1.5 + i, 0), goal(w - 1.5, h - 1.5 - i, 0);
+        const auto expected = makePlanner(map)->plan(start, goal);
+        const auto actual = planner->plan(start, goal);
+        ASSERT_EQ(expected.is_ok(), actual.is_ok());
+        if (gap < 0) {
+          EXPECT_TRUE(actual.is_error());
+          continue;
+        }
+        ASSERT_TRUE(actual.is_ok());
+        const auto & a = actual.value().points;
+        const auto & b = expected.value().points;
+        ASSERT_EQ(b.size(), a.size());
+        for (size_t j = 0; j < a.size(); ++j) {
+          EXPECT_EQ(b[j].pose.x, a[j].pose.x);
+          EXPECT_EQ(b[j].pose.y, a[j].pose.y);
+        }
+      }
+    }
+    planner->reset();
+  }
+}
+
+TEST(AStarPlanner, TruncatedMapCannotReusePreviousCells)
+{
+  auto map = makeCostmap(20, 20, 1., std::vector<unsigned char>(400, 0));
+  auto planner = makePlanner(map);
+  map.grid->data.resize(3);
+  map.data.clear();
+  planner->setCostmap(map);
+  EXPECT_TRUE(planner->plan({1.5, 1.5, 0}, {18.5, 18.5, 0}).is_error());
+}
+
+TEST(AStarPlanner, ReusedMapObservesInPlaceGridEditsAndOrigin)
+{
+  auto map = makeCostmap(40, 40, 0.1, std::vector<unsigned char>(1600, 0));
+  map.data.clear();
+  auto planner = makePlanner(map);
+  const Pose2D start{1.05, 1.05, 0}, goal{3.05, 1.05, 0};
+  planner->setCostmap(map);
+  ASSERT_TRUE(planner->plan(start, goal).is_ok());
+  map.grid->data[10 * 40 + 10] = 100;
+  planner->setCostmap(map);
+  EXPECT_TRUE(planner->plan(start, goal).is_error());
+  map.grid->data[10 * 40 + 10] = 0;
+  planner->setCostmap(map);
+  ASSERT_TRUE(planner->plan(start, goal).is_ok());
+  map.grid->info.origin.position.x = 10.0;
+  planner->setCostmap(map);
+  EXPECT_TRUE(planner->plan(start, goal).is_error());
+}
+
+TEST(AStarPlanner, RadiusChangesMatchFreshInflationEvenWithoutNewMap)
+{
+  auto map = makeCostmap(80, 60, 0.05, std::vector<unsigned char>(4800, 0));
+  for (int x = 25; x < 55; ++x) {
+    map.data[28 * 80 + x] = map.grid->data[28 * 80 + x] = 100;
+  }
+  const Pose2D start{0.525, 1.525, 0}, goal{3.525, 1.525, 0};
+  auto planner = makePlanner(map);
+  for (double radius : {0.25, 0.05, 0.0}) {
+    auto fresh = makePlanner(map);
+    fresh->setInflationRadius(0.45);
+    fresh->setRobotRadius(radius);
+    fresh->setCostmap(map);
+    planner->setInflationRadius(0.45);
+    planner->setRobotRadius(radius);
+    auto expected = fresh->plan(start, goal);
+    auto actual = planner->plan(start, goal);
+    ASSERT_TRUE(expected.is_ok());
+    ASSERT_TRUE(actual.is_ok());
+    const auto & a = actual.value().points;
+    const auto & b = expected.value().points;
+    ASSERT_EQ(b.size(), a.size());
+    for (size_t i = 0; i < a.size(); ++i) {
+      EXPECT_EQ(b[i].pose.x, a[i].pose.x);
+      EXPECT_EQ(b[i].pose.y, a[i].pose.y);
+    }
+    planner->setCostmap(map);
+  }
+  planner->setInflationRadius(0.0);
+  planner->setCostmap(map);
+  auto straight = planner->plan(start, goal);
+  ASSERT_TRUE(straight.is_ok());
+  for (const auto & p : straight.value().points) {
+    EXPECT_NEAR(p.pose.y, start.y, 0.05);
+  }
+}
+
 }  // namespace

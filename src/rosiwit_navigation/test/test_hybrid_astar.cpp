@@ -278,3 +278,30 @@ TEST(HybridAStar, FootprintRejectsGoalTooCloseToWall)
   }
 }
 
+TEST(HybridAStar, CachedInflationObservesBothSourcesAndOrigin)
+{
+  auto planner = nav_core::NavigationFactory::createPlanner("hybrid_astar");
+  ASSERT_NE(planner, nullptr);
+  core::PlannerConfig cfg;
+  cfg.name = "hybrid_astar";
+  cfg.goal_tolerance = 0.0;
+  ASSERT_TRUE(planner->initialize(cfg));
+  auto cm = makeMap(160, 160, 0.05);
+  const core::Pose2D start{1.025, 1.025, 0}, goal{3.025, 1.025, 0};
+  planner->setCostmap(cm);
+  for (auto * source : {&cm.grid->data, &cm.data}) {
+    planner->setCostmap(cm);
+    ASSERT_TRUE(planner->plan(start, goal).is_ok());
+    (*source)[20 * 160 + 60] = 100;
+    planner->setCostmap(cm);
+    const auto blocked = planner->plan(start, goal);
+    ASSERT_TRUE(blocked.is_error());
+    EXPECT_EQ(blocked.error_code(), core::ErrorCode::GOAL_IN_OBSTACLE);
+    (*source)[20 * 160 + 60] = 0;
+    planner->setCostmap(cm);
+    ASSERT_TRUE(planner->plan(start, goal).is_ok());
+  }
+  cm.grid->info.origin.position.x = 10.0;
+  planner->setCostmap(cm);
+  EXPECT_TRUE(planner->plan(start, goal).is_error());
+}

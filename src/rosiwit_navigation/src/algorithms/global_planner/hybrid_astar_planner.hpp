@@ -42,7 +42,7 @@ public:
   /// 规划器越愿意走通道中轴 (nav2 tuning guide 推荐的窄道做法)。
   void setCostScalingFactor(double factor) override;
   /// 内切半径 (m): d < inscribed 视为"贴死" (代价 100)。
-  void setInscribedRadius(double radius) override { inscribed_radius_ = std::max(0.0, radius); }
+  void setInscribedRadius(double radius) override;
   void setRobotRadius(double radius) override { robot_radius_ = radius; }
   void setRobotFootprint(const core::Footprint & footprint) override;
   bool supportsFootprint() const override { return true; }

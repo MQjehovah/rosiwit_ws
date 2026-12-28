@@ -164,8 +164,11 @@ public:
     // ===================================================================
     bool initialize(const core::PlannerConfig& config) override;
     void setCostmap(const core::Costmap& costmap) override;
-    void setInflationRadius(double radius_meters);
-    void setRobotRadius(double radius) { robot_radius_ = radius; }
+    void setInflationRadius(double radius_meters) override;
+    void setRobotRadius(double radius) override {
+        if (radius != robot_radius_) inflation_valid_ = false;
+        robot_radius_ = radius;
+    }
     // Grid A* has no heading dimension; footprint is not meaningful here.
     bool supportsFootprint() const override { return false; }
     core::Result<core::Path> plan(const core::Pose2D& start, const core::Pose2D& goal) override;
@@ -187,13 +190,18 @@ private:
     unsigned int nx_, ny_;
     std::atomic<bool> planning_active_{false};   // cancel() 与 plan() 跨线程
 
-    // A*核心数据
-    std::vector<AStarNode> nodes_;                     // 预分配的节点数组 [nx_ * ny_]
-    std::priority_queue<AStarNode> open_list_;         // 开放列表（优先队列）
-    std::vector<uint8_t> closed_list_;                 // 关闭列表（O(1)数组访问，缓存友好）
-    std::vector<int> closed_indices_;                  // 已关闭节点索引（用于快速重置）
+    struct SearchRecord {
+        int cell;
+        int parent;  // index in records_, -1 at the start
+        double cost;
+    };
+    // 0 = unseen, positive = open record index + 1, -1 = closed.
+    std::vector<int> slots_;
+    std::vector<SearchRecord> records_;  // only cells actually discovered
+    std::priority_queue<AStarNode> open_list_;
     bool use_weighted_heuristic_;                      // 大网格时启用加权启发式
     double heuristic_weight_ = 1.0;                    // 加权 A* 倍率 (膨胀大时防退化)
+    bool inflation_valid_ = false;
     double inflation_radius_ = 0.5;                    // 障碍物膨胀半径（米）
     double robot_radius_ = 0.21;                        // 机器人半径（米）
 
@@ -204,6 +212,7 @@ private:
     int iterations_;                                   // 当前迭代计数
 
     // 内部方法
+    void refreshInflation();
     void inflateCostmap();                               // 障碍物膨胀
     double heuristic(int x1, int y1, int x2, int y2) const;
     bool isValid(int x, int y) const;
@@ -212,7 +221,7 @@ private:
     /// 目标落在障碍/膨胀区时, 在 config.goal_tolerance 内找最近的 free 格
     /// (对齐 nav2_navfn_planner 的 tolerance 语义); 找不到返回 false.
     bool snapGoalToFree(int gx, int gy, int& ox, int& oy) const;
-    void reconstructPath(const AStarNode& goal_node, core::Path& path);
+    void reconstructPath(int goal_record, core::Path& path);
     void clearSearchData();
 };
 

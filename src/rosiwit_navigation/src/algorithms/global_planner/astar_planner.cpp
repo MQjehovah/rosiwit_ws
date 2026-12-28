@@ -58,36 +58,32 @@ bool AStarPlanner::initialize(const core::PlannerConfig& config)
 
 void AStarPlanner::setCostmap(const core::Costmap& costmap)
 {
-    costmap_ = std::make_shared<core::Costmap>(costmap);
-
-    if (!costmap_->grid) {
+    if (!costmap.grid) {
+        costmap_.reset();
         LOG_ERROR(logger_, "Invalid costmap provided");
         return;
     }
 
-    nx_ = costmap_->grid->info.width;
-    ny_ = costmap_->grid->info.height;
-
-    costmap_data_.resize(nx_ * ny_);
-    // 全链路统一语义 (nav_msgs/OccupancyGrid): -1 unknown / 0..99 代价 / 100 lethal.
-    // 不做换算: 层、Costmap、消息、planner 内部数组是同一套数值.
-    const bool use_data = costmap_->data.size() == costmap_data_.size();
-    for (size_t i = 0; i < costmap_data_.size(); ++i) {
-        if (use_data) {
-            costmap_data_[i] = costmap_->data[i];
-        } else if (i < costmap_->grid->data.size()) {
-            costmap_data_[i] = costmap_->grid->data[i];
-        }
+    const auto& info = costmap.grid->info;
+    const uint64_t cells = static_cast<uint64_t>(info.width) * info.height;
+    if (!std::isfinite(info.resolution) || info.resolution <= 0.0 ||
+        !std::isfinite(info.origin.position.x) || !std::isfinite(info.origin.position.y) ||
+        cells == 0 || cells > std::numeric_limits<int>::max() ||
+        (costmap.data.size() != cells && costmap.grid->data.size() != cells)) {
+        LOG_ERROR(logger_, "Invalid A* costmap dimensions or data");
+        costmap_.reset();
+        return;
     }
-
-    // 初始化节点数组
-    nodes_.resize(nx_ * ny_);
-
-    // 初始化关闭列表（vector<bool> O(1) 数组访问，缓存友好）
-    closed_list_.resize(nx_ * ny_, 0);
-
-    // 障碍物膨胀（BFS计算到最近障碍物的距离）
-    inflateCostmap();
+    // Compare against the owned, pre-inflation bytes, not a possibly
+    // mutated shared grid. Always adopt the current origin and smoothing grid.
+    const auto& raw = costmap.data.size() == cells ? costmap.data : costmap.grid->data;
+    const bool reuse = inflation_valid_ && costmap_ && nx_ == info.width && ny_ == info.height &&
+                       costmap_->resolution == costmap.resolution && costmap_->data == raw;
+    costmap_ = std::make_shared<core::Costmap>(costmap);
+    if (costmap_->data.size() != cells) costmap_->data = raw;
+    nx_ = info.width;
+    ny_ = info.height;
+    if (!reuse) refreshInflation();
 
     // 大网格（>100K 节点）启用加权启发式加速收敛
     use_weighted_heuristic_ = (nx_ * ny_ > 100000);
@@ -98,13 +94,21 @@ void AStarPlanner::setCostmap(const core::Costmap& costmap)
 
 void AStarPlanner::setInflationRadius(double radius_meters)
 {
+    if (radius_meters != inflation_radius_) inflation_valid_ = false;
     inflation_radius_ = radius_meters;
+}
+
+void AStarPlanner::refreshInflation()
+{
+    inflation_valid_ = false;
+    if (!costmap_) return;
+    costmap_data_ = costmap_->data;
+    if (inflation_radius_ > 0.0) inflateCostmap();
+    inflation_valid_ = true;
 }
 
 void AStarPlanner::inflateCostmap()
 {
-    if (inflation_radius_ <= 0.0) return;
-    if (!costmap_) return;
 
     double res = costmap_->resolution;
     if (res <= 0.0) res = 0.05;
@@ -190,6 +194,7 @@ core::Result<core::Path> AStarPlanner::plan(
             core::ErrorCode::NOT_INITIALIZED, "Costmap not set");
     }
 
+    if (!inflation_valid_) refreshInflation();
     clearSearchData();
     planning_active_ = true;
     iterations_ = 0;
@@ -268,7 +273,10 @@ core::Result<core::Path> AStarPlanner::plan(
     }
 
     // 初始化起点
-    AStarNode& start_node = nodes_[start_y * nx_ + start_x];
+    const int start_cell = start_y * nx_ + start_x;
+    records_.push_back({start_cell, -1, 0.0});
+    slots_[start_cell] = 1;
+    AStarNode start_node;
     start_node.x = start_x;
     start_node.y = start_y;
     start_node.g_cost = 0;
@@ -304,15 +312,16 @@ core::Result<core::Path> AStarPlanner::plan(
         // 标准 A*: 弹出时才关闭节点. 之前"入队即关闭"会让先入队的高代价
         // 节点永远无法被更优路径更新, 结果就是贴着障碍物内侧走.
         const int current_idx = current.y * nx_ + current.x;
-        if (closed_list_[current_idx]) continue;
-        closed_list_[current_idx] = 1;
-        closed_indices_.push_back(current_idx);
-        if (current.g_cost > nodes_[current_idx].g_cost + 1e-9) continue;
+        const int slot = slots_[current_idx];
+        if (slot <= 0) continue;
+        const int current_record = slot - 1;
+        if (current.g_cost > records_[current_record].cost + 1e-9) continue;
+        slots_[current_idx] = -1;
 
         // 到达目标
         if (current.x == goal_x && current.y == goal_y) {
             core::Path path;
-            reconstructPath(current, path);
+            reconstructPath(current_record, path);
             // 平滑属于规划算法层；A* 的栅格折线在这里处理一次,
             // ROS 接口层不再重复修改路径.
             if (path.points.size() >= 3 && costmap_) {
@@ -330,7 +339,7 @@ core::Result<core::Path> AStarPlanner::plan(
             int nx = current.x + dx[i];
             int ny = current.y + dy[i];
 
-            if (!isValid(nx, ny) || closed_list_[ny * nx_ + nx] || isObstacle(nx, ny)) {
+            if (!isValid(nx, ny) || slots_[ny * nx_ + nx] < 0 || isObstacle(nx, ny)) {
                 continue;
             }
 
@@ -351,10 +360,17 @@ core::Result<core::Path> AStarPlanner::plan(
                 static_cast<double>(AStarConstants::kMaxCost) *
                 AStarConstants::kCostFactorScale;
 
-            AStarNode& neighbor = nodes_[ny * nx_ + nx];
-            double new_g_cost = current.g_cost + move_cost * cost_factor;
-
-            if (neighbor.parent_x == -1 || new_g_cost < neighbor.g_cost) {
+            const int cell = ny * nx_ + nx;
+            int& next = slots_[cell];
+            const double new_g_cost = current.g_cost + move_cost * cost_factor;
+            if (next == 0 || new_g_cost < records_[next - 1].cost) {
+                if (next == 0) {
+                    records_.push_back({cell, current_record, new_g_cost});
+                    next = static_cast<int>(records_.size());
+                } else {
+                    records_[next - 1] = {cell, current_record, new_g_cost};
+                }
+                AStarNode neighbor;
                 neighbor.x = nx;
                 neighbor.y = ny;
                 neighbor.g_cost = new_g_cost;
@@ -484,31 +500,16 @@ bool AStarPlanner::snapGoalToFree(int gx, int gy, int& ox, int& oy) const
     return found;
 }
 
-void AStarPlanner::reconstructPath(const AStarNode& goal_node, core::Path& path)
+void AStarPlanner::reconstructPath(int goal_record, core::Path& path)
 {
-    std::vector<core::PathPoint> path_points;
-
     float resolution = costmap_->grid->info.resolution;
     float origin_x = costmap_->grid->info.origin.position.x;
     float origin_y = costmap_->grid->info.origin.position.y;
 
-    // 从目标回溯到起点
-    std::vector<std::pair<int, int>> waypoints;
-    int current_x = goal_node.x;
-    int current_y = goal_node.y;
-
-    while (current_x >= 0 && current_y >= 0) {
-        waypoints.push_back({current_x, current_y});
-
-        AStarNode& node = nodes_[current_y * nx_ + current_x];
-        current_x = node.parent_x;
-        current_y = node.parent_y;
-    }
-
-    // 反转路径（从起点到目标）
-    std::reverse(waypoints.begin(), waypoints.end());
-
-    for (const auto& [x, y] : waypoints) {
+    path.points.clear();
+    for (int i = goal_record; i >= 0; i = records_[i].parent) {
+        const int x = records_[i].cell % nx_;
+        const int y = records_[i].cell / nx_;
         float world_x = origin_x + x * resolution;
         float world_y = origin_y + y * resolution;
         core::Pose2D pose(world_x, world_y, 0.0);
@@ -516,28 +517,24 @@ void AStarPlanner::reconstructPath(const AStarNode& goal_node, core::Path& path)
         // A* 只有前进: 必须标 +1. 否则 trajectory_parameterizer 把
         // |velocity_x|<0.1 当成旋转段, 整条轨迹速度全 0 (rpp 爬行/不动).
         pp.velocity_x = 1.0;
-        path_points.push_back(pp);
+        path.points.push_back(pp);
     }
-
-    path.points = path_points;
+    std::reverse(path.points.begin(), path.points.end());
 }
 
 void AStarPlanner::clearSearchData()
 {
     open_list_ = std::priority_queue<AStarNode>();
-
-    // 使用 vector::assign 快速清空（O(n)但缓存友好）
-    closed_list_.assign(closed_list_.size(), 0);
-
-    // 必须重置所有节点, 而不只是 closed_indices_. 规划超时/失败时,
-    // open list 中未弹出的节点仍保留 g_cost/parent; 下一次规划如果
-    // 只清 closed 节点, 会把旧父指针/旧代价当成有效状态, 产生错路径
-    // 或假失败. 87K 节点全量重置成本远低于一次错误规划.
-    if (nodes_.size() != static_cast<size_t>(nx_) * ny_) {
-        nodes_.resize(static_cast<size_t>(nx_) * ny_);
+    const size_t cells = static_cast<size_t>(nx_) * ny_;
+    if (slots_.size() != cells) {
+        slots_.assign(cells, 0);
+    } else if (records_.size() > cells / 8) {
+        std::fill(slots_.begin(), slots_.end(), 0);
+    } else {
+        // Includes queued cells left behind by success, timeout or cancellation.
+        for (const auto& record : records_) slots_[record.cell] = 0;
     }
-    for (auto & node : nodes_) node = AStarNode();
-    closed_indices_.clear();
+    records_.clear();
 }
 
 void AStarPlanner::configure(const Config& config)
@@ -562,8 +559,9 @@ void AStarPlanner::configure(const Config& config)
             simple_config_.grid_resolution, temp.grid_resolution);
         nx_ = 0;
         ny_ = 0;
-        nodes_.clear();
-        closed_list_.clear();
+        slots_.clear();
+        records_.clear();
+        costmap_.reset();
         costmap_data_.clear();
     }
 
