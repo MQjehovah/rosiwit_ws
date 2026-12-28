@@ -4901,6 +4901,64 @@ private:
       return;
     }
 
+    // 起步方向对齐: buildRoute 用最近 headland 点起头, 若机器人停在区域边线旁
+    // 且已朝区域走向, 它会把"横向并到 headland"排成第一段 (典型: 到位朝南
+    // yaw=-85°, 首段却朝西). 节点随后要求原地转 ~90~180°, 车头长悬伸在墙边
+    // 被安全层判撞/原地不动. 若首段与当前朝向夹角大, 直接在当前朝向上找后续
+    // 最近航点直线接入, 裁掉横向并线段; 前进清扫本身会扫过被裁掉区域.
+    if (route.size() >= 4 && legs.size() == route.size()) {
+      const double first_hd = std::atan2(route[1].y - route[0].y,
+                                         route[1].x - route[0].x);
+      if (std::fabs(normalizeAngle(first_hd - pose.theta)) > 0.60) {
+        size_t pick = route.size();
+        for (size_t k = 2; k < route.size() && k < 300; ++k) {
+          const double dx = route[k].x - pose.x;
+          const double dy = route[k].y - pose.y;
+          const double dist = std::hypot(dx, dy);
+          if (dist < 0.50) { continue; }
+          if (dist > 4.0) { break; }
+          const double bearing = std::atan2(dy, dx);
+          if (std::fabs(normalizeAngle(bearing - pose.theta)) > 0.22) { continue; }
+          if (std::fabs(normalizeAngle(route[k].theta - bearing)) > 0.60) { continue; }
+          core::Pose2D target = route[k];
+          target.theta = bearing;
+          if (!coverage_grid_.sweptClear(pose, target)) { continue; }
+          pick = k;
+          break;
+        }
+        if (pick < route.size()) {
+          const core::Pose2D target = route[pick];
+          const double dist = std::hypot(target.x - pose.x, target.y - pose.y);
+          const double bearing = std::atan2(target.y - pose.y, target.x - pose.x);
+          std::vector<core::Pose2D> trimmed;
+          std::vector<core::CleaningLeg> trimmed_legs;
+          trimmed.push_back(pose);
+          trimmed.front().theta = pose.theta;
+          trimmed_legs.push_back(core::CleaningLeg::Transit);
+          const int steps = std::max(1, static_cast<int>(std::ceil(dist / 0.10)));
+          for (int s = 1; s < steps; ++s) {
+            const double t = static_cast<double>(s) / static_cast<double>(steps);
+            core::Pose2D p;
+            p.x = pose.x + t * (target.x - pose.x);
+            p.y = pose.y + t * (target.y - pose.y);
+            p.theta = bearing;
+            trimmed.push_back(p);
+            trimmed_legs.push_back(core::CleaningLeg::Transit);
+          }
+          for (size_t j = pick; j < route.size(); ++j) {
+            trimmed.push_back(route[j]);
+            trimmed_legs.push_back(legs[j]);
+          }
+          ROS_INFO("[coverage] 起步裁掉横向并线段: 沿当前朝向 %.1fdeg 直达 (%.2f,%.2f), "
+                   "共 %.2fm (%zu 点 -> %zu 点)",
+                   pose.theta * 57.2957795, target.x, target.y, dist,
+                   route.size(), trimmed.size());
+          route.swap(trimmed);
+          legs.swap(trimmed_legs);
+        }
+      }
+    }
+
     core::Path path;
     if (core::turnEvent(pose, route.front())) {
       route.insert(route.begin(),pose);
