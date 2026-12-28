@@ -418,7 +418,7 @@ movebase_default_speed: 1.2
 velocity_shaper_jerk_v: 4.0
 velocity_shaper_jerk_w: 8.0
 movebase_back_speed: 0.1
-movebase_rotate_speed: 0.9   # rad/s，原地旋转/末端对齐上限；旧 0.5 只有 max_velocity_theta 一半，转向很慢
+movebase_rotate_speed: 0.8   # rad/s，原地旋转/末端对齐上限（实机调试 0.8）
 movebase_stuck_timeout: 60.0
 movebase_goal_yaw_tolerance: 0.30
                                     # 原地转不开的窄处, 0.1 会让车一直转、被安全层清零 -> App 超时.
