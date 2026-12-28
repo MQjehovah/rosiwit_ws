@@ -281,7 +281,7 @@ rgbd_obstacle_topic_prefix: "/camera_"
 rgbd_obstacle_rate: 5.0              # 每路最高处理频率 Hz
 rgbd_obstacle_min_range: 0.3         # 距相机原点 3D 距离 m
 rgbd_obstacle_max_range: 3.0
-rgbd_obstacle_min_height: 0.10       # 相对车体基准高度 m (map z - robot z)
+rgbd_obstacle_min_height: 0.20       # 相对车体基准高度 m (map z - robot z)；右侧相机地面投影可达~0.14m，0.10 会把地面误判为障碍物
 rgbd_obstacle_max_height: 1.20
 rgbd_obstacle_voxel: 0.05            # xy 体素格边长 m
 rgbd_obstacle_min_cell_points: 2     # 单帧单格最少点数
