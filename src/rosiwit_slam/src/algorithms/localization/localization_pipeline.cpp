@@ -361,21 +361,47 @@ bool LocalizationPipeline::init(const std::string& config_path) {
         if (pl && pl["tilt_sigma_deg"]) m_tilt_sigma_deg = pl["tilt_sigma_deg"].as<double>(0.03);
         if (pl && pl["tilt_output"]) m_tilt_output = pl["tilt_output"].as<bool>(false);
     }
-    // ---- 电梯方案开关: localization.elevator.mode = none | amcl | amcl_primary | ndt (2026-12-10, ndt 2026-12-21) ----
-    // amcl: 之前的行为 —— AMCL 只经 /absolute_pose 绝对约束喂核心, 3D 主导, 进梯锁 z/roll/pitch.
-    // amcl_primary: 电梯期间 2D 主输出 (方案 B) —— 3D 只跑影子, z 取地图地面, 出梯后等 3D 稳定再接管.
-    // ndt: 同 amcl 的角色, 但 2D 位姿来自压扁的 3D 点云 + 2D NDT 配准 (试验模式, 不跑粒子滤波).
+    // ---- 2D 辅助定位的两条独立线 + provider (2026-12-28) ----
+    // localization.amcl.enabled / localization.ndt.enabled 分别控制 AMCL 线与 NDT 线;
+    // localization.elevator.provider (兼容旧 elevator.mode) = none | amcl | amcl_primary | ndt,
+    // 场景内二选一. ndt 线是否可用只看 ndt.enabled, 不被 amcl.enabled=false 一并关掉.
+    // amcl/amcl_primary: 2D 位姿经绝对约束喂核心 (primary 在电梯期间主输出, 3D 只跑影子).
+    // ndt: 同 amcl 的角色, 2D 位姿来自 NDT (source=2d_laser 或 3d_projection).
     // 开机读一次, 整轮跑同一种方案; 改完重启 slam 生效.
     {
         const YAML::Node el = loc["elevator"];
-        std::string ev = "amcl";
-        if (el && el["mode"]) ev = el["mode"].as<std::string>("amcl");
-        // 总开关 localization.use_2d_assist (缺省 true = 兼容老配置); false 时强制关闭所有 2D 定位辅助.
-        bool use_2d_assist = true;
+        std::string provider_raw;
+        std::string legacy_mode;
+        if (el && el["provider"] && el["provider"].IsScalar()) {
+            provider_raw = el["provider"].as<std::string>();
+        }
+        if (el && el["mode"] && el["mode"].IsScalar()) {
+            legacy_mode = el["mode"].as<std::string>();
+        }
+        const std::string ev = resolveElevatorProviderName(provider_raw, legacy_mode);
         const YAML::Node u2 = loc["use_2d_assist"];
-        if (u2 && u2.IsScalar()) use_2d_assist = u2.as<bool>(true);
+        const bool legacy_u2 = (u2 && u2.IsScalar()) ? u2.as<bool>(true) : true;
+        bool amcl_enabled = true;
+        const YAML::Node am = loc["amcl"];
+        if (am && am["enabled"] && am["enabled"].IsScalar()) {
+            amcl_enabled = am["enabled"].as<bool>(true);
+        } else if (u2 && u2.IsScalar()) {
+            amcl_enabled = legacy_u2;
+        }
+        bool ndt_enabled = true;
+        const YAML::Node nd = loc["ndt"];
+        if (nd && nd["enabled"] && nd["enabled"].IsScalar()) {
+            ndt_enabled = nd["enabled"].as<bool>(true);
+        } else if (u2 && u2.IsScalar()) {
+            ndt_enabled = legacy_u2;
+        }
+        // 旧总开关 localization.use_2d_assist=false 仍作为总关闭: 两条线都不生效.
+        if (u2 && u2.IsScalar() && !legacy_u2) {
+            amcl_enabled = false;
+            ndt_enabled = false;
+        }
         bool recognized = true;
-        m_elevator_mode = effectiveElevator2dMode(use_2d_assist, ev, &recognized);
+        m_elevator_mode = effectiveElevator2dMode(amcl_enabled, ndt_enabled, ev, &recognized);
         // 出梯交接最多等多久 (与 ROS1 侧同一个键, 默认 3.0s): 超时是"显式降级", 不是"接管成功".
         if (el && el["handover_timeout"]) {
             m_elevator_handover_cfg.handover_timeout =
@@ -385,11 +411,12 @@ bool LocalizationPipeline::init(const std::string& config_path) {
             m_elevator_handover_cfg.handover_timeout = 1.0;
         }
         if (!recognized) {
-            std::cerr << "[LocPipeline] unknown localization.elevator.mode '" << ev
+            std::cerr << "[LocPipeline] unknown localization.elevator.provider '" << ev
                       << "' (none|amcl|amcl_primary|ndt); using amcl (previous behavior)" << std::endl;
         }
-        std::cout << "[LocPipeline] 2d_assist=" << (use_2d_assist ? "on" : "off")
-                  << " elevator.mode=" << ev
+        std::cout << "[LocPipeline] amcl.enabled=" << (amcl_enabled ? "on" : "off")
+                  << " ndt.enabled=" << (ndt_enabled ? "on" : "off")
+                  << " provider=" << ev
                   << " effective_mode=" << elevator2dModeName(m_elevator_mode)
                   << " (2d_primary=" << (elevator2dIsPrimary(m_elevator_mode) ? 1 : 0)
                   << " handover_timeout=" << m_elevator_handover_cfg.handover_timeout << ")"

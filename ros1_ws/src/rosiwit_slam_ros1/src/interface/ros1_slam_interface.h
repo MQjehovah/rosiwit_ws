@@ -479,16 +479,16 @@ private:
     //   播种位姿 currentPoseSnapshot() (tick 写) + engine_.poseJumpSeq() (服务线程写, atomic)
     // 打开/关闭由应用层控制 (elevator_2d_gate.h): lift_type=1 (电梯前准备点) 打开, 0/-1 关闭;
     // 关闭后若 3D 还没恢复健康, 2D 位姿最多再提供 amcl_handover_timeout_ 秒等 3D 接管.
-    // ---- 电梯期间的 2D 定位 (配置段 localization.elevator.*, 2026-12-05; ndt 试验模式 2026-12-21) ----
-    //   mode: none = 关闭 (不做 2D 定位);
-    //         amcl = 本仓库自实现的粒子滤波 (默认): 位姿走核心的绝对约束通路.
-    //         ndt  = 压扁的 3D 点云 + 2D NDT 配准 (试验): 同上通路, 扫描来自 3D 雷达不是 /scan.
-    //   打开/关闭的时机由应用层控制 (elevator_2d_gate.h): lift_type=1 (电梯前准备点) 打开, 0/-1 关闭;
-    //   关闭只是"请求退出": 2D 位姿是否继续提供由核心的交接相位决定 (engine_.elevatorPhase(), 2026-12-25 E01),
-    //   3D 连续稳定被核心确认接管后才停.
-    bool use_2d_assist_ = true;                 // 总开关 localization.use_2d_assist (缺省 true 兼容旧配置; false = 关闭所有 2D 定位辅助)
-    std::string elevator_mode_;                 // 配置里的原文 (没配 = amcl)
-    bool amcl_enabled_ = false;                 // 总开关打开且 mode != none (派生): 2D 定位步骤是否运行
+    // ---- AMCL / NDT 两条独立辅助定位线 (2026-12-28) ----
+    //   localization.amcl.enabled: AMCL 线 (2D 激光 /scan + 粒子滤波)
+    //   localization.ndt.enabled : NDT 线 (2D NDT 配准, source=2d_laser 或 3d_projection)
+    //   localization.elevator.provider: none | amcl | amcl_primary | ndt, 场景内二选一.
+    // 两条线都可以用于电梯/长走廊/全局辅助定位的 2D 观测; 运行时只启用 provider 选中的一条.
+    // 打开/关闭的时机由应用层控制 (elevator_2d_gate.h): lift_type=1 (电梯前准备点) 打开, 0/-1 关闭;
+    // 关闭只是"请求退出": 2D 位姿是否继续提供由核心的交接相位决定 (engine_.elevatorPhase(), 2026-12-25 E01),
+    // 3D 连续稳定被核心确认接管后才停.
+    std::string elevator_mode_;                 // 生效模式名 (none | amcl | amcl_primary | ndt; 诊断/日志用)
+    bool aux2d_enabled_ = false;                // 生效 provider != none: 2D 定位步骤是否运行 (AMCL 或 NDT)
     double amcl_roi_radius_ = 50.0;             // AMCL 定位栅格 ROI 半径 (m): 大图只构建附近局部距离场; <=0 = 整图
     double amcl_handover_timeout_ = 3.0;        // 应用层关闭后等 3D 接管的参考时长 (s); 核心读同一个键判定交接超时, 这里只用于日志
     double amcl_init_sigma_xy_ = 0.3;        // 播种位置 sigma (m): 切图初值的位置精度
@@ -562,11 +562,13 @@ private:
     ros::Publisher amcl_particles_puber_;    // slam/debug/amcl_particles  PoseArray 1Hz (debug_publish)
     ros::Publisher amcl_pose_puber_;         // slam/debug/amcl_pose       PoseWithCovarianceStamped 每次更新
 
-    // ---- 电梯 2D 定位的 NDT 试验模式 (elevator.mode = ndt, 2026-12-21) ----
-    // 扫描不用 /scan, 而是 3D 雷达点云按高度带压扁成虚拟 2D 扫描 (lidarCloudCB -> ndt_pts_base_);
+    // ---- NDT 辅助定位线 (localization.ndt.enabled / source) ----
+    // source=3d_projection: 3D 雷达点云按高度带压扁成虚拟 2D 扫描 (lidarCloudCB -> ndt_pts_base_);
+    // source=2d_laser     : 复用 /scan 缓存的平面点 (planar_pts_base_).
     // 匹配用 Ndt2dLocalizer. 其余 (lift_type 门控 / 播种 / 门控 / 喂入绝对约束) 与 amcl 共用 amclStep
-    // 的同一套逻辑和 amcl_* 状态变量 (同一时刻只有一个生效).
-    bool ndt_mode_ = false;                        // 生效模式 = ndt (且 use_2d_assist 开)
+    // 的同一套逻辑和 amcl_* 状态变量 (同一时刻只有一个 provider 生效).
+    bool ndt_mode_ = false;                        // 生效模式 = ndt (且 localization.ndt.enabled 开)
+    bool ndt_source_2d_laser_ = false;             // true = 2d_laser; false = 3d_projection (压扁 3D 点云)
     std::string ndt_lidar_frame_ = "lidar";        // TF 里的雷达帧 fallback (~lidar_frame; 点云 header 可能是驱动自己的名字)
     double ndt_resolution_ = 0.5;                  // NDT 格边长 (m)
     double ndt_min_score_ = 0.5;                   // 平均 NDT 响应下限 (收敛质量)

@@ -129,7 +129,7 @@ bool buildAmclGrid(const nav_msgs::OccupancyGrid& src,
 }  // namespace
 
 void Ros1SlamInterface::scheduleAmclJob() {
-    if (!amcl_enabled_) return;
+    if (!aux2d_enabled_) return;
     if (amcl_job_busy_.exchange(true)) return;
     // 滤波器更新几 ms, 换图时建似然场几十 ms: 不放在发布线程上 (会顶住位姿/TF)
     aux_jobs_.submit(engine_, "pool", "amcl_step",
@@ -138,7 +138,7 @@ void Ros1SlamInterface::scheduleAmclJob() {
 }
 
 void Ros1SlamInterface::amclStep() {
-    if (!amcl_enabled_) return;
+    if (!aux2d_enabled_) return;
     if (slam_mode_ != SlamMode::LOCALIZATION) return;
     if (map_switch_busy_.load()) return;
     std::lock_guard<std::mutex> api_lk(g_amcl_api_mu);
@@ -146,10 +146,12 @@ void Ros1SlamInterface::amclStep() {
     const std::uint64_t job_gen = switch_gen_.load();
     // 电梯交接 / 绝对观测计数 (核心侧, 只读)
     const rosiwit_slam::ElevatorDiag ediag = engine_.elevatorDiag();
-    // 电梯 2D 定位的两种来源 (同一套播种/门控/喂入逻辑, 只换扫描来源与匹配器):
-    //   use_ndt=false: /scan (2D 激光) + AMCL 粒子滤波 (amcl / amcl_primary)
-    //   use_ndt=true : 压扁的 3D 点云 + 2D NDT 配准 (ndt 试验模式, 2026-12-21)
+    // 2D 辅助定位的两条独立线 (同一套播种/门控/喂入逻辑, 只换扫描来源与匹配器):
+    //   use_ndt=false        : AMCL 线 (/scan 2D 激光 + 粒子滤波, amcl / amcl_primary)
+    //   use_ndt=true         : NDT 线 (2D NDT 配准); 扫描来源由 ndt.source 决定:
+    //                          2d_laser = /scan, 3d_projection = 压扁的 3D 点云
     const bool use_ndt = ndt_mode_;
+    const bool ndt_from_3d = use_ndt && !ndt_source_2d_laser_;
     const char* tag = use_ndt ? "[ndt]" : "[amcl]";
     // 核心没开绝对约束 (localization.absolute.enabled=false) 时 onAbsolute 是空操作: 提供了也白提供.
     static bool warned_no_absolute = false;
@@ -161,8 +163,8 @@ void Ros1SlamInterface::amclStep() {
     }
 
     // ---- 0. 开关 ----
-    // 总开关打开且 elevator.mode != none 时: AMCL 常驻维护 (即使不在电梯场景, 也低频更新);
-    // 是否把 2D 位姿提供给核心由下面的场景门控 phase / feed_ok 决定.
+    // provider != none 且对应线 enabled 时: 2D 辅助定位常驻维护 (即使不在电梯场景, 也低频更新,
+    // 可在电梯 / 长走廊 / 全局辅助定位场景提供观测); 是否把 2D 位姿提供给核心由下面的场景门控 phase / feed_ok 决定.
     const auto st = engine_.localizationStatus();
     // "3D 健康" = 已锁定且匹配度不低于降级线. 轿厢内 fitness ~0.13, 属于不健康.
     // 2D 主模式 (mode=amcl_primary): 核心输出的 confidence 是 2D 的, 3D 只跑影子 —— 这里按
@@ -199,10 +201,12 @@ void Ros1SlamInterface::amclStep() {
         return;
     }
 
-    // ---- 1. 新扫描 (amcl: 与平面约束共用 /scan 点缓存; ndt: 压扁的 3D 点云虚拟扫描) ----
+    // ---- 1. 新扫描 ----
+    // amcl: 与平面约束共用 /scan 点缓存; ndt(3d_projection): 压扁的 3D 点云虚拟扫描;
+    // ndt(2d_laser): 同样复用 /scan 点缓存.
     std::vector<rosiwit_slam::PlanarPoint> pts;
     double sensor_x = 0.0, sensor_y = 0.0;
-    if (use_ndt) {
+    if (ndt_from_3d) {
         std::lock_guard<std::mutex> lk(ndt_scan_mu_);
         if (ndt_scan_seq_ == amcl_scan_seq_) return;
         pts = ndt_pts_base_;
@@ -675,7 +679,7 @@ void Ros1SlamInterface::amclStep() {
 
 void Ros1SlamInterface::onInitialPoseMsg(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg) {
     if (!msg) return;
-    if (!amcl_enabled_ || slam_mode_ != SlamMode::LOCALIZATION) {
+    if (!aux2d_enabled_ || slam_mode_ != SlamMode::LOCALIZATION) {
         engine_.applyInitPose(*msg, /*zero_if_insane=*/false, /*force_z_zero=*/false);
         return;
     }

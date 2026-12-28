@@ -122,19 +122,58 @@ Ros1SlamInterface::Ros1SlamInterface(ros::NodeHandle& nh, ros::NodeHandle& pnh,
             pnh_.param<std::string>("lidar_frame", corridor_landmark_lidar_frame_,
                                     corridor_landmark_lidar_frame_);
         }
-        // 2026-12-16: 总开关 localization.use_2d_assist.
-        // 缺省 true 保持旧配置行为不变; false 时所有 2D 定位辅助均不生效 (总开关优先于场景子开关).
-        use_2d_assist_ = true;
+        // 2026-12-28: AMCL / NDT 是两条独立的辅助定位线, 各有自己的 enabled 开关:
+        //   localization.amcl.enabled (默认 false: 关闭 AMCL/2D 激光定位)
+        //   localization.ndt.enabled  (默认 true) + localization.ndt.source = 2d_laser | 3d_projection
+        // 旧总开关 localization.use_2d_assist 仅在对应新键缺失时作为兼容回落.
+        bool amcl_line_enabled = true;
+        bool ndt_line_enabled = true;
+        rosiwit_slam::NdtSource ndt_source = rosiwit_slam::NdtSource::Projected3d;
         if (yc["localization"]) {
-            const YAML::Node u2 = yc["localization"]["use_2d_assist"];
-            if (u2 && u2.IsScalar()) use_2d_assist_ = u2.as<bool>(true);
+            const YAML::Node loc = yc["localization"];
+            const YAML::Node u2 = loc["use_2d_assist"];
+            const bool legacy_u2 = (u2 && u2.IsScalar()) ? u2.as<bool>(true) : true;
+            const YAML::Node am = loc["amcl"];
+            if (am && am["enabled"] && am["enabled"].IsScalar()) {
+                amcl_line_enabled = am["enabled"].as<bool>(true);
+            } else if (u2 && u2.IsScalar()) {
+                amcl_line_enabled = legacy_u2;
+            }
+            const YAML::Node nd = loc["ndt"];
+            if (nd && nd["enabled"] && nd["enabled"].IsScalar()) {
+                ndt_line_enabled = nd["enabled"].as<bool>(true);
+            } else if (u2 && u2.IsScalar()) {
+                ndt_line_enabled = legacy_u2;
+            }
+            if (nd && nd["source"] && nd["source"].IsScalar()) {
+                bool src_ok = true;
+                const std::string src_raw = nd["source"].as<std::string>();
+                ndt_source = rosiwit_slam::parseNdtSource(src_raw, &src_ok);
+                if (!src_ok) {
+                    ROS_WARN_STREAM("[ros1_slam] localization.ndt.source='" << src_raw
+                                    << "' unknown (2d_laser | 3d_projection) -> 3d_projection");
+                }
+            }
+            // 旧总开关 localization.use_2d_assist=false 仍作为总关闭: 两条线都不生效.
+            if (u2 && u2.IsScalar() && !legacy_u2) {
+                amcl_line_enabled = false;
+                ndt_line_enabled = false;
+            }
         }
-        // 2026-12-05: 电梯期间的 2D 定位 (配置段 localization.elevator). mode: none = 关闭; amcl = 默认.
+        ndt_source_2d_laser_ = (ndt_source == rosiwit_slam::NdtSource::Laser2d);
+        // 2026-12-05: 电梯/走廊/全局辅助定位的 2D provider (localization.elevator.provider;
+        // 兼容旧 localization.elevator.mode): none | amcl | amcl_primary | ndt.
         // "可信"口径与核心的绝对强锚共用 localization.absolute.strong_* (同一份 YAML, 核心直接读).
-        elevator_mode_ = "amcl";
+        std::string elevator_provider_raw;
+        std::string elevator_mode_legacy;
         if (yc["localization"] && yc["localization"]["elevator"]) {
             const YAML::Node el = yc["localization"]["elevator"];
-            if (el["mode"]) elevator_mode_ = el["mode"].as<std::string>();
+            if (el["provider"] && el["provider"].IsScalar()) {
+                elevator_provider_raw = el["provider"].as<std::string>();
+            }
+            if (el["mode"] && el["mode"].IsScalar()) {
+                elevator_mode_legacy = el["mode"].as<std::string>();
+            }
             if (el["roi_radius"]) amcl_roi_radius_ = el["roi_radius"].as<double>();
             if (el["handover_timeout"]) amcl_handover_timeout_ = el["handover_timeout"].as<double>();
             if (el["init_sigma_xy"]) amcl_init_sigma_xy_ = el["init_sigma_xy"].as<double>();
@@ -178,23 +217,32 @@ Ros1SlamInterface::Ros1SlamInterface(ros::NodeHandle& nh, ros::NodeHandle& pnh,
             if (sf["z_min"]) ndt_self_z_min_ = sf["z_min"].as<double>();
             if (sf["z_max"]) ndt_self_z_max_ = sf["z_max"].as<double>();
         }
-        // mode: none = 关闭 2D 定位; amcl = 之前的行为 (只经绝对约束, 3D 主导);
-        //       amcl_primary = 电梯期间 2D 主输出 (方案 B, 核心 localization.elevator.mode 同名开关);
-        //       ndt = 试验模式: 压扁 3D 点云 + 2D NDT 配准, 角色同 amcl.
+        // provider: none = 关闭 2D 辅助定位; amcl/amcl_primary = AMCL 线 (2D 激光粒子滤波);
+        //           ndt = NDT 线 (source=2d_laser 用 /scan, source=3d_projection 用压扁 3D 点云).
+        // 两条线独立启用/关闭, provider 在场景内二选一; 对应线关闭时退化为 none.
         bool mode_recognized = true;
-        const std::string elevator_mode_raw = elevator_mode_;
+        const std::string elevator_mode_raw =
+            rosiwit_slam::resolveElevatorProviderName(elevator_provider_raw, elevator_mode_legacy);
         const rosiwit_slam::Elevator2dMode elevator_mode =
-            rosiwit_slam::effectiveElevator2dMode(use_2d_assist_, elevator_mode_, &mode_recognized);
-        amcl_enabled_ = rosiwit_slam::elevator2dEnabled(elevator_mode);
+            rosiwit_slam::effectiveElevator2dMode(amcl_line_enabled, ndt_line_enabled,
+                                                  elevator_mode_raw, &mode_recognized);
+        aux2d_enabled_ = rosiwit_slam::elevator2dEnabled(elevator_mode);
         ndt_mode_ = rosiwit_slam::elevator2dUsesNdt(elevator_mode);
+        elevator_mode_ = rosiwit_slam::elevator2dModeName(elevator_mode);
         if (!mode_recognized) {
-            ROS_WARN_STREAM("[ros1_slam] localization.elevator.mode='" << elevator_mode_
+            ROS_WARN_STREAM("[ros1_slam] localization.elevator.provider='" << elevator_mode_raw
                              << "' unknown (none | amcl | amcl_primary | ndt) -> treated as amcl");
         }
-        if (!use_2d_assist_ && elevator_mode_raw != "none") {
-            ROS_WARN_STREAM("[ros1_slam] localization.use_2d_assist=false -> ignoring"
-                            " localization.elevator.mode='" << elevator_mode_raw
-                            << "'; 2D localization disabled");
+        if (elevator_mode == rosiwit_slam::Elevator2dMode::None && elevator_mode_raw != "none") {
+            const rosiwit_slam::Elevator2dMode parsed_provider =
+                rosiwit_slam::parseElevator2dMode(elevator_mode_raw);
+            if (parsed_provider == rosiwit_slam::Elevator2dMode::Ndt && !ndt_line_enabled) {
+                ROS_WARN_STREAM("[ros1_slam] localization.elevator.provider='ndt' but "
+                                "localization.ndt.enabled=false -> 2D assist disabled");
+            } else if (!amcl_line_enabled) {
+                ROS_WARN_STREAM("[ros1_slam] localization.elevator.provider='" << elevator_mode_raw
+                                << "' but localization.amcl.enabled=false -> 2D assist disabled");
+            }
         }
         const bool elevator_primary2d = rosiwit_slam::elevator2dIsPrimary(elevator_mode);
         if (yc["localization"] && yc["localization"]["absolute"]) {
@@ -202,11 +250,14 @@ Ros1SlamInterface::Ros1SlamInterface(ros::NodeHandle& nh, ros::NodeHandle& pnh,
             if (ab["strong_sigma"]) amcl_strong_sigma_ = ab["strong_sigma"].as<double>();
             if (ab["strong_yaw_sigma"]) amcl_strong_yaw_sigma_ = ab["strong_yaw_sigma"].as<double>();
         }
-        std::cout << "[ros1_slam] 2d_assist=" << (use_2d_assist_ ? "on" : "off")
-                  << " elevator: mode=" << elevator_mode_raw
+        std::cout << "[ros1_slam] 2d: amcl.enabled=" << (amcl_line_enabled ? "on" : "off")
+                  << " ndt.enabled=" << (ndt_line_enabled ? "on" : "off")
+                  << " ndt.source=" << rosiwit_slam::ndtSourceName(ndt_source)
+                  << " provider=" << elevator_mode_raw
+                  << " effective=" << elevator_mode_
                   << " (core_2d_primary=" << (elevator_primary2d ? "on" : "off") << ")"
-                  << (amcl_enabled_ ? "" : " (2D localization off)")
-                  << (ndt_mode_ ? " (ndt: flattened 3D cloud -> 2D NDT)" : "")
+                  << (aux2d_enabled_ ? "" : " (2D localization off)")
+                  << (ndt_mode_ ? " (ndt: 2D NDT)" : "")
                   << " amcl_roi_radius=" << amcl_roi_radius_ << "m"
                   << " core_absolute=" << (engine_.useAbsolute() ? "on" : "off")
                   << " handover_timeout=" << amcl_handover_timeout_
@@ -215,21 +266,22 @@ Ros1SlamInterface::Ros1SlamInterface(ros::NodeHandle& nh, ros::NodeHandle& pnh,
                   << " particles=" << amcl_min_particles_ << "~" << amcl_max_particles_ << std::endl;
         if (ndt_mode_) {
             pnh_.param<std::string>("lidar_frame", ndt_lidar_frame_, ndt_lidar_frame_);
-            std::cout << "[ros1_slam] ndt: z band " << ndt_z_min_ << "~" << ndt_z_max_
+            std::cout << "[ros1_slam] ndt: source=" << rosiwit_slam::ndtSourceName(ndt_source)
+                      << " z band " << ndt_z_min_ << "~" << ndt_z_max_
                       << "m (base_link), range " << ndt_scan_min_range_ << "~" << ndt_scan_max_range_
                       << "m, bin " << ndt_scan_bin_rad_ * 180.0 / M_PI << "deg, resolution "
                       << ndt_resolution_ << "m, min_score " << ndt_min_score_
                       << ", self_filter=" << (ndt_self_filter_ ? "on" : "off") << std::endl;
         }
-        if (amcl_enabled_ && !engine_.useAbsolute()) {
-            ROS_WARN_STREAM("[ros1_slam] localization.elevator.mode=" << elevator_mode_
+        if (aux2d_enabled_ && !engine_.useAbsolute()) {
+            ROS_WARN_STREAM("[ros1_slam] localization.elevator.provider=" << elevator_mode_
                             << " but localization.absolute.enabled=false: the 2D pose is ignored by"
                                " the core"
                             << (elevator_primary2d ? " (2D primary needs it; core falls back to amcl)" : ""));
         }
-        // ndt 模式: 订阅 3D 雷达点云 (与引擎订阅同一话题), 压扁成虚拟 2D 扫描. initSub() 在配置解析之前
-        // 已跑过, 所以放在这里订阅.
-        if (ndt_mode_) {
+        // ndt source=3d_projection: 订阅 3D 雷达点云 (与引擎订阅同一话题), 压扁成虚拟 2D 扫描.
+        // initSub() 在配置解析之前已跑过, 所以放在这里订阅. source=2d_laser 走 /scan 缓存, 不订阅点云.
+        if (ndt_mode_ && !ndt_source_2d_laser_) {
             const std::string lidar_topic = engine_.lidarTopic();
             if (!lidar_topic.empty()) {
                 lidar_scan_sub_ = nh_.subscribe<sensor_msgs::PointCloud2>(

@@ -473,13 +473,13 @@ TEST(SiteConfig, EffectiveFileReadsExactlyLikeFactoryPlusSite) {
         "  \"localization\": {\n"
         "    \"matcher\": { \"inlier_dist\": 0.4 },\n"                          // 双精度 (出厂 0.3)
         "    \"corridor\": { \"enabled\": false },\n"                           // 布尔 (出厂 true)
-        "    \"elevator\": { \"mode\": \"none\" }\n"                             // 字符串 (出厂 amcl)
+        "    \"elevator\": { \"provider\": \"none\" }\n"                        // 字符串 (出厂 ndt)
         "  }\n"
         "}\n");
     ASSERT_DOUBLE_EQ(fac["global"]["input"]["acc_scale"].as<double>(), 1.0);
     ASSERT_DOUBLE_EQ(fac["localization"]["matcher"]["inlier_dist"].as<double>(), 0.3);
     ASSERT_TRUE(fac["localization"]["corridor"]["enabled"].as<bool>());
-    ASSERT_EQ(fac["localization"]["elevator"]["mode"].as<std::string>(), "amcl");
+    ASSERT_EQ(fac["localization"]["elevator"]["provider"].as<std::string>(), "ndt");
     ASSERT_EQ(fac["global"]["extrinsics"]["imu_lidar_translation"].size(), 3u);                         // 出厂 [0.0, 0.0, 0.0], 与覆盖 [0.1, 0.2, 0.3] 不同
     ASSERT_DOUBLE_EQ(fac["global"]["extrinsics"]["imu_lidar_translation"][2].as<double>(), 0.0);
 
@@ -499,7 +499,7 @@ TEST(SiteConfig, EffectiveFileReadsExactlyLikeFactoryPlusSite) {
     expected["global"]["input"]["acc_scale"] = 9;
     expected["localization"]["matcher"]["inlier_dist"] = 0.4;
     expected["localization"]["corridor"]["enabled"] = false;
-    expected["localization"]["elevator"]["mode"] = "none";
+    expected["localization"]["elevator"]["provider"] = "none";
 
     std::map<std::string, std::string> got, want;
     flatten(YAML::LoadFile(out), "", got);
@@ -589,6 +589,18 @@ TEST(SiteConfig, FactoryScanFBandLivesUnderGlobalOutput) {
     EXPECT_FALSE(fac["scan_f_map"]) << "top-level scan_f_map must be gone";
     EXPECT_FALSE(fac["global"]["scan_f_map"])
         << "global.scan_f_map must be gone (the key lives in global.output.scan_f_map)";
+}
+
+// 2026-12-28: 出厂默认关闭 AMCL 线、开启 NDT 线 (电梯 provider=ndt, 3D 点云压扁).
+TEST(SiteConfig, FactoryDefaultUsesNdtForElevatorWithAmclOff) {
+    const YAML::Node n = YAML::LoadFile(std::string(ROSIWIT_ROS1_CONFIG_DIR) + "/default.yaml");
+    const YAML::Node loc = n["localization"];
+    ASSERT_TRUE(loc && loc["amcl"] && loc["ndt"] && loc["elevator"]);
+    EXPECT_FALSE(loc["amcl"]["enabled"].as<bool>());
+    EXPECT_TRUE(loc["ndt"]["enabled"].as<bool>());
+    EXPECT_EQ(loc["ndt"]["source"].as<std::string>(), "3d_projection");
+    EXPECT_EQ(loc["elevator"]["provider"].as<std::string>(), "ndt");
+    EXPECT_FALSE(loc["corridor"]["use_2d_assist"].as<bool>());
 }
 
 // ---------------- 落盘: 决定核心/接口层读哪个文件 ----------------

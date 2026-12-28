@@ -44,8 +44,10 @@ void Ros1SlamInterface::laserScanCB(const sensor_msgs::LaserScan::ConstPtr& msg)
 
     // C2b: 同时缓存 base 系 2D 点, 供平面匹配约束 / AMCL 使用 (只在定位模式下).
     // 过滤与导航侧一致: 丢弃过近的自反射和过远的噪声.
-    if ((planar_constraint_enabled_ || amcl_enabled_) && slam_mode_ == SlamMode::LOCALIZATION &&
-        msg && msg->ranges.size() >= 20) {
+    // /scan 缓存给: 平面约束 / AMCL 线 / NDT 线(source=2d_laser). NDT(3d_projection) 不需要 /scan.
+    if ((planar_constraint_enabled_ ||
+         (aux2d_enabled_ && (!ndt_mode_ || ndt_source_2d_laser_))) &&
+        slam_mode_ == SlamMode::LOCALIZATION && msg && msg->ranges.size() >= 20) {
         geometry_msgs::TransformStamped tf;
         bool have_tf = !msg->header.frame_id.empty() &&
                        msg->header.frame_id == "base_link";
@@ -154,14 +156,14 @@ void Ros1SlamInterface::laserScanCB(const sensor_msgs::LaserScan::ConstPtr& msg)
 }
 
 // ----------------------------------------------------------------------------
-// 3D 雷达点云压扁成"虚拟 2D 扫描" (电梯定位试验模式 elevator.mode = ndt, 2026-12-21)
+// 3D 雷达点云压扁成"虚拟 2D 扫描" (NDT 线 source=3d_projection, 2026-12-21)
 //   变换到 base_link -> 取高度带 [ndt_z_min_, ndt_z_max_] (去掉地面/天花板) -> 去掉车体自身盒
 //   (与 mapping.frontend.self_filter 同一组数) -> 投影到 xy -> 按方位角分箱, 每箱取最近点 (像一帧
 //   2D 激光扫描: 角度均匀、每个方向一个最近回波) -> 存 ndt_pts_base_ (车体系点) 给 amclStep 的
 //   ndt 路径用. 只在 ndt 模式订阅 (lidar_scan_sub_); 其它模式零开销.
 // ----------------------------------------------------------------------------
 void Ros1SlamInterface::lidarCloudCB(const sensor_msgs::PointCloud2::ConstPtr& msg) {
-    if (!ndt_mode_ || !msg) return;
+    if (!ndt_mode_ || ndt_source_2d_laser_ || !msg) return;
     if (slam_mode_ != SlamMode::LOCALIZATION) return;
     // 字段偏移 (万集点云: x/y/z float32)
     int ox = -1, oy = -1, oz = -1;
@@ -272,7 +274,7 @@ void Ros1SlamInterface::chassisOdomCB(const nav_msgs::Odometry::ConstPtr& msg) {
     // AMCL 的运动模型输入: 带时间戳的里程计队列 (滤波器只取增量).
     // 2026-12-25 (E06): 以前只留最新一帧, 2D 定位任务取到的是"处理时刻"的轮速位姿, 而扫描是几十~几百
     // 毫秒前采的 —— 车在动时先验带着 v x 延迟 的误差. 现在按时间存, 由 2D 任务插值到扫描时刻.
-    if (amcl_enabled_) {
+    if (aux2d_enabled_) {
         const auto& q = msg->pose.pose.orientation;
         const double yaw = std::atan2(2.0 * (q.w * q.z + q.x * q.y),
                                       1.0 - 2.0 * (q.y * q.y + q.z * q.z));
@@ -348,12 +350,12 @@ void Ros1SlamInterface::liftTypeCB(const std_msgs::String::ConstPtr& msg) {
     // 电梯期间 2D 定位的开关 (2026-12-05, 沿用旧 xz_3d_slam 的协议):
     //   1 = 电梯前准备点 -> 打开 AMCL (并从当前位姿重新播种); 0 / -1 -> 关闭, 等 3D 接管.
     // 同时把电梯状态给核心: 进梯记 z, 期间 2D 位姿只解 x/y/yaw, z/roll/pitch 锁住 (2026-12-09).
-    // 总开关 localization.use_2d_assist=false 时: 不把电梯 2D 状态/open 请求送进核心/AMCL.
-    engine_.setElevatorActive(use_2d_assist_ &&
+    // 2D 辅助定位未启用 (provider=none 或对应线 enabled=false) 时: 不把电梯 2D 状态/open 请求送进核心/定位步骤.
+    engine_.setElevatorActive(aux2d_enabled_ &&
                               area_type == rosiwit_slam::kElevatorAreaTypeOn);
     const double now = ros::WallTime::now().toSec();
     bool changed = false, opened = false;
-    if (use_2d_assist_) {
+    if (aux2d_enabled_) {
         std::lock_guard<std::mutex> lk(amcl_gate_mu_);
         changed = amcl_gate_.onAreaType(area_type, now, amcl_handover_timeout_);
         opened = changed && amcl_gate_.phase == rosiwit_slam::Elevator2dPhase::Active;

@@ -457,6 +457,16 @@ mapping:
     line_min_len_m: 0.0 # Hough线段最小长度(m)
     axis_snap: false # Hough线段吸附水平/垂直
 localization:
+  # ---- 2D 辅助定位的两条独立线 (2026-12-28) ----
+  # AMCL 线: 2D 激光 (/scan) + 粒子滤波; 可用于电梯/长走廊/全局辅助定位.
+  # NDT 线 : 2D NDT 配准; source=2d_laser 用 /scan, source=3d_projection 用 3D 点云压扁的虚拟扫描.
+  # 两条线都有独立的 enabled; 场景内二选一, 由 localization.elevator.provider 指定.
+  # 默认关闭 AMCL (常规 2D 激光定位), 开启 NDT (电梯用 3d_projection).
+  amcl:
+    enabled: false
+  ndt:
+    enabled: true
+    source: 3d_projection     # 2d_laser | 3d_projection
   # 定位链路的 odom 用法: none | fuse. 单一开关 (合并原 motion_prior.use_odom):
   # fuse = motion_prior 吸收 /odom 平移 + pose_fusion=eskf 吸收 odom 速度观测.
   # 仍需 global.input.use_odom 负责订阅.
@@ -907,7 +917,7 @@ localization:
     belief_max_predict_step_m: 1.0  # 单帧运动预测位移上限, 超过视为跳变重置 (m)
     belief_consistency_m: 0.8       # 3D 纵向观测与后验一致性窗口 (m)
     belief_release_frames: 10       # 连续可观且一致的 3D 帧数 -> 释放保持
-    use_2d_assist: false     # 长走廊独立开关: false = 走廊退化态不接入 2D(AMCL/NDT) 绝对观测 (默认关闭常规 2D)
+    use_2d_assist: false     # 长走廊独立开关: false = 走廊退化态不接入 2D(AMCL/NDT) 绝对观测; 用哪条线由 elevator.provider 二选一 (默认关闭常规 2D)
     ratio_enter: 0.06        # trans_ratio (λmin/λmax, 平移块) 低于此判退化
     suspect_frames: 10       # 连续退化帧数 -> Suspect
     enter_travel_m: 2.0      # 退化期间沿弱轴累计位移 (m) -> Corridor
@@ -1171,20 +1181,25 @@ localization:
     corridor_weak_min_sigma_m: 0.15   # 弱轴观测 sigma 下限 (m)
     corridor_weak_max_step_m: 0.25    # 单次确认更新的沿轴步长上限 (m)
 
-  # ---- 电梯 (elevator): 电梯期间的 2D 定位 (2026-12-05) ----
-  # mode: none          = 关闭, 不做 2D 定位, 定位全程只靠 3D.
-  #       amcl          = 之前的行为: 2D 激光粒子滤波 (仓库自实现 algorithms/localization/amcl)
-  #                       用 /scan 对栅格图 (切图载入的 PGM, 0.05m) 定位, 位姿经上面的绝对约束通路
-  #                       进入核心 (absolute.enabled 必须为 true); 3D 主导, 进梯锁 z/roll/pitch.
-  #       amcl_primary  = 2D 主模式 (方案 B, 2026-12-10): 电梯期间 AMCL 位姿直接当主输出, 3D 只跑
-  #                       影子, z 取当前地图地面 (不锁 z); 出梯后状态 INIT 等 3D, 3D 连续 15 帧
-  #                       稳定 (fitness>=0.8, inliers>=300, 与 2D 差<=0.3m/3deg) 才一次性接管.
-  #                       同样要求 absolute.enabled=true; 否则核心告警并退回 amcl 的行为.
-  #       ndt           = 默认 (2026-12-21): 扫描不用 /scan, 而是把 3D 雷达点云按高度带压扁成
-  #                       虚拟 2D 扫描 (见下面的 ndt 段), 匹配器用 2D NDT (确定性 Gauss-Newton,
-  #                       对齐旧 xz_3d_slam 的 2D NDT 做法); 角色与提供策略同 amcl (3D 主导,
-  #                       位姿经绝对约束喂核心, 非主模式). absolute.enabled 同样要 true.
-  # 开机读一次, 整轮跑同一种方案; 改完重启 slam 生效. 写错的值按 amcl 处理并告警.
+  # ---- 2D 辅助定位 provider (localization.elevator, 2026-12-05 / 2026-12-28) ----
+  # provider: none          = 关闭, 不做 2D 辅助定位, 定位全程只靠 3D.
+  #           amcl          = AMCL 线 (需 localization.amcl.enabled=true): 2D 激光粒子滤波
+  #                           (仓库自实现 algorithms/localization/amcl) 用 /scan 对栅格图
+  #                           (切图载入的 PGM, 0.05m) 定位, 位姿经上面的绝对约束通路进入核心
+  #                           (absolute.enabled 必须为 true); 3D 主导, 进梯锁 z/roll/pitch.
+  #           amcl_primary  = 2D 主模式 (方案 B, 2026-12-10): 电梯期间 AMCL 位姿直接当主输出,
+  #                           3D 只跑影子, z 取当前地图地面 (不锁 z); 出梯后状态 INIT 等 3D,
+  #                           3D 连续 15 帧稳定 (fitness>=0.8, inliers>=300, 与 2D 差<=0.3m/3deg)
+  #                           才一次性接管. 同样要求 absolute.enabled=true; 否则核心告警并退回
+  #                           amcl 的行为.
+  #           ndt           = 默认: NDT 线 (需 localization.ndt.enabled=true); 扫描来源由
+  #                           localization.ndt.source 决定 (2d_laser = /scan, 3d_projection =
+  #                           3D 雷达点云压扁的虚拟 2D 扫描), 匹配器用 2D NDT (确定性
+  #                           Gauss-Newton); 角色与提供策略同 amcl (3D 主导, 位姿经绝对约束
+  #                           喂核心, 非主模式). absolute.enabled 同样要 true.
+  # 两条线独立启用/关闭; provider 场景内二选一, 对应线 enabled=false 时退化为 none.
+  # 开机读一次, 整轮跑同一种方案; 改完重启 slam 生效. 旧键 localization.elevator.mode 兼容读取.
+  # 写错的值按 amcl 处理并告警.
   # 为什么需要: 轿厢里斜装的 3D 雷达对底图的匹配度只有 ~0.13, 3D 定位给不出证据; 2D 激光在离地
   #   0.115m 看到轿厢完整的三面墙. (实测数据见 docs/superpowers/plans/2026-12-05-scan-grid-elevator-localization.md)
   # 开关由应用层的 lift_type 控制 (沿用旧 xz_3d_slam 的协议, std_msgs/String, 纯数字或
@@ -1201,7 +1216,7 @@ localization:
   # 单测: test_amcl_localizer / test_ndt2d_localizer / test_absolute_anchor / test_elevator_gate;
   # 诊断: 日志 [amcl] / [ndt] 行 (1Hz), 话题 slam/debug/amcl_pose (每次更新) / amcl_particles (debug_publish).
   elevator:
-    mode: ndt
+    provider: ndt               # none | amcl | amcl_primary | ndt (场景内二选一; 需对应线 enabled)
     handover_timeout: 3.0       # 应用层关闭后, 等 3D 接管的最多时间 (s)
     init_sigma_xy: 0.3           # 播种位置 sigma (m): 切图初值 / 核心位姿的位置精度
     init_sigma_yaw_deg: 10.0     # 播种航向 sigma (deg): 航向由上层给, 先验可信. 不要设大:
@@ -1224,7 +1239,7 @@ localization:
       odom_alpha: 0.2            # 里程计模型噪声 alpha1..4 (同一个值; 前进 / 倒车对称, 同参考实现)
       recovery: true             # 丢失后注入随机粒子找回 (主模式似然比基线降 >15% 才注入; 回放里轿厢内
                                  #   和倒车出舱全程为 0)
-    ndt:                         # mode=ndt 时生效的压扁/配准参数 (不配的用代码默认值)
+    ndt:                         # provider=ndt (source=3d_projection) 时生效的压扁/配准参数 (不配的用代码默认值)
       z_min: 0.20                # 压扁高度带 (base_link z, m): 去掉地面 (0) / 天花板
       z_max: 2.20
       scan_min_range: 0.25       # 虚拟扫描水平距离范围 (m, 从 3D 雷达原点算)

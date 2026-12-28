@@ -52,24 +52,30 @@ inline bool parseAreaType(const std::string& payload, int& area_type) {
     return true;
 }
 
-// ---- localization.elevator.mode: 电梯期间 2D 定位用哪套方案 (2026-12-10) ----
-//   none          不做 2D 定位, 全程只靠 3D
-//   amcl          之前的行为 (默认): AMCL 只经 /absolute_pose 绝对约束喂核心, 3D 主导;
-//                 进梯锁 z/roll/pitch
+// ---- localization.elevator.provider (兼容旧 mode): 场景内 2D 辅助定位二选一 (2026-12-28) ----
+//   none          不做 2D 辅助定位, 全程只靠 3D
+//   amcl          AMCL 线 (需 localization.amcl.enabled=true): 2D 激光 /scan + 粒子滤波,
+//                 位姿经 /absolute_pose 绝对约束喂核心, 3D 主导; 进梯锁 z/roll/pitch
 //   amcl_primary  2D 主模式 (方案 B): 电梯期间 AMCL 位姿直接当主输出, 3D 只跑影子,
 //                 z 取地图地面; 出梯后等 3D 连续稳定再接管
-//   ndt           试验模式 (2026-12-21): 扫描不用 /scan, 而是把 3D 点云按高度带压扁成虚拟 2D 扫描,
-//                 匹配器用 2D NDT (确定性 Gauss-Newton, 对齐旧 xz_3d_slam 的 2D NDT 做法);
-//                 角色同 amcl (3D 主导, 位姿经绝对约束喂核心, 非主模式)
-// 开机读一次, 整轮跑同一种方案; 改完重启 slam 生效.
+//   ndt           NDT 线 (需 localization.ndt.enabled=true): 2D NDT 配准 (确定性 Gauss-Newton);
+//                 扫描来源由 localization.ndt.source 决定 (2d_laser = /scan, 3d_projection =
+//                 3D 点云按高度带压扁成虚拟 2D 扫描); 角色同 amcl (3D 主导, 非主模式)
+// AMCL 与 NDT 两条线独立开关; 开机读一次, 整轮跑同一种方案; 改完重启 slam 生效.
 enum class Elevator2dMode { None, Amcl, AmclPrimary, Ndt };
 
-/// 解析 localization.elevator.mode. 缺省 / 空串 = amcl (老配置行为不变).
-/// 未识别的值按 amcl 处理, 并通过 *recognized=false 让调用方告警.
-inline Elevator2dMode parseElevator2dMode(const std::string& s, bool* recognized = nullptr) {
+inline std::string trimElevatorGateText(const std::string& s) {
     std::string t = s;
     while (!t.empty() && (t.front() == ' ' || t.front() == '\t' || t.front() == '\r' || t.front() == '\n')) t.erase(t.begin());
     while (!t.empty() && (t.back() == ' ' || t.back() == '\t' || t.back() == '\r' || t.back() == '\n')) t.pop_back();
+    return t;
+}
+
+/// 解析 localization.elevator.provider / 旧 localization.elevator.mode:
+/// none | amcl | amcl_primary | ndt. 缺省 / 空串 = amcl (老配置行为不变).
+/// 未识别的值按 amcl 处理, 并通过 *recognized=false 让调用方告警.
+inline Elevator2dMode parseElevator2dMode(const std::string& s, bool* recognized = nullptr) {
+    const std::string t = trimElevatorGateText(s);
     if (t.empty() || t == "amcl") {
         if (recognized) *recognized = true;
         return Elevator2dMode::Amcl;
@@ -90,13 +96,55 @@ inline Elevator2dMode parseElevator2dMode(const std::string& s, bool* recognized
     return Elevator2dMode::Amcl;
 }
 
-/// 总开关 localization.use_2d_assist: false 时所有 2D 定位辅助一律关闭,
-/// 无视 elevator.mode 的配置 (总开关优先). 缺省 true = 旧配置行为不变.
-inline Elevator2dMode effectiveElevator2dMode(bool use_2d_assist,
+/// 新键 localization.elevator.provider 优先; 没配时兼容旧 localization.elevator.mode.
+/// 两者都空时保持旧默认 amcl. 若新键写 amcl 而旧 mode 仍写 amcl_primary, 保留主模式语义.
+inline std::string resolveElevatorProviderName(const std::string& provider,
+                                               const std::string& legacy_mode) {
+    const std::string p = trimElevatorGateText(provider);
+    const std::string m = trimElevatorGateText(legacy_mode);
+    if (!p.empty()) {
+        if (p == "amcl" && m == "amcl_primary") return m;
+        return p;
+    }
+    return m.empty() ? std::string("amcl") : m;
+}
+
+/// NDT 辅助定位线的扫描来源:
+///   2d_laser       = /scan 2D 激光 (与 AMCL 同源, 但用 NDT 配准)
+///   3d_projection  = 3D 点云按高度带压扁成虚拟 2D 扫描 (默认, 兼容现有 NDT)
+enum class NdtSource { Laser2d, Projected3d };
+
+inline NdtSource parseNdtSource(const std::string& s, bool* recognized = nullptr) {
+    const std::string t = trimElevatorGateText(s);
+    if (t.empty() || t == "3d_projection") {
+        if (recognized) *recognized = true;
+        return NdtSource::Projected3d;
+    }
+    if (t == "2d_laser") {
+        if (recognized) *recognized = true;
+        return NdtSource::Laser2d;
+    }
+    if (recognized) *recognized = false;
+    return NdtSource::Projected3d;
+}
+
+inline const char* ndtSourceName(NdtSource s) {
+    return s == NdtSource::Laser2d ? "2d_laser" : "3d_projection";
+}
+
+/// 两条独立的辅助定位线: localization.amcl.enabled / localization.ndt.enabled.
+/// provider 只负责在电梯/长走廊/全局辅助场景里二选一, 对应线关闭时退化为 none;
+/// ndt 线是否可用只看 ndt.enabled, 不被 amcl.enabled=false 一并关掉.
+inline Elevator2dMode effectiveElevator2dMode(bool amcl_enabled,
+                                             bool ndt_enabled,
                                              const std::string& raw,
                                              bool* recognized = nullptr) {
     const Elevator2dMode m = parseElevator2dMode(raw, recognized);
-    return use_2d_assist ? m : Elevator2dMode::None;
+    if (m == Elevator2dMode::Ndt) return ndt_enabled ? m : Elevator2dMode::None;
+    if (m == Elevator2dMode::Amcl || m == Elevator2dMode::AmclPrimary) {
+        return amcl_enabled ? m : Elevator2dMode::None;
+    }
+    return Elevator2dMode::None;
 }
 
 /// 这个模式要不要跑 2D 定位步骤 (amcl / amcl_primary / ndt 都跑; none 不跑).

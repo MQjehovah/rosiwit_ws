@@ -82,20 +82,58 @@ TEST(ElevatorGate, UnknownModeFallsBackToAmcl) {
     }
 }
 
-// 总开关 localization.use_2d_assist=false: 无论 elevator.mode 配成什么都强制 none.
-TEST(ElevatorGate, MasterSwitchOffForcesNone) {
-    for (const char* raw : {"none", "amcl", "amcl_primary", "ndt", "unknown"}) {
-        bool recognized = true;
-        EXPECT_EQ(effectiveElevator2dMode(false, raw, &recognized), Elevator2dMode::None) << raw;
-    }
-    // 总开关打开时沿用原有解析与告警语义.
-    bool recognized = false;
-    EXPECT_EQ(effectiveElevator2dMode(true, "", &recognized), Elevator2dMode::Amcl);
+// AMCL 与 NDT 是两条独立的线: 关闭 AMCL 只禁用 amcl/amcl_primary, 不影响 NDT;
+// 关闭 NDT 只禁用 ndt, 不影响 AMCL. provider 在场景内二选一.
+TEST(ElevatorGate, LinesAreIndependent) {
+    bool recognized = true;
+    // amcl.enabled=false, ndt.enabled=true: ndt 仍然生效.
+    EXPECT_EQ(effectiveElevator2dMode(false, true, "amcl", &recognized), Elevator2dMode::None);
     EXPECT_TRUE(recognized);
-    EXPECT_EQ(effectiveElevator2dMode(true, "amcl_primary", &recognized), Elevator2dMode::AmclPrimary);
+    EXPECT_EQ(effectiveElevator2dMode(false, true, "amcl_primary", &recognized), Elevator2dMode::None);
+    EXPECT_EQ(effectiveElevator2dMode(false, true, "ndt", &recognized), Elevator2dMode::Ndt);
     EXPECT_TRUE(recognized);
-    EXPECT_EQ(effectiveElevator2dMode(true, "bad", &recognized), Elevator2dMode::Amcl);
+    // ndt.enabled=false, amcl.enabled=true: amcl 仍然生效.
+    EXPECT_EQ(effectiveElevator2dMode(true, false, "ndt", &recognized), Elevator2dMode::None);
+    EXPECT_TRUE(recognized);
+    EXPECT_EQ(effectiveElevator2dMode(true, false, "amcl", &recognized), Elevator2dMode::Amcl);
+    EXPECT_EQ(effectiveElevator2dMode(true, false, "amcl_primary", &recognized), Elevator2dMode::AmclPrimary);
+    EXPECT_EQ(effectiveElevator2dMode(false, false, "ndt", &recognized), Elevator2dMode::None);
+    EXPECT_EQ(effectiveElevator2dMode(false, false, "amcl", &recognized), Elevator2dMode::None);
+    // 两条线都开时沿用原有解析与告警语义.
+    recognized = false;
+    EXPECT_EQ(effectiveElevator2dMode(true, true, "", &recognized), Elevator2dMode::Amcl);
+    EXPECT_TRUE(recognized);
+    EXPECT_EQ(effectiveElevator2dMode(true, true, "amcl_primary", &recognized), Elevator2dMode::AmclPrimary);
+    EXPECT_TRUE(recognized);
+    EXPECT_EQ(effectiveElevator2dMode(true, true, "bad", &recognized), Elevator2dMode::Amcl);
     EXPECT_FALSE(recognized);
+    EXPECT_EQ(effectiveElevator2dMode(true, true, "none", &recognized), Elevator2dMode::None);
+    EXPECT_TRUE(recognized);
+}
+
+// provider 新键优先, 缺省回落到旧 mode; 都缺省保持 amcl.
+TEST(ElevatorGate, ResolvesProviderWithLegacyModeFallback) {
+    EXPECT_EQ(resolveElevatorProviderName("ndt", "amcl"), "ndt");
+    EXPECT_EQ(resolveElevatorProviderName("", "ndt"), "ndt");
+    EXPECT_EQ(resolveElevatorProviderName("", "amcl_primary"), "amcl_primary");
+    EXPECT_EQ(resolveElevatorProviderName("", ""), "amcl");
+    // 新键写 amcl 而旧 mode 仍写 amcl_primary: 保留主模式语义.
+    EXPECT_EQ(resolveElevatorProviderName("amcl", "amcl_primary"), "amcl_primary");
+}
+
+// NDT 扫描来源: 2d_laser (/scan) | 3d_projection (压扁 3D 点云, 默认).
+TEST(ElevatorGate, ParsesNdtSource) {
+    bool recognized = false;
+    EXPECT_EQ(parseNdtSource("2d_laser", &recognized), NdtSource::Laser2d);
+    EXPECT_TRUE(recognized);
+    EXPECT_EQ(parseNdtSource(" 3d_projection ", &recognized), NdtSource::Projected3d);
+    EXPECT_TRUE(recognized);
+    EXPECT_EQ(parseNdtSource("", &recognized), NdtSource::Projected3d);
+    EXPECT_TRUE(recognized);
+    EXPECT_EQ(parseNdtSource("scan", &recognized), NdtSource::Projected3d);
+    EXPECT_FALSE(recognized);
+    EXPECT_STREQ(ndtSourceName(NdtSource::Laser2d), "2d_laser");
+    EXPECT_STREQ(ndtSourceName(NdtSource::Projected3d), "3d_projection");
 }
 
 // none 不开 2D 定位步骤; amcl / amcl_primary / ndt 都开; 只有 amcl_primary 切核心的 2D 主模式.
