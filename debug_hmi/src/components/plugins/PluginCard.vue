@@ -5,52 +5,37 @@
         v-if="mode === 'sidebar'"
         class="pc-grip"
         draggable="true"
-        title="拖到中间画布"
+        title="拖动排序或拖到画布"
         @dragstart="emit('dragstart', $event)"
+        @dragend="emit('dragend')"
         >⠿</span
       >
       <span class="pc-title" :title="plugin.topic">{{ plugin.title }}</span>
       <span v-if="isTool" class="pc-tool-tag">工具</span>
       <code v-if="plugin.topic && !isTool" class="pc-topic" :title="plugin.topic">{{ plugin.topic }}</code>
       <span v-if="!isTool" class="pc-age">{{ ageLabel }}</span>
-      <template v-if="mode === 'sidebar'">
+      <span class="pc-actions">
         <button
-          class="pc-btn pc-move"
-          :disabled="!canMove(-1)"
-          title="上移插件"
-          @click="emit('move', -1)"
+          class="pc-btn pc-collapse"
+          :title="plugin.collapsed ? '展开插件卡片' : '收起插件卡片'"
+          @click="togglePluginCollapsed(plugin.id)"
         >
-          ↑
+          {{ plugin.collapsed ? '▸' : '▾' }}
         </button>
         <button
-          class="pc-btn pc-move"
-          :disabled="!canMove(1)"
-          title="下移插件"
-          @click="emit('move', 1)"
+          v-if="plugin.kind !== 'resources'"
+          class="pc-btn"
+          :class="{ on: plugin.enabled }"
+          :title="plugin.enabled ? '停用插件' : '启用插件'"
+          @click="emit('toggle', !plugin.enabled)"
         >
-          ↓
+          {{ plugin.enabled ? '停用' : '启用' }}
         </button>
-      </template>
-      <button
-        class="pc-btn pc-collapse"
-        :title="plugin.collapsed ? '展开插件卡片' : '收起插件卡片'"
-        @click="togglePluginCollapsed(plugin.id)"
-      >
-        {{ plugin.collapsed ? '▸' : '▾' }}
-      </button>
-      <button
-        v-if="plugin.kind !== 'resources'"
-        class="pc-btn"
-        :class="{ on: plugin.enabled }"
-        :title="plugin.enabled ? '停用插件' : '启用插件'"
-        @click="emit('toggle', !plugin.enabled)"
-      >
-        {{ plugin.enabled ? '停用' : '启用' }}
-      </button>
-      <button v-if="mode === 'sidebar'" class="pc-btn" title="投到画布" @click="emit('dock')">
-        画布
-      </button>
-      <button v-else class="pc-btn" title="收回左栏" @click="emit('undock')">收回</button>
+        <button v-if="mode === 'sidebar'" class="pc-btn" title="投到画布" @click="emit('dock')">
+          画布
+        </button>
+        <button v-else class="pc-btn" title="收回左栏" @click="emit('undock')">收回</button>
+      </span>
     </header>
 
     <template v-if="!plugin.collapsed">
@@ -223,21 +208,14 @@ const emit = defineEmits<{
   toggle: [boolean]
   dock: []
   undock: []
-  move: [number]
   dragstart: [DragEvent]
+  dragend: []
 }>()
 
 const isTool = computed(() => isToolPluginKind(props.plugin.kind))
 
 function asPoseTool(kind: PluginItem['kind']): PoseTool {
   return kind === 'relocate' || kind === 'navgoal' ? kind : 'initialpose'
-}
-
-function canMove(delta: number): boolean {
-  const siblings = state.plugins.filter((p) => p.dock === props.plugin.dock)
-  const idx = siblings.findIndex((p) => p.id === props.plugin.id)
-  const target = idx + delta
-  return idx >= 0 && target >= 0 && target < siblings.length
 }
 
 const nowTick = ref(Date.now())
@@ -352,6 +330,13 @@ function num(value: unknown): number {
 .plugin-card.off {
   opacity: 0.85;
 }
+.plugin-card.is-dragging {
+  opacity: 0.45;
+}
+.plugin-card.is-drag-over {
+  border-color: #38bdf8;
+  box-shadow: inset 0 2px 0 #38bdf8;
+}
 .plugin-card.canvas {
   max-height: 100%;
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
@@ -365,10 +350,17 @@ function num(value: unknown): number {
   background: #0d1720;
   border-bottom: 1px solid var(--line);
   min-width: 0;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 .plugin-card.collapsed .pc-head {
   border-bottom: 0;
+}
+.pc-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  flex: none;
 }
 .pc-collapse {
   padding: 1px 5px;
@@ -433,10 +425,6 @@ function num(value: unknown): number {
 .pc-btn:disabled {
   opacity: 0.3;
   cursor: not-allowed;
-}
-.pc-move {
-  padding: 1px 4px;
-  line-height: 1.1;
 }
 .pc-btn.on {
   color: #7dd3fc;

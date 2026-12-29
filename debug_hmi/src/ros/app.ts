@@ -1057,6 +1057,21 @@ export function movePluginOrder(id: string, delta: number): boolean {
   return changed
 }
 
+/** 拖拽排序插件卡片（只在同 dock 组内移动，保持其它插件相对顺序）。 */
+export function reorderPlugin(dragId: string, targetId: string): boolean {
+  if (dragId === targetId) return false
+  const from = state.plugins.findIndex((p) => p.id === dragId)
+  const originalTo = state.plugins.findIndex((p) => p.id === targetId)
+  if (from < 0 || originalTo < 0) return false
+  if (state.plugins[from].dock !== state.plugins[originalTo].dock) return false
+  const [item] = state.plugins.splice(from, 1)
+  let to = state.plugins.findIndex((p) => p.id === targetId)
+  if (from < originalTo) to += 1
+  state.plugins.splice(to, 0, item)
+  savePlugins()
+  return true
+}
+
 export function dockPluginToCanvas(id: string, x?: number, y?: number): void {
   const p = state.plugins.find((x) => x.id === id)
   if (!p) return

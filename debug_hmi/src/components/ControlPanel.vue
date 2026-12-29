@@ -46,7 +46,7 @@
       <div v-if="!state.displays.length" class="empty">暂无显示项</div>
 
       <div
-        v-for="(d, idx) in state.displays"
+        v-for="d in state.displays"
         :key="d.id"
         class="display-item"
         :class="{
@@ -99,16 +99,6 @@
             {{ d.visible ? '隐藏' : '显示' }}
           </button>
           <button class="mini" title="切换该卡片订阅的话题" @click="startSwitchTopic(d)">切换话题</button>
-          <span class="toolbar-spacer" />
-          <button class="mini" :disabled="idx === 0" title="上移" @click="moveDisplayOrder(d.id, -1)">↑</button>
-          <button
-            class="mini"
-            :disabled="idx === state.displays.length - 1"
-            title="下移"
-            @click="moveDisplayOrder(d.id, 1)"
-          >
-            ↓
-          </button>
         </div>
         <div v-if="switchId === d.id" class="switch-topic-box">
           <input
@@ -333,18 +323,24 @@
 
     <!-- 插件：绑定话题的可视化卡片 -->
     <div v-show="tab === 'plugins'" class="tab-body">
-      <p class="plugin-hint">插件统一管理：可启用/停用、上下调整顺序；拖 ⠿ 到中间画布。</p>
+      <p class="plugin-hint">插件统一管理：可启用/停用、收起；拖 ⠿ 排序或拖到画布。</p>
 
       <PluginCard
         v-for="p in leftPlugins"
         :key="p.id"
         :plugin="p"
         mode="sidebar"
-        class="plugin-block"
+        :class="[
+          'plugin-block',
+          { 'is-dragging': dragPluginId === p.id, 'is-drag-over': dragOverPluginId === p.id && dragPluginId !== p.id },
+        ]"
         @toggle="setPluginEnabled(p.id, $event)"
-        @move="movePluginOrder(p.id, $event)"
         @dock="dockPluginToCanvas(p.id, 24, 24)"
         @dragstart="onPluginDragStart($event, p)"
+        @dragend="onPluginDragEnd"
+        @dragover="onPluginDragOver($event, p.id)"
+        @dragleave="onPluginDragLeave($event, p.id)"
+        @drop="onPluginDrop($event, p.id)"
       />
 
       <div v-if="canvasPlugins.length" class="canvas-list">
@@ -367,12 +363,11 @@ import {
   dockPluginToCanvas,
   grabTopic,
   loadPcdIntoDisplay,
-  moveDisplayOrder,
-  movePluginOrder,
   openImagePreview,
   refreshTopics,
   removeDisplay,
   reorderDisplay,
+  reorderPlugin,
   setDisplayCache,
   setDisplayPointSize,
   setPluginEnabled,
@@ -395,6 +390,8 @@ const switchId = ref<string | null>(null)
 const switchTopicQuery = ref('')
 const dragDisplayId = ref<string | null>(null)
 const dragOverDisplayId = ref<string | null>(null)
+const dragPluginId = ref<string | null>(null)
+const dragOverPluginId = ref<string | null>(null)
 
 const leftPlugins = computed(() => state.plugins.filter((p) => p.dock === 'left'))
 const canvasPlugins = computed(() => state.plugins.filter((p) => p.dock === 'canvas'))
@@ -418,8 +415,37 @@ function isTopicDisplayed(name: string): boolean {
 }
 
 function onPluginDragStart(e: DragEvent, p: PluginItem): void {
+  dragPluginId.value = p.id
+  dragOverPluginId.value = null
   e.dataTransfer?.setData('text/plain', p.id)
   if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move'
+}
+
+function onPluginDragOver(e: DragEvent, id: string): void {
+  if (!dragPluginId.value) return
+  e.preventDefault()
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
+  if (dragPluginId.value !== id) dragOverPluginId.value = id
+}
+
+function onPluginDragLeave(e: DragEvent, id: string): void {
+  const current = e.currentTarget as HTMLElement | null
+  const related = e.relatedTarget as Node | null
+  if (current && related && current.contains(related)) return
+  if (dragOverPluginId.value === id) dragOverPluginId.value = null
+}
+
+function onPluginDrop(e: DragEvent, id: string): void {
+  e.preventDefault()
+  const from = dragPluginId.value || e.dataTransfer?.getData('text/plain') || ''
+  dragPluginId.value = null
+  dragOverPluginId.value = null
+  if (from && from !== id) reorderPlugin(from, id)
+}
+
+function onPluginDragEnd(): void {
+  dragPluginId.value = null
+  dragOverPluginId.value = null
 }
 
 function doAddDisplay(topic?: string): void {
