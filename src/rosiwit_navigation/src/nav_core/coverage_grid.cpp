@@ -293,13 +293,15 @@ void CoverageGrid::updateStaticObstacles(const std::vector<int8_t> & map_data)
   }
 }
 
-void CoverageGrid::updateDynamicObstacles(const std::vector<Pose2D> & points)
+void CoverageGrid::updateDynamicObstacles(const std::vector<Pose2D> & points,
+                                          double inflation)
 {
   if (!ready_) { return; }
   dynamic_.assign(cells_.size(), 0);
-  if (config_.obstacle_dilation <= 0.0) { return; }
+  const double dilation = inflation >= 0.0 ? inflation : config_.obstacle_dilation;
+  if (dilation <= 0.0) { return; }
   const double res = info_.resolution;
-  const int cells = std::max(1, static_cast<int>(std::ceil(config_.obstacle_dilation / res)));
+  const int cells = std::max(1, static_cast<int>(std::ceil(dilation / res)));
   const int r2 = cells * cells;
   for (const auto & p : points) {
     int cx = 0;
@@ -951,11 +953,11 @@ bool CoverageGrid::sweptClear(const Pose2D & a, const Pose2D & b) const
       for (int i=mx-span; i<=mx+span; ++i) {
         if (cellInBounds(i,j)) {
           const int n = index(i,j);
-          // 不把 OUTSIDE/inset 当障碍: 边环拐角/原地转向时矩形车角允许短暂
-          // 扫出 App 区域多边形(实际墙在区域外还有余量), 否则整条路线恒定
-          // sweptClear 失败 -> route_ok=0. 只拒绝明确标记 BLOCKED 的条带.
-          const bool not_blocked = cells_[n] != CoverageCell::BLOCKED;
-          if (not_blocked && !obstacle_mask_[n] && !unknown_mask_[n] && !dynamic_[n]) continue;
+          // 不把 OUTSIDE/inset/BLOCKED/dynamic 当硬障碍: 边环拐角/原地转向
+          // 时矩形车角允许短暂扫出 App 区域; BLOCKED 与动态层是带足印余量
+          // 的规划禁行包络, 路线中心已由 passable 避开, 车体扫到包络边缘
+          // 不应让整条路线被判无效 (否则标记一条 blocked 后 buildRoute 恒失败).
+          if (!obstacle_mask_[n] && !unknown_mask_[n]) continue;
         }
         const double dx = info_.origin.position.x+(i+.5)*r-x;
         const double dy = info_.origin.position.y+(j+.5)*r-y;

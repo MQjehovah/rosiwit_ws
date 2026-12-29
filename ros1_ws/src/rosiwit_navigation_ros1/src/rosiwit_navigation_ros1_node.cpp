@@ -4487,6 +4487,47 @@ private:
     return points;
   }
 
+  // 规划副本用的障碍点: 除运动目标外, 还包含区域内未建图的静态激光障碍
+  // (椅子/柱子/临时墙). 只用于 plan_grid 的绕障规划, 不写入覆盖统计的
+  // dynamic_ (否则静态回波会让 stampTools 跳过覆盖, 重现覆盖率卡住).
+  // 靠近区域边界的点交给边界 inset 处理, 避免墙点把 headland 全部封死.
+  std::vector<core::Pose2D> collectCoveragePlanObstacles()
+  {
+    std::vector<core::Pose2D> points = collectCoverageDynamicPoints();
+    if (!coverage_grid_.ready() || action_cmd_.polygon.size() < 3) {
+      return points;
+    }
+    std::vector<geometry_msgs::Point> scan;
+    {
+      std::lock_guard<std::mutex> dk(data_mu_);
+      scan = laser_points_;
+    }
+    const auto & poly = action_cmd_.polygon;
+    const double boundary_margin = std::max(0.55, coverage_config_.half_width + 0.20);
+    for (const auto & p : scan) {
+      if (!std::isfinite(p.x) || !std::isfinite(p.y)) { continue; }
+      if (!coverage_grid_.contains(core::Pose2D(p.x, p.y, 0.0))) { continue; }
+      double min_edge = std::numeric_limits<double>::max();
+      for (size_t i = 0; i < poly.size(); ++i) {
+        const auto & a = poly[i];
+        const auto & b = poly[(i + 1) % poly.size()];
+        const double dx = b.x - a.x;
+        const double dy = b.y - a.y;
+        const double len2 = dx * dx + dy * dy;
+        double t = 0.0;
+        if (len2 > 1e-12) {
+          t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2;
+          t = std::max(0.0, std::min(1.0, t));
+        }
+        min_edge = std::min(min_edge,
+          std::hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy)));
+      }
+      if (min_edge < boundary_margin) { continue; }
+      points.emplace_back(p.x, p.y, 0.0);
+    }
+    return points;
+  }
+
   void coverageControlStep()
   {
     std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
@@ -4933,7 +4974,20 @@ private:
     // 时, 后续路线会绕开而不是一直贴上去被安全层 STOP.
     core::CoverageGrid plan_grid = coverage_grid_;
     const std::vector<core::Pose2D> live_points = collectCoverageDynamicPoints();
-    plan_grid.updateDynamicObstacles(live_points);
+    const std::vector<core::Pose2D> plan_points = collectCoveragePlanObstacles();
+    // 规划副本的禁行包络按足印外接半径膨胀: 路线中心线避开包络后, 车体
+    // 在任何朝向下都不会碰到真实障碍点; sweptClear 只校验静态硬障碍.
+    const double footprint_extent =
+      std::hypot(std::max(coverage_config_.front, coverage_config_.rear),
+                 coverage_config_.half_width);
+    const double plan_clearance = std::max(
+      coverage_blocked_inflation_,
+      footprint_extent > 0.01 ? footprint_extent + 0.10 : robot_radius_ + 0.10);
+    plan_grid.updateDynamicObstacles(plan_points, plan_clearance);
+    if (!plan_points.empty()) {
+      ROS_INFO_THROTTLE(2.0, "[coverage] plan obstacles=%zu (moving=%zu) clearance=%.2fm",
+                        plan_points.size(), live_points.size(), plan_clearance);
+    }
     if (!coverage_async_) {
       have_route = plan_grid.buildRoute(pose,route,&legs,&order_report_) && route.size() >= 2;
       if (!have_route && !live_points.empty()) {

@@ -129,7 +129,10 @@ public:
   void updateStaticObstacles(const std::vector<int8_t> & map_data);
 
   // 动态障碍: 每帧重置; 点周围 obstacle_dilation 内标记为动态占用.
-  void updateDynamicObstacles(const std::vector<Pose2D> & points);
+  // inflation < 0 uses config_.obstacle_dilation; planning copies pass full
+  // footprint clearance so center-line avoidance keeps the body clear.
+  void updateDynamicObstacles(const std::vector<Pose2D> & points,
+                              double inflation = -1.0);
 
   // 用当前位姿推进覆盖: 把上一帧到这一帧的轨迹按 sweep_width 标成 covered.
   void updateCovered(const Pose2D & pose);

@@ -289,6 +289,65 @@ TEST(CoverageGrid, MarkBlockedAroundCoveredCellPersistsAndExpires)
   EXPECT_EQ(grid.encode()[center], 0);
 }
 
+TEST(CoverageGrid, BlockedStripStillReplansRemainingArea)
+{
+  CoverageGrid grid;
+  const auto info = makeInfo(400, 400, 0.05, -10.0, -10.0);
+  CoverageConfig c;
+  c.sweep_width = 0.5;
+  c.tool_width = 0.5;
+  c.obstacle_dilation = 0.10;
+  c.robot_inset = 0.34;
+  c.half_width = 0.338;
+  c.front = 0.644;
+  c.rear = 0.262;
+  c.headland_width = 1.0;
+  const std::vector<Pose2D> poly = {
+    {0.96746, -6.4421, 0}, {-3.88739, -6.65777, 0},
+    {-4.03124, -0.18766, 0}, {0.787651, -0.0798264, 0}
+  };
+  ASSERT_TRUE(grid.initialize(info, poly, c));
+  grid.updateStaticObstacles(makeMap(info));
+  for (double y = -6.0; y <= -3.42; y += 0.1) {
+    grid.updateCovered({0.40, y, 1.5708});
+  }
+  grid.markBlockedAround({0.37, -2.87, 0}, 0.25, 10.0, 15.0);
+  std::vector<Pose2D> route;
+  EXPECT_TRUE(grid.buildRoute({0.40, -3.42, 1.552}, route));
+  EXPECT_GE(route.size(), 2u);
+}
+
+TEST(CoverageGrid, PlannedObstacleEnvelopeAvoidsUnmappedObstacle)
+{
+  CoverageGrid grid;
+  const auto info = makeInfo(400, 400, 0.05, -10.0, -10.0);
+  CoverageConfig c;
+  c.sweep_width = 0.5;
+  c.tool_width = 0.5;
+  c.obstacle_dilation = 0.10;
+  c.robot_inset = 0.34;
+  c.half_width = 0.338;
+  c.front = 0.644;
+  c.rear = 0.262;
+  c.headland_width = 1.0;
+  const std::vector<Pose2D> poly = {
+    {0.96746, -6.4421, 0}, {-3.88739, -6.65777, 0},
+    {-4.03124, -0.18766, 0}, {0.787651, -0.0798264, 0}
+  };
+  ASSERT_TRUE(grid.initialize(info, poly, c));
+  grid.updateStaticObstacles(makeMap(info));
+  // Full footprint circumscribed radius (~0.727m) + margin.
+  grid.updateDynamicObstacles({{0.20, -2.61, 0}}, 0.85);
+  std::vector<Pose2D> route;
+  ASSERT_TRUE(grid.buildRoute({-3.30, -3.10, -1.57}, route));
+  ASSERT_GE(route.size(), 2u);
+  double min_d = 1e9;
+  for (const auto & p : route) {
+    min_d = std::min(min_d, std::hypot(p.x - 0.20, p.y + 2.61));
+  }
+  EXPECT_GT(min_d, 0.50);
+}
+
 TEST(CoverageGrid, FarthestTargetBeatsAdjacentCell)
 {
   CoverageGrid grid;
