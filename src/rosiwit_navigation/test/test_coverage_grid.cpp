@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "rosiwit_navigation/nav_core/coverage_grid.hpp"
+#include "rosiwit_navigation/nav_core/cleaning_motion.hpp"
 
 using namespace rosiwit_navigation::core;
 
@@ -64,6 +65,50 @@ CoverageConfig config(double sweep = 0.5, double dilation = 0.1)
   return c;
 }
 
+
+TEST(CoverageGrid, EarlyObstacleDetectionLeavesSpaceForDetour)
+{
+  CoverageGrid grid;
+  const auto info = makeInfo();
+  auto c = config(0.5);
+  c.front = .68;
+  c.rear = .26;
+  c.half_width = c.robot_inset = .34;
+  c.headland_width = 1.;
+  ASSERT_TRUE(grid.initialize(info, rect(-3.5,-2.5,3.5,2.5), c));
+  grid.updateStaticObstacles(makeMap(info));
+  const Pose2D start(-2., -1.8, 0), end(2., -1.8, 0);
+  const std::vector<Pose2D> path{start, end, {2.,-1.3,0}, {-2.,-1.3,0}};
+  // Same side offset as the field stop, seen a metre earlier. Ignore returns
+  // behind the robot, on the adjacent strip and past the lookahead.
+  const std::vector<Pose2D> scan{{-.25,-2.17,0},{-.25,-2.16,0},{-.25,-2.15,0},
+                                 {-2.5,-1.8,0},{-.25,-1.30,0},{1.,-1.8,0}};
+  const auto hits = coverageObstructions(path, 0, scan, 2.0, .40, c.front);
+  ASSERT_EQ(hits.size(), 3u);
+  grid.updateDynamicObstacles(hits, .91);
+  EXPECT_FALSE(grid.centerLineClear(start,end));
+  std::vector<Pose2D> route;
+  ASSERT_TRUE(grid.buildRoute(start, route));
+  bool beyond = false;
+  Pose2D prev = start;
+  for (const auto & p : route) {
+    beyond |= p.x > 1.0;
+    EXPECT_TRUE(grid.centerLineClear(prev,p)) << prev.x << "," << prev.y << " -> " << p.x << "," << p.y;
+    prev = p;
+  }
+  EXPECT_TRUE(beyond);
+  grid.updateDynamicObstacles({});
+  EXPECT_TRUE(grid.centerLineClear(start,end));
+}
+
+TEST(CoverageGrid, FrontOverhangSeesObstacleBeyondRowEnd)
+{
+  // Field stop near (0.25,-5.99). The returns are just outside the polygon.
+  const std::vector<Pose2D> path{{-.75,-6.04,0},{.45,-6.04,0},{.45,-5.5,1.57}};
+  const std::vector<Pose2D> scan{{.99,-6.26,0},{.99,-6.25,0},{.99,-6.24,0}};
+  EXPECT_EQ(coverageObstructions(path,0,scan,2.,.40,.644).size(),3u);
+  EXPECT_TRUE(coverageObstructions(path,1,scan,2.,.40,.644).empty());
+}
 
 TEST(CoverageGrid, ToolOffsetWidthMarksActualToolSweep)
 {
@@ -346,6 +391,45 @@ TEST(CoverageGrid, PlannedObstacleEnvelopeAvoidsUnmappedObstacle)
     min_d = std::min(min_d, std::hypot(p.x - 0.20, p.y + 2.61));
   }
   EXPECT_GT(min_d, 0.50);
+}
+
+TEST(CoverageGrid, ReplanBeforeFieldStopKeepsRemainingAreaReachable)
+{
+  CoverageGrid grid;
+  const auto info = makeInfo(400,400,.05,-10.,-10.);
+  CoverageConfig c;
+  c.sweep_width = c.tool_width = .5;
+  c.robot_inset = .34;
+  c.half_width = .338;
+  c.front = .644;
+  c.rear = .262;
+  c.headland_width = 1.;
+  const std::vector<Pose2D> polygon{{.96746,-6.4421,0},{-3.88739,-6.65777,0},
+                                   {-4.03124,-.18766,0},{.787651,-.0798264,0}};
+  ASSERT_TRUE(grid.initialize(info,polygon,c));
+  grid.updateStaticObstacles(makeMap(info));
+  for (double y=-3.24; y>-6.14; y-=.05) grid.updateCovered({-3.46,y,-1.57});
+  for (double x=-3.46; x<-1.15; x+=.05) grid.updateCovered({x,-6.1,0});
+  const Pose2D start(-1.15,-6.07,.05);
+  const std::vector<Pose2D> path{start,{-1.08,-6.07,0},{-.83,-6.02,0},
+                                 {.17,-6.02,0},{.42,-5.97,0},{.47,-5.77,1.57}};
+  const std::vector<Pose2D> scan{{.69,-6.41,0},{.69,-6.4,0},{.71,-6.39,0}};
+  const auto hits = coverageObstructions(path,0,scan,2.,.398,.644);
+  ASSERT_EQ(hits.size(),3u);
+  const auto before = grid.stats();
+  auto plan = grid;
+  plan.updateDynamicObstacles(hits,.91);
+  plan.clearDynamicAround(start,.18);
+  std::vector<Pose2D> route;
+  ASSERT_TRUE(plan.buildRoute(start,route));
+  bool reached_other_rows = false;
+  for (const auto & q : route) {
+    for (const auto & hit : hits) EXPECT_GT(q.distanceTo(hit),.85);
+    reached_other_rows |= q.y > -2;
+  }
+  EXPECT_TRUE(reached_other_rows);
+  EXPECT_EQ(before.covered,grid.stats().covered);
+  EXPECT_EQ(before.blocked,grid.stats().blocked);
 }
 
 TEST(CoverageGrid, StartInsideObstacleEnvelopeStillReplansOut)

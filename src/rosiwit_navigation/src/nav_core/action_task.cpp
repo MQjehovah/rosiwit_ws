@@ -95,7 +95,7 @@ bool ActionTask::start(const ActionTaskCommand & command, const Pose2D & pose, d
 }
 
 ActionTaskStatus ActionTask::update(const Pose2D & pose, double now,
-                                    bool xy_reached, double path_progress)
+                                    bool xy_reached, double path_progress, bool stopped)
 {
   if (status_ != ActionTaskStatus::RUNNING) { return status_; }
 
@@ -133,6 +133,9 @@ ActionTaskStatus ActionTask::update(const Pose2D & pose, double now,
 
     case ActionKind::NAVIGATE:
     case ActionKind::FOLLOW_PATH:
+      // A pivot about an offset axle can move the reported base position.
+      // Resume translation if final alignment moved us out of tolerance.
+      if (command_.kind == ActionKind::NAVIGATE && !xy_reached) rotating_ = false;
       if (!rotating_) {
         progress_ = clamp01(path_progress);
         if (xy_reached) {
@@ -140,7 +143,7 @@ ActionTaskStatus ActionTask::update(const Pose2D & pose, double now,
           if (command_.final_rotate && yaw_error > config_.goal_yaw_tolerance) {
             rotating_ = true;
             rotation_target_ = normalizeAngle(command_.final_yaw);
-          } else {
+          } else if (stopped) {
             progress_ = 1.0;
             status_ = ActionTaskStatus::SUCCEEDED;
           }
@@ -148,7 +151,7 @@ ActionTaskStatus ActionTask::update(const Pose2D & pose, double now,
       } else {
         // 末端原地对齐: 进度从 0 重新开始, 避免回退到路径进度造成跳变.
         progress_ = clamp01(1.0 - std::fabs(angleError(rotation_target_, pose.theta)) / kPi);
-        if (rotationDone(pose)) {
+        if (rotationDone(pose) && stopped) {
           progress_ = 1.0;
           status_ = ActionTaskStatus::SUCCEEDED;
         }

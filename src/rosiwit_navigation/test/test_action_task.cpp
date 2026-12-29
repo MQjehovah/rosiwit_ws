@@ -82,6 +82,23 @@ TEST(ActionTask, NavigateAlignsFinalYawAfterReachingPosition)
   EXPECT_DOUBLE_EQ(task.progress(), 1.0);
 }
 
+TEST(ActionTask, NavigationNeedsPositionAndStandstillAfterFinalPivot)
+{
+  ActionTask task;
+  task.configure(testConfig());
+  ActionTaskCommand command;
+  command.kind = ActionKind::NAVIGATE;
+  command.final_rotate = true;
+  ASSERT_TRUE(task.start(command, pose(0,0,0), 0));
+  EXPECT_EQ(task.update(pose(1,0,.2), 1, true, 1, false), ActionTaskStatus::RUNNING);
+  ASSERT_TRUE(task.rotating());
+  EXPECT_EQ(task.update(pose(1,0,.02), 2, true, 1, false), ActionTaskStatus::RUNNING);
+  EXPECT_EQ(task.update(pose(1,.13,0), 3, false, 1, true), ActionTaskStatus::RUNNING);
+  EXPECT_FALSE(task.rotating());
+  EXPECT_EQ(task.update(pose(1,0,0), 4, true, 1, false), ActionTaskStatus::RUNNING);
+  EXPECT_EQ(task.update(pose(1,0,0), 5, true, 1, true), ActionTaskStatus::SUCCEEDED);
+}
+
 TEST(ActionTask, Rotate180UsesShortestDirection)
 {
   ActionTask task;

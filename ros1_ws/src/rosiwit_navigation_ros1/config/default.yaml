@@ -126,8 +126,8 @@ global_frame: "map"
 robot_frame: "base_footprint"
 map_frame: "map"
 
-# 导航容差 (实车 xy/yaw_goal_tolerance=0.1)
-goal_tolerance_xy: 0.1
+# 导航终点位置容差 (m)，覆盖控制器单独设置
+goal_tolerance_xy: 0.06
 goal_tolerance_yaw: 0.1
 
 # 前瞻距离 (nav2 RPP: L = v*lookahead_time, 夹在 [min,max])
@@ -303,9 +303,9 @@ dock_approach_distance: 1.0          # 桩前中继点距离 m
 dock_approach_speed: 0.15            # 驶向中继点最大速度 m/s
 dock_forward_speed: 0.05             # 最后直线前怼速度 m/s
 dock_turn_speed: 0.30                # 对桩原地转向最大角速度 rad/s
-dock_jump_threshold: 0.20            # 桩位姿跳变超过该值重新等感知 m
+dock_jump_threshold: 0.20            # 相对本次锁定桩位的最大偏移 m，超限停等原目标
 dock_timeout: 25.0                   # 对桩总超时 s (需小于 App 侧 30s 超时, 留失败回传余量)
-dock_charger_timeout: 0.8            # 连续无效帧时保留上次有效桩位的时间 s
+dock_charger_timeout: 0.8            # 识别帧最大时延 s，无有效目标立即停车
 dock_max_push_distance: 1.2          # PUSH 阶段最大前推距离 m, 超过仍未 dock 判失败
 dock_set_dist: 2.3                   # 退桩目标点最远距离 m
 dock_check_reach_dist: 0.3           # 退桩到达目标判定 m
@@ -373,6 +373,7 @@ coverage_horizon: 2.5              # 每段执行长度 m
 coverage_retry_timeout: 10.0       # 被动态障碍挡住多久后标不可达
 coverage_blocked_retry_seconds: 30.0 # 无进展条带临时 blocked 的冷却时间(s), 到期重新开放清扫
 coverage_complete_rate: 0.995  # 覆盖率达到多少就收尾, 剩余标不可达
+coverage_obstacle_lookahead: 2.0  # m，连续两帧激光占据前方清扫路线时提前重规划，0 禁用提前判断
 coverage_blocked_inflation: 0.10   # 动态障碍点膨胀 m
 coverage_plan_inflation: 0.0       # 覆盖 A* 不再膨胀：区域边界=硬边界, 车体形状交给 footprint
 coverage_plan_robot_radius: 0.0
@@ -443,9 +444,7 @@ velocity_shaper_jerk_w: 8.0
 movebase_back_speed: 0.1
 movebase_rotate_speed: 0.8   # rad/s，原地旋转/末端对齐上限（实机调试 0.8）
 movebase_stuck_timeout: 60.0
-movebase_goal_yaw_tolerance: 0.30
-                                    # 原地转不开的窄处, 0.1 会让车一直转、被安全层清零 -> App 超时.
-                                    # 航向交给后续路径跟踪/下一段修正.
+movebase_goal_yaw_tolerance: 0.05  # rad，要求末端对正的导航任务，约 2.9°
 # App 的 "Navi To Path Start Point" 发的是 [路径起点, 路径末端]; 目标应取第一点.
 # true 时取最后一点 -> 会从干净的起点一路开向 7m 外的路径末端/墙.
 single_point_use_last_pose: false

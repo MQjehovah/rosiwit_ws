@@ -31,7 +31,7 @@ struct DockingConfig
   double heading_tolerance = 0.05;   // 对正桩法向判定 (rad)
   double jump_threshold = 0.20;      // 桩位姿跳变阈值 (m), 超过重新等感知
   double perception_timeout = 60.0;  // 对桩总超时 (s), 旧 600 个控制周期
-  double push_lost_distance = 1.0;   // 感知丢失但距桩小于该值 -> 直接前怼
+  double push_lost_distance = 1.0;   // 兼容旧配置，丢失目标时始终停车
   double dock_set_dist = 2.3;        // 退桩目标点最远距离 (m)
   double check_reach_dist = 0.3;     // 退桩目标点到达判定 (m)
   double undock_max_yaw_diff = 0.64; // 退桩目标朝向与车头最大差 (rad)
@@ -85,6 +85,7 @@ public:
                      double now);
 
   DockPhase phase() const { return phase_; }
+  const ChargerPose & target() const { return pile_; }
 
 private:
   DockingConfig config_;
@@ -93,10 +94,7 @@ private:
   double start_time_ = 0.0;
   bool has_pile_ = false;
   ChargerPose pile_;
-  // Outlier charger jumps are ignored until 3 consistent frames confirm them.
-  ChargerPose jump_candidate_;
-  bool has_jump_candidate_ = false;
-  int jump_candidate_frames_ = 0;
+  ChargerPose anchor_;  // Fixed for this attempt, even across perception loss.
 };
 
 /// 旧退桩前置校验: 目标点在车后、距离 <= dock_set_dist、朝向差 <= max_yaw_diff.

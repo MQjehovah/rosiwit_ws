@@ -146,6 +146,37 @@ inline bool turnEvent(const Pose2D & a, const Pose2D & b) {
   return a.distanceTo(b) < 1e-3 && std::fabs(std::remainder(b.theta-a.theta,2*M_PI)) > 1e-3;
 }
 
+// Scan points intersecting the upcoming sweep, including points near the
+// polygon boundary. Limit by arc length so a nearby return row cannot trigger.
+template<class Point>
+std::vector<Pose2D> coverageObstructions(const std::vector<Pose2D> & route,
+    size_t cursor, const std::vector<Point> & scan, double horizon, double half_width, double front)
+{
+  std::vector<Pose2D> hits;
+  if (cursor >= route.size() || !(horizon > 0 && half_width > 0)) return hits;
+  const auto & start = route[cursor];
+  for (const auto & p : scan) {
+    const double range = std::hypot(p.x - start.x, p.y - start.y);
+    if (!std::isfinite(range) || range > horizon + half_width) continue;
+    double left = horizon;
+    for (size_t i = cursor + 1; i < route.size() && left > 0; ++i) {
+      const auto & a = route[i-1];
+      const double len = a.distanceTo(route[i]);
+      if (len < 1e-4) continue;
+      const double c = (route[i].x - a.x) / len, s = (route[i].y - a.y) / len;
+      const double dx = p.x - a.x, dy = p.y - a.y;
+      const double along = c*dx + s*dy;
+      if (along >= 0 && along <= std::min(len + front, left) &&
+          std::fabs(c*dy - s*dx) <= half_width) {
+        hits.emplace_back(p.x, p.y, 0.0);
+        break;
+      }
+      left -= len;
+    }
+  }
+  return hits;
+}
+
 inline size_t obstructionIndex(const std::vector<Pose2D> & route, const Pose2D & pose,
                                size_t cursor, double distance)
 {

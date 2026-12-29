@@ -59,9 +59,7 @@ void DockingController::reset()
   start_time_ = 0.0;
   has_pile_ = false;
   pile_ = ChargerPose();
-  jump_candidate_ = ChargerPose();
-  has_jump_candidate_ = false;
-  jump_candidate_frames_ = 0;
+  anchor_ = ChargerPose();
 }
 
 void DockingController::start(double now)
@@ -97,53 +95,44 @@ DockingOutput DockingController::step(const Pose2D & robot,
     return out;
   }
 
-  if (charger.valid) {
-    const double jump = has_pile_
-      ? std::hypot(charger.x - pile_.x, charger.y - pile_.y) : 0.0;
-    if (has_pile_ && jump > config_.jump_threshold) {
-      // 桩面反光板分块会造成单帧跳变. 不再立即清空桩位/切 WAIT_PERCEPTION:
-      // 忽略离群帧, 连续 3 帧一致后才真正接受新桩位.
-      if (has_jump_candidate_ &&
-          std::hypot(charger.x - jump_candidate_.x,
-                     charger.y - jump_candidate_.y) <=
-            std::max(0.05, config_.jump_threshold * 0.5)) {
-        ++jump_candidate_frames_;
-      } else {
-        jump_candidate_ = charger;
-        has_jump_candidate_ = true;
-        jump_candidate_frames_ = 1;
-      }
-      if (jump_candidate_frames_ >= 3) {
-        pile_ = charger;
-        has_pile_ = true;
-        jump_candidate_ = ChargerPose();
-        has_jump_candidate_ = false;
-        jump_candidate_frames_ = 0;
-        if (phase_ == DockPhase::WAIT_PERCEPTION ||
-            phase_ == DockPhase::PUSH) {
-          phase_ = DockPhase::APPROACH;
-        }
-      }
-      // else: keep previous pile/phase for this outlier frame.
-    } else {
-      pile_ = charger;
-      has_pile_ = true;
-      jump_candidate_ = ChargerPose();
-      has_jump_candidate_ = false;
-      jump_candidate_frames_ = 0;
-      if (phase_ == DockPhase::WAIT_PERCEPTION) phase_ = DockPhase::APPROACH;
-    }
-  } else {
-    // Driving/pushing phases require a live pile observation. Do not keep
-    // pushing blind when detection is lost.
-    if (phase_ == DockPhase::APPROACH || phase_ == DockPhase::ALIGN ||
-        phase_ == DockPhase::PUSH) {
-      phase_ = DockPhase::WAIT_PERCEPTION;
-    }
-    jump_candidate_ = ChargerPose();
-    has_jump_candidate_ = false;
-    jump_candidate_frames_ = 0;
+  // Never let repeated control ticks (or a chain of small jumps) promote
+  // another reflector. Only a new docking attempt can change the anchor.
+  if (!charger.valid || !std::isfinite(charger.x + charger.y + charger.yaw) ||
+      (has_pile_ &&
+       (std::hypot(charger.x-anchor_.x, charger.y-anchor_.y) > config_.jump_threshold ||
+        std::fabs(normalizeAngle(charger.yaw-anchor_.yaw)) > 0.35))) {
+    phase_ = DockPhase::WAIT_PERCEPTION;
+    out.phase = phase_;
+    return out;
   }
+  if (!has_pile_) {
+    anchor_ = pile_ = charger;
+    has_pile_ = true;
+  } else if (charger.width >= .8 * pile_.width) {
+    // A clipped plate still confirms presence, but its midpoint and normal
+    // are biased. Update the approach geometry only from full observations.
+    pile_.width = std::max(pile_.width,charger.width);
+    pile_.x += .2 * (charger.x-pile_.x);
+    pile_.y += .2 * (charger.y-pile_.y);
+    pile_.yaw = normalizeAngle(pile_.yaw + .2 * normalizeAngle(charger.yaw-pile_.yaw));
+    pile_.distance = charger.distance;
+  }
+  if (phase_ == DockPhase::WAIT_PERCEPTION) phase_ = DockPhase::APPROACH;
+  const double dx = pile_.x-robot.x, dy = pile_.y-robot.y;
+  const double c = std::cos(pile_.yaw), s = std::sin(pile_.yaw);
+  const double along = c*dx+s*dy;
+  const double lateral = c*dy-s*dx;
+  const double remaining = along-config_.approach_distance;
+  const double yaw_error = normalizeAngle(pile_.yaw-robot.theta);
+  if (along <= 0 || (remaining <= 0 && std::fabs(lateral) > config_.approach_reach)) {
+    phase_ = DockPhase::WAIT_PERCEPTION;
+    out.phase = phase_;
+    return out;
+  }
+  if ((phase_ == DockPhase::ALIGN || phase_ == DockPhase::PUSH) &&
+      std::fabs(lateral) > config_.approach_reach) phase_ = DockPhase::APPROACH;
+  if (phase_ == DockPhase::PUSH && std::fabs(yaw_error) > 2*config_.heading_tolerance)
+    phase_ = DockPhase::ALIGN;
 
   // 状态切换允许同一拍串联 (APPROACH -> ALIGN -> PUSH).
   for (int guard = 0; guard < 4; ++guard) {
@@ -154,39 +143,27 @@ DockingOutput DockingController::step(const Pose2D & robot,
       break;
     }
     if (phase_ == DockPhase::APPROACH) {
-      if (!has_pile_) {
-        phase_ = DockPhase::WAIT_PERCEPTION;
-        continue;
-      }
-      const double dx = std::cos(pile_.yaw);
-      const double dy = std::sin(pile_.yaw);
-      const double mid_x = pile_.x - config_.approach_distance * dx;
-      const double mid_y = pile_.y - config_.approach_distance * dy;
-      const double dist_mid = std::hypot(mid_x - robot.x, mid_y - robot.y);
-      const double dist_pile = std::hypot(pile_.x - robot.x, pile_.y - robot.y);
-      if (dist_mid <= config_.approach_reach ||
-          dist_pile <= config_.approach_distance) {
+      if (remaining <= config_.approach_reach &&
+          std::fabs(lateral) <= config_.approach_reach) {
         phase_ = DockPhase::ALIGN;
         continue;
       }
-      const double heading_err = normalizeAngle(
-        std::atan2(mid_y - robot.y, mid_x - robot.x) - robot.theta);
+      // Do not chase an almost coincident waypoint through a 90 degree
+      // bearing change. Keep the panel in view near the handoff to ALIGN.
+      const double correction = clampAbs(std::atan2(lateral, std::max(.16, remaining)), .48);
+      const double heading_err = normalizeAngle(yaw_error + correction);
       if (std::fabs(heading_err) > config_.turn_align_angle) {
         out.linear_x = 0.0;
       } else {
         out.linear_x = std::max(config_.approach_min_speed,
-                                std::min(config_.approach_speed, 0.5 * dist_mid));
+                                std::min(config_.approach_speed, 0.5 * remaining));
       }
       out.angular_z = clampAbs(1.5 * heading_err, config_.turn_speed);
       out.bypass_safety = false;
       break;
     }
     if (phase_ == DockPhase::ALIGN) {
-      if (!has_pile_) {
-        phase_ = DockPhase::WAIT_PERCEPTION;
-        continue;
-      }
-      const double err = normalizeAngle(pile_.yaw - robot.theta);
+      const double err = yaw_error;
       if (std::fabs(err) <= config_.heading_tolerance) {
         phase_ = DockPhase::PUSH;
         continue;

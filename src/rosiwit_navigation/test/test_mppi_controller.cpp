@@ -16,14 +16,14 @@ using rosiwit_navigation::core::PathPoint;
 using rosiwit_navigation::core::Pose2D;
 using rosiwit_navigation::core::VelocityCommand;
 
-MppiController makeController()
+MppiController makeController(double xy_tol = 0.2)
 {
   ControllerConfig config;
   config.max_linear_velocity = 0.5;
   config.max_angular_velocity = 1.0;
   config.max_accel_x = 0.5;
   config.max_accel_theta = 0.8;
-  config.xy_goal_tolerance = 0.2;
+  config.xy_goal_tolerance = xy_tol;
   config.kinematics.max_velocity_x = 0.5;
   config.kinematics.max_velocity_theta = 1.0;
 
@@ -73,6 +73,70 @@ CostmapGrid makeLocalGrid(int value)
   grid.info.origin.position.y = -5.0;
   grid.data.assign(200 * 200, static_cast<int8_t>(value));
   return grid;
+}
+
+TEST(MppiController, TerminalBearingTakesPrecedenceOverConflictingPathTangent)
+{
+  auto controller = makeController(0.06);
+  controller.setLocalCostmap(makeLocalGrid(0));
+  // Last tangent points right, but the actual goal is slightly to the left.
+  Path path;
+  path.points.emplace_back(Pose2D(-0.14, 0.14, -0.785));
+  path.points.emplace_back(Pose2D(0, 0, 0.037));
+  controller.setPath(path);
+  Pose2D pose(-0.19, -0.05, 0.10);
+  VelocityCommand cmd{}, delayed{};
+  for (int i = 0; i < 50 && !controller.isGoalReached(pose); ++i) {
+    const auto next = controller.computeVelocityCommand(pose, cmd);
+    if (i == 0) {
+      EXPECT_GT(next.linear_x, 0.0);
+      EXPECT_GE(next.angular_z, 0.0);
+    }
+    EXPECT_LE(std::abs(next.angular_z - cmd.angular_z), 0.080001);
+    pose.x += 0.1 * delayed.linear_x * std::cos(pose.theta);
+    pose.y += 0.1 * delayed.linear_x * std::sin(pose.theta);
+    pose.theta += 0.1 * delayed.angular_z;
+    EXPECT_LT(std::abs(pose.theta), 0.45);
+    delayed = cmd;
+    cmd = next;
+  }
+  EXPECT_TRUE(controller.isGoalReached(pose));
+}
+
+TEST(MppiController, ExplicitPivotBrakesAfterOvershootInsteadOfTurningAnotherLap)
+{
+  auto controller = makeController();
+  controller.setLocalCostmap(makeLocalGrid(0));
+  Path path;
+  path.points.emplace_back(Pose2D(0,0,0));
+  path.points.emplace_back(Pose2D(0,0,1.57));
+  path.points.emplace_back(Pose2D(0,2,1.57));
+  path.points.back().velocity_x = .5;
+  controller.setPath(path);
+  const auto first = controller.computeVelocityCommand({0,0,0},{});
+  ASSERT_GT(first.angular_z,0.);
+  EXPECT_DOUBLE_EQ(first.linear_x,0.);
+  const auto brake = controller.computeVelocityCommand({0,0,1.75},{0.,0.,.3});
+  EXPECT_NEAR(brake.angular_z,.22,1e-6);
+  const auto correct = controller.computeVelocityCommand({0,0,1.75},{});
+  EXPECT_LT(correct.angular_z,0.);
+  EXPECT_DOUBLE_EQ(correct.linear_x,0.);
+}
+
+TEST(MppiController, CoincidentEndPivotCannotStopApproachOutsideTolerance)
+{
+  auto controller = makeController(.06);
+  controller.setLocalCostmap(makeLocalGrid(0));
+  Path path;
+  path.points.emplace_back(Pose2D(0,0,0));
+  path.points.emplace_back(Pose2D(1,0,0));
+  path.points.emplace_back(Pose2D(1,0,1.57));
+  controller.setPath(path);
+  const Pose2D pose(.915,0,0);
+  EXPECT_FALSE(controller.isGoalReached(pose));
+  const auto cmd = controller.computeVelocityCommand(pose,{});
+  EXPECT_GT(cmd.linear_x,0.);
+  EXPECT_NEAR(cmd.angular_z,0.,1e-6);
 }
 
 TEST(MppiController, DockingTurnsBeforeDrivingTowardGoalBehind)

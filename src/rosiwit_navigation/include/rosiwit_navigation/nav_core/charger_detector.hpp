@@ -44,6 +44,7 @@ struct ChargerPose
   double y = 0.0;
   double yaw = 0.0;      // 法向 (由车外指向桩)
   double distance = 0.0; // 平均距离
+  double width = 0.0;    // 可见反光板弦长 (m)
 };
 
 class ChargerDetector

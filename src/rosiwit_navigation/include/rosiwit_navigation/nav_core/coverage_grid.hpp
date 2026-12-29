@@ -143,6 +143,8 @@ public:
   // Independent observations are in map coordinates. Only dirt may reopen a cell, once.
   bool observeDefect(const Pose2D & point, bool water, double stamp = 0);
   bool confirmClean(const Pose2D & point, double stamp = 0);
+  // Shortcuts must respect the same inflated planning layer as BFS.
+  bool centerLineClear(const Pose2D & a, const Pose2D & b) const;
   bool sweptClear(const Pose2D & a, const Pose2D & b) const;
   CleaningStats cleaningStats() const;
 
@@ -235,6 +237,7 @@ private:
   CoverageConfig config_;
   std::vector<CoverageCell> cells_;
   std::vector<uint8_t> dynamic_;
+  std::vector<uint8_t> dynamic_hits_;  // Raw returns, independent of inflation and start relief.
   std::vector<uint8_t> inset_;
   /// 静态障碍的车体半径 halo: !=0 表示"车体中心不能到这里" (但清扫宽度可覆盖).
   std::vector<uint8_t> halo_;

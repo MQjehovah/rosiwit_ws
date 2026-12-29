@@ -101,6 +101,11 @@ ChargerPose ChargerDetector::detect(const std::vector<ChargerScanPoint> & sample
   out.x = 0.5 * (start.x + end.x);
   out.y = 0.5 * (start.y + end.y);
   out.yaw = std::atan2(start.x - end.x, end.y - start.y);
+  // Some lasers enumerate beams clockwise. Keep the normal facing the
+  // panel irrespective of scan order.
+  if ((out.x-robot_pose.x)*std::cos(out.yaw) + (out.y-robot_pose.y)*std::sin(out.yaw) < 0)
+    out.yaw = normalizeAngle(out.yaw + M_PI);
+  out.width = std::hypot(end.x-start.x, end.y-start.y);
   out.distance = min_dist;
   return out;
 }

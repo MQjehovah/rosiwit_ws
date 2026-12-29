@@ -50,6 +50,9 @@ TEST(ChargerDetector, DetectsReflectorPlateMidpointAndYaw)
   EXPECT_NEAR(pose.y, 0.0, 1e-3);
   EXPECT_NEAR(pose.yaw, 0.0, 1e-6);
   EXPECT_NEAR(pose.distance, 1.2, 0.05);
+  EXPECT_NEAR(pose.width,.156,1e-6);
+  const std::vector<ChargerScanPoint> reverse(samples.rbegin(), samples.rend());
+  EXPECT_NEAR(detector.detect(reverse,robot).yaw,0.0,1e-6);
 }
 
 TEST(ChargerDetector, RejectsLowIntensity)

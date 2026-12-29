@@ -36,6 +36,7 @@
 #include <std_msgs/String.h>
 #include <rosiwit_navigation_ros1/CoveragePermit.h>
 #include <rosiwit_navigation_ros1/MotionFeedback.h>
+#include "rosiwit_navigation/nav_core/angular_braking.hpp"
 #include "rosiwit_navigation/nav_core/cleaning_motion.hpp"
 #include "rosiwit_navigation/nav_core/cleaning_supervision.hpp"
 #include <geometry_msgs/TwistStamped.h>
@@ -700,6 +701,7 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     pnh_.param<double>("coverage_rot_hold_time", cov_rot_hold_time_, 0.25);
     pnh_.param<int>("coverage_backoff_max", cov_backoff_max_, 2);
     pnh_.param<double>("coverage_complete_rate", coverage_complete_rate_, 0.99);
+    pnh_.param<double>("coverage_obstacle_lookahead", coverage_obstacle_lookahead_, 2.0);
     pnh_.param<double>("coverage_blocked_inflation", coverage_blocked_inflation_, 0.10);
     pnh_.param<double>("coverage_plan_inflation", coverage_plan_inflation_, 0.0);
     pnh_.param<double>("coverage_plan_robot_radius", coverage_plan_robot_radius_, 0.0);
@@ -2291,44 +2293,9 @@ private:
         last_scan_stamp_ = msg->header.stamp;
         scan_receive_ms_ = steadyMs();
         last_scan_source_stamp_ = msg->header.stamp;
-        if (charger_pose.valid) {
-          const bool have_recent = charger_pose_.valid &&
-            charger_pose_receive_ms_ > 0 &&
-            scan_receive_ms_ - charger_pose_receive_ms_ <=
-              static_cast<int64_t>(std::max(0.1, dock_charger_timeout_) * 1000.0);
-          const double jump = have_recent
-            ? std::hypot(charger_pose.x - charger_pose_.x,
-                         charger_pose.y - charger_pose_.y)
-            : 0.0;
-          if (have_recent && jump > dock_jump_threshold_) {
-            // 桩面强反射可能分成相邻两块, 检测中点会在两块间跳 >0.2m.
-            // 单帧跳变直接交给 DockingController 会反复 RESET 到 WAIT_PERCEPTION;
-            // 连续 3 帧稳定在新位置才切换, 期间保持原桩位并刷新新鲜度.
-            if (charger_candidate_valid_ &&
-                std::hypot(charger_pose.x - charger_candidate_.x,
-                           charger_pose.y - charger_candidate_.y) <=
-                  std::max(0.05, dock_jump_threshold_ * 0.5)) {
-              ++charger_candidate_frames_;
-            } else {
-              charger_candidate_ = charger_pose;
-              charger_candidate_valid_ = true;
-              charger_candidate_frames_ = 1;
-            }
-            if (charger_candidate_frames_ >= 3) {
-              charger_pose_ = charger_pose;
-              charger_candidate_valid_ = false;
-              charger_candidate_frames_ = 0;
-            }
-            charger_pose_receive_ms_ = scan_receive_ms_;
-          } else {
-            charger_pose_ = charger_pose;
-            charger_pose_receive_ms_ = scan_receive_ms_;
-            charger_candidate_valid_ = false;
-            charger_candidate_frames_ = 0;
-          }
-        }
-        // 无有效检测时保留上一次有效桩位, 由 dock_charger_timeout 决定过期;
-        // 旧实现每帧都覆盖 charger_pose_, 一帧漏检就立即变 charger=0.
+        // The docking controller owns target association. An unrelated
+        // reflector must never refresh the timestamp of the previous target.
+        charger_pose_ = charger_pose;
         ++scan_observation_seq_;
       }
       if (tracking_enabled_) {
@@ -2566,6 +2533,7 @@ private:
     has_effective_goal_ = false;
     effective_goal_pose_ = geometry_msgs::PoseStamped();
     goal_snapped_ = false;
+    goal_still_since_ = ros::Time();
     final_rotate_since_ = ros::Time();
     if (!current_path_.poses.empty()) {
       current_path_.poses.clear();
@@ -2729,6 +2697,7 @@ private:
       tick_safety_override_ = safety_scan_override_;
       tick_scan_stamp_ = last_scan_stamp_;
       tick_scan_seq_ = scan_observation_seq_;
+      tick_charger_ = charger_pose_;
       tick_scan_ms_ = scan_receive_ms_;
     }
     if (voxel_enabled_ && require_cloud_) {
@@ -3899,7 +3868,10 @@ private:
 
   void startActionDocking()
   {
-    docking_controller_.start(ros::Time::now().toSec());
+    docking_started_at_ = ros::Time::now();
+    docking_controller_.start(docking_started_at_.toSec());
+    docking_candidate_ = {};
+    docking_candidate_stamp_ = ros::Time();
     last_docking_phase_ = core::DockPhase::IDLE;
     docking_push_anchor_valid_ = false;
     docking_active_ = true;
@@ -3950,16 +3922,23 @@ private:
 
   void dockingControlStep()
   {
-    core::ChargerPose charger;
-    bool charger_fresh = false;
-    {
-      std::lock_guard<std::mutex> dk(data_mu_);
-      charger = charger_pose_;
-      charger_fresh = charger_pose_receive_ms_ > 0 &&
-        steadyMs() - charger_pose_receive_ms_ <=
-          static_cast<int64_t>(std::max(0.05, dock_charger_timeout_) * 1000.0);
+    snapshotScan();
+    const auto & charger = tick_charger_;
+    const auto now = ros::Time::now();
+    bool charger_valid = charger.valid && tick_scan_stamp_ > docking_started_at_ &&
+      tick_scan_stamp_ <= now && (now-tick_scan_stamp_).toSec() <= dock_charger_timeout_;
+    if (!docking_controller_.target().valid) {
+      // Acquire from two independent, consistent post-handoff scans.
+      const bool confirmed = charger_valid && docking_candidate_.valid &&
+        tick_scan_stamp_ > docking_candidate_stamp_ &&
+        (tick_scan_stamp_-docking_candidate_stamp_).toSec() <= dock_charger_timeout_ &&
+        std::hypot(charger.x-docking_candidate_.x,charger.y-docking_candidate_.y) <=
+          dock_jump_threshold_ * .5 &&
+        std::fabs(normalizeAngle(charger.yaw-docking_candidate_.yaw)) <= .15;
+      docking_candidate_ = charger_valid ? charger : core::ChargerPose();
+      docking_candidate_stamp_ = tick_scan_stamp_;
+      charger_valid = confirmed;
     }
-    const bool charger_valid = charger.valid && charger_fresh;
     const bool dock_now = chassis_dock_.load();
     const core::DockingOutput out = docking_controller_.step(
       toCorePose(current_pose_), charger_valid ? charger : core::ChargerPose(),
@@ -3978,6 +3957,12 @@ private:
         ROS_WARN("[movebase_iface] 对桩失败 result=%d", out.result_code);
         failTask(out.result_code, "FAILED_DOCK_TIMEOUT");
       }
+      return;
+    }
+    if (out.phase == core::DockPhase::WAIT_PERCEPTION) {
+      // Zero through the velocity shaper can still leave residual forward motion.
+      publishHardStop(false);
+      publishActionOutputs();
       return;
     }
     const core::Pose2D dock_pose = toCorePose(current_pose_);
@@ -4282,6 +4267,11 @@ private:
   {
     geometry_msgs::Twist cmd;
     cmd.angular.z = action_task_.rotationCommand(toCorePose(current_pose_));
+    const double err = normalizeAngle(action_task_.rotationTarget() -
+                                      yawFromQuat(current_pose_.pose.orientation));
+    const double limit = core::angularBrakeLimit(err, max_accel_theta_,
+                                                 1.0/std::max(1.0, controller_frequency_));
+    cmd.angular.z = std::clamp(cmd.angular.z, -limit, limit);
     publishCommand(cmd);
     recordActionTraveled();
     publishActionOutputs();
@@ -4443,6 +4433,10 @@ private:
     coverage_last_progress_ = ros::Time::now();
     coverage_last_status_ = ros::Time(0);
     coverage_last_dynamic_ = ros::Time(0);
+    coverage_obstruction_scan_ = 0;
+    coverage_obstruction_stamp_ = ros::Time();
+    coverage_obstruction_points_.clear();
+    coverage_obstruction_pending_ = false;
     coverage_last_covered_count_ = 0;
     coverage_last_progress_pose_ = pose;
     coverage_last_motion_pose_ = pose;
@@ -4526,6 +4520,37 @@ private:
       points.emplace_back(p.x, p.y, 0.0);
     }
     return points;
+  }
+
+  // Only the planning copy gets these returns. A stationary chair is not
+  // necessarily tracked as moving and may straddle the cleaning boundary.
+  bool coverageRouteObstructed(const ros::Time & now)
+  {
+    if (!(coverage_obstacle_lookahead_ > 0) || coverage_route_.empty()) return false;
+    snapshotScan();
+    if (tick_scan_seq_ == coverage_obstruction_scan_) return false;
+    coverage_obstruction_scan_ = tick_scan_seq_;
+    if (tick_scan_stamp_.isZero() || tick_scan_stamp_ > now ||
+        (now-tick_scan_stamp_).toSec() > scan_timeout_) {
+      coverage_obstruction_pending_ = false;
+      return false;
+    }
+    const auto & scan = tick_safety_override_.empty() ? tick_scan_ : tick_safety_override_;
+    auto hits = core::coverageObstructions(coverage_route_, coverage_cursor_, scan,
+      coverage_obstacle_lookahead_, coverage_config_.half_width + .06,
+      coverage_config_.front);
+    const bool blocked = hits.size() >= 3;
+    const bool confirmed = blocked && coverage_obstruction_pending_ &&
+      (now-coverage_obstruction_stamp_).toSec() <= .5;
+    coverage_obstruction_pending_ = blocked;
+    if (!blocked) return false;
+    coverage_obstruction_stamp_ = now;
+    if (!confirmed) return false;
+    coverage_obstruction_pending_ = false;
+    coverage_obstruction_points_.swap(hits);
+    ROS_WARN_THROTTLE(1., "[coverage] %zu scan hits on remaining strip, replanning before stop zone",
+                      coverage_obstruction_points_.size());
+    return true;
   }
 
   void coverageControlStep()
@@ -4649,6 +4674,23 @@ private:
       coverage_last_status_ = now;
     }
 
+    if (coverageRouteObstructed(now)) {
+      // Stop before exchanging the path. Do not mark uncleaned cells as
+      // blocked or reset the progress timeout on each unsuccessful retry.
+      publishHardStop();
+      ++coverage_epoch_;
+      coverage_route_.clear();
+      coverage_legs_.clear();
+      coverage_path_core_.points.clear();
+      current_path_.poses.clear();
+      current_core_path_.points.clear();
+      coverage_controller_->reset();
+      cov_backoff_until_ = ros::Time();
+      cov_rot_engaged_ = false;
+      coverage_state_ = "WAITING_OBSTACLE";
+      publishActionOutputs();
+      return;
+    }
     const bool path_done = current_path_.poses.size() < 2 ||
       (coverage_controller_ && coverage_controller_->isGoalReached(pose));
     // 2s 就重规划会把 MPPI 的加速过程反复打断; 给当前段足够时间走完.
@@ -4779,6 +4821,14 @@ private:
       }
       cov_rot_dir_ = 0;
       cov_rot_blocked_since_ = ros::Time(0);
+      // executeCoverageRotation may have started the hold on this very tick.
+      // Do not leak one tracking command before the hold takes effect.
+      if (now < cov_rot_hold_until_) {
+        coverage_state_ = "ROT_HOLD";
+        publishCommand(geometry_msgs::Twist());
+        publishActionOutputs();
+        return;
+      }
 
       coverage_state_ = "COVERING";
       geometry_msgs::Twist cmd = coverageCommand();
@@ -4879,6 +4929,10 @@ private:
   {
     const auto & pts = coverage_path_core_.points;
     if (pts.size() < 3) return false;
+    auto turnSpeed = [&](double error) {
+      return std::min({max_velocity_theta_, 2.0 * std::fabs(error),
+        core::angularBrakeLimit(error, max_accel_theta_, 1.0/std::max(1.0, controller_frequency_))});
+    };
 
     // 已占用: 一直转到位才交回跟踪.
     // 为什么必须锁存: 旋转执行器(按路径顺序找 0.30m 内的旋转点)和纯跟踪会**互相抢**.
@@ -4891,6 +4945,7 @@ private:
         cov_rot_dir_ = 0;
         cov_rot_done_ = cov_rot_idx_ + 1;
         if (coverage_controller_->getName()=="nmpc") loadCoverageLeg(cov_rot_idx_);
+        cov_rot_hold_until_ = ros::Time::now() + ros::Duration(cov_rot_hold_time_);
         return false;
       }
       if (cov_rot_dir_ != 0 && err * static_cast<double>(cov_rot_dir_) < 0.0) {
@@ -4907,8 +4962,7 @@ private:
         cov_rot_dir_ = err > 0.0 ? 1 : -1;
       }
       if (cov_rot_dir_ == 0) { cov_rot_dir_ = err > 0.0 ? 1 : -1; }
-      const double brake = std::sqrt(2.0 * std::max(0.2, max_accel_theta_) * std::fabs(err));
-      w_out = cov_rot_dir_ * std::min(max_velocity_theta_, std::max(0.20, brake));
+      w_out = cov_rot_dir_ * turnSpeed(err);
       return true;
     }
 
@@ -4955,8 +5009,7 @@ private:
     cov_rot_idx_ = end;
     cov_rot_target_ = target;
     cov_rot_dir_ = err > 0.0 ? 1 : -1;
-    w_out = cov_rot_dir_ * std::min(max_velocity_theta_,
-                                    std::max(0.20, 2.0 * std::fabs(err)));
+    w_out = cov_rot_dir_ * turnSpeed(err);
     return true;
   }
 
@@ -5015,7 +5068,12 @@ private:
     // 时, 后续路线会绕开而不是一直贴上去被安全层 STOP.
     core::CoverageGrid plan_grid = coverage_grid_;
     const std::vector<core::Pose2D> live_points = collectCoverageDynamicPoints();
-    const std::vector<core::Pose2D> plan_points = collectCoveragePlanObstacles();
+    auto plan_points = collectCoveragePlanObstacles();
+    if (!coverage_obstruction_points_.empty() &&
+        (now-coverage_obstruction_stamp_).toSec() <= 1.0) {
+      plan_points.insert(plan_points.end(), coverage_obstruction_points_.begin(),
+                         coverage_obstruction_points_.end());
+    }
     // 规划副本的禁行包络按足印外接半径膨胀: 路线中心线避开包络后, 车体
     // 在任何朝向下都不会碰到真实障碍点; sweptClear 只校验静态硬障碍.
     const double footprint_extent =
@@ -5042,38 +5100,19 @@ private:
     }
     if (!coverage_async_) {
       have_route = plan_grid.buildRoute(pose,route,&legs,&order_report_) && route.size() >= 2;
-      if (!have_route && !live_points.empty()) {
-        route.clear();
-        legs.clear();
-        order_report_ = {};
-        coverage_grid_.updateDynamicObstacles(std::vector<core::Pose2D>());
-        have_route = coverage_grid_.buildRoute(pose,route,&legs,&order_report_) &&
-          route.size() >= 2;
-        if (have_route) {
-          ROS_WARN("[coverage] live obstacle overlay blocked all routes (%zu pts), "
-                   "fallback to static-map route", live_points.size());
-        }
-      }
     } else if (!coverage_future_.valid()) {
       const auto epoch = coverage_epoch_;
       const auto revision = layout_revision_.load();
       coverage_state_ = "PLANNING";
       try {
         coverage_future_ = std::async(std::launch::async,
-          [grid=plan_grid, static_grid=coverage_grid_, has_live=!live_points.empty(),
+          [grid=plan_grid,
            pose,epoch,revision]() mutable {
             CoveragePlan plan;
             plan.start = pose;
             plan.epoch = epoch;
             plan.revision = revision;
             plan.ok = grid.buildRoute(pose,plan.route,&plan.legs,&plan.order);
-            if (!plan.ok && has_live) {
-              plan.route.clear();
-              plan.legs.clear();
-              plan.order = {};
-              static_grid.updateDynamicObstacles(std::vector<core::Pose2D>());
-              plan.ok = static_grid.buildRoute(pose,plan.route,&plan.legs,&plan.order);
-            }
             return plan;
           });
       } catch (...) {
@@ -5170,7 +5209,7 @@ private:
           if (std::fabs(normalizeAngle(route[k].theta - bearing)) > 0.60) { continue; }
           core::Pose2D target = route[k];
           target.theta = bearing;
-          if (!coverage_grid_.sweptClear(pose, target)) { continue; }
+          if (!plan_grid.centerLineClear(pose, target) || !plan_grid.sweptClear(pose, target)) { continue; }
           pick = k;
           break;
         }
@@ -5220,7 +5259,7 @@ private:
             if (std::fabs(normalizeAngle(bearing - seg_hd)) > 0.60) { continue; }
             core::Pose2D target = route[k];
             target.theta = bearing;
-            if (!coverage_grid_.sweptClear(pose, target)) { continue; }
+            if (!plan_grid.centerLineClear(pose, target) || !plan_grid.sweptClear(pose, target)) { continue; }
             pick = k;
             break;
           }
@@ -5256,6 +5295,8 @@ private:
 
     coverage_last_plan_ = now;
     coverage_cursor_ = 0;
+    coverage_obstruction_pending_ = false;
+    coverage_obstruction_points_.clear();
     coverage_route_ = route;
     coverage_path_core_ = path;
     cov_rot_engaged_ = false;
@@ -6810,6 +6851,8 @@ private:
     // 否则车停在吸附点却永远判"没到" -> 60s 后 FAILED_STUCK.
     if (!planned.points.empty() && !goal_pose_.header.frame_id.empty() &&
         (!task_active_ || action_task_.kind() == core::ActionKind::NAVIGATE)) {
+      effective_goal_pose_ = goal_pose_;
+      goal_snapped_ = false;
       const auto & end = planned.points.back().pose;
       const double gdx = end.x - goal_pose_.pose.position.x;
       const double gdy = end.y - goal_pose_.pose.position.y;
@@ -8650,28 +8693,40 @@ private:
       }
       // 到点判定只依赖当前位姿/路径终点; 以前加了 !planning_active_ 门控,
       // Hybrid A* 单次规划可达数秒, 期间到点也不停 -> 冲过目标点.
-      bool xy_reached = !current_path_.poses.empty() && isGoalReached();
-      // 近障限速/安全停车在终点前 0.1~0.2m 处把车压停时（终点本身靠近墙角，
-      // 但末端朝向可通过原地旋转对齐），不要反复倒车-重规划撞回来；接受位置
-      // 并进入末端航向对齐，由安全层判断旋转扫掠是否安全。
-      if (!xy_reached && !action_task_.rotating() && safety_stopped &&
-          action_cmd_.command == movebase::Command::SINGLE_POINT) {
-        const auto & cg = has_effective_goal_ ? effective_goal_pose_ : goal_pose_;
-        if (!cg.header.frame_id.empty()) {
-          const double gdx = cg.pose.position.x - current_pose_.pose.position.x;
-          const double gdy = cg.pose.position.y - current_pose_.pose.position.y;
-          const double gdist = std::hypot(gdx, gdy);
-          if (gdist <= 0.20) {
-            xy_reached = true;
-            ROS_WARN_THROTTLE(2.0, "[nav] clearance blocked %.2fm from goal, accept position and rotate to final yaw", gdist);
-          }
+      const bool xy_reached = !current_path_.poses.empty() && isGoalReached();
+      const bool navigate = action_task_.kind() == core::ActionKind::NAVIGATE;
+      // A snapped endpoint may be reachable while the requested goal is not.
+      // Never chain the next task from an out-of-tolerance substitute.
+      if (navigate && xy_reached && goal_snapped_ &&
+          toCorePose(current_pose_).distanceTo(toCorePose(goal_pose_)) > goal_tolerance_xy_) {
+        ROS_WARN("[nav] reached snapped endpoint outside requested XY tolerance");
+        failTask(movebase::RESULT_PLAN_FAILED, "FAILED_GOAL_TOLERANCE");
+        return;
+      }
+      // Require low measured velocity on distinct odometry samples before
+      // handing the base to the next action, including after a final pivot.
+      bool stopped = true;
+      if (navigate) {
+        if (!xy_reached || !(std::fabs(current_velocity_.linear.x) <= .025 &&
+                             std::fabs(current_velocity_.angular.z) <= .05)) {
+          goal_still_since_ = ros::Time();
+        } else if (goal_still_since_.isZero() || last_odom_stamp_ < goal_still_since_) {
+          goal_still_since_ = last_odom_stamp_;
         }
+        stopped = !goal_still_since_.isZero() &&
+          (last_odom_stamp_-goal_still_since_).toSec() >= .10;
       }
       const double controller_progress =
         controller_strategy_ ? controller_strategy_->getProgress() : 0.0;
       const core::ActionTaskStatus task_status = action_task_.update(
         toCorePose(current_pose_), ros::Time::now().toSec(),
-        xy_reached, controller_progress);
+        xy_reached, controller_progress, stopped);
+      if (navigate && xy_reached && !stopped && !action_task_.rotating() &&
+          task_status == core::ActionTaskStatus::RUNNING) {
+        publishCommand(geometry_msgs::Twist());
+        publishActionOutputs();
+        return;
+      }
 
       if (task_status == core::ActionTaskStatus::SUCCEEDED) {
         // 多段路径: 这一段完成但后面还有段 -> 连接/续跟, 先不要结束 action.
@@ -9047,16 +9102,12 @@ private:
     const double pyaw = yawFromQuat(current_pose_.pose.orientation);
     const double yaw = pyaw;
     const double cy = std::cos(yaw), sy = std::sin(yaw);
-    core::ChargerPose dock_charger;
-    bool dock_charger_valid = false;
-    if (ignore_docking_charger) {
-      std::lock_guard<std::mutex> dk(data_mu_);
-      dock_charger = charger_pose_;
-      dock_charger_valid = charger_pose_.valid &&
-        charger_pose_receive_ms_ > 0 &&
-        steadyMs() - charger_pose_receive_ms_ <=
-          static_cast<int64_t>(std::max(0.05, dock_charger_timeout_) * 1000.0);
-    }
+    // Use the exact target validated on this tick. The scan callback may
+    // already be seeing a different reflector by the time safety runs.
+    const auto & dock_charger = docking_controller_.target();
+    const bool dock_charger_valid = ignore_docking_charger && dock_charger.valid &&
+      tick_charger_.valid && tick_scan_stamp_ <= now &&
+      (now-tick_scan_stamp_).toSec() <= dock_charger_timeout_;
     std::vector<std::pair<double, double>> points;
     points.reserve(scan_snapshot.size());
     for (const auto & p : scan_snapshot) {
@@ -9215,6 +9266,7 @@ private:
     has_effective_goal_ = false;
     effective_goal_pose_ = geometry_msgs::PoseStamped();
     goal_snapped_ = false;
+    goal_still_since_ = ros::Time();
     final_rotate_since_ = ros::Time();
     edge_side_ = 0;
     if (planning_active_ || async_plan_future_.valid()) {
@@ -9525,6 +9577,11 @@ private:
   double slip_limit_ = 0, drive_stamp_ = 0;
   bool load_feedback_ = false;
   size_t coverage_cursor_ = 0;
+  double coverage_obstacle_lookahead_ = 2.0;
+  uint64_t coverage_obstruction_scan_ = 0;
+  bool coverage_obstruction_pending_ = false;
+  ros::Time coverage_obstruction_stamp_;
+  std::vector<core::Pose2D> coverage_obstruction_points_;
   ros::Subscriber edge_cmd_sub_;
   ros::Timer edge_timer_;
   bool edge_cleaning_enabled_ = false;
@@ -9646,10 +9703,10 @@ private:
   ros::Subscriber chassis_info_sub_;
   std::atomic<bool> chassis_dock_{false};
   core::ChargerPose charger_pose_;                 // protected by data_mu_
-  int64_t charger_pose_receive_ms_ = 0;            // protected by data_mu_
-  core::ChargerPose charger_candidate_;            // protected by data_mu_
-  bool charger_candidate_valid_ = false;           // protected by data_mu_
-  int charger_candidate_frames_ = 0;               // protected by data_mu_
+  core::ChargerPose tick_charger_;
+  core::ChargerPose docking_candidate_;
+  ros::Time docking_candidate_stamp_;
+  ros::Time docking_started_at_;
 
   bool tracking_enabled_ = true;
   double tracking_horizon_ = 0.5;
@@ -9915,6 +9972,7 @@ private:
   double movebase_goal_yaw_tolerance_ = 0.1;
   double final_rotate_timeout_ = 3.0;
   ros::Time final_rotate_since_;
+  ros::Time goal_still_since_;
   double best_rotate_error_ = 0;
   double movebase_rotate_tolerance_ = 0.05;
   std::vector<geometry_msgs::Point> movebase_footprint_;

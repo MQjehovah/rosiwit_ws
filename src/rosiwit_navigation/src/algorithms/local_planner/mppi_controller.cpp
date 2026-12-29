@@ -7,6 +7,7 @@
 #include <limits>
 #include <string>
 
+#include "rosiwit_navigation/nav_core/angular_braking.hpp"
 #include "rosiwit_navigation/nav_core/distance_field.hpp"
 #include "rosiwit_navigation/nav_core/straight_tracking.hpp"
 
@@ -402,7 +403,13 @@ double MppiController::refYawAt(size_t i) const {
     }
   }
   // 倒车段: 车头朝向与路径切线相反.
-  if (path_.points[i].velocity_x < -0.1) ref_yaw = normAngle(ref_yaw + M_PI);
+  // The speed profile starts and ends at zero even for a reverse leg.
+  // Use the active direction on slow translation points, never on pivots.
+  const double speed = path_.points[i].velocity_x;
+  const bool tangent = (i+1 < np && ref.distanceTo(path_.points[i+1].pose) > 1e-3) ||
+    (i+1 == np && i > 0 && ref.distanceTo(path_.points[i-1].pose) > 1e-3);
+  if (tangent && (speed < -0.1 || (std::fabs(speed) <= 0.1 && reverse_mode_)))
+    ref_yaw = normAngle(ref_yaw + M_PI);
   return ref_yaw;
 }
 
@@ -646,7 +653,16 @@ core::VelocityCommand MppiController::computeVelocityCommand(
   // 扫掠区随后反复 STOP, 现场表现为"一直转圈圈". 这里对齐 RPP 的语义: 原地
   // 旋转段只发角速度、不前进, 转到段末朝向后推进到下一段.
   auto is_rotate_point = [&](size_t i) {
-    return i < np && std::fabs(path_.points[i].velocity_x) < 0.1;
+    // A zero speed also means unspecified, braking or an ordinary endpoint.
+    // Only a co-located heading change encodes an explicit pivot.
+    if (i == 0 || i >= np || std::fabs(path_.points[i].velocity_x) >= 0.1) return false;
+    // A terminal pivot has no outgoing segment. Do not latch it at the
+    // 10 cm pivot capture radius while XY is still outside goal tolerance.
+    // Final heading belongs to ActionTask after the position check.
+    if (arcBetween(i, np-1) < 1e-3) return false;
+    const auto & prev = path_.points[i-1].pose;
+    const auto & here = path_.points[i].pose;
+    return here.distanceTo(prev) < 1e-3 && std::fabs(normAngle(here.theta-prev.theta)) > 1e-3;
   };
   // 当前进度点前一个点若已经是原地旋转, 但车已到达旋转点附近, 推进进度.
   while (idx_ + 1 < np && is_rotate_point(idx_ + 1) &&
@@ -686,8 +702,12 @@ core::VelocityCommand MppiController::computeVelocityCommand(
     } else {
       // 方向只在旋转开始时锁存一次, 中途不反转 (避免过冲后 err 反号来回转).
       if (align_dir_ == 0) { align_dir_ = err > 0.0 ? 1 : -1; }
-      const double w_raw = align_dir_ * std::min(max_vw_,
-          std::max(0.15, 2.0 * std::fabs(err)));
+      // After an overshoot brake to zero before reversing. Continuing in
+      // the old direction here would command almost a full extra revolution.
+      if (align_dir_ * err < 0 && std::fabs(base_w) <= dw_win) align_dir_ = -align_dir_;
+      const double w_raw = align_dir_ * err < 0 ? 0.0 :
+        align_dir_ * std::min({max_vw_, 2.0*std::fabs(err),
+                               core::angularBrakeLimit(err, max_aw_, dt)});
       // 按角加速度窗口从上一拍实际下发角速度爬升/收敛.
       const double w = std::clamp(w_raw, base_w - dw_win, base_w + dw_win);
       core::Pose2D predicted = integrate(pose, 0.0, w, dt);
@@ -715,6 +735,12 @@ core::VelocityCommand MppiController::computeVelocityCommand(
     }
   }
 
+  // 末段只跟终点方位。路径切线可能已偏离实际车到目标的连线，
+  // 在两个方向之间切换会在到点前反复原地对正。显式旋转段仍优先。
+  const double remaining = arcBetween(idx_, np - 1);
+  const double rem = pose.distanceTo(goal);
+  if (isGoalReached(pose)) return {0.0, 0.0, 0.0};
+  const bool terminal = remaining <= 0.35 && remaining <= rem + 0.06 && rem >= goal_tol_;
   // 大航向偏差先原地对正: MPPI 采样在 |err|>0.5 后方向梯度弱. 对齐段
   // 使用"制动距离包络 + 角加速度窗口": 接近目标按 sqrt(2*a*err) 减速,
   // 进入 0.15rad 窗口后若仍有残留角速度则先刹停再交回采样, 避免过冲
@@ -723,13 +749,13 @@ core::VelocityCommand MppiController::computeVelocityCommand(
     const double path_yaw = refYawAt(idx_);
     const double align_err = normAngle(path_yaw - pose.theta);
     const double abs_err = std::fabs(align_err);
-    const bool align_active = std::fabs(base_v) < 0.25 &&
+    const bool align_active = !terminal && std::fabs(base_v) < 0.25 &&
       (align_dir_ != 0 || abs_err > 0.5);
     if (align_active) {
       double desired_w = 0.0;
       if (abs_err >= 0.15) {
         const double dir = align_err > 0.0 ? 1.0 : -1.0;
-        const double brake_cap = std::sqrt(std::max(0.0, 2.0 * max_aw_ * abs_err));
+        const double brake_cap = core::angularBrakeLimit(abs_err, max_aw_, dt);
         const double mag = std::min(max_vw_, std::max(0.20, brake_cap));
         desired_w = dir * mag;
       }
@@ -765,24 +791,21 @@ core::VelocityCommand MppiController::computeVelocityCommand(
     }
   }
 
-  // Gate docking by remaining arc so dense sampling and coincident turn
-  // points cannot delay braking, and closed paths cannot finish at the start.
-  const double remaining = arcBetween(idx_, np - 1);
-  const double rem = pose.distanceTo(goal);
   const double brake_distance = std::max(0.0, std::max(remaining, rem) - 0.5 * goal_tol_);
   const double lag = 2 * dt * max_ax_;
   const double brake_cap = std::sqrt(lag * lag + 2 * max_ax_ * brake_distance) - lag;
-  if (isGoalReached(pose)) return {0.0, 0.0, 0.0};
-  if (remaining <= 0.35 && remaining <= rem + 0.06 && rem >= goal_tol_) {
+  if (terminal) {
     const double sgn = reverse_mode_ ? -1.0 : 1.0;
     const double alpha = normAngle(std::atan2(sgn * (goal.y - pose.y),
                                                 sgn * (goal.x - pose.x)) - pose.theta);
-    // 航向偏差大时不要给极小前进速度 + 最大角速度 (半径几厘米 -> 原地转圈,
-    // 且安全层按前进动态多边形把前右角 2~3cm 外的回波判 STOP). 先原地对准,
-    // 对准后再前进; 小偏差用较宽的线性区, 避免进入"蹭着转"的极限环.
-    const double align = std::clamp((0.45 - std::fabs(alpha)) / 0.30, 0.0, 1.0);
+    // 直线能穿过容差圆的内半径时不再追逐厘米级横向噪声。
+    // 角速度也预留两个周期给底盘延迟，避免转过头才开始减速。
+    const double band = std::asin(0.5 * goal_tol_ / rem);
+    const double error = std::max(0.0, std::fabs(alpha) - band);
+    const double w_brake = core::angularBrakeLimit(error, max_aw_, dt);
+    const double wg = std::copysign(std::min({1.8 * error, w_brake, max_vw_, 0.5}), alpha);
+    const double align = std::clamp((0.45 - error) / 0.30, 0.0, 1.0);
     const double vg = sgn * align * std::min({max_vx_, brake_cap, std::clamp(0.8 * rem, 0.04, 0.30)});
-    const double wg = std::clamp(1.8 * alpha, -max_vw_, max_vw_);
     const double vg_lim = std::clamp(vg, base_v - dv_win, base_v + dv_win);
     const double wg_lim = std::clamp(wg, base_w - dw_win, base_w + dw_win);
     warm_ = false;

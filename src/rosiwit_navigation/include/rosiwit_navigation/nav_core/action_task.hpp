@@ -69,7 +69,8 @@ public:
   //   xy_reached     : 控制器是否已到达路径终点 (NAVIGATE/FOLLOW_PATH)
   //   path_progress  : 控制器给出的 0..1 进度 (NAVIGATE/FOLLOW_PATH)
   ActionTaskStatus update(const Pose2D & pose, double now,
-                          bool xy_reached, double path_progress);
+                          bool xy_reached, double path_progress,
+                          bool stopped = true);
 
   void reset();
 

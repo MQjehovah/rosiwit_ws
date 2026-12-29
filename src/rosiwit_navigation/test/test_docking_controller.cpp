@@ -102,44 +102,81 @@ TEST(DockingController, TimeoutFailsWithPerceptionTimeout)
   EXPECT_EQ(out.result_code, -6);
 }
 
-TEST(DockingController, OutlierChargerJumpIsDebouncedThenAccepted)
+TEST(DockingController, ClippedPlateAndSecondReflectorCannotMoveLockedTarget)
 {
   DockingController ctl;
-  ctl.start(0.0);
-  const DockingOutput first =
-    ctl.step(Pose2D(0.0, 0.0, 0.0), Pile(2.0, 0.0, 0.0), false, 0.1);
-  EXPECT_EQ(first.phase, DockPhase::APPROACH);
-
-  // First outlier frame must not flicker to WAIT_PERCEPTION.
-  const DockingOutput outlier =
-    ctl.step(Pose2D(0.0, 0.0, 0.0), Pile(2.5, 0.0, 0.0), false, 0.2);
-  EXPECT_EQ(outlier.phase, DockPhase::APPROACH);
-  EXPECT_GT(outlier.linear_x, 0.0);
-
-  // Three consistent frames switch to the new pile position.
-  ctl.step(Pose2D(1.0, 0.0, 0.0), Pile(2.5, 0.0, 0.0), false, 0.3);
-  const DockingOutput accepted =
-    ctl.step(Pose2D(1.5, 0.0, 0.0), Pile(2.5, 0.0, 0.0), false, 0.4);
-  EXPECT_EQ(accepted.phase, DockPhase::PUSH);
-  EXPECT_TRUE(accepted.bypass_safety);
+  ctl.start(0.);
+  const Pose2D start(-.68,9.33,.0035);
+  ChargerPose first = Pile(.59,9.26,.044);
+  first.width = .48;
+  ASSERT_EQ(ctl.step(start,first,false,.1).phase,DockPhase::APPROACH);
+  ChargerPose clip = Pile(.63,9.09,.12);
+  clip.width = .09;
+  for (int i=2; i<=6; ++i) {
+    ctl.step(start,clip,false,i*.1);
+    EXPECT_DOUBLE_EQ(ctl.target().y, first.y);
+    EXPECT_DOUBLE_EQ(ctl.target().yaw, first.yaw);
+  }
+  ctl.step(start,{},false,.7);
+  const auto other = Pile(.49,7.92,-.04);
+  for (int i=8; i<20; ++i) {
+    const auto out = ctl.step(start,other,false,i*.1);
+    EXPECT_EQ(out.phase,DockPhase::WAIT_PERCEPTION);
+    EXPECT_DOUBLE_EQ(out.linear_x,0.);
+    EXPECT_DOUBLE_EQ(out.angular_z,0.);
+    EXPECT_FALSE(out.bypass_safety);
+  }
+  EXPECT_EQ(ctl.step(start,first,false,2.).phase,DockPhase::APPROACH);
+  ctl.start(3.);
+  ctl.step(start,other,false,3.1);
+  EXPECT_DOUBLE_EQ(ctl.target().y,other.y);
 }
 
-TEST(DockingController, OutlierJumpDuringPushDoesNotFlicker)
+TEST(DockingController, OutlierDuringPushStopsWithoutSafetyExemption)
 {
   DockingController ctl;
-  ctl.start(0.0);
-  const ChargerPose pile = Pile(2.0, 0.0, 0.0);
-  ctl.step(Pose2D(1.0, 0.0, 0.2), pile, false, 0.1);
-  const DockingOutput push =
-    ctl.step(Pose2D(1.0, 0.0, 0.0), pile, false, 0.2);
-  ASSERT_EQ(push.phase, DockPhase::PUSH);
-  ASSERT_TRUE(push.bypass_safety);
+  ctl.start(0.);
+  const auto pile = Pile(2.,0.,0.);
+  const Pose2D pose(1.,0.,0.);
+  ASSERT_EQ(ctl.step(pose,pile,false,.1).phase,DockPhase::PUSH);
+  const auto out = ctl.step(pose,Pile(2.5,0.,0.),false,.2);
+  EXPECT_EQ(out.phase,DockPhase::WAIT_PERCEPTION);
+  EXPECT_FALSE(out.bypass_safety);
+  EXPECT_DOUBLE_EQ(out.linear_x,0.);
+  EXPECT_EQ(ctl.step(pose,pile,false,.3).phase,DockPhase::PUSH);
+}
 
-  const DockingOutput outlier =
-    ctl.step(Pose2D(1.0, 0.0, 0.0), Pile(2.5, 0.0, 0.0), false, 0.3);
-  EXPECT_EQ(outlier.phase, DockPhase::PUSH);
-  EXPECT_TRUE(outlier.bypass_safety);
-  EXPECT_NEAR(outlier.linear_x, 0.05, 1e-9);
+TEST(DockingController, FieldApproachConvergesWithoutTurningAwayFromPlate)
+{
+  DockingController ctl;
+  ctl.start(0.);
+  const auto pile = Pile(.59,9.26,.044);
+  Pose2D pose(-.68,9.33,.0035);
+  DockingOutput previous;
+  for (int i=1; i<=100; ++i) {
+    const auto out = ctl.step(pose,pile,false,.1*i);
+    EXPECT_LT(std::fabs(pose.theta),.55);
+    if (out.phase == DockPhase::PUSH) {
+      EXPECT_NEAR(pose.theta,pile.yaw,.05);
+      EXPECT_NEAR((pile.y-pose.y)*std::cos(pile.yaw) -
+                  (pile.x-pose.x)*std::sin(pile.yaw),0.,.08);
+      return;
+    }
+    pose.x += .1 * previous.linear_x * std::cos(pose.theta);
+    pose.y += .1 * previous.linear_x * std::sin(pose.theta);
+    pose.theta += .1 * previous.angular_z;
+    previous = out;
+  }
+  FAIL() << "failed to align";
+}
+
+TEST(DockingController, DistanceAloneDoesNotAuthorizePush)
+{
+  DockingController ctl;
+  ctl.start(0.);
+  const auto out = ctl.step({1.1,.25,0.},Pile(2.,0.,0.),false,.1);
+  EXPECT_FALSE(out.bypass_safety);
+  EXPECT_DOUBLE_EQ(out.linear_x,0.);
 }
 
 TEST(DockingController, LostChargerDuringPushStopsImmediately)

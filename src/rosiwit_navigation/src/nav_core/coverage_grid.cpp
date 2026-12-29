@@ -67,6 +67,7 @@ bool CoverageGrid::initialize(const CostmapGridInfo & info,
   previous_tools_ = {};
   breakSweep();
   dynamic_.assign(n, 0);
+  dynamic_hits_.assign(n, 0);
   inset_.assign(n, 0);
   obstacle_mask_.assign(n, 0);
   unknown_mask_.assign(n, 0);
@@ -298,6 +299,7 @@ void CoverageGrid::updateDynamicObstacles(const std::vector<Pose2D> & points,
 {
   if (!ready_) { return; }
   dynamic_.assign(cells_.size(), 0);
+  dynamic_hits_.assign(cells_.size(), 0);
   const double dilation = inflation >= 0.0 ? inflation : config_.obstacle_dilation;
   if (dilation <= 0.0) { return; }
   const double res = info_.resolution;
@@ -307,6 +309,7 @@ void CoverageGrid::updateDynamicObstacles(const std::vector<Pose2D> & points,
     int cx = 0;
     int cy = 0;
     if (!worldToCell(p.x, p.y, cx, cy)) { continue; }
+    dynamic_hits_[index(cx,cy)] = 1;
     for (int dy = -cells; dy <= cells; ++dy) {
       for (int dx = -cells; dx <= cells; ++dx) {
         if (dx * dx + dy * dy > r2) { continue; }
@@ -323,16 +326,29 @@ void CoverageGrid::clearDynamicAround(const Pose2D & pose, double radius)
 {
   if (!ready_ || dynamic_.empty() || radius <= 0.0) { return; }
   int cx = 0, cy = 0;
-  if (!worldToCell(pose.x, pose.y, cx, cy)) { return; }
+  if (!worldToCell(pose.x, pose.y, cx, cy) || !dynamic_[index(cx,cy)]) return;
   const double res = info_.resolution;
   const int cells = std::max(1, static_cast<int>(std::ceil(radius / res)));
   const int r2 = cells * cells;
+  // Relieve inflation only towards increasing clearance. A disk cleared in
+  // every direction can send the first connector straight into the obstacle.
+  const double body = std::hypot(std::max(config_.front,config_.rear),config_.half_width);
+  const int span = cells + static_cast<int>(std::ceil((body + .30) / res));
+  std::vector<Pose2D> nearby;
+  for (int y=cy-span; y<=cy+span; ++y)
+    for (int x=cx-span; x<=cx+span; ++x)
+      if (cellInBounds(x,y) && dynamic_hits_[index(x,y)]) nearby.push_back(cellToWorld(x,y));
   for (int dy = -cells; dy <= cells; ++dy) {
     for (int dx = -cells; dx <= cells; ++dx) {
       if (dx * dx + dy * dy > r2) { continue; }
       const int mx = cx + dx;
       const int my = cy + dy;
       if (!cellInBounds(mx, my)) { continue; }
+      if (dynamic_hits_[index(mx,my)]) continue;
+      const Pose2D q = cellToWorld(mx,my);
+      if ((dx || dy) && std::any_of(nearby.begin(),nearby.end(),[&](const Pose2D & hit) {
+        return q.distanceTo(hit) < std::min(body + 2*res, pose.distanceTo(hit));
+      })) continue;
       dynamic_[index(mx, my)] = 0;
     }
   }
@@ -947,6 +963,35 @@ bool CoverageGrid::nextCoverageSegment(const Pose2D & pose, double max_length,
 //   参考 opennav_coverage: 一次出完整 route, 再交给控制器跟踪
 // 点序即执行序; 位置与前一点相同的点 = "在该点原地转到该点朝向".
 // ============================================================
+bool CoverageGrid::centerLineClear(const Pose2D & a, const Pose2D & b) const
+{
+  int x, y, end_x, end_y;
+  if (!ready_ || !std::isfinite(a.x+a.y+b.x+b.y) ||
+      !worldToCell(a.x,a.y,x,y) || !worldToCell(b.x,b.y,end_x,end_y) ||
+      !passable(x,y,true)) return false;
+  // Traverse grid boundaries exactly. Uniform half-cell sampling can miss
+  // an arbitrarily short crossing near a corner of an inflated obstacle.
+  const int sx = end_x > x ? 1 : -1, sy = end_y > y ? 1 : -1;
+  const double dx = std::fabs(b.x-a.x), dy = std::fabs(b.y-a.y);
+  const double r = info_.resolution;
+  double bx = std::fabs(info_.origin.position.x + (x+(sx>0))*r - a.x);
+  double by = std::fabs(info_.origin.position.y + (y+(sy>0))*r - a.y);
+  while (x != end_x || y != end_y) {
+    const double diff = bx*dy - by*dx;
+    if (x != end_x && y != end_y && std::fabs(diff) <= 1e-12) {
+      if (!passable(x+sx,y,true) || !passable(x,y+sy,true)) return false;
+      x += sx; bx += r;
+      y += sy; by += r;
+    } else if (y == end_y || (x != end_x && diff < 0)) {
+      x += sx; bx += r;
+    } else {
+      y += sy; by += r;
+    }
+    if (!passable(x,y,true)) return false;
+  }
+  return true;
+}
+
 bool CoverageGrid::sweptClear(const Pose2D & a, const Pose2D & b) const
 {
   if (!ready_ || !std::isfinite(a.x+a.y+a.theta+b.x+b.y+b.theta)) return false;
@@ -976,7 +1021,9 @@ bool CoverageGrid::sweptClear(const Pose2D & a, const Pose2D & b) const
           // 时矩形车角允许短暂扫出 App 区域; BLOCKED 与动态层是带足印余量
           // 的规划禁行包络, 路线中心已由 passable 避开, 车体扫到包络边缘
           // 不应让整条路线被判无效 (否则标记一条 blocked 后 buildRoute 恒失败).
-          if (!obstacle_mask_[n] && !unknown_mask_[n]) continue;
+          // Only actual returns are hard obstacles. The inflation already
+          // includes the body radius and belongs to the centerline check.
+          if (!obstacle_mask_[n] && !unknown_mask_[n] && !dynamic_hits_[n]) continue;
         }
         const double dx = info_.origin.position.x+(i+.5)*r-x;
         const double dy = info_.origin.position.y+(j+.5)*r-y;
@@ -1445,16 +1492,7 @@ bool CoverageGrid::buildRouteImpl(const Pose2D & pose, std::vector<Pose2D> & rou
     return cellInBounds(mx, my) && passable(mx, my, true);
   };
   auto lineClear = [&](const Pose2D & a, const Pose2D & b) {
-    const double len = std::hypot(b.x - a.x, b.y - a.y);
-    const int steps = std::max(1, static_cast<int>(std::ceil(len / (0.5 * res))));
-    for (int i = 0; i <= steps; ++i) {
-      const double t = static_cast<double>(i) / static_cast<double>(steps);
-      int mx = 0;
-      int my = 0;
-      if (!worldToCell(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y), mx, my)) { return false; }
-      if (!cellPassable(mx, my)) { return false; }
-    }
-    return true;
+    return centerLineClear(a, b);
   };
   using Clock = std::chrono::steady_clock;
   Clock::time_point deadline;
