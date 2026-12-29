@@ -49,6 +49,11 @@ void Ros1SlamInterface::timerPublishRealtimeGridMap(const ros::TimerEvent&) {
 void Ros1SlamInterface::startPub() {
     updateModeFromCore();   // 核心是模式的唯一权威
 
+    // 切图装载期间核心会长时间持有 core_mu_ (解析+装图可达数十秒): 此时 startPub 里任何
+    // engine_ 调用 (motionQualityJson / debugStatsJson 等) 都会把 io 线程一路卡到装图结束,
+    // 心跳/TF/位姿反而全停. 装载期间由 publishMapSwitchPending 负责占位发布, 这里直接跳过.
+    if (map_switch_busy_.load()) return;
+
     // **只触发, 不做转换**:
     //   点云抽稀 / PointCloud(2) 构造 -> cpu lane (buildScanMessages)
     //   publish                      -> 输出线程 (drainHeavyOutbox)

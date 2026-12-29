@@ -154,8 +154,12 @@ void SlamAlgorithm::frontendLoop(rosiwit_common::CancelToken token)
             } else if (item->kind == InputKind::LIDAR) {
                 processLidarLocked(item->lidar);
                 fe_meter_.addLidar();
-            } else {
+            } else if (item->kind == InputKind::ODOM) {
                 processOdomLocked(item->odom);   // 里程计: 同一个有序队列, 不再从 io 线程抢锁
+            } else if (item->kind == InputKind::VO) {
+                processVoLocked(item->vo);
+            } else {
+                processAbsoluteLocked(item->absolute, item->trusted);
             }
             // 建图前端: 有活就推进 (原来在 50Hz 定时器里做的事, 现在跟着帧走)
             if (base_) { while (base_->tryPopAndProcess()) {} }

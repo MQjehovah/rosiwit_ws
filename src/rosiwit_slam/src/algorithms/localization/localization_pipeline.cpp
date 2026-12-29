@@ -3419,7 +3419,6 @@ bool LocalizationPipeline::getOverlayCloud(PointVec& out) {
 }
 
 bool LocalizationPipeline::getWorkingMapCloud(PointVec& out) {
-    if (!m_map || m_map->empty()) return false;
     CloudType c;
     if (!getWorkingMapCloud(c)) return false;
     out.assign(c.begin(), c.end());
@@ -3427,7 +3426,14 @@ bool LocalizationPipeline::getWorkingMapCloud(PointVec& out) {
 }
 
 bool LocalizationPipeline::getWorkingMapCloud(CloudType& out) {
-    if (!m_map || m_map->empty()) return false;
+    // setMapData 在 m_state_mu 下替换 m_model/m_map: 发布线程读 shared_ptr 必须快照,
+    // 否则与装图提交并发 (共享指针读-写竞态)。
+    CloudType::Ptr map;
+    {
+        std::lock_guard<std::mutex> lk(m_state_mu);
+        map = m_map;
+    }
+    if (!map || map->empty()) return false;
     // 兼容路径: 整图快照 (点 + meta), 供需要完整字段的调用方 (导出/离线工具)。
     // 调试话题走 getWorkingMapCloudXI —— 只出 x/y/z/intensity, 省 3/4 内存。
     MapModelPtr base = m_maintainer ? m_maintainer->snapshotBaseModel() : MapModelPtr();
@@ -3436,7 +3442,7 @@ bool LocalizationPipeline::getWorkingMapCloud(CloudType& out) {
         model.points = std::move(base->points);
         model.meta = std::move(base->meta);
     } else {
-        model.points.reset(new CloudType(*m_map));
+        model.points.reset(new CloudType(*map));
         model.syncMeta();
     }
     if (m_maintainer) m_maintainer->annotateBaseWeights(model);   // 刷新成**当前** w (压掉死点)
@@ -3454,6 +3460,14 @@ bool LocalizationPipeline::getWorkingMapCloudXI(pcl::PointCloud<pcl::PointXYZI>&
                                                 float leaf) {
     // 2026-12-01 诊断: 调试发布一直静默走 fallback (getGlobalMap, intensity≠w),
     // 下面每个失败出口都要说出原因 (限频 10s)。
+    // 先在 m_state_mu 下快照 m_map/m_model: setMapData 可能在并发提交新图.
+    CloudType::Ptr map;
+    MapModelPtr model;
+    {
+        std::lock_guard<std::mutex> lk(m_state_mu);
+        map = m_map;
+        model = m_model;
+    }
     static auto xi_last = std::chrono::steady_clock::time_point{};
     auto xi_fail = [&](const char* why, size_t extra) {
         const auto now = std::chrono::steady_clock::now();
@@ -3462,12 +3476,12 @@ bool LocalizationPipeline::getWorkingMapCloudXI(pcl::PointCloud<pcl::PointXYZI>&
             return;
         xi_last = now;
         std::cerr << "[working_map_xi] fail: " << why
-                  << " (model_pts=" << (m_model ? m_model->size() : 0)
-                  << " map_pts=" << (m_map ? m_map->size() : 0)
+                  << " (model_pts=" << (model ? model->size() : 0)
+                  << " map_pts=" << (map ? map->size() : 0)
                   << " maintainer=" << (m_maintainer ? 1 : 0)
                   << " extra=" << extra << ")" << std::endl;
     };
-    if (!m_map || m_map->empty()) { xi_fail("m_map empty", 0); return false; }
+    if (!map || map->empty()) { xi_fail("m_map empty", 0); return false; }
     // 2026-11-30: 发布路径直出轻量云。维护器在账本锁内一趟遍历 model,
     //   只写 x/y/z/intensity(=当前 w) —— 不拷整图、不改 model、不产生中间 CloudType。
     if (m_maintainer && m_maintainer->buildWeightedXI(out, leaf)) {
@@ -3483,15 +3497,15 @@ bool LocalizationPipeline::getWorkingMapCloudXI(pcl::PointCloud<pcl::PointXYZI>&
     // 2026-12-02 审计 A-6: 没有维护器 (map_maintainer: none) 时的兜底也必须发 **w**。
     //   原来发 p.intensity (反射率) -> 这个话题存在的唯一目的就是看 w, 现场"强度一直没变"被它掩盖。
     //   按 meta[i].w 与点同下标去重: 直接遍历模型, 体素去重, intensity=w。
-    if (!m_model || m_model->empty()) return false;
+    if (!model || model->empty()) return false;
     const float v = leaf > 0.0f ? leaf : 0.3f;
     const double inv = 1.0 / std::max(0.05f, v);
     std::unordered_set<uint64_t> seen;
-    seen.reserve(m_model->size() / 2 + 8);
+    seen.reserve(model->size() / 2 + 8);
     out.clear();
-    out.reserve(m_model->size());
-    const auto& pts = m_model->points->points;
-    const auto& meta = m_model->meta;
+    out.reserve(model->size());
+    const auto& pts = model->points->points;
+    const auto& meta = model->meta;
     for (size_t i = 0; i < pts.size(); ++i) {
         const auto& p = pts[i];
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;

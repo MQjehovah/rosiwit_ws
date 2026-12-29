@@ -685,6 +685,10 @@ void Ros1SlamInterface::amclStep() {
 
 void Ros1SlamInterface::onInitialPoseMsg(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg) {
     if (!msg) return;
+    // 切图装载期间核心长持 core_mu_: 回调在 io 线程上, 这里 applyInitPose 会把 io 线程
+    // 卡到装图结束 (心跳/TF 全停). 新图初始位姿由 /switch_map 请求自带, 装载期间的
+    // /initialpose 直接丢弃.
+    if (map_switch_busy_.load()) return;
     if (!aux2d_enabled_ || slam_mode_ != SlamMode::LOCALIZATION) {
         engine_.applyInitPose(*msg, /*zero_if_insane=*/false, /*force_z_zero=*/false);
         return;

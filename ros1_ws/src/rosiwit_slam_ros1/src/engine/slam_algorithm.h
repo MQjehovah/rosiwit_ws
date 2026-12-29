@@ -280,12 +280,10 @@ public:
     /// 丢掉输入队列里积压的帧 (重建核心/进建图前): 积压的旧 IMU 会让新前端
     /// 一启动就吃一整段历史, IMU 积分直接发散 (实机 2026-12-01)。
     void discardPendingInput();
-    void onVoMsg(const nav_msgs::Odometry::ConstPtr& msg) { voCB(msg); }
-    void onAbsoluteMsg(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg)
-    { absoluteCB(msg, true); }
+    void onVoMsg(const nav_msgs::Odometry::ConstPtr& msg);
+    void onAbsoluteMsg(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg);
     /// 不可信绝对观测 (2D AMCL 直接注入): 普通区域被门控忽略, 只在走廊弱轴/电梯模式生效.
-    void onAbsoluteUntrustedMsg(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg)
-    { absoluteCB(msg, false); }
+    void onAbsoluteUntrustedMsg(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg);
     /// 电梯流程相位 (ElevatorHandoverPhase 整数值; 0 = 不在电梯流程): 交接由核心确认, ROS 侧据此决定 2D 是否继续提供.
     int elevatorPhase() const {
         std::lock_guard<std::mutex> core_lk(core_mu_);
@@ -384,8 +382,8 @@ private:
     /// 最近回波会被量程或自车过滤删掉的束标成作废 (不让后面的远点顶替成首回波)。
     std::shared_ptr<const rosiwit_slam::BeamTable> buildBeams(const sensor_msgs::PointCloud2::ConstPtr& msg) const;
 
-    void voCB(const nav_msgs::Odometry::ConstPtr& msg);
-    void absoluteCB(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg, bool trusted);
+    void processVoLocked(const nav_msgs::Odometry::ConstPtr& msg);
+    void processAbsoluteLocked(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg, bool trusted);
     void onOutput(const rosiwit_slam::SlamOutput& out);
     /// 真正的帧处理 (只在跟踪线程 frontendLoop 上跑; **调用方已持 core_mu_**)
     void processImuLocked(const sensor_msgs::Imu::ConstPtr& msg);
@@ -399,13 +397,16 @@ private:
 
     // 传感器输入队列: ROS 回调只入队, 重处理在独立线程串行执行。
     // 这样 Lidar 的 PCL 转换和核心 onLidar 不再阻塞 spinner/timer。
-    enum class InputKind { IMU, LIDAR, ODOM };
+    enum class InputKind { IMU, LIDAR, ODOM, VO, ABSOLUTE };
     struct InputItem {
         InputKind kind;
         sensor_msgs::Imu::ConstPtr imu;
         sensor_msgs::PointCloud2::ConstPtr lidar;
         nav_msgs::Odometry::ConstPtr odom;
         uint64_t generation = 0;   // 入队时的核心地图代次; 切图后旧代次帧在消费端丢弃
+        nav_msgs::Odometry::ConstPtr vo;
+        geometry_msgs::PoseWithCovarianceStamped::ConstPtr absolute;
+        bool trusted = true;
     };
     // 有界输入队列: 满时丢最旧 (过期帧对定位/建图没用), 计数在 Channel 里。
     static constexpr size_t kInputCapacity = 512;

@@ -311,25 +311,44 @@ bool VoxelMapStore::save(const std::string& path) const {
 bool VoxelMapStore::load(const std::string& path) {
     FILE* fp = std::fopen(path.c_str(), "rb");
     if (!fp) return false;
+    const auto fail = [fp]() { std::fclose(fp); return false; };
+    if (std::fseek(fp, 0, SEEK_END) != 0) return fail();
+    const long file_size = std::ftell(fp);
+    if (file_size < 0 || std::fseek(fp, 0, SEEK_SET) != 0) return fail();
     char magic[sizeof(kMagic)];
     if (std::fread(magic, 1, sizeof(magic), fp) != sizeof(magic) ||
         std::memcmp(magic, kMagic, sizeof(kMagic)) != 0) {
-        std::fclose(fp);
-        return false;
+        return fail();
     }
     double leaf = 0.3;
     uint64_t nc = 0;
-    std::fread(&leaf, sizeof(double), 1, fp);
-    std::fread(&nc, sizeof(uint64_t), 1, fp);
-    m_leaf = leaf > 0 ? leaf : 0.3;
-    m_cells.clear();
-    m_columns.clear();
-    m_size = 0;
-    for (uint64_t i = 0; i < nc; ++i) {
+    if (std::fread(&leaf, sizeof(double), 1, fp) != 1 ||
+        std::fread(&nc, sizeof(uint64_t), 1, fp) != 1) {
+        return fail();
+    }
+    const long pos = std::ftell(fp);
+    if (pos < 0 || pos > file_size) return fail();
+    long long remaining = static_cast<long long>(file_size) - static_cast<long long>(pos);
+    // 每个体素头 20 字节 (xyz 头 12 + n 4 + t 4). 先按剩余文件长度校验上限,
+    // 防止损坏文件里的 nc / n 触发巨额 reserve 或越界读.
+    if (nc > static_cast<uint64_t>(remaining / 20)) return fail();
+
+    std::unordered_map<int64_t, Cell> cells;
+    ColumnIndex columns;
+    size_t total = 0;
+    bool ok = true;
+    for (uint64_t i = 0; i < nc && ok; ++i) {
+        if (remaining < 20) { ok = false; break; }
         int32_t hdr[3]; uint32_t n; float t;
-        if (std::fread(hdr, sizeof(int32_t), 3, fp) != 3) break;
-        if (std::fread(&n, sizeof(uint32_t), 1, fp) != 1) break;
-        if (std::fread(&t, sizeof(float), 1, fp) != 1) break;
+        if (std::fread(hdr, sizeof(int32_t), 3, fp) != 3 ||
+            std::fread(&n, sizeof(uint32_t), 1, fp) != 1 ||
+            std::fread(&t, sizeof(float), 1, fp) != 1) {
+            ok = false;
+            break;
+        }
+        remaining -= 20;
+        if (static_cast<uint64_t>(remaining / 12) < n) { ok = false; break; }
+        remaining -= static_cast<long long>(n) * 12;
         const int64_t k = key(hdr[0], hdr[1], hdr[2]);
         Cell c;
         c.pts.reset(new CloudType());
@@ -337,17 +356,23 @@ bool VoxelMapStore::load(const std::string& path) {
         c.pts->reserve(n);
         for (uint32_t j = 0; j < n; ++j) {
             float xyz[3];
-            if (std::fread(xyz, sizeof(float), 3, fp) != 3) break;
+            if (std::fread(xyz, sizeof(float), 3, fp) != 3) { ok = false; break; }
             PointType p; p.x = xyz[0]; p.y = xyz[1]; p.z = xyz[2];
             c.pts->push_back(p);
         }
-        m_size += c.pts->size();
-        const int ccx = hdr[0], ccy = hdr[1];
-        m_cells.emplace(k, std::move(c));
-        colAdd(m_columns, k, ccx, ccy);
+        if (!ok) break;
+        if (!cells.emplace(k, std::move(c)).second) continue;   // 重复 key: 忽略后者, 保持索引一致
+        total += n;
+        colAdd(columns, k, hdr[0], hdr[1]);
     }
-    std::fclose(fp);
+    if (!ok) return fail();
+    // 解析完整成功后才提交, 损坏文件不会破坏已加载的旧图.
+    m_leaf = leaf > 0 ? leaf : 0.3;
+    m_cells = std::move(cells);
+    m_columns = std::move(columns);
+    m_size = total;
     ++m_rev;
+    std::fclose(fp);
     return !m_cells.empty();
 }
 

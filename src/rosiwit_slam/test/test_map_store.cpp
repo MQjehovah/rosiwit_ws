@@ -2,7 +2,11 @@
 // P1/P2 契约测试: 各 IMapStore 实现应给出等价的最近邻/半径查询/统计.
 #include <gtest/gtest.h>
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <memory>
+#include <string>
+#include <cstdint>
 #include <cmath>
 #include "algorithms/map_store/map_store_factory.h"
 #include "algorithms/map_store/voxel_map_store.h"
@@ -117,6 +121,73 @@ TEST(MapStorePersist, VxMapRoundTrip) {
 
     PointType q; q.x = 3.0f; q.y = 3.0f; q.z = 0.0f;
     EXPECT_NEAR(s->nearestDist2(q), s2->nearestDist2(q), 1e-6);
+}
+
+// ---- 损坏的 .vxmap: 必须拒绝, 且不能按文件里的畸形计数巨额分配 ----
+TEST(MapStorePersist, VxMapRejectsCorruptWithoutClobbering) {
+    auto s = MapStoreFactory::create("voxel", 0.2);
+    ASSERT_TRUE(s->buildFromCloud(makeCloud()));
+    const std::string good = "/tmp/rosiwit_test_map_good.vxmap";
+    ASSERT_TRUE(s->save(good));
+    std::ifstream in(good, std::ios::binary);
+    ASSERT_TRUE(in.is_open());
+    const std::string bytes((std::istreambuf_iterator<char>(in)),
+                            std::istreambuf_iterator<char>());
+    in.close();
+    ASSERT_GT(bytes.size(), 40u);
+
+    // 截断最后一个点: load 失败, 且原已加载的数据不受影响.
+    const std::string trunc = "/tmp/rosiwit_test_map_trunc.vxmap";
+    {
+        std::ofstream out(trunc, std::ios::binary);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size() - 8));
+    }
+    auto s2 = MapStoreFactory::create("voxel", 0.2);
+    ASSERT_TRUE(s2->buildFromCloud(makeCloud()));
+    const size_t keep = s2->size();
+    EXPECT_FALSE(s2->load(trunc));
+    EXPECT_EQ(s2->size(), keep);
+
+    // 单个体素点数写成 0xFFFFFFFF: 原来会 reserve 48GB; 必须按剩余长度拒绝.
+    const std::string huge_cell = "/tmp/rosiwit_test_map_huge_cell.vxmap";
+    {
+        std::ofstream out(huge_cell, std::ios::binary);
+        const char magic[8] = {'V', 'X', 'M', 'A', 'P', '1', '\n', '1'};
+        out.write(magic, sizeof(magic));
+        const double leaf = 0.2;
+        const uint64_t nc = 1;
+        const int32_t hdr[3] = {0, 0, 0};
+        const uint32_t n = 0xFFFFFFFFu;
+        const float t = 0.0f;
+        out.write(reinterpret_cast<const char*>(&leaf), sizeof(leaf));
+        out.write(reinterpret_cast<const char*>(&nc), sizeof(nc));
+        out.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+        out.write(reinterpret_cast<const char*>(&n), sizeof(n));
+        out.write(reinterpret_cast<const char*>(&t), sizeof(t));
+    }
+    auto s3 = MapStoreFactory::create("voxel", 0.2);
+    EXPECT_FALSE(s3->load(huge_cell));
+    EXPECT_EQ(s3->size(), 0u);
+
+    // 体素个数本身超出剩余文件长度: 直接拒绝.
+    const std::string huge_nc = "/tmp/rosiwit_test_map_huge_nc.vxmap";
+    {
+        std::ofstream out(huge_nc, std::ios::binary);
+        const char magic[8] = {'V', 'X', 'M', 'A', 'P', '1', '\n', '1'};
+        out.write(magic, sizeof(magic));
+        const double leaf = 0.2;
+        const uint64_t nc = 1ull << 40;
+        out.write(reinterpret_cast<const char*>(&leaf), sizeof(leaf));
+        out.write(reinterpret_cast<const char*>(&nc), sizeof(nc));
+    }
+    auto s4 = MapStoreFactory::create("voxel", 0.2);
+    EXPECT_FALSE(s4->load(huge_nc));
+    EXPECT_EQ(s4->size(), 0u);
+
+    std::remove(good.c_str());
+    std::remove(trunc.c_str());
+    std::remove(huge_cell.c_str());
+    std::remove(huge_nc.c_str());
 }
 
 // ---- P5: groundAt ----

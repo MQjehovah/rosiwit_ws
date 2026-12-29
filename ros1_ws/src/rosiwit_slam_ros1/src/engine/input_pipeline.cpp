@@ -249,14 +249,35 @@ void SlamAlgorithm::processOdomLocked(const nav_msgs::Odometry::ConstPtr& msg) {
     algo_->onOdom(composeRight(p, imu_child));
 }
 
-void SlamAlgorithm::voCB(const nav_msgs::Odometry::ConstPtr& msg) {
-    // 与 onImu/onLidar/onOdom 一致: 核心输入热路径统一走 core_mu_.
-    // 少了这把锁, onVisualOdometry 会与 resetCore()/loadLocalizationMapData()
-    // 替换核心模块的写操作并发 (它们是持锁替换指针的).
-    // 2026-12-08: 注意这条路径**仍然**从 io 线程直接抢锁 (onOdomMsg 修复前是同一问题).
-    // 两台车的 visual_odom 都是 false, 不走这里; 启用 VO 前要先按 onOdomMsg 改成入队.
-    std::lock_guard<std::mutex> core_lk(core_mu_);
-    if (!algo_) return;
+void SlamAlgorithm::onVoMsg(const nav_msgs::Odometry::ConstPtr& msg) {
+    // 与 IMU/雷达/odom 一样只入队, 由跟踪线程持 core_mu_ 消费:
+    // io 线程直抢 core_mu_ 会在切图装载/重建期间被卡住数十秒, 冻住整个 io spinner.
+    InputItem it;
+    it.kind = InputKind::VO;
+    it.vo = msg;
+    enqueueInput(std::move(it));
+}
+
+void SlamAlgorithm::onAbsoluteMsg(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg) {
+    InputItem it;
+    it.kind = InputKind::ABSOLUTE;
+    it.absolute = msg;
+    it.trusted = true;
+    enqueueInput(std::move(it));
+}
+
+void SlamAlgorithm::onAbsoluteUntrustedMsg(
+    const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg) {
+    InputItem it;
+    it.kind = InputKind::ABSOLUTE;
+    it.absolute = msg;
+    it.trusted = false;
+    enqueueInput(std::move(it));
+}
+
+// 调用方 (frontendLoop) 已持 core_mu_
+void SlamAlgorithm::processVoLocked(const nav_msgs::Odometry::ConstPtr& msg) {
+    if (!algo_ || !msg) return;
     PoseStamped p;
     p.time = getSec(msg->header.stamp);
     p.trans = V3D(msg->pose.pose.position.x, msg->pose.pose.position.y, msg->pose.pose.position.z);
@@ -268,11 +289,10 @@ void SlamAlgorithm::voCB(const nav_msgs::Odometry::ConstPtr& msg) {
     algo_->onVisualOdometry(p.time, composeRight(p, imu_child));
 }
 
-void SlamAlgorithm::absoluteCB(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg,
-                               bool trusted) {
-    // 同 voCB: 核心输入热路径必须持 core_mu_ (absolute.enabled=true 时是活的).
-    std::lock_guard<std::mutex> core_lk(core_mu_);
-    if (!algo_) return;
+// 调用方 (frontendLoop) 已持 core_mu_
+void SlamAlgorithm::processAbsoluteLocked(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg,
+                                          bool trusted) {
+    if (!algo_ || !msg) return;
     PoseStamped p;
     p.time = getSec(msg->header.stamp);
     p.trans = V3D(msg->pose.pose.position.x, msg->pose.pose.position.y, msg->pose.pose.position.z);
