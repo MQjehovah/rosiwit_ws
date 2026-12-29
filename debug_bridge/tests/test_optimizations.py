@@ -153,6 +153,7 @@ class OptimizationsTest(unittest.TestCase):
             closed = False
             twist_active = False
             subs = {}
+            subs_lock = threading.RLock()
 
             def close_raw(self):
                 pass
@@ -295,6 +296,32 @@ class OptimizationsTest(unittest.TestCase):
         self.assertEqual(frame, b"ok")
         self.assertEqual(seen[0]["range"], 25.0)
         self.assertEqual(seen[0]["center"], (1.5, 2.5))
+
+    def test_publisher_loop_survives_unexpected_exception(self):
+        calls = []
+        logs = []
+        orig_maybe = db.maybe_release_idle
+        orig_log = db.log
+        orig_stop = db.STOP
+
+        def fake_maybe(t0):
+            calls.append(t0)
+            if len(calls) == 1:
+                raise RuntimeError("boom")
+            db.STOP.set()
+            return False
+
+        db.maybe_release_idle = fake_maybe
+        db.log = lambda msg: logs.append(msg)
+        db.STOP = threading.Event()
+        try:
+            db.publisher_loop()
+        finally:
+            db.maybe_release_idle = orig_maybe
+            db.log = orig_log
+            db.STOP = orig_stop
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertTrue(any("publisher loop error" in m for m in logs))
 
 
 if __name__ == "__main__":

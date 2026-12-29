@@ -1940,6 +1940,7 @@ class Client(object):
     def __init__(self, handler):
         self.handler = handler
         self.subs = {}
+        self.subs_lock = threading.RLock()
         self.closed = False
         self.last_send = now()
         self.log_seq = CACHE.max_log_seq()
@@ -2319,7 +2320,7 @@ class BridgeWS(websocket.WebSocketHandler):
                     default_voxel = 0.0
                     default_rate = DEFAULT_RATES.get(stream, 5.0)
                 rate = 0.0 if manual else min(30.0, max(0.5, rate or default_rate))
-                self.client.subs[stream] = {
+                sub_entry = {
                     "rate": rate,
                     "voxel": min(1.0, max(0.0, voxel if voxel > 0 else default_voxel)),
                     "max": max_points or 0,
@@ -2329,11 +2330,14 @@ class BridgeWS(websocket.WebSocketHandler):
                     "last_recv": None,
                     "last_key": None,
                 }
+                with self.client.subs_lock:
+                    self.client.subs[stream] = sub_entry
                 self.client.send(
                     encode_status(stream, True, "manual" if manual else "subscribed %.1fHz" % rate)
                 )
             elif action == ACTION_UNSUBSCRIBE:
-                self.client.subs.pop(stream, None)
+                with self.client.subs_lock:
+                    self.client.subs.pop(stream, None)
                 self.client.send(encode_status(stream, True, "unsubscribed"))
                 try:
                     SOURCE.release_topic(stream)
@@ -2531,7 +2535,8 @@ class BridgeWS(websocket.WebSocketHandler):
                 SOURCE.set_twist(0.0, 0.0)
             except Exception:
                 pass
-        streams = list(self.client.subs.keys())
+        with self.client.subs_lock:
+            streams = list(self.client.subs.keys())
         self.client.close_raw()
         with CLIENTS_LOCK:
             if self.client in CLIENTS:
@@ -2547,96 +2552,107 @@ class BridgeWS(websocket.WebSocketHandler):
 
 
 def publisher_loop():
+    log("publisher loop started")
     while not STOP.is_set():
-        t0 = now()
-        maybe_release_idle(t0)
-        with CLIENTS_LOCK:
-            clients = list(CLIENTS)
-        for client in clients:
-            if client.closed:
-                continue
-            # 内置流 (tf/status/logs) 优先：大点云编码很慢 (ARM 上单帧可到秒级)，
-            # 不能让 /slam/info 排在大点云后面被饿死。
-            for stream, sub in sorted(
-                client.subs.items(),
-                key=lambda kv: 0 if kv[0] in BUILTIN_STREAMS else 1,
-            ):
-                if sub.get("rate", 0.0) <= 0:
+        try:
+            t0 = now()
+            maybe_release_idle(t0)
+            with CLIENTS_LOCK:
+                clients = list(CLIENTS)
+            for client in clients:
+                if client.closed:
                     continue
-                interval = 1.0 / sub["rate"]
-                if t0 - sub["last"] < interval:
-                    continue
-                # 无论本帧有没有新数据都推进节拍，否则无新数据时会退化成忙循环
-                sub["last"] = t0
-                try:
-                    frames = frames_for_stream(stream, sub, client)
-                except Exception as e:
-                    log("encode %s: %s" % (stream, e))
-                    continue
-                if frames:
-                    target = stream if stream.startswith("/") else (STREAM_TOPICS.get(stream) or [stream])[0]
-                    for f in frames:
-                        if stream == STREAM_LOGS:
-                            client.send(f)      # 日志是增量流: 合并会丢行
-                        else:
-                            client.send_topic(target, f)
-            if t0 - client.last_send > 10.0:
-                client.send(encode_status("heartbeat", True, "alive"))
-            # 手动控制看门狗：超过 0.5s 没收到新速度就发 0
-            if client.twist_active and t0 - client.last_twist > 0.5:
-                try:
-                    SOURCE.set_twist(0.0, 0.0)
-                except Exception as e:
-                    log("twist stop: %s" % e)
-                client.twist_active = False
-            # 话题速率 / 流量统计（约 2Hz）
-            if t0 - client.last_stats >= 0.5:
-                dt = t0 - client.last_stats
-                for topic, st in list(client.sent.items()):
-                    prev = client.stat_prev.get(topic)
-                    rate = 0.0
-                    if prev and dt > 0:
-                        rate = (st["count"] - prev[0]) / dt
-                    client.stat_prev[topic] = (st["count"], t0)
-                    age_ms = int(max(0.0, t0 - st["last"]) * 1000)
-                    client.send(
-                        encode_stat(
-                            topic, st["count"], age_ms, st["size"], st["total"], rate,
-                            client.dropped.get(topic, 0),
-                            client.encode_ms.get(topic, 0.0),
-                            min(int(client.unsent), 0xFFFFFFFF),
-                            client.dropped_big,
-                        )
+                # 内置流 (tf/status/logs) 优先：大点云编码很慢 (ARM 上单帧可到秒级)，
+                # 不能让 /slam/info 排在大点云后面被饿死。
+                with client.subs_lock:
+                    subs_snapshot = sorted(
+                        client.subs.items(),
+                        key=lambda kv: 0 if kv[0] in BUILTIN_STREAMS else 1,
                     )
-                client.last_stats = t0
+                for stream, sub in subs_snapshot:
+                    if sub.get("rate", 0.0) <= 0:
+                        continue
+                    interval = 1.0 / sub["rate"]
+                    if t0 - sub["last"] < interval:
+                        continue
+                    # 无论本帧有没有新数据都推进节拍，否则无新数据时会退化成忙循环
+                    sub["last"] = t0
+                    try:
+                        frames = frames_for_stream(stream, sub, client)
+                    except Exception as e:
+                        log("encode %s: %s" % (stream, e))
+                        continue
+                    if frames:
+                        target = stream if stream.startswith("/") else (STREAM_TOPICS.get(stream) or [stream])[0]
+                        for f in frames:
+                            if stream == STREAM_LOGS:
+                                client.send(f)      # 日志是增量流: 合并会丢行
+                            else:
+                                client.send_topic(target, f)
+                if t0 - client.last_send > 10.0:
+                    client.send(encode_status("heartbeat", True, "alive"))
+                # 手动控制看门狗：超过 0.5s 没收到新速度就发 0
+                if client.twist_active and t0 - client.last_twist > 0.5:
+                    try:
+                        SOURCE.set_twist(0.0, 0.0)
+                    except Exception as e:
+                        log("twist stop: %s" % e)
+                    client.twist_active = False
+                # 话题速率 / 流量统计（约 2Hz）
+                if t0 - client.last_stats >= 0.5:
+                    dt = t0 - client.last_stats
+                    for topic, st in list(client.sent.items()):
+                        prev = client.stat_prev.get(topic)
+                        rate = 0.0
+                        if prev and dt > 0:
+                            rate = (st["count"] - prev[0]) / dt
+                        client.stat_prev[topic] = (st["count"], t0)
+                        age_ms = int(max(0.0, t0 - st["last"]) * 1000)
+                        client.send(
+                            encode_stat(
+                                topic, st["count"], age_ms, st["size"], st["total"], rate,
+                                client.dropped.get(topic, 0),
+                                client.encode_ms.get(topic, 0.0),
+                                min(int(client.unsent), 0xFFFFFFFF),
+                                client.dropped_big,
+                            )
+                        )
+                    client.last_stats = t0
 
-        # 事件驱动等待：睡到下一个订阅到期/统计节拍/控制看门狗，订阅变更会 wake_publisher
-        tnow = now()
-        delay = 0.5
-        with CLIENTS_LOCK:
-            next_clients = list(CLIENTS)
-            idle_since = IDLE_SINCE
-        if not next_clients:
-            # 无客户端时降低唤醒频率；有 idle 计时则睡到释放时刻，新连接会 wake_publisher
-            if IDLE_RELEASE_S > 0 and idle_since > 0:
-                delay = max(0.05, idle_since + IDLE_RELEASE_S - tnow)
-            else:
-                delay = 5.0
-        for c in next_clients:
-            if c.closed:
-                continue
-            for sub in c.subs.values():
-                rate = sub.get("rate", 0.0)
-                if rate <= 0:
+            # 事件驱动等待：睡到下一个订阅到期/统计节拍/控制看门狗，订阅变更会 wake_publisher
+            tnow = now()
+            delay = 0.5
+            with CLIENTS_LOCK:
+                next_clients = list(CLIENTS)
+                idle_since = IDLE_SINCE
+            if not next_clients:
+                # 无客户端时降低唤醒频率；有 idle 计时则睡到释放时刻，新连接会 wake_publisher
+                if IDLE_RELEASE_S > 0 and idle_since > 0:
+                    delay = max(0.05, idle_since + IDLE_RELEASE_S - tnow)
+                else:
+                    delay = 5.0
+            for c in next_clients:
+                if c.closed:
                     continue
-                due = sub.get("last", 0.0) + 1.0 / rate
-                delay = min(delay, max(0.0, due - tnow))
-            if c.twist_active:
-                delay = min(delay, max(0.0, c.last_twist + 0.5 - tnow))
-            delay = min(delay, max(0.0, c.last_stats + 0.5 - tnow))
-        with PUB_COND:
-            if not STOP.is_set():
-                PUB_COND.wait(max(0.002, delay))
+                with c.subs_lock:
+                    sub_values = list(c.subs.values())
+                for sub in sub_values:
+                    rate = sub.get("rate", 0.0)
+                    if rate <= 0:
+                        continue
+                    due = sub.get("last", 0.0) + 1.0 / rate
+                    delay = min(delay, max(0.0, due - tnow))
+                if c.twist_active:
+                    delay = min(delay, max(0.0, c.last_twist + 0.5 - tnow))
+                delay = min(delay, max(0.0, c.last_stats + 0.5 - tnow))
+            with PUB_COND:
+                if not STOP.is_set():
+                    PUB_COND.wait(max(0.002, delay))
+        except Exception as e:
+            # 发布线程不能因单次订阅并发变化/编码异常退出；否则 ws 还能握手和回
+            # subscribed，但永远没有 topic 数据。记录后继续下一轮。
+            log("publisher loop error: %s: %s" % (type(e).__name__, e))
+            time.sleep(0.05)
 
 
 def main(argv=None):
