@@ -245,18 +245,24 @@ bool SlamAlgorithm::getOverlayCloud(rosiwit_slam::PointVec& out) {
 }
 
 std::string SlamAlgorithm::motionQualityJson() {
-    std::lock_guard<std::mutex> core_lk(core_mu_);
+    // io 线程的 0.1s 发布: 结构操作持锁期间不能排队, 本拍跳过即可.
+    std::unique_lock<std::mutex> core_lk(core_mu_, std::try_to_lock);
+    if (!core_lk.owns_lock()) return std::string();
     const auto* pipe = dynamic_cast<const rosiwit_slam::SlamPipeline*>(algo_raw_);
     return pipe ? pipe->motionQualityJson() : std::string();
 }
 
 std::string SlamAlgorithm::debugStatsJson() {
     // 持 core_mu_: 发布线程读核心对象期间, resetCore 可能正在换掉里面的模块 (原来不持锁, 是竞态)
-    std::lock_guard<std::mutex> core_lk(core_mu_);
+    // 但这是调试输出, 不能用无限等待把 io 线程卡在存图/重建上: 忙时返回空串, 下一拍再试.
+    std::unique_lock<std::mutex> core_lk(core_mu_, std::try_to_lock);
+    if (!core_lk.owns_lock()) return std::string();
     return algo_raw_ ? algo_raw_->debugStatsJson() : std::string();
 }
 
 bool SlamAlgorithm::getSessionMapCloud(rosiwit_slam::PointVec& out) {
+    std::unique_lock<std::mutex> core_lk(core_mu_, std::try_to_lock);
+    if (!core_lk.owns_lock()) return false;
     if (algo_raw_) return algo_raw_->getSessionMapCloud(out);
     return false;
 }
@@ -342,8 +348,13 @@ bool SlamAlgorithm::getPoseCov(PoseStamped& out, Eigen::Matrix<double, 6, 6>& co
 }
 
 double SlamAlgorithm::getMatchingDegree() const {
-    std::lock_guard<std::mutex> core_lk(core_mu_);
-    return algo_raw_ ? algo_raw_->getMatchingDegree() : 0.0;
+    std::unique_lock<std::mutex> core_lk(core_mu_, std::try_to_lock);
+    if (core_lk.owns_lock()) {
+        const double v = algo_raw_ ? algo_raw_->getMatchingDegree() : 0.0;
+        cached_matching_degree_.store(v, std::memory_order_relaxed);
+        return v;
+    }
+    return cached_matching_degree_.load(std::memory_order_relaxed);
 }
 
 bool SlamAlgorithm::beginExtendMap(const MapData& prior, const GridInfo& prior_grid,
@@ -432,17 +443,39 @@ bool SlamAlgorithm::resetCore() {
 }
 
 std::string SlamAlgorithm::pipelineMode() const {
-    std::lock_guard<std::mutex> core_lk(core_mu_);
-    return algo_raw_ ? algo_raw_->getPipelineMode() : std::string();
+    // 20ms 心跳调用: 结构操作长持 core_mu_ 时用缓存值, 不能把 io 线程卡住.
+    std::unique_lock<std::mutex> core_lk(core_mu_, std::try_to_lock);
+    if (core_lk.owns_lock()) {
+        const std::string m = algo_raw_ ? algo_raw_->getPipelineMode() : std::string();
+        int code = 0;
+        if (m == "mapping") code = 1;
+        else if (m == "localization") code = 2;
+        cached_pipeline_mode_.store(code, std::memory_order_relaxed);
+        return m;
+    }
+    switch (cached_pipeline_mode_.load(std::memory_order_relaxed)) {
+        case 1: return "mapping";
+        case 2: return "localization";
+        default: return "idle";
+    }
 }
 
 rosiwit_slam::ILocalization::Status SlamAlgorithm::localizationStatus() const {
-    std::lock_guard<std::mutex> core_lk(core_mu_);
-    return algo_raw_ ? algo_raw_->localizationStatus() : rosiwit_slam::ILocalization::LOST;
+    std::unique_lock<std::mutex> core_lk(core_mu_, std::try_to_lock);
+    if (core_lk.owns_lock()) {
+        const auto st = algo_raw_ ? algo_raw_->localizationStatus() : rosiwit_slam::ILocalization::LOST;
+        cached_loc_status_.store(static_cast<int>(st), std::memory_order_relaxed);
+        return st;
+    }
+    return static_cast<rosiwit_slam::ILocalization::Status>(
+        cached_loc_status_.load(std::memory_order_relaxed));
 }
 
 bool SlamAlgorithm::priorUncertainty(double& xy_sigma, double& yaw_sigma) const {
-    return algo_raw_ ? algo_raw_->priorUncertainty(xy_sigma, yaw_sigma) : false;
+    // 只用于日志展示: 锁忙返回 false 比阻塞 io 线程好.
+    std::unique_lock<std::mutex> core_lk(core_mu_, std::try_to_lock);
+    if (!core_lk.owns_lock() || !algo_raw_) return false;
+    return algo_raw_->priorUncertainty(xy_sigma, yaw_sigma);
 }
 
 void SlamAlgorithm::applyMountToCore() {

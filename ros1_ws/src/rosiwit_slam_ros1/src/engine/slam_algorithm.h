@@ -461,6 +461,12 @@ private:
     std::deque<IntLmScan> lm2d_q_;
     std::timed_mutex core_excl_mu_;      // 结构操作 (重建/装载/改模式/导出), 可等有超时
     std::atomic<uint64_t> core_generation_{0};   // 每次 resetCore 成功 +1
+    // io 线程状态查询的非阻塞缓存 (2026-12-29): 存图/扩展建图/重建等结构操作会长时间持
+    // core_mu_ (秒级~十几秒), 若心跳/发布线程也去排队等锁, TF/位姿/slam_info 会整段停发.
+    // 这些查询 try_lock 失败时回退最近一次成功读到的值; 锁内只做 O(1) 状态读取, 不缓存重数据.
+    mutable std::atomic<int> cached_pipeline_mode_{0};   // 0 idle/unknown, 1 mapping, 2 localization
+    mutable std::atomic<int> cached_loc_status_{2};      // ILocalization::Status: 0 INIT, 1 LOCALIZED, 2 LOST (保守初值)
+    mutable std::atomic<double> cached_matching_degree_{0.0};
     rosiwit_common::Channel<InputItem> input_{kInputCapacity,
       rosiwit_common::OverflowPolicy::kDropOldest};
     std::unique_ptr<rosiwit_common::Thread> frontend_;
