@@ -4,11 +4,12 @@
       v-for="p in canvasPlugins"
       :key="p.id"
       class="plugin-float"
+      :class="{ 'auto-height': autoHeight(p) }"
       :style="{
         left: `${clampX(p)}px`,
         top: `${clampY(p)}px`,
         width: `${p.w}px`,
-        height: `${p.h}px`,
+        height: autoHeight(p) ? 'auto' : `${p.h}px`,
         maxHeight: `calc(100% - ${clampY(p) + 8}px)`,
       }"
       @pointerdown.stop="onPointerDown(p, $event)"
@@ -19,7 +20,12 @@
         @toggle="setPluginEnabled(p.id, $event)"
         @undock="undockPlugin(p.id)"
       />
-      <div class="plugin-resize" title="拖动调整大小" @pointerdown.stop="startResize(p, $event)" />
+      <div
+        v-if="!autoHeight(p)"
+        class="plugin-resize"
+        title="拖动调整大小"
+        @pointerdown.stop="startResize(p, $event)"
+      />
     </div>
   </div>
 </template>
@@ -41,6 +47,10 @@ const layerEl = ref<HTMLDivElement | null>(null)
 const size = reactive({ w: 0, h: 0 })
 
 const canvasPlugins = computed(() => state.plugins.filter((p) => p.dock === 'canvas'))
+
+function autoHeight(p: PluginItem): boolean {
+  return !!p.collapsed || p.kind === 'relocate' || p.kind === 'initialpose' || p.kind === 'navgoal'
+}
 
 let observer: ResizeObserver | null = null
 onMounted(() => {
@@ -185,6 +195,9 @@ function stopResize(): void {
 .plugin-float :deep(.plugin-card) {
   flex: 1;
   min-height: 0;
+}
+.plugin-float.auto-height :deep(.plugin-card) {
+  flex: 0 0 auto;
 }
 .plugin-resize {
   position: absolute;

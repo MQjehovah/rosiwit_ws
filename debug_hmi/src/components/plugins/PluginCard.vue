@@ -1,5 +1,5 @@
 <template>
-  <section class="plugin-card" :class="[mode, { off: !plugin.enabled }]">
+  <section class="plugin-card" :class="[mode, { off: !plugin.enabled, collapsed: plugin.collapsed }]">
     <header class="pc-head">
       <span
         v-if="mode === 'sidebar'"
@@ -32,6 +32,13 @@
         </button>
       </template>
       <button
+        class="pc-btn pc-collapse"
+        :title="plugin.collapsed ? '展开插件卡片' : '收起插件卡片'"
+        @click="togglePluginCollapsed(plugin.id)"
+      >
+        {{ plugin.collapsed ? '▸' : '▾' }}
+      </button>
+      <button
         v-if="plugin.kind !== 'resources'"
         class="pc-btn"
         :class="{ on: plugin.enabled }"
@@ -46,6 +53,7 @@
       <button v-else class="pc-btn" title="收回左栏" @click="emit('undock')">收回</button>
     </header>
 
+    <template v-if="!plugin.collapsed">
     <ResourceMonitorBody v-if="plugin.kind === 'resources'" />
     <div v-else-if="!plugin.enabled" class="pc-off">
       {{ isTool ? '已停用' : '未订阅' }} <code v-if="plugin.topic">{{ plugin.topic }}</code>
@@ -189,12 +197,13 @@
         <pre class="diag-pre">{{ shadowPretty }}</pre>
       </details>
     </div>
+    </template>
   </section>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { state, type PluginItem } from '../../ros/app'
+import { state, togglePluginCollapsed, type PluginItem } from '../../ros/app'
 import { isToolPluginKind, type PoseTool } from '../../ros/poseTool'
 import { robotStateLabel } from '../../ros/robotShadow'
 import SlamStateBody from './SlamStateBody.vue'
@@ -351,12 +360,19 @@ function num(value: unknown): number {
 .pc-head {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 5px 7px;
+  gap: 4px;
+  padding: 3px 6px;
   background: #0d1720;
   border-bottom: 1px solid var(--line);
   min-width: 0;
   flex-wrap: wrap;
+}
+.plugin-card.collapsed .pc-head {
+  border-bottom: 0;
+}
+.pc-collapse {
+  padding: 1px 5px;
+  line-height: 1.1;
 }
 .pc-grip {
   cursor: grab;
@@ -401,12 +417,12 @@ function num(value: unknown): number {
 }
 .pc-btn {
   flex: none;
-  padding: 2px 6px;
+  padding: 1px 5px;
   border: 1px solid #223243;
   border-radius: 4px;
   background: transparent;
   color: #7e91a4;
-  font-size: 9.5px;
+  font-size: 9px;
   cursor: pointer;
   white-space: nowrap;
 }
@@ -419,8 +435,8 @@ function num(value: unknown): number {
   cursor: not-allowed;
 }
 .pc-move {
-  padding: 2px 5px;
-  line-height: 1.2;
+  padding: 1px 4px;
+  line-height: 1.1;
 }
 .pc-btn.on {
   color: #7dd3fc;
@@ -429,7 +445,7 @@ function num(value: unknown): number {
 }
 
 .pc-body {
-  padding: 8px 9px;
+  padding: 6px 8px;
   overflow: auto;
   min-height: 0;
 }

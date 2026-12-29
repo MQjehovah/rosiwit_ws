@@ -148,12 +148,12 @@ pre {
 
 /* ---------- 工具插件 ---------- */
 .tool-body {
-  padding: 8px 9px;
+  padding: 6px 8px;
   overflow: auto;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   font-size: 10.5px;
   color: var(--text);
 }

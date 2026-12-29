@@ -60,6 +60,14 @@ export type LayerKey = 'tf' | 'logs' | 'trail'
 
 export type RendererKind = 'points' | 'grid' | 'laser' | 'path' | 'polygon' | 'json' | 'status' | 'image'
 
+/** 插件卡片展开/收起（不改变插件启停与订阅）。 */
+export function togglePluginCollapsed(id: string): void {
+  const p = state.plugins.find((x) => x.id === id)
+  if (!p) return
+  p.collapsed = !p.collapsed
+  savePlugins()
+}
+
 /** 插件 = 绑定话题的可视化卡片或工具卡片；系统本身不自动订阅数据插件。 */
 export type PluginKind = 'status' | 'device' | 'slamstate' | 'match' | 'resources' | 'slam' | 'nav' | ToolPluginKind
 export type PluginDock = 'left' | 'canvas'
@@ -70,6 +78,8 @@ export interface PluginItem {
   title: string
   topic: string
   enabled: boolean
+  /** 左栏/画布插件卡片是否收起 */
+  collapsed?: boolean
   dock: PluginDock
   /** 投到画布后的位置与尺寸（相对视口左上角，px） */
   x: number
@@ -961,6 +971,7 @@ function loadPlugins(): PluginItem[] {
       }
       if (!saved) continue
       if (typeof saved.enabled === 'boolean') item.enabled = saved.enabled
+      if (typeof saved.collapsed === 'boolean') item.collapsed = saved.collapsed
       if (saved.dock === 'canvas' || saved.dock === 'left') item.dock = saved.dock
       if (Number.isFinite(saved.x)) item.x = saved.x
       if (Number.isFinite(saved.y)) item.y = saved.y

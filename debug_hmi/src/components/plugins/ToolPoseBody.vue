@@ -1,5 +1,5 @@
 <template>
-  <div class="tool-body" :class="{ 'tool-compact': tool === 'relocate' }">
+  <div class="tool-body tool-compact">
     <div class="tool-row">
       <button
         class="btn"
@@ -14,7 +14,7 @@
         目标地图：{{ state.slam.map_name || '当前无地图' }}
         <span v-if="!state.slam.map_name" class="warn-text">（缺 map_name）</span>
       </span>
-      <span v-else class="tool-meta">{{ active ? '点击地图标注位置，拖动调整朝向，松开确认' : '选择后在地图上点选标注' }}</span>
+      <span v-else class="tool-meta" :title="note">{{ hint }}</span>
     </div>
 
     <div v-if="active && state.pendingPose" class="tool-box">
@@ -24,8 +24,6 @@
         {{ ((state.pendingPose.theta * 180) / Math.PI).toFixed(1) }}°
       </span>
     </div>
-
-    <p v-if="tool !== 'relocate'" class="tool-note">{{ note }}</p>
   </div>
 </template>
 
@@ -48,6 +46,11 @@ const note = computed(() => {
     return '选择后在地图上点击位置并拖动朝向，松开鼠标弹出确认框，确认才调用 /relocation 服务。'
   }
   return '选择后在地图上点击位置并拖动朝向，松开鼠标弹出确认框，确认才下发导航目标点 /move_base_simple/goal。'
+})
+const hint = computed(() => {
+  if (props.tool === 'initialpose') return '点击地图选点'
+  if (props.tool === 'navgoal') return '点击地图选目标'
+  return ''
 })
 
 function toggle(): void {

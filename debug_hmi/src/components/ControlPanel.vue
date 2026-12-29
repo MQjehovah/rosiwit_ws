@@ -1715,14 +1715,14 @@ onBeforeUnmount(() => {
   text-align: center;
 }
 .plugin-hint {
-  margin: 0 0 8px;
+  margin: 0 0 5px;
   color: #5f7488;
-  font-size: 10px;
-  line-height: 1.5;
+  font-size: 9.5px;
+  line-height: 1.4;
 }
 .plugin-block {
   display: block;
-  margin-bottom: 8px;
+  margin-bottom: 5px;
 }
 .canvas-list {
   margin-top: 10px;
