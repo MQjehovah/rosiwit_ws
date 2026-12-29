@@ -543,6 +543,7 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     pnh_.param<double>("charge_intensity_threshold", charge_intensity_threshold_, 450.0);
     pnh_.param<double>("charge_distance_threshold", charge_distance_threshold_, 1.8);
     pnh_.param<double>("charge_angle_threshold", charge_angle_threshold_, 0.85);
+    pnh_.param<double>("charge_min_range", charge_min_range_, 0.05);
     pnh_.param<std::string>("chassis_info_topic", chassis_info_topic_,
                             "/driver/chassis/info");
     pnh_.param<double>("dock_approach_distance", dock_approach_distance_, 1.0);
@@ -561,6 +562,7 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
       ccfg.intensity_threshold = charge_intensity_threshold_;
       ccfg.max_distance = charge_distance_threshold_;
       ccfg.max_angle = charge_angle_threshold_;
+      ccfg.min_range = charge_min_range_;
       charger_detector_.setConfig(ccfg);
       core::DockingConfig dcfg;
       dcfg.approach_distance = dock_approach_distance_;
@@ -9517,6 +9519,7 @@ private:
   double charge_intensity_threshold_ = 450.0;
   double charge_distance_threshold_ = 1.8;
   double charge_angle_threshold_ = 0.85;
+  double charge_min_range_ = 0.05;
   std::string chassis_info_topic_ = "/driver/chassis/info";
   double dock_approach_distance_ = 1.0;
   double dock_approach_speed_ = 0.15;

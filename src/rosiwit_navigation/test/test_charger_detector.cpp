@@ -81,10 +81,23 @@ TEST(ChargerDetector, RejectsOutsideFrontAngleAndHonoursRobotYaw)
   EXPECT_NEAR(rotated.y, cy, 1e-6);
 }
 
-TEST(ChargerDetector, RejectsTooClosePile)
+TEST(ChargerDetector, AcceptsClosePileAtFinalDockingRange)
 {
   ChargerDetector detector;
-  const auto samples = MakePlate(0.30, 0.0, 0.0, 1.0, 40, 0.002, 800.0);
+  // Lidar is mounted ahead of the base; at final contact the reflector is
+  // only ~0.2m from the lidar. This must remain a valid charger observation.
+  const auto samples = MakePlate(0.20, 0.0, 0.0, 1.0, 40, 0.002, 800.0);
+  const ChargerPose pose = detector.detect(samples, Pose2D(0.0, 0.0, 0.0));
+  ASSERT_TRUE(pose.valid);
+  EXPECT_NEAR(pose.distance, 0.20, 0.02);
+}
+
+TEST(ChargerDetector, RejectsInvalidTooClosePoints)
+{
+  ChargerDetectorConfig config;
+  config.min_range = 0.05;
+  ChargerDetector detector(config);
+  const auto samples = MakePlate(0.02, 0.0, 0.0, 1.0, 40, 0.002, 800.0);
   EXPECT_FALSE(detector.detect(samples, Pose2D(0.0, 0.0, 0.0)).valid);
 }
 

@@ -297,6 +297,7 @@ rgbd_obstacle_max_points: 2000       # 输出点数上限 (离车体最近优先
 charge_intensity_threshold: 450.0    # 激光强度 >= 该值视为反光板
 charge_distance_threshold: 1.8       # 反光板检测距离上限 m
 charge_angle_threshold: 0.85         # 车头前向检测半角 rad
+charge_min_range: 0.05               # 反光板最近有效距离 m (激光前置, 贴桩时约0.2m)
 chassis_info_topic: "/driver/chassis/info"  # 底盘信息 (dock=在桩信号)
 dock_approach_distance: 1.0          # 桩前中继点距离 m
 dock_approach_speed: 0.15            # 驶向中继点最大速度 m/s
