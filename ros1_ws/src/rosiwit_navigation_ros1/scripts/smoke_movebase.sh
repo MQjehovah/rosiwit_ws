@@ -95,6 +95,18 @@ rosparam set /navtest/navtest/movebase_cmd_vel_topic /navtest/movebase_cmd_vel |
 if [ -n "${NAV_TEST_ACTION_THREADS:-}" ]; then
     rosparam set /navtest/navtest/movebase_action_threads "$NAV_TEST_ACTION_THREADS" || exit 2
 fi
+case "${NAV_TEST_CONFINED:-}" in
+    turn|blocked)
+        # Shorten the private simulation's watchdog deadlines only.
+        rosparam set /navtest/navtest/nav_no_progress_timeout 1.5 || exit 2
+        rosparam set /navtest/navtest/nav_safety_stop_timeout 1.5 || exit 2
+        if [ "$NAV_TEST_CONFINED" = blocked ]; then
+            rosparam set /navtest/navtest/recovery_max_attempts 0 || exit 2
+            rosparam set /navtest/navtest/recovery_blocked_timeout 2.0 || exit 2
+        fi ;;
+    aisle|"") ;;
+    *) echo "NAV_TEST_CONFINED expects turn, blocked or aisle"; exit 2 ;;
+esac
 node=rosiwit_navigation_ros1_node
 if [ "${NAV_TEST_STALLS:-0}" = 1 ]; then node=rosiwit_navigation_stall_test_node; fi
 if [ "${NAV_TEST_DISK:-0}" = 1 ]; then

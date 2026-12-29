@@ -88,6 +88,7 @@
 #include "rosiwit_navigation/nav_core/localization_health.hpp"
 #include "rosiwit_navigation/nav_core/edge_cleaning.hpp"
 #include "rosiwit_navigation/nav_core/edge_transitions.hpp"
+#include "rosiwit_navigation/nav_core/confined_navigation.hpp"
 #include "rosiwit_navigation/nav_core/path_centering.hpp"
 #include <xzrobot_ros_dependency/SlamInfo.h>
 #include <xzrobot_ros_dependency/VirtualObstacles.h>
@@ -825,6 +826,9 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     // 恢复只允许规划得到的倒车路径. 不再保留 primitive 后退/旋转后备.
     pnh_.param<double>("recovery_back_distance", recovery_back_distance_, 0.60);
     pnh_.param<double>("recovery_timeout", recovery_timeout_, 20.0);
+    pnh_.param("narrow_passage_speed", passage_speed_, .18);
+    pnh_.param("recovery_turnaround", turnaround_enabled_, true);
+    pnh_.param("recovery_blocked_timeout", blocked_timeout_, 60.0);
     // 运动看门狗 / 安全停障恢复 / 定位健康门控
     pnh_.param<double>("nav_no_progress_timeout", no_progress_timeout_, 8.0);
     pnh_.param<double>("nav_safety_stop_timeout", safety_stop_timeout_, 2.0);
@@ -1612,11 +1616,16 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     std::string status;
     int result_code = 0;
     const auto now = ros::Time::now();
-    if (pose_jump_pending_.load() || !updateCurrentPose() ||
+    if (teleopActive() || motionBlocked() || pose_jump_pending_.load() || slamHealthLost() ||
+        (require_localization_source_ && localizationHealthState()==core::LocalizationHealth::HOLD) ||
+        (motion_gate_=="apply" && motionHealth()==core::LocalizationHealth::HOLD) ||
+        !updateCurrentPose() ||
         current_pose_.header.frame_id != global_frame_ ||
         last_odom_stamp_.isZero() || now < last_odom_stamp_ ||
         (now-last_odom_stamp_).toSec() > odom_timeout_ ||
         !sensorFailSafe(status, result_code)) {
+      edge_side_ = 0;
+      setGoalStatus("EDGE_INTERRUPTED");
       publishHardStop();
       return;
     }
@@ -1629,13 +1638,13 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
       }
       return;
     }
-    publishCommand(toRosTwist(command));
+    publishCommand(toRosTwist(command), true);
   }
 
   bool edgeCommand(int side, bool supervise, core::EdgeCleaningState & state,
                    core::EdgeSupervisor & guard, core::VelocityCommand & command) {
     snapshotScan();
-    const auto & pts_map = tick_scan_;
+    const auto & pts_map = tick_safety_override_.empty() ? tick_scan_ : tick_safety_override_;
     const core::Pose2D pose = toCorePose(current_pose_);
     const double cy = std::cos(pose.theta), sy = std::sin(pose.theta);
     std::vector<std::pair<double, double>> base_pts;
@@ -4887,6 +4896,7 @@ private:
         publishActionOutputs();
         return;
       }
+      if (!edge) guidePassage(cmd);
       // 预测一步: 如果车体中心会跑出区域/撞进障碍, 停线速度 (保留转向).
       // 预测时域 0.1s 太短 (0.3m/s 只有 3cm), 控制超调后车体早已出界;
       // 而且原来只在 `contains(pose)` 成立时才守 —— 一旦出界就完全不守了
@@ -7055,6 +7065,10 @@ private:
     recovery_stage_ = RecoveryStage::NONE;
     recovery_direct_reverse_ = false;
     recovery_allow_blind_reverse_ = false;
+    turn_after_reverse_ = false;
+    checked_retreat_ = false;
+    turnaround_dir_ = 0;
+    turn_check_after_ = ros::Time();
     recovery_core_path_.points.clear();
     if (recovery_controller_) { recovery_controller_->reset(); }
     recovery_started_ = ros::Time(0);
@@ -7463,6 +7477,60 @@ private:
   }
 
   // 倒车前用实时点云校验倒车走廊 (nav2 BackUp 的 simulate_ahead_time 思路).
+  core::BodyScan bodyScan()
+  {
+    snapshotScan();
+    const auto now = ros::Time::now();
+    if (tick_scan_stamp_.isZero() || tick_scan_stamp_ > now ||
+        (now-tick_scan_stamp_).toSec()>safety_source_timeout_) return {};
+    const auto pose = toCorePose(current_pose_);
+    const double c=std::cos(pose.theta), s=std::sin(pose.theta);
+    const auto & scan = tick_safety_override_.empty() ? tick_scan_ : tick_safety_override_;
+    core::BodyScan out;
+    out.reserve(scan.size());
+    for (const auto & p : scan) {
+      const double dx=p.x-pose.x, dy=p.y-pose.y;
+      if (std::isfinite(dx+dy)) out.emplace_back(c*dx+s*dy, c*dy-s*dx);
+    }
+    return out;
+  }
+
+  bool currentLiveGrid(core::Costmap & local)
+  {
+    std::lock_guard<std::mutex> lk(map_mu_);
+    const auto now=ros::Time::now();
+    if (live_grid_stamp_.isZero() || live_grid_stamp_>now ||
+        (now-live_grid_stamp_).toSec()>.5 || live_grid_.data.empty()) return false;
+    local.width=live_grid_.info.width;
+    local.height=live_grid_.info.height;
+    local.resolution=live_grid_.info.resolution;
+    local.origin_x=live_grid_.info.origin.position.x;
+    local.origin_y=live_grid_.info.origin.position.y;
+    local.data=live_grid_.data;
+    return true;
+  }
+
+  // Run only on gentle forward tracking. Keep the original controller in
+  // charge at junctions, during turns, and whenever its detour is necessary.
+  void guidePassage(geometry_msgs::Twist & cmd)
+  {
+    if (passage_speed_<=0 || cmd.linear.x<.05 || teleopActive() ||
+        configured_footprint_.size()<3 || !safety_enabled_) return;
+    auto proposed = toCoreVelocity(cmd);
+    if (!core::guideNarrowPassage(bodyScan(), core::footprintBounds(configured_footprint_,{}),
+                                  passage_speed_, proposed)) return;
+    core::Costmap local{};
+    if (!currentLiveGrid(local)) return;
+    const auto pose=toCorePose(current_pose_);
+    core::Path arc;
+    for (int i=0;i<=4;++i) {
+      const double t=.2*i, a=proposed.angular_z*t, d=proposed.linear_x*t;
+      arc.points.emplace_back(core::Pose2D(pose.x+d*std::cos(pose.theta+a*.5),
+        pose.y+d*std::sin(pose.theta+a*.5),pose.theta+a));
+    }
+    if (pathFootprintClear(arc,nullptr,nullptr,&local)) cmd=toRosTwist(proposed);
+  }
+
   bool rearClearForBackoff(double dist, bool allow_unobserved = false)
   {
     snapshotScan();
@@ -7585,11 +7653,11 @@ private:
   // nav2 `BackUp` 的等价物: 反向逃逸规划不可用时, 只要车尾走廊干净就直接直线倒车。
   // 以前这里直接 failRecovery(): 而原地转在窄通道里会被安全层挡住, 41 个候选目标
   // 又常常一个都规划不出来 -> 一次规划失败就判死 ("下目标没反应 / FAILED_RECOVERY")。
-  bool startStraightReverseFallback(const char * why)
+  bool startStraightReverseFallback(const char * why, double pocket_distance = 0.)
   {
     if (!recovery_controller_) { return false; }
-    const double dist = std::max(0.30, recovery_back_distance_);
-    if (!rearClearForBackoff(dist, recovery_allow_blind_reverse_)) {
+    const double dist = pocket_distance>0 ? pocket_distance : std::max(0.30, recovery_back_distance_);
+    if (pocket_distance<=0 && !rearClearForBackoff(dist, recovery_allow_blind_reverse_)) {
       ROS_WARN("[recovery] straight-reverse fallback blocked (rear %.2fm, %s)",
                dist, why);
       return false;
@@ -7608,13 +7676,14 @@ private:
     }
     std::string fp_why;
     size_t fp_bad = 0;
-    const auto snapshot = buildStartClearedCostmap(s, 0., false, recovery_allow_blind_reverse_);
+    const auto snapshot = buildStartClearedCostmap(s, 0., false, pocket_distance>0 || recovery_allow_blind_reverse_);
     if (!pathFootprintClear(path, &fp_why, &fp_bad, &snapshot)) {
       ROS_WARN("[recovery] straight-reverse fallback footprint check failed: %s @%zu",
                fp_why.c_str(), fp_bad);
       return false;
     }
     discardRecoveryPlan();
+    checked_retreat_ = pocket_distance>0;
     recovery_core_path_ = path;
     current_path_ = toRosPath(recovery_core_path_, map_frame_, ros::Time::now());
     recovery_controller_->setPath(recovery_core_path_);
@@ -7665,6 +7734,7 @@ private:
       return;
     }
     if (task_active_ && !goal_pose_.header.frame_id.empty()) {
+      publishHardStop();
       startPlanning(goal_pose_, /*allow_initial_rotate=*/false, /*restart=*/true);
       if (task_active_ && (is_navigating_ || planning_active_)) {
         recovery_progress_anchor_ = now_pose;
@@ -7673,6 +7743,106 @@ private:
       return;
     }
     stopNavigation();
+  }
+
+  double turnRadius() const
+  {
+    double radius=0.;
+    for (const auto & q : configured_footprint_)
+      radius=std::max(radius,std::hypot(q.first,q.second));
+    return radius + std::max(.05, safety_monitor_.config().stop_radius_rotation-radius)
+                  + std::max(0., footprint_shrink_)*std::sqrt(2.);
+  }
+
+  void armTurnaround()
+  {
+    publishHardStop();
+    turn_after_reverse_=false;
+    turnaround_dir_=0;
+    turn_check_after_=ros::Time::now();
+    recovery_stage_=RecoveryStage::TURNAROUND;
+  }
+
+  bool tryTurnaround()
+  {
+    // A reverse escape must not reverse the order of an App route or change
+    // the requested terminal yaw. Only handle navigation to a point behind us.
+    if (!turnaround_enabled_ || !safety_enabled_ || configured_footprint_.size()<3 ||
+        !task_active_ || action_task_.kind()!=core::ActionKind::NAVIGATE ||
+        action_task_.rotating() || goal_pose_.header.frame_id.empty()) return false;
+    const auto pose=toCorePose(current_pose_);
+    const double dx=goal_pose_.pose.position.x-pose.x, dy=goal_pose_.pose.position.y-pose.y;
+    const double distance=std::hypot(dx,dy);
+    if (distance<.45 || std::fabs(normalizeAngle(std::atan2(dy,dx)-pose.theta))<2.10)
+      return false;
+    const auto scan=bodyScan();
+    const auto snapshot=buildStartClearedCostmap(pose,0.,false,true);
+    const double radius=turnRadius();
+    if (core::turnScanClear(scan,0.,radius) && core::turnDiskClear(snapshot,pose,radius)) {
+      armTurnaround();
+      return true;
+    }
+    // Reserve time for braking and the turn. Include the reverse controller's
+    // 12 cm goal tolerance when checking the candidate turning disk.
+    const double limit=std::min({2.*recovery_back_distance_, distance-.40,
+                                 .12*std::max(0., recovery_timeout_-9.)});
+    const double back=core::findTurnPocket(snapshot,scan,pose,
+      core::footprintBounds(configured_footprint_,{}), radius+.12, limit);
+    if (back>0 && startStraightReverseFallback("turning pocket",back)) {
+      turn_after_reverse_=true;
+      return true;
+    }
+    // No turning bay in reach. A short checked retreat may expose the next
+    // section of corridor. Never fall through to an unobserved reverse here.
+    const double short_back=std::min(recovery_back_distance_,limit);
+    if (short_back>=.30 && core::rearObserved(scan,short_back,
+        core::footprintBounds(configured_footprint_,{})) &&
+        startStraightReverseFallback("verified corridor retreat",short_back)) return true;
+    publishHardStop();
+    turn_check_after_=ros::Time::now()+ros::Duration(.3);
+    return true;
+  }
+
+  void turnaroundStep(const ros::Time & now)
+  {
+    const auto pose=toCorePose(current_pose_);
+    const auto scan=bodyScan();
+    if (tick_scan_stamp_<=turn_check_after_ || std::fabs(current_velocity_.linear.x)>.03) {
+      publishHardStop();
+      return;
+    }
+    if (!turnaround_dir_) {
+      const double dx=goal_pose_.pose.position.x-pose.x, dy=goal_pose_.pose.position.y-pose.y;
+      recovery_spin_target_=std::atan2(dy,dx);
+      if (std::hypot(dx,dy)<.25) { finishRecovery(); return; }
+      const auto snapshot=buildStartClearedCostmap(pose,0.,false,true);
+      if (!core::turnDiskClear(snapshot,pose,turnRadius())) {
+        publishHardStop();
+        return;
+      }
+      turnaround_dir_=normalizeAngle(recovery_spin_target_-pose.theta)>0 ? 1 : -1;
+      recovery_phase_since_=now;
+    }
+    core::Costmap local{};
+    if (!core::turnScanClear(scan,0.,turnRadius()) || !currentLiveGrid(local) ||
+        !core::turnDiskClear(local,pose,turnRadius())) {
+      // A person may have entered the pocket. Recheck the map before resuming.
+      armTurnaround();
+      return;
+    }
+    const double err=normalizeAngle(recovery_spin_target_-pose.theta);
+    if (std::fabs(err)<.06) {
+      publishHardStop();
+      if (std::fabs(current_velocity_.angular.z)<.08) finishRecovery();
+      return;
+    }
+    if (std::fabs(err)<M_PI-.25) turnaround_dir_=err>0 ? 1 : -1;
+    const double brake=core::angularBrakeLimit(err,max_accel_theta_,1./std::max(1.,controller_frequency_));
+    geometry_msgs::Twist cmd;
+    if (current_velocity_.angular.z*turnaround_dir_>=-.08)
+      cmd.angular.z=turnaround_dir_*std::min({.55,max_velocity_theta_,1.5*std::fabs(err),brake});
+    publishCommand(cmd);
+    if (task_active_) publishActionOutputs();
   }
 
   void recoveryControlStep()
@@ -7697,16 +7867,23 @@ private:
       failRecovery();
       return;
     }
+    if (recovery_stage_ == RecoveryStage::TURNAROUND) {
+      turnaroundStep(now);
+      return;
+    }
     if (recovery_stage_ == RecoveryStage::CLEAR) {
-      if (recovery_clear_costmaps_) { clearRecoveryCostmaps(); }
       snapshotScan();
       const bool fresh_after_entry = !tick_scan_stamp_.isZero() &&
         tick_scan_stamp_ > recovery_started_ &&
         (ros::Time::now()-tick_scan_stamp_).toSec() <= safety_source_timeout_;
-      if (!fresh_after_entry) {
-        publishCommand(geometry_msgs::Twist());
+      if (!fresh_after_entry || tick_scan_stamp_>now || tick_scan_stamp_<=turn_check_after_) {
+        publishHardStop();
         return;
       }
+      // Evaluate turning space on the uncleared live map. Do not repeatedly
+      // erase dynamic obstacles while waiting for a post-entry scan.
+      if (tryTurnaround()) return;
+      if (recovery_clear_costmaps_) { clearRecoveryCostmaps(); }
       if (recovery_direct_reverse_) {
         recovery_direct_reverse_ = false;
         recovery_stage_ = RecoveryStage::NONE;
@@ -7831,12 +8008,26 @@ private:
         return;
       }
       if (recovery_controller_->isGoalReached(pose)) {
-        finishRecovery();
+        if (turn_after_reverse_) armTurnaround();
+        else finishRecovery();
         return;
+      }
+      if (checked_retreat_) {
+        const auto & end=recovery_core_path_.points.back();
+        const double remaining=pose.distanceTo(end.pose);
+        core::Costmap local{};
+        core::Path suffix;
+        suffix.points.emplace_back(pose);
+        suffix.points.push_back(end);
+        if (!core::rearObserved(bodyScan(),remaining,core::footprintBounds(configured_footprint_,{})) ||
+            !currentLiveGrid(local) || !pathFootprintClear(suffix,nullptr,nullptr,&local)) {
+          publishHardStop();
+          return;
+        }
       }
       const auto core_cmd = recovery_controller_->computeVelocityCommand(
         pose, toCoreVelocity(current_velocity_));
-      if (recovery_controller_->hardStopRequested()) {
+      if (recovery_controller_->hardStopRequested() || (checked_retreat_ && core_cmd.linear_x>0)) {
         publishHardStop();
         return;
       }
@@ -8581,6 +8772,14 @@ private:
       }
     }
 
+    if (recovery_stage_==RecoveryStage::NONE &&
+        blocked_progress_.expired(toCorePose(current_pose_),steadyMs()*.001,blocked_timeout_)) {
+      publishHardStop();
+      if (task_active_) failTask(movebase::RESULT_NO_PROGRESS,"FAILED_BLOCKED_TIMEOUT");
+      else { stopNavigation(); setGoalStatus("FAILED_BLOCKED_TIMEOUT"); }
+      return;
+    }
+
     // ---- 安全等待态: 障碍仍在触发区内就保持硬停, 不跑控制器 ----
     if (safety_waiting_ && recovery_stage_ == RecoveryStage::NONE) {
       if (safetyWaitBlocked()) {
@@ -8818,6 +9017,7 @@ private:
         return;
       }
     }
+    if (!pivot) guidePassage(cmd);
     publishCommand(cmd, true);
     recordActionTraveled();
     if (task_active_) { publishActionOutputs(); }
@@ -9154,6 +9354,7 @@ private:
   // 转圈/蹭动"的循环.
   void beginSafetyWait()
   {
+    blocked_progress_.begin(toCorePose(current_pose_), steadyMs()*.001);
     safety_waiting_ = true;
     safety_wait_poly_ = safety_monitor_.lastStopPolygon();
     safety_wait_kind_ = safety_monitor_.lastGeometryKind();
@@ -9244,6 +9445,7 @@ private:
     recovery_progress_anchor_valid_ = false;
     safety_stop_since_ = ros::Time();
     safety_waiting_ = false;
+    blocked_progress_ = {};
     safety_wait_poly_.clear();
     safety_wait_kind_.clear();
     safety_wait_clear_frames_ = 0;
@@ -9979,7 +10181,7 @@ private:
   // 恢复只使用规划器产生的反向路径 (Hybrid A*, reverse-only).
   // CLEAR/SPIN/WAIT 是 nav2 行为树里的系统级恢复 (清图/原地转/等待),
   // 之后才进我们自己的反向逃逸规划 (PLANNING -> FOLLOW).
-  enum class RecoveryStage { NONE, CLEAR, SPIN, WAIT, PLANNING, FOLLOW };
+  enum class RecoveryStage { NONE, CLEAR, SPIN, WAIT, PLANNING, FOLLOW, TURNAROUND };
   RecoveryStage recovery_stage_ = RecoveryStage::NONE;
   bool recovery_direct_reverse_ = false;
   bool recovery_allow_blind_reverse_ = false;
@@ -10004,6 +10206,11 @@ private:
   int recovery_attempts_ = 0;
   double recovery_back_distance_ = 0.60;
   double recovery_timeout_ = 20.0;
+  double passage_speed_ = .18, blocked_timeout_ = 60.;
+  core::BlockedProgress blocked_progress_;
+  bool turnaround_enabled_ = true, turn_after_reverse_ = false, checked_retreat_ = false;
+  int turnaround_dir_ = 0;
+  ros::Time turn_check_after_;
   bool recovery_clear_start_footprint_ = true;
   double recovery_start_clear_margin_ = 0.05;
   double recovery_start_relax_radius_ = 1.0;

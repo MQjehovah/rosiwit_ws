@@ -211,6 +211,13 @@ if(CATKIN_ENABLE_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_navigation/src/algorithms/local_planner)
         target_link_libraries(test_door075_passage rosiwit_navigation)
     endif()
+    catkin_add_gtest(test_confined_navigation ${CORE_TEST_DIR}/test_confined_navigation.cpp)
+    if(TARGET test_confined_navigation)
+        target_include_directories(test_confined_navigation PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_navigation/include)
+        target_compile_definitions(test_confined_navigation PRIVATE ROSIWIT_TEST_OWN_MAIN)
+        target_link_libraries(test_confined_navigation rosiwit_navigation)
+    endif()
     catkin_add_gtest(test_rgbd_obstacle_filter ${CORE_TEST_DIR}/test_rgbd_obstacle_filter.cpp)
     if(TARGET test_rgbd_obstacle_filter)
         target_include_directories(test_rgbd_obstacle_filter PRIVATE

@@ -233,7 +233,7 @@ safety_side_margin: 0.12
 safety_turn_margin: 0.05     # m; 转向时附加侧向余量
 safety_scale_slew_rate: 1.0  # 1/s; 减速比例每秒最多变化量
 safety_scale_dt: 0.1         # s
-nav_safety_stop_timeout: 4.0 # s，持续安全停车超过该时间进入等待障碍清除；任务保持，不自动旋转或盲退
+nav_safety_stop_timeout: 4.0 # s，持续安全停车超过该时间尝试恢复，次数耗尽后等待
 
 # ---- 指令整形 / 死手 / 遥控仲裁 (nav2 velocity_smoother + twist_mux) ----
 velocity_timeout: 0.6          # 单调时钟超时立即停车，0 关闭
@@ -258,11 +258,15 @@ tracking_confirm_hits: 3
 tracking_max_radius: 1.2
 tracking_min_prediction_speed: 0.15
 
-# 统一恢复: 后退 -> 原地转向 -> 重试原任务
+# 窄通道只辅助两侧墙平行的前进行驶，保留避障、急转和停车控制权
+narrow_passage_speed: 0.18         # m/s，双侧墙居中限速，0 关闭
+# 点导航目标在后方时优先寻找可掉头的空地，其他情况保留原恢复流程
 recovery_enabled: true
 recovery_max_attempts: 2
 recovery_back_distance: 0.60
 recovery_timeout: 20.0
+recovery_turnaround: true          # 复核实时地图和转向扫掠区，可在有后方观测时直退寻找空地
+recovery_blocked_timeout: 60.0     # s，进入等待后持续没有位移进展则失败停车，0 保留无限等待
 
 # 3D 体素 / STVL 层
 voxel_enabled: false
@@ -362,10 +366,10 @@ coverage_verify_clean: false
 coverage_post_pass_inspection: false # 需工具反馈、quality_feedback 与 verify_clean
 coverage_retry_cells: 100
 coverage_retry_seconds: 60.0
-edge_supervision: false
-edge_cleaning_enabled: false
-edge_predictive: false
-edge_boundary_transitions: false   # 按当前扫描处理拐角、门洞和局部绕行
+edge_supervision: true             # 独立贴边要求连续三帧有效墙面
+edge_cleaning_enabled: true       # 接收 /edge_cleaning_cmd 的 left、right、stop，空闲时才启动
+edge_predictive: true             # 按偏心车体和刷具预测间距
+edge_boundary_transitions: true    # 按当前扫描处理拐角、门洞和局部绕行
 edge_target_gap: 0.05              # 刷具外缘离墙距离
 edge_min_clearance: 0.04           # 车体最小间隙
 coverage_resolution: 0.05          # 与地图分辨率一致最好

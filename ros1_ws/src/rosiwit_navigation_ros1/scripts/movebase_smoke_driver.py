@@ -40,6 +40,10 @@ native_cmd = [None]
 edge_wall = threading.Event()
 dock_panel = threading.Event()
 base_position = [(0.,0.)]
+base_heading = [0.]
+confined = os.environ.get("NAV_TEST_CONFINED", "")
+freeze_pose = threading.Event()
+rear_obstacle = threading.Event()
 map_name = ["floor_A"]
 slam_recovering = threading.Event()
 slam_paused = threading.Event()
@@ -102,6 +106,28 @@ def on_cmd(msg):
     last_cmd["angular"] = msg.angular.z
 
 
+def confined_scan(x, y, yaw):
+    # Axis-aligned walls in map, with a turning bay behind the entrance.
+    ranges = []
+    for i in range(361):
+        angle = yaw + (i-180)*math.pi/180.
+        c, s = math.cos(angle), math.sin(angle)
+        r = 4.
+        if abs(s) > 1.e-5:
+            half = .46 if confined == "aisle" else .49
+            d = (math.copysign(half, s)-y)/s
+            if d > 0 and (confined == "aisle" or -.10 <= x+d*c <= .98):
+                r = min(r, d)
+        if confined == "turn" and c > .001:
+            d = (.98-x)/c
+            if d > 0 and abs(y+d*s) <= .49:
+                r = min(r, d)
+        if rear_obstacle.is_set() and (i < 9 or i > 351):
+            r = min(r, .58)
+        ranges.append(r)
+    return ranges
+
+
 def start_odom():
     broadcaster = tf2_ros.TransformBroadcaster()
     transform = TransformStamped()
@@ -147,10 +173,14 @@ def start_odom():
             msg.child_frame_id = "base_footprint"
             dt = max(0., min(.1, (msg.header.stamp-previous).to_sec()))
             previous = msg.header.stamp
+            # Simulate encoder motion on a slipping floor without pose progress.
+            if freeze_pose.is_set():
+                dt = 0.
             yaw += dt*last_cmd["angular"]
             x += dt*last_cmd["linear"]*math.cos(yaw)
             y += dt*last_cmd["linear"]*math.sin(yaw)
             base_position[0] = (x,y)
+            base_heading[0] = yaw
             transform.header.stamp = msg.header.stamp
             transform.transform.translation.x = msg.pose.pose.position.x = x
             transform.transform.translation.y = msg.pose.pose.position.y = y
@@ -168,6 +198,8 @@ def start_odom():
                     slam.publish(info)
                 if scan_enabled.is_set():
                     scan.ranges = wall_ranges if edge_wall.is_set() else free_ranges
+                    if confined in ("turn", "aisle"):
+                        scan.ranges = confined_scan(x, y, yaw)
                     if dock_panel.is_set():
                         for i in range(700, 741):
                             panel.ranges[i] = (1.40-x)/math.cos((i-720)*panel.angle_increment+yaw)
@@ -442,6 +474,45 @@ def stress(rounds, client, second, cancel_pub, map_pub):
 
 
 
+def confined_test(client):
+    if confined != "aisle":
+        freeze_pose.set()
+    rospy.sleep(.6)
+    target = (-2.4, 0., math.pi) if confined == "turn" else (2., 0., 0.)
+    client.send_goal(make_goal(1, [target]))
+    if confined == "blocked":
+        result = wait_result(client, 12.)
+        check("immobile task reports bounded failure", result is not None and
+              result.tracking_path_result == -16)
+    elif confined == "turn":
+        rospy.sleep(2.5)
+        freeze_pose.clear()
+        check("begins checked retreat", wait_until(lambda: base_position[0][0] < -.22, 6.))
+        rear_obstacle.set()
+        rospy.sleep(.45)
+        check("new rear obstacle stops both outputs", native_cmd[0] == (0.,0.) and
+              last_cmd["linear"] == last_cmd["angular"] == 0.)
+        rear_obstacle.clear()
+        check("exits blind end in reverse", wait_until(lambda: base_position[0][0] < -.65, 12.),
+              str(base_position[0]))
+        check("rotates in turning bay", wait_until(lambda: abs(base_heading[0]) > 2.9, 13.),
+              str(base_heading[0]))
+        check("resumes original goal forward", wait_until(lambda: last_cmd["linear"] > .04
+              and base_position[0][0] < -1.08, 8.), str(base_position[0]))
+    else:
+        check("crosses narrow aisle", wait_until(lambda: base_position[0][0] > 1.25, 16.),
+              str(base_position[0]))
+        check("keeps center and passage speed", abs(base_position[0][1]) < .04 and
+              0. < last_cmd["linear"] <= .19, str(last_cmd))
+    if client.get_state() in (actionlib.GoalStatus.ACTIVE, actionlib.GoalStatus.PENDING):
+        client.cancel_goal()
+        client.wait_for_result(rospy.Duration(3.))
+    rospy.sleep(.3)
+    check("both outputs stopped", native_cmd[0] == (0.,0.) and
+          last_cmd["linear"] == last_cmd["angular"] == 0.)
+    return 1 if failures else 0
+
+
 def main():
     rospy.init_node("navtest_driver")
     clock = start_private_clock() if rospy.get_param("/use_sim_time", False) else None
@@ -459,6 +530,8 @@ def main():
         print("[FAIL] action server 未出现: " + ACTION)
         return 2
     check("action server 可用", True, ACTION)
+    if confined:
+        return confined_test(client)
     if os.environ.get("NAV_TEST_DISK") == "1":
         disk_stall(client)
         if failures:

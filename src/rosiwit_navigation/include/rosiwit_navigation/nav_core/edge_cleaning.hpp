@@ -195,7 +195,10 @@ inline EdgeCleaningCommand computeEdgeCommand(
     out.gap = state.gap;
     return out;
   }
-  const double gap_err = ln.gap - std::max(tool + cfg.target_gap, support + cfg.min_clearance);
+  // The tracking target must remain outside the sweep guard even when
+  // the brush is narrower than the chassis. Reserve room for small yaw errors.
+  const double desired_clearance = cfg.min_clearance + (cfg.body.empty() ? 0.0 : .03);
+  const double gap_err = ln.gap - std::max(tool + cfg.target_gap, support + desired_clearance);
   const double corr = std::clamp(std::atan(cfg.k_gap * gap_err),
                                  -cfg.max_heading_correction,
                                  cfg.max_heading_correction);
@@ -232,7 +235,7 @@ inline EdgeCleaningCommand computeEdgeCommand(
             break;
           }
           const double target = cfg.tool_radius-nx*cfg.tool_x-ny*cfg.tool_y+cfg.target_gap;
-          const double e = axis-std::max(target,body+cfg.min_clearance);
+          const double e = axis-std::max(target,body+desired_clearance);
           const double h = a-theta_t_body;
           cost += 20*e*e + h*h + .03*omega*omega + .1*(1-fraction)*(1-fraction);
         }

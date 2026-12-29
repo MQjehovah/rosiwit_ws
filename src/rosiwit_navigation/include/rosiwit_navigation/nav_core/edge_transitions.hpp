@@ -40,6 +40,8 @@ inline EdgeCleaningCommand followBoundary(const Pose2D & pose, int side,
   EdgeLine line;
   std::vector<Point> support;
   const size_t step=std::max<size_t>(1,wall.size()/16);
+  std::vector<Point> inliers;
+  inliers.reserve(wall.size());
   for (size_t i=0;i<wall.size();i+=step) {
     for (size_t j=i+1;j<wall.size();j+=step) {
       const double dx=wall[j].first-wall[i].first;
@@ -47,7 +49,7 @@ inline EdgeCleaningCommand followBoundary(const Pose2D & pose, int side,
       const double m=(wall[j].second-wall[i].second)/dx;
       if (std::fabs(m)>1.3) continue;
       const double b=wall[i].second-m*wall[i].first;
-      std::vector<Point> inliers;
+      inliers.clear();
       for (auto p : wall) if (std::fabs(p.second-b-m*p.first)<.035) inliers.push_back(p);
       EdgeLine fit;
       if (inliers.size()<4 || !fitEdgeLine(inliers,1,cfg,fit) ||
