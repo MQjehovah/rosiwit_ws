@@ -348,6 +348,33 @@ TEST(CoverageGrid, PlannedObstacleEnvelopeAvoidsUnmappedObstacle)
   EXPECT_GT(min_d, 0.50);
 }
 
+TEST(CoverageGrid, StartInsideObstacleEnvelopeStillReplansOut)
+{
+  CoverageGrid grid;
+  const auto info = makeInfo(400, 400, 0.05, -10.0, -10.0);
+  CoverageConfig c;
+  c.sweep_width = 0.5;
+  c.tool_width = 0.5;
+  c.obstacle_dilation = 0.10;
+  c.robot_inset = 0.34;
+  c.half_width = 0.338;
+  c.front = 0.644;
+  c.rear = 0.262;
+  c.headland_width = 1.0;
+  const std::vector<Pose2D> poly = {
+    {0.96746, -6.4421, 0}, {-3.88739, -6.65777, 0},
+    {-4.03124, -0.18766, 0}, {0.787651, -0.0798264, 0}
+  };
+  ASSERT_TRUE(grid.initialize(info, poly, c));
+  grid.updateStaticObstacles(makeMap(info));
+  grid.updateDynamicObstacles({{-0.38, -2.45, 0}}, 1.0);
+  const Pose2D stuck(-1.21, -2.66, 0.58);
+  grid.clearDynamicAround(stuck, 0.18);
+  std::vector<Pose2D> route;
+  EXPECT_TRUE(grid.buildRoute(stuck, route));
+  EXPECT_GE(route.size(), 2u);
+}
+
 TEST(CoverageGrid, FarthestTargetBeatsAdjacentCell)
 {
   CoverageGrid grid;

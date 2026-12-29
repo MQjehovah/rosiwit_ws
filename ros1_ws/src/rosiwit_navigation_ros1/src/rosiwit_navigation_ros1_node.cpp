@@ -4723,25 +4723,56 @@ private:
         rot.linear.x = 0.0;
         rot.angular.z = w_rot;
         coverage_state_ = "ROTATING";
-        publishCommand(rot);
         // 行末贴障碍时, 车体旋转扫掠圆 (0.64m) 可能真的转不开; 安全层会 STOP.
-        // 一直干等只会 "no progress -> 标 blocked -> 重规划" 死循环,
-        // 所以先沿原方向退一点再转 (nav2 的 BackUp-then-Spin 同理).
+        // 先沿原方向退一点再转 (nav2 的 BackUp-then-Spin 同理); 退完仍转不开
+        // 就把该旋转点标 blocked 并重规划, 避免一直原地左右摆头到 10s 超时.
+        bool rot_failed_replan = false;
         if (last_safety_state_ == "STOP" || last_safety_state_ == "STALE") {
           if (cov_rot_blocked_since_.isZero()) { cov_rot_blocked_since_ = now; }
+          const double blocked_s = (now - cov_rot_blocked_since_).toSec();
           if (cov_backoff_count_ < cov_backoff_max_ &&
-              (now - cov_rot_blocked_since_).toSec() > cov_rot_blocked_timeout_) {
+              blocked_s > cov_rot_blocked_timeout_) {
             ROS_WARN("[coverage] 原地转被挡住 %.1fs -> 后退 %.2fs 脱困 (#%d)",
-                     (now - cov_rot_blocked_since_).toSec(), cov_backoff_time_,
-                     cov_backoff_count_ + 1);
+                     blocked_s, cov_backoff_time_, cov_backoff_count_ + 1);
             cov_backoff_until_ = now + ros::Duration(cov_backoff_time_);
             cov_rot_blocked_since_ = ros::Time(0);
             cov_rot_engaged_ = false;      // 退完重新对正
             cov_rot_dir_ = 0;
             ++cov_backoff_count_;
+          } else if (cov_backoff_count_ >= cov_backoff_max_ &&
+                     blocked_s > 0.5 * cov_rot_blocked_timeout_) {
+            core::Pose2D bad = pose;
+            if (cov_rot_idx_ < coverage_path_core_.points.size()) {
+              bad = coverage_path_core_.points[cov_rot_idx_].pose;
+            }
+            ROS_WARN("[coverage] 旋转点 (%.2f,%.2f) 被障碍阻挡, 标记并重规划",
+                     bad.x, bad.y);
+            coverage_grid_.markBlockedAround(
+              bad, std::max(0.20, coverage_sweep_width_ * 0.5),
+              now.toSec(), coverage_blocked_retry_seconds_);
+            coverage_last_progress_ = now;
+            coverage_route_.clear();
+            coverage_path_core_.points.clear();
+            current_path_.poses.clear();
+            current_core_path_.points.clear();
+            coverage_controller_->reset();
+            cov_rot_engaged_ = false;
+            cov_rot_dir_ = 0;
+            cov_rot_done_ = 0;
+            cov_backoff_count_ = 0;
+            cov_rot_blocked_since_ = ros::Time(0);
+            cov_rot_hold_until_ = now + ros::Duration(cov_rot_hold_time_);
+            coverage_state_ = "WAITING_OBSTACLE";
+            rot.angular.z = 0.0;
+            rot_failed_replan = true;
           }
         } else {
           cov_rot_blocked_since_ = ros::Time(0);
+        }
+        publishCommand(rot);
+        if (rot_failed_replan) {
+          publishActionOutputs();
+          return;
         }
         publishActionOutputs();
         return;
@@ -4863,6 +4894,16 @@ private:
         return false;
       }
       if (cov_rot_dir_ != 0 && err * static_cast<double>(cov_rot_dir_) < 0.0) {
+        // 已经越过目标角度: 小过冲直接收尾, 不要立即反向追; 否则减速滞后
+        // 会让车在目标左右持续摆头. 只有大偏差才允许反向重新转.
+        if (std::fabs(err) < 0.40) {
+          cov_rot_engaged_ = false;
+          cov_rot_dir_ = 0;
+          cov_rot_done_ = cov_rot_idx_ + 1;
+          cov_rot_hold_until_ = ros::Time::now() + ros::Duration(cov_rot_hold_time_);
+          if (coverage_controller_->getName()=="nmpc") loadCoverageLeg(cov_rot_idx_);
+          return false;
+        }
         cov_rot_dir_ = err > 0.0 ? 1 : -1;
       }
       if (cov_rot_dir_ == 0) { cov_rot_dir_ = err > 0.0 ? 1 : -1; }
@@ -4980,10 +5021,21 @@ private:
     const double footprint_extent =
       std::hypot(std::max(coverage_config_.front, coverage_config_.rear),
                  coverage_config_.half_width);
+    // 除车体足印外还要避开前向/旋转安全停障区, 否则路线中心看着有间隙,
+    // 安全层会先 STOP, 现场表现就是"朝障碍物撞上去然后停住".
+    double safety_extent = 0.0;
+    for (size_t i = 0; i + 1 < safety_stop_poly_.size(); i += 2) {
+      safety_extent = std::max(
+        safety_extent, std::hypot(safety_stop_poly_[i], safety_stop_poly_[i + 1]));
+    }
+    const double avoidance_extent = std::max(footprint_extent, safety_extent);
     const double plan_clearance = std::max(
       coverage_blocked_inflation_,
-      footprint_extent > 0.01 ? footprint_extent + 0.10 : robot_radius_ + 0.10);
+      avoidance_extent > 0.01 ? avoidance_extent + 0.10 : robot_radius_ + 0.10);
     plan_grid.updateDynamicObstacles(plan_points, plan_clearance);
+    // 若车已经停在包络边缘(例如障碍是后来才被雷达看到的), 给起点留出
+    // 一小块出口, 否则 BFS 起点的邻居全不可通行, buildRoute 会直接失败.
+    plan_grid.clearDynamicAround(pose, 0.18);
     if (!plan_points.empty()) {
       ROS_INFO_THROTTLE(2.0, "[coverage] plan obstacles=%zu (moving=%zu) clearance=%.2fm",
                         plan_points.size(), live_points.size(), plan_clearance);

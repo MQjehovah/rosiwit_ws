@@ -319,6 +319,25 @@ void CoverageGrid::updateDynamicObstacles(const std::vector<Pose2D> & points,
   }
 }
 
+void CoverageGrid::clearDynamicAround(const Pose2D & pose, double radius)
+{
+  if (!ready_ || dynamic_.empty() || radius <= 0.0) { return; }
+  int cx = 0, cy = 0;
+  if (!worldToCell(pose.x, pose.y, cx, cy)) { return; }
+  const double res = info_.resolution;
+  const int cells = std::max(1, static_cast<int>(std::ceil(radius / res)));
+  const int r2 = cells * cells;
+  for (int dy = -cells; dy <= cells; ++dy) {
+    for (int dx = -cells; dx <= cells; ++dx) {
+      if (dx * dx + dy * dy > r2) { continue; }
+      const int mx = cx + dx;
+      const int my = cy + dy;
+      if (!cellInBounds(mx, my)) { continue; }
+      dynamic_[index(mx, my)] = 0;
+    }
+  }
+}
+
 void CoverageGrid::updateCovered(const Pose2D & pose)
 {
   updateTools(pose, {true, true, false, false});

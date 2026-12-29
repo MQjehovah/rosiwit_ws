@@ -133,6 +133,8 @@ public:
   // footprint clearance so center-line avoidance keeps the body clear.
   void updateDynamicObstacles(const std::vector<Pose2D> & points,
                               double inflation = -1.0);
+  // 规划起点若落在膨胀包络内, 清掉起点附近小圆, 让重规划可以离开包络.
+  void clearDynamicAround(const Pose2D & pose, double radius);
 
   // 用当前位姿推进覆盖: 把上一帧到这一帧的轨迹按 sweep_width 标成 covered.
   void updateCovered(const Pose2D & pose);
