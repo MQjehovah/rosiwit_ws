@@ -372,7 +372,10 @@ bool PcdMapManager::saveMap(const std::string& name) {
         std::cout << "[PcdMapManager] WARN observations 已被截断, 跳过动态点过滤 "
                      "(否则会按『未观测』误删老静态点)" << std::endl;
     }
-    if (dynamic_min_views_ > 1 && !observations_.empty() && !observations_truncated_) {
+    // ground_posegraph_applied_: 地面位姿图已把 global_map_ 平移过, 但 observations_ 还是
+    // 平移前的坐标; 再按观测体素过滤会把整张图按"未观测"误删, 所以已应用后跳过过滤.
+    if (dynamic_min_views_ > 1 && !observations_.empty() && !observations_truncated_ &&
+        !ground_posegraph_applied_) {
         const float leaf = static_cast<float>(std::max(0.10, save_voxel_ * 2.0));
         std::unordered_map<int64_t, uint8_t> hits;
         hits.reserve(static_cast<size_t>(work->size()) * 2 + 1);
@@ -402,7 +405,9 @@ bool PcdMapManager::saveMap(const std::string& name) {
         for (const auto& p : work->points) {
             if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
             const auto it = hits.find(vkey(p.x, p.y, p.z));
-            if (it != hits.end() && it->second >= dynamic_min_views_) {
+            // 观测表里没有的点 (载入/合并的旧图、append 的底图等) 不是"单帧动态点",
+            // 必须保留; 只有确实被观测到但帧数不足的点才剔除.
+            if (it == hits.end() || it->second >= dynamic_min_views_) {
                 filtered->push_back(p);
             } else {
                 ++removed;
@@ -1203,7 +1208,7 @@ void PcdMapManager::gridWorker() {
             // 2026-12-05 以前这里还按值拷贝旧图栅格: 扩展建图 = 在地图锁里拷 67 MB,
             // 关键帧入图 (addSubMap) 与取栅格变换的线程全被它挡住。
             std::lock_guard<std::mutex> lock(m_mutex_);
-            if (!global_map_ || global_map_->empty()) continue;
+            if (!global_map_ || global_map_->empty() || observations_.empty()) continue;
             observations = observations_;
             revision = m_revision_.load();
             cfg = grid_cfg_;

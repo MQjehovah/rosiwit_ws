@@ -271,7 +271,7 @@ TEST(PcdMapManagerTest, SavedGridKeepsRegionsDroppedByObservationCap) {
     // 最旧的帧被丢掉; 保存时的最终重建只看得见最近一批帧 -> 存出来的 pgm 缺最早走过的区域。
     // 要求: 落盘图以常驻整图 (实时 /map 的底图) 为底, 只并入最终质量重建的已知格,
     //       与实时栅格同一语义 —— 被上限丢掉的帧观测过的区域仍在。
-    const std::string dir = testing::TempDir();
+    const std::string dir = "/tmp/";   // gtest 1.8 没有 testing::TempDir()
     const std::string cfg = dir + "pcd_save_trunc.yaml";
     {
         std::ofstream f(cfg.c_str());
@@ -490,6 +490,86 @@ TEST(PcdMapManagerTest, KeepsAllSubmapsForBackendRebuildBeyondPointCap) {
     EXPECT_TRUE(mgr.onBackendOptimized(corrected))
         << "submap cap must not disable loop-closure rebuild";
     std::remove(cfg.c_str());
+}
+
+// 动态点过滤只剔除"确实被观测到但帧数不足"的点; 观测表里没有的点 (载入/合并/append 的
+// 旧底图) 不是单帧动态点, 不能按"未观测"删除.
+TEST(PcdMapManagerTest, SaveMapDynamicFilterKeepsUnobservedPoints) {
+    const std::string dir = "/tmp/rosiwit_test_pcd_dynamic";
+    ASSERT_EQ(system(("rm -rf '" + dir + "' && mkdir -p '" + dir + "'").c_str()), 0);
+    const std::string cfg = dir + "/cfg.yaml";
+    {
+        std::ofstream f(cfg);
+        f << "mapping:\n  map_manager:\n    dynamic_min_views: 2\n    directory: " << dir << "\n";
+    }
+    const std::string in_pcd = dir + "/old.pcd";
+    const std::string out_pcd = dir + "/out.pcd";
+    {
+        CloudType old_cloud;
+        old_cloud.push_back(mkPt(10.0f, 0.0f, 0.0f));
+        old_cloud.width = 1;
+        old_cloud.height = 1;
+        old_cloud.is_dense = false;
+        ASSERT_EQ(pcl::io::savePCDFileBinary(in_pcd, old_cloud), 0);
+    }
+    PcdMapManager mgr;
+    ASSERT_TRUE(mgr.init(cfg));
+    ASSERT_TRUE(mgr.loadMap(in_pcd));          // observations 为空, global_map 有旧底图点
+
+    KeyFrame kf1;
+    kf1.pose.time = 1.0;
+    kf1.pose.trans = V3D::Zero();
+    kf1.pose.rot = M3D::Identity();
+    kf1.cloud.reset(new CloudType());
+    kf1.cloud->push_back(mkPt(2.0f, 0.0f, 0.0f));   // 两帧都观测到 -> 保留
+    kf1.cloud->push_back(mkPt(5.0f, 0.0f, 0.0f));   // 只一帧观测到 -> 剔除
+    ASSERT_TRUE(mgr.addSubMap(kf1));
+
+    KeyFrame kf2 = kf1;
+    kf2.pose.time = 2.0;
+    kf2.cloud.reset(new CloudType());
+    kf2.cloud->push_back(mkPt(2.0f, 0.0f, 0.0f));
+    ASSERT_TRUE(mgr.addSubMap(kf2));
+
+    ASSERT_TRUE(mgr.saveMap(out_pcd));
+    CloudType saved;
+    ASSERT_EQ(pcl::io::loadPCDFile(out_pcd, saved), 0);
+    bool has_old = false, has_observed = false, has_single_view = false;
+    for (const auto& p : saved.points) {
+        if (std::fabs(p.x - 10.0f) < 0.05f) has_old = true;
+        if (std::fabs(p.x - 2.0f) < 0.05f) has_observed = true;
+        if (std::fabs(p.x - 5.0f) < 0.05f) has_single_view = true;
+    }
+    EXPECT_TRUE(has_old) << "pre-existing map point must not be dropped as unobserved";
+    EXPECT_TRUE(has_observed) << "multi-view point must be kept";
+    EXPECT_FALSE(has_single_view) << "single-view dynamic point must be removed";
+
+    std::remove(cfg.c_str());
+    std::remove(in_pcd.c_str());
+    std::remove(out_pcd.c_str());
+}
+
+// 有整图但观测表为空 (刚 loadMap / replaceMap 带空观测) 时实时栅格线程不能解引用空 vector.
+TEST(PcdMapManagerTest, RealtimeGridWithEmptyObservationsDoesNotCrash) {
+    const std::string dir = "/tmp/rosiwit_test_pcd_rt_empty_obs";
+    ASSERT_EQ(system(("rm -rf '" + dir + "' && mkdir -p '" + dir + "'").c_str()), 0);
+    const std::string in_pcd = dir + "/old.pcd";
+    {
+        CloudType old_cloud;
+        old_cloud.push_back(mkPt(10.0f, 0.0f, 0.0f));
+        old_cloud.width = 1;
+        old_cloud.height = 1;
+        old_cloud.is_dense = false;
+        ASSERT_EQ(pcl::io::savePCDFileBinary(in_pcd, old_cloud), 0);
+    }
+    PcdMapManager mgr;
+    ASSERT_TRUE(mgr.init("nonexistent.yaml"));   // 默认 realtime_window_m_ > 0 (走窗口分支)
+    ASSERT_TRUE(mgr.loadMap(in_pcd));
+    ASSERT_TRUE(mgr.requestRealtimeGrid(0.05));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    std::shared_ptr<const GridInfo> snap;
+    EXPECT_FALSE(mgr.pollRealtimeGrid(snap));
+    std::remove(in_pcd.c_str());
 }
 
 // catkin_add_gtest 只链 GTEST_LIBRARIES (不含 gtest_main)
