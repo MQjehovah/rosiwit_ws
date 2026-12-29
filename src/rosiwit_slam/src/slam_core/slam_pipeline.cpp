@@ -943,7 +943,8 @@ void SlamPipeline::handleLocalization(const LocFrame& lf) {
     const auto t0 = std::chrono::steady_clock::now();
     // 帧龄: 这帧在 m_loc_buf 里等了多久 (入队 -> 开始处理)。≈0 = 跟得上; 接近/超过帧周期 = 在积压。
     const double age_ms = std::chrono::duration<double, std::milli>(t0 - lf.t_enqueue).count();
-    if (!m_localization->processLidar(f)) return;
+    CloudType::Ptr body_scan;
+    if (!m_localization->processLidar(f, &body_scan)) return;
     // 单帧 S2M 端到端耗时 (含去畸变/局部图/配准/融合): 预算 100 ms
     {
         const double ms = std::chrono::duration<double, std::milli>(
@@ -970,52 +971,31 @@ void SlamPipeline::handleLocalization(const LocFrame& lf) {
     const bool pose_usable = (st == ILocalization::LOCALIZED ||
                               st == ILocalization::INIT);
 
-    // INIT 只有在已经取得有效快照时才输出；是否可信由核心
-    // localizationStatus() 单独给出，ROS 层不再根据 state 二次猜健康状态。
-    if (pose_usable) {
-        SlamOutput out;
-        if (!m_localization->getPose(out.pose) || !validLocalizationPose(out.pose)) return;
-        out.state = SlamState::RUNNING;
-        out.has_new_pose = true;
-        if (f.cloud && !f.cloud->empty()) {
-            CloudType::Ptr body_scan = f.cloud;
-            if (m_lidar_to_imu_valid) {
+    // LOST 保留最后位姿供界面显示，禁止把新扫描贴到上一时刻的快照。
+    SlamOutput out;
+    if (!m_localization->getPose(out.pose) || !validLocalizationPose(out.pose)) return;
+    out.state = pose_usable ? SlamState::RUNNING : SlamState::LOST;
+    out.has_new_pose = true;
+    if (std::abs(out.pose.time - f.end_time) <= 1e-6) {
+        // 旧定位器未返回处理后的扫描时，仍按原约定做一次 lidar -> IMU。
+        if (!body_scan && f.cloud && !f.cloud->empty()) {
+            body_scan = f.cloud;
+            if (m_lidar_to_imu_valid && !m_lidar_to_imu.isIdentity(0.f)) {
                 body_scan.reset(new CloudType());
-                pcl::transformPointCloud(*f.cloud, *body_scan, m_lidar_to_imu);
+                pcl::transformPointCloudWithNormals(*f.cloud, *body_scan, m_lidar_to_imu);
             }
+        }
+        if (body_scan && !body_scan->empty()) {
             CloudType::Ptr world_scan(new CloudType());
             Eigen::Affine3d T = Eigen::Affine3d::Identity();
             T.translate(out.pose.trans);
             T.rotate(out.pose.rot);
-            pcl::transformPointCloud(*body_scan, *world_scan, T);
+            pcl::transformPointCloudWithNormals(*body_scan, *world_scan, T);
             out.world_cloud = world_scan;
             out.body_cloud = body_scan;
         }
-        emitOutput(out);
-        return;
     }
-
-    // INIT/LOST: 仍输出最后有效位姿用于界面保持位置，避免“完全没数据”。
-    SlamOutput loose;
-    if (m_localization->getPose(loose.pose) && validLocalizationPose(loose.pose)) {
-        loose.state = SlamState::LOST;
-        loose.has_new_pose = true;
-        if (f.cloud && !f.cloud->empty()) {
-            CloudType::Ptr body_scan = f.cloud;
-            if (m_lidar_to_imu_valid) {
-                body_scan.reset(new CloudType());
-                pcl::transformPointCloud(*f.cloud, *body_scan, m_lidar_to_imu);
-            }
-            CloudType::Ptr world_scan(new CloudType());
-            Eigen::Affine3d T = Eigen::Affine3d::Identity();
-            T.translate(loose.pose.trans);
-            T.rotate(loose.pose.rot);
-            pcl::transformPointCloud(*body_scan, *world_scan, T);
-            loose.world_cloud = world_scan;
-            loose.body_cloud = body_scan;
-        }
-        emitOutput(loose);
-    }
+    emitOutput(out);
 }
 
 bool SlamPipeline::onSyncedPackage(const SyncPackage& pkg, SlamOutput& out) {
@@ -1954,6 +1934,11 @@ void SlamPipeline::setMountExtrinsic(const Eigen::Matrix3d& r_base_lidar,
                                      const Eigen::Matrix3d& r_il,
                                      const Eigen::Vector3d& t_il,
                                      const Eigen::Vector3d& t_base_lidar) {
+    // 定位输出的 body_scan / world_scan 也要使用运行时注入值，不能保留 YAML 旧值。
+    m_lidar_to_imu.setIdentity();
+    m_lidar_to_imu.block<3, 3>(0, 0) = r_il.cast<float>();
+    m_lidar_to_imu.block<3, 1>(0, 3) = t_il.cast<float>();
+    m_lidar_to_imu_valid = true;
     if (m_localization) m_localization->setMountExtrinsic(r_base_lidar, r_il, t_il, t_base_lidar);
 }
 

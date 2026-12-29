@@ -378,6 +378,9 @@ bool LocalizationPipeline::init(const std::string& config_path) {
                 Eigen::Matrix3d R;
                 for (int r = 0; r < 3; ++r)
                     for (int c = 0; c < 3; ++c) R(r, c) = n[r * 3 + c].as<double>();
+                // 匹配和状态均在 IMU 系。配置提供的是 base <- lidar。
+                if (m_lidar_to_imu_valid)
+                    R = (R * m_lidar_to_imu.block<3, 3>(0, 0).cast<double>().transpose()).eval();
                 const V3D up = upBodyFromMount(R);
                 m_fusion_cfg.up_body = up;
                 m_fusion_cfg.up_body_valid = true;
@@ -2888,21 +2891,25 @@ void LocalizationPipeline::setMountExtrinsic(const Eigen::Matrix3d& r_base_lidar
     //   2) 偏航轴 up_body (slam_types.h: upBodyFromMount) —— fusion 与 motion_prior 共用
     //   3) 杆臂 lever_arm (slam_types.h: leverArmSensorFrame) —— 原地自转轨道项
     // 任何一处都不允许假设"雷达正装"。
-    const V3D up = upBodyFromMount(r_base_lidar);
+    // T_base_imu = T_base_lidar * inverse(T_imu_lidar)。点云转到 IMU 系后，
+    // 传播、裁剪、配准和姿态锁定必须全部使用这一原点和轴向。
+    const M3D r_base_imu = r_base_lidar * r_il.transpose();
+    const V3D t_base_imu = t_base_lidar - r_base_imu * t_il;
+    const V3D up = upBodyFromMount(r_base_imu);
     // 杆臂从**自转中心**量起 (2026-11-23), 默认即 base 原点. 若底盘实际绕轮轴中点自转而
     // base 原点不在其上, 从原点量起会让轨道项每帧差 |偏移| × 帧内转角 (二阶量).
     // 偏移是标定值 (localization.rotation_center), 必须用机器人自转的数据标: 手动推的
     // 轨迹瞬心随手法漂移 (手动 bag 拟合出"后方 0.13m", 未采信, 见 yaml 注释).
     const V3D lever = leverArmSensorFrame(
-        r_base_lidar, t_base_lidar - V3D(m_rot_center.x(), m_rot_center.y(), 0.0));
-    m_quality.setMount(lever, r_base_lidar, up);
+        r_base_imu, t_base_imu - V3D(m_rot_center.x(), m_rot_center.y(), 0.0));
+    m_quality.setMount(lever, r_base_imu, up);
     {
         std::lock_guard<std::mutex> lk(m_prior_mu);
         m_motion_cfg.up_body = up;
         m_motion_cfg.up_body_valid = true;
         m_motion_cfg.lever_arm = lever;
         m_motion_cfg.lever_valid = true;
-        m_motion_cfg.r_base_lidar = r_base_lidar;
+        m_motion_cfg.r_base_lidar = r_base_imu;
         if (m_prior) m_prior->configure(m_motion_cfg);
     }
     {
@@ -2911,17 +2918,17 @@ void LocalizationPipeline::setMountExtrinsic(const Eigen::Matrix3d& r_base_lidar
         m_fusion_cfg.up_body_valid = true;
         m_fusion_cfg.lever_arm = lever;
         m_fusion_cfg.lever_valid = true;
-        m_fusion_cfg.r_base_lidar = r_base_lidar;
+        m_fusion_cfg.r_base_lidar = r_base_imu;
         if (m_fusion) m_fusion->configure(m_fusion_cfg);
     }
     m_lidar_to_imu.setIdentity();
     m_lidar_to_imu.block<3, 3>(0, 0) = r_il.cast<float>();
     m_lidar_to_imu.block<3, 1>(0, 3) = t_il.cast<float>();
     m_lidar_to_imu_valid = true;
-    // 高度带裁剪的坐标系同样来自安装外参 (lidar->base_footprint, 旋转+平移), 与位姿 z 解耦.
-    // 平移项 = 雷达安装高度, 裁剪面才落在真实的离地 0.15m 而不是 0.99m.
-    m_matcher_cfg.crop_r = r_base_lidar;
-    m_matcher_cfg.crop_t = t_base_lidar;
+    // 高度带裁剪的坐标系同样来自安装外参 (imu->base_footprint, 旋转+平移), 与位姿 z 解耦.
+    // 平移项 = IMU 安装高度, 裁剪面才落在真实的离地 0.15m 而不是 0.99m.
+    m_matcher_cfg.crop_r = r_base_imu;
+    m_matcher_cfg.crop_t = t_base_imu;
     m_matcher_cfg.crop_r_valid = true;
     if (m_matcher) m_matcher->configure(m_matcher_cfg);
     if (m_global_matcher) m_global_matcher->configure(m_matcher_cfg);
@@ -2936,13 +2943,13 @@ void LocalizationPipeline::setMountExtrinsic(const Eigen::Matrix3d& r_base_lidar
     // 绕 z 的旋转不变, 不转平的话同地点描述子也对不上(实测 best_d 0.77 > 阈值 0.4).
     for (int r = 0; r < 3; ++r)
         for (int c = 0; c < 3; ++c)
-            m_global_cfg.sc_level_r[r * 3 + c] = r_base_lidar(r, c);
+            m_global_cfg.sc_level_r[r * 3 + c] = r_base_imu(r, c);
     if (m_relocalizer) m_relocalizer->configure(m_global_cfg);
-    m_base_r = r_base_lidar;
+    m_base_r = r_base_imu;
     m_base_r_valid = true;
-    m_mount_t = t_base_lidar;
+    m_mount_t = t_base_imu;
     // ground_plane 的输入是 toBodyFrame 之后的点云 (IMU 系), 用 base<-IMU.
-    m_planar.setMountExtrinsic(r_base_lidar * r_il.transpose());
+    m_planar.setMountExtrinsic(r_base_imu);
     diag::log('I', "LocPipeline", "mount injected: up_body=(" + std::to_string(up.x()) + ", " +
                                       std::to_string(up.y()) + ", " + std::to_string(up.z()) +
                                       ") lever=(" + std::to_string(lever.x()) + ", " +
@@ -3752,9 +3759,10 @@ void LocalizationPipeline::resetRelativeAnchor() {
 }
 
 CloudType::Ptr LocalizationPipeline::toBodyFrame(const CloudType::Ptr& cloud) const {
-    if (!m_lidar_to_imu_valid || !cloud || cloud->empty()) return cloud;
+    if (!m_lidar_to_imu_valid || !cloud || cloud->empty() || m_lidar_to_imu.isIdentity(0.f))
+        return cloud;
     CloudType::Ptr body(new CloudType);
-    pcl::transformPointCloud(*cloud, *body, m_lidar_to_imu);
+    pcl::transformPointCloudWithNormals(*cloud, *body, m_lidar_to_imu);
     body->header = cloud->header;
     return body;
 }
@@ -3763,13 +3771,14 @@ CloudType::Ptr LocalizationPipeline::prepareScan(const LidarFrame& f,
                                                  const PoseStamped& end_pose,
                                                  CloudType::Ptr* uncropped,
                                                  const DeskewModel* model) {
-    CloudType::Ptr scan;
-    if (model)
-        scan = model->valid ? deskewWithModel(*model, f.cloud) : f.cloud;
-    else
-        scan = deskewScan(f, end_pose);
-    // 雷达系 -> IMU 系 (定位路径不经过建图前端, 需要自己做)
-    scan = toBodyFrame(scan);
+    // 逐点相对运动表达在 IMU 系，先换系，再把采样时刻补偿至帧末。
+    const auto body = toBodyFrame(f.cloud);
+    DeskewModel local;
+    if (!model) {
+        buildDeskewModel(f, end_pose, local);
+        model = &local;
+    }
+    auto scan = model->valid ? deskewWithModel(*model, body) : body;
     // 地面约束用裁剪前的云 (裁剪把 z<=match_z_min 的地板点去掉了)
     if (uncropped) *uncropped = scan;
     // 高度带裁剪: 与 matcher 用同一 z 带和同一套安装外参 (地面/贴地点不参与,
@@ -3786,10 +3795,9 @@ CloudType::Ptr LocalizationPipeline::prepareScan(const LidarFrame& f,
             if (zf > m_matcher_cfg.match_z_min && zf < m_matcher_cfg.match_z_max)
                 kept->push_back(p);
         }
-        if (!kept->empty()) {
-            kept->header = scan->header;
-            scan = kept;
-        }
+        // 全部越界时也保留空结果，只有地面约束和完整帧输出使用裁剪前的点。
+        kept->header = scan->header;
+        scan = kept;
     }
     return scan;
 }
@@ -3952,8 +3960,9 @@ CloudType::Ptr LocalizationPipeline::deskewWithModel(const DeskewModel& m, const
 
 CloudType::Ptr LocalizationPipeline::deskewScan(const LidarFrame& f, const PoseStamped& end_pose) {
     DeskewModel m;
-    if (!buildDeskewModel(f, end_pose, m)) return f.cloud;
-    return deskewWithModel(m, f.cloud);
+    const auto body = toBodyFrame(f.cloud);
+    if (!buildDeskewModel(f, end_pose, m)) return body;
+    return deskewWithModel(m, body);
 }
 
 std::shared_ptr<const BeamRays> LocalizationPipeline::prepareBeams(const LidarFrame& f,
@@ -3971,7 +3980,8 @@ std::shared_ptr<const BeamRays> LocalizationPipeline::prepareBeams(const LidarFr
             t.linear() = mm.q1.conjugate() * qt.toRotationMatrix();
             t.translation() = mm.q1.conjugate() * (tt - mm.te);
         }
-        return t_bl * t;
+        // T_imu(end)_imu(t) * T_imu(t)_lidar(t)，光心与扫描端点必须同向复合。
+        return t * t_bl;
     };
     BeamRays rays = transformBeams(*f.beams, mm.valid ? mm.span_ms : 0.0, at);
     // 高度带: 与 prepareScan 同一套外参和 z 带。最近回波落在带外的束 (地面、天花板) 整束作废,
@@ -5439,7 +5449,8 @@ size_t LocalizationPipeline::settleSubmap(SettleReason why, const PoseStamped& a
     return n;
 }
 
-bool LocalizationPipeline::processLidar(const LidarFrame& f) {
+bool LocalizationPipeline::processLidar(const LidarFrame& f, CloudType::Ptr* body_scan) {
+    if (body_scan) body_scan->reset();
     const double wall = scanWallNow();
     if (!std::isfinite(f.start_time) || !std::isfinite(f.end_time) ||
         f.end_time < 0. || f.start_time > f.end_time) return false;
@@ -5482,13 +5493,14 @@ bool LocalizationPipeline::processLidar(const LidarFrame& f) {
     }
     m_scan_watermark = f.end_time;
     bool confirmed = false;
-    processOrderedLidar(f, confirmed);
+    processOrderedLidar(f, confirmed, body_scan);
     const bool valid = m_map && f.cloud && !f.cloud->empty();
     updateSnapshotLocked(valid ? f.end_time : -1., wall, confirmed);
     return true;
 }
 
-void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confirmed) {
+void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confirmed,
+                                               CloudType::Ptr* output_scan) {
     // 电梯相位与姿态锁 (2026-12-09 / 2026-12-25 E01): 每帧推进"请求退出 -> ExitPending",
     // 进梯捕获 z/roll/pitch 锁, 交接结束 (确认接管 / 超时) 才释放.
     updateElevatorPhaseOnFrame(f.end_time);
@@ -5747,11 +5759,12 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
     // 转圈时一帧 100ms 内的旋转会让扫描在时间上被拉斜, 表现为 fitness 从 0.9
     // 掉到 0.4~0.7、inlier 比例骤降, 但 accepted 仍为 1. 这里按逐点时间戳和
     // 帧首/帧末位姿先补偿到帧末坐标系.
-    CloudType::Ptr ground_scan;   // 裁剪前 (含地面), 只给 ground_plane 用
+    CloudType::Ptr ground_scan;   // 裁剪前 (含地面)，供地面约束和输出共用
     // 帧内相对运动由配准前的预测决定。配准修正只改变整帧的地图坐标。
     DeskewModel deskew_model;
     buildDeskewModel(f, guess, deskew_model);
     CloudType::Ptr scan = prepareScan(f, guess, &ground_scan, &deskew_model);
+    if (output_scan) *output_scan = ground_scan;
     // Compare in the same body frame as onOdom(), before any map-based
     // filtering. A suspect raw frame must not re-enter via re-deskew or rays.
     BodyFixedGuard::Result body;
@@ -6388,7 +6401,7 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
         // 旋转时对应点集中在单面长墙, 沿墙平移方向几乎不可观测, ICP 仍会给出
         // 一个高分的"沿墙滑动"解 (实测 0.5rad/s 转 20s 滑走 3m, fitness 0.9).
         // 弱观测方向增益趋 0 => 保留先验; 良态方向增益≈1 => 正常采纳.
-        if (accepted && m_accept_cfg.degeneracy_partial_update && res.has_hessian) {
+        if (accepted && !keep_prior && m_accept_cfg.degeneracy_partial_update && res.has_hessian) {
             const Eigen::Matrix<double, 6, 1> lam = res.hess_eigvals;
             const double lmax = lam.maxCoeff();
             if (lmax > 1e-12) {

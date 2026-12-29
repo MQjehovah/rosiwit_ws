@@ -1405,7 +1405,11 @@ struct LocalizationTestAccess {
             PoseStamped pose;
             Status status = INIT;
             bool processed = true;
-            bool processLidar(const LidarFrame&) override { return processed; }
+            CloudType::Ptr deskewed;
+            bool processLidar(const LidarFrame&, CloudType::Ptr* body) override {
+                if (body) *body = deskewed;
+                return processed;
+            }
             Status getStatus() override { return status; }
             bool getPose(PoseStamped& out) override { out = pose; return true; }
         };
@@ -1436,6 +1440,31 @@ struct LocalizationTestAccess {
             pipe.handleLocalization(frame);
             EXPECT_EQ(emitted, before + 1);
         }
+        SlamOutput result;
+        pipe.setOutputCallback([&](const SlamOutput& out) { result = out; });
+        frame.frame.end_time = snapshot->pose.time;
+        frame.frame.cloud.reset(new CloudType);
+        frame.frame.cloud->push_back(PointType{});
+        snapshot->deskewed.reset(new CloudType);
+        PointType corrected{};
+        corrected.x = 1.25f;
+        snapshot->deskewed->push_back(corrected);
+        snapshot->pose.rot.setIdentity();
+        snapshot->status = ILocalization::LOCALIZED;
+        pipe.setMountExtrinsic(M3D::Identity(), M3D::Identity(), V3D(.3, 0., 0.), V3D::Zero());
+        pipe.handleLocalization(frame);
+        EXPECT_EQ(result.body_cloud, snapshot->deskewed);
+        ASSERT_TRUE(result.world_cloud);
+        EXPECT_FLOAT_EQ(result.world_cloud->points.front().x, 3.25f);
+        snapshot->deskewed.reset();
+        pipe.handleLocalization(frame);
+        ASSERT_TRUE(result.world_cloud);
+        EXPECT_FLOAT_EQ(result.world_cloud->points.front().x, 2.3f);
+        frame.frame.end_time += .1;
+        snapshot->status = ILocalization::LOST;
+        pipe.handleLocalization(frame);
+        EXPECT_FALSE(result.world_cloud);
+        EXPECT_FALSE(result.body_cloud);
     }
 
     static void verifyWorkingMap() {

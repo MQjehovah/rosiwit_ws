@@ -1,3 +1,4 @@
+#include "algorithms/localization/body_motion.h"
 // src/algorithms/localization/motion_prior/ekf_motion_prior.cpp
 #include "algorithms/localization/motion_prior/ekf_motion_prior.h"
 #include <cmath>
@@ -148,6 +149,7 @@ void EkfMotionPrior::onImu(const IMUSample& s) {
             const double stale_dt = std::min(dt, 0.2);
             // 断流时长为过程噪声扩散，避免恢复后先验过度自信。
             m_P += Eigen::Matrix2d::Identity() * (m_cfg.ekf_q_v * dt);
+            const M3D before = m_pose.rot;
             const V3D angle_inc = m_last_w * stale_dt;
             const double an = angle_inc.norm();
             if (an > 1e-12) {
@@ -158,14 +160,15 @@ void EkfMotionPrior::onImu(const IMUSample& s) {
             const V3D v_sensor = m_cfg.lever_valid
                 ? m_cfg.r_base_lidar.transpose() * V3D(m_v.x(), m_v.y(), 0.0)
                 : V3D(m_v.x(), m_v.y(), 0.0);
-            const V3D orbit = m_cfg.lever_valid ? m_last_w.cross(m_cfg.lever_arm)
-                                                : V3D::Zero();
-            m_pose.trans += m_pose.rot * (v_sensor + orbit) * stale_dt;
+            m_pose.trans += bodyStep(before, m_pose.rot, v_sensor, stale_dt,
+                                     m_cfg.lever_valid, m_cfg.lever_arm);
             // 外推封顶点 + 恢复时刻平台段: 不把 0.2s 外推压缩到整个断流区间。
             const double t_cap = std::min(s.time, old_time + stale_dt);
+            m_pose.time = t_cap;
             m_hist.emplace_back(t_cap, m_pose);
             m_qhist.emplace_back(t_cap, m_q_free);
             if (s.time > t_cap + 1e-6) {
+                m_pose.time = s.time;
                 m_hist.emplace_back(s.time, m_pose);
                 m_qhist.emplace_back(s.time, m_q_free);
             }
@@ -217,6 +220,7 @@ void EkfMotionPrior::onImu(const IMUSample& s) {
 
     // ---- 姿态: 陀螺积分(去零偏) ----
     const V3D w_s = s.gyro - m_gyro_bias;   // 传感器系角速度
+    const M3D before = m_pose.rot;
     const V3D angle_inc = w_s * dt;
     const double an = angle_inc.norm();
     if (an > 1e-12)
@@ -240,9 +244,6 @@ void EkfMotionPrior::onImu(const IMUSample& s) {
     const V3D v_sensor = m_cfg.lever_valid
                              ? m_cfg.r_base_lidar.transpose() * V3D(m_v.x(), m_v.y(), 0.0)
                              : V3D(m_v.x(), m_v.y(), 0.0);
-    const V3D orbit = m_cfg.lever_valid ? w_s.cross(m_cfg.lever_arm) : V3D::Zero();
-    m_pose.trans += m_pose.rot * (v_sensor + orbit) * dt;
-    m_pose.vel = m_pose.rot * v_sensor;
 
     // ---- 协方差扩散 (速度随机游走) ----
     m_P += Eigen::Matrix2d::Identity() * (m_cfg.ekf_q_v * dt);
@@ -264,6 +265,10 @@ void EkfMotionPrior::onImu(const IMUSample& s) {
         }
     }
 
+    m_pose.trans += bodyStep(before, m_pose.rot, v_sensor, dt, m_cfg.lever_valid, m_cfg.lever_arm);
+    m_pose.vel = m_pose.rot * v_sensor;
+    m_pose.time = s.time;
+
     // 车体水平加速度 EMA: 打滑判据的独立参照 (与轮速推出的加速度比较).
     {
         const V3D a = s.acc - m_acc_bias;
@@ -275,7 +280,7 @@ void EkfMotionPrior::onImu(const IMUSample& s) {
     m_last_imu_time = s.time;
     // 机体系偏航角速度: 必须投影到重力轴 —— 本车 IMU 俯装 ~38°, gyro.z 只有真实转速的 ~81%.
     const V3D up_axis = m_cfg.up_body_valid ? m_cfg.up_body : m_up_body;
-    m_gyro_yaw_rate = imuYawRate(s.gyro, up_axis);
+    m_gyro_yaw_rate = imuYawRate(w_s, up_axis);
     // 姿态历史 (~2s @200Hz): 供 predict(t) 对"过去时刻"插值
     m_hist.emplace_back(s.time, m_pose);
     while (m_hist.size() > 500) m_hist.pop_front();
@@ -477,7 +482,6 @@ PoseStamped EkfMotionPrior::predict(double t) {
     const V3D v_sensor = m_cfg.lever_valid
                              ? m_cfg.r_base_lidar.transpose() * V3D(m_v.x(), m_v.y(), 0.0)
                              : V3D(m_v.x(), m_v.y(), 0.0);
-    const V3D orbit = m_cfg.lever_valid ? m_last_w.cross(m_cfg.lever_arm) : V3D::Zero();
     const double dt_ext = std::min(dt, 0.2);
     if (dt_ext > 0.0) {
         // 姿态也必须外推 (2026-11-23): 帧末比最新 IMU 晚几 ms~几十 ms 是常态,
@@ -487,10 +491,10 @@ PoseStamped EkfMotionPrior::predict(double t) {
         const double an = dw.norm();
         if (an > 1e-12)
             p.rot = m_pose.rot * Eigen::AngleAxisd(an, dw / an).toRotationMatrix();
-        p.trans += m_pose.rot * (v_sensor + orbit) * dt_ext;
+        p.trans += bodyStep(m_pose.rot, p.rot, v_sensor, dt_ext, m_cfg.lever_valid, m_cfg.lever_arm);
     }
     p.time = t;
-    p.vel = m_pose.rot * v_sensor;
+    p.vel = p.rot * v_sensor;
     return p;
 }
 
@@ -530,13 +534,13 @@ void EkfMotionPrior::reanchorHistory(const PoseStamped& pose) {
         if (m_last_imu_time > 0.0 && pose.time > m_last_imu_time + 1e-6) {
             const PoseStamped pred = predict(pose.time);
             const M3D dR = pose.rot * pred.rot.transpose();   // 世界系旋转修正
-            const V3D dt = pose.trans - pred.trans;
-            m_pose.rot = (dR * m_pose.rot).eval();
-            m_pose.trans += dt;
-            if (!m_hist.empty()) {
-                m_hist.back().second.rot = (dR * m_hist.back().second.rot).eval();
-                m_hist.back().second.trans += dt;
-            }
+            // 保留 IMU 到观测时刻的相对运动，旋转修正也要作用于外推段位移。
+            const auto correct = [&](PoseStamped& p) {
+                p.trans = (pose.trans + dR * (p.trans - pred.trans)).eval();
+                p.rot = (dR * p.rot).eval();
+            };
+            correct(m_pose);
+            if (!m_hist.empty()) correct(m_hist.back().second);
         } else {
             m_pose = pose;
             if (!m_hist.empty() && std::abs(m_hist.back().first - pose.time) <= 1e-6)

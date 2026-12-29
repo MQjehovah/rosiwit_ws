@@ -108,7 +108,6 @@ private:
     bool   m_have_imu = false;
     double m_gyro_z = 0.0;
     // 传感器系 3D 陀螺零偏 (运动先验同步)。与角速度一起先去零偏、再按 up_body 投影;
-    // 杆臂轨道项用的 m_w_s 同样去零偏 (与 EkfMotionPrior 同一口径)。
     Eigen::Vector3d m_gyro_bias = Eigen::Vector3d::Zero();
     // ---- 在线陀螺残余零偏 (yaw, 2026-12-02) ----
     // 静态零偏 m_gyro_bias 之后仍会剩 ~0.01 rad/s 量级的偏差 (温漂/启动姿态),
@@ -126,7 +125,6 @@ private:
     double m_P_bg = kBgYawP0;           // 其方差
     double m_P_theta_bg = 0.0;          // Cov(θ_yaw, b_yaw): 传播时按 -P_b·dt 增长 (负)
     bool m_anchor_yaw_next = true;   // 下一帧 yaw 全量采纳 (注入/初始化后)
-    Eigen::Vector3d m_w_s = Eigen::Vector3d::Zero();  // 传感器系角速度 (杆臂轨道项用)
     // 机体 up 方向 (IMU 系). 本车 IMU 随雷达俯装 ~38°, gyro.z **不是**偏航角速度,
     // 必须投影: yaw_rate = ω·up_body. 直接用 gyro.z 会让转弯转速少算 ~22%
     // (转 180° 丢 38°) —— 2026-11-23 实机"一转弯就丢定位"的根因.

@@ -96,7 +96,7 @@ public:
     /// pose_fusion(eskf); 具体开关见 init() 里的 m_odom_fuse.
     bool supportsOdom() const override { return true; }
     void onLidar(const LidarFrame& f) override { processLidar(f); }
-    bool processLidar(const LidarFrame& f) override;
+    bool processLidar(const LidarFrame& f, CloudType::Ptr* body = nullptr) override;
     /// 按需触发全局重定位: 置 LOST 并清冷却, 下一次 onLidar 进入冷启动/重定位分支
     void requestRelocalization() override;
     Status getStatus() override;
@@ -482,7 +482,7 @@ private:
     // 绝对观测计数 (诊断: 发送/接收/门控/实际作用). 接收与丢弃在 onAbsolute (持状态锁),
     // 门控与作用在 onLidar; ROS 层从别的线程读, 用 atomic.
     std::atomic<std::uint32_t> m_abs_recv_n{0}, m_abs_gate_n{0}, m_abs_apply_n{0}, m_abs_stale_n{0};
-    void processOrderedLidar(const LidarFrame& f, bool& confirmed);
+    void processOrderedLidar(const LidarFrame& f, bool& confirmed, CloudType::Ptr* output_scan);
     double m_scan_watermark = -1.0;   // m_state_mu
     std::atomic<double> m_imu_stamp{-1.0}, m_wheel_stamp{-1.0};
     // m_snapshot_mu 保护，传感器时间与单调时钟分别检查。

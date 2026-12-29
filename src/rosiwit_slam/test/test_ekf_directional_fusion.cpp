@@ -145,6 +145,23 @@ TEST(EkfFusionDirectional, LargeWeakAxisInnovationIsNotRejected) {
 }
 
 // 原地旋转帧: 平移观测被丢弃, 平移协方差也不能跟着收缩。
+TEST(EkfFusionDirectional, Chi2OutlierCannotTriggerInPlaceOnNextStraightFix) {
+    auto cfg = makeCfg(1);
+    cfg.reject_in_place_trans = true;
+    cfg.in_place_yaw_step_deg = 1.0;
+    EkfPoseFusion f;
+    f.configure(cfg);
+    f.reset(makePose(0, 0, 0, 1.0));
+    const Eigen::Matrix<double, 6, 6> cov = Eigen::Matrix<double, 6, 6>::Identity() * .001;
+    f.onMatch(makePose(0, 0, 0, 1.0), cov, MatchResult{});
+    f.onMatch(makePose(10, 0, .2, 1.1), cov, MatchResult{});
+    ASSERT_EQ(1, f.diag().rejected_chi2);
+    f.onMatch(makePose(.02, 0, 0, 1.2), cov, MatchResult{});
+    EXPECT_EQ(2, f.diag().accepted);
+    EXPECT_EQ(0, f.diag().rejected_in_place);
+    EXPECT_GT(f.predict(1.2).trans.x(), .005);
+}
+
 TEST(EkfFusionDirectional, InPlaceDoesNotShrinkTranslationCov) {
     auto cfg = makeCfg(1);
     cfg.reject_in_place_trans = true;

@@ -11,6 +11,32 @@
 namespace rosiwit_slam {
 
 struct LocalizationTestAccess {
+    static void verifyEmptyHeightBand() {
+        LocalizationPipeline lp;
+        auto& c = lp.m_matcher_cfg;
+        c.match_z_filter = c.crop_r_valid = true;
+        c.crop_r.setIdentity();
+        c.crop_t = V3D(0., 0., .8);
+        c.match_z_min = .15;
+        c.match_z_max = 2.;
+        LidarFrame f;
+        f.cloud.reset(new CloudType);
+        PointType p{};
+        p.x = 1.;
+        p.z = -.8f;
+        f.cloud->push_back(p);
+        p.z = 1.5f;
+        f.cloud->push_back(p);
+        CloudType::Ptr full;
+        const auto cropped = lp.prepareScan(f, PoseStamped{}, &full, nullptr);
+        ASSERT_TRUE(full);
+        EXPECT_EQ(2u, full->size());
+        ASSERT_TRUE(cropped);
+        EXPECT_TRUE(cropped->empty());
+        c.match_z_filter = false;
+        EXPECT_EQ(2u, lp.prepareScan(f, PoseStamped{}, nullptr, nullptr)->size());
+    }
+
     static void deskew(double dx, double rotation_deg, bool timed, bool expected) {
         LocalizationPipeline lp;
         lp.m_pose.time = 1.0;
@@ -44,6 +70,65 @@ struct LocalizationTestAccess {
         for (const auto& q : *scan) {
             const V3D aligned = end.rot * V3D(q.x, q.y, q.z) + end.trans;
             EXPECT_LT((aligned - wall).norm(), 1e-5);
+        }
+    }
+
+    static void splitMount() {
+        LocalizationPipeline lp;
+        const M3D r_bi = (Eigen::AngleAxisd(.65, V3D::UnitX()) *
+                          Eigen::AngleAxisd(.3, V3D::UnitZ())).toRotationMatrix();
+        const V3D t_bi(.42, -.03, .9);
+        const M3D r_il = Eigen::AngleAxisd(-.45, V3D::UnitY()).toRotationMatrix();
+        const V3D t_il(.08, .04, -.06);
+        lp.setMountExtrinsic(r_bi * r_il, r_il,
+                             t_il, r_bi * t_il + t_bi);
+        EXPECT_TRUE(lp.m_base_r.isApprox(r_bi, 1e-9));
+        EXPECT_TRUE(lp.m_mount_t.isApprox(t_bi, 1e-9));
+        EXPECT_TRUE(lp.m_fusion_cfg.up_body.isApprox(r_bi.transpose() * V3D::UnitZ(), 1e-9));
+        EXPECT_TRUE(lp.m_motion_cfg.lever_arm.isApprox(r_bi.transpose() * t_bi, 1e-9));
+        EXPECT_TRUE(lp.m_matcher_cfg.crop_r.isApprox(r_bi, 1e-9));
+        EXPECT_TRUE(lp.m_matcher_cfg.crop_t.isApprox(t_bi, 1e-9));
+
+        lp.m_matcher_cfg.match_z_filter = false;
+        LocalizationPipeline::DeskewModel dm;
+        dm.valid = true;
+        dm.span_ms = 100.;
+        dm.qf = Eigen::Quaterniond(r_bi);
+        dm.q1 = Eigen::Quaterniond(Eigen::AngleAxisd(.16, V3D::UnitZ()) * r_bi);
+        dm.tf = t_bi;
+        dm.te = Eigen::AngleAxisd(.16, V3D::UnitZ()) * t_bi;
+        LidarFrame frame;
+        frame.cloud.reset(new CloudType);
+        auto beams = std::make_shared<BeamTable>();
+        const V3D target(3., -1., 1.3);
+        for (double u : {0., .5, 1.}) {
+            const V3D t = dm.tf + u * (dm.te - dm.tf);
+            const V3D point = r_il.transpose() *
+                (dm.qf.slerp(u, dm.q1).conjugate() * (target - t) - t_il);
+            PointType p{};
+            p.x = point.x(); p.y = point.y(); p.z = point.z();
+            p.curvature = u * dm.span_ms;
+            frame.cloud->push_back(p);
+            Beam b;
+            b.x = p.x; b.y = p.y; b.z = p.z; b.t_ms = p.curvature;
+            b.flags = kBeamValid | kBeamCarve;
+            beams->beams.push_back(b);
+        }
+        frame.beams = beams;
+        const auto scan = lp.prepareScan(frame, PoseStamped{}, nullptr, &dm);
+        const auto rays = lp.prepareBeams(frame, dm);
+        ASSERT_TRUE(rays);
+        ASSERT_EQ(scan->size(), 3u);
+        ASSERT_EQ(rays->rays.size(), 3u);
+        for (size_t i = 0; i < 3; ++i) {
+            const auto& p = scan->points[i];
+            const auto& ray = rays->rays[i];
+            const V3D hit = (ray.origin + ray.dir * ray.range).cast<double>();
+            EXPECT_LT((dm.q1 * V3D(p.x,p.y,p.z) + dm.te - target).norm(), 2e-6);
+            EXPECT_LT((dm.q1 * hit + dm.te - target).norm(), 2e-6);
+            const double u = .5 * i;
+            const V3D origin = dm.qf.slerp(u, dm.q1) * t_il + dm.tf + u * (dm.te - dm.tf);
+            EXPECT_LT((dm.q1 * ray.origin.cast<double>() + dm.te - origin).norm(), 2e-6);
         }
     }
 
@@ -97,6 +182,10 @@ struct LocalizationTestAccess {
         }
     }
 };
+
+TEST(LocalizationStraight, EmptyHeightBandPreservesOnlyTheGroundInput) {
+    LocalizationTestAccess::verifyEmptyHeightBand();
+}
 
 TEST(LocalizationStraight, DeskewsTranslationAcrossAngleThreshold) {
     for (double d : {-.08, .04, .08})
@@ -154,6 +243,100 @@ TEST(LocalizationStraight, RejectInvalidAndReorderedScansBeforeUpdatingState) {
     EXPECT_FALSE(lp.processLidar(f));
     f.start_time = 5.;
     EXPECT_TRUE(lp.processLidar(f));
+}
+
+TEST(LocalizationStraight, SplitImuLidarUsesOneBodyFrameForMatchesAndBeams) {
+    LocalizationTestAccess::splitMount();
+}
+
+TEST(LocalizationStraight, RotationAboutStationaryBaseHasNoTranslation) {
+    const M3D mount = (Eigen::AngleAxisd(1.5, V3D::UnitZ()) *
+                       Eigen::AngleAxisd(.7, V3D::UnitX())).toRotationMatrix();
+    const V3D offset(.42, -.03, .95);
+    const V3D lever = mount.transpose() * offset;
+    const V3D up = mount.transpose() * V3D::UnitZ();
+    PoseStamped seed;
+    seed.time = 1.;
+    seed.rot = mount;
+    seed.trans = offset;
+    MotionPriorConfig mc;
+    PoseFusionConfig fc;
+    mc.imu_calib_samples = 0;
+    mc.max_dt = .1;
+    mc.lever_valid = fc.lever_valid = true;
+    mc.up_body_valid = fc.up_body_valid = true;
+    mc.lever_arm = fc.lever_arm = lever;
+    mc.r_base_lidar = fc.r_base_lidar = mount;
+    mc.up_body = fc.up_body = up;
+    EkfMotionPrior prior;
+    EkfPoseFusion fusion;
+    prior.configure(mc); fusion.configure(fc);
+    prior.reset(seed); fusion.reset(seed);
+    IMUSample imu;
+    imu.acc = 9.81 * up;
+    imu.gyro = 1.5 * up;
+    for (int i = 0; i <= 100; ++i) {
+        imu.time = 1. + i * .02;
+        prior.onImu(imu);
+        fusion.onImu(imu);
+    }
+    const auto check = [&](double t) {
+        for (const auto& p : {prior.predict(t), fusion.predict(t)}) {
+            EXPECT_LT((p.trans - p.rot * lever).norm(), 1e-8) << "t=" << t;
+            EXPECT_NEAR(p.time, t, 1e-8);
+        }
+    };
+    check(3.);
+    check(3.18);
+    imu.time = 3.45;
+    prior.onImu(imu);
+    fusion.onImu(imu);
+    check(3.45);
+}
+
+TEST(LocalizationStraight, AheadOfImuYawFixKeepsTheRotationCenterStationary) {
+    const V3D lever(.42, -.03, .95);
+    PoseStamped seed;
+    seed.time = 1.;
+    seed.rot.setIdentity();
+    seed.trans = lever;
+    MotionPriorConfig mc;
+    PoseFusionConfig fc;
+    mc.imu_calib_samples = 0;
+    mc.lever_valid = fc.lever_valid = true;
+    mc.lever_arm = fc.lever_arm = lever;
+    mc.r_base_lidar.setIdentity();
+    fc.r_base_lidar.setIdentity();
+    mc.up_body_valid = fc.up_body_valid = true;
+    mc.up_body = fc.up_body = V3D::UnitZ();
+    fc.chi2_gate = 0.;
+    fc.reject_in_place_trans = true;
+    fc.in_place_yaw_step_deg = 1.;
+    EkfMotionPrior prior;
+    EkfPoseFusion fusion;
+    prior.configure(mc); fusion.configure(fc);
+    prior.reset(seed); fusion.reset(seed);
+    const Eigen::Matrix<double, 6, 6> cov = Eigen::Matrix<double, 6, 6>::Identity() * .001;
+    fusion.onMatch(seed, cov, MatchResult{});
+    IMUSample imu;
+    imu.acc = 9.81 * V3D::UnitZ();
+    imu.gyro = V3D::UnitZ();
+    for (double t : {1., 1.02, 1.04}) {
+        imu.time = t;
+        prior.onImu(imu);
+        fusion.onImu(imu);
+    }
+    PoseStamped fix = prior.predict(1.14);
+    fix.rot = Eigen::AngleAxisd(.08, V3D::UnitZ()) * fix.rot;
+    fix.trans = fix.rot * lever;
+    prior.onAnchor(fix);
+    fusion.onMatch(fix, cov, MatchResult{});
+    ASSERT_EQ(1, fusion.diag().rejected_in_place);
+    EXPECT_LT((prior.predict(fix.time).trans - fix.trans).norm(), 1e-8);
+    for (double t : {1.04, 1.14}) {
+        for (const auto& p : {prior.predict(t), fusion.predict(t)})
+            EXPECT_LT((p.trans - p.rot * lever).norm(), 1e-8) << "t=" << t;
+    }
 }
 
 TEST(LocalizationStraight, ScanOutageRequiresConsecutiveFixes) {

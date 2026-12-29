@@ -47,7 +47,12 @@ public:
     virtual void onImu(const IMUSample& s) = 0;
     virtual void onLidar(const LidarFrame& f) = 0;
     // false 表示整帧已被入口丢弃，调用方不可将旧快照与本帧点云拼接发布。
-    virtual bool processLidar(const LidarFrame& f) { onLidar(f); return true; }
+    // 可选返回该帧去畸变后的完整 IMU 系扫描，避免发布层从原始点云重建。
+    virtual bool processLidar(const LidarFrame& f, CloudType::Ptr* body = nullptr) {
+        if (body) body->reset();
+        onLidar(f);
+        return true;
+    }
     /// 可选: 轮式里程计 (运动先验, 默认忽略)
     virtual void onOdom(const PoseStamped& /*odom*/) {}
     /// 可选: 2D 激光高强回波点 (体质系, 已转 lidar 系; 默认忽略)
