@@ -1,6 +1,7 @@
 #pragma once
 #include <string>
 #include <deque>
+#include <mutex>
 #include <pcl/registration/gicp.h>
 #include <pcl/filters/voxel_grid.h>
 #include <Eigen/Eigen>
@@ -13,7 +14,7 @@ namespace rosiwit_slam {
 /// 工作流:
 ///   1. setMap() 加载全局点云地图
 ///   2. setInitPose() 设置初始位姿
-///   3. onImu() → 内部 IMU 航迹推算传播位姿
+///   3. onImu() → 缓存有序 IMU，配准前只传播到当前帧末
 ///   4. onLidar() → 以推算位姿为初始猜测, GICP 配准修正
 class GicpLocalization : public ILocalization {
 public:
@@ -25,6 +26,8 @@ public:
     void setInitPose(const PoseStamped& pose) override;
     void onImu(const IMUSample& s) override;
     void onLidar(const LidarFrame& f) override;
+    bool processLidar(const LidarFrame& f, CloudType::Ptr* body = nullptr) override;
+    void setMountExtrinsic(const M3D&, const M3D& r_il, const V3D& t_il, const V3D&) override;
     Status getStatus() override;
     bool getPose(PoseStamped& out) override;
 
@@ -45,13 +48,16 @@ private:
     Status status_ = INIT;
 
     // ============ IMU 航迹推算 ============
-    std::deque<IMUSample> m_imu_buffer;     ///< LiDAR 帧间的 IMU 缓存
-    double m_last_imu_time = -1.0;           ///< 上一个 IMU 时间戳
-    bool m_has_imu_propagation = false;      ///< 是否有 IMU 数据可用
-    V3D m_last_vel = V3D::Zero();            ///< 机体速度 (body frame)
+    void resetPose(const PoseStamped& pose);
+    void propagateTo(double end_time, bool gap);
+    void integrate(const IMUSample& sample, double dt);
+    std::mutex state_mu_;
+    std::mutex imu_mu_;
+    std::deque<IMUSample> m_imu_buffer;
+    IMUSample last_imu_;
+    double last_scan_time_ = -1.0;
     V3D m_acc_bias = V3D::Zero();            ///< 加速度计零偏 (粗略估计)
     V3D m_gyro_bias = V3D::Zero();           ///< 陀螺仪零偏
-    bool m_first_imu_received = false;       ///< 是否收到过首个 IMU
 
     // ============ 配置参数 ============
     float voxel_resolution_ = 0.3f;      // 地图/扫描降采样体素 (yaml: voxel_resolution)
@@ -61,7 +67,6 @@ private:
     float max_corr_dist_ = 2.0f;          // GICP 最大对应点距离 (yaml: gicp_max_corr_dist)
     double euclid_eps_ = 0.01;            // GICP 欧氏收敛阈值 (yaml: gicp_euclid_eps)
     bool has_map_ = false;
-    bool first_scan_ = true;
 
     // ============ 输出位姿滤波 (可选, yaml: use_pose_filter) ============
     // 开启后: 预测(IMU角速度积分+常速) → GICP量测 → 按门控的修正量平滑融合,
