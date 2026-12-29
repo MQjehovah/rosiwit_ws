@@ -1,15 +1,20 @@
 <template>
-  <div class="tool-body">
+  <div class="tool-body" :class="{ 'tool-compact': tool === 'relocate' }">
     <div class="tool-row">
       <button
         class="btn"
         :class="{ primary: active }"
         :disabled="startDisabled"
+        :title="note"
         @click="toggle"
       >
         {{ active ? '取消标注' : '地图标注' }}
       </button>
-      <span class="tool-meta">{{ active ? '点击地图标注位置，拖动调整朝向，松开确认' : '选择后在地图上点选标注' }}</span>
+      <span v-if="tool === 'relocate'" class="tool-meta relocate-map" :title="note">
+        目标地图：{{ state.slam.map_name || '当前无地图' }}
+        <span v-if="!state.slam.map_name" class="warn-text">（缺 map_name）</span>
+      </span>
+      <span v-else class="tool-meta">{{ active ? '点击地图标注位置，拖动调整朝向，松开确认' : '选择后在地图上点选标注' }}</span>
     </div>
 
     <div v-if="active && state.pendingPose" class="tool-box">
@@ -20,12 +25,7 @@
       </span>
     </div>
 
-    <div v-if="tool === 'relocate'" class="tool-meta">
-      目标地图：{{ state.slam.map_name || '当前无地图' }}
-      <span v-if="tool === 'relocate' && !state.slam.map_name" class="warn-text">（需要先有地图名 map_name）</span>
-    </div>
-
-    <p class="tool-note">{{ note }}</p>
+    <p v-if="tool !== 'relocate'" class="tool-note">{{ note }}</p>
   </div>
 </template>
 
@@ -59,5 +59,21 @@ function toggle(): void {
 <style scoped>
 .warn-text {
   color: #fcd34d;
+}
+.tool-compact {
+  padding: 5px 7px;
+  gap: 5px;
+}
+.tool-compact .tool-row {
+  flex-wrap: nowrap;
+}
+.tool-compact .tool-row .btn {
+  flex: none;
+}
+.relocate-map {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 </style>

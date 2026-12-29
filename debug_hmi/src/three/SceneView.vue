@@ -262,14 +262,14 @@ async function restoreDisplayCaches(): Promise<void> {
       if (!cloud) continue
       lastTopicCloud.set(d.topic, cloud)
       recordCloudMeta(d.topic, cloud)
-      if (d.enabled) renderTopicCloud(d, cloud)
+      if (d.enabled && d.visible) renderTopicCloud(d, cloud)
       restored++
     } else if (d.renderer === 'grid') {
       const grid = await loadDisplayGridCache(d.id)
       if (!grid) continue
       lastGrid.set(d.topic, grid)
       state.pointCounts[d.topic] = grid.width * grid.height
-      if (d.enabled) {
+      if (d.enabled && d.visible) {
         const entry = ensureDynamic(d.topic, 'grid')
         if (entry && entry.layer instanceof GridMapLayer) {
           entry.layer.update(grid)
@@ -449,7 +449,7 @@ function currentFrames(): string[] {
   return frameCache
 }
 
-const displayCount = computed(() => state.displays.filter((d) => d.enabled).length)
+const displayCount = computed(() => state.displays.filter((d) => d.enabled && d.visible).length)
 
 const previewImageData = computed(() => (state.previewImage ? state.images[state.previewImage] : null))
 
@@ -641,7 +641,7 @@ function syncDisplayLayers(): void {
   for (const d of state.displays) {
     const entry = ensureDynamic(d.topic, d.renderer)
     if (!entry) continue
-    entry.layer.setVisible(d.enabled)
+    entry.layer.setVisible(d.enabled && d.visible)
     if (!d.enabled && !d.cacheLast) {
       if (entry.layer instanceof PointCloudLayer || entry.layer instanceof GridMapLayer || entry.layer instanceof PathLayer) {
         entry.layer.clear()
@@ -668,7 +668,7 @@ function syncDisplayLayers(): void {
           })
         }
         if (!colors) entry.layer.setColor(hexColor(d.color))
-        entry.layer.setVisible(d.enabled)
+        entry.layer.setVisible(d.enabled && d.visible)
         placeInMap(entry.layer.object, cloud.frame || 'map')
       } else if (d.source === 'pcd') {
         entry.layer.clear()
@@ -688,7 +688,18 @@ function syncDisplayLayers(): void {
 // ---------------------------------------------------------------- topic frames
 
 function renderTopicCloud(
-  d: { id: string; topic: string; type?: string; source: string; renderer: string; colorMode: string; color: string; pointSize: number },
+  d: {
+    id: string
+    topic: string
+    type?: string
+    source: string
+    renderer: string
+    enabled: boolean
+    visible: boolean
+    colorMode: string
+    color: string
+    pointSize: number
+  },
   cloud: CloudData,
 ): void {
   const entry = ensureDynamic(d.topic, d.renderer)
@@ -702,7 +713,7 @@ function renderTopicCloud(
   appliedClouds.set(d.topic, { positions: cloud.positions, mode: d.colorMode, color: d.color })
   if (!colors) entry.layer.setColor(hexColor(d.color))
   entry.layer.setSize(d.pointSize)
-  entry.layer.setVisible(true)
+  entry.layer.setVisible(d.enabled && d.visible)
   placeInMap(entry.layer.object, cloud.frame || 'map')
   recordCloudMeta(d.topic, cloud)
 }
@@ -721,7 +732,7 @@ function applyTopicGrid(topic: string, grid: GridData): void {
   const entry = ensureDynamic(topic, 'grid')
   if (!entry || !(entry.layer instanceof GridMapLayer)) return
   entry.layer.update(grid)
-  entry.layer.setVisible(true)
+  entry.layer.setVisible(d.enabled && d.visible)
   lastGrid.set(topic, grid)
   state.pointCounts[topic] = grid.width * grid.height
   cacheGridForTopic(topic, grid)
@@ -768,7 +779,7 @@ function applyTopicPath(p: { stream: string; frame: string; poses: Array<{ x: nu
   })
   entry.layer.setPoints(positions)
   entry.layer.setColor(hexColor(d.color))
-  entry.layer.setVisible(true)
+  entry.layer.setVisible(d.enabled && d.visible)
   placeInMap(entry.layer.object, p.frame)
   const mapGround = !p.frame || p.frame === 'map' || p.frame === 'world'
   entry.layer.object.userData.mapGround = mapGround
@@ -793,7 +804,7 @@ function applyTopicPolygon(p: { stream: string; frame: string; xy: Float32Array 
   positions[n * 3 + 2] = 0.02
   entry.layer.setPoints(positions)
   entry.layer.setColor(hexColor(d.color))
-  entry.layer.setVisible(true)
+  entry.layer.setVisible(d.enabled && d.visible)
   placeInMap(entry.layer.object, p.frame)
   const mapGround = !p.frame || p.frame === 'map' || p.frame === 'world'
   entry.layer.object.userData.mapGround = mapGround
@@ -818,7 +829,7 @@ function applyVisibility(): void {
   tfLayer.object.visible = state.layers.tf
   for (const d of state.displays) {
     const entry = dynamicLayers.get(d.topic)
-    if (entry) entry.layer.setVisible(d.enabled)
+    if (entry) entry.layer.setVisible(d.enabled && d.visible)
   }
 }
 
@@ -983,7 +994,7 @@ function cellLabel(v: number): string {
 
 function probeGridAt(wx: number, wy: number): ProbeGridInfo | null {
   for (const d of state.displays) {
-    if (d.renderer !== 'grid' || !d.enabled) continue
+    if (d.renderer !== 'grid' || !d.enabled || !d.visible) continue
     const g = lastGrid.get(d.topic)
     if (!g || !g.width || !g.height) continue
     const ix = Math.floor((wx - g.origin.x) / g.resolution)
@@ -1028,7 +1039,7 @@ function raycastCloudPoint(event: PointerEvent | MouseEvent): {
   } | null = null
   for (const [topic, entry] of dynamicLayers.entries()) {
     if (!(entry.layer instanceof PointCloudLayer) || !entry.layer.object.visible) continue
-    const d = state.displays.find((x) => x.topic === topic && x.enabled && x.source !== undefined)
+    const d = state.displays.find((x) => x.topic === topic && x.enabled && x.visible && x.source !== undefined)
     if (!d) continue
     const cloud = d.source === 'pcd' ? getPcdCloud(d.id) : lastTopicCloud.get(topic)
     if (!cloud || !cloud.count) continue
@@ -1412,6 +1423,7 @@ watch(
       d.pcdName,
       d.renderer,
       d.enabled,
+      d.visible,
       d.pointSize,
       d.color,
       d.colorMode,

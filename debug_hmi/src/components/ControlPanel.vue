@@ -7,31 +7,135 @@
 
     <!-- 话题：只有订阅 + 渲染 -->
     <div v-show="tab === 'topics'" class="tab-body">
-      <div class="row add-topic">
-        <select v-model="newTopic" class="select">
-          <option value="">选择话题…</option>
-          <option v-for="t in state.topics" :key="t.name" :value="t.name">
-            {{ t.name }} · {{ shortType(t.type) }}
-          </option>
-        </select>
-        <button class="btn small" :disabled="!newTopic" @click="doAddDisplay">添加</button>
-        <button class="btn tiny" :disabled="state.status !== 'open' || state.topicScanning" @click="doRefreshTopics">
-          {{ state.topicScanning ? '…' : '刷新' }}
-        </button>
+      <div class="topic-add-box">
+        <div class="row add-topic">
+          <input
+            v-model.trim="state.topicQuery"
+            class="input search-input"
+            placeholder="搜索话题名或类型…"
+            @focus="topicSearchFocused = true"
+            @blur="topicSearchFocused = false"
+            @keydown.enter.prevent="doAddFromSearch"
+            @keydown.esc="topicSearchFocused = false"
+          />
+          <button class="btn small" :disabled="!state.topicQuery" @click="doAddDisplay()">添加</button>
+          <button class="btn tiny" :disabled="state.status !== 'open' || state.topicScanning" @click="doRefreshTopics">
+            {{ state.topicScanning ? '…' : '刷新' }}
+          </button>
+        </div>
+        <div v-if="showAddResults" class="topic-results add-results">
+          <button
+            v-for="t in filteredTopics.slice(0, 60)"
+            :key="t.name"
+            class="topic-option"
+            :disabled="isTopicDisplayed(t.name)"
+            :title="isTopicDisplayed(t.name) ? '已在显示列表中' : `添加 ${t.name}`"
+            @mousedown.prevent
+            @click="doAddDisplay(t.name)"
+          >
+            <span class="topic-name">{{ t.name }}</span>
+            <span class="topic-type">{{ shortType(t.type) }}</span>
+          </button>
+          <div v-if="!filteredTopics.length" class="topic-empty">
+            没有匹配话题{{ state.topicQuery ? '，回车可按输入内容添加' : '' }}
+          </div>
+        </div>
       </div>
       <p v-if="state.displayError" class="error-text">{{ state.displayError }}</p>
 
       <div v-if="!state.displays.length" class="empty">暂无显示项</div>
 
-      <div v-for="d in state.displays" :key="d.id" class="display-item">
+      <div
+        v-for="(d, idx) in state.displays"
+        :key="d.id"
+        class="display-item"
+        :class="{
+          'is-off': !d.enabled,
+          'is-hidden': !d.visible,
+          'is-dragging': dragDisplayId === d.id,
+          'is-drag-over': dragOverDisplayId === d.id && dragDisplayId !== d.id,
+        }"
+        @dragover="onDisplayDragOver($event, d.id)"
+        @dragleave="onDisplayDragLeave($event, d.id)"
+        @drop="onDisplayDrop($event, d.id)"
+      >
         <div class="display-head">
-          <label class="layer" :title="d.type">
-            <input type="checkbox" :checked="d.enabled" @change="toggleDisplay(d.id)" />
-            <span class="swatch" :style="{ background: d.color }" />
-            <span class="layer-name">{{ d.topic }}</span>
-          </label>
+          <span
+            class="drag-grip"
+            draggable="true"
+            title="拖动排序"
+            @dragstart.stop="onDisplayDragStart($event, d)"
+            @dragend="onDisplayDragEnd"
+            >⠿</span
+          >
+          <span class="swatch" :style="{ background: d.color }" />
+          <span class="layer-name" :title="d.type || d.topic">{{ d.topic }}</span>
           <span class="type-tag">{{ shortType(d.type) }}</span>
+          <button
+            class="mini collapse-btn"
+            :title="d.collapsed ? '展开卡片' : '收起卡片'"
+            @click="toggleCollapse(d)"
+          >
+            {{ d.collapsed ? '▸' : '▾' }}
+          </button>
           <button class="mini danger" title="移除" @click="removeDisplay(d.id)">×</button>
+        </div>
+        <template v-if="!d.collapsed">
+        <div class="display-toolbar">
+          <button
+            class="mini toggle-btn"
+            :class="{ on: d.enabled }"
+            :title="d.enabled ? '停止订阅并禁用' : '重新启用订阅'"
+            @click="toggleDisplay(d.id)"
+          >
+            {{ d.enabled ? '停用' : '启用' }}
+          </button>
+          <button
+            class="mini toggle-btn"
+            :class="{ on: d.visible }"
+            :title="d.visible ? '从场景隐藏（继续保持订阅）' : '在场景中显示'"
+            @click="toggleDisplayVisible(d.id)"
+          >
+            {{ d.visible ? '隐藏' : '显示' }}
+          </button>
+          <button class="mini" title="切换该卡片订阅的话题" @click="startSwitchTopic(d)">切换话题</button>
+          <span class="toolbar-spacer" />
+          <button class="mini" :disabled="idx === 0" title="上移" @click="moveDisplayOrder(d.id, -1)">↑</button>
+          <button
+            class="mini"
+            :disabled="idx === state.displays.length - 1"
+            title="下移"
+            @click="moveDisplayOrder(d.id, 1)"
+          >
+            ↓
+          </button>
+        </div>
+        <div v-if="switchId === d.id" class="switch-topic-box">
+          <input
+            v-model.trim="switchTopicQuery"
+            class="input"
+            placeholder="搜索新话题，或输入 /topic 回车"
+            @keydown.enter.prevent="doSwitchFromSearch(d.id)"
+            @keydown.esc="cancelSwitchTopic"
+          />
+          <div class="topic-results switch-results">
+            <button
+              v-for="t in switchFilteredTopics.slice(0, 40)"
+              :key="t.name"
+              class="topic-option"
+              :class="{ current: t.name === d.topic }"
+              @mousedown.prevent
+              @click="doSwitchTopic(d.id, t.name)"
+            >
+              <span class="topic-name">{{ t.name }}</span>
+              <span class="topic-type">{{ shortType(t.type) }}</span>
+            </button>
+            <div v-if="!switchFilteredTopics.length" class="topic-empty">没有匹配话题</div>
+          </div>
+          <div class="switch-actions">
+            <button class="mini" @click="doSwitchFromSearch(d.id)">应用输入</button>
+            <button class="mini" @click="cancelSwitchTopic">取消</button>
+          </div>
         </div>
 
         <div class="display-controls">
@@ -217,6 +321,7 @@
           :alt="d.topic"
           @click="openImage(d.topic)"
         />
+        </template>
       </div>
 
       <div v-if="gridInfo" class="foot">
@@ -262,15 +367,20 @@ import {
   dockPluginToCanvas,
   grabTopic,
   loadPcdIntoDisplay,
+  moveDisplayOrder,
   movePluginOrder,
   openImagePreview,
   refreshTopics,
   removeDisplay,
+  reorderDisplay,
   setDisplayCache,
   setDisplayPointSize,
   setPluginEnabled,
   state,
+  switchDisplayTopic,
   toggleDisplay,
+  toggleDisplayCollapsed,
+  toggleDisplayVisible,
   undockPlugin,
   updateDisplay,
   type DisplayItem,
@@ -280,20 +390,136 @@ import {
 import PluginCard from './plugins/PluginCard.vue'
 
 const tab = ref<'topics' | 'plugins'>('topics')
-const newTopic = ref('')
+const topicSearchFocused = ref(false)
+const switchId = ref<string | null>(null)
+const switchTopicQuery = ref('')
+const dragDisplayId = ref<string | null>(null)
+const dragOverDisplayId = ref<string | null>(null)
 
 const leftPlugins = computed(() => state.plugins.filter((p) => p.dock === 'left'))
 const canvasPlugins = computed(() => state.plugins.filter((p) => p.dock === 'canvas'))
+
+function filterTopicList(query: string): Array<{ name: string; type: string }> {
+  const q = query.trim().toLowerCase()
+  if (!q) return state.topics
+  return state.topics.filter(
+    (t) => t.name.toLowerCase().includes(q) || (t.type || '').toLowerCase().includes(q),
+  )
+}
+
+const filteredTopics = computed(() => filterTopicList(state.topicQuery))
+const showAddResults = computed(
+  () => topicSearchFocused.value && (filteredTopics.value.length > 0 || !!state.topicQuery.trim()),
+)
+const switchFilteredTopics = computed(() => filterTopicList(switchTopicQuery.value))
+
+function isTopicDisplayed(name: string): boolean {
+  return state.displays.some((d) => d.topic === name)
+}
 
 function onPluginDragStart(e: DragEvent, p: PluginItem): void {
   e.dataTransfer?.setData('text/plain', p.id)
   if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move'
 }
 
-function doAddDisplay(): void {
-  if (!newTopic.value) return
-  addDisplay(newTopic.value)
-  newTopic.value = ''
+function doAddDisplay(topic?: string): void {
+  const name = (topic ?? state.topicQuery).trim()
+  if (!name) return
+  addDisplay(name)
+  if (!state.displayError) {
+    state.topicQuery = ''
+    topicSearchFocused.value = false
+  }
+}
+
+function doAddFromSearch(): void {
+  const q = state.topicQuery.trim()
+  if (!q) return
+  const exact = state.topics.find((t) => t.name === q)
+  if (exact) {
+    doAddDisplay(exact.name)
+    return
+  }
+  if (q.startsWith('/')) {
+    doAddDisplay(q)
+    return
+  }
+  if (filteredTopics.value.length === 1) doAddDisplay(filteredTopics.value[0].name)
+}
+
+function startSwitchTopic(d: DisplayItem): void {
+  if (switchId.value === d.id) {
+    cancelSwitchTopic()
+    return
+  }
+  switchId.value = d.id
+  switchTopicQuery.value = ''
+}
+
+function toggleCollapse(d: DisplayItem): void {
+  if (switchId.value === d.id) cancelSwitchTopic()
+  toggleDisplayCollapsed(d.id)
+}
+
+function cancelSwitchTopic(): void {
+  switchId.value = null
+  switchTopicQuery.value = ''
+}
+
+function doSwitchTopic(id: string, topic?: string): void {
+  const name = (topic ?? switchTopicQuery.value).trim()
+  if (!name) return
+  switchDisplayTopic(id, name)
+  if (!state.displayError) cancelSwitchTopic()
+}
+
+function doSwitchFromSearch(id: string): void {
+  const q = switchTopicQuery.value.trim()
+  if (!q) return
+  const exact = state.topics.find((t) => t.name === q)
+  if (exact) {
+    doSwitchTopic(id, exact.name)
+    return
+  }
+  if (q.startsWith('/')) {
+    doSwitchTopic(id, q)
+    return
+  }
+  if (switchFilteredTopics.value.length === 1) doSwitchTopic(id, switchFilteredTopics.value[0].name)
+}
+
+function onDisplayDragStart(e: DragEvent, d: DisplayItem): void {
+  dragDisplayId.value = d.id
+  dragOverDisplayId.value = null
+  e.dataTransfer?.setData('text/plain', d.id)
+  if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move'
+}
+
+function onDisplayDragOver(e: DragEvent, id: string): void {
+  if (!dragDisplayId.value) return
+  e.preventDefault()
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
+  if (dragDisplayId.value !== id) dragOverDisplayId.value = id
+}
+
+function onDisplayDragLeave(e: DragEvent, id: string): void {
+  const current = e.currentTarget as HTMLElement | null
+  const related = e.relatedTarget as Node | null
+  if (current && related && current.contains(related)) return
+  if (dragOverDisplayId.value === id) dragOverDisplayId.value = null
+}
+
+function onDisplayDrop(e: DragEvent, id: string): void {
+  e.preventDefault()
+  const from = dragDisplayId.value || e.dataTransfer?.getData('text/plain') || ''
+  dragDisplayId.value = null
+  dragOverDisplayId.value = null
+  if (from && from !== id) reorderDisplay(from, id)
+}
+
+function onDisplayDragEnd(): void {
+  dragDisplayId.value = null
+  dragOverDisplayId.value = null
 }
 
 // 编辑中的数字输入保留原始字符串，避免 500ms 状态刷新触发重渲染时把输入值改回旧值
@@ -500,10 +726,74 @@ onBeforeUnmount(() => {
   line-height: 1.5;
 }
 
+.topic-add-box {
+  margin-bottom: 8px;
+}
 .add-topic {
   display: flex;
   gap: 6px;
   align-items: center;
+}
+.search-input {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 6px;
+  font-size: 11px;
+}
+.topic-results {
+  margin-top: 4px;
+  max-height: 190px;
+  overflow: auto;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: #0b141d;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.topic-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 3px 6px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: #b9c9d8;
+  font-size: 10.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.topic-option:hover:not(:disabled) {
+  background: rgba(56, 189, 248, 0.12);
+  color: #e2f2ff;
+}
+.topic-option:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.topic-option.current {
+  border: 1px solid rgba(56, 189, 248, 0.35);
+}
+.topic-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.topic-type {
+  flex: none;
+  color: var(--dim);
+  font-size: 9.5px;
+}
+.topic-empty {
+  padding: 5px 6px;
+  color: var(--dim);
+  font-size: 10px;
 }
 
 .select {
@@ -543,6 +833,24 @@ onBeforeUnmount(() => {
   padding: 6px 8px;
   margin-bottom: 7px;
   background: rgba(11, 20, 29, 0.55);
+  transition: border-color 0.12s ease, opacity 0.12s ease;
+}
+.display-item.is-off {
+  opacity: 0.72;
+  border-style: dashed;
+}
+.display-item.is-hidden .layer-name {
+  color: var(--dim);
+}
+.display-item.is-hidden {
+  border-style: dashed;
+}
+.display-item.is-dragging {
+  opacity: 0.45;
+}
+.display-item.is-drag-over {
+  border-color: #38bdf8;
+  box-shadow: inset 0 2px 0 #38bdf8;
 }
 
 .display-head {
@@ -551,9 +859,66 @@ onBeforeUnmount(() => {
   gap: 6px;
 }
 
+.drag-grip {
+  flex: none;
+  cursor: grab;
+  color: #4f6375;
+  font-size: 13px;
+  line-height: 1;
+  padding: 0 1px;
+  user-select: none;
+}
+.drag-grip:active {
+  cursor: grabbing;
+}
+
 .display-head .layer {
   flex: 1;
   min-width: 0;
+}
+.display-head .layer-name {
+  flex: 1;
+  min-width: 0;
+}
+.display-head .type-tag {
+  flex: none;
+}
+.collapse-btn {
+  padding: 1px 5px;
+  line-height: 1.1;
+}
+.display-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 5px;
+}
+.toggle-btn.on {
+  color: #7dd3fc;
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.1);
+}
+.toolbar-spacer {
+  flex: 1;
+}
+.switch-topic-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 5px;
+  padding: 5px;
+  border: 1px dashed var(--line);
+  border-radius: 4px;
+  background: #0a121a;
+}
+.switch-results {
+  max-height: 150px;
+}
+.switch-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
 }
 
 .type-tag {

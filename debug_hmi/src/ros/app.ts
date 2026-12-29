@@ -104,7 +104,12 @@ export interface DisplayItem {
   source: 'topic' | 'pcd'
   pcdName: string
   renderer: RendererKind
+  /** 启用 = 向桥端订阅/保持数据 */
   enabled: boolean
+  /** 显示 = 在三维画布里渲染（可独立于订阅开关，隐藏时仍可保持订阅） */
+  visible: boolean
+  /** 面板卡片是否收起（仅影响左栏展开/折叠） */
+  collapsed: boolean
   rate: number
   voxel: number
   max: number
@@ -484,6 +489,8 @@ function displayDefaults(topic: string, type: string, index: number): DisplayIte
     pcdName: '',
     renderer,
     enabled: true,
+    visible: true,
+    collapsed: false,
     rate: renderer === 'points' ? 2 : renderer === 'laser' ? 5 : renderer === 'grid' ? 1 : renderer === 'image' ? 1 : 2,
     voxel: renderer === 'points' ? (topic === '/slam/debug/overlay_map' ? 0.3 : 0.05) : 0,
     max: renderer === 'points' ? 1000000 : 0,
@@ -545,6 +552,84 @@ export function addDisplay(topic: string, type?: string): void {
   if (item.enabled) subscribeDisplay(item)
 }
 
+/** 切换已有话题卡片的订阅话题：保留卡片顺序与样式，只替换数据源。 */
+export function switchDisplayTopic(id: string, topic: string): void {
+  const clean = topic.trim()
+  const d = state.displays.find((x) => x.id === id)
+  if (!d) return
+  if (!clean || !clean.startsWith('/')) {
+    state.displayError = '请输入以 / 开头的 ROS 话题名'
+    return
+  }
+  if (d.source === 'topic' && d.topic === clean) {
+    state.displayError = ''
+    return
+  }
+  if (state.displays.some((x) => x.id !== id && x.topic === clean)) {
+    state.displayError = `${clean} 已经在显示列表中`
+    return
+  }
+  const oldTopic = d.topic
+  unsubscribeDisplay(d)
+  if (oldTopic.startsWith('/') && !state.displays.some((x) => x.id !== id && x.source === 'topic' && x.topic === oldTopic)) {
+    bridge.setTopicCache(oldTopic, false)
+    delete state.cloudMeta[oldTopic]
+  }
+  if (d.source === 'pcd') {
+    PCD_CLOUDS.delete(id)
+    delete state.pcdCounts[id]
+    void deleteDisplayMapCache(id).catch(() => {
+      /* ignore */
+    })
+  }
+  void deleteDisplayFrameCache(id)
+  const known = state.topics.find((t) => t.name === clean)
+  let typ = known?.type || state.topicTypes[clean] || ''
+  if (!typ && /image/i.test(clean)) typ = 'sensor_msgs/Image'
+  const def = displayDefaults(clean, typ, state.displays.indexOf(d))
+  d.topic = clean
+  d.type = typ
+  d.source = 'topic'
+  d.pcdName = ''
+  d.renderer = def.renderer
+  d.rate = def.rate
+  d.voxel = def.voxel
+  d.max = def.max
+  d.rangeRadius = 0
+  d.colorMode = def.colorMode
+  d.stats = { hz: 0, bytes: 0, total: 0, age: -1 }
+  state.displayError = ''
+  saveDisplays()
+  if (d.enabled) subscribeDisplay(d)
+  applyTopicCache(d)
+  state.pcdVersion++
+}
+
+/** 本地排序：独立于订阅/显示开关。 */
+export function moveDisplayOrder(id: string, delta: number): boolean {
+  const i = state.displays.findIndex((d) => d.id === id)
+  const j = i + delta
+  if (i < 0 || j < 0 || j >= state.displays.length) return false
+  const [item] = state.displays.splice(i, 1)
+  state.displays.splice(j, 0, item)
+  saveDisplays()
+  return true
+}
+
+/** 拖拽排序：把 dragId 移到 targetId 的位置（向下拖放到目标之后，向上拖放到目标之前）。 */
+export function reorderDisplay(dragId: string, targetId: string): boolean {
+  if (dragId === targetId) return false
+  const from = state.displays.findIndex((d) => d.id === dragId)
+  const originalTo = state.displays.findIndex((d) => d.id === targetId)
+  if (from < 0 || originalTo < 0) return false
+  const [item] = state.displays.splice(from, 1)
+  let to = state.displays.findIndex((d) => d.id === targetId)
+  if (from < originalTo) to += 1
+  state.displays.splice(to, 0, item)
+  saveDisplays()
+  return true
+}
+
 export function removeDisplay(id: string): void {
   const i = state.displays.findIndex((d) => d.id === id)
   if (i < 0) return
@@ -577,6 +662,7 @@ export async function loadPcdIntoDisplay(id: string, file: File): Promise<void> 
     d.source = 'pcd'
     d.renderer = 'points'
     d.enabled = true
+    d.visible = true
     state.pcdCounts[id] = loaded.count
     state.pcdVersion++
     unsubscribeDisplay(d)
@@ -670,6 +756,23 @@ export function toggleDisplay(id: string): void {
   if (d.enabled && d.source === 'topic') subscribeDisplay(d)
   else unsubscribeDisplay(d)
   applyTopicCache(d)
+  saveDisplays()
+}
+
+/** 仅切换三维场景里的显示/隐藏，不改变订阅与统计。 */
+export function toggleDisplayVisible(id: string): void {
+  const d = state.displays.find((x) => x.id === id)
+  if (!d) return
+  d.visible = !d.visible
+  saveDisplays()
+  state.pcdVersion++
+}
+
+/** 展开/收起话题卡片（不改变订阅与场景显示）。 */
+export function toggleDisplayCollapsed(id: string): void {
+  const d = state.displays.find((x) => x.id === id)
+  if (!d) return
+  d.collapsed = !d.collapsed
   saveDisplays()
 }
 

@@ -9,9 +9,9 @@
         @dragstart="emit('dragstart', $event)"
         >⠿</span
       >
-      <span class="pc-title">{{ plugin.title }}</span>
+      <span class="pc-title" :title="plugin.topic">{{ plugin.title }}</span>
       <span v-if="isTool" class="pc-tool-tag">工具</span>
-      <code v-if="plugin.topic" class="pc-topic" :title="plugin.topic">{{ plugin.topic }}</code>
+      <code v-if="plugin.topic && !isTool" class="pc-topic" :title="plugin.topic">{{ plugin.topic }}</code>
       <span v-if="!isTool" class="pc-age">{{ ageLabel }}</span>
       <template v-if="mode === 'sidebar'">
         <button
