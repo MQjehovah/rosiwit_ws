@@ -207,6 +207,22 @@ TEST(MppiController, ReportsGoalReachedAtPathEnd)
 }
 
 
+TEST(MppiController, AlignmentConvergesWithoutHeadingOscillation)
+{
+  auto controller = makeController();
+  controller.setPath(makeDrivingPath());
+  controller.setLocalCostmap(makeLocalGrid(0));
+  Pose2D pose(0.0, 0.0, 1.5);
+  VelocityCommand cmd(0.0, 0.0, 0.0);
+  for (int i = 0; i < 80; ++i) {
+    cmd = controller.computeVelocityCommand(pose, cmd);
+    pose.theta += cmd.angular_z * 0.1;
+    pose.x += cmd.linear_x * std::cos(pose.theta) * 0.1;
+    pose.y += cmd.linear_x * std::sin(pose.theta) * 0.1;
+  }
+  EXPECT_NEAR(pose.theta, 0.0, 0.25);
+}
+
 TEST(MppiController, AllSamplesBlockedRequestsHardStop)
 {
   auto controller = makeController();
