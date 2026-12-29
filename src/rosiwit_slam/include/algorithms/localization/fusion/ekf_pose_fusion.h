@@ -61,6 +61,8 @@ public:
 
     PoseStamped predict(double t) const override;
 
+    // 输出查询禁止把窗口外的请求伪装成同刻位姿。内部匹配仍可使用有界预测。
+    bool covers(double t) const;
     bool getCov(Eigen::Matrix<double, 6, 6>& out) const override;
 
     FusionDiag diag() const override { return m_diag; }
@@ -73,9 +75,11 @@ private:
     /// 延迟观测用: 历史插值, t ∈ [front, back] 时返回该时刻的滤波器状态
     bool histAt(double t, PoseStamped& out) const;
     /// 观测修正后把历史缓冲同步重锚到修正后的链 (下一次延迟观测要用):
-    /// t_a 之后的条目按 S_a -> (p_fix, R_fix) 搬过去, t_a 之前的裁掉, 起点补一条 t_a 时刻的修正后状态.
+    /// 近期只读轨迹与当前状态一起做刚体修正，回写水位独立于读取窗口。
+    double m_anchor_time = -1.0;
     void reanchorHistory(double t_a, const PoseStamped& S_a,
                          const Eigen::Vector3d& p_fix, const Eigen::Matrix3d& R_fix);
+    void pushHistory(double t, const PoseStamped& s);
 
     PoseFusionConfig m_cfg;
 

@@ -130,6 +130,13 @@ CloudType::Ptr pointCloud2ToCore(const sensor_msgs::PointCloud2::ConstPtr& msg,
     // 不排序的实机表现: 平移还能看, **一旋转就叠图/大块黑区**.
     // 这里按逐点时间稳定排序, 顺带让 filter_num 跳采在时间上均匀.
     if (!cloud->empty()) {
+        // NaN 违反严格弱序（std::stable_sort UB），排序前先剔除无效逐点时间。
+        cloud->points.erase(
+            std::remove_if(cloud->points.begin(), cloud->points.end(),
+                           [](const PointType& p) { return !std::isfinite(p.curvature); }),
+            cloud->points.end());
+        cloud->width = static_cast<uint32_t>(cloud->points.size());
+        cloud->height = 1;
         std::stable_sort(cloud->points.begin(), cloud->points.end(),
                          [](const PointType& a, const PointType& b) {
                              return a.curvature < b.curvature;

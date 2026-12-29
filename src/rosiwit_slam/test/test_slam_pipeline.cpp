@@ -1404,7 +1404,8 @@ struct LocalizationTestAccess {
         struct Snapshot : LocalizationPipeline {
             PoseStamped pose;
             Status status = INIT;
-            void onLidar(const LidarFrame&) override {}
+            bool processed = true;
+            bool processLidar(const LidarFrame&) override { return processed; }
             Status getStatus() override { return status; }
             bool getPose(PoseStamped& out) override { out = pose; return true; }
         };
@@ -1428,6 +1429,10 @@ struct LocalizationTestAccess {
             pipe.handleLocalization(frame);
             EXPECT_EQ(emitted, before);
             snapshot->pose.trans.x() = 2.0;
+            snapshot->processed = false;
+            pipe.handleLocalization(frame);
+            EXPECT_EQ(emitted, before) << "入口已丢帧时不能再发布上一帧快照";
+            snapshot->processed = true;
             pipe.handleLocalization(frame);
             EXPECT_EQ(emitted, before + 1);
         }

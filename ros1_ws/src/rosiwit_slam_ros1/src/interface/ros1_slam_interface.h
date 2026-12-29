@@ -306,7 +306,7 @@ private:
     bool applyModeSwitch(int mode);
 
     // ---- [T9] 动态 map->odom TF ----
-    void sendTransform(const rosiwit_slam::PoseStamped* pred = nullptr);   // legacy.cpp:1899-1936, 更新并广播
+    void sendTransform();   // legacy.cpp:1899-1936, 更新并广播
     void broadcastMapOdom(); // 定位 LOST 时冻结最后有效 map->odom 并持续广播
 
     ros::NodeHandle nh_, pnh_;
@@ -343,7 +343,10 @@ private:
     geometry_msgs::TransformStamped last_map_odom_;  // 最后有效 map->odom
     bool have_map_odom_ = false;
     double next_debug_map_try_ = 0.0;   // global_map 失败重试节流 (墙钟秒)
-    ros::Time last_map_odom_pub_;
+    ros::Time last_map_odom_pub_;     // 最新广播的 odom 采样时间，含保持帧
+    ros::Time last_tf_send_time_;    // 节流使用 ROS 当前时间
+    ros::Time last_pose_pub_stamp_;  // 帧输出及高频输出共用的时间水位
+    ros::Time last_tick_time_;
     // 只由 tick 派生: relocating_ = (核心状态 == INIT) || (服务请求的重定位还在窗口内).
     // 服务线程**不要**直接写 relocating_ (会被 tick 100ms 内覆盖); 用 relocating_until_.
     std::atomic<bool> relocating_{false};

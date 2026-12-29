@@ -40,6 +40,8 @@ void Ros1SlamInterface::applyPublishResetIfRequested() {
         curr_pose_valid_ = false;
         have_map_odom_ = false;          // TF latch 一并由发布线程复位
         last_map_odom_pub_ = ros::Time();
+        last_tf_send_time_ = ros::Time();
+        last_pose_pub_stamp_ = ros::Time();
         last_new_pose_ros_ = ros::Time();
         last_high_rate_pub_ = ros::Time();
         last_high_rate_tf_ = ros::Time();
@@ -76,7 +78,11 @@ void Ros1SlamInterface::timerHeartbeat(const ros::TimerEvent&) {
 }
 
 void Ros1SlamInterface::publishCurrPose() {
-    applyPublishResetIfRequested();   // 服务线程要求过复位就在这里落地 (单写者)
+    const ros::Time tick = ros::Time::now();
+    if (!last_tick_time_.isZero() && (last_tick_time_ - tick).toSec() > 1.0)
+        requestPublishReset(kPubResetPoseLatch | kPubResetInfoThrottle);
+    last_tick_time_ = tick;
+    applyPublishResetIfRequested();
     updateModeFromCore();
 
     // 切图期间核心已 idle、旧输出快照已清空；这里再兜底，任何残留的旧图输出都不发布。
@@ -100,7 +106,7 @@ void Ros1SlamInterface::publishCurrPose() {
     SlamOutput out;
     const bool got_out = engine_.latestOutput(out);
     if (got_out) core_state_.store(static_cast<int>(out.state));   // 高频路径判 LOST 用
-    const bool have_out = got_out && out.has_new_pose;
+    bool have_out = got_out && out.has_new_pose;
 
     // [PubProbe] 发布心跳：区分“发布链路被锁住”和“核心没有新位姿”。
     {
@@ -118,6 +124,9 @@ void Ros1SlamInterface::publishCurrPose() {
         computeLidarToBase();
         if (engine_.computeBaseFrames(/*blocking=*/false) && engine_.baseFootprintLidar().valid) {
             out.pose = composeRightInv(out.pose, engine_.baseFootprintLidar());
+        } else if (slam_mode_ == SlamMode::LOCALIZATION) {
+            // 定位输出必须是 base_footprint 位姿；外参不可用时不能把传感器位姿冒充车体发布。
+            have_out = false;
         }
     }
 
@@ -155,9 +164,7 @@ Ros1SlamInterface::PoseTickResult Ros1SlamInterface::publishLocalizationPose(
     if (!have_out) return PoseTickResult::NoInfo;
 
     const double t = out.pose.time;
-    const bool dup = (t - last_pose_stamp_ < 1e-4);
-    last_pose_stamp_ = t;
-    if (dup) return PoseTickResult::NoInfo;
+    if (!std::isfinite(t) || t - last_pose_stamp_ < 1e-4) return PoseTickResult::NoInfo;
 
     const double yaw = stdYawFromRot(out.pose.rot);
     if (!std::isfinite(out.pose.trans.x()) || !std::isfinite(out.pose.trans.y()) ||
@@ -167,38 +174,35 @@ Ros1SlamInterface::PoseTickResult Ros1SlamInterface::publishLocalizationPose(
         return PoseTickResult::DropTick;
     }
 
-    double cx = 0.0, cy = 0.0, cz = 0.0, cyaw = 0.0;
-    Eigen::Quaterniond cq = Eigen::Quaterniond::Identity();
-    {
-        // tick 线程写; 存图服务等其它线程通过 currentPoseSnapshot() 读.
-        std::lock_guard<std::mutex> lk(pose_mu_);
-        curr_pose_.x = out.pose.trans.x();
-        curr_pose_.y = out.pose.trans.y();
-        curr_pose_.z = out.pose.trans.z();
-        curr_pose_.yaw = yaw;
-        curr_pose_.q = Eigen::Quaterniond(out.pose.rot);
-        curr_pose_.q.normalize();
-        // 发布用本地副本: 锁外读 curr_pose_ 会与切图/重建线程的写入撕裂
-        // (Eigen::Quaterniond 是 4 个 double, 赋值不是原子的).
-        cx = curr_pose_.x;
-        cy = curr_pose_.y;
-        cz = curr_pose_.z;
-        cq = curr_pose_.q;
+    const double cx = out.pose.trans.x(), cy = out.pose.trans.y(), cz = out.pose.trans.z();
+    const Eigen::Quaterniond cq = Eigen::Quaterniond(out.pose.rot).normalized();
+    const ros::Time stamp(t);
+    // 延迟到达的匹配帧只更新帧级诊断，不能把位姿话题或 /slam/info 拉回过去。
+    if (stamp > last_pose_pub_stamp_) {
+        {
+            std::lock_guard<std::mutex> lk(pose_mu_);
+            curr_pose_.x = cx;
+            curr_pose_.y = cy;
+            curr_pose_.z = cz;
+            curr_pose_.yaw = yaw;
+            curr_pose_.q = cq;
+        }
+        geometry_msgs::PoseStamped ps;
+        ps.header.frame_id = kMapFrame;
+        ps.header.stamp = stamp;
+        ps.pose.position.x = cx;
+        ps.pose.position.y = cy;
+        ps.pose.position.z = cz;
+        ps.pose.orientation.x = cq.x();
+        ps.pose.orientation.y = cq.y();
+        ps.pose.orientation.z = cq.z();
+        ps.pose.orientation.w = cq.w();
+        pose_puber_.publish(ps);
+        last_pose_pub_stamp_ = stamp;
     }
-    // AMCL 播种用的"新鲜度": 这之后发布的位姿才是核心吃到新初值 (切图/重定位) 之后的位姿.
+    // AMCL 播种仍以处理到新匹配帧为准。
     amcl_pose_pub_wall_.store(ros::WallTime::now().toSec());
-
-    geometry_msgs::PoseStamped ps;
-    ps.header.frame_id = kMapFrame;
-    ps.header.stamp = (t > 0) ? ros::Time(t) : ros::Time::now();
-    ps.pose.position.x = cx;
-    ps.pose.position.y = cy;
-    ps.pose.position.z = cz;
-    ps.pose.orientation.x = cq.x();
-    ps.pose.orientation.y = cq.y();
-    ps.pose.orientation.z = cq.z();
-    ps.pose.orientation.w = cq.w();
-    pose_puber_.publish(ps);
+    last_pose_stamp_ = t;
 
     // LOST 的 loose output 只用于保持最后位置，不算“定位成功”。
     if (out.state != rosiwit_slam::SlamState::LOST) {
@@ -217,7 +221,7 @@ Ros1SlamInterface::PoseTickResult Ros1SlamInterface::publishLocalizationPose(
 
     // confidently-wrong 防线：匹配分高但位姿锁错时，激光位移 vs 轮速位移是唯一信号。
     if (last_odom_t_ > 0.0) {
-        odom_mon_.onPose(t, curr_pose_.x, curr_pose_.y, last_odom_x_, last_odom_y_);
+        odom_mon_.onPose(t, cx, cy, last_odom_x_, last_odom_y_);
         const bool wrong = odom_mon_.wrongness();
         if (wrong && !odom_mon_wrong_prev_) {
             addWarningCode(20003505);
@@ -300,7 +304,6 @@ void Ros1SlamInterface::publishSlamInfoThrottled() {
 
 void Ros1SlamInterface::publishHighRateLocalizationPose(bool info_published) {
     (void)info_published;   // 高频输出不再依赖本 tick 是否发了 /slam/info
-    const Xz3dPose p = currentPoseSnapshot();   // 只读快照 (写侧在服务线程也可能动)
     if (!curr_pose_valid_) {
         broadcastMapOdom();
         return;
@@ -309,11 +312,21 @@ void Ros1SlamInterface::publishHighRateLocalizationPose(bool info_published) {
     // 2026-12-02: LOST 立即冻结最后有效位姿。原来 LOST 后还有 1s 的"新鲜期"继续用
     // ESKF 预测推进 (预测 = 最后修正 + 轮速积分) -> 丢定位后位置会跟着轮速漂,
     // 再叠加恢复时的重定位, 看起来就是"出门后车在地图上跑偏/跳变"。
-    if (core_state_.load() == static_cast<int>(rosiwit_slam::SlamState::LOST)) {
+    if (core_state_.load() == static_cast<int>(rosiwit_slam::SlamState::LOST) ||
+        engine_.localizationStatus() == rosiwit_slam::ILocalization::LOST) {
         broadcastMapOdom();              // 冻结并持续广播最后有效 map->odom
         publishSlamInfoThrottled();      // info 用冻结的 curr_pose_ (不再被 pred 覆盖)
         return;
     }
+    const bool fresh = !last_new_pose_ros_.isZero() &&
+                       (now - last_new_pose_ros_).toSec() <= 1.0;
+    if (!fresh) {
+        broadcastMapOdom();
+        publishSlamInfoThrottled();
+        return;
+    }
+    if (!last_high_rate_pub_.isZero() && (now - last_high_rate_pub_).toSec() < 0.02) return;
+
     // 高频输出用 ESKF 传播到"现在"的位姿, 而不是零阶保持上一帧匹配结果:
     // 匹配是 10Hz, 保持会造成 100~200ms 滞后和阶梯感.
     rosiwit_slam::PoseStamped pred;
@@ -321,54 +334,41 @@ void Ros1SlamInterface::publishHighRateLocalizationPose(bool info_published) {
         (slam_mode_ == SlamMode::LOCALIZATION) && engine_.getHighRatePose(now.toSec(), pred);
     // 预测位姿在雷达/IMU 系下, 对外发布的是 base_footprint 系:
     // 必须和 10Hz 主路径一样做一次安装外参合成, 否则会差一个安装 yaw (实测 ~90°).
-    if (have_pred && engine_.computeBaseFrames(/*blocking=*/false) &&
-        engine_.baseFootprintLidar().valid) {
-        pred = composeRightInv(pred, engine_.baseFootprintLidar());
+    if (have_pred) {
+        if (engine_.computeBaseFrames(/*blocking=*/false) &&
+            engine_.baseFootprintLidar().valid) {
+            pred = composeRightInv(pred, engine_.baseFootprintLidar());
+        } else {
+            // 缺外参时不能把传感器位姿当 base 位姿发布
+            have_pred = false;
+        }
     }
-    const bool fresh = !last_new_pose_ros_.isZero() &&
-                       (now - last_new_pose_ros_).toSec() <= 1.0;
-    const bool due = last_high_rate_pub_.isZero() ||
-                     (now - last_high_rate_pub_).toSec() >= 0.02;
-    if (!fresh || !due) {
-        broadcastMapOdom();
-        if (!fresh) publishSlamInfoThrottled();   // 位姿不新鲜(丢定位/切图)时 info 仍要发
-        return;
+    // TF 自己按 odom 采样时刻查询，当前预测不可用时也可能有有效历史。
+    if (use_tf_ && (last_high_rate_tf_.isZero() ||
+                    (now - last_high_rate_tf_).toSec() >= 0.05)) {
+        sendTransform();
+        last_high_rate_tf_ = now;
     }
-
-    // 50Hz 输出: 不论本 tick 是否发了 /slam/info, 都用预测位姿发一次.
-    // (原来只在 info_published=false 时发, 而 LOCALIZATION 下每 tick 都 info_published=true,
-    //  导致这段高频预测从来没生效过, 实际输出还是 10Hz. )
+    last_high_rate_pub_ = now;
+    if (!have_pred) return;
     {
         geometry_msgs::PoseStamped ps;
         ps.header.frame_id = kMapFrame;
-        ps.header.stamp = now;
-        if (have_pred) {
-            ps.pose.position.x = pred.trans.x();
-            ps.pose.position.y = pred.trans.y();
-            ps.pose.position.z = pred.trans.z();
-            Eigen::Quaterniond pq(pred.rot);
-            pq.normalize();
-            ps.pose.orientation.x = pq.x();
-            ps.pose.orientation.y = pq.y();
-            ps.pose.orientation.z = pq.z();
-            ps.pose.orientation.w = pq.w();
-        } else {
-            ps.pose.position.x = p.x;
-            ps.pose.position.y = p.y;
-            ps.pose.position.z = p.z;
-            ps.pose.orientation.x = p.q.x();
-            ps.pose.orientation.y = p.q.y();
-            ps.pose.orientation.z = p.q.z();
-            ps.pose.orientation.w = p.q.w();
-        }
+        ps.header.stamp = ros::Time(pred.time);
+        if (ps.header.stamp <= last_pose_pub_stamp_) return;
+        ps.pose.position.x = pred.trans.x();
+        ps.pose.position.y = pred.trans.y();
+        ps.pose.position.z = pred.trans.z();
+        Eigen::Quaterniond pq(pred.rot);
+        pq.normalize();
+        ps.pose.orientation.x = pq.x();
+        ps.pose.orientation.y = pq.y();
+        ps.pose.orientation.z = pq.z();
+        ps.pose.orientation.w = pq.w();
         pose_puber_.publish(ps);
-        if (use_tf_ && (last_high_rate_tf_.isZero() ||
-                        (now - last_high_rate_tf_).toSec() >= 0.05)) {
-            sendTransform(have_pred ? &pred : nullptr);
-            last_high_rate_tf_ = now;
-        }
-        if (have_pred && curr_pose_valid_) {
-            // TF / curr_localization_pose / slam/info 三者统一用这一份预测位姿
+        last_pose_pub_stamp_ = ps.header.stamp;
+        if (curr_pose_valid_) {
+            // 位姿话题和状态使用同一预测，TF 另按 odom 时刻查询。
             std::lock_guard<std::mutex> lk(pose_mu_);
             curr_pose_.x = ps.pose.position.x;
             curr_pose_.y = ps.pose.position.y;
@@ -378,7 +378,6 @@ void Ros1SlamInterface::publishHighRateLocalizationPose(bool info_published) {
             curr_pose_.q.normalize();
         }
     }
-    last_high_rate_pub_ = now;
 }
 
 void Ros1SlamInterface::publishZeroPoseInfo() {
@@ -515,18 +514,21 @@ void Ros1SlamInterface::publishLocationInfo() {
 
 
 // ---------------------------------------------------------------- [T7] 告警
-void Ros1SlamInterface::sendTransform(const rosiwit_slam::PoseStamped* pred) {
+void Ros1SlamInterface::sendTransform() {
     // legacy.cpp:1899-1936 逐行:
     //   Tfo = lookupTransform("base_footprint", "odom", Time(0))     = T(base_footprint <- odom)
     //   Tmf = (origin=(x, y, z), rot=AngleAxis(-yaw, Z))             = T(map <- base_footprint)
     //        其中 yaw = atan2(R(0,1), R(0,0))  (即 xzYawFromRot)
     //   Tmo = Tmf * Tfo                                             = T(map <- odom)
-    //   broadcast(map -> odom), stamp = now
+    //   broadcast(map -> odom), stamp = odom sample time
     //
     // z 以前**写死 -0.07**（legacy 里是给地面机器人保持贴地的常数）。实测这个常数
     // 和核心输出对不上：/lio_odom 的 z 是 -0.186（和 /world_cloud 的地板 -0.18 一致），
     // TF 却给 -0.07，差 11.6cm —— RViz/RosView 里机器人就浮在地面上方一截。
     // 改成用核心的真实 z：位姿话题、TF、点云三者对齐。
+    if (!engine_.computeBaseFrames(/*blocking=*/false)) return;
+    const auto mount = engine_.baseFootprintLidar();
+    if (!mount.valid) return;
     geometry_msgs::TransformStamped tfo_msg;
     try {
         tfo_msg = tf_buffer_->lookupTransform("base_footprint", "odom", ros::Time(0));
@@ -536,22 +538,43 @@ void Ros1SlamInterface::sendTransform(const rosiwit_slam::PoseStamped* pred) {
         ROS_ERROR_THROTTLE(5.0, "%s", ex.what());
         return;
     }
-    // 与服务线程 (publishZeroPoseInfo) 共享, 取锁内快照
-    // 高频路径传入预测位姿 (已合成 base_footprint), 否则 map->odom 只在 10Hz 匹配帧更新,
-    // TF 消费者(RViz/HMI/导航)会看到一跳一跳.
-    const Xz3dPose pose = currentPoseSnapshot();
-    if (!std::isfinite(pose.x) || !std::isfinite(pose.y) ||
-        !std::isfinite(pose.yaw)) {
-        return;
+    if (tfo_msg.header.stamp.isZero() || tfo_msg.header.stamp <= last_map_odom_pub_) return;
+    Eigen::Matrix3d R_pose;
+    Eigen::Vector3d t_f;
+    if (slam_mode_ == SlamMode::LOCALIZATION) {
+        rosiwit_slam::PoseStamped aligned;
+        const double t = tfo_msg.header.stamp.toSec();
+        if (!engine_.getHighRatePose(t, aligned)) {
+            // 刚注入初值时尚无 IMU 历史。只允许退到已发布的扫描时刻，
+            // 并在下方同步回查 odom。无同刻样本时只能维持既有校正。
+            if (last_pose_stamp_ <= 0. || last_pose_stamp_ > t ||
+                ros::Time(last_pose_stamp_) <= last_map_odom_pub_ ||
+                !engine_.getHighRatePose(last_pose_stamp_, aligned)) {
+                if (have_map_odom_) broadcastMapOdom();
+                return;
+            }
+        }
+        // 2D 主定位只提供快照。改取该快照时刻的 odom，禁止异时合成。
+        if (std::abs(aligned.time - t) > 1e-6) {
+            if (!(aligned.time > 0.) || aligned.time > t ||
+                ros::Time(aligned.time) <= last_map_odom_pub_) return;
+            try {
+                tfo_msg = tf_buffer_->lookupTransform("base_footprint", "odom", ros::Time(aligned.time));
+            } catch (const tf2::TransformException&) {
+                broadcastMapOdom();
+                return;
+            }
+        }
+        aligned = composeRightInv(aligned, mount);
+        t_f = aligned.trans;
+        R_pose = aligned.rot;
+    } else {
+        const Xz3dPose pose = currentPoseSnapshot();
+        t_f = Eigen::Vector3d(pose.x, pose.y, pose.z);
+        R_pose = pose.q.normalized().toRotationMatrix();
     }
-    double px = pose.x, py = pose.y, pz = pose.z;
-    Eigen::Matrix3d R_pose = pose.q.normalized().toRotationMatrix();
-    if (pred != nullptr) {
-        px = pred->trans.x();
-        py = pred->trans.y();
-        pz = pred->trans.z();
-        R_pose = pred->rot;
-    }
+    if (!t_f.allFinite() || !R_pose.allFinite() ||
+        tfo_msg.header.stamp <= last_map_odom_pub_) return;
 
     // 用 Eigen 直接做刚体复合: T(a<-b) * T(b<-c) = T(a<-c), 与 tf2::Transform 的 A*B 同义。
     // 这样不必为一次乘法引入 tf2_geometry_msgs 依赖。
@@ -560,21 +583,22 @@ void Ros1SlamInterface::sendTransform(const rosiwit_slam::PoseStamped* pred) {
     const double yaw = xzYawFromRot(R_pose);
     const Eigen::Matrix3d R_f =
         Eigen::AngleAxisd(-yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
-    const Eigen::Vector3d t_f(px, py, pz);
 
     const Eigen::Quaterniond q_o(tfo_msg.transform.rotation.w, tfo_msg.transform.rotation.x,
                                  tfo_msg.transform.rotation.y, tfo_msg.transform.rotation.z);
-    const Eigen::Matrix3d R_o = q_o.toRotationMatrix();
+    if (!q_o.coeffs().allFinite() || q_o.norm() < 1e-6) return;
+    const Eigen::Matrix3d R_o = q_o.normalized().toRotationMatrix();
     const Eigen::Vector3d t_o(tfo_msg.transform.translation.x, tfo_msg.transform.translation.y,
                               tfo_msg.transform.translation.z);
 
+    if (!t_o.allFinite()) return;
     const Eigen::Matrix3d R_mo = R_f * R_o;
     const Eigen::Vector3d t_mo = R_f * t_o + t_f;
     Eigen::Quaterniond q_mo(R_mo);
     q_mo.normalize();
 
     geometry_msgs::TransformStamped out;
-    out.header.stamp = ros::Time::now();
+    out.header.stamp = tfo_msg.header.stamp;
     out.header.frame_id = "map";
     out.child_frame_id = "odom";
     out.transform.translation.x = t_mo.x();
@@ -587,13 +611,22 @@ void Ros1SlamInterface::sendTransform(const rosiwit_slam::PoseStamped* pred) {
     last_map_odom_ = out;
     have_map_odom_ = true;
     last_map_odom_pub_ = out.header.stamp;
+    last_tf_send_time_ = ros::Time::now();
     tf_broadcaster_->sendTransform(out);
 }
 
 void Ros1SlamInterface::broadcastMapOdom() {
     if (!use_tf_ || !tf_broadcaster_) return;
     const ros::Time now = ros::Time::now();
-    if (!last_map_odom_pub_.isZero() && (now - last_map_odom_pub_).toSec() < 0.05) return;
+    if (!last_tf_send_time_.isZero() && (now - last_tf_send_time_).toSec() < 0.05) return;
+    // 保持校正也沿用 odom 时间轴。odom 断流时不可伪造新的 TF 时间。
+    ros::Time stamp;
+    try {
+        stamp = tf_buffer_->lookupTransform("base_footprint", "odom", ros::Time(0)).header.stamp;
+    } catch (const tf2::TransformException&) {
+        return;
+    }
+    if (stamp.isZero() || stamp <= last_map_odom_pub_) return;
     if (!have_map_odom_) {
         // 首次定位前 / 切图后没有有效校正：先发 identity，保证 TF 树完整。
         last_map_odom_ = geometry_msgs::TransformStamped();
@@ -602,9 +635,11 @@ void Ros1SlamInterface::broadcastMapOdom() {
         last_map_odom_.transform.rotation.w = 1.0;
         have_map_odom_ = true;
     }
-    last_map_odom_.header.stamp = now;
-    tf_broadcaster_->sendTransform(last_map_odom_);
-    last_map_odom_pub_ = now;
+    auto held = last_map_odom_;
+    held.header.stamp = stamp;
+    tf_broadcaster_->sendTransform(held);
+    last_map_odom_pub_ = stamp;
+    last_tf_send_time_ = now;
 }
 
 

@@ -1,5 +1,8 @@
 #include <gtest/gtest.h>
 #include <cmath>
+#include <chrono>
+#include "algorithms/localization/fusion/ekf_pose_fusion.h"
+#include "algorithms/localization/motion_prior/ekf_motion_prior.h"
 #include <memory>
 
 #include "algorithms/localization/localization_pipeline.h"
@@ -44,6 +47,33 @@ struct LocalizationTestAccess {
         }
     }
 
+    static void freshness() {
+        LocalizationPipeline lp;
+        lp.m_initialized = true;
+        lp.m_status = ILocalization::LOCALIZED;
+        lp.m_last_match.fitness = .92;
+        const double now = std::chrono::duration<double>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        lp.updateSnapshotLocked(5., now, true);
+        ASSERT_EQ(lp.getStatus(), ILocalization::LOCALIZED);
+        lp.m_imu_stamp = 8.;
+        EXPECT_EQ(lp.getStatus(), ILocalization::LOST);
+        EXPECT_DOUBLE_EQ(lp.confidence(), 0.);
+        PoseStamped pose;
+        Eigen::Matrix<double, 6, 6> cov;
+        EXPECT_TRUE(lp.getPose(pose));
+        EXPECT_FALSE(lp.getPoseWithCov(pose, cov));
+        lp.updateSnapshotLocked(8., now, true);
+        EXPECT_EQ(lp.getStatus(), ILocalization::LOST);
+        lp.updateSnapshotLocked(8.1, now, false);
+        lp.updateSnapshotLocked(8.2, now, true);
+        EXPECT_EQ(lp.getStatus(), ILocalization::LOST);
+        lp.updateSnapshotLocked(8.3, now, true);
+        EXPECT_EQ(lp.getStatus(), ILocalization::LOCALIZED);
+        lp.m_scan_wall = now - 3.;
+        EXPECT_EQ(lp.getStatus(), ILocalization::LOST);
+    }
+
     static void prediction() {
         LocalizationPipeline lp;
         lp.m_initialized = true;
@@ -52,7 +82,7 @@ struct LocalizationTestAccess {
         lp.m_pose.trans.setZero();
         lp.m_pose.rot.setIdentity();
         lp.m_pose.vel.setZero();
-        lp.updateSnapshotLocked();
+        lp.updateSnapshotLocked(-1., -1., false);
         auto raw = lp.m_pose;
         raw.trans.x() = .35;
         raw.rot = Eigen::AngleAxisd(.17, V3D::UnitZ()).toRotationMatrix();
@@ -102,6 +132,97 @@ TEST(LocalizationStraight, OnlyConsecutiveDistinctCandidatesCanSwitch) {
     EXPECT_FALSE(c.confirm(.4, .32, 0., .67, 0.));
     EXPECT_FALSE(c.confirm(.5, .40, 0., .75, 0.));
     EXPECT_TRUE(c.confirm(.6, .48, 0., .83, 0.));
+}
+
+TEST(LocalizationStraight, RejectInvalidAndReorderedScansBeforeUpdatingState) {
+    LocalizationPipeline lp;
+    LidarFrame f;
+    f.start_time = 4.9;
+    f.end_time = 5.;
+    EXPECT_TRUE(lp.processLidar(f));
+    EXPECT_FALSE(lp.processLidar(f));
+    f.start_time = 4.8;
+    f.end_time = 4.9;
+    EXPECT_FALSE(lp.processLidar(f));
+    f.start_time = 1.;
+    f.end_time = 1.1;
+    EXPECT_FALSE(lp.processLidar(f));
+    f.start_time = 5.2;
+    f.end_time = 5.1;
+    EXPECT_FALSE(lp.processLidar(f));
+    f.start_time = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_FALSE(lp.processLidar(f));
+    f.start_time = 5.;
+    EXPECT_TRUE(lp.processLidar(f));
+}
+
+TEST(LocalizationStraight, ScanOutageRequiresConsecutiveFixes) {
+    LocalizationTestAccess::freshness();
+}
+
+TEST(LocalizationStraight, ReadOnlyHistoryCannotReopenMatchWindow) {
+    EkfPoseFusion f;
+    PoseFusionConfig cfg;
+    cfg.chi2_gate = 0.;
+    f.configure(cfg);
+    PoseStamped p;
+    p.time = 3.;
+    f.reset(p);
+    p.trans.x() = .1;
+    const Eigen::Matrix<double, 6, 6> cov = Eigen::Matrix<double, 6, 6>::Identity() * 1e-4;
+    f.onMatch(p, cov, MatchResult{});
+    ASSERT_GT(f.predict(3.).trans.x(), .01);
+    EXPECT_NEAR(f.predict(3.).trans.x(), f.predict(3.00001).trans.x(), 1e-8);
+    IMUSample imu;
+    imu.acc = V3D(0., 0., 9.81);
+    imu.gyro = V3D(0., 0., .5);
+    for (int i = 0; i <= 20; ++i) {
+        imu.time = 3. + .01 * i;
+        f.onImu(imu);
+    }
+    p = f.predict(3.18);
+    f.onMatch(p, cov, MatchResult{});
+    ASSERT_TRUE(f.covers(3.14));
+    EXPECT_FALSE(f.covers(2.99));
+    EXPECT_FALSE(f.covers(3.41));
+    const M3D dr = f.predict(3.14).rot.transpose() * f.predict(3.18).rot;
+    EXPECT_NEAR(std::atan2(dr(1,0), dr(0,0)), .02, 1e-5);
+    p.time = 3.14;
+    f.onMatch(p, cov, MatchResult{});
+    EXPECT_EQ(f.diag().rejected_stale, 1);
+}
+
+TEST(LocalizationStraight, SlowSpinIsNotStaticAndTailAnchorIsContinuous) {
+    MotionPriorConfig cfg;
+    cfg.use_odom = true;
+    cfg.imu_calib_samples = 200;
+    cfg.static_gyro_std = .02;
+    cfg.static_accel_std = .15;
+    cfg.gravity = 9.81;
+    for (double w : {-.1, .1, .03, 0.}) {
+        EkfMotionPrior prior;
+        prior.configure(cfg);
+        PoseStamped p;
+        p.time = 1.;
+        prior.reset(p);
+        IMUSample imu;
+        imu.acc = V3D(0., 0., 9.81);
+        imu.gyro = V3D(0., 0., w + .01);
+        for (int i = 1; i <= 200; ++i) {
+            imu.time = 1. + i * .005;
+            prior.onImu(imu);
+            if (i % 4 == 0) {
+                p.time = imu.time;
+                p.rot = Eigen::AngleAxisd(w * (p.time - 1.), V3D::UnitZ()).toRotationMatrix();
+                prior.onOdom(p);
+            }
+        }
+        EXPECT_NEAR(prior.gyroBiasZ(), w == 0. ? .01 : 0., 1e-7);
+        p.trans.x() = .06;
+        prior.onAnchor(p);
+        EXPECT_NEAR(prior.predict(2.).trans.x(), .06, 1e-8);
+        EXPECT_NEAR(prior.predict(2.00001).trans.x(), .06, 1e-6);
+    }
 }
 
 }  // namespace rosiwit_slam

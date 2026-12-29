@@ -42,6 +42,8 @@ void EkfMotionPrior::reset(const PoseStamped& pose) {
     m_last_imu_time = -1.0;
     m_first_imu = false;
     m_have_odom = false;
+    m_wheel_rate_valid = false;
+    m_still_s = 0.0;
     m_odom_time = -1.0;
     m_last_w = V3D::Zero();
     m_last_match_rot = pose.rot;
@@ -74,6 +76,8 @@ void EkfMotionPrior::resetPose(const PoseStamped& pose) {
     m_last_imu_time = -1.0;
     m_first_imu = false;
     m_have_odom = false;
+    m_wheel_rate_valid = false;
+    m_still_s = 0.0;
     m_odom_time = -1.0;
     m_last_w = V3D::Zero();
     m_last_match_rot = pose.rot;
@@ -82,7 +86,14 @@ void EkfMotionPrior::resetPose(const PoseStamped& pose) {
     // m_up_body 与 m_calibrated 同属安装/标定结果：保留已标定的重力轴，
     // 否则无安装外参配置时重定位后不再重新标定，yaw 投影会退回错误 z 轴。
     if (!m_calibrated) m_up_body = V3D::UnitZ();
-    // m_gyro_bias / m_acc_bias / m_calibrated / m_cal_*: 保留
+    // 已标定的零偏保留，未完成的标定窗口不可跨重置拼接。
+    m_cal_gyro.clear();
+    m_cal_acc.clear();
+}
+
+bool EkfMotionPrior::wheelsStill(double t) const {
+    return m_wheel_rate_valid && std::abs(t - m_odom_time) <= 0.08 &&
+           std::abs(m_odom_yaw_rate) < 0.01 && m_v.norm() < 0.05;
 }
 
 void EkfMotionPrior::onImu(const IMUSample& s) {
@@ -90,6 +101,12 @@ void EkfMotionPrior::onImu(const IMUSample& s) {
         !s.acc.allFinite() || !s.gyro.allFinite()) return;
     // ---- L11 静止标定 (与 ImuMotionPrior 同款) ----
     if (!m_calibrated && m_cfg.imu_calib_samples > 0) {
+        // 匀速自转时陀螺方差接近零。轮速确认运动时，整段窗口作废。
+        if ((m_wheel_rate_valid && std::abs(s.time - m_odom_time) <= 0.08 &&
+             !wheelsStill(s.time)) || (m_first_imu && s.time - m_last_imu_time > m_cfg.max_dt)) {
+            m_cal_gyro.clear();
+            m_cal_acc.clear();
+        }
         m_cal_gyro.push_back(s.gyro);
         m_cal_acc.push_back(s.acc);
         if (static_cast<int>(m_cal_gyro.size()) > m_cfg.imu_calib_samples) {
@@ -102,6 +119,7 @@ void EkfMotionPrior::onImu(const IMUSample& s) {
             const V3D sg = stdOf(m_cal_gyro, mg);
             const V3D sa = stdOf(m_cal_acc, ma);
             const bool is_static = (sg.norm() < m_cfg.static_gyro_std) &&
+                                   (mg.norm() < (wheelsStill(s.time) ? 0.15 : 0.04)) &&
                                    (sa.norm() < m_cfg.static_accel_std) &&
                                    (std::fabs(ma.norm() - m_cfg.gravity) < m_cfg.static_accel_std);
             if (is_static) {
@@ -168,10 +186,14 @@ void EkfMotionPrior::onImu(const IMUSample& s) {
     // 把 z 零偏向测量值拉使 (gz-bg)->0, 匹配即可重新过门, 零偏估计闭环恢复。
     // 只拉 z 轴 (yaw); 运动中或刚有采纳匹配时完全不干预。
     {
-        const bool wheels_still = m_have_odom && m_v.head<2>().norm() < 0.05;
+        const bool wheels_still = wheelsStill(s.time);
+        // 原地匀速旋转时线速度也为 0：必须同时确认 yaw 角速度残差接近零，
+        // 不能把真实旋转当作静止零偏吸收。
+        const V3D up_now = m_cfg.up_body_valid ? m_cfg.up_body : m_up_body;
+        const double yaw_resid = imuYawRate(s.gyro - m_gyro_bias, up_now);
         const double match_age =
             (m_last_match_time >= 0.0) ? (s.time - m_last_match_time) : 1e9;
-        if (wheels_still && match_age > 2.0 && m_calibrated) {
+        if (wheels_still && std::fabs(yaw_resid) < 0.08 && match_age > 2.0 && m_calibrated) {
             m_still_s += dt;
         } else {
             m_still_s = 0.0;
@@ -269,6 +291,7 @@ void EkfMotionPrior::onWheel(const PoseStamped& odom, const WheelAid& aid) {
     const bool fresh_imu = m_first_imu && std::abs(odom.time - m_last_imu_time) <= .08;
     if (!m_cfg.use_odom) return;   // 开关: 关闭时速度只来自激光位移(纯 IMU+EKF 退化为智能常速)
 
+    m_wheel_rate_valid = false;
     if (m_have_odom && odom.time > m_odom_time) {
         const double dt = odom.time - m_odom_time;
         if (dt > 1e-3) {
@@ -290,6 +313,7 @@ void EkfMotionPrior::onWheel(const PoseStamped& odom, const WheelAid& aid) {
             // (odom 转、机身不转) 能挡住 —— 便宜的先验信息, 不浪费
             const M3D dR = odom.rot * m_odom.rot.transpose();
             m_odom_yaw_rate = std::atan2(dR(1, 0), dR(0, 0)) / dt;
+            m_wheel_rate_valid = dt <= 0.2;
             if (!aid.enabled && fresh_imu && m_cfg.slip_yaw_thresh > 0 &&
                 std::fabs(m_odom_yaw_rate - m_gyro_yaw_rate) > m_cfg.slip_yaw_thresh) {
                 ++m_odom_rejected;
@@ -501,7 +525,26 @@ void EkfMotionPrior::reanchorHistory(const PoseStamped& pose) {
     // 之后恒差 18° 永久丢失. 处理越慢/转得越快越严重 —— 与现象完全一致.
     // 相对运动与锚点无关, 所以直接把旧链上 (t_a, now] 的相对位姿接到新锚点.
     if (m_hist.size() < 2 || pose.time >= m_hist.back().first) {
-        m_pose = pose;   // 锚点不早于最新 IMU: 无需补, 后续 IMU 从锚点起积
+        // 观测晚于最新 IMU：不要直接把状态时钟推到未来（后续 IMU 会从旧时间再积分
+        // 一遍）。用当前外推预测求修正量，并把修正施加在当前传播时刻。
+        if (m_last_imu_time > 0.0 && pose.time > m_last_imu_time + 1e-6) {
+            const PoseStamped pred = predict(pose.time);
+            const M3D dR = pose.rot * pred.rot.transpose();   // 世界系旋转修正
+            const V3D dt = pose.trans - pred.trans;
+            m_pose.rot = (dR * m_pose.rot).eval();
+            m_pose.trans += dt;
+            if (!m_hist.empty()) {
+                m_hist.back().second.rot = (dR * m_hist.back().second.rot).eval();
+                m_hist.back().second.trans += dt;
+            }
+        } else {
+            m_pose = pose;
+            if (!m_hist.empty() && std::abs(m_hist.back().first - pose.time) <= 1e-6)
+                m_hist.back().second = pose;
+            else if (m_hist.empty() || pose.time > m_hist.back().first)
+                m_hist.emplace_back(pose.time, pose);
+            while (m_hist.size() > 500) m_hist.pop_front();
+        }
         return;
     }
     PoseStamped ref;
@@ -510,14 +553,24 @@ void EkfMotionPrior::reanchorHistory(const PoseStamped& pose) {
         return;
     }
     for (auto& e : m_hist) {
-        if (e.first <= pose.time) continue;
+        if (e.first <= pose.time + 1e-6) continue;
         const M3D dR = ref.rot.transpose() * e.second.rot;                  // 旧链相对旋转
         const V3D dp = ref.rot.transpose() * (e.second.trans - ref.trans);  // 旧链相对位移
         e.second.rot = pose.rot * dR;
         e.second.trans = pose.trans + pose.rot * dp;
     }
     // t_a 之前的旧链条目与新链在 t_a 处不连续: 丢弃, 过去时刻一律夹到新锚点
-    while (!m_hist.empty() && m_hist.front().first < pose.time) m_hist.pop_front();
+    while (!m_hist.empty() && m_hist.front().first < pose.time - 1e-6) m_hist.pop_front();
+    // 在锚点精确时刻插入/覆盖修正后的样本，避免重锚后 histAt 在旧条目与后续条目
+    // 之间插值出不连续（旧条目仍在 t_a 附近）。
+    if (!m_hist.empty() && std::fabs(m_hist.front().first - pose.time) <= 1e-6) {
+        m_hist.front().second = pose;
+        m_hist.front().second.time = pose.time;
+    } else {
+        PoseStamped h = pose;
+        h.time = pose.time;
+        m_hist.emplace_front(pose.time, h);
+    }
     m_pose = m_hist.back().second;   // now 时刻 = 新锚点 + 已积入的相对运动
 }
 

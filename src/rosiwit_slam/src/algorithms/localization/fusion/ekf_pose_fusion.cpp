@@ -84,6 +84,7 @@ void EkfPoseFusion::reset(const PoseStamped& pose) {
     m_chi2_bypass_frames = 0;
     m_diag.yaw_bias = m_bg_yaw;         // 零偏是传感器属性: 重定位不清, 只清互协方差
     m_P_theta_bg = 0.0;                 // θ 已重新给种, 与零偏不再相关
+    m_anchor_time = pose.time;
     m_hist.clear();
     {
         PoseStamped h;
@@ -163,21 +164,11 @@ void EkfPoseFusion::onImu(const IMUSample& s) {
             // 平台段历史：外推封顶点 (old_time+stale_dt) 与恢复时刻 s.time 都写入
             // 同一状态，避免 histAt 跨断流区间线性插值把 0.2s 外推压缩到整个 gap。
             const double t_cap = std::min(s.time, old_time + stale_dt);
-            auto push_hist = [&](double th) {
-                PoseStamped h;
-                h.time = th;
-                h.trans = m_p;
-                h.rot = m_R;
-                if (!m_hist.empty() && th <= m_hist.back().first + 1e-6) {
-                    m_hist.back().second = h;
-                    m_hist.back().first = th;
-                } else {
-                    m_hist.emplace_back(th, h);
-                }
-            };
-            push_hist(t_cap);
-            if (s.time > t_cap + 1e-6) push_hist(s.time);
-            while (m_hist.size() > 600) m_hist.pop_front();
+            PoseStamped h;
+            h.trans = m_p;
+            h.rot = m_R;
+            pushHistory(t_cap, h);
+            if (s.time > t_cap + 1e-6) pushHistory(s.time, h);
             m_last_imu_time = s.time;
             m_time = s.time;
             m_gyro_z = yaw_rate;
@@ -231,13 +222,26 @@ void EkfPoseFusion::onImu(const IMUSample& s) {
     m_time = s.time;
     {
         PoseStamped h;
-        h.time = s.time;
         h.trans = m_p;
         h.rot = m_R;
-        m_hist.emplace_back(s.time, h);
-        while (m_hist.size() > 600) m_hist.pop_front();
+        // 可选 LIO 相对观测可能已把未来时间条目插入历史；IMU 条目必须有序插入。
+        pushHistory(s.time, h);
     }
     m_gyro_z = yaw_rate;
+}
+
+void EkfPoseFusion::pushHistory(double t, const PoseStamped& s) {
+    PoseStamped h = s;
+    h.time = t;
+    auto it = std::lower_bound(
+        m_hist.begin(), m_hist.end(), t,
+        [](const std::pair<double, PoseStamped>& e, double tt) { return e.first < tt; });
+    if (it != m_hist.end() && std::fabs(it->first - t) <= 1e-6) {
+        it->second = h;
+    } else {
+        m_hist.insert(it, std::make_pair(t, h));
+    }
+    while (m_hist.size() > 600) m_hist.pop_front();
 }
 
 void EkfPoseFusion::onOdom(const PoseStamped& odom) {
@@ -338,7 +342,8 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
         return;
     }
     // 迟到超过历史窗口的乱序观测：先拒收，不能触碰打滑门控锚点或其他状态。
-    if (!m_hist.empty() && pose.time < m_hist.front().first - 1e-6) {
+    if (!std::isfinite(pose.time) || pose.time < m_anchor_time - 1e-6 ||
+        (!m_hist.empty() && pose.time < m_hist.front().first - 1e-6)) {
         ++m_diag.rejected_stale;
         return;
     }
@@ -359,9 +364,15 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
     Eigen::Matrix3d dR_rel = Eigen::Matrix3d::Identity();   // t_a -> now 相对旋转
     Eigen::Vector3d dp_rel = Eigen::Vector3d::Zero();       // t_a -> now 相对位移 (t_a 系)
     const bool delayed = histAt(pose.time, S_a);
+    const bool future_obs = !delayed && !m_hist.empty() &&
+                            pose.time > m_hist.back().first + 1e-6;
     if (delayed) {
         dR_rel = S_a.rot.transpose() * m_R;
         dp_rel = S_a.rot.transpose() * (m_p - S_a.trans);
+    } else if (future_obs) {
+        // 观测晚于最新 IMU：用同一外推模型在当前时刻求观测时刻状态做新息，
+        // 但修正施加在当前传播时刻，不把状态时钟推到未来，避免后续 IMU/预测重复积分。
+        S_a = predict(pose.time);
     } else {
         S_a.trans = m_p;
         S_a.rot = m_R;
@@ -533,6 +544,15 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
     if (delayed) {
         m_p = p_fix + R_fix * dp_rel;
         m_R = R_fix * dR_rel;
+    } else if (future_obs) {
+        // 对当前状态施加同一地图系修正（当前时刻 = 最新 IMU 时刻），
+        // 这样后续 onImu 从旧传播时刻继续积分时不会重复计入 (now, pose.time)。
+        m_p += d_trans;
+        m_R = dR * m_R;
+        if (!m_hist.empty()) {
+            const auto tail = m_hist.back();
+            reanchorHistory(tail.first, tail.second, m_p, m_R);
+        }
     } else {
         m_p = p_fix;
         m_R = R_fix;
@@ -583,7 +603,8 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
                    Eigen::Matrix3d::Identity() * m_cfg.trans_cov_floor;
         }
     }
-    m_time = pose.time;
+    if (!future_obs) m_time = std::max(m_time, pose.time);
+    m_anchor_time = std::max(m_anchor_time, pose.time);
     ++m_diag.accepted;
     m_diag.last_gain_trans = use_dir ? tres.gain.minCoeff() : gain(3);   // 方向性: 弱方向有效增益
     m_diag.last_gain_rot = gain(0);
@@ -811,7 +832,12 @@ void EkfPoseFusion::onRelative(const PoseStamped& pose,
 }
 
 bool EkfPoseFusion::histAt(double t, PoseStamped& out) const {
-    if (m_hist.size() < 2) return false;
+    if (m_hist.empty() || !std::isfinite(t)) return false;
+    if (t == m_hist.back().first) {
+        out = m_hist.back().second;
+        out.time = t;
+        return true;
+    }
     if (t < m_hist.front().first || t > m_hist.back().first) return false;
     size_t lo = 0, hi = m_hist.size() - 1;
     while (hi - lo > 1) {
@@ -832,6 +858,13 @@ bool EkfPoseFusion::histAt(double t, PoseStamped& out) const {
     return true;
 }
 
+bool EkfPoseFusion::covers(double t) const {
+    if (!m_valid || !std::isfinite(t) || m_hist.empty() || t < m_hist.front().first)
+        return false;
+    return t <= m_hist.back().first ||
+           (m_have_imu && t >= m_last_imu_time && t - m_last_imu_time <= 0.2);
+}
+
 PoseStamped EkfPoseFusion::predict(double t) const {
     PoseStamped out;
     // **过去时刻: 历史插值** (2026-11-23). 延迟观测修正后状态始终在"最新 IMU 时刻",
@@ -839,11 +872,7 @@ PoseStamped EkfPoseFusion::predict(double t) const {
     // 转弯 40°/s × 0.2s 就差 8°. 历史尾部已随观测重锚, 插值出来的就是修正后的位姿.
     bool past = histAt(t, out);
     if (!past && !m_hist.empty() && t <= m_hist.front().first) {
-        // t 早于缓冲起点: onMatch 会把 <= 匹配时刻的条目裁掉, 于是"帧末时间戳"经常
-        // 刚好落在缓冲起点之前. 这时**必须用起点那条状态**(它离 t 只有一个 IMU 周期),
-        // 不能回退到 m_p/m_R: 那是 IMU 的 now, 比帧末晚一个完整处理延迟, 转弯时
-        // 直接差出 ω·Δt (现场实测 match_deg=28° @ 0.43 rad/s), 而扫描是按帧末去畸变的,
-        // 位姿一超前, 写进会话地图/overlay 就是"转弯墙歪".
+        // 仅供内部预测兜底。对外查询必须先检查 covers()。
         out = m_hist.front().second;
         out.time = t;
         past = true;
@@ -877,32 +906,28 @@ PoseStamped EkfPoseFusion::predict(double t) const {
 
 void EkfPoseFusion::reanchorHistory(double t_a, const PoseStamped& S_a,
                                     const Eigen::Vector3d& p_fix, const Eigen::Matrix3d& R_fix) {
+    // 保留锚点前半秒用于延迟 TF 查询。整段一起重锚，避免锚点处产生假速度。
+    m_anchor_time = std::max(m_anchor_time, t_a);
+    while (m_hist.size() > 1 && m_hist[1].first < t_a - 0.5) m_hist.pop_front();
+    const Eigen::Matrix3d delta = R_fix * S_a.rot.transpose();
     for (auto& e : m_hist) {
-        if (e.first <= t_a) continue;
-        const Eigen::Vector3d rel_p = S_a.rot.transpose() * (e.second.trans - S_a.trans);
-        const Eigen::Matrix3d rel_R = S_a.rot.transpose() * e.second.rot;
-        e.second.trans = p_fix + R_fix * rel_p;
-        e.second.rot = R_fix * rel_R;
+        e.second.trans = (p_fix + delta * (e.second.trans - S_a.trans)).eval();
+        e.second.rot = (delta * e.second.rot).eval();
     }
-    while (!m_hist.empty() && m_hist.front().first < t_a) m_hist.pop_front();
-    // 在缓冲起点补一条"观测时刻、修正后"的状态: predict(t_a) 必须精确回到 t_a.
-    // 否则 t_a 落在起点之前, predict 只能回退到最新状态 = now, 转弯时位姿超前
-    // 一个处理延迟 (墙歪的根因).
-    PoseStamped at_a;
-    at_a.time = t_a;
-    at_a.trans = p_fix;
-    at_a.rot = R_fix;
-    if (!m_hist.empty() && m_hist.front().first == t_a) {
-        m_hist.front().second = at_a;
-    } else {
-        m_hist.push_front(std::make_pair(t_a, at_a));
-    }
+    PoseStamped fixed = S_a;
+    fixed.trans = p_fix;
+    fixed.rot = R_fix;
+    pushHistory(t_a, fixed);
 }
 
 void EkfPoseFusion::onAbsolute(const PoseStamped& pose,
                                const Eigen::Matrix<double, 6, 6>& cov) {
     if (!m_valid) {
         reset(pose);
+        return;
+    }
+    if (!std::isfinite(pose.time) || (!m_hist.empty() && pose.time < m_hist.front().first - 1e-6)) {
+        ++m_diag.rejected_stale;
         return;
     }
     // ---- 延迟观测: 与 onMatch 同款, 先把状态退回到观测时刻 t_a ----
@@ -912,9 +937,13 @@ void EkfPoseFusion::onAbsolute(const PoseStamped& pose,
     Eigen::Matrix3d dR_rel = Eigen::Matrix3d::Identity();
     Eigen::Vector3d dp_rel = Eigen::Vector3d::Zero();
     const bool delayed = histAt(pose.time, S_a);
+    const bool future_obs = !delayed && !m_hist.empty() &&
+                            pose.time > m_hist.back().first + 1e-6;
     if (delayed) {
         dR_rel = S_a.rot.transpose() * m_R;
         dp_rel = S_a.rot.transpose() * (m_p - S_a.trans);
+    } else if (future_obs) {
+        S_a = predict(pose.time);
     } else {
         S_a.trans = m_p;
         S_a.rot = m_R;
@@ -981,6 +1010,15 @@ void EkfPoseFusion::onAbsolute(const PoseStamped& pose,
     if (delayed) {
         m_p = p_fix + R_fix * dp_rel;
         m_R = R_fix * dR_rel;
+    } else if (future_obs) {
+        const Eigen::Matrix3d dRabs =
+            Eigen::AngleAxisd(k_yaw * e_yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+        m_p += d_trans;
+        m_R = dRabs * m_R;
+        if (!m_hist.empty()) {
+            const auto tail = m_hist.back();
+            reanchorHistory(tail.first, tail.second, m_p, m_R);
+        }
     } else {
         m_p = p_fix;
         m_R = R_fix;

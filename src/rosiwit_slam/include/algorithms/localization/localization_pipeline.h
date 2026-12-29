@@ -7,6 +7,7 @@
 #include <deque>
 #include <condition_variable>
 #include <atomic>
+#include <cstdint>
 #include "slam_core/map_policy.h"
 #include "algorithms/localization/bridge_motion.h"
 #include "algorithms/localization/local_map/session_map.h"
@@ -94,7 +95,8 @@ public:
     /// 定位链路支持 odom: localization.odom_mode: fuse 时同时喂 motion_prior 和
     /// pose_fusion(eskf); 具体开关见 init() 里的 m_odom_fuse.
     bool supportsOdom() const override { return true; }
-    void onLidar(const LidarFrame& f) override;
+    void onLidar(const LidarFrame& f) override { processLidar(f); }
+    bool processLidar(const LidarFrame& f) override;
     /// 按需触发全局重定位: 置 LOST 并清冷却, 下一次 onLidar 进入冷启动/重定位分支
     void requestRelocalization() override;
     Status getStatus() override;
@@ -115,7 +117,7 @@ public:
     }
     double confidence() const {
         std::lock_guard<std::mutex> lk(m_snapshot_mu);
-        return m_snapshot_confidence;
+        return scanExpiredLocked() ? 0.0 : m_snapshot_confidence;
     }
     std::string describe() const;
     /// 位姿融合诊断 (direct 模式下计数值无意义)
@@ -202,7 +204,7 @@ private:
     void globalRelocWorker();      // 兼容路径(未注入执行器): 常驻等待请求
     bool runGlobalRelocOnce();     // 池任务: 做一次全局搜索
     void kickGlobalReloc();        // 投递 (有在途则不重复投)
-    void updateSnapshotLocked();   // onLidar 持锁时刷新无锁读快照
+    void updateSnapshotLocked(double stamp, double wall, bool confirmed);   // onLidar 持锁时刷新无锁读快照
 
     // 各阶段 (由配置选择)
     std::unique_ptr<IGlobalLocalizer>     m_relocalizer;
@@ -480,6 +482,15 @@ private:
     // 绝对观测计数 (诊断: 发送/接收/门控/实际作用). 接收与丢弃在 onAbsolute (持状态锁),
     // 门控与作用在 onLidar; ROS 层从别的线程读, 用 atomic.
     std::atomic<std::uint32_t> m_abs_recv_n{0}, m_abs_gate_n{0}, m_abs_apply_n{0}, m_abs_stale_n{0};
+    void processOrderedLidar(const LidarFrame& f, bool& confirmed);
+    double m_scan_watermark = -1.0;   // m_state_mu
+    std::atomic<double> m_imu_stamp{-1.0}, m_wheel_stamp{-1.0};
+    // m_snapshot_mu 保护，传感器时间与单调时钟分别检查。
+    double m_scan_stamp = -1.0;
+    double m_scan_wall = -1.0;
+    int m_recovery_needed = 0;
+    bool scanExpiredLocked() const;
+    bool scanTimedOutLocked() const;
     double m_abs_map_t0 = -1.0;                      // 换图后第一帧的帧时间; 早于它的观测属于旧图 (E03)
     AbsBigCorrectionTracker m_abs_big_tracker;       // 不可信 2D 大修正的连续确认 (E05)
     // 电梯/换层: 2D 主模式 (方案 B). 在车里/出梯等待 3D 时, 输出由 2D 位姿决定,
@@ -495,6 +506,7 @@ private:
     std::atomic<bool>   m_2d_valid{false};
     mutable std::mutex  m_2d_mu;
     PoseStamped m_2d_pose;           // 最近一次 2D 绝对位姿 (base 系; z 忽略)
+    std::uint64_t m_2d_map_gen = 0;  // m_2d_pose 所属地图代次 (换图后旧观测失效)
     V3D m_mount_t = V3D::Zero();     // 雷达在 base 系的安装平移 (t_base_lidar)
     std::atomic<int> m_handover_good{0};         // 3D 接管连续稳定帧数 (worker)
     /// 把 2D base 位姿换成核心的 lidar 位姿; z 用当前地图地面 + 安装高. false=无 2D.

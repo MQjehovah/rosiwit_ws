@@ -258,8 +258,15 @@ void BackendWorker::optimizeAndPublishAnchor() {
     if (!m_backend) return;
     if (!m_backend->optimize()) return;
     std::vector<PoseStamped> corrected;
-    if (!m_backend->getUpdatedPoses(corrected) || corrected.empty()) return;
-    if (!m_map_mgr) return;
+    if (!m_backend->getUpdatedPoses(corrected) || corrected.empty()) {
+        // 优化已提交但取不到修正位姿时必须回滚，保持后端/地图/回环库同一坐标系。
+        m_backend->rollbackLastOptimize();
+        return;
+    }
+    if (!m_map_mgr) {
+        m_backend->rollbackLastOptimize();
+        return;
+    }
     // 地图管理器可能因锚点跳变/时间匹配失败而拒绝本次修正. 只有它接受了重建, 才能把
     // 同一批修正位姿回写给 loop closure 和 anchor; 被拒绝时后端也回到优化前 ——
     // 后端/地图/回环库三方始终在同一坐标系, 下一次回环检测不会用两套位姿做匹配.
@@ -479,6 +486,8 @@ bool SlamPipeline::init(const std::string& config_path) {
         }
         m_anchor = std::make_shared<AnchorState>();
         m_backend_worker = std::make_shared<BackendWorker>(m_backend, m_map_mgr, m_loop, m_anchor);
+        if (m_mode == PipelineMode::MAPPING)
+            m_backend_worker->setAutosave(300.0, "/tmp/rosiwit_slam_autosave_map.pcd");
         m_backend_worker->start();
     };
     auto createLoopClosure = [&](const std::string& key) {
@@ -539,13 +548,12 @@ bool SlamPipeline::init(const std::string& config_path) {
     if (!m_backend_worker && (m_backend || m_map_mgr)) {
         m_anchor = std::make_shared<AnchorState>();
         m_backend_worker = std::make_shared<BackendWorker>(m_backend, m_map_mgr, m_loop, m_anchor);
+        if (m_mode == PipelineMode::MAPPING)
+            m_backend_worker->setAutosave(300.0, "/tmp/rosiwit_slam_autosave_map.pcd");
         m_backend_worker->start();
     }
-
-    // 建图模式: 每 5 分钟落一次 PCD checkpoint。路径固定覆盖, 不产生大量文件;
-    // 最终仍由 save_map 写正式地图。进程被 OOM/kill 时至少保留最近 checkpoint。
+    // 建图模式: 自动检查点在 worker 启动前配置完成，避免首轮竞态。
     if (m_backend_worker && m_mode == PipelineMode::MAPPING) {
-        m_backend_worker->setAutosave(300.0, "/tmp/rosiwit_slam_autosave_map.pcd");
         std::cout << "[SlamPipeline] mapping autosave every 300s -> /tmp/rosiwit_slam_autosave_map.pcd"
                   << std::endl;
     }
@@ -935,7 +943,7 @@ void SlamPipeline::handleLocalization(const LocFrame& lf) {
     const auto t0 = std::chrono::steady_clock::now();
     // 帧龄: 这帧在 m_loc_buf 里等了多久 (入队 -> 开始处理)。≈0 = 跟得上; 接近/超过帧周期 = 在积压。
     const double age_ms = std::chrono::duration<double, std::milli>(t0 - lf.t_enqueue).count();
-    m_localization->onLidar(f);
+    if (!m_localization->processLidar(f)) return;
     // 单帧 S2M 端到端耗时 (含去畸变/局部图/配准/融合): 预算 100 ms
     {
         const double ms = std::chrono::duration<double, std::milli>(

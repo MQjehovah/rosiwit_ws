@@ -79,12 +79,15 @@ TEST(PoseFusion, OdomSlipDetectedBetweenMatches) {
 
     const PoseStamped p = MakePose(0.0);
     f.reset(p);
-    f.onOdom(MakePose(0.0));                                    // 建立 odom 锚点
-    f.onMatch(MakePose(0.1), SmallCov(), MatchResult{});        // 匹配 1: 原点
-    f.onOdom(MakePose(0.1, 0.20));                              // odom 报前进 0.20 m
-    f.onMatch(MakePose(0.2, 0.02), SmallCov(), MatchResult{});   // 匹配 2: 只前进 0.02 m
+    MatchResult res;
+    res.trans_observability_valid = true;
+    res.trans_ratio = 1.0;
+    f.onOdom(MakePose(0.1, 0.0));                               // 与匹配 1 同时刻
+    f.onMatch(MakePose(0.1), SmallCov(), res);                  // 匹配 1: 原点
+    f.onOdom(MakePose(0.2, 0.20));                              // odom 报前进 0.20 m
+    f.onMatch(MakePose(0.2, 0.02), SmallCov(), res);            // 匹配 2: 只前进 0.02 m
 
-    f.onOdom(MakePose(0.2, 0.20));                              // 消费上面的权重
+    f.onOdom(MakePose(0.3, 0.20));                              // 消费上面的权重
     EXPECT_LT(f.diag().odom_weight, 0.2);
 }
 
@@ -96,13 +99,43 @@ TEST(PoseFusion, OdomWeightStaysHighWhenMatchesAgree) {
 
     const PoseStamped p = MakePose(0.0);
     f.reset(p);
-    f.onOdom(MakePose(0.0));
-    f.onMatch(MakePose(0.1), SmallCov(), MatchResult{});
-    f.onOdom(MakePose(0.1, 0.10));
-    f.onMatch(MakePose(0.2, 0.10), SmallCov(), MatchResult{});
-
+    MatchResult res;
+    res.trans_observability_valid = true;
+    res.trans_ratio = 1.0;
+    f.onOdom(MakePose(0.1, 0.0));
+    f.onMatch(MakePose(0.1), SmallCov(), res);
     f.onOdom(MakePose(0.2, 0.10));
+    f.onMatch(MakePose(0.2, 0.10), SmallCov(), res);
+
+    f.onOdom(MakePose(0.3, 0.10));
     EXPECT_GT(f.diag().odom_weight, 0.9);
+}
+
+// P0-1 回归：观测时间晚于最新 IMU 时，零新息不能因为状态时钟/外推重复积分而多转一段。
+TEST(PoseFusion, FutureObservationDoesNotDoubleCountExtrapolation) {
+    EkfPoseFusion f;
+    PoseFusionConfig cfg;
+    cfg.up_body = V3D::UnitZ();
+    cfg.up_body_valid = true;
+    cfg.chi2_gate = 0.0;
+    f.configure(cfg);
+    f.reset(MakePose(0.0));
+    double t = 0.0;
+    for (int i = 0; i < 800; ++i) {     // 4.0s @200Hz, 0.6 rad/s
+        t += 0.005;
+        IMUSample s;
+        s.time = t;
+        s.gyro = V3D(0.0, 0.0, 0.6);
+        s.acc = V3D(0.0, 0.0, 9.81);
+        f.onImu(s);
+    }
+    const double t_obs = t + 0.030;
+    const PoseStamped prediction = f.predict(t_obs);
+    const double yaw_before = std::atan2(prediction.rot(1, 0), prediction.rot(0, 0));
+    f.onMatch(prediction, SmallCov(), MatchResult{});
+    const double yaw_after = std::atan2(f.predict(t_obs).rot(1, 0), f.predict(t_obs).rot(0, 0));
+    // 零新息仅允许极小数值误差；旧实现会额外加入 30ms 转角 ~0.018 rad。
+    EXPECT_NEAR(yaw_after, yaw_before, 1e-4);
 }
 
 // 模式切出 LOCALIZATION / 重定位时，相对观测的锚点必须清空，

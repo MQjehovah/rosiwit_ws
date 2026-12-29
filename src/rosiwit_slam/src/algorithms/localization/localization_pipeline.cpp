@@ -2569,8 +2569,36 @@ std::string LocalizationPipeline::describe() const {
            " accept_mode=" + std::to_string(m_accept_cfg.mode);
 }
 
-void LocalizationPipeline::updateSnapshotLocked() {
+namespace {
+double scanWallNow() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+constexpr double kScanTimeout = 1.0;  // 与 ROS 高频位姿的新鲜度上限一致
+}
+
+bool LocalizationPipeline::scanTimedOutLocked() const {
+    if (m_scan_stamp < 0.) return false;
+    const double latest = std::max(m_imu_stamp.load(), m_wheel_stamp.load());
+    return latest - m_scan_stamp > kScanTimeout || scanWallNow() - m_scan_wall > kScanTimeout;
+}
+
+bool LocalizationPipeline::scanExpiredLocked() const {
+    return m_recovery_needed > 0 || scanTimedOutLocked();
+}
+
+void LocalizationPipeline::updateSnapshotLocked(double stamp, double wall, bool confirmed) {
     std::lock_guard<std::mutex> lk(m_snapshot_mu);
+    if (stamp >= 0.) {
+        // 仅有效扫描续期。断流后要求连续两次有效定位，避免单帧误匹配解除告警。
+        if (scanTimedOutLocked() || (m_scan_stamp >= 0. && stamp - m_scan_stamp > kScanTimeout))
+            m_recovery_needed = 2;
+        m_scan_stamp = stamp;
+        m_scan_wall = wall;
+        if (m_recovery_needed > 0)
+            m_recovery_needed = confirmed && !scanTimedOutLocked() ? m_recovery_needed - 1 : 2;
+    } else if (m_recovery_needed > 0) {
+        m_recovery_needed = 2;
+    }
     m_snapshot_pose = m_pose;
     m_snapshot_from_2d = m_snapshot_2d_fresh;
     m_snapshot_abs_time = m_abs_time;
@@ -2779,10 +2807,13 @@ void LocalizationPipeline::exitElevatorPrimary(const char* reason, double frame_
 bool LocalizationPipeline::elevator2dLidarPose(double frame_time, PoseStamped& out) const {
     if (!m_2d_valid.load() || !m_base_r_valid) return false;
     PoseStamped b;
+    std::uint64_t pose_gen = 0;
     {
         std::lock_guard<std::mutex> lk(m_2d_mu);
         b = m_2d_pose;
+        pose_gen = m_2d_map_gen;
     }
+    if (pose_gen != m_map_gen.load()) return false;   // 旧地图代次的 2D 缓存不得使用
     if (!(b.time > 0.0 && std::fabs(frame_time - b.time) < m_abs_cfg.window)) return false;
     if (!std::isfinite(b.trans.x()) || !std::isfinite(b.trans.y()) ||
         !std::isfinite(b.rot(1, 0))) {
@@ -2948,9 +2979,15 @@ void LocalizationPipeline::resetMapTrackingState() {
     m_out_lim_bypass = true;
     m_elevator_lock.store(false);
     m_handover_good = 0;
+    m_scan_watermark = -1.;
+    m_imu_stamp = m_wheel_stamp = -1.;
     m_abs_map_t0 = -1.0;      // 换图后第一帧重新记时间基准 (E03: 早于它的观测属于旧图)
     m_abs_big_tracker.reset();
     m_2d_valid.store(false);
+    {
+        std::lock_guard<std::mutex> lk(m_2d_mu);
+        m_2d_map_gen = 0;
+    }
     m_has_abs = false;
     m_abs_time = -1.0;
     m_fixed_z = -1.0;
@@ -2979,6 +3016,8 @@ void LocalizationPipeline::resetMapTrackingState() {
     }
     {
         std::lock_guard<std::mutex> lk(m_snapshot_mu);
+        m_scan_stamp = m_scan_wall = -1.;
+        m_recovery_needed = 0;
         m_snapshot_valid = false;
         m_snapshot_confidence = 0.0;
     }
@@ -3602,6 +3641,8 @@ void LocalizationPipeline::setInitPose(const PoseStamped& pose) {
 }
 
 void LocalizationPipeline::onImu(const IMUSample& s) {
+    if (!std::isfinite(s.time) || !s.acc.allFinite() || !s.gyro.allFinite()) return;
+    m_imu_stamp.store(s.time);
     if (m_quality_enabled) m_quality.onImu(s);
     if (m_independent_motion) m_raw_motion.onImu(s);
     {
@@ -3649,6 +3690,8 @@ void LocalizationPipeline::requestRelocalization() {
 }
 
 void LocalizationPipeline::onOdom(const PoseStamped& odom) {
+    if (!std::isfinite(odom.time) || !odom.rot.allFinite() || !odom.trans.allFinite()) return;
+    m_wheel_stamp.store(odom.time);
     if (m_independent_motion) m_raw_motion.onOdom(odom);
     // 单一开关: localization.odom_mode: fuse. none 时既不给运动先验, 也不给融合层.
     if (m_quality_enabled) m_quality.onWheel(odom);
@@ -4929,7 +4972,10 @@ bool LocalizationPipeline::acceptMatch(const MatchResult& res, const CloudType::
         // 新息协方差 = P_prior + R (NEES 的标准口径)。只用 R 会把"走廊里已经涨大的
         // 先验不确定度"忽略掉: 出走廊/特征处的锚回新息就是累计漂移, 会被当成离群拒掉。
         Eigen::Matrix<double, 6, 6> P_prior;
-        if (m_fusion && m_fusion->getCov(P_prior)) C += P_prior;
+        {
+            std::lock_guard<std::mutex> fk(m_fusion_mu);
+            if (m_fusion && m_fusion->getCov(P_prior)) C += P_prior;
+        }
         // 对应点少时 GICP 的协方差被低估 (残差平方口径), 常数 floor 会把
         // 0.04m 的正常修正判成离群 (实测旋转时连续 coast 28 帧). 这里按
         // 对应点数放大 floor: n=ref 时系数 1, n 越小越宽松 (上限 6 倍方差).
@@ -4998,7 +5044,12 @@ bool LocalizationPipeline::acceptMatch(const MatchResult& res, const CloudType::
             along_cap = std::numeric_limits<double>::infinity();
         } else if (have_weak && m_accept_cfg.anchor_innov_sigma > 0.0) {
             Eigen::Matrix<double, 6, 6> P;
-            if (m_fusion && m_fusion->getCov(P)) {
+            bool got_p = false;
+            {
+                std::lock_guard<std::mutex> fk(m_fusion_mu);
+                if (m_fusion && m_fusion->getCov(P)) got_p = true;
+            }
+            if (got_p) {
                 const double var = (weak.transpose() * P.block<3, 3>(3, 3) * weak)(0, 0);
                 along_cap = std::max(along_cap,
                                      m_accept_cfg.anchor_innov_sigma *
@@ -5374,7 +5425,10 @@ size_t LocalizationPipeline::settleSubmap(SettleReason why, const PoseStamped& a
     return n;
 }
 
-void LocalizationPipeline::onLidar(const LidarFrame& f) {
+bool LocalizationPipeline::processLidar(const LidarFrame& f) {
+    const double wall = scanWallNow();
+    if (!std::isfinite(f.start_time) || !std::isfinite(f.end_time) ||
+        f.end_time < 0. || f.start_time > f.end_time) return false;
     // 帧耗时分解 (frame_perf.h): 入口 -> 拿到状态锁 -> 匹配前 / 后 -> 出口 (含所有提前 return)。
     if (!m_frame_perf) m_frame_perf.reset(new FramePerf());
     struct PerfGuard {
@@ -5386,6 +5440,41 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
     // 高频输出 predictAt 只走 m_prior_mu, 因此不会被这里的长耗时阻塞.
     std::lock_guard<std::mutex> state_lk(m_state_mu);
     m_frame_perf->locked();
+    if (f.end_time <= m_scan_watermark + 1e-6) {
+        // 单个旧包不能触发时钟复位。回放重启需另一传感器也已切换到新时间轴。
+        const auto aligned = [&](double t) { return t >= 0. && std::abs(t - f.end_time) < 0.25; };
+        if (m_scan_watermark - f.end_time <= kScanTimeout ||
+            !(aligned(m_imu_stamp.load()) || aligned(m_wheel_stamp.load()) ||
+              (m_has_abs && aligned(m_abs_time)))) return false;
+        m_out_lim_valid = m_have_prev_out = m_deskew_prev_valid = false;
+        m_match_consensus.reset();
+        m_pose.time = f.end_time;
+        {
+            std::lock_guard<std::mutex> lk(m_prior_mu);
+            if (m_prior) m_prior->resetPose(m_pose);
+        }
+        // 清除尚未进入新时间轴的辅助时钟，防止旧戳持续触发断流。
+        if (!aligned(m_imu_stamp.load())) m_imu_stamp.store(-1.);
+        if (!aligned(m_wheel_stamp.load())) m_wheel_stamp.store(-1.);
+        {
+            std::lock_guard<std::mutex> lk(m_fusion_mu);
+            if (m_fusion) m_fusion->reset(m_pose);
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_snapshot_mu);
+            m_scan_stamp = m_scan_wall = -1.;
+            m_recovery_needed = 0;
+        }
+    }
+    m_scan_watermark = f.end_time;
+    bool confirmed = false;
+    processOrderedLidar(f, confirmed);
+    const bool valid = m_map && f.cloud && !f.cloud->empty();
+    updateSnapshotLocked(valid ? f.end_time : -1., wall, confirmed);
+    return true;
+}
+
+void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confirmed) {
     // 电梯相位与姿态锁 (2026-12-09 / 2026-12-25 E01): 每帧推进"请求退出 -> ExitPending",
     // 进梯捕获 z/roll/pitch 锁, 交接结束 (确认接管 / 超时) 才释放.
     updateElevatorPhaseOnFrame(f.end_time);
@@ -5403,12 +5492,6 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         }
         m_abs_map_t0 = (f.start_time >= 0.0 && f.start_time <= f.end_time) ? f.start_time : f.end_time;
     }
-    // 快照守卫：任何 return（包括长时间全局重定位）都会把最后状态发布给 ROS 层，
-    // 但 getStatus/getPose 不再等待 m_state_mu。
-    struct SnapshotGuard {
-        LocalizationPipeline* self;
-        ~SnapshotGuard() { self->updateSnapshotLocked(); }
-    } snapshot_guard{this};
     m_snapshot_2d_fresh = false;
     {
         bool pending_init = false;
@@ -5616,10 +5699,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         std::lock_guard<std::mutex> prior_lk(m_prior_mu);
         guess = m_prior->predict(f.end_time);
         planarizePose(guess);   // 先验也只保留 yaw, 不回传 z/roll/pitch 漂移
-        // ★管线的 guess 必须和输出位姿在同一姿态基准上: 下游处处拿 guess 与 out_pose/res.pose 相减
-        //   (写图稳定性门 corr_deg<=1°, 子图重锚 corr_deg>1.5°, 子图锚点, 滞后诊断, 扫描预处理/去畸变 ...)。
-        //   只有输出也带倾斜 (tilt_output) 时 guess 才带; 默认 (只进猜测) 的倾斜在交给匹配器时才加 (见 match 调用处)。
-        if (!m_lock_roll_pitch && m_tilt_output) guess.rot = m_map_tilt * guess.rot;
+        // planarizePose 已按 tilt_output 施加倾角，不能再次左乘。
     }
     // 大变化区 (2026-12-27, P4): 记下运动先验在匹配前给出的这一帧位移, 写图门前与匹配位移比较 (短窗运动一致)。
     // 此时 m_pose 还是上一帧的输出位姿。
@@ -5813,6 +5893,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
 
     MatchResult res;
     PoseStamped raw_structure;
+    bool use_raw_tilt = false;
     bool raw_pure = false;
     bool accepted = false;
     const char* reject_reason = "not_run";
@@ -6009,10 +6090,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 stale ? m_maintainer->unmatchableSnapshot() : nullptr, stale ? m_maintainer->voxelSize() : 0.));
         }
         const bool ok = m_matcher->match(match_scan, guess_m, res);
-        if (m_quality_enabled && ok && !m_cached_target_joint && !m_on_submap) {
-            raw_structure = res.pose;
-            raw_pure = true;
-        }
+        // 平面化会丢掉横滚/俯仰。原始姿态仅在最终采纳对应 3D 观测时用于学习。
+        if (ok) raw_structure = res.pose;
+        raw_pure = m_quality_enabled && ok && !m_cached_target_joint && !m_on_submap;
         m_frame_perf->matchEnd(res);
         if (kDumpTurnMax > 0) {
             static int turn_res_n = 0;
@@ -6135,9 +6215,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             }
         }
         // 匹配结果同样锁成 x/y/yaw + 固定安装姿态 (z/roll/pitch 弱观测, 不允许漂)。
-        // lock_roll_pitch=false 时 roll/pitch 换成"慢估计的地图倾斜": 先用本帧匹配更新估计, 再重建姿态。
+        // 先按旧倾斜估计平面化，供接受判定使用；地图倾斜学习放到最终 accepted 之后，
+        // 避免被拒帧/融合拒收帧污染地图倾斜状态。
         if (ok && res.converged) {
-            if (res.fitness >= 0.6) updateMapTilt(res.pose, res.tilt_cov);
             planarizePose(res.pose);
         }
         // [LocProbe] 逐帧诊断: 帧时间 + 可见点/参与点/内点 + fitness + guess/res 完整位姿;
@@ -6187,6 +6267,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         } else {
             m_match_consensus.cancelPending();  // 缺少独立观测时打断连续计数
         }
+        use_raw_tilt = accepted && !keep_prior && res.converged;
         out_pose = (accepted && !keep_prior) ? res.pose : guess;
 
         // ---- 冻结逃逸 (2026-11-25) ----
@@ -6320,6 +6401,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                 PoseStamped proj = res.pose;
                 proj.rot = Rn * guess.rot;
                 proj.trans = guess.trans + e2.tail<3>();
+                // 六维退化投影可能混入旋转/平移，覆盖 planarizePose 已锁定的高度/倾斜；
+                // 统一在投影后再次按平面约定约束，避免 lock_zrp 被绕过。
+                planarizePose(proj);
                 res.pose = proj;
                 out_pose = proj;
                 static int dprobe = 0;
@@ -6507,6 +6591,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
         m_last_accepted = out_pose;
         m_have_last_accepted = true;
         m_initialized = true;
+        confirmed = true;
         m_last_match = res;
         m_last_match.pose = out_pose;
         return;
@@ -7739,6 +7824,9 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
                     ekf->onWeakMatch(out_pose);
                 else m_prior->onMatch(out_pose);
             }
+            if (use_raw_tilt && !reanchor_applied_this_frame && !m_abs_strong &&
+                !m_elevator_lock.load() && res.fitness >= 0.6 && res.tilt_cov.allFinite())
+                updateMapTilt(raw_structure, res.tilt_cov);
             m_last_accepted = out_pose;      // 逸出保护用的回退锚点
             m_have_last_accepted = true;
         }
@@ -7878,6 +7966,7 @@ void LocalizationPipeline::onLidar(const LidarFrame& f) {
             }
         }
     }
+    confirmed = accepted || m_abs_strong || m_abs_tracking;
     m_out_lim_prev = out_pose;
     m_out_lim_valid = true;
     m_pose = out_pose;
@@ -9318,7 +9407,8 @@ std::string LocalizationPipeline::debugStatsJson() {
 }
 
 ILocalization::Status LocalizationPipeline::getStatus() {
-    return m_status.load();
+    std::lock_guard<std::mutex> lk(m_snapshot_mu);
+    return scanExpiredLocked() ? LOST : m_status.load();
 }
 
 bool LocalizationPipeline::priorUncertainty(double& xy_sigma, double& yaw_sigma) const {
@@ -9343,17 +9433,27 @@ bool LocalizationPipeline::getPose(PoseStamped& out) {
     return true;
 }
 
-bool LocalizationPipeline::getPoseWithCov(PoseStamped& out, Eigen::Matrix<double, 6, 6>& cov) {    std::lock_guard<std::mutex> lk(m_snapshot_mu);
+bool LocalizationPipeline::getPoseWithCov(PoseStamped& out, Eigen::Matrix<double, 6, 6>& cov) {
+    std::lock_guard<std::mutex> lk(m_snapshot_mu);
     // LOST/未初始化必须返回 false：ROS 层的 LostMonitor 用它判断“当前是否可信”。
     // getPose() 在定位成功后 LOST 仍可返回最后有效位姿，供界面保持最后位置显示。
-    if (!m_snapshot_valid || m_status.load() == LOST) return false;
+    if (!m_snapshot_valid || m_status.load() == LOST || scanExpiredLocked()) return false;
     out = m_snapshot_pose;
     cov = m_snapshot_cov;
     return true;
 }
 
 bool LocalizationPipeline::predictAt(double t, PoseStamped& out) {
-    if (!m_initialized || !m_prior) return false;
+    if (!m_initialized || !m_prior || !std::isfinite(t)) return false;
+    {
+        std::lock_guard<std::mutex> lk(m_snapshot_mu);
+        if (scanExpiredLocked()) return false;
+        if (!m_elevator_2d_primary.load() && m_snapshot_valid && !m_snapshot_from_2d &&
+            std::abs(m_snapshot_pose.time - t) <= 1e-6) {
+            out = m_snapshot_pose;
+            return true;
+        }
+    }
     if (m_elevator_2d_primary.load()) {
         // 2D 主模式下禁止 3D 影子预测覆盖主位姿。
         std::lock_guard<std::mutex> lk(m_snapshot_mu);
@@ -9366,10 +9466,13 @@ bool LocalizationPipeline::predictAt(double t, PoseStamped& out) {
     // direct: 沿用运动先验预测 (与改造前一致)。
     if (m_fusion && m_fusion->name() != "direct") {
         std::lock_guard<std::mutex> fk(m_fusion_mu);
+        const auto* ekf = dynamic_cast<const EkfPoseFusion*>(m_fusion.get());
+        if (ekf && !ekf->covers(t)) return false;
         out = m_fusion->predict(t);
     } else {
         std::lock_guard<std::mutex> prior_lk(m_prior_mu);
-        out = m_prior->predict(t);   // 运动先验(IMU)从最后校正位姿传播
+        out = m_prior->predict(t);
+        if (std::abs(out.time - t) > 1e-6) return false;
     }
     // 电梯姿态锁 (2026-12-25 E04): 帧输出端 planarizePose 把 z/roll/pitch 锁在进梯值, 高频预测
     // 执行同一条约束 —— 否则两路输出的 z/姿态可以各走各的.
@@ -9468,6 +9571,7 @@ void LocalizationPipeline::onAbsolute(const PoseStamped& pose,
     {
         std::lock_guard<std::mutex> lk2(m_2d_mu);
         m_2d_pose = pose;
+        m_2d_map_gen = m_map_gen.load();
     }
     m_2d_valid.store(true);
 }

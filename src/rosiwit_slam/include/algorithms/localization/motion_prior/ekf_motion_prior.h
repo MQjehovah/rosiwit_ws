@@ -114,6 +114,8 @@ private:
     double m_still_s = 0.0;              // 静止零偏吸收的连续计时(s)
     bool m_have_odom = false;
     double m_odom_yaw_rate = 0.0;
+    bool m_wheel_rate_valid = false;
+    bool wheelsStill(double t) const;
     double m_gyro_yaw_rate = 0.0;
 
     // match 间隔 (速度弱观测)
