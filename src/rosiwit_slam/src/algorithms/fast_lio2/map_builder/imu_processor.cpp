@@ -243,44 +243,58 @@ void IMUProcessor::undistort(SyncPackage &package)
 
     dt = propagate_time_end - std::max(imu_time_end, m_last_propagate_end_time);
     if (dt > std::min(max_prop_dt, rosiwit_slam::kImuGapSeconds)) dt = 0.0;
-    if (dt > 0.0) m_kf->predict(inp, dt, m_Q);
-    m_kf->x().clampPhysical();
+    if (dt > 0.0) {
+        m_kf->predict(inp, dt, m_Q);
+        m_kf->x().clampPhysical();
+        m_last_gyro = inp.gyro - m_kf->x().bg;
+        m_last_acc = m_kf->x().r_wi * (inp.acc - m_kf->x().ba) + m_kf->x().g;
+        m_poses_cache.emplace_back(propagate_time_end - cloud_time_begin,
+                                   m_last_acc, m_last_gyro, m_kf->x().v,
+                                   m_kf->x().t_wi, m_kf->x().r_wi);
+    } else {
+        m_kf->x().clampPhysical();
+    }
     m_last_imu = lastSampleAtOrBefore(m_imu_cache, propagate_time_end);
     m_last_propagate_end_time = propagate_time_end;
 
     // 去畸变开关: 仿真雷达(如 Gazebo GPU ray)一帧是瞬时快照且没有逐点时间,
     // 强行按扫描周期摊开再补偿反而会引入假旋转. 关闭后仍保留上面的 IMU 传播.
-    if (!m_config.undistort_enable) return;
+    if (!m_config.undistort_enable || !package.cloud || package.cloud->empty() ||
+        m_poses_cache.size() < 2) return;
+    auto& points = package.cloud->points;
+    const double duration = propagate_time_end - cloud_time_begin;
+    if (!(duration > 0.) || std::none_of(points.begin(), points.end(), [duration](const PointType& p) {
+            return p.curvature > 0.f && p.curvature <= 1000. * duration + .001;
+        })) return;  // 全零时间的瞬时云不能整帧当作扫描起点。
 
-    M3D cur_r_wi = m_kf->x().r_wi;
-    V3D cur_t_wi = m_kf->x().t_wi;
-    M3D cur_r_il = m_kf->x().r_il;
-    V3D cur_t_il = m_kf->x().t_il;
-    auto it_pcl = package.cloud->points.end() - 1;
-
-    for (auto it_kp = m_poses_cache.end() - 1; it_kp != m_poses_cache.begin(); it_kp--)
-    {
-        auto head = it_kp - 1;
-        auto tail = it_kp;
-
-        M3D imu_r_wi = head->rot;
-        V3D imu_t_wi = head->trans;
-        V3D imu_vel = head->vel;
-        V3D imu_acc = tail->acc;
-        V3D imu_gyro = tail->gyro;
-
-        for (; it_pcl->curvature / double(1000) > head->offset; it_pcl--)
-        {
-            dt = it_pcl->curvature / double(1000) - head->offset;
-            V3D point(it_pcl->x, it_pcl->y, it_pcl->z);
-            M3D point_rot = imu_r_wi * Sophus::SO3d::exp(imu_gyro * dt).matrix();
-            V3D point_pos = imu_t_wi + imu_vel * dt + 0.5 * imu_acc * dt * dt;
-            V3D p_compensate = cur_r_il.transpose() * (cur_r_wi.transpose() * (point_rot * (cur_r_il * point + cur_t_il) + point_pos - cur_t_wi) - cur_t_il);
-            it_pcl->x = p_compensate(0);
-            it_pcl->y = p_compensate(1);
-            it_pcl->z = p_compensate(2);
-            if (it_pcl == package.cloud->points.begin())
-                break;
+    const auto& state = m_kf->x();
+    const M3D end_from_world = state.r_il.transpose() * state.r_wi.transpose();
+    const V3D end_origin = state.t_wi + state.r_wi * state.t_il;
+    // 每个点只处理一次。时间有序时线性推进，乱序回波单独查找区间，不改变点序。
+    size_t next = 1;
+    for (auto& p : points) {
+        const double t = p.curvature * .001;
+        if (!std::isfinite(t) || t < 0. || t >= duration ||
+            t < m_poses_cache.front().offset || t > m_poses_cache.back().offset) continue;
+        if (t < m_poses_cache[next - 1].offset) {
+            next = std::lower_bound(m_poses_cache.begin() + 1, m_poses_cache.end(), t,
+                                    [](const Pose& pose, double time) { return pose.offset < time; })
+                   - m_poses_cache.begin();
         }
+        while (next + 1 < m_poses_cache.size() && m_poses_cache[next].offset < t) ++next;
+        const auto& head = m_poses_cache[next - 1];
+        const auto& tail = m_poses_cache[next];
+        const double span = tail.offset - head.offset;
+        if (!(span > 0.)) continue;
+        const double u = (t - head.offset) / span;
+        // 与 IESKF::predict 的位置增量一致，避免相邻积分段边界处平移不连续。
+        const V3D pos = head.trans + u * (tail.trans - head.trans);
+        const V3D point = state.r_il * V3D(p.x, p.y, p.z) + state.t_il;
+        const V3D omega_dt = tail.gyro * (u * std::min(span, max_prop_dt));
+        const V3D world = head.rot * (Sophus::SO3d::exp(omega_dt) * point) + pos;
+        const V3D result = end_from_world * (world - end_origin);
+        p.x = result.x();
+        p.y = result.y();
+        p.z = result.z();
     }
 }

@@ -560,6 +560,78 @@ TEST(MappingImu, SplitsLookaheadIntervalAtScanEnd) {
     EXPECT_NEAR(std::atan2(rot(1, 0), rot(0, 0)), 0.04, 1e-8);
 }
 
+TEST(MappingImu, DeskewsEachTimedReturnOnceIncludingZeroAndUnsortedPoints) {
+    Config cfg;
+    cfg.imu_calib_samples = 3;
+    cfg.undistort_enable = true;
+    auto kf = std::make_shared<IESKF>();
+    IMUProcessor processor(cfg, kf);
+    SyncPackage init;
+    init.cloud_end_time = 10.;
+    const V3D gravity(0, 0, 9.81);
+    for (double t : {9.98, 9.99, 10.})
+        init.imus.emplace_back(gravity, V3D::Zero(), t);
+    ASSERT_TRUE(processor.initialize(init));
+    kf->x().r_il = M3D::Identity();
+    kf->x().t_il.setZero();
+    kf->x().v = V3D::UnitX();
+    for (int i = 0; i < 3; ++i) {
+        SyncPackage frame;
+        frame.cloud_start_time = 10. + .1*i;
+        frame.cloud_end_time = 10. + .1*(i+1);
+        for (int j = 1; j <= 5; ++j) {
+            double t = frame.cloud_start_time + .02*j;
+            frame.imus.emplace_back(gravity, V3D::Zero(), t);
+        }
+        frame.cloud.reset(new CloudType);
+        for (float ms : {i == 0 ? 0.f : 75.f, 85.f, 20.f, 100.f}) {
+            PointType p{};
+            p.curvature = i == 2 ? 0.f : ms;
+            p.x = i == 2 ? 3.f : 3.f - ms/1000.f;
+            frame.cloud->push_back(p);
+        }
+        processor.undistort(frame);
+        for (const auto& p : frame.cloud->points)
+            EXPECT_NEAR(p.x, i == 2 ? 3. : 2.9, 1e-5) << "frame " << i << ", t_ms=" << p.curvature;
+    }
+}
+
+TEST(MappingImu, DeskewUsesLidarLeverAndRotationThroughFrameEnd) {
+    Config cfg;
+    cfg.imu_calib_samples = 3;
+    cfg.undistort_enable = true;
+    auto kf = std::make_shared<IESKF>();
+    IMUProcessor processor(cfg, kf);
+    SyncPackage init;
+    init.cloud_end_time = 10.;
+    const V3D gravity(0, 0, 9.81);
+    for (double t : {9.98, 9.99, 10.})
+        init.imus.emplace_back(gravity, V3D::Zero(), t);
+    ASSERT_TRUE(processor.initialize(init));
+    const M3D mount = Eigen::AngleAxisd(.7, V3D::UnitY()).toRotationMatrix();
+    const V3D lever(.25, .1, .8), target(4., .7, 1.);
+    kf->x().r_il = mount;
+    kf->x().t_il = lever;
+    SyncPackage f;
+    f.cloud_start_time = 10.;
+    f.cloud_end_time = 10.1;
+    f.cloud.reset(new CloudType);
+    for (double t : {10., 10.02, 10.04, 10.06, 10.08})
+        f.imus.emplace_back(gravity, V3D::UnitZ(), t);
+    const auto lidarPoint = [&](double t) -> V3D {
+        return mount.transpose() * (Eigen::AngleAxisd(-t, V3D::UnitZ()) * target - lever);
+    };
+    for (float ms : {0.f, 10.f, 95.f, 50.f, 100.f}) {
+        const auto q = lidarPoint(ms * .001);
+        PointType p{};
+        p.x = q.x(); p.y = q.y(); p.z = q.z(); p.curvature = ms;
+        f.cloud->push_back(p);
+    }
+    processor.undistort(f);
+    for (const auto& p : f.cloud->points)
+        EXPECT_LT((V3D(p.x,p.y,p.z) - lidarPoint(.1)).norm(), 1e-5) << p.curvature;
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
