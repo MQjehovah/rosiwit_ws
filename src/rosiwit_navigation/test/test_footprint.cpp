@@ -60,6 +60,26 @@ Pose2D pose(double x, double y, double yaw)
 
 }  // namespace
 
+TEST(Footprint, InteriorSearchCoversAllQuadrantsOfOffsetChassis)
+{
+  const auto fp = realFootprint();
+  for (int deg = -180; deg <= 180; deg += 5) {
+    const auto p = pose(2.0,-1.0,deg*M_PI/180.);
+    const auto bounds = footprintBounds(fp,p);
+    for (const auto & q : sampleFootprint(fp,.03)) {
+      const double x = p.x + std::cos(p.theta)*q.first - std::sin(p.theta)*q.second;
+      const double y = p.y + std::sin(p.theta)*q.first + std::cos(p.theta)*q.second;
+      EXPECT_GE(x,bounds.min_x-1e-9);
+      EXPECT_LE(x,bounds.max_x+1e-9);
+      EXPECT_GE(y,bounds.min_y-1e-9);
+      EXPECT_LE(y,bounds.max_y+1e-9);
+    }
+  }
+  const auto reversed = footprintBounds(fp,pose(0,0,M_PI));
+  EXPECT_NEAR(reversed.min_x,-.55,1e-9);
+  EXPECT_NEAR(reversed.max_x,.25,1e-9);
+}
+
 TEST(Footprint, SamplesCoverEdgesAndCenter)
 {
   const auto samples = sampleFootprint(realFootprint(), 0.10);

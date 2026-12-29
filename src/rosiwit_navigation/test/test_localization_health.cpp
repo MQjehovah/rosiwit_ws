@@ -77,6 +77,26 @@ TEST(LocalizationHealth, StateGateFourModes)
     0.0, 0.65, false, false), LocalizationHealth::READY);
 }
 
+TEST(LocalizationHealth, PolicyCannotOverrideStaleSourceJumpOrFailure)
+{
+  for (int policy : {1,2}) {
+    for (auto mode : {SlamMode::Mapping, SlamMode::Localization}) {
+      EXPECT_EQ(evaluateLocalizationHealth(true,false,1,mode,0,.65,false,true,policy,policy),
+                LocalizationHealth::HOLD);
+      EXPECT_EQ(evaluateLocalizationHealth(true,true,1,mode,0,.65,true,true,policy,policy),
+                LocalizationHealth::HOLD);
+    }
+    EXPECT_EQ(evaluateLocalizationHealth(true,true,1,SlamMode::Error,0,.65,false,true,policy,policy),
+              LocalizationHealth::LOST);
+  }
+  EXPECT_EQ(evaluateLocalizationHealth(true,true,1,SlamMode::Localization,.94,.65,false,true,1,2),
+            LocalizationHealth::LIMITED);
+  EXPECT_EQ(evaluateLocalizationHealth(true,true,1,SlamMode::Localization,0,.65,false,true,0,2),
+            LocalizationHealth::HOLD);
+  EXPECT_EQ(evaluateLocalizationHealth(true,true,1,SlamMode::Mapping,0,.65,false,true,0,0),
+            LocalizationHealth::READY);
+}
+
 TEST(LocalizationHealth, IndependentMotionRisk)
 {
   rosiwit_navigation::core::MotionRisk r;

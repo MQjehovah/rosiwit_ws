@@ -80,6 +80,7 @@ private:
   mutable std::mutex map_mu_;
   std::shared_ptr<const core::CostmapGrid> costmap_ptr_;
   std::vector<std::pair<double, double>> fp_samples_;   // footprint 采样点 (车体系)
+  std::vector<int> directions_;  // +1 forward, -1 reverse, 0 pending pivot
   size_t idx_ = 0;
   double s_cur_ = 0.0;
   double max_vx_ = 0.4;

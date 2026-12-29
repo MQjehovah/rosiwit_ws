@@ -40,6 +40,8 @@ native_cmd = [None]
 edge_wall = threading.Event()
 base_position = [(0.,0.)]
 map_name = ["floor_A"]
+slam_recovering = threading.Event()
+slam_paused = threading.Event()
 # Melodic uses Python 2. Linux os.times()[4] measures elapsed real time in
 # clock ticks (10 ms here), independent of /clock and wall clock corrections.
 elapsed = getattr(time, "monotonic", lambda: os.times()[4])
@@ -151,7 +153,10 @@ def start_odom():
                 broadcaster.sendTransform(transform)
                 publisher.publish(msg)
                 info.map_name = map_name[0]
-                slam.publish(info)
+                info.location_status = SlamInfo.RECOVERING if slam_recovering.is_set() else SlamInfo.SUCCESS
+                info.matching_degree = 0. if slam_recovering.is_set() else 1.
+                if not slam_paused.is_set():
+                    slam.publish(info)
                 if scan_enabled.is_set():
                     scan.ranges = wall_ranges if edge_wall.is_set() else free_ranges
                     scan.header.stamp = msg.header.stamp
@@ -632,6 +637,32 @@ def main():
               last_cmd["linear"] == 0 and last_cmd["angular"] == 0)
         publish_map(publisher=map_pub)
         rospy.sleep(.3)
+
+    # Continue publishing odometry, scan and TF. Only the localization source
+    # expires, with the last report eligible for the INIT/no-score exception.
+    if (rospy.get_param("/navtest/navtest/require_localization_source", True)
+            and rospy.get_param("/navtest/navtest/localization_init_policy", 1) == 1
+            and rospy.get_param("/navtest/navtest/localization_no_score_policy", 1) == 1):
+        slam_recovering.set()
+        rospy.sleep(.3)
+        client.send_goal(make_goal(6))
+        check("turning with fresh recovering status", wait_until(both_moving))
+        slam_paused.set()
+        try:
+            rospy.sleep(rospy.get_param("/navtest/navtest/slam_info_timeout", 2.) + .4)
+            check("expired recovering status holds both outputs",
+                  client.get_state() == actionlib.GoalStatus.ACTIVE and
+                  native_cmd[0] == (0.,0.) and last_cmd["linear"] == last_cmd["angular"] == 0)
+        finally:
+            slam_recovering.clear()
+            slam_paused.clear()
+        check("fresh status resumes task", wait_until(both_moving))
+        map_name[0] = "floor_after_turn"
+        result = wait_result(client, 3.)
+        check("map switch terminates old motion", result is not None and
+              result.tracking_path_result == -1 and wait_until(lambda:
+              native_cmd[0] == (0.,0.) and last_cmd["linear"] == last_cmd["angular"] == 0))
+        rospy.sleep(.2)
 
     if os.environ.get("NAV_TEST_STALLS") == "1" and not failures:
         inject_stalls(client, second)

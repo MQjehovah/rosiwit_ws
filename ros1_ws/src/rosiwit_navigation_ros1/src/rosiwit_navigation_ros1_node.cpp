@@ -871,7 +871,7 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     pnh_.param<bool>("allow_unknown", allow_unknown_, false);
     pnh_.param<int>("unknown_cost", unknown_cost_, 99);
     // 路径轮廓检查的起点豁免半径: 贴墙/门框起步时, 车自身足迹压在墙上属正常。
-    pnh_.param<double>("path_footprint_check_skip", path_footprint_check_skip_, 0.5);
+    pnh_.param<double>("path_footprint_check_skip", path_footprint_check_skip_, 0.0);
     // 两点导航到点后是否对齐目标航向 (旧行为 false: 只到点, 不管车头朝哪)
     pnh_.param<bool>("two_point_final_rotate", two_point_final_rotate_, false);
     // 路径跟踪 (navi_cmd=3) 走完后是否对齐终点位姿的 yaw
@@ -3497,7 +3497,7 @@ private:
   /// 把一段路径变成 FOLLOW_PATH 任务. apply_back_and_forth=true 时按
   /// back_and_forth_enabled_/cusp_rotate_enabled_ 处理折返 (与旧行为一致).
   void beginFollowPath(const core::Path & core_path_in, bool is_last_segment,
-                       bool apply_back_and_forth)
+                       bool apply_back_and_forth, bool validated_detour = false)
   {
     core::Path core_path = core_path_in;
     if (core_path.points.size() < 2) {
@@ -3532,12 +3532,18 @@ private:
     }
     // 段路径也做一次 ESDF 居中 + 足迹复核: 之前只有 A*/Hybrid 的规划结果做,
     // app 直接下发的 FOLLOW_PATH 分段会绕过, 窄门/贴墙段存在风险.
-    if (path_centering_enabled_) {
+    // FOLLOW_PATH did not necessarily run a global plan. Never inherit a
+    // prior task's cleared start, dynamic obstacle snapshot or old map.
+    core::Costmap follow_map;
+    {
+      std::lock_guard<std::mutex> map_lk(map_mu_);
+      follow_map = planner_costmap_;
+    }
+    // A validated detour already includes the live obstacle layer.
+    // Re-centering against only the static map could move it back into a hit.
+    if (path_centering_enabled_ && !validated_detour) {
       core::CostmapGrid center_grid;
-      {
-        std::lock_guard<std::mutex> map_lk(map_mu_);
-        if (last_planning_costmap_.grid) { center_grid = *last_planning_costmap_.grid; }
-      }
+      if (follow_map.grid) center_grid = *follow_map.grid;
       if (!center_grid.data.empty()) {
         core::ObstacleDistance esdf;
         esdf.update(center_grid);
@@ -3547,7 +3553,7 @@ private:
         if (core::centerPathAlongClearance(&centered, esdf, planner_footprint_, cc)) {
           std::string c_why;
           size_t c_bad = 0;
-          if (pathFootprintClear(centered, &c_why, &c_bad)) {
+          if (pathFootprintClear(centered, &c_why, &c_bad, &follow_map)) {
             core_path = centered;
           } else {
             ROS_WARN("[movebase_iface] centered path rejected: %s @%zu",
@@ -3559,7 +3565,7 @@ private:
     {
       std::string why;
       size_t bad = 0;
-      if (!pathFootprintClear(core_path, &why, &bad)) {
+      if (!pathFootprintClear(core_path, &why, &bad, &follow_map)) {
         ROS_ERROR("[movebase_iface] FOLLOW_PATH footprint check failed: %s @%zu/%zu",
                   why.c_str(), bad, core_path.points.size());
         failTask(movebase::RESULT_PLAN_FAILED, "FAILED_PATH_FOOTPRINT");
@@ -4078,7 +4084,7 @@ private:
 
   void updateFollowProgress()
   {
-    if (!follow_progress_.active()) { return; }
+    if (recovery_stage_ != RecoveryStage::NONE || !follow_progress_.active()) { return; }
     if (!task_active_ && !segment_connection_active_) { return; }
     if (task_active_ && action_task_.kind() != core::ActionKind::FOLLOW_PATH) { return; }
     follow_progress_.update(toCorePose(current_pose_));
@@ -6586,6 +6592,10 @@ private:
     }
     planning_active_ = false;
 
+    // Draining a cancelled planning future during recovery must not restart
+    // the old global planner over a reverse escape or replace its path.
+    if (recovery_stage_ != RecoveryStage::NONE) return;
+
     // 结果属于旧目标: 丢弃。只有"仍在导航且有新目标"时才对最新目标重启规划,
     // 否则 /nav_stop 之后的旧结果会把车重新开出去 (见 stopNavigation 注释)。
     if (active_plan_generation_ == plan_generation_ &&
@@ -7022,6 +7032,8 @@ private:
     // 恢复期间禁止周期重规划, 否则会打断 backoff/rotate 并再次报 Start in obstacle.
     if (recovery_stage_ != RecoveryStage::NONE) return;
     if (!is_navigating_ || is_paused_ || m_need_initial_rotate_ || planning_active_) return;
+    // A pose discontinuity must not reactivate the previous map's goal.
+    if (pose_jump_pending_.load()) return;
     // 只有"规划到目标点"的任务会周期重规划; 跟踪固定路径/旋转/倒车不重规划.
     if (task_active_ &&
         (action_task_.kind() != core::ActionKind::NAVIGATE || action_task_.rotating())) return;
@@ -7064,6 +7076,7 @@ private:
     // (切图、重定位、新目标都会走到这里)。只递增 generation 不够 —— future 还活着,
     // launchReverseEscape 以前会直接复用它。
     ++recovery_plan_gen_;
+    recovery_rot_blocked_since_ = ros::Time();
     discardRecoveryPlan();
     recovery_stage_ = RecoveryStage::NONE;
     recovery_direct_reverse_ = false;
@@ -7101,11 +7114,13 @@ private:
   /// 而车体是 0.55 前 / 0.25 后 —— 它给的路径可能让车头插进墙里 (实测撞上过)。
   /// 这种路径必须拒绝: 宁可后退重规划, 也不能下发。
   bool pathFootprintClear(const core::Path & path, std::string * why = nullptr,
-                          size_t * fail_index = nullptr) const
+                          size_t * fail_index = nullptr,
+                          const core::Costmap * strict_snapshot = nullptr) const
   {
-    std::lock_guard<std::mutex> map_lk(map_mu_);
-    const core::Costmap & snapshot =
-      last_planning_costmap_.data.empty() ? planner_costmap_ : last_planning_costmap_;
+    std::unique_lock<std::mutex> map_lk(map_mu_, std::defer_lock);
+    if (!strict_snapshot) map_lk.lock();
+    const core::Costmap & snapshot = strict_snapshot ? *strict_snapshot :
+      (last_planning_costmap_.data.empty() ? planner_costmap_ : last_planning_costmap_);
     if (path.points.size() < 2) {
       if (why) *why = "invalid_path_geometry";
       return false;
@@ -7121,8 +7136,8 @@ private:
     }
     const core::Costmap & cm = snapshot;
     const double res = cm.resolution;
-    const bool from_fallback = last_plan_used_fallback_.load();
-    const double sample_step = 0.05;
+    const bool from_fallback = strict_snapshot || last_plan_used_fallback_.load();
+    const double sample_step = std::min(0.05, res);
     const core::Footprint & check_fp =
       (from_fallback || planner_footprint_.size() < 3) ? configured_footprint_ : planner_footprint_;
     const double fp_tol = from_fallback ? 0.0 : std::min(0.02, 0.5 * res);
@@ -7133,7 +7148,7 @@ private:
       if (why) *why = "empty_footprint_samples";
       return false;
     }
-    const double skip = std::max(0.0, path_footprint_check_skip_);
+    const double skip = strict_snapshot ? 0.0 : std::max(0.0, path_footprint_check_skip_);
     double prefix_arc = 0.0;
     for (size_t i = 1; i < path.points.size(); ++i) {
       const core::Pose2D & a = path.points[i - 1].pose;
@@ -7142,12 +7157,13 @@ private:
       const double seg_len = std::hypot(dx, dy);
       const double dtheta = normalizeAngle(b.theta - a.theta);
       const int steps = std::max(1, static_cast<int>(std::ceil(std::max(
-        seg_len / 0.08, std::fabs(dtheta) / 0.08))));
+        seg_len / sample_step, std::fabs(dtheta) / 0.05))));
       for (int k = 0; k <= steps; ++k) {
         const double t = static_cast<double>(k) / static_cast<double>(steps);
         const double arc = prefix_arc + t * seg_len;
         // Start exception only for the continuous leading prefix.
-        if (skip > 0.0 && arc <= skip) continue;
+        if (skip > 0.0 && arc <= skip && seg_len > 0 &&
+            !(i+1 == path.points.size() && k == steps)) continue;
         core::Pose2D p;
         p.x = a.x + t * dx;
         p.y = a.y + t * dy;
@@ -7157,19 +7173,11 @@ private:
         // wall can pass through the polygon interior without touching any
         // boundary sample point.
         {
-          double min_lx = 1e9, max_lx = -1e9, min_ly = 1e9, max_ly = -1e9;
-          for (const auto & q : check_fp_tol) {
-            min_lx = std::min(min_lx, q.first); max_lx = std::max(max_lx, q.first);
-            min_ly = std::min(min_ly, q.second); max_ly = std::max(max_ly, q.second);
-          }
-          const int cx0 = static_cast<int>(std::floor(
-            (p.x + c * min_lx - sn * max_ly - cm.origin_x) / res)) - 1;
-          const int cx1 = static_cast<int>(std::floor(
-            (p.x + c * max_lx - sn * min_ly - cm.origin_x) / res)) + 1;
-          const int cy0 = static_cast<int>(std::floor(
-            (p.y + sn * min_lx + c * min_ly - cm.origin_y) / res)) - 1;
-          const int cy1 = static_cast<int>(std::floor(
-            (p.y + sn * max_lx + c * max_ly - cm.origin_y) / res)) + 1;
+          const auto bounds = core::footprintBounds(check_fp_tol, p);
+          const int cx0 = static_cast<int>(std::floor((bounds.min_x-cm.origin_x)/res)) - 1;
+          const int cx1 = static_cast<int>(std::floor((bounds.max_x-cm.origin_x)/res)) + 1;
+          const int cy0 = static_cast<int>(std::floor((bounds.min_y-cm.origin_y)/res)) - 1;
+          const int cy1 = static_cast<int>(std::floor((bounds.max_y-cm.origin_y)/res)) + 1;
           for (int iy = std::max(0, cy0); iy <= std::min(static_cast<int>(cm.height) - 1, cy1); ++iy) {
             for (int ix = std::max(0, cx0); ix <= std::min(static_cast<int>(cm.width) - 1, cx1); ++ix) {
               const int v = cm.data[static_cast<size_t>(iy) * cm.width + ix];
@@ -7225,7 +7233,7 @@ private:
 
   core::Costmap buildStartClearedCostmap(const core::Pose2D & pose,
                                          double margin,
-                                         bool enabled)
+                                         bool enabled, bool require_live = false)
   {
     core::Costmap cm;
     core::CostmapGrid live_grid;
@@ -7234,9 +7242,10 @@ private:
       std::lock_guard<std::mutex> map_lk(map_mu_);
       cm = planner_costmap_;
       const ros::Time now = ros::Time::now();
-      live_fresh = !live_grid_stamp_.isZero() &&
+      live_fresh = !live_grid_stamp_.isZero() && live_grid_stamp_ <= now &&
         (now - live_grid_stamp_).toSec() <= 0.5 &&
         live_grid_.info.width > 0 && !live_grid_.data.empty();
+      if (require_live && !live_fresh) return core::Costmap{};
       if (live_fresh) { live_grid = live_grid_; }
     }
     if (cm.data.empty() || cm.width == 0 || cm.height == 0 ||
@@ -7423,8 +7432,13 @@ private:
         action_task_.kind() != core::ActionKind::FOLLOW_PATH) {
       return false;
     }
-    if (!updateCurrentPose()) return false;
-
+    if (!recovery_planner_ || !recovery_controller_ || !updateCurrentPose()) return false;
+    {
+      std::lock_guard<std::mutex> map_lk(map_mu_);
+      if (planner_costmap_.data.empty()) return false;
+    }
+    publishHardStop();
+    ++path_seq_;  // Invalidate in-flight detours before entering recovery.
     ++recovery_attempts_;
     recovery_started_ = ros::Time::now();
     recovery_start_pose_ = toCorePose(current_pose_);
@@ -7435,14 +7449,6 @@ private:
     is_navigating_ = true;
     m_need_initial_rotate_ = false;
 
-    // Prefer a real reverse escape path over a fixed primitive. A short
-    // reverse-only Hybrid A* plan can back out of a dead end/start collision
-    // while preserving the normal planner's forward policy.
-    if (!(recovery_planner_ && !planner_costmap_.data.empty() && recovery_controller_)) {
-      // 恢复器不可用: 这一轮没有真正开始, 把刚消耗的预算退回去
-      --recovery_attempts_;
-      return false;
-    }
     // 安全停车触发的恢复直接倒车退出，不再先原地旋转（近障时旋转扫掠区
     // 必然被安全层挡住，白等 2s+ 且无法脱困）。普通无运动恢复保持原流程。
     recovery_direct_reverse_ = direct_reverse;
@@ -7486,18 +7492,16 @@ private:
   bool rearClearForBackoff(double dist, bool allow_unobserved = false)
   {
     snapshotScan();
-    const auto & pts = tick_scan_;
+    const auto & pts = tick_safety_override_.empty() ? tick_scan_ : tick_safety_override_;
     const auto stamp = tick_scan_stamp_;
-    if (pts.empty() || stamp.isZero() ||
-        (ros::Time::now() - stamp).toSec() > safety_source_timeout_) {
-      return false;
-    }
+    const auto now = ros::Time::now();
+    if (pts.empty() || stamp.isZero() || stamp > now ||
+        (now - stamp).toSec() > safety_source_timeout_) return false;
     const double yaw = yawFromQuat(current_pose_.pose.orientation);
-    const double cy = std::cos(yaw);
-    const double sy = std::sin(yaw);
-    const double x_far = -(dist + 0.10);
-    const double x_near = -0.28;
-    int hits = 0;
+    const double cy = std::cos(yaw), sy = std::sin(yaw);
+    const auto body = core::footprintBounds(configured_footprint_, core::Pose2D{});
+    const double rear = std::max(.20, -body.min_x);
+    const double half_width = std::max(.40, std::max(-body.min_y,body.max_y) + .05);
     int observed = 0;
     for (const auto & p : pts) {
       if (!std::isfinite(p.x) || !std::isfinite(p.y)) continue;
@@ -7505,10 +7509,11 @@ private:
       const double dy = p.y - current_pose_.pose.position.y;
       const double bx = cy * dx + sy * dy;
       const double by = -sy * dx + cy * dy;
-      if (bx <= -0.20 && std::fabs(by) <= 0.55) ++observed;
-      if (bx <= x_near && bx >= x_far && std::fabs(by) <= 0.40) {
-        if (++hits > 3) { return false; }
-      }
+      if (bx <= -rear && std::fabs(by) <= half_width) ++observed;
+      // Include the rear overhang at the destination. The scan is already
+      // self-filtered, so even a single thin obstacle can veto the motion.
+      if (bx <= 0 && bx >= -(dist + rear + .10) && std::fabs(by) <= half_width)
+        return false;
     }
     if (observed > 2) { return true; }
     if (allow_unobserved) {
@@ -7629,7 +7634,8 @@ private:
     }
     std::string fp_why;
     size_t fp_bad = 0;
-    if (!pathFootprintClear(path, &fp_why, &fp_bad)) {
+    const auto snapshot = buildStartClearedCostmap(s, 0., false, recovery_allow_blind_reverse_);
+    if (!pathFootprintClear(path, &fp_why, &fp_bad, &snapshot)) {
       ROS_WARN("[recovery] straight-reverse fallback footprint check failed: %s @%zu",
                fp_why.c_str(), fp_bad);
       return false;
@@ -7668,11 +7674,20 @@ private:
     // recovery_progress_anchor_valid_; 所以锚点必须在恢复后的启动调用完成后再写.
     resetRecovery();
     if (task_active_ && kind == core::ActionKind::FOLLOW_PATH) {
-      startActionFollowPath();
-      if (task_active_) {
-        recovery_progress_anchor_ = now_pose;
-        recovery_progress_anchor_valid_ = true;
+      // Recovery owns a separate controller and only replaced the ROS path.
+      // Reloading the original App command would replay completed segments.
+      if (current_core_path_.points.size() < 2 || !controller_strategy_) {
+        failTask(movebase::RESULT_PLAN_FAILED, "FAILED_RESUME_PATH");
+        return;
       }
+      publishHardStop();
+      current_path_ = toRosPath(current_core_path_, map_frame_, ros::Time::now());
+      global_path_pub_.publish(current_path_);
+      last_motion_stamp_ = last_translation_stamp_ = ros::Time::now();
+      last_translation_pose_ = current_pose_.pose.position;
+      safety_stop_since_ = ros::Time();
+      recovery_progress_anchor_ = now_pose;
+      recovery_progress_anchor_valid_ = true;
       return;
     }
     if (task_active_ && !goal_pose_.header.frame_id.empty()) {
@@ -7703,11 +7718,9 @@ private:
         (now - recovery_started_).toSec() > recovery_timeout_) {
       ROS_WARN("[rosiwit_navigation_ros1] recovery timeout after %.1fs (stage=%d)",
                (now - recovery_started_).toSec(), static_cast<int>(recovery_stage_));
-      // 任何阶段超时都先试直线倒车; 只有在执行阶段(FOLLOW)或车尾不通时才判死。
-      if (recovery_stage_ == RecoveryStage::FOLLOW ||
-          !startStraightReverseFallback("escape timeout")) {
-        failRecovery();
-      }
+      // This is the total deadline. A new fallback here already has zero
+      // execution budget and would immediately fail on the following tick.
+      failRecovery();
       return;
     }
     if (recovery_stage_ == RecoveryStage::CLEAR) {
@@ -7815,11 +7828,20 @@ private:
         if (!startStraightReverseFallback("no escape path")) { failRecovery(); }
         return;
       }
+      // The asynchronous search can outlive a scan and uses a cleared
+      // start. Validate the entire swept path on a fresh, uncleared map.
+      const auto start = toCorePose(current_pose_);
+      const auto snapshot = buildStartClearedCostmap(start, 0., false, recovery_allow_blind_reverse_);
+      if (out.path.points.empty() || start.distanceTo(out.path.points.front().pose) > .10 ||
+          !pathFootprintClear(out.path, nullptr, nullptr, &snapshot)) {
+        ROS_WARN("[recovery] escape no longer clear at execution time");
+        if (!startStraightReverseFallback("escape invalidated")) failRecovery();
+        return;
+      }
       recovery_core_path_ = out.path;
       current_path_ = toRosPath(recovery_core_path_, map_frame_, ros::Time::now());
       if (recovery_controller_) { recovery_controller_->setPath(recovery_core_path_); }
       recovery_stage_ = RecoveryStage::FOLLOW;
-      // 规划耗时不算在执行超时里
       ROS_WARN("[rosiwit_navigation_ros1] recovery %d/%d: planned reverse escape "
                "candidate=%zu target_distance=%.2fm (%zu pts)",
                recovery_attempts_, recovery_max_attempts_, out.candidate + 1,
@@ -7968,6 +7990,12 @@ private:
   {
     ROS_WARN("[nav] pose jump (%s, seq=%u): invalidate plan, stop and replan",
              why.c_str(), seq);
+    // A new map invalidates the destination as well as the path. A locked
+    // charger is also unsafe to reuse across a frame discontinuity.
+    if (task_active_ && (why == "map_switched" || docking_active_)) {
+      failTask(movebase::RESULT_POSE_ERROR,
+               why == "map_switched" ? "FAILED_MAP_CHANGED" : "FAILED_POSE_JUMP");
+    }
     // 段间连接正在规划时切图/重定位: 旧坐标系下的连接段没有意义, 直接结束任务,
     // 不能让 action 挂着一个永远不回来的规划 (is_navigating_=false, 看门狗也不动).
     if (segment_connection_active_) {
@@ -8001,21 +8029,12 @@ private:
       if (why == "map_switched")
         abortCoverageMapChange(movebase::RESULT_POSE_ERROR, "FAILED_MAP_CHANGED");
     }
-    if (pose_ekf_enabled_) {
-      geometry_msgs::Twist last_cmd_copy;
-      {
-        std::lock_guard<std::mutex> olk(output_mu_);
-        last_cmd_copy = last_published_cmd_;
-      }
-      pose_ekf_.reset(toCorePose(current_pose_), ros::Time::now().toSec(),
-                      toCoreVelocity(last_cmd_copy));
-      last_ekf_t_ = ros::Time::now().toSec();
-    }
+    // current_pose_ still belongs to the old frame. Seed from the next TF.
+    if (pose_ekf_enabled_) last_ekf_t_ = -1.0;
     resetRecovery();
     safety_monitor_.reset();
     replan_blocked_count_ = 0;
     // 3) 先停车: 不能让跳变前一拍算出的指令继续推机器人
-    geometry_msgs::Twist stop_cmd;
     publishHardStop();
     // 4) 下一拍立刻重规划 (replanningCheck 看 since_plan)
     last_plan_time_ = ros::Time();
@@ -8025,50 +8044,35 @@ private:
   core::LocalizationHealth localizationHealthState() const
   {
     const bool received = !last_slam_info_stamp_.isZero();
-    const bool fresh = received &&
-      (ros::Time::now() - last_slam_info_stamp_).toSec() <= slam_info_timeout_;
+    const auto now = ros::Time::now();
+    const bool fresh = received && now >= last_slam_info_stamp_ &&
+      (now - last_slam_info_stamp_).toSec() <= slam_info_timeout_;
     core::SlamMode mode = core::SlamMode::Unknown;
     if (last_slam_pipeline_mode_ == 0) mode = core::SlamMode::Mapping;
     else if (last_slam_pipeline_mode_ == 1) mode = core::SlamMode::Localization;
     else if (last_slam_pipeline_mode_ == 2) mode = core::SlamMode::Error;
-    auto state = core::evaluateLocalizationHealth(
+    return core::evaluateLocalizationHealth(
       received, fresh, static_cast<int>(last_slam_status_), mode,
-      last_slam_matching_, slam_degrade_matching_,
-      pose_jump_pending_.load(), require_localization_source_);
-    if (state == core::LocalizationHealth::HOLD) {
-      const bool init = static_cast<int>(last_slam_status_) == 1;
-      const bool no_score = mode == core::SlamMode::Localization &&
-        !(last_slam_matching_ > 0.0);
-      if ((init && localization_init_policy_ == 1) ||
-          (no_score && localization_no_score_policy_ == 1)) {
-        return core::LocalizationHealth::LIMITED;
-      }
-      if ((init && localization_init_policy_ == 2) ||
-          (no_score && localization_no_score_policy_ == 2)) {
-        return core::LocalizationHealth::READY;
-      }
-    }
-    return state;
+      last_slam_matching_, slam_degrade_matching_, pose_jump_pending_.load(),
+      require_localization_source_, localization_init_policy_, localization_no_score_policy_);
   }
 
   bool slamHealthLost() const
   {
-    return !last_slam_info_stamp_.isZero() && last_slam_status_ == 2 &&
-           (ros::Time::now() - last_slam_info_stamp_).toSec() <= slam_info_timeout_;
+    const auto now = ros::Time::now();
+    return !last_slam_info_stamp_.isZero() && now >= last_slam_info_stamp_ &&
+           (last_slam_status_ == 2 || last_slam_pipeline_mode_ == 2) &&
+           (now - last_slam_info_stamp_).toSec() <= slam_info_timeout_;
   }
 
   double slamHealthScale() const
   {
-    const bool fresh = !last_slam_info_stamp_.isZero() &&
-      (ros::Time::now() - last_slam_info_stamp_).toSec() <= slam_info_timeout_;
-    core::SlamMode mode = core::SlamMode::Unknown;
-    if (last_slam_pipeline_mode_ == 0) { mode = core::SlamMode::Mapping; }
-    else if (last_slam_pipeline_mode_ == 1) { mode = core::SlamMode::Localization; }
-    else if (last_slam_pipeline_mode_ == 2) { mode = core::SlamMode::Error; }
-    // 建图/未知模式下 matching==0 不算退化; 定位模式下没有匹配分才降速
-    // (见 core/localization_health.hpp 与 test_localization_health)
-    return core::localizationSpeedScale(fresh, last_slam_matching_,
-                                        slam_degrade_matching_, slam_degrade_scale_, mode);
+    // INIT can be LIMITED even when the last matching score is high.
+    const auto state = localizationHealthState();
+    if (state == core::LocalizationHealth::READY) return 1.0;
+    if (state == core::LocalizationHealth::LIMITED)
+      return std::isfinite(slam_degrade_scale_) ? std::clamp(slam_degrade_scale_,0.,1.) : 0.;
+    return 0.0;
   }
 
   bool motionBlocked()
@@ -8154,7 +8158,8 @@ private:
     const int gh = static_cast<int>(gh_sz);
     const int lw = static_cast<int>(live.info.width);
     const int lh = static_cast<int>(live.info.height);
-    if (gres <= 1e-6 || lres <= 1e-6 || lw <= 0 || lh <= 0) { return; }
+    if (!(gres > 1e-6 && lres > 1e-6) || lw <= 0 || lh <= 0 ||
+        live.data.size() != static_cast<size_t>(lw)*lh) return;
     for (int y = 0; y < lh; ++y) {
       const double wy = loy + (y + 0.5) * lres;
       const int gy = static_cast<int>(std::floor((wy - goy) / gres));
@@ -8167,6 +8172,8 @@ private:
         if (gx < 0 || gx >= gw) { continue; }
         const size_t dst_idx = static_cast<size_t>(gy) * gw + gx;
         int8_t & dst = cm.data[dst_idx];
+        // Soft inflation must not make an unknown map cell traversable.
+        if (dst < 0 && c < 100) continue;
         if (c > dst) {
           dst = c;
           if (include_grid && dst_idx < cm.grid->data.size() &&
@@ -8183,14 +8190,15 @@ private:
   static bool footprintFree(const core::Costmap & cm, const core::Pose2D & pose,
                             const std::vector<std::pair<double, double>> & samples)
   {
-    if (!cm.grid || cm.data.empty()) { return true; }
+    if (!cm.grid || cm.data.empty()) { return false; }
     const auto & info = cm.grid->info;
     const double res = info.resolution;
     const double ox = info.origin.position.x;
     const double oy = info.origin.position.y;
     const int w = static_cast<int>(info.width);
     const int h = static_cast<int>(info.height);
-    if (res <= 1e-6 || w <= 0 || h <= 0) { return true; }
+    if (!(res > 1e-6) || w <= 0 || h <= 0 ||
+        cm.data.size() != static_cast<size_t>(w)*h) return false;
     const auto costAt = [&](double x, double y) -> int {
       const int gx = static_cast<int>(std::floor((x - ox) / res));
       const int gy = static_cast<int>(std::floor((y - oy) / res));
@@ -8278,7 +8286,9 @@ private:
             const core::Pose2D & p = path_snapshot.points[q].pose;
             if (!out.stitched.points.empty()) {
               const core::Pose2D & last = out.stitched.points.back().pose;
-              if (std::hypot(p.x - last.x, p.y - last.y) < 1e-3) { continue; }
+              // Keep co-located heading changes in the remaining route.
+              if (p.distanceTo(last) < 1e-3 &&
+                  std::fabs(normalizeAngle(p.theta-last.theta)) < 1e-3) continue;
             }
             out.stitched.points.push_back(path_snapshot.points[q]);
           }
@@ -8327,10 +8337,11 @@ private:
       std::lock_guard<std::mutex> map_lk(map_mu_);
       if (planner_costmap_.data.empty()) { return; }
       cm = planner_costmap_;
-      // 实时层过期 (TF/scan 断) 就不合并, 只用全局图, 避免按旧障碍规划.
-      const bool live_fresh = !live_grid_stamp_.isZero() &&
-        (now - live_grid_stamp_).toSec() <= 0.5;
-      if (live_fresh) { mergeLiveObstacles(cm, live_grid_); }
+      // Do not plan a detour through a missing live obstacle layer.
+      if (live_grid_stamp_.isZero() || live_grid_stamp_ > now ||
+          (now-live_grid_stamp_).toSec() > .5 || !cm.grid || live_grid_.data.empty()) return;
+      cm.grid = std::make_shared<core::CostmapGrid>(*cm.grid);
+      mergeLiveObstacles(cm, live_grid_, true);
     }
     if (cm.data.empty() || !cm.grid) { return; }
 
@@ -8339,21 +8350,14 @@ private:
     const uint64_t seq = path_seq_;
     const size_t n = path_snapshot.points.size();
 
-    // 起点候选: 先沿原路径找出"最后一个被挡点", 重入点从它之后开始
-    // (障碍远端); 找不到阻塞时退回"车体最近点 + 1.2m".
-    size_t nearest = 0;
-    double best = std::numeric_limits<double>::max();
-    for (size_t j = 0; j < n; ++j) {
-      const double d = std::hypot(path_snapshot.points[j].pose.x - start_pose.x,
-                                  path_snapshot.points[j].pose.y - start_pose.y);
-      if (d < best) { best = d; nearest = j; }
-    }
+    // RPP tracks this path. Global nearest can jump to a later parallel row.
+    if (tracking >= n) return;
     const std::vector<std::pair<double, double>> fp_samples =
       configured_footprint_.empty() ? std::vector<std::pair<double, double>>()
       : core::sampleFootprint(configured_footprint_,
                               std::max(0.02, footprint_sample_spacing_));
 
-    size_t first = std::max(nearest, tracking);
+    size_t first = tracking;
     const int blocked_end = lastBlockedIndex(cm, path_snapshot, first,
                                              fp_samples, 6.0);
     if (blocked_end >= 0) {
@@ -8372,7 +8376,7 @@ private:
     avoid_planning_ = true;
     last_avoid_replan_ = now;
     ROS_INFO("[avoid] path blocked before idx %zu, searching A* rejoin from idx %zu",
-             std::max(nearest, tracking), first);
+             tracking, first);
     try {
       avoid_layout_ = built_layout_.load();
       avoid_plan_future_ = std::async(std::launch::async,
@@ -8411,22 +8415,35 @@ private:
       return;
     }
     if (avoid_layout_ != layout_revision_.load() || r.seq != path_seq_ || !task_active_ ||
+        recovery_stage_ != RecoveryStage::NONE || is_paused_ ||
         action_task_.kind() != core::ActionKind::FOLLOW_PATH) {
       ROS_INFO("[avoid] 丢弃已过期的 A* 重入结果 (路径已更换)");
       return;
     }
     const core::Pose2D cp = toCorePose(current_pose_);
-    if (std::hypot(cp.x - r.start_x, cp.y - r.start_y) > 1.0) {
+    if (std::hypot(cp.x - r.start_x, cp.y - r.start_y) > .20) {
       ROS_INFO("[avoid] 丢弃 A* 重入结果 (车已移动 %.2fm)",
                std::hypot(cp.x - r.start_x, cp.y - r.start_y));
       return;
     }
-    if (r.stitched.points.size() < 2) { return; }
+    if (r.stitched.points.size() < 2 || r.detour_pts < 2 ||
+        r.detour_pts > r.stitched.points.size()) return;
+    // Check the detour and its join again, not the distant unswept rows.
+    core::Path prefix;
+    const auto count = std::min(r.detour_pts + 1, r.stitched.points.size());
+    prefix.points.assign(r.stitched.points.begin(), r.stitched.points.begin()+count);
+    prefix.points.front().pose = cp;
+    const auto live = buildStartClearedCostmap(cp, 0., false, /*require_live=*/true);
+    if (!pathFootprintClear(prefix,nullptr,nullptr,&live)) {
+      ROS_WARN_THROTTLE(1., "[avoid] rejected detour: swept footprint blocked");
+      return;
+    }
+    r.stitched.points.front().pose = cp;
     const bool is_last = follow_segments_.empty() ||
       follow_segment_index_ + 1 >= follow_segments_.size();
     ROS_WARN("[avoid] RPP 无解 -> A* 绕行后重入 idx %zu (%.2f,%.2f), 绕行 %zu 点",
              r.rejoin, r.rejoin_x, r.rejoin_y, r.detour_pts);
-    beginFollowPath(r.stitched, is_last, false);
+    beginFollowPath(r.stitched, is_last, false, /*validated_detour=*/true);
   }
 
   void recordControlMs(double ms)
@@ -8480,6 +8497,7 @@ private:
       onPoseJump(pending_jump_seq_.load(),
                  pending_jump_reason_.load() == 1 ? std::string("map_switched")
                                                  : std::string("relocalized"));
+      return;
     }
     if (planning_active_ || async_plan_future_.valid()) pollPlanning();
     // 丢弃已完成但已过期的恢复规划结果 (resetRecovery 不销毁在途 future)
@@ -8492,7 +8510,7 @@ private:
     if (require_localization_source_ && !teleopActive() &&
         (task_active_ || is_navigating_) &&
         localizationHealthState() == core::LocalizationHealth::HOLD) {
-      publishCommand(geometry_msgs::Twist());
+      publishHardStop();
       setGoalStatus("WAITING_LOC");
       return;
     }
@@ -8851,18 +8869,12 @@ private:
           last_cmd_copy = last_published_cmd_;
         }
         const core::VelocityCommand cmd = toCoreVelocity(last_cmd_copy);
-        if (!pose_ekf_.initialized()) {
+        const double dt = t - last_ekf_t_;
+        if (!pose_ekf_.initialized() || last_ekf_t_ < 0 || dt < 0 || dt >= .5) {
           pose_ekf_.reset(raw, t, cmd);
-        } else {
-          const double dt = t - last_ekf_t_;
-          if (dt <= 1e-6) {
-            // TF 没更新 (控制频率高于定位): 不预测, 只做测量修正
-          } else if (dt < 0.5) {
-            pose_ekf_.predict(cmd, dt);
-          } else {
-            // 定位中断后恢复: 直接重置, 避免用旧速度外推一大段
-            pose_ekf_.reset(raw, t, cmd);
-          }
+        } else if (dt > 1e-6) {
+          // Repeated control ticks on a single TF observation carry no new evidence.
+          pose_ekf_.predict(cmd, dt);
           pose_ekf_.update(raw, t);
         }
         last_ekf_t_ = t;
@@ -9172,6 +9184,7 @@ private:
     safety_wait_poly_ = safety_monitor_.lastStopPolygon();
     safety_wait_kind_ = safety_monitor_.lastGeometryKind();
     safety_wait_clear_frames_ = 0;
+    safety_wait_observation_ = tick_scan_seq_;
   }
 
   bool safetyWaitBlocked()
@@ -9183,6 +9196,7 @@ private:
     if (pts.empty() || tick_scan_stamp_.isZero() || tick_scan_stamp_ > now ||
         (now - tick_scan_stamp_).toSec() > safety_source_timeout_) {
       safety_wait_clear_frames_ = 0;
+      safety_wait_observation_ = tick_scan_seq_;
       return true;
     }
     const core::SafetyMonitorConfig & cfg = safety_monitor_.config();
@@ -9211,8 +9225,11 @@ private:
     }
     if (hits > cfg.stop_max_points) {
       safety_wait_clear_frames_ = 0;
+      safety_wait_observation_ = tick_scan_seq_;
       return true;
     }
+    if (tick_scan_seq_ == safety_wait_observation_) return true;
+    safety_wait_observation_ = tick_scan_seq_;
     const int need = std::max(1, cfg.stop_release_frames);
     if (++safety_wait_clear_frames_ < need) { return true; }
     return false;
@@ -9853,6 +9870,7 @@ private:
   std::vector<std::pair<double, double>> safety_wait_poly_;
   std::string safety_wait_kind_;
   int safety_wait_clear_frames_ = 0;
+  uint64_t safety_wait_observation_ = 0;
 
   // 定位健康: 丢失 -> 停车, 匹配度低 -> 限速
   ros::Subscriber slam_info_sub_;
@@ -10018,7 +10036,7 @@ private:
   double planner_turn_step_deg_ = 30.0;   // hybrid 原地转向步长 (deg)
   bool allow_unknown_ = false;            // unknown(-1) 是否按代价放行 (见 updateCostmap)
   int unknown_cost_ = 99;                 // allow_unknown 时给 -1 的代价
-  double path_footprint_check_skip_ = 0.5;  // 路径轮廓检查跳过起点附近该半径内 (m)
+  double path_footprint_check_skip_ = 0.0;  // 路径轮廓检查跳过起点附近该半径内 (m)
   bool two_point_final_rotate_ = false;   // 两点导航到点后是否原地对齐目标航向
   bool path_final_rotate_ = false;        // 路径跟踪走完后是否原地对齐终点航向
   bool final_yaw_from_next_point_ = false;  // 单点导航: 用 p0->p1 方向当末端朝向

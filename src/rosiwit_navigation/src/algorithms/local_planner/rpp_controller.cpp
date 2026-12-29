@@ -1,4 +1,5 @@
 #include "rosiwit_navigation/nav_core/rpp_controller.hpp"
+#include "rosiwit_navigation/nav_core/angular_braking.hpp"
 #include "rosiwit_navigation/nav_core/straight_tracking.hpp"
 
 #include "rosiwit_navigation/nav_core/costmap_layer.hpp"   // kCostLethal
@@ -155,10 +156,7 @@ double RppController::arcClearanceScale(
 
 int RppController::dirAt(size_t i) const
 {
-  if (i >= path_.points.size()) return 1;
-  const double v = path_.points[i].velocity_x;
-  if (std::fabs(v) < 0.1) return 0;   // 原地旋转段
-  return v < 0.0 ? -1 : 1;
+  return i < directions_.size() ? directions_[i] : 1;
 }
 
 // 前方 dist 米、带横向 offset(左正) 的路径, 车体沿路径扫掠是否压到 lethal.
@@ -327,6 +325,17 @@ void RppController::rebuild()
   s_cur_ = 0.0;
   last_v_ = 0.0;
   last_w_ = 0.0;
+  align_dir_ = 0;
+  // A speed profile starts at zero and may crawl below 0.1 m/s. Direction
+  // belongs to the leg, and only a co-located heading change is a pivot.
+  directions_.assign(path_.size(),1);
+  int direction = 1;
+  for (const auto & point : path_.points) {
+    if (std::fabs(point.velocity_x) > 1e-6) {
+      direction = point.velocity_x < 0 ? -1 : 1;
+      break;
+    }
+  }
   s_.reserve(path_.points.size());
   double acc = 0.0;
   for (size_t i = 0; i < path_.points.size(); ++i) {
@@ -336,6 +345,12 @@ void RppController::rebuild()
       acc += std::hypot(b.x - a.x, b.y - a.y);
     }
     s_.push_back(acc);
+    const auto & point = path_.points[i];
+    if (std::fabs(point.velocity_x) > 1e-6) direction = point.velocity_x < 0 ? -1 : 1;
+    const bool pivot = i > 0 && std::fabs(point.velocity_x) < .1 &&
+      s_[i]-s_[i-1] < 1e-3 &&
+      std::fabs(normAngle(point.pose.theta-path_.points[i-1].pose.theta)) > 1e-3;
+    directions_[i] = pivot ? 0 : direction;
   }
   computeSpeedLimits();
 }
@@ -353,7 +368,7 @@ void RppController::computeSpeedLimits()
   const double w_max = max_vw_ > 0.05 ? max_vw_ : 0.5;
   const double half = 0.25;
   for (size_t i = 0; i < n; ++i) {
-    if (std::fabs(path_.points[i].velocity_x) < 0.1) { v_lim_[i] = 0.0; continue; }
+    if (dirAt(i) == 0) { v_lim_[i] = 0.0; continue; }
     size_t a = i, c = i;
     double acc = 0.0;
     while (a > 0 && acc < half) {
@@ -420,6 +435,8 @@ void RppController::reset()
   last_v_ = 0.0;
   last_w_ = 0.0;
   path_.points.clear();
+  directions_.clear();
+  align_dir_ = 0;
   s_.clear();
   v_lim_.clear();
   traj_ = core::TimedTrajectory();
@@ -453,13 +470,13 @@ void RppController::updateProgress(const core::Pose2D & pose)
   // 把位姿投影到路径折线上 (不是"最近顶点"): 切内角时最近顶点会停在弯顶,
   // idx 滞后 2-3m, 后面的速度预瞄就会以为还在直道 -> 不减速 -> 越切越大.
   // 投影到线段能给出准确的沿路径弧长, 且天然单调前进.
-  if (path_.points.empty()) return;
+  if (path_.points.empty() || dirAt(idx_) == 0) return;
   const size_t n = path_.points.size();
   size_t best_i = idx_;
   double best_d2 = std::numeric_limits<double>::max();
   double best_t = 0.0;
   for (size_t i = idx_; i + 1 < n; ++i) {
-    if (s_[i] - s_[idx_] > 2.0) break;
+    if (s_[i] - s_[idx_] > 2.0 || dirAt(i+1) == 0) break;
     const auto & a = path_.points[i].pose;
     const auto & b = path_.points[i + 1].pose;
     const double dx = b.x - a.x, dy = b.y - a.y;
@@ -474,13 +491,21 @@ void RppController::updateProgress(const core::Pose2D & pose)
   const double seg = s_[std::min(best_i + 1, n - 1)] - s_[best_i];
   const double s_new = s_[best_i] + best_t * seg;
   if (s_new > s_cur_) { s_cur_ = s_new; }
-  while (idx_ + 1 < n && s_[idx_ + 1] <= s_cur_) { ++idx_; }
+  while (idx_ + 1 < n && s_[idx_ + 1] <= s_cur_ + 1e-6) {
+    if (dirAt(++idx_) == 0) break;
+  }
+  // Enter the pivot at low speed without demanding exact numerical equality.
+  if (dirAt(idx_) != 0 && idx_ + 2 < n && dirAt(idx_+2) == 0 &&
+      pose.distanceTo(path_.points[idx_+1].pose) < .05) {
+    idx_ += 2;
+    s_cur_ = s_[idx_];
+  }
 }
 
 size_t RppController::lookaheadIndex(double s) const
 {
   size_t i = idx_;
-  while (i + 1 < s_.size() && s_[i] < s) ++i;
+  while (i + 1 < s_.size() && s_[i] < s && dirAt(i+1) != 0) ++i;
   return i;
 }
 
@@ -490,6 +515,10 @@ core::VelocityCommand RppController::computeVelocityCommand(
   collision_blocked_ = false;
   if (path_.points.size() < 2) return {0.0, 0.0, 0.0};
   updateProgress(pose);
+  if (isGoalReached(pose)) {
+    last_v_ = last_w_ = 0.;
+    return {};
+  }
   // 重规划的非零起速由节点根据已下发速度生成，再用实测速度约束。
   // 只在换路首拍衔接，停车/避障后不能从旧的起速重新起步。
   if (first_command_ && cfg_.resume_replan_speed && traj_.valid &&
@@ -503,7 +532,7 @@ core::VelocityCommand RppController::computeVelocityCommand(
   if (dirAt(idx_) == 0) {
     size_t end = idx_;
     const auto & base = path_.points[idx_].pose;
-    while (end + 1 < path_.points.size() &&
+    while (end + 1 < path_.points.size() && dirAt(end+1) == 0 &&
            std::hypot(path_.points[end + 1].pose.x - base.x,
                       path_.points[end + 1].pose.y - base.y) < 0.03) {
       ++end;
@@ -511,15 +540,19 @@ core::VelocityCommand RppController::computeVelocityCommand(
     const double target = path_.points[end].pose.theta;
     const double err = normAngle(target - pose.theta);
     if (std::fabs(err) < 0.05) {
-      idx_ = std::min(end + 1, path_.points.size() - 1);
+      idx_ = end;
       s_cur_ = s_[idx_];
+      directions_[idx_] = end+1 < directions_.size() ? directions_[end+1] : 1;
       align_dir_ = 0;
+      last_v_ = last_w_ = 0.0;
       return {0.0, 0.0, 0.0};
     }
-    // 方向只在旋转开始时锁存一次, 中途绝不反转 (否则过冲后 err 反号 -> 转回去)
-    if (align_dir_ == 0) align_dir_ = err > 0.0 ? 1 : -1;
-    const double w = align_dir_ * std::min(max_vw_,
-                                           std::max(0.15, 2.0 * std::fabs(err)));
+    // Keep a consistent sign only at the +/-pi branch cut. A latched
+    // direction after overshooting would command almost another full turn.
+    if (align_dir_ == 0 || std::fabs(err) < M_PI - .1) align_dir_ = err > 0.0 ? 1 : -1;
+    const double dt = cfg_.control_dt > 1e-4 ? cfg_.control_dt : .1;
+    const double w = align_dir_ * std::min({max_vw_, 2.0*std::fabs(err),
+                                           core::angularBrakeLimit(err,max_aw_,dt)});
     last_v_ = 0.0;
     last_w_ = w;
     return {0.0, 0.0, w};
@@ -665,10 +698,10 @@ core::VelocityCommand RppController::computeVelocityCommand(
   const double rot_err = normAngle(tang + (dir < 0 ? M_PI : 0.0) - cp.theta);
   if (cfg_.use_rotate_to_heading && std::fabs(last_v_) < 0.05 &&
       std::fabs(rot_err) > cfg_.rotate_to_heading_min_angle) {
-    if (align_dir_ == 0) { align_dir_ = rot_err > 0.0 ? 1 : -1; }
+    if (align_dir_ == 0 || std::fabs(rot_err) < M_PI - .1) { align_dir_ = rot_err > 0.0 ? 1 : -1; }
     const double w_max = cfg_.rotate_to_heading_angular_vel > 0.0
         ? cfg_.rotate_to_heading_angular_vel : 1.8;
-    const double w = align_dir_ * std::min(w_max, std::max(0.15, 2.0 * std::fabs(rot_err)));
+    const double w = align_dir_ * std::min({max_vw_, w_max, 2.0 * std::fabs(rot_err)});
     last_v_ = 0.0;
     last_w_ = w;
     return {0.0, 0.0, w};
@@ -692,13 +725,33 @@ core::VelocityCommand RppController::computeVelocityCommand(
                                                 radius / min_radius));
     v_ref *= scale;
   }
+  // The regulation floor only applies to curvature scaling. Applying it
+  // after the following caps would override slow cleaning and stop profiles.
+  v_ref = std::min(max_vx_, std::max(v_ref, min_speed));
   // 轨迹前馈 (若已参数化): 用同索引点的参考速度做上限
   if (traj_.valid && traj_.points.size() == path_.points.size()) {
-    const size_t ti = std::min(idx_, traj_.points.size() - 1);
-    v_ref = std::min(v_ref, std::max(0.05, std::fabs(traj_.points[ti].v)));
+    // A zero-speed start is a point constraint, not a speed cap for the
+    // entire first segment. Interpolate squared speed in arc length, with
+    // one control step of preview when accelerating from a sampled stop.
+    double cap = std::fabs(traj_.points[idx_].v);
+    if (idx_+1 < s_.size() && s_[idx_+1] > s_[idx_] + 1e-6) {
+      const double ds = s_[idx_+1] - s_[idx_];
+      const double next = std::fabs(traj_.points[idx_+1].v);
+      const double dt = cfg_.control_dt > 1e-4 ? cfg_.control_dt : .1;
+      const double offset = std::clamp(s_cur_-s_[idx_], 0., ds);
+      const double preview = cap < .05 ? std::min(ds*.5, .5*max_ax_*dt*dt) : 0.;
+      const double travel = std::min(ds, offset + preview);
+      if (cap < 1e-6 && next < 1e-6) {
+        // A sparse two-point leg may have a stop at each end.
+        cap = std::sqrt(2*max_ax_*std::min(travel,ds-offset));
+      } else {
+        const double u = travel/ds;
+        cap = std::sqrt((1-u)*cap*cap + u*next*next);
+      }
+    }
+    v_ref = std::min(v_ref, std::max(.05,cap));
   }
-  const double reach = std::hypot(path_.points.back().pose.x - cp.x,
-                                  path_.points.back().pose.y - cp.y);
+  const double reach = std::max(s_.back()-s_cur_, cp.distanceTo(path_.points.back().pose));
   // 末段调速 (approach_velocity_scaling_dist / min_approach_linear_velocity)
   const double app_dist = cfg_.approach_velocity_scaling_dist > 0.0
       ? cfg_.approach_velocity_scaling_dist : 0.6;
@@ -707,7 +760,6 @@ core::VelocityCommand RppController::computeVelocityCommand(
   if (reach < app_dist) {
     v_ref = std::min(v_ref, std::max(app_min, max_vx_ * reach / app_dist));
   }
-  v_ref = std::max(v_ref, min_speed);   // 防止任何调速把车压死
   // 绕障时降速: 按当前横向偏移比例连续降速 (不是一激活就跳到 55%),
   // 偏移越大越慢, 回线后平滑恢复.
   if (avoid_active_ && cfg_.avoid_max_offset > 1e-6) {
@@ -721,6 +773,9 @@ core::VelocityCommand RppController::computeVelocityCommand(
   double v = std::max(last_v_ - max_ax_ * ctrl_dt,
                       std::min(last_v_ + max_ax_ * ctrl_dt, v_des));
 
+  // A reduced external limit also takes effect when the previously
+  // commanded velocity is outside the new acceleration window.
+  v = std::clamp(v,-max_vx_,max_vx_);
   // ---- 门区直穿 (窄口 lane) ----
   // 窄口前 lane_engage_dist: 只限速 (偏差要在这里收敛完)
   // 窄口内: 冻结横向修正 (|ω| <= lane_max_omega), 保持直穿
@@ -729,7 +784,7 @@ core::VelocityCommand RppController::computeVelocityCommand(
   //     在 0.6m 处把门框点"转"进门洞 7cm -> 幻影障碍 -> 停车
   const int lane_zone = laneZoneAt(idx_);
   if (lane_zone != 0 && cfg_.lane_max_speed > 0.0) {
-    v = std::min(v, std::max(cfg_.lane_max_speed, 0.05));
+    v = std::copysign(std::min(std::fabs(v), std::max(cfg_.lane_max_speed, 0.05)), v);
   }
 
   if (cfg_.debug_probe) {
@@ -744,8 +799,11 @@ core::VelocityCommand RppController::computeVelocityCommand(
     }
   }
 
-  const double w_ff = (L > 1e-3) ? 2.0 * v * std::sin(e_theta) / L : 0.0;
-  double w_des = std::max(-max_vw_, std::min(max_vw_, w_ff + 0.8 * e_y * v));
+  // e_theta already uses the direction of travel for a reverse leg.
+  // Applying the sign a second time drives away from the reference line.
+  const double speed = std::fabs(v);
+  const double w_ff = (L > 1e-3) ? 2.0 * speed * std::sin(e_theta) / L : 0.0;
+  double w_des = std::max(-max_vw_, std::min(max_vw_, w_ff + 0.8 * e_y * speed));
   if (cfg_.straight_tracking && dir > 0 && lane_zone == 0 && !avoid_active_ &&
       !avoid_no_solution_ && std::fabs(avoid_offset_) < 1e-6) {
     const auto line = core::straightTrack(path_, idx_, cp, v);
@@ -754,6 +812,7 @@ core::VelocityCommand RppController::computeVelocityCommand(
   double w = std::max(last_w_ - max_aw_ * ctrl_dt,
                       std::min(last_w_ + max_aw_ * ctrl_dt, w_des));
 
+  w = std::clamp(w,-max_vw_,max_vw_);
   // 窄口内冻结横向修正 (航向已经基本正了才冻结; 本来就歪的必须先转正)
   if (lane_zone == 1 && cfg_.lane_max_omega >= 0.0 &&
       std::fabs(e_theta) < cfg_.lane_freeze_max_heading) {
@@ -793,7 +852,7 @@ bool RppController::isGoalReached(const core::Pose2D & pose) const
   if (path_.points.empty()) return false;
   // 闭环清洁路径的起点就在终点旁边: 必须同时要求沿路径进度到末端, 不能只看
   // 到最后一个点的直线距离 (否则起步第一步就判"到达").
-  if (idx_ + 3 < path_.points.size()) return false;
+  if (s_.empty() || s_.back()-s_cur_ > goal_tol_ + .06) return false;
   const auto & g = path_.points.back().pose;
   return std::hypot(g.x - pose.x, g.y - pose.y) < goal_tol_;
 }

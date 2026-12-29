@@ -23,6 +23,15 @@ namespace core
 std::vector<std::pair<double, double>> sampleFootprint(const Footprint & footprint,
                                                        double spacing);
 
+struct FootprintBounds
+{
+  double min_x, max_x, min_y, max_y;
+};
+
+// Bounds of the transformed vertices. Rotating just two opposite corners
+// does not bound a polygon, and can invert either interval.
+FootprintBounds footprintBounds(const Footprint & footprint, const Pose2D & pose);
+
 // costmap 单点代价. 越界按 100 (致命) 处理; -1 (unknown) 也按 100.
 int costAt(const CostmapGrid & costmap, double x, double y);
 

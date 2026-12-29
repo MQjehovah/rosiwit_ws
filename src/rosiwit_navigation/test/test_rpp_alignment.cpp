@@ -89,6 +89,111 @@ LoopResult run(const Path & path, const Pose2D & start, double max_time = 60.0)
 }
 
 // 起步必须"先转后走": 航向差 90° 时直接开走会切出 0.2m 的弧, 到门前收不回来
+TEST(RppAlignment, RegulationFloorCannotOverrideSpeedLimitOrFinalSlowdown)
+{
+  auto c = makeController();
+  c->setPath(straightPathY(3.));
+  for (int i=0; i<10; ++i)
+    c->computeVelocityCommand({0.,0.,M_PI/2},{});
+  c->setVelocityLimit(.08,.2);
+  for (int i=0; i<6; ++i) {
+    const auto cmd = c->computeVelocityCommand({0.,0.,M_PI/2},{});
+    EXPECT_GT(cmd.linear_x,0.);
+    EXPECT_LE(cmd.linear_x,.08);
+  }
+  c->setVelocityLimit(.45,.8);
+  c->setPath(straightPathY(1.));
+  for (int i=0; i<8; ++i) {
+    const auto cmd = c->computeVelocityCommand({0.,.86,M_PI/2},{});
+    EXPECT_GT(cmd.linear_x,0.);
+    EXPECT_LT(cmd.linear_x,.2);
+  }
+}
+
+TEST(RppAlignment, ZeroStartSpeedDoesNotCapWholeSparseSegment)
+{
+  for (double middle : {0., .45}) {
+    auto c = makeController();
+    auto path = straightPathY(1.,.5);
+    rosiwit_navigation::core::TimedTrajectory traj;
+    traj.valid = true;
+    traj.points.resize(3);
+    for (size_t i=0; i<3; ++i) {
+      traj.points[i].v = path.points[i].velocity_x = i==1 ? middle : 0.;
+    }
+    c->setPath(path);
+    c->setTrajectory(traj);
+    VelocityCommand cmd{};
+    Pose2D p(0.,0.,M_PI/2);
+    double peak = 0.;
+    for (int i=0; i<60 && !c->isGoalReached(p); ++i) {
+      cmd = c->computeVelocityCommand(p,cmd);
+      peak = std::max(peak,cmd.linear_x);
+      p.y += .1*cmd.linear_x;
+    }
+    EXPECT_GT(peak,.2);
+    EXPECT_TRUE(c->isGoalReached(p));
+  }
+}
+
+TEST(RppAlignment, SlowProfileIsNotAPivot)
+{
+  auto c = makeController();
+  auto path = straightPathY(1.);
+  path.points[0].velocity_x = 0.;
+  path.points[1].velocity_x = .04;
+  c->setPath(path);
+  const auto cmd = c->computeVelocityCommand({0,0,M_PI/2},{});
+  EXPECT_GT(cmd.linear_x,0.);
+  EXPECT_EQ(c->getCurrentWaypointIndex(),0u);
+}
+
+TEST(RppAlignment, ReverseCorrectsTowardPathAtLowSpeed)
+{
+  auto c = makeController();
+  auto path = straightPathY(3.);
+  for (auto & p : path.points) {
+    p.pose.theta = -M_PI/2;
+    p.velocity_x = -.08;
+  }
+  path.points.front().velocity_x = 0.;
+  c->setPath(path);
+  // Moving towards +Y with the body facing -Y, from the right of the line.
+  const auto cmd = c->computeVelocityCommand({.1,0,-M_PI/2},{});
+  EXPECT_LT(cmd.linear_x,0.);
+  EXPECT_GT(cmd.angular_z,0.);
+}
+
+TEST(RppAlignment, PivotDoesNotSkipOutgoingSegmentOrSpinPastTarget)
+{
+  auto c = makeController();
+  Path path;
+  path.points.emplace_back(Pose2D(0,0,0));
+  path.points.emplace_back(Pose2D(1,0,0));
+  path.points.emplace_back(Pose2D(1,0,M_PI/2));
+  path.points.emplace_back(Pose2D(1,1,M_PI/2));
+  path.points.back().velocity_x = .3;
+  c->setPath(path);
+  const auto first = c->computeVelocityCommand({1.,.1,0.},{});
+  EXPECT_DOUBLE_EQ(first.linear_x,0.);
+  EXPECT_GT(first.angular_z,0.);
+  EXPECT_LT(c->computeVelocityCommand({1.,0.,1.7},{}).angular_z,0.);
+  c->computeVelocityCommand({1.,0.,M_PI/2},{});
+  EXPECT_EQ(c->getCurrentWaypointIndex(),2u);
+  EXPECT_GT(c->computeVelocityCommand({1.,0.,M_PI/2},{}).linear_x,0.);
+}
+
+TEST(RppAlignment, SparseOutAndBackDoesNotCompleteAtStart)
+{
+  auto c = makeController();
+  Path path;
+  path.points.emplace_back(Pose2D(0,0,0));
+  path.points.emplace_back(Pose2D(1,0,0));
+  path.points.emplace_back(Pose2D(0,0,M_PI));
+  c->setPath(path);
+  EXPECT_FALSE(c->isGoalReached({0,0,0}));
+}
+
 TEST(RppAlignment, RotatesInPlaceBeforeDriving)
 {
   std::unique_ptr<RppController> c = makeController();

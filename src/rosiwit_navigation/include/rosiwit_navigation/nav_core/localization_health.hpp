@@ -63,21 +63,26 @@ enum class LocalizationHealth
 inline LocalizationHealth evaluateLocalizationHealth(
   bool received, bool fresh, int slam_status, SlamMode mode,
   double matching, double degrade_matching, bool pose_jump,
-  bool require_source = true)
+  bool require_source = true, int init_policy = 0, int no_score_policy = 0)
 {
-  if (!require_source) { return LocalizationHealth::READY; }
-  if (mode == SlamMode::Mapping) {
-    return slam_status == 2 ? LocalizationHealth::LOST : LocalizationHealth::READY;
-  }
-  if (!received || !fresh) { return LocalizationHealth::HOLD; }
-  if (slam_status == 2 || mode == SlamMode::Error) { return LocalizationHealth::LOST; }
-  if (slam_status == 1) { return LocalizationHealth::HOLD; }
-  if (pose_jump) { return LocalizationHealth::HOLD; }
+  if (!require_source) return LocalizationHealth::READY;
+  // Policy overrides only apply to a current observation in a stable frame.
+  if (!received || !fresh) return LocalizationHealth::HOLD;
+  if (slam_status == 2 || mode == SlamMode::Error) return LocalizationHealth::LOST;
+  if (pose_jump) return LocalizationHealth::HOLD;
+  if (mode == SlamMode::Mapping) return LocalizationHealth::READY;
+  const auto policy = [](int value) {
+    return value == 2 ? LocalizationHealth::READY :
+           value == 1 ? LocalizationHealth::LIMITED : LocalizationHealth::HOLD;
+  };
+  auto state = slam_status == 1 ? policy(init_policy) : LocalizationHealth::READY;
   if (mode == SlamMode::Localization) {
-    if (!(matching > 0.0)) { return LocalizationHealth::HOLD; }
-    if (matching < degrade_matching) { return LocalizationHealth::LIMITED; }
+    const bool scored = std::isfinite(matching) && matching > 0;
+    const auto score = !scored ? policy(no_score_policy) :
+      matching < degrade_matching ? LocalizationHealth::LIMITED : LocalizationHealth::READY;
+    if (static_cast<int>(score) > static_cast<int>(state)) state = score;
   }
-  return LocalizationHealth::READY;
+  return state;
 }
 
 // Independent SLAM motion signal. The legacy matching gate still runs.

@@ -37,6 +37,21 @@ std::vector<std::pair<double, double>> sampleFootprint(const Footprint & footpri
   return samples;
 }
 
+FootprintBounds footprintBounds(const Footprint & footprint, const Pose2D & pose)
+{
+  FootprintBounds bounds{pose.x,pose.x,pose.y,pose.y};
+  const double c = std::cos(pose.theta), s = std::sin(pose.theta);
+  for (const auto & vertex : footprint) {
+    const double x = pose.x + c*vertex.first - s*vertex.second;
+    const double y = pose.y + s*vertex.first + c*vertex.second;
+    bounds.min_x = std::min(bounds.min_x,x);
+    bounds.max_x = std::max(bounds.max_x,x);
+    bounds.min_y = std::min(bounds.min_y,y);
+    bounds.max_y = std::max(bounds.max_y,y);
+  }
+  return bounds;
+}
+
 int costAt(const CostmapGrid & costmap, double x, double y)
 {
   const auto & info = costmap.info;
