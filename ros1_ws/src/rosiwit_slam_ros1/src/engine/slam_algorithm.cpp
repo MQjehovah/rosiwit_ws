@@ -146,7 +146,9 @@ void SlamAlgorithm::frontendLoop(rosiwit_common::CancelToken token)
             std::lock_guard<std::mutex> lk(core_mu_);
             const auto t_run = TrackingMeter::Clock::now();
             fe_meter_.addWait(Ms(t_run - t_lock).count());
-            if (item->kind == InputKind::IMU) {
+            if (item->generation != core_generation_.load(std::memory_order_acquire)) {
+                // 切图/装图/重建后拿到锁的旧地图代次帧: 不喂给新核心
+            } else if (item->kind == InputKind::IMU) {
                 processImuLocked(item->imu);
                 fe_meter_.addImu();
             } else if (item->kind == InputKind::LIDAR) {

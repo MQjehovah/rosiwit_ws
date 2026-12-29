@@ -49,68 +49,39 @@ CloudType::Ptr pointCloud2ToCore(const sensor_msgs::PointCloud2::ConstPtr& msg,
     CloudType::Ptr cloud(new CloudType());
     filter_num = std::max(1, filter_num);
 
-    // 万集点云没有 normal_x/y/z 字段；直接 fromROSMsg 到 PointXYZINormal
-    // 会每帧打印 "Failed to find match for field 'normal_*'”，并污染日志。
-    // 这里按它实际有的 x/y/z/intensity 读取，再拷贝到核心点类型，
-    // normal 字段保持默认零值。
-    bool has_intensity = false;
-    for (const auto& field : msg->fields) {
-        if (field.name == "intensity") { has_intensity = true; break; }
-    }
-    if (has_intensity) {
-        pcl::PointCloud<pcl::PointXYZI> tmp;
-        pcl::fromROSMsg(*msg, tmp);
-        cloud->resize(tmp.size());
-        for (size_t i = 0; i < tmp.size(); ++i) {
-            PointType& dst = cloud->points[i];
-            dst.x = tmp.points[i].x;
-            dst.y = tmp.points[i].y;
-            dst.z = tmp.points[i].z;
-            dst.intensity = tmp.points[i].intensity;
-            dst.curvature = 0.0f;   // 无逐点时间时保持 0 (下面按需覆盖)
-        }
-        cloud->width = static_cast<uint32_t>(cloud->size());
-        cloud->height = 1;
-        cloud->is_dense = false;
-    } else {
-        pcl::PointCloud<pcl::PointXYZ> tmp;
-        pcl::fromROSMsg(*msg, tmp);
-        cloud->resize(tmp.size());
-        for (size_t i = 0; i < tmp.size(); ++i) {
-            PointType& dst = cloud->points[i];
-            dst.x = tmp.points[i].x;
-            dst.y = tmp.points[i].y;
-            dst.z = tmp.points[i].z;
-            dst.curvature = 0.0f;   // 无逐点时间时保持 0 (下面按需覆盖)
-        }
-        cloud->width = static_cast<uint32_t>(cloud->size());
-        cloud->height = 1;
-        cloud->is_dense = false;
-    }
+    // 统一按 row_step 逐点读取并校验布局: 行填充点云不会错位, 畸形字段不会被越界读.
+    rosiwit_slam_ros1::PointCloud2Layout layout;
+    if (!rosiwit_slam_ros1::parsePointCloud2Layout(*msg, layout)) return cloud;
+    const size_t n = layout.count;
+    if (n == 0) return cloud;
 
-    // ⚠ **逐点时间必须手动补到 curvature** —— 核心的运动畸变补偿(IMUProcessor::undistort)用的是
-    //    point.curvature/1000 = 该点相对帧起始的秒数, 并要求点按时间升序。
-    //    pcl::fromROSMsg 不认识万集驱动的 `timestamp` 字段, 会把它丢掉 -> curvature 全 0
-    //    -> 去畸变完全不生效。实机表现正是"平移还行, 一旋转就叠图"(一帧 100ms 内转过的角度
-    //    没有被补偿)。万集字段实测: x,y,z,intensity,ring, timestamp(FLOAT64, 相对 header.stamp
-    //    的秒数, 0 -> 0.0999; **按 ring 分块输出, 单 ring 内升序, 全局不是升序**;
-    //    ts_first_point=true 表示 header.stamp 取首点时间。全局排序见本函数末尾。
-    bool has_pt_time = false;
-    for (const auto& f : msg->fields) {
-        if (f.name == "timestamp" && f.datatype == sensor_msgs::PointField::FLOAT64) {
-            has_pt_time = true;
-            break;
+    cloud->resize(n);
+    const bool has_intensity = layout.o_intensity >= 0;
+    const bool has_pt_time = layout.o_time >= 0;
+    for (size_t i = 0; i < n; ++i) {
+        const uint8_t* base = layout.pointAt(i);
+        float fx = 0.0f, fy = 0.0f, fz = 0.0f, intensity = 0.0f;
+        std::memcpy(&fx, base + layout.ox, 4);
+        std::memcpy(&fy, base + layout.oy, 4);
+        std::memcpy(&fz, base + layout.oz, 4);
+        if (has_intensity) std::memcpy(&intensity, base + layout.o_intensity, 4);
+        PointType& dst = cloud->points[i];
+        dst.x = fx;
+        dst.y = fy;
+        dst.z = fz;
+        dst.intensity = intensity;
+        dst.curvature = 0.0f;
+        if (has_pt_time) {
+            double t = 0.0;
+            std::memcpy(&t, base + layout.o_time, 8);
+            dst.curvature = static_cast<float>(t * 1000.0);
         }
     }
-    if (has_pt_time) {
-        sensor_msgs::PointCloud2ConstIterator<double> t_it(*msg, "timestamp");
-        for (size_t i = 0; i < cloud->size(); ++i, ++t_it) {
-            cloud->points[i].curvature = static_cast<float>((*t_it) * 1000.0);   // ms
-        }
-    } else if (scan_period_ms > 1e-6) {
-        // 没有逐点时间戳 (仿真 Gazebo 插件就是这样): 按方位角线性映射到一帧周期。
-        // 机械式 360 度雷达一帧内匀速旋转, atan2(y,x) 就对应采样时刻。
-        // scan_period_ms = 0 即关闭该推导 (等价于不做去畸变)。
+    cloud->width = static_cast<uint32_t>(cloud->size());
+    cloud->height = 1;
+    cloud->is_dense = false;
+
+    if (!has_pt_time && scan_period_ms > 1e-6) {
         for (auto& p : cloud->points) {
             const double az = std::atan2(static_cast<double>(p.y), static_cast<double>(p.x));
             p.curvature = static_cast<float>((az + M_PI) / (2.0 * M_PI) * scan_period_ms);
@@ -124,13 +95,7 @@ CloudType::Ptr pointCloud2ToCore(const sensor_msgs::PointCloud2::ConstPtr& msg,
         }
     }
 
-    // 万集驱动按 **ring 分块** 输出 (ring1: 0..100ms, ring2: 0..100ms, ...), 全局
-    // timestamp 不是升序; 而核心 IMUProcessor::undistort() 是**从点云尾部向前**、按
-    // curvature 单调匹配 IMU 位姿 (imu_processor.cpp:176-201), 要求点按时间升序.
-    // 不排序的实机表现: 平移还能看, **一旋转就叠图/大块黑区**.
-    // 这里按逐点时间稳定排序, 顺带让 filter_num 跳采在时间上均匀.
     if (!cloud->empty()) {
-        // NaN 违反严格弱序（std::stable_sort UB），排序前先剔除无效逐点时间。
         cloud->points.erase(
             std::remove_if(cloud->points.begin(), cloud->points.end(),
                            [](const PointType& p) { return !std::isfinite(p.curvature); }),

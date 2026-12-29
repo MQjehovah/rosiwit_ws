@@ -405,6 +405,7 @@ private:
         sensor_msgs::Imu::ConstPtr imu;
         sensor_msgs::PointCloud2::ConstPtr lidar;
         nav_msgs::Odometry::ConstPtr odom;
+        uint64_t generation = 0;   // 入队时的核心地图代次; 切图后旧代次帧在消费端丢弃
     };
     // 有界输入队列: 满时丢最旧 (过期帧对定位/建图没用), 计数在 Channel 里。
     static constexpr size_t kInputCapacity = 512;

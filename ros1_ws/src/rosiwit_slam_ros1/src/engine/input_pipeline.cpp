@@ -38,6 +38,7 @@ void SlamAlgorithm::enqueueInput(InputItem item) {
     // 有界队列 + 丢旧保新。计数只统计**真正入队**的帧:
     // 以前在 push 之前自增, 关停后所有被拒的帧也算进去了 (I11)。
     const InputKind kind = item.kind;
+    item.generation = core_generation_.load(std::memory_order_acquire);
     if (input_.push(std::move(item))) {
         if (kind == InputKind::IMU) ++input_imu_in_;
         else if (kind == InputKind::LIDAR) ++input_lidar_in_;

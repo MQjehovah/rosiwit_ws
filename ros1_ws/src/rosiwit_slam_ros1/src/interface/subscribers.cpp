@@ -250,8 +250,9 @@ void Ros1SlamInterface::lidarCloudCB(const sensor_msgs::PointCloud2::ConstPtr& m
             q3.z() > ndt_self_z_min_ && q3.z() < ndt_self_z_max_) {
             continue;
         }
-        const double dx = q3.x() - trans.x(), dy = q3.y() - trans.y();
-        const double r = std::hypot(dx, dy);
+        // 距离和方位角统一以 base_link 原点计算 (q3 已变换到 base_link);
+        // 之前 r 用雷达原点、角度用 base 原点, 外参平移非零时两者不一致.
+        const double r = std::hypot(q3.x(), q3.y());
         if (r < ndt_scan_min_range_ || r > ndt_scan_max_range_) continue;
         int b = static_cast<int>(std::floor((std::atan2(q3.y(), q3.x()) + M_PI) /
                                             (2.0 * M_PI) * static_cast<double>(bins)));

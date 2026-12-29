@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "engine/beam_extract.h"
+#include "engine/cloud_convert.h"
 
 namespace {
 
@@ -55,6 +56,27 @@ sensor_msgs::PointCloud2 makeCloud(const std::vector<P>& pts, bool with_ring, bo
         std::memcpy(base + 12, &pts[i].intensity, 4);
         if (with_ring) std::memcpy(base + ring_off, &pts[i].ring, 2);
         if (with_time) std::memcpy(base + time_off, &pts[i].t, 8);
+    }
+    return msg;
+}
+
+sensor_msgs::PointCloud2 makePaddedCloud(const std::vector<P>& pts, uint32_t width,
+                                         uint32_t height, uint32_t row_pad) {
+    sensor_msgs::PointCloud2 msg = makeCloud(pts, true, true);
+    msg.height = height;
+    msg.width = width;
+    msg.row_step = msg.point_step * width + row_pad;
+    msg.data.assign(static_cast<size_t>(msg.row_step) * height, 0xAA);
+    for (size_t i = 0; i < pts.size(); ++i) {
+        const size_t row = i / width;
+        const size_t col = i % width;
+        uint8_t* base = msg.data.data() + row * msg.row_step + col * msg.point_step;
+        std::memcpy(base + 0, &pts[i].x, 4);
+        std::memcpy(base + 4, &pts[i].y, 4);
+        std::memcpy(base + 8, &pts[i].z, 4);
+        std::memcpy(base + 12, &pts[i].intensity, 4);
+        std::memcpy(base + 16, &pts[i].ring, 2);
+        std::memcpy(base + 18, &pts[i].t, 8);
     }
     return msg;
 }
@@ -126,6 +148,78 @@ TEST(BeamExtract, NonStandardLayoutIsRefused) {
     msg.fields[0].datatype = sensor_msgs::PointField::FLOAT64;
     std::vector<rosiwit_slam::RawPoint> raw;
     EXPECT_FALSE(rosiwit_slam_ros1::extractRawPoints(msg, 100.0, raw));
+}
+
+TEST(BeamExtract, PaddedRowsUseRowStep) {
+    const std::vector<P> pts = {
+        {1.f, 2.f, 3.f, 10.f, 1, 0.010},
+        {4.f, 5.f, 6.f, 20.f, 2, 0.020},
+        {7.f, 8.f, 9.f, 30.f, 3, 0.030},
+        {10.f, 11.f, 12.f, 40.f, 4, 0.040},
+    };
+    const sensor_msgs::PointCloud2 msg = makePaddedCloud(pts, 2, 2, 9);
+    std::vector<rosiwit_slam::RawPoint> raw;
+    ASSERT_TRUE(rosiwit_slam_ros1::extractRawPoints(msg, 100.0, raw));
+    ASSERT_EQ(raw.size(), 4u);
+    for (size_t i = 0; i < pts.size(); ++i) {
+        EXPECT_FLOAT_EQ(raw[i].x, pts[i].x) << "i=" << i;
+        EXPECT_FLOAT_EQ(raw[i].y, pts[i].y) << "i=" << i;
+        EXPECT_FLOAT_EQ(raw[i].z, pts[i].z) << "i=" << i;
+        EXPECT_EQ(raw[i].ring, pts[i].ring) << "i=" << i;
+        EXPECT_NEAR(raw[i].t_ms, pts[i].t * 1000.0, 1e-3) << "i=" << i;
+    }
+}
+
+TEST(BeamExtract, MalformedLayoutIsRefused) {
+    const std::vector<P> pts = {{1.f, 2.f, 3.f, 1.f, 1, 0.010}, {4.f, 5.f, 6.f, 2.f, 2, 0.020}};
+    std::vector<rosiwit_slam::RawPoint> raw;
+
+    sensor_msgs::PointCloud2 short_data = makeCloud(pts, true, true);
+    short_data.data.resize(short_data.data.size() - 1);
+    EXPECT_FALSE(rosiwit_slam_ros1::extractRawPoints(short_data, 100.0, raw));
+
+    sensor_msgs::PointCloud2 bad_row = makeCloud(pts, true, true);
+    bad_row.row_step = bad_row.point_step * bad_row.width - 1;
+    EXPECT_FALSE(rosiwit_slam_ros1::extractRawPoints(bad_row, 100.0, raw));
+
+    sensor_msgs::PointCloud2 bad_offset = makeCloud(pts, true, true);
+    bad_offset.fields[0].offset = bad_offset.point_step - 2;
+    EXPECT_FALSE(rosiwit_slam_ros1::extractRawPoints(bad_offset, 100.0, raw));
+}
+
+TEST(BeamExtract, CoreConversionUsesPaddedRows) {
+    const std::vector<P> pts = {
+        {1.f, 2.f, 3.f, 10.f, 1, 0.020},
+        {4.f, 5.f, 6.f, 20.f, 2, 0.010},
+        {7.f, 8.f, 9.f, 30.f, 3, 0.040},
+        {10.f, 11.f, 12.f, 40.f, 4, 0.030},
+    };
+    const sensor_msgs::PointCloud2 msg = makePaddedCloud(pts, 2, 2, 7);
+    const sensor_msgs::PointCloud2::ConstPtr ptr(new sensor_msgs::PointCloud2(msg));
+    const rosiwit_slam::CloudType::Ptr cloud =
+        rosiwit_slam_ros1::pointCloud2ToCore(ptr, 1, 0.0, 1e9, 0.0);
+    ASSERT_TRUE(cloud != nullptr);
+    ASSERT_EQ(cloud->size(), 4u);
+    for (const P& want : pts) {
+        bool found = false;
+        for (const auto& got : cloud->points) {
+            if (std::fabs(got.x - want.x) < 1e-4f && std::fabs(got.y - want.y) < 1e-4f &&
+                std::fabs(got.z - want.z) < 1e-4f) {
+                found = true;
+                EXPECT_NEAR(got.intensity, want.intensity, 1e-4f);
+                EXPECT_NEAR(got.curvature, want.t * 1000.0, 1e-2f);
+                break;
+            }
+        }
+        EXPECT_TRUE(found) << "missing point x=" << want.x;
+    }
+
+    sensor_msgs::PointCloud2 bad = msg;
+    bad.row_step = bad.point_step * bad.width - 1;
+    const sensor_msgs::PointCloud2::ConstPtr bad_ptr(new sensor_msgs::PointCloud2(bad));
+    const rosiwit_slam::CloudType::Ptr empty =
+        rosiwit_slam_ros1::pointCloud2ToCore(bad_ptr, 1, 0.0, 1e9, 0.0);
+    EXPECT_TRUE(empty == nullptr || empty->empty());
 }
 
 }  // namespace

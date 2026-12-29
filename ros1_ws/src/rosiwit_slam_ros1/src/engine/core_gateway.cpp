@@ -171,7 +171,12 @@ bool SlamAlgorithm::loadLocalizationMapData(const rosiwit_slam::MapData& data,
                  static_cast<unsigned long>(core_generation_.load()));
         return false;
     }
-    return algo_raw_->loadLocalizationMapData(data);
+    if (!algo_raw_->loadLocalizationMapData(data)) return false;
+    // 装图成功后推进代次并清掉旧图排队帧; 已弹出等待 core_mu_ 的旧帧由
+    // frontendLoop 持锁后按代次丢弃.
+    discardPendingInput();
+    ++core_generation_;
+    return true;
 }
 
 bool SlamAlgorithm::setCorePipelineMode(const std::string& mode, int wait_ms) {
