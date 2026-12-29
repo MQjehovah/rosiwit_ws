@@ -195,6 +195,14 @@ TEST(LegacyConvert, StdYawIsNegativeOfLegacyYaw) {
     EXPECT_NEAR(stdYawFromRot(Eigen::Matrix3d::Identity()), 0.0, 1e-12);
 }
 
+TEST(LegacyConvert, HeadingUsesForwardAxisWithRollAndPitch) {
+    const Eigen::Matrix3d R = (Eigen::AngleAxisd(.8, Eigen::Vector3d::UnitZ()) *
+                               Eigen::AngleAxisd(.15, Eigen::Vector3d::UnitY()) *
+                               Eigen::AngleAxisd(-.12, Eigen::Vector3d::UnitX())).toRotationMatrix();
+    EXPECT_NEAR(stdYawFromRot(R), .8, 1e-12);
+    EXPECT_GT(std::abs(stdYawFromRot(R) + xzYawFromRot(R)), .001);
+}
+
 // 7 —— 塑形: z 过滤 + 抽稀
 TEST(LegacyConvert, ScanShapeFiltersByZ) {
     CloudType in;

@@ -12,6 +12,7 @@
 
 #include "engine/beam_extract.h"
 #include "engine/cloud_convert.h"
+#include "interface/frame_utils.h"
 
 namespace {
 
@@ -227,4 +228,49 @@ TEST(BeamExtract, CoreConversionUsesPaddedRows) {
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
+}
+
+TEST(BeamExtract, AbsoluteTimesAndInvalidRingsAreConsistent) {
+    const double start = 1700000000.25;
+    auto msg = makeCloud({{3.f, 1.f, 0.f, 1.f, 2, start + .08},
+                          {2.f, 0.f, 0.f, 1.f, 3, start + .02},
+                          {1.f, 0.f, 0.f, 1.f, 65535, start + 1.}}, true, true);
+    msg.header.stamp.fromSec(start);
+    std::vector<rosiwit_slam::RawPoint> raw;
+    ASSERT_TRUE(rosiwit_slam_ros1::extractRawPoints(msg, 100., raw));
+    ASSERT_EQ(raw.size(), 3u);
+    EXPECT_NEAR(raw[0].t_ms, 80., .001);
+    EXPECT_NEAR(raw[1].t_ms, 20., .001);
+    EXPECT_FALSE(std::isfinite(raw[2].t_ms));
+    EXPECT_EQ(raw[2].ring, rosiwit_slam::kNoRing);
+    const sensor_msgs::PointCloud2::ConstPtr ptr(new sensor_msgs::PointCloud2(msg));
+    auto cloud = rosiwit_slam_ros1::pointCloud2ToCore(ptr, 1, 0., 1e9, 100.);
+    ASSERT_EQ(cloud->size(), 2u);
+    EXPECT_FLOAT_EQ(cloud->points[0].curvature, raw[1].t_ms);
+    EXPECT_FLOAT_EQ(cloud->points[1].curvature, raw[0].t_ms);
+}
+
+TEST(BodyFrame, SplitMountRoundTripsFootprintAndRejectsBadRotation) {
+    using namespace rosiwit_slam_ros1;
+    using Eigen::Vector3d;
+    using Eigen::AngleAxisd;
+    RigidTransform bl;
+    bl.set(AngleAxisd(.7, Vector3d::UnitX()).toRotationMatrix(), Vector3d(.4, .02, .96));
+    const Eigen::Matrix3d il = AngleAxisd(.3, Vector3d::UnitY()).toRotationMatrix();
+    const Vector3d t(.1, -.05, .02);
+    const auto bi = bodyMount(bl, il, t);
+    ASSERT_TRUE(bi.valid);
+    EXPECT_TRUE((bi.R * il).isApprox(bl.R));
+    EXPECT_TRUE((bi.R * t + bi.t).isApprox(bl.t));
+    rosiwit_slam::PoseStamped foot;
+    foot.rot = AngleAxisd(1., Vector3d::UnitZ()).toRotationMatrix();
+    foot.trans = Vector3d(5., 2., 0.);
+    const auto back = composeRightInv(composeRight(foot, bi), bi);
+    EXPECT_TRUE(back.rot.isApprox(foot.rot));
+    EXPECT_TRUE(back.trans.isApprox(foot.trans));
+    Eigen::Quaterniond q(0.,0.,0.,0.);
+    EXPECT_FALSE(normalizeMeasurement(q));
+    q = Eigen::Quaterniond(2.,1.,0.,1.);
+    EXPECT_TRUE(normalizeMeasurement(q));
+    EXPECT_NEAR(q.norm(), 1., 1e-10);
 }

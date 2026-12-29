@@ -520,7 +520,20 @@ public:
         const auto p = base_lidar_slot_.load();
         return p ? *p : RigidTransform();
     }
-    /// T_base_footprint <- lidar (车底 -> 雷达). 输入初值与输出位姿都用它, 严格互逆.
+    // 初值、位姿话题和 TF 共用注入核心时的同一组安装外参。
+    RigidTransform baseFootprintBody() {
+        RigidTransform bf;
+        if (mount_valid_) {
+            bf.set(mount_r_bl_, mount_t_bl_);
+        } else {
+            // 启动时缺少 TF 时只读已到达的快照，不在发布线程阻塞查询。
+            if (!computeBaseFrames(false)) return {};
+            bf = baseLidar();
+            if (mount_base_frame_ == "base_link") bf.t.z() += 0.07;
+        }
+        return bodyMount(bf, mount_r_il_, mount_t_il_);
+    }
+    /// T_base_footprint <- lidar，用于启动时解析传感器高度和安装外参。
     /// 由 TF(base_footprint <- lidar) 求得并缓存; 与 baseLidar() 只差那 7cm。
     RigidTransform baseFootprintLidar();
     /// baseFootprintLidar() 上一次的结果是不是 "base_link <- lidar + 0.07" 的回退估算 (TF 里没有 footprint 帧)。

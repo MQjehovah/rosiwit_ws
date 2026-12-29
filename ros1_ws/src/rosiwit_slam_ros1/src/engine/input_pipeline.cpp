@@ -243,6 +243,7 @@ void SlamAlgorithm::processOdomLocked(const nav_msgs::Odometry::ConstPtr& msg) {
     p.trans = V3D(msg->pose.pose.position.x, msg->pose.pose.position.y, msg->pose.pose.position.z);
     Eigen::Quaterniond q(msg->pose.pose.orientation.w, msg->pose.pose.orientation.x,
                          msg->pose.pose.orientation.y, msg->pose.pose.orientation.z);
+    if (!p.trans.allFinite() || !normalizeMeasurement(q)) return;
     p.rot = q.toRotationMatrix();
     RigidTransform imu_child;
     if (!imuFromChild(msg->child_frame_id, imu_child)) return;
@@ -283,6 +284,7 @@ void SlamAlgorithm::processVoLocked(const nav_msgs::Odometry::ConstPtr& msg) {
     p.trans = V3D(msg->pose.pose.position.x, msg->pose.pose.position.y, msg->pose.pose.position.z);
     Eigen::Quaterniond q(msg->pose.pose.orientation.w, msg->pose.pose.orientation.x,
                          msg->pose.pose.orientation.y, msg->pose.pose.orientation.z);
+    if (!p.trans.allFinite() || !normalizeMeasurement(q)) return;
     p.rot = q.toRotationMatrix();
     RigidTransform imu_child;
     if (!imuFromChild(msg->child_frame_id, imu_child)) return;
@@ -298,14 +300,16 @@ void SlamAlgorithm::processAbsoluteLocked(const geometry_msgs::PoseWithCovarianc
     p.trans = V3D(msg->pose.pose.position.x, msg->pose.pose.position.y, msg->pose.pose.position.z);
     Eigen::Quaterniond q(msg->pose.pose.orientation.w, msg->pose.pose.orientation.x,
                          msg->pose.pose.orientation.y, msg->pose.pose.orientation.z);
+    if (!p.trans.allFinite() || !normalizeMeasurement(q)) return;
     p.rot = q.toRotationMatrix();
     Eigen::Matrix<double, 6, 6> cov = Eigen::Matrix<double, 6, 6>::Identity() * 1e2;
     auto mi = [](int r) { return r < 3 ? r + 3 : r - 3; };
     for (int r = 0; r < 6; ++r)
         for (int c = 0; c < 6; ++c)
             cov(r, c) = msg->pose.covariance[mi(r) * 6 + mi(c)];
-    const RigidTransform base_imu = baseImu();
-    if (!computeBaseFrames(/*blocking=*/false) || !base_imu.valid) return;
+    if (!cov.allFinite()) return;
+    const RigidTransform base_imu = baseFootprintBody();
+    if (!base_imu.valid) return;
     p = composeRight(p, base_imu);   // map<-base -> map<-imu
     // 协方差换到核心体系 (2026-12-05 修):
     //   旋转块: 旋转矢量按 base <- imu 的**逆**变换换系 (theta_imu = R^T * theta_base).
@@ -316,7 +320,9 @@ void SlamAlgorithm::processAbsoluteLocked(const geometry_msgs::PoseWithCovarianc
     //     雷达斜装会把 z 方向的大方差混进水平方向 (本机水平 sigma 被抬到 >= 0.68m, 超过采纳上限
     //     0.4), 各向异性的绝对观测 (反光板 / 2D 激光 AMCL) 一个方向都采纳不了
     //     (舱内切图回放实测: 强锚一次都没触发).
-    cov.block<3, 3>(0, 0) = base_imu.R.transpose() * cov.block<3, 3>(0, 0) * base_imu.R;
+    // 交叉项也要同步换旋转轴，保留地图系位置轴。
+    cov.topRows<3>() = (base_imu.R.transpose() * cov.topRows<3>()).eval();
+    cov.leftCols<3>() = (cov.leftCols<3>() * base_imu.R).eval();
     algo_->onAbsolute(p, cov, trusted);
 }
 

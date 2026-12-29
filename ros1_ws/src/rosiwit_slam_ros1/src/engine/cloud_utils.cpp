@@ -47,6 +47,7 @@ CloudType::Ptr pointCloud2ToCore(const sensor_msgs::PointCloud2::ConstPtr& msg,
                                    int filter_num, double min_r, double max_r,
                                    double scan_period_ms) {
     CloudType::Ptr cloud(new CloudType());
+    if (!msg) return cloud;
     filter_num = std::max(1, filter_num);
 
     // 统一按 row_step 逐点读取并校验布局: 行填充点云不会错位, 畸形字段不会被越界读.
@@ -58,6 +59,7 @@ CloudType::Ptr pointCloud2ToCore(const sensor_msgs::PointCloud2::ConstPtr& msg,
     cloud->resize(n);
     const bool has_intensity = layout.o_intensity >= 0;
     const bool has_pt_time = layout.o_time >= 0;
+    const double frame_start = msg->header.stamp.toSec();
     for (size_t i = 0; i < n; ++i) {
         const uint8_t* base = layout.pointAt(i);
         float fx = 0.0f, fy = 0.0f, fz = 0.0f, intensity = 0.0f;
@@ -74,7 +76,7 @@ CloudType::Ptr pointCloud2ToCore(const sensor_msgs::PointCloud2::ConstPtr& msg,
         if (has_pt_time) {
             double t = 0.0;
             std::memcpy(&t, base + layout.o_time, 8);
-            dst.curvature = static_cast<float>(t * 1000.0);
+            dst.curvature = pointTimeMs(t, frame_start, scan_period_ms);
         }
     }
     cloud->width = static_cast<uint32_t>(cloud->size());

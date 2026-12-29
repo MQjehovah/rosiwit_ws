@@ -55,36 +55,36 @@ void Ros1OutputsInterface::onTick() {
 
 void Ros1OutputsInterface::publishPose(const SlamOutput& out) {
     const PreparedPose p = preparePose(out);
-    publishOdometry(p);
+    if (p.new_pose) publishOdometry(p);
 }
 
 Ros1OutputsInterface::PreparedPose Ros1OutputsInterface::preparePose(const SlamOutput& out) {
     PreparedPose p;
+    if (!(out.pose.time > 0.) || !std::isfinite(out.pose.time) ||
+        !out.pose.trans.allFinite() || !out.pose.rot.allFinite()) return p;
     // 时钟回跳 (NTP 步进 / bag 回放): 基准不重置的话, 下面那个"> last + eps"
     // 会永远为假 -> /lio_odom 一直不发, 直到时钟追平原来的最大值.
-    if (out.pose.time < last_pose_time_ - 1.0) {
+    const bool rolled_back = out.pose.time < last_pose_time_ - 1.0;
+    if (rolled_back) {
         ROS_WARN("[ros1_slam] /lio_odom: pose time went backwards (%.3f -> %.3f), reset latch",
                  last_pose_time_, out.pose.time);
         last_pose_time_ = -1.0;
     }
-    p.new_pose = out.pose.time > last_pose_time_ + 1e-6;
-    if (p.new_pose) last_pose_time_ = out.pose.time;
-
-    p.pose = out.pose;
-    // body_cloud 已不再发布 (App 用老接口的 curr_scan_point), 这里不再深拷贝点云。
-    // 核心位姿是**雷达**的(r_il=单位阵), 所以对外要按 base_link <- lidar 换算;
-    // 以前按 baseImu 换算(差 0.9m/39deg), 与输入侧的"車底->雷达"不对称,
-    // 一来一回就把高度差算丢了。
-    if (engine_.computeBaseFrames(/*blocking=*/false) && engine_.baseFootprintLidar().valid) {
-        p.pose = composeRightInv(out.pose, engine_.baseFootprintLidar());
-    }
-
-    p.stamp = (p.pose.time > 0) ? ros::Time(p.pose.time) : ros::Time::now();
+    if (out.pose.time <= last_pose_time_ + 1e-6) return p;
+    // child_frame_id 由 global.frames.body_frame 决定。不能把 footprint
+    // 或尚未换算的 IMU 位姿标成 base_link，也不能把旧快照伪装成新里程计。
+    RigidTransform mount;
+    if (engine_.bodyFrame().empty() || !engine_.imuFromChild(engine_.bodyFrame(), mount) ||
+        !mount.valid) return p;
+    p.pose = composeRightInv(out.pose, mount);
+    p.stamp = ros::Time(p.pose.time);
+    p.new_pose = true;
+    last_pose_time_ = out.pose.time;
 
     // 输出平滑: alpha-beta 因果滤波. 只影响发布的位姿/轨迹/TF, 不改核心状态.
     if (out_filter_alpha_ > 1e-6) {
         const double t = p.stamp.toSec();
-        if (!out_filter_.initialized()) {
+        if (!out_filter_.initialized() || rolled_back) {
             out_filter_.configure(out_filter_alpha_, out_filter_beta_, out_filter_extrap_s_);
             out_filter_.reset(p.pose);
         } else if (p.new_pose) {

@@ -77,7 +77,7 @@ double xzYawFromRot(const Eigen::Matrix3d& R);
 /// **标准航向角** (map 系下绕 Z 逆时针为正): `atan2(R(1,0), R(0,0))`。
 /// 旧 `slam_info.robot_pose.theta` 用的 `curr_pose.yaw` 就是它 —— 旁证: legacy.cpp:1172-1183
 /// 拿 yaw 做 `dx=0.06cos(yaw) / dy=0.06sin(yaw)` 的航向偏移, 并按 `sin(yaw/2)/cos(yaw/2)`
-/// 造 Z 轴四元数, 两者都是标准航向约定。注意它恒等于 `-xzYawFromRot(R)`
+/// 造 Z 轴四元数, 两者都是标准航向约定。仅在纯平面旋转时保证等于 `-xzYawFromRot(R)`
 /// (后者是 Eigen 的 `atan2(R(0,1),R(0,0))` 约定, 旧 TF 里再取一次负才还原)。
 double stdYawFromRot(const Eigen::Matrix3d& R);
 

@@ -118,12 +118,12 @@ void Ros1SlamInterface::publishCurrPose() {
         }
     }
 
-    // 核心位姿是雷达的(r_il=单位阵); 对外发布前按 base_link <- lidar 换到 base_link。
-    // 以前用 baseImu 换算, 与输入侧的車底->雷达不对称, 高度对不上。
+    // 状态是 IMU 原点。使用与初值换算相同的车底安装外参。
     if (have_out) {
         computeLidarToBase();
-        if (engine_.computeBaseFrames(/*blocking=*/false) && engine_.baseFootprintLidar().valid) {
-            out.pose = composeRightInv(out.pose, engine_.baseFootprintLidar());
+        const auto mount = engine_.baseFootprintBody();
+        if (mount.valid) {
+            out.pose = composeRightInv(out.pose, mount);
         } else if (slam_mode_ == SlamMode::LOCALIZATION) {
             // 定位输出必须是 base_footprint 位姿；外参不可用时不能把传感器位姿冒充车体发布。
             have_out = false;
@@ -335,9 +335,9 @@ void Ros1SlamInterface::publishHighRateLocalizationPose(bool info_published) {
     // 预测位姿在雷达/IMU 系下, 对外发布的是 base_footprint 系:
     // 必须和 10Hz 主路径一样做一次安装外参合成, 否则会差一个安装 yaw (实测 ~90°).
     if (have_pred) {
-        if (engine_.computeBaseFrames(/*blocking=*/false) &&
-            engine_.baseFootprintLidar().valid) {
-            pred = composeRightInv(pred, engine_.baseFootprintLidar());
+        const auto mount = engine_.baseFootprintBody();
+        if (mount.valid) {
+            pred = composeRightInv(pred, mount);
         } else {
             // 缺外参时不能把传感器位姿当 base 位姿发布
             have_pred = false;
@@ -515,19 +515,12 @@ void Ros1SlamInterface::publishLocationInfo() {
 
 // ---------------------------------------------------------------- [T7] 告警
 void Ros1SlamInterface::sendTransform() {
-    // legacy.cpp:1899-1936 逐行:
-    //   Tfo = lookupTransform("base_footprint", "odom", Time(0))     = T(base_footprint <- odom)
-    //   Tmf = (origin=(x, y, z), rot=AngleAxis(-yaw, Z))             = T(map <- base_footprint)
-    //        其中 yaw = atan2(R(0,1), R(0,0))  (即 xzYawFromRot)
-    //   Tmo = Tmf * Tfo                                             = T(map <- odom)
-    //   broadcast(map -> odom), stamp = odom sample time
-    //
+    // T_map_odom = T_map_footprint(t) * T_footprint_odom(t)。
     // z 以前**写死 -0.07**（legacy 里是给地面机器人保持贴地的常数）。实测这个常数
     // 和核心输出对不上：/lio_odom 的 z 是 -0.186（和 /world_cloud 的地板 -0.18 一致），
     // TF 却给 -0.07，差 11.6cm —— RViz/RosView 里机器人就浮在地面上方一截。
     // 改成用核心的真实 z：位姿话题、TF、点云三者对齐。
-    if (!engine_.computeBaseFrames(/*blocking=*/false)) return;
-    const auto mount = engine_.baseFootprintLidar();
+    const auto mount = engine_.baseFootprintBody();
     if (!mount.valid) return;
     geometry_msgs::TransformStamped tfo_msg;
     try {
@@ -578,11 +571,11 @@ void Ros1SlamInterface::sendTransform() {
 
     // 用 Eigen 直接做刚体复合: T(a<-b) * T(b<-c) = T(a<-c), 与 tf2::Transform 的 A*B 同义。
     // 这样不必为一次乘法引入 tf2_geometry_msgs 依赖。
-    // 注意这里必须用 xzYawFromRot(q)(= -标准航向) 再取负, 与旧实现成对出现 ——
-    // 直接用 curr_pose_.yaw 会把符号弄反。
-    const double yaw = xzYawFromRot(R_pose);
+    // 与 /slam/info 一样，取车体前向轴在地图水平面的投影。
+    // 有横滚或俯仰时，旧式 -atan2(R01, R00) 不再等于标准航向。
+    const double yaw = stdYawFromRot(R_pose);
     const Eigen::Matrix3d R_f =
-        Eigen::AngleAxisd(-yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+        Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
 
     const Eigen::Quaterniond q_o(tfo_msg.transform.rotation.w, tfo_msg.transform.rotation.x,
                                  tfo_msg.transform.rotation.y, tfo_msg.transform.rotation.z);

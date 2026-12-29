@@ -361,7 +361,7 @@ bool SlamAlgorithm::beginExtendMap(const MapData& prior, const GridInfo& prior_g
                                    const geometry_msgs::PoseWithCovarianceStamped& app_pose) {
     // App 给的是 base_footprint 位姿; 核心会话原点在 body(雷达/IMU), 先换算。
     PoseStamped init;
-    toCoreBodyPose(app_pose, /*zero_if_insane=*/true, /*force_z_zero=*/true, init);
+    if (!toCoreBodyPose(app_pose, /*zero_if_insane=*/true, /*force_z_zero=*/true, init)) return false;
 
     // 顺序很关键:
     //   1) resetCore() 重建模块并**注入安装外参** (applyMountToCore) —— 必须在

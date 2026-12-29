@@ -57,7 +57,7 @@ bool SlamAlgorithm::computeBaseFramesLocked(bool blocking) {
     // base_lidar 只给 BBS 的车体系投影用 (输入仍是原始 lidar 点云).
     RigidTransform base_imu = baseImu();
     RigidTransform base_lidar = baseLidar();
-    if (base_imu.valid) return true;   // 输出/初始位姿只需要 base_link <- imu
+    if (base_imu.valid && base_lidar.valid) return true;
     // 失败后**限频重试**(每 2s 最多一次):
     //   - 每帧重试: lookupTransform 最多阻塞 3s, 会把 100Hz 定时器拖死(实测 /slam/info 停发);
     //   - 只试一次: 启动瞬间 robot_state_publisher 还没发 /tf_static 就永远失败。
@@ -66,18 +66,14 @@ bool SlamAlgorithm::computeBaseFramesLocked(bool blocking) {
     mount_last_try_ = now_try;
     if (!tf_buffer_) tf_buffer_ = std::make_shared<tf2_ros::Buffer>();
     if (!tf_listener_) tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
-    pnh_.param<std::string>("lidar_frame", mount_lidar_frame_, mount_lidar_frame_);
-    pnh_.param<std::string>("imu_frame", mount_imu_frame_, mount_imu_frame_);
-    pnh_.param<std::string>("base_frame", mount_base_frame_, mount_base_frame_);
-
     auto lookup = [&](const std::string& target, const std::string& source,
                       RigidTransform& out, const char* tag) -> bool {
         try {
             const geometry_msgs::TransformStamped tf = tf_buffer_->lookupTransform(
-                target, source, ros::Time(0), ros::Duration(0.1));
+                target, source, ros::Time(0), ros::Duration(blocking ? 0.1 : 0.0));
             Eigen::Quaterniond q(tf.transform.rotation.w, tf.transform.rotation.x,
                                  tf.transform.rotation.y, tf.transform.rotation.z);
-            q.normalize();
+            if (!normalizeMeasurement(q)) return false;
             out.set(q.toRotationMatrix(),
                     Eigen::Vector3d(tf.transform.translation.x,
                                     tf.transform.translation.y,
@@ -142,14 +138,21 @@ bool SlamAlgorithm::computeBaseFramesLocked(bool blocking) {
 
 bool SlamAlgorithm::imuFromChild(const std::string& child_frame, RigidTransform& out) {
     // 核心 body 是 IMU: T_world_imu = T_world_child * T_child_imu.
+    if (child_frame == "base_footprint") {
+        out = baseFootprintBody();
+        return out.valid;
+    }
+    if (child_frame == mount_lidar_frame_) {
+        out.set(mount_r_il_.transpose(), -mount_r_il_.transpose() * mount_t_il_);
+        return true;
+    }
     if (child_frame.empty() || child_frame == mount_imu_frame_) {
         out.set(Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero());
         return true;
     }
-    const RigidTransform base_imu = baseImu();
-    if (child_frame == mount_base_frame_ && base_imu.valid) {
-        out = base_imu;   // T_base_link_imu
-        return true;
+    if (child_frame == mount_base_frame_) {
+        out = bodyMount(baseLidar(), mount_r_il_, mount_t_il_);
+        if (out.valid) return true;
     }
     {
         std::lock_guard<std::mutex> lk(child_mu_);
@@ -172,25 +175,28 @@ bool SlamAlgorithm::imuFromChild(const std::string& child_frame, RigidTransform&
     if (!tf_buffer_) tf_buffer_ = std::make_shared<tf2_ros::Buffer>();
     if (!tf_listener_) tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
     // 非阻塞: 有就用, 没有就丢掉这一帧测量 (50Hz 的观测, 不值得等)。
-    if (!tf_buffer_->canTransform(child_frame, mount_imu_frame_, ros::Time(0), ros::Duration(0))) {
+    if (!tf_buffer_->canTransform(child_frame, mount_lidar_frame_, ros::Time(0), ros::Duration(0))) {
         {
             std::lock_guard<std::mutex> lk(child_mu_);
             child_fail_try_[child_frame] = ros::Time::now();
         }
-        ROS_WARN_STREAM_THROTTLE(2.0, "[slam_algo] TF imu <- " << child_frame
+        ROS_WARN_STREAM_THROTTLE(2.0, "[slam_algo] TF " << child_frame << " <- lidar"
                                  << " unavailable; drop this measurement (no wait, retry in 2s)");
         return false;
     }
     try {
         const geometry_msgs::TransformStamped tf = tf_buffer_->lookupTransform(
-            child_frame, mount_imu_frame_, ros::Time(0), ros::Duration(0));
+            child_frame, mount_lidar_frame_, ros::Time(0), ros::Duration(0));
         Eigen::Quaterniond q(tf.transform.rotation.w, tf.transform.rotation.x,
                              tf.transform.rotation.y, tf.transform.rotation.z);
-        q.normalize();
-        out.set(q.toRotationMatrix(),
+        if (!normalizeMeasurement(q)) return false;
+        RigidTransform child_lidar;
+        child_lidar.set(q.toRotationMatrix(),
                 Eigen::Vector3d(tf.transform.translation.x,
                                 tf.transform.translation.y,
                                 tf.transform.translation.z));
+        out = bodyMount(child_lidar, mount_r_il_, mount_t_il_);
+        if (!out.valid) return false;
         {
             std::lock_guard<std::mutex> lk(child_mu_);
             child_to_imu_[child_frame] = out;
@@ -201,7 +207,7 @@ bool SlamAlgorithm::imuFromChild(const std::string& child_frame, RigidTransform&
             std::lock_guard<std::mutex> lk(child_mu_);
             child_fail_try_[child_frame] = ros::Time::now();
         }
-        ROS_WARN_STREAM_THROTTLE(2.0, "[slam_algo] TF imu <- " << child_frame
+        ROS_WARN_STREAM_THROTTLE(2.0, "[slam_algo] TF " << child_frame << " <- lidar"
                                  << " unavailable; drop this measurement");
         return false;
     }
@@ -257,7 +263,7 @@ bool SlamAlgorithm::computeXz3dExtrinsic(Eigen::Matrix3d& R, Eigen::Vector3d& t,
                         tf_buffer_->lookupTransform(imf, lf, ros::Time(0), ros::Duration(0.05));
                     Eigen::Quaterniond q(tf.transform.rotation.w, tf.transform.rotation.x,
                                          tf.transform.rotation.y, tf.transform.rotation.z);
-                    q.normalize();
+                    if (!normalizeMeasurement(q)) continue;
                     R = q.toRotationMatrix();
                     t = Eigen::Vector3d(tf.transform.translation.x, tf.transform.translation.y,
                                         tf.transform.translation.z);
@@ -287,7 +293,7 @@ RigidTransform SlamAlgorithm::baseFootprintLidar() {
                 base_frame, lidar_frame, ros::Time(0), ros::Duration(0.1));
             Eigen::Quaterniond q(tf.transform.rotation.w, tf.transform.rotation.x,
                                  tf.transform.rotation.y, tf.transform.rotation.z);
-            q.normalize();
+            if (!normalizeMeasurement(q)) continue;
             fp_lidar_.R = q.toRotationMatrix();
             fp_lidar_.t = Eigen::Vector3d(tf.transform.translation.x,
                                           tf.transform.translation.y,
@@ -302,7 +308,11 @@ RigidTransform SlamAlgorithm::baseFootprintLidar() {
     }
     // 退回: base_link <- lidar, 再补 base_footprint -> base_link 的竖直偏移
     const RigidTransform bl = baseLidar();
-    if (bl.valid) {
+    if (bl.valid && mount_base_frame_ == base_frame) {
+        fp_lidar_ = bl;
+        fp_lidar_valid_ = true;
+        fp_lidar_is_fallback_ = false;
+    } else if (bl.valid && mount_base_frame_ == "base_link") {
         fp_lidar_.R = bl.R;
         fp_lidar_.t = bl.t + Eigen::Vector3d(0.0, 0.0, 0.07);
         fp_lidar_.valid = true;

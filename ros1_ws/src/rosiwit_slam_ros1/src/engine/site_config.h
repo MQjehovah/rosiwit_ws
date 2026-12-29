@@ -480,10 +480,13 @@ inline std::string materializeEffectiveConfig(const std::string& factoryPath,
 /// 返回核心/接口层应该读的文件: 成功 = 写出的文件; sensorHeight 不可用 (非正 / 非有限 / 超过 5 m)、
 /// baseYaml 读不了或不是映射、写不了 = baseYaml (原因在 error)。不抛异常。
 inline std::string materializeConfigWithSensorHeight(const std::string& baseYaml, double sensorHeight,
-                                                     const std::string& writableDir, std::string& error) {
+                                                     const std::string& writableDir, std::string& error,
+                                                     const Eigen::Matrix3d* r_il = nullptr,
+                                                     const Eigen::Vector3d* t_il = nullptr) {
     error.clear();
     // NaN 的两个比较都是 false, 一并挡掉; 范围见 engine/sensor_height.h
-    if (!usableSensorHeight(sensorHeight)) {
+    // 即使高度不可用，也允许仅同步运行时外参，保留原配置中的高度。
+    if (!usableSensorHeight(sensorHeight) && !(r_il && t_il)) {
         char buf[96];
         std::snprintf(buf, sizeof(buf), "sensor height %.6f is not usable (must be >= %.2f and < %.2f m)",
                       sensorHeight, kMinSensorHeight, kMaxSensorHeight);
@@ -497,7 +500,15 @@ inline std::string materializeConfigWithSensorHeight(const std::string& baseYaml
             return baseYaml;
         }
         // 缺哪一级 (mapping / frontend / planar) 补哪一级; 中间某级是标量时 yaml-cpp 抛异常 -> 下面接住
-        n["mapping"]["frontend"]["planar"]["sensor_height"] = sensorHeight;
+        if (usableSensorHeight(sensorHeight))
+            n["mapping"]["frontend"]["planar"]["sensor_height"] = sensorHeight;
+        if (r_il && t_il) {
+            std::vector<double> rot;
+            for (int i = 0; i < 9; ++i) rot.push_back((*r_il)(i / 3, i % 3));
+            n["global"]["extrinsics"]["imu_lidar_rotation"] = rot;
+            n["global"]["extrinsics"]["imu_lidar_translation"] =
+                std::vector<double>{t_il->x(), t_il->y(), t_il->z()};
+        }
         const std::string out = site_config_detail::effectiveConfigPath(writableDir, error);
         if (out.empty()) return baseYaml;
         const std::string tmp = out + ".tmp";

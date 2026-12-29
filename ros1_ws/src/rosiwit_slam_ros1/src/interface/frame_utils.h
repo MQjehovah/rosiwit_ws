@@ -21,6 +21,24 @@ struct RigidTransform {
     }
 };
 
+/// 给定 T_base_lidar 和 T_imu_lidar，返回核心位姿使用的 T_base_imu。
+inline RigidTransform bodyMount(const RigidTransform& base_lidar,
+                                const Eigen::Matrix3d& r_il, const Eigen::Vector3d& t_il) {
+    RigidTransform out;
+    if (!base_lidar.valid) return out;
+    out.R = base_lidar.R * r_il.transpose();
+    out.t = base_lidar.t - out.R * t_il;
+    out.valid = out.R.allFinite() && out.t.allFinite();
+    return out;
+}
+
+inline bool normalizeMeasurement(Eigen::Quaterniond& q) {
+    const double n = q.norm();
+    if (!std::isfinite(n) || n < 1e-6) return false;
+    q.coeffs() /= n;
+    return true;
+}
+
 /// T_parent_new = T_parent_old * T_old_new: 输入位姿在 old 系, 输出在 new 系.
 inline rosiwit_slam::PoseStamped composeRight(const rosiwit_slam::PoseStamped& p_old,
                                               const RigidTransform& old_new) {

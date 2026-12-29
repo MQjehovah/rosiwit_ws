@@ -789,6 +789,29 @@ TEST(SiteConfig, SensorHeightIsInjectedIntoEffectiveConfig) {
 }
 
 // 基底里没有 mapping.frontend.planar: 补出来; 定位侧的同名块 (两边分别配置) 和其它叶子不动
+TEST(SiteConfig, RuntimeImuLidarOverrideUsesRowMajorAndPreservesFactory) {
+    Fixture fx;
+    const Eigen::Matrix3d r = Eigen::AngleAxisd(.7, Eigen::Vector3d::UnitX()).toRotationMatrix();
+    const Eigen::Vector3d t(.1, .2, -.04);
+    std::string error;
+    for (double height : {0., .96}) {
+        const auto out = materializeConfigWithSensorHeight(fx.factory, height, fx.dir, error, &r, &t);
+        ASSERT_TRUE(error.empty()) << error;
+        ASSERT_NE(out, fx.factory);
+        const auto config = YAML::LoadFile(out);
+        const auto ext = config["global"]["extrinsics"];
+        for (int i = 0; i < 9; ++i)
+            EXPECT_NEAR(ext["imu_lidar_rotation"][i].as<double>(), r(i / 3,i % 3), 1e-9);
+        for (int i = 0; i < 3; ++i)
+            EXPECT_NEAR(ext["imu_lidar_translation"][i].as<double>(), t(i), 1e-9);
+        if (height > 0.) EXPECT_DOUBLE_EQ(config["mapping"]["frontend"]["planar"]["sensor_height"].as<double>(), height);
+        else EXPECT_FALSE(config["mapping"]);
+        std::remove(out.c_str());
+    }
+    const auto factory = YAML::LoadFile(fx.factory);
+    EXPECT_FALSE(factory["global"]["extrinsics"]);
+}
+
 TEST(SiteConfig, SensorHeightInjectionCreatesMissingPlanarBlock) {
     Fixture fx;   // 夹具的出厂默认里没有 mapping 段
     std::string error;

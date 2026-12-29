@@ -364,6 +364,10 @@ void SlamAlgorithm::loadInputConfig(bool& vo_enabled, bool& odom_enabled,
 }
 
 void SlamAlgorithm::prepareCoreConfig() {
+    pnh_.param<std::string>("lidar_frame", mount_lidar_frame_, mount_lidar_frame_);
+    pnh_.param<std::string>("imu_frame", mount_imu_frame_, mount_imu_frame_);
+    pnh_.param<std::string>("base_frame", mount_base_frame_, mount_base_frame_);
+
     // ---- 外参 (TF) 与给核心的 override YAML ----
     // 输入话题、自过滤、debug/TF 开关都来自同一份 YAML (见 loadInputConfig);
     // 不再读 legacy 的 slam_conf.json / sensor_config.json。
@@ -384,8 +388,35 @@ void SlamAlgorithm::prepareCoreConfig() {
         Eigen::Matrix3d r_il = Eigen::Matrix3d::Identity();
         Eigen::Vector3d t_il = Eigen::Vector3d::Zero();
         std::string extr_src;
-        const bool have_extr = computeXz3dExtrinsic(r_il, t_il, extr_src);
-        if (!have_extr) extr_src = "config (core yaml)";
+        // 未指定覆盖方式或 TF 缺失时保留有效 YAML，避免用默认单位阵冲掉分置外参。
+        Eigen::Matrix3d cfg_r = Eigen::Matrix3d::Identity();
+        Eigen::Vector3d cfg_t = Eigen::Vector3d::Zero();
+        try {
+            const auto config = YAML::LoadFile(base);
+            if (config["global"] && config["global"]["extrinsics"]) {
+                const auto ext = config["global"]["extrinsics"];
+                const auto rot = ext["imu_lidar_rotation"];
+                const auto trans = ext["imu_lidar_translation"];
+                if (rot && rot.IsSequence() && rot.size() == 9) {
+                    for (int i = 0; i < 9; ++i) cfg_r(i / 3, i % 3) = rot[i].as<double>();
+                    if (trans && trans.IsSequence() && trans.size() == 3)
+                        for (int i = 0; i < 3; ++i) cfg_t(i) = trans[i].as<double>();
+                }
+            }
+        } catch (const YAML::Exception& e) {
+            ROS_ERROR_STREAM("[slam_algo] invalid extrinsics in " << base << ": " << e.what());
+            // 保留原文件供核心 init 走既有错误处理，不注入半解析的安装变换。
+            config_path_ = base;
+            return;
+        }
+        const bool have_extr = pnh_.hasParam("extrinsic_frame_fix") &&
+                               computeXz3dExtrinsic(r_il, t_il, extr_src);
+        if (!have_extr) {
+            r_il = cfg_r;
+            t_il = cfg_t;
+            extr_src = "config (core yaml)";
+        }
+        const bool override_il = !r_il.isApprox(cfg_r, 1e-9) || !t_il.isApprox(cfg_t, 1e-9);
         // base_link <- imu/lidar 先取一次(TF): 输出换算与 BBS 投影都要用.
         computeBaseFrames(/*blocking=*/true);
         // 实验开关: 在 TF 得到的安装旋转上叠加一个固定旋转 (排查 URDF/地图/驱动问题时用)。
@@ -412,10 +443,7 @@ void SlamAlgorithm::prepareCoreConfig() {
             std::cout << "[compat] mount extra rpy(deg)=[" << ex_roll << " " << ex_pitch
                       << " " << ex_yaw << "] applied (experimental)" << std::endl;
         }
-        // 不再生成 compat_legacy.yaml: 核心直接吃全局 default.yaml (参数唯一来源).
-        // 安装外参可能来自 TF/URDF/启动参数, 这里只做"yaml 参数 vs 运行时解析值"的一致性提示,
-        // 绝不把推导值写死/写回配置文件 (出厂默认 / 现场配置). 唯一的例外是下面按 TF 推导的建图
-        // 传感器离地高度: 它只写进启动时生成的那份生效配置 (/dev/shm 下), 不碰任何随版本发布的文件.
+        // 配准、发布与建图前端共用生效外参。运行时覆盖只写临时配置。
         config_path_ = base;
         // 安装外参只有一个来源 (URDF/TF/启动参数): 保存下来, 建核心/重建核心后注入.
         // 高度带裁剪用 base_footprint<-lidar (地面 z=0), 与位姿 z 无关.
@@ -424,7 +452,7 @@ void SlamAlgorithm::prepareCoreConfig() {
         mount_t_bl_ = bf.valid ? bf.t : base_lidar.t;
         mount_r_il_ = r_il;
         mount_t_il_ = t_il;
-        mount_valid_ = base_lidar.valid;
+        mount_valid_ = bf.valid || base_lidar.valid;
         // 建图 planar.sensor_height 按 TF 推导 (2026-12-10): footprint <- IMU (核心状态原点) 的离地高度写进核心
         // 要读的配置, 优先于 yaml 里的值 (materializeConfigWithSensorHeight, 见 engine/site_config.h)。
         // bf 是 footprint <- lidar, 再右乘 lidar <- imu (= (imu <- lidar)^-1); 外参是默认的单位阵时就是 bf.t.z()。
@@ -441,14 +469,24 @@ void SlamAlgorithm::prepareCoreConfig() {
             const bool h_usable = usableSensorHeight(h_raw);
             const double h = h_usable ? h_raw : 0.0;
             std::cout << "[planar] sensor_height=";
-            if (h > 0.0) {
+            if (h > 0.0 || override_il) {
                 std::string inject_err;
-                const std::string injected =
-                    materializeConfigWithSensorHeight(base, h, "/dev/shm/rosiwit_slam", inject_err);
-                if (inject_err.empty()) config_path_ = injected;
-                std::cout << h << " (TF " << base_frame << "<-" << lidar_frame << ")";
-                if (!inject_err.empty())
-                    std::cout << " WARN: 注入失败 (" << inject_err << "), 核心用 yaml 里的值";
+                config_path_ = materializeConfigWithSensorHeight(
+                    base, h, "/dev/shm/rosiwit_slam", inject_err,
+                    override_il ? &r_il : nullptr, override_il ? &t_il : nullptr);
+                if (!inject_err.empty()) {
+                    if (override_il) {
+                        // 回退到同一份配置，不能让建图前端和定位使用不同的外参。
+                        mount_r_il_ = r_il = cfg_r;
+                        mount_t_il_ = t_il = cfg_t;
+                        extr_src = "config (runtime override failed)";
+                    }
+                    std::cout << "config (runtime override failed: " << inject_err << ")";
+                } else if (h > 0.0) {
+                    std::cout << h << " (TF " << base_frame << "<-" << lidar_frame << ")";
+                } else {
+                    std::cout << "config (only IMU-lidar extrinsics overridden)";
+                }
             } else if (bf_is_tf) {
                 std::cout << "config (TF " << base_frame << " <- " << lidar_frame << " 给出的高度 " << h_raw
                           << " 不可用 (要在 " << kMinSensorHeight << " ~ " << kMaxSensorHeight << " m 之间), 不注入)";
@@ -480,10 +518,10 @@ void SlamAlgorithm::prepareCoreConfig() {
             const double d_bl = base_lidar.valid ? max_diff(mount_node, r_bl_used) : -1.0;
             if (d_il >= 0.0 && d_il > 0.02)
                 std::cout << "[compat] WARN global.extrinsics.imu_lidar_rotation(yaml) vs TF max diff=" << d_il
-                          << " -> 外参请在 default.yaml 参数里更新" << std::endl;
+                          << " -> 已按运行时外参生成生效配置" << std::endl;
             if (d_bl >= 0.0 && d_bl > 0.02)
                 std::cout << "[compat] WARN mount_r_base_lidar(yaml) vs TF max diff=" << d_bl
-                          << " -> 安装姿态参数与 URDF/TF 不一致 (偏航轴会按 yaml 参数走)"
+                          << " -> 安装姿态参数与 URDF/TF 不一致 (偏航轴按运行时安装外参计算)"
                           << std::endl;
         } catch (const std::exception&) {
             // yaml 读失败不阻塞启动: 核心自己会报错
@@ -496,7 +534,8 @@ void SlamAlgorithm::prepareCoreConfig() {
                           r_il(0,0), r_il(0,1), r_il(0,2), r_il(1,0), r_il(1,1), r_il(1,2),
                           r_il(2,0), r_il(2,1), r_il(2,2), t_il.x(), t_il.y(), t_il.z());
             std::cout << eb << std::endl;
-        }        printCompatDiagnostics(base, config_path_);
+        }
+        printCompatDiagnostics(base, config_path_);
     }
 }
 

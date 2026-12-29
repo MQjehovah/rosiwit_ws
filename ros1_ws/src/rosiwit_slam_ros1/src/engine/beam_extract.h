@@ -11,6 +11,7 @@
 #pragma once
 #include <sensor_msgs/PointCloud2.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -131,13 +132,25 @@ inline bool parsePointCloud2Layout(const sensor_msgs::PointCloud2& msg, PointClo
     return true;
 }
 
+// FLOAT64 timestamp 支持相对帧首的秒和与消息头同一时钟的绝对秒。
+// 绝对秒必须先在 double 下减去帧首，再转 float，否则同帧时间会量化成一个数。
+// 无法落入帧内的点不给自由空间证据，跟踪侧也不得用它去畸变。
+inline float pointTimeMs(double seconds, double start, double period_ms) {
+    if (!std::isfinite(seconds)) return NAN;
+    if (!(period_ms > 0.)) return static_cast<float>(seconds * 1000.);
+    constexpr double tol_ms = 0.001;
+    double ms = seconds * 1000.;
+    if (ms > period_ms + tol_ms && start > 0.) ms = (seconds - start) * 1000.;
+    if (ms < -tol_ms || ms > period_ms + tol_ms) return NAN;
+    return static_cast<float>(std::max(0., std::min(ms, period_ms)));
+}
+
 /// 取出全部点的坐标、线号和采样时间 (ms, 相对帧首)。
 /// 没有逐点时间字段时不推导 (2026-12-27 评审): 前半的裁定是“驱动没有填逐点时间 → 不出自由证据”，
 /// 所以这些束带 kBeamNoTime, 只支持命中。跟踪点云的去畸变照旧按方位角推导 (pointCloud2ToCore 自己的事)。
-/// scan_period_ms 参数保留给调用方签名, 这里不用。
 inline bool extractRawPoints(const sensor_msgs::PointCloud2& msg, double scan_period_ms,
                              std::vector<rosiwit_slam::RawPoint>& out) {
-    (void)scan_period_ms;
+    const double frame_start = msg.header.stamp.toSec();
     out.clear();
     PointCloud2Layout layout;
     if (!parsePointCloud2Layout(msg, layout)) return false;
@@ -154,19 +167,19 @@ inline bool extractRawPoints(const sensor_msgs::PointCloud2& msg, double scan_pe
             uint32_t ring = 0;
             switch (layout.ring_type) {
                 case sensor_msgs::PointField::UINT8:  ring = *reinterpret_cast<const uint8_t*>(base + layout.o_ring); break;
-                case sensor_msgs::PointField::INT8:   ring = static_cast<uint8_t>(*reinterpret_cast<const int8_t*>(base + layout.o_ring)); break;
+                case sensor_msgs::PointField::INT8:   ring = static_cast<uint32_t>(*reinterpret_cast<const int8_t*>(base + layout.o_ring)); break;
                 case sensor_msgs::PointField::UINT16: { uint16_t u = 0; std::memcpy(&u, base + layout.o_ring, 2); ring = u; break; }
-                case sensor_msgs::PointField::INT16:  { int16_t u = 0; std::memcpy(&u, base + layout.o_ring, 2); ring = static_cast<uint16_t>(u); break; }
+                case sensor_msgs::PointField::INT16:  { int16_t u = 0; std::memcpy(&u, base + layout.o_ring, 2); ring = static_cast<uint32_t>(u); break; }
                 case sensor_msgs::PointField::UINT32:
                 case sensor_msgs::PointField::INT32:  { uint32_t u = 0; std::memcpy(&u, base + layout.o_ring, 4); ring = u; break; }
                 default: ring = rosiwit_slam::kNoRing; break;
             }
-            p.ring = ring >= rosiwit_slam::kNoRing ? static_cast<uint16_t>(ring % 0xFFFEu) : static_cast<uint16_t>(ring);
+            p.ring = ring >= rosiwit_slam::kNoRing ? rosiwit_slam::kNoRing : static_cast<uint16_t>(ring);
         }
         if (layout.o_time >= 0) {
             double t = 0.0;
             std::memcpy(&t, base + layout.o_time, 8);
-            p.t_ms = static_cast<float>(t * 1000.0);
+            p.t_ms = pointTimeMs(t, frame_start, scan_period_ms);
         }
         // 没有逐点时间: t_ms 保持 NaN (RawPoint 的默认值), 这样的束只支持命中
         out.push_back(p);

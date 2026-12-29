@@ -88,17 +88,13 @@ void Ros1SlamInterface::buildScanMessages() {
     const SlamMode mode = slam_mode_.load();
 
     // /scan_f_map 的高度带: 按机器人**当前 footprint 系**过滤, 而不是地图系里
-    // 一个固定的地面 z。T_map_base_footprint = T_map_lidar * T_lidar_base_footprint,
-    // 核心位姿 out.pose 是雷达位姿 (r_il = 单位阵)。TF 没准备好时回退到地图系
-    // 常量地面 (旧语义), 只影响显示, 不影响匹配。
+    // 一个固定的地面 z。车底位姿与定位输出使用同一个 IMU 安装变换。
     Eigen::Matrix3d scan_z_rot = Eigen::Matrix3d::Identity();
     Eigen::Vector3d scan_z_trans = Eigen::Vector3d::Zero();
     bool have_scan_z = false;
-    if (engine_.computeBaseFrames(/*blocking=*/false) && engine_.baseFootprintLidar().valid) {
-        // composeRightInv(T_map_lidar, T_base_footprint_lidar) = T_map_base_footprint
-        // (与 outputs.cpp preparePose 同一用法; baseFootprintLidar() 给的是 T_bf_lidar).
-        const rosiwit_slam::PoseStamped foot =
-            composeRightInv(out.pose, engine_.baseFootprintLidar());
+    const auto mount = engine_.baseFootprintBody();
+    if (mount.valid) {
+        const auto foot = composeRightInv(out.pose, mount);
         scan_z_rot = foot.rot;
         scan_z_trans = foot.trans;
         have_scan_z = true;
