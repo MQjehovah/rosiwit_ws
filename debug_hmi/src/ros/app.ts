@@ -998,10 +998,6 @@ function loadPlugins(): PluginItem[] {
   } catch {
     /* ignore */
   }
-  // 资源监控是本机性能，不是话题订阅，始终启用
-  for (const item of out) {
-    if (item.kind === 'resources') item.enabled = true
-  }
   return out
 }
 
@@ -1040,7 +1036,7 @@ export function syncPluginSubscriptions(): void {
 
 export function setPluginEnabled(id: string, enabled: boolean): void {
   const p = state.plugins.find((x) => x.id === id)
-  if (!p || p.kind === 'resources') return
+  if (!p) return
   p.enabled = enabled
   if (!enabled && (p.kind === 'initialpose' || p.kind === 'relocate' || p.kind === 'navgoal') &&
       state.poseTool === p.kind) {

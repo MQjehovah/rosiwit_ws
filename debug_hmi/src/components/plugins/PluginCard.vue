@@ -23,7 +23,6 @@
           {{ plugin.collapsed ? '▸' : '▾' }}
         </button>
         <button
-          v-if="plugin.kind !== 'resources'"
           class="pc-btn"
           :class="{ on: plugin.enabled }"
           :title="plugin.enabled ? '停用插件' : '启用插件'"
@@ -39,10 +38,12 @@
     </header>
 
     <template v-if="!plugin.collapsed">
-    <ResourceMonitorBody v-if="plugin.kind === 'resources'" />
+    <ResourceMonitorBody v-if="plugin.kind === 'resources' && plugin.enabled" />
     <div v-else-if="!plugin.enabled" class="pc-off">
-      {{ isTool ? '已停用' : '未订阅' }} <code v-if="plugin.topic">{{ plugin.topic }}</code>
+      {{ isTool || plugin.kind === 'resources' ? '已停用' : '未订阅' }}
+      <code v-if="plugin.topic">{{ plugin.topic }}</code>
     </div>
+    <ResourceMonitorBody v-else-if="plugin.kind === 'resources'" />
     <ToolServiceBody v-else-if="plugin.kind === 'service'" />
     <ToolDriveBody v-else-if="plugin.kind === 'drive'" />
     <ToolPoseBody
@@ -239,8 +240,8 @@ const locClass = computed(() => ({
 }))
 
 const ageLabel = computed(() => {
+  if (!props.plugin.enabled) return props.plugin.kind === 'resources' ? '已停用' : '未订阅'
   if (props.plugin.kind === 'resources') return '本地实时'
-  if (!props.plugin.enabled) return '未订阅'
   const t =
     props.plugin.kind === 'status'
       ? state.slamTime
