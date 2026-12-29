@@ -7,6 +7,7 @@
 #include <string>
 
 #include "debug_state.h"
+#include "engine/debug_json_cache.h"
 #include "slam_core/debug_json.h"
 
 using namespace rosiwit_slam_ros1;
@@ -170,6 +171,20 @@ TEST(DebugState, ModeCanBeEmpty) {
     in.mode = "";
     const std::string js = buildDebugStateJson(in);
     expectContains(js, "\"mode\": \"\"");
+}
+
+TEST(DebugState, BusyCoreKeepsLastLocalizationSnapshot) {
+    std::string cache;
+    const std::string fresh = R"({"localization":{"status":"LOCALIZED"},"mapping":{}})";
+    EXPECT_EQ(keepLastCoreDebugJson(cache, fresh), fresh);
+
+    DebugStateInputs in = minimal();
+    in.core_json = keepLastCoreDebugJson(cache, "");   // try_to_lock 失败
+    const std::string js = buildDebugStateJson(in);
+    std::string re;
+    ASSERT_TRUE(reindentJson(js, 0, false, re)) << js;
+    expectContains(js, "\"localization\": {\n    \"status\": \"LOCALIZED\"\n  }");
+    EXPECT_EQ(js.find("core_error"), std::string::npos) << js;
 }
 
 int main(int argc, char** argv) {

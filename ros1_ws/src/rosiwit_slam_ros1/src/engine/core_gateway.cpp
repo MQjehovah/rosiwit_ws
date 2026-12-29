@@ -8,6 +8,7 @@
 // 调用方不应再直接使用 algo() 裸指针做结构操作。
 // ============================================================================
 #include "slam_algorithm.h"
+#include "debug_json_cache.h"
 
 #include <ros/package.h>
 
@@ -254,10 +255,15 @@ std::string SlamAlgorithm::motionQualityJson() {
 
 std::string SlamAlgorithm::debugStatsJson() {
     // 持 core_mu_: 发布线程读核心对象期间, resetCore 可能正在换掉里面的模块 (原来不持锁, 是竞态)
-    // 但这是调试输出, 不能用无限等待把 io 线程卡在存图/重建上: 忙时返回空串, 下一拍再试.
-    std::unique_lock<std::mutex> core_lk(core_mu_, std::try_to_lock);
-    if (!core_lk.owns_lock()) return std::string();
-    return algo_raw_ ? algo_raw_->debugStatsJson() : std::string();
+    // 但这是调试输出, 不能用无限等待把 io 线程卡在存图/重建上; 忙时复用上一拍快照,
+    // 不能返回空串 —— 否则 /slam/debug/state 会缺 localization/mapping, UI 显示成"定位中".
+    std::string fresh;
+    {
+        std::unique_lock<std::mutex> core_lk(core_mu_, std::try_to_lock);
+        if (core_lk.owns_lock() && algo_raw_) fresh = algo_raw_->debugStatsJson();
+    }
+    std::lock_guard<std::mutex> lk(debug_json_mu_);
+    return keepLastCoreDebugJson(cached_debug_json_, fresh);
 }
 
 bool SlamAlgorithm::getSessionMapCloud(rosiwit_slam::PointVec& out) {
@@ -434,6 +440,10 @@ bool SlamAlgorithm::resetCore() {
         std::lock_guard<std::mutex> lk(out_mutex_);
         latest_ = SlamOutput();
         have_output_ = false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(debug_json_mu_);
+        cached_debug_json_.clear();
     }
     // 旧实现切模式时会删掉建图/定位实例; 我们重建核心模块达到同样效果。
     const bool ok = algo_raw_->resetForNewMapping(config_path_);

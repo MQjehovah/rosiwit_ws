@@ -467,6 +467,8 @@ private:
     mutable std::atomic<int> cached_pipeline_mode_{0};   // 0 idle/unknown, 1 mapping, 2 localization
     mutable std::atomic<int> cached_loc_status_{2};      // ILocalization::Status: 0 INIT, 1 LOCALIZED, 2 LOST (保守初值)
     mutable std::atomic<double> cached_matching_degree_{0.0};
+    mutable std::mutex debug_json_mu_;
+    mutable std::string cached_debug_json_;
     rosiwit_common::Channel<InputItem> input_{kInputCapacity,
       rosiwit_common::OverflowPolicy::kDropOldest};
     std::unique_ptr<rosiwit_common::Thread> frontend_;
