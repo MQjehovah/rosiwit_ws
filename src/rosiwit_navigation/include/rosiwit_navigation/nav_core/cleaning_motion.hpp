@@ -146,6 +146,29 @@ inline bool turnEvent(const Pose2D & a, const Pose2D & b) {
   return a.distanceTo(b) < 1e-3 && std::fabs(std::remainder(b.theta-a.theta,2*M_PI)) > 1e-3;
 }
 
+// Last point of the translating leg, before any co-located yaw change.
+inline size_t coverageLegEnd(const Path & path, size_t first) {
+  const auto & pts = path.points;
+  size_t last = first;
+  while (last + 1 < pts.size() && !turnEvent(pts[last].pose, pts[last+1].pose)) ++last;
+  return last;
+}
+
+struct CoverageTurnStep {
+  bool settled;
+  int direction;
+};
+
+inline CoverageTurnStep coverageTurnStep(double error, double omega, int previous) {
+  // The next leg must not start while the chassis is coasting through the target.
+  if (std::fabs(error) < 0.06) return {std::fabs(omega) <= 0.10, 0};
+  int direction = error > 0.0 ? 1 : -1;
+  if (previous && std::fabs(error) > M_PI - 0.25) direction = previous;
+  // Brake before reversing after an overshoot, then correct any residual error.
+  if (omega * direction < -0.10) return {false, 0};
+  return {false, direction};
+}
+
 // Scan points intersecting the upcoming sweep, including points near the
 // polygon boundary. Limit by arc length so a nearby return row cannot trigger.
 template<class Point>

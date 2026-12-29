@@ -305,6 +305,7 @@ dock_forward_speed: 0.05             # 最后直线前怼速度 m/s
 dock_turn_speed: 0.30                # 对桩原地转向最大角速度 rad/s
 dock_jump_threshold: 0.20            # 相对本次锁定桩位的最大偏移 m，超限停等原目标
 dock_timeout: 25.0                   # 对桩总超时 s (需小于 App 侧 30s 超时, 留失败回传余量)
+dock_contact_timeout: 1.0            # 对桩需要任务开始后的底盘在桩反馈，超过此秒数停等，仍受 dock_timeout 限制
 dock_charger_timeout: 0.8            # 识别帧最大时延 s，无有效目标立即停车
 dock_max_push_distance: 1.2          # PUSH 阶段最大前推距离 m, 超过仍未 dock 判失败
 dock_set_dist: 2.3                   # 退桩目标点最远距离 m

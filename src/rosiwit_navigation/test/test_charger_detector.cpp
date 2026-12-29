@@ -115,6 +115,30 @@ TEST(ChargerDetector, ChoosesNearestPlate)
   EXPECT_NEAR(pose.x, 0.9, 1e-6);
 }
 
+TEST(ChargerDetector, MissingBeamsCannotInflateReflectorLength)
+{
+  ChargerDetector detector;
+  auto sparse = MakePlate(0.2, 0.0, 0.0, 1.0, 25, 0.001, 800.0);
+  for (size_t i = 1; i < sparse.size(); i += 2) sparse[i].intensity = 0;
+  EXPECT_FALSE(detector.detect(sparse, Pose2D()).valid);
+  auto plate = MakePlate(0.2, 0.0, 0.0, 1.0, 25, 0.001, 800.0);
+  plate[12].valid = false;
+  EXPECT_TRUE(detector.detect(plate, Pose2D()).valid);
+  plate[13].valid = false;
+  EXPECT_FALSE(detector.detect(plate, Pose2D()).valid);
+}
+
+TEST(ChargerDetector, InvalidNearFieldCannotMaskValidPlate)
+{
+  ChargerDetector detector;
+  auto samples = MakePlate(0.02, 0.0, 0.0, 1.0, 25, 0.001, 800.0);
+  const auto valid = MakePlate(1.2, 0.0, 0.0, 1.0, 40, 0.004, 800.0);
+  samples.insert(samples.end(), valid.begin(), valid.end());
+  const auto target = detector.detect(samples, Pose2D());
+  ASSERT_TRUE(target.valid);
+  EXPECT_NEAR(target.x, 1.2, 1e-6);
+}
+
 TEST(ChargerDetector, IgnoresInvalidSamples)
 {
   ChargerDetector detector;

@@ -21,6 +21,7 @@ struct Cluster
 {
   int start = -1;
   int end = -1;
+  int hits = 0;
 };
 
 }  // namespace
@@ -51,7 +52,7 @@ ChargerPose ChargerDetector::detect(const std::vector<ChargerScanPoint> & sample
     const ChargerScanPoint & p = samples[idx];
     bool qualifying = p.valid && std::isfinite(p.x) && std::isfinite(p.y) &&
       std::isfinite(p.range) && std::isfinite(p.intensity) &&
-      p.range > 0.0 && p.range < config_.max_distance &&
+      p.range > 0.0 && p.range >= config_.min_range && p.range < config_.max_distance &&
       p.intensity >= config_.intensity_threshold;
     if (qualifying) {
       const double bearing = normalizeAngle(
@@ -64,19 +65,23 @@ ChargerPose ChargerDetector::detect(const std::vector<ChargerScanPoint> & sample
     if (cur.start < 0) {
       cur.start = i;
       cur.end = i;
+      cur.hits = 1;
       continue;
     }
     const ChargerScanPoint & prev = samples[static_cast<size_t>(cur.end)];
     const double chord = std::hypot(p.x - prev.x, p.y - prev.y);
-    if (chord < config_.max_cluster_point_distance) {
+    // A single missing beam is tolerable, but never count gaps as hits.
+    if (i - cur.end <= 2 && chord < config_.max_cluster_point_distance) {
       cur.end = i;
+      ++cur.hits;
     } else {
-      if (cur.end - cur.start > config_.min_cluster_span) clusters.push_back(cur);
+      if (cur.hits - 1 > config_.min_cluster_span) clusters.push_back(cur);
       cur.start = i;
       cur.end = i;
+      cur.hits = 1;
     }
   }
-  if (cur.start >= 0 && cur.end - cur.start > config_.min_cluster_span) {
+  if (cur.start >= 0 && cur.hits - 1 > config_.min_cluster_span) {
     clusters.push_back(cur);
   }
   if (clusters.empty()) return out;

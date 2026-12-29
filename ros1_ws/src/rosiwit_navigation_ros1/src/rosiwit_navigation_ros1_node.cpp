@@ -99,6 +99,7 @@
 #include "movebase_interface.h"
 #include "follow_path_sequence.h"
 #include "teb_local_controller.hpp"
+#include "pure_pursuit_controller.hpp"
 #include "mppi_sampler.hpp"
 #ifdef ROSIWIT_NAV_STALL_TEST
 #include "../test/nav_stall_injector.hpp"
@@ -554,6 +555,7 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     pnh_.param<double>("dock_jump_threshold", dock_jump_threshold_, 0.20);
     pnh_.param<double>("dock_timeout", dock_timeout_, 25.0);
     pnh_.param<double>("dock_charger_timeout", dock_charger_timeout_, 0.8);
+    pnh_.param<double>("dock_contact_timeout", dock_contact_timeout_, 1.0);
     pnh_.param<double>("dock_max_push_distance", dock_max_push_distance_, 1.2);
     pnh_.param<double>("dock_set_dist", dock_set_dist_, 2.3);
     pnh_.param<double>("dock_check_reach_dist", dock_check_reach_dist_, 0.3);
@@ -1928,10 +1930,17 @@ private:
   }
 
   // ---- 回调 ----
-  void chassisInfoCallback(const xzrobot_ros_dependency::ChassisInfo::ConstPtr & msg)
+  void chassisInfoCallback(const ros::MessageEvent<const xzrobot_ros_dependency::ChassisInfo> & event)
   {
+    // ChassisInfo has no header. Use ROS transport receipt, not callback
+    // execution time, so queued feedback cannot cross a docking handoff.
+    const auto received_ms = steadyMs();
+    const auto & msg = event.getMessage();
     if (!msg) return;
-    chassis_dock_.store(msg->dock);
+    std::lock_guard<std::recursive_mutex> state_lk(state_mu_);
+    chassis_dock_ = msg->dock;
+    dock_contact_stamp_ = event.getReceiptTime();
+    dock_contact_ms_ = received_ms;
   }
 
   void odomCallback(const nav_msgs::Odometry::ConstPtr & msg)
@@ -3875,6 +3884,7 @@ private:
   void startActionDocking()
   {
     docking_started_at_ = ros::Time::now();
+    dock_contact_stamp_ = ros::Time();
     docking_controller_.start(docking_started_at_.toSec());
     docking_candidate_ = {};
     docking_candidate_stamp_ = ros::Time();
@@ -3931,7 +3941,12 @@ private:
     snapshotScan();
     const auto & charger = tick_charger_;
     const auto now = ros::Time::now();
-    bool charger_valid = charger.valid && tick_scan_stamp_ > docking_started_at_ &&
+    // Without contact feedback even a good panel detection cannot authorize
+    // forward motion. WAIT_PERCEPTION hard-stops and retains the task timeout.
+    const bool contact_fresh = dock_contact_stamp_ > docking_started_at_ &&
+      dock_contact_stamp_ <= now && (now-dock_contact_stamp_).toSec() <= dock_contact_timeout_ &&
+      steadyMs() - dock_contact_ms_ <= 1000.0 * dock_contact_timeout_;
+    bool charger_valid = contact_fresh && charger.valid && tick_scan_stamp_ > docking_started_at_ &&
       tick_scan_stamp_ <= now && (now-tick_scan_stamp_).toSec() <= dock_charger_timeout_;
     if (!docking_controller_.target().valid) {
       // Acquire from two independent, consistent post-handoff scans.
@@ -3945,7 +3960,7 @@ private:
       docking_candidate_stamp_ = tick_scan_stamp_;
       charger_valid = confirmed;
     }
-    const bool dock_now = chassis_dock_.load();
+    const bool dock_now = contact_fresh && chassis_dock_;
     const core::DockingOutput out = docking_controller_.step(
       toCorePose(current_pose_), charger_valid ? charger : core::ChargerPose(),
       dock_now, ros::Time::now().toSec());
@@ -4609,8 +4624,13 @@ private:
     } else {
       coverage_grid_.updateCovered(pose);
     }
-    if (!coverage_route_.empty())
-      coverage_cursor_ = core::obstructionIndex(coverage_route_, pose, coverage_cursor_, 0);
+    if (!coverage_route_.empty()) {
+      // Keep edge following and obstruction checks on the same leg as tracking.
+      if (auto * pp = dynamic_cast<controllers::PurePursuitController *>(coverage_controller_.get()))
+        coverage_cursor_ = std::min(pp->getCurrentWaypointIndex(), coverage_route_.size()-1);
+      else
+        coverage_cursor_ = core::obstructionIndex(coverage_route_, pose, coverage_cursor_, 0);
+    }
     recordActionTraveled();
 
     if (coverage_last_dynamic_.isZero() ||
@@ -4806,7 +4826,7 @@ private:
             coverage_controller_->reset();
             cov_rot_engaged_ = false;
             cov_rot_dir_ = 0;
-            cov_rot_done_ = 0;
+            cov_next_turn_ = 0;
             cov_backoff_count_ = 0;
             cov_rot_blocked_since_ = ros::Time(0);
             cov_rot_hold_until_ = now + ros::Duration(cov_rot_hold_time_);
@@ -4907,19 +4927,20 @@ private:
     }
   }
 
-  // 覆盖路线里的原地转点执行器.
-  //
-  // 为什么需要: pure_pursuit 只跟踪位置, 不认识"位置不变、朝向变化"的旋转点,
-  // 于是"停->转->走"被它抹成弧线 (实测轨迹里的小环). 差速轮可以原地转
-  // (R=0), 长方形车体的限制由安全层的 footprint 保证. 这里显式执行旋转:
-  // 到点 -> 停线速度 -> 按锁存方向转到位 -> 交回跟踪.
-  // Do not let a virtual progress candidate see beyond a mandatory pivot.
+  // Keep the full route for obstacle/edge indexing. A mandatory pivot is
+  // released only by the rotation executor, never by a nearest-point search.
   void loadCoverageLeg(size_t first)
   {
     const auto & points = coverage_path_core_.points;
     if (first >= points.size()) return;
-    size_t end = first+1;
-    while (end < points.size() && !core::turnEvent(points[end-1].pose, points[end].pose)) ++end;
+    const size_t end = core::coverageLegEnd(coverage_path_core_, first) + 1;
+    cov_next_turn_ = end;
+    coverage_cursor_ = first;
+    if (auto * pp = dynamic_cast<controllers::PurePursuitController *>(coverage_controller_.get())) {
+      pp->setCoverageLeg(first, end - 1);
+      return;
+    }
+    if (coverage_controller_->getName() != "nmpc") return;
     core::Path leg;
     leg.points.assign(points.begin()+first, points.begin()+end);
     if (leg.points.size() < 2) return; // initial coincident pivot is consumed first
@@ -4934,88 +4955,40 @@ private:
   bool executeCoverageRotation(const core::Pose2D & pose, double & w_out)
   {
     const auto & pts = coverage_path_core_.points;
-    if (pts.size() < 3) return false;
-    auto turnSpeed = [&](double error) {
-      return std::min({max_velocity_theta_, 2.0 * std::fabs(error),
-        core::angularBrakeLimit(error, max_accel_theta_, 1.0/std::max(1.0, controller_frequency_))});
-    };
-
-    // 已占用: 一直转到位才交回跟踪.
-    // 为什么必须锁存: 旋转执行器(按路径顺序找 0.30m 内的旋转点)和纯跟踪会**互相抢**.
-    // 纯跟踪在旋转点附近算出的 w 和这里方向常常相反 (实测 +0.2 与 -0.7 交替),
-    // 平均角速度≈0, 机器人在原地抖着不动, 覆盖率卡死. 锁存后旋转期间只有它发令.
-    if (cov_rot_engaged_) {
-      const double err = normalizeAngle(cov_rot_target_ - pose.theta);
-      if (std::fabs(err) < 0.06) {
-        cov_rot_engaged_ = false;
-        cov_rot_dir_ = 0;
-        cov_rot_done_ = cov_rot_idx_ + 1;
-        if (coverage_controller_->getName()=="nmpc") loadCoverageLeg(cov_rot_idx_);
-        cov_rot_hold_until_ = ros::Time::now() + ros::Duration(cov_rot_hold_time_);
+    if (cov_next_turn_ >= pts.size() || !coverage_controller_) return false;
+    if (!cov_rot_engaged_) {
+      auto * pp = dynamic_cast<controllers::PurePursuitController *>(coverage_controller_.get());
+      const bool nmpc = coverage_controller_->getName() == "nmpc";
+      // Arc distance works for both sparse and densely sampled coverage rows.
+      if (pp && pp->remainingLegDistance() > 0.10) return false;
+      if (!pp && !nmpc && cov_next_turn_ > coverage_controller_->getCurrentWaypointIndex() + 8)
         return false;
-      }
-      if (cov_rot_dir_ != 0 && err * static_cast<double>(cov_rot_dir_) < 0.0) {
-        // 已经越过目标角度: 小过冲直接收尾, 不要立即反向追; 否则减速滞后
-        // 会让车在目标左右持续摆头. 只有大偏差才允许反向重新转.
-        if (std::fabs(err) < 0.40) {
-          cov_rot_engaged_ = false;
-          cov_rot_dir_ = 0;
-          cov_rot_done_ = cov_rot_idx_ + 1;
-          cov_rot_hold_until_ = ros::Time::now() + ros::Duration(cov_rot_hold_time_);
-          if (coverage_controller_->getName()=="nmpc") loadCoverageLeg(cov_rot_idx_);
-          return false;
-        }
-        cov_rot_dir_ = err > 0.0 ? 1 : -1;
-      }
-      if (cov_rot_dir_ == 0) { cov_rot_dir_ = err > 0.0 ? 1 : -1; }
-      w_out = cov_rot_dir_ * turnSpeed(err);
-      return true;
+      const double capture = pp ? 0.10 : (nmpc ? 0.12 : 0.25);
+      const auto & base = pts[cov_next_turn_].pose;
+      if (pose.distanceTo(base) > capture || std::fabs(current_velocity_.linear.x) >= 0.12)
+        return false;
+      size_t end = cov_next_turn_;
+      while (end + 1 < pts.size() && pts[end+1].pose.distanceTo(base) < 1e-3) ++end;
+      cov_rot_engaged_ = true;
+      cov_rot_idx_ = end;
+      cov_rot_target_ = pts[end].pose.theta;
+      cov_rot_dir_ = 0;
     }
 
-    // 未占用: 按**路径顺序**取第一个够得着的旋转点 (不是全局最近点).
-    // 全局最近点会被后面某段转场/别的行端点劫持, 目标朝向在两个旋转点之间来回跳.
-    size_t nearest = pts.size();
-    const size_t cur_waypoint = coverage_controller_
-      ? coverage_controller_->getCurrentWaypointIndex() : 0;
-    const bool full_path_controller =
-      coverage_controller_ && coverage_controller_->getName() != "nmpc";
-    for (size_t i = cov_rot_done_; i < pts.size(); ++i) {
-      if (i == 0 || !core::turnEvent(pts[i-1].pose, pts[i].pose)) continue;
-      // 关键: 这是路径顺序上的第一个转点, 可能空间上就在车旁边 (例如 headland
-      // 收尾/内圈转场点绕一圈又回到起步点附近), 但路径进度还很远. 若不校验
-      // 控制器当前路径进度, 车刚起步就会被这个远端转点劫持, 原地转 90~180°
-      // 把自己转进墙/障碍里. 只有路径进度已接近该转点时才允许捕获.
-      if (full_path_controller && i > cur_waypoint + 8) { break; }
-      const double d = std::hypot(pts[i].pose.x - pose.x, pts[i].pose.y - pose.y);
-      const double capture = coverage_controller_->getName()=="nmpc" ? 0.12 : 0.25;
-      if (d <= capture && std::fabs(current_velocity_.linear.x) < 0.12) {
-        nearest = i;
-      }
-      break;
-    }
-    if (nearest >= pts.size()) return false;
-
-    // 同一位置的连续点构成旋转段, 目标朝向取这一段最后一点
-    size_t end = nearest;
-    const auto & base = pts[nearest].pose;
-    while (end + 1 < pts.size()) {
-      const auto & q = pts[end + 1].pose;
-      if (q.distanceTo(base) >= 1e-3) break;
-      ++end;
-    }
-    const double target = pts[end].pose.theta;
-    const double err = normalizeAngle(target - pose.theta);
-    if (std::fabs(err) < 0.06) {
-      cov_rot_done_ = end + 1;   // 已经对正, 这段不用转
-      if (coverage_controller_->getName()=="nmpc") loadCoverageLeg(end);
+    const double err = normalizeAngle(cov_rot_target_ - pose.theta);
+    const auto step = core::coverageTurnStep(err, current_velocity_.angular.z, cov_rot_dir_);
+    if (step.settled) {
+      cov_rot_engaged_ = false;
+      cov_rot_dir_ = 0;
+      cov_rot_blocked_since_ = ros::Time(0);
+      cov_backoff_count_ = 0;
+      loadCoverageLeg(cov_rot_idx_);
       cov_rot_hold_until_ = ros::Time::now() + ros::Duration(cov_rot_hold_time_);
       return false;
     }
-    cov_rot_engaged_ = true;
-    cov_rot_idx_ = end;
-    cov_rot_target_ = target;
-    cov_rot_dir_ = err > 0.0 ? 1 : -1;
-    w_out = cov_rot_dir_ * turnSpeed(err);
+    if (step.direction) cov_rot_dir_ = step.direction;
+    w_out = step.direction * std::min({max_velocity_theta_, 2.0 * std::fabs(err),
+      core::angularBrakeLimit(err, max_accel_theta_, 1.0/std::max(1.0, controller_frequency_))});
     return true;
   }
 
@@ -5044,8 +5017,10 @@ private:
       for (const auto & rp : coverage_route_) {
         best = std::min(best, pose.distanceTo(rp));
       }
+      const auto * pp = dynamic_cast<controllers::PurePursuitController *>(coverage_controller_.get());
       const bool finished = coverage_route_.size() > 1 &&
-        pose.distanceTo(coverage_route_.back()) < 0.15;
+        cov_next_turn_ >= coverage_path_core_.points.size() &&
+        (pp ? pp->isGoalReached(pose) : pose.distanceTo(coverage_route_.back()) < 0.15);
       if (!finished && best <= 0.8) {
         // 路线还在, 但已经完全没进展 -> 只把"前方那一条带"标 blocked, 下次重建绕开它
         if ((now - coverage_last_progress_).toSec() > coverage_retry_timeout_) {
@@ -5306,7 +5281,7 @@ private:
     coverage_route_ = route;
     coverage_path_core_ = path;
     cov_rot_engaged_ = false;
-    cov_rot_done_ = 0;
+    cov_next_turn_ = 0;
     cov_rot_dir_ = 0;
     cov_rot_blocked_since_ = ros::Time(0);
     cov_backoff_until_ = ros::Time(0);
@@ -5319,13 +5294,12 @@ private:
     current_core_path_ = path;
     global_path_pub_.publish(current_path_);
     // Keep the original event geometry independent of the timed velocity profile.
-    if (coverage_controller_->getName()=="nmpc") {
-      loadCoverageLeg(0);
-    } else {
+    if (coverage_controller_->getName() != "nmpc") {
       coverage_controller_->setPath(path);
       if (cov_profile.valid && cov_profile.points.size() == path.points.size())
         coverage_controller_->setTrajectory(cov_profile);
     }
+    loadCoverageLeg(0);
     coverage_state_ = "COVERING";
     ROS_INFO("[coverage] route: %zu pts (turns=%zu), target=(%.2f,%.2f)", path.points.size(),
              static_cast<size_t>(std::count_if(path.points.begin(), path.points.end(),
@@ -9718,7 +9692,10 @@ private:
   bool docking_push_anchor_valid_ = false;
   core::DockPhase last_docking_phase_ = core::DockPhase::IDLE;
   ros::Subscriber chassis_info_sub_;
-  std::atomic<bool> chassis_dock_{false};
+  bool chassis_dock_ = false;  // protected with contact timestamps by state_mu_
+  ros::Time dock_contact_stamp_;
+  int64_t dock_contact_ms_ = 0;
+  double dock_contact_timeout_ = 1.0;
   core::ChargerPose charger_pose_;                 // protected by data_mu_
   core::ChargerPose tick_charger_;
   core::ChargerPose docking_candidate_;
@@ -10086,7 +10063,7 @@ private:
   bool cov_rot_engaged_ = false;
   size_t cov_rot_idx_ = 0;
   double cov_rot_target_ = 0.0;
-  size_t cov_rot_done_ = 0;   // 已处理到的旋转点下标 (按路径顺序单调推进)
+  size_t cov_next_turn_ = 0;   // 下一旋转点下标, 路线长度表示无后续转点
   // 旋转被挡 -> 后退脱困
   ros::Time cov_rot_blocked_since_;
   ros::Time cov_backoff_until_;

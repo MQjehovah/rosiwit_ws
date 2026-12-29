@@ -3,6 +3,9 @@
 #include <cmath>
 
 #include "pure_pursuit_controller.hpp"
+#include "rosiwit_navigation/nav_core/cleaning_motion.hpp"
+#include "rosiwit_navigation/nav_core/angular_braking.hpp"
+#include "rosiwit_navigation/nav_core/speed_profile.hpp"
 #include "rosiwit_navigation/nav_core/types.hpp"
 
 namespace
@@ -177,6 +180,206 @@ TEST(PurePursuit, TerminalSlowdownPreservesCurvature)
   const double kb = std::fabs(cb.angular_z / cb.linear_x);
   EXPECT_NEAR(ka, 0.5, 0.02);
   EXPECT_NEAR(kb, 0.5, 0.02);
+}
+
+TEST(PurePursuit, GoalProgressUsesMetresNotSampleCount)
+{
+  PurePursuitController c;
+  ASSERT_TRUE(c.initialize(makeConfig()));
+  Path loop = straightPath(1.0, 1.0);
+  loop.points.push_back(loop.points.front());
+  c.setPath(loop);
+  c.computeVelocityCommand(Pose2D(), {});
+  EXPECT_FALSE(c.isGoalReached(Pose2D()));
+
+  c.setPath(straightPath(1.0, 0.01));
+  Pose2D near_goal(0.94, 0, 0);
+  EXPECT_DOUBLE_EQ(c.computeVelocityCommand(near_goal, {}).linear_x, 0.0);
+  EXPECT_TRUE(c.isGoalReached(near_goal));
+}
+
+TEST(PurePursuit, AlignmentDoesNotStallAtHeadingThreshold)
+{
+  PurePursuitController c;
+  ASSERT_TRUE(c.initialize(makeConfig()));
+  c.setPath(straightPath(2.0));
+  auto cmd = c.computeVelocityCommand(Pose2D(0, 0, -1.2), {});
+  EXPECT_GT(cmd.angular_z, 0.1);
+  EXPECT_DOUBLE_EQ(cmd.linear_x, 0.0);
+  cmd = c.computeVelocityCommand(Pose2D(0, 0, -0.9), {});
+  EXPECT_DOUBLE_EQ(cmd.linear_x, 0.0);
+  EXPECT_GT(cmd.angular_z, 0.1);
+  EXPECT_GT(c.computeVelocityCommand(Pose2D(0, 0, -0.1), {}).linear_x, 0.0);
+}
+
+TEST(PurePursuit, PivotReleaseCannotReacquireIncomingRow)
+{
+  namespace core = rosiwit_navigation::core;
+  PurePursuitController c;
+  auto cfg = makeConfig();
+  cfg.max_accel_x = 0.4;
+  ASSERT_TRUE(c.initialize(cfg));
+  Path path = straightPath(1.0);
+  for (int i = 0; i <= 10; ++i)
+    path.points.emplace_back(Pose2D(1.0, i/10.0, M_PI/2));
+  core::TimedTrajectory ref;
+  ref.valid = true;
+  ref.duration = 8.0;
+  ref.points.resize(path.size());
+  for (size_t i = 0; i < path.size(); ++i) {
+    ref.points[i].s = i <= 10 ? i/10.0 : (i-1)/10.0;
+    ref.points[i].v = (i == 10 || i == 11) ? 0.0 : 0.3;
+  }
+  c.setPath(path);
+  c.setTrajectory(ref);
+  ASSERT_EQ(core::coverageLegEnd(path, 0), 10u);
+  c.setCoverageLeg(0, 10);
+  c.computeVelocityCommand(Pose2D(1, 0.6, 0), {});
+  EXPECT_LE(c.getCurrentWaypointIndex(), 10u);
+  EXPECT_FALSE(c.isGoalReached(path.points.back().pose));
+  const auto braking = c.computeVelocityCommand(Pose2D(0.96, 0, 0), {});
+  EXPECT_GT(braking.linear_x, 0.0);
+  EXPECT_LT(braking.linear_x, 0.12);
+  const Pose2D turned(0.985, 0.0, M_PI/2);
+  EXPECT_DOUBLE_EQ(c.computeVelocityCommand(turned, {}).linear_x, 0.0);
+  c.setCoverageLeg(11, core::coverageLegEnd(path, 11));
+  for (int i = 0; i < 5; ++i) {
+    const auto cmd = c.computeVelocityCommand(turned, {});
+    EXPECT_GT(cmd.linear_x, 0.0);
+    EXPECT_LT(std::fabs(cmd.angular_z), 0.2);
+    EXPECT_GE(c.getCurrentWaypointIndex(), 11u);
+  }
+  c.computeVelocityCommand(Pose2D(0.2, 0, 0), {});
+  EXPECT_GE(c.getCurrentWaypointIndex(), 11u);
+  // A replacement route must discard both the old bounds and profile.
+  c.setPath(straightPath(0.5));
+  EXPECT_GT(c.computeVelocityCommand(Pose2D(), {}).linear_x, 0.0);
+  EXPECT_EQ(c.getCurrentWaypointIndex(), 0u);
+}
+
+TEST(PurePursuit, DuplicateWithoutHeadingChangeDoesNotBlockCoverage)
+{
+  namespace core = rosiwit_navigation::core;
+  PurePursuitController c;
+  ASSERT_TRUE(c.initialize(makeConfig()));
+  Path path = straightPath(1.0);
+  path.points.insert(path.points.begin() + 6, PathPoint(Pose2D(0.5, 0, 0)));
+  c.setPath(path);
+  c.setCoverageLeg(0, core::coverageLegEnd(path, 0));
+  EXPECT_GT(c.computeVelocityCommand(Pose2D(0.49, 0, 0), {}).linear_x, 0.);
+}
+
+TEST(PurePursuit, InitialTurnAndDenseRows)
+{
+  namespace core = rosiwit_navigation::core;
+  PurePursuitController c;
+  ASSERT_TRUE(c.initialize(makeConfig()));
+  Path path = straightPath(1.0, 0.005);
+  path.points.insert(path.points.begin(), PathPoint(Pose2D(0, 0, M_PI)));
+  path.points.emplace_back(Pose2D(1, 0, M_PI/2));
+  c.setPath(path);
+  EXPECT_EQ(core::coverageLegEnd(path, 0), 0u);
+  c.setCoverageLeg(0, 0);
+  EXPECT_DOUBLE_EQ(c.computeVelocityCommand(Pose2D(), {}).linear_x, 0.0);
+  c.setCoverageLeg(1, core::coverageLegEnd(path, 1));
+  EXPECT_GT(c.computeVelocityCommand(Pose2D(), {}).linear_x, 0.0);
+  c.computeVelocityCommand(Pose2D(0.92, 0, 0), {});
+  EXPECT_NEAR(c.remainingLegDistance(), 0.08, 1e-6);
+  EXPECT_FALSE(c.isGoalReached(Pose2D(1, 0, 0)));
+  c.setCoverageLeg(path.size()-1, path.size()-1);
+  EXPECT_TRUE(c.isGoalReached(Pose2D(1, 0, M_PI/2)));
+}
+
+TEST(PurePursuit, PivotHoldsDirectionAcrossPiAndSettlesBeforeRelease)
+{
+  using rosiwit_navigation::core::coverageTurnStep;
+  EXPECT_EQ(coverageTurnStep(-M_PI+0.01, 0.5, 1).direction, 1);
+  EXPECT_EQ(coverageTurnStep(M_PI-0.01, -0.5, -1).direction, -1);
+  EXPECT_FALSE(coverageTurnStep(-0.02, 0.3, 1).settled);
+  EXPECT_EQ(coverageTurnStep(-0.15, 0.3, 1).direction, 0);
+  EXPECT_FALSE(coverageTurnStep(-0.15, 0.0, 1).settled);
+  EXPECT_EQ(coverageTurnStep(-0.15, 0.0, 1).direction, -1);
+  EXPECT_TRUE(coverageTurnStep(-0.02, 0.02, -1).settled);
+}
+
+TEST(PurePursuit, SerpentineWithDelayedDifferentialDrive)
+{
+  namespace core = rosiwit_navigation::core;
+  auto cfg = makeConfig();
+  cfg.max_accel_theta = cfg.max_accel_x = 0.8;
+  cfg.max_linear_velocity = 0.4;
+  cfg.min_lookahead_distance = 0.3;
+  cfg.control_dt = 0.1;
+  cfg.xy_goal_tolerance = 0.15;
+  Path path = straightPath(1.5, 0.05);
+  for (int i = 0; i <= 10; ++i)
+    path.points.emplace_back(Pose2D(1.5, i*0.05, M_PI/2));
+  for (int i = 0; i <= 30; ++i)
+    path.points.emplace_back(Pose2D(1.5-i*0.05, 0.5, M_PI));
+  core::SpeedProfileLimits limits;
+  limits.max_v = cfg.max_linear_velocity;
+  auto profile = core::computeSpeedProfile(path, limits);
+  ASSERT_TRUE(profile.valid);
+  core::TimedTrajectory ref;
+  ref.valid = true;
+  ref.duration = profile.duration;
+  for (size_t i = 0; i < path.size(); ++i) {
+    const auto & p = profile.points[i];
+    core::TimedPoint tp;
+    tp.s = p.s;
+    if (i && !core::turnEvent(path.points[i-1].pose, path.points[i].pose)) {
+      tp.v = p.v;
+      tp.w = p.w;
+    }
+    ref.points.push_back(tp);
+  }
+  PurePursuitController c;
+  ASSERT_TRUE(c.initialize(cfg));
+  c.setPath(path);
+  c.setTrajectory(ref);
+  size_t last = core::coverageLegEnd(path, 0);
+  c.setCoverageLeg(0, last);
+  Pose2D pose(0.0, 0.02, 0.03);
+  VelocityCommand actual{}, delayed{};
+  int turns = 0, hold = 0, direction = 0;
+  bool rotating = false;
+  for (int tick = 0; tick < 400 && !c.isGoalReached(pose); ++tick) {
+    VelocityCommand cmd{};
+    if (hold > 0) {
+      --hold;
+    } else if (rotating || (last+1 < path.size() && c.remainingLegDistance() <= 0.10 &&
+               pose.distanceTo(path.points[last].pose) <= 0.10 && actual.linear_x < 0.12)) {
+      rotating = true;
+      const double err = std::remainder(path.points[last+1].pose.theta-pose.theta, 2*M_PI);
+      const auto step = core::coverageTurnStep(err, actual.angular_z, direction);
+      if (step.settled) {
+        size_t first = last+1;
+        last = core::coverageLegEnd(path, first);
+        c.setCoverageLeg(first, last);
+        ++turns;
+        rotating = false;
+        direction = 0;
+        hold = 2;
+      } else {
+        if (step.direction) direction = step.direction;
+        cmd.angular_z = step.direction * std::min({1.0, 2*std::fabs(err),
+          core::angularBrakeLimit(err, cfg.max_accel_theta, cfg.control_dt)});
+      }
+    } else {
+      cmd = c.computeVelocityCommand(pose, actual);
+    }
+    // One command in flight and finite wheel acceleration, at 10 Hz.
+    actual.linear_x += std::clamp(delayed.linear_x-actual.linear_x, -0.08, 0.08);
+    actual.angular_z += std::clamp(delayed.angular_z-actual.angular_z, -0.08, 0.08);
+    delayed = cmd;
+    pose.theta += 0.1*actual.angular_z;
+    pose.x += 0.1*actual.linear_x*std::cos(pose.theta);
+    pose.y += 0.1*actual.linear_x*std::sin(pose.theta);
+    ASSERT_LT(pose.x, 1.60);
+    ASSERT_LT(pose.y, 0.60);
+  }
+  EXPECT_EQ(turns, 2);
+  EXPECT_TRUE(c.isGoalReached(pose)) << pose.x << " " << pose.y << " " << c.getDiagnostics();
 }
 
 }  // namespace

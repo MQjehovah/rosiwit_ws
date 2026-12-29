@@ -23,7 +23,7 @@ from nav_msgs.msg import OccupancyGrid, Odometry
 from actionlib_msgs.msg import GoalID
 from std_srvs.srv import Trigger
 from xzrobot_ros_dependency.msg import (NaviCmdActionAction, NaviCmdActionGoal,
-                                       NaviCmdActionActionResult, SlamInfo)
+                                       NaviCmdActionActionResult, SlamInfo, ChassisInfo)
 from sensor_msgs.msg import LaserScan
 from std_msgs.msg import Float64, String
 from rosgraph_msgs.msg import Clock
@@ -38,6 +38,7 @@ scan_enabled = threading.Event()
 scan_enabled.set()
 native_cmd = [None]
 edge_wall = threading.Event()
+dock_panel = threading.Event()
 base_position = [(0.,0.)]
 map_name = ["floor_A"]
 slam_recovering = threading.Event()
@@ -117,6 +118,14 @@ def start_odom():
     scan.angle_increment = math.pi/180
     scan.range_min, scan.range_max = .05, 10.
     scan.ranges = [4.] * 361
+    # Synthetic 0.25 degree laser and stationary reflective panel in map frame.
+    panel = LaserScan()
+    panel.header.frame_id = "base_footprint"
+    panel.angle_min, panel.angle_max = -math.pi, math.pi
+    panel.angle_increment = math.pi/720.
+    panel.range_min, panel.range_max = .05, 10.
+    panel.ranges = [4.] * 1441
+    panel.intensities = [0.] * 1441
     free_ranges = scan.ranges
     wall_ranges = list(free_ranges)
     for i in range(361):
@@ -159,8 +168,15 @@ def start_odom():
                     slam.publish(info)
                 if scan_enabled.is_set():
                     scan.ranges = wall_ranges if edge_wall.is_set() else free_ranges
-                    scan.header.stamp = msg.header.stamp
-                    laser.publish(scan)
+                    if dock_panel.is_set():
+                        for i in range(700, 741):
+                            panel.ranges[i] = (1.40-x)/math.cos((i-720)*panel.angle_increment+yaw)
+                            panel.intensities[i] = 800.
+                        panel.header.stamp = msg.header.stamp
+                        laser.publish(panel)
+                    else:
+                        scan.header.stamp = msg.header.stamp
+                        laser.publish(scan)
             except rospy.ROSException:
                 break  # 退出时 publisher 已关闭, 不是测试失败
             try:
@@ -466,6 +482,42 @@ def main():
     check("navi_cmd=1 无点位 -> -1",
           result is not None and result.tracking_path_result == -1,
           "result=%s" % (None if result is None else result.tracking_path_result))
+
+    # Previous attempt's contact must not complete a new docking goal.
+    chassis = rospy.Publisher("/navtest/chassis_info", ChassisInfo, queue_size=1)
+    check("dock feedback connected", wait_until(lambda: chassis.get_num_connections() > 0))
+    contact = ChassisInfo()
+    contact.dock = True
+    chassis.publish(contact)
+    rospy.sleep(.25)
+    client.send_goal(make_goal(10, [(1., 0., 0.)]))
+    rospy.sleep(.45)
+    check("pre-goal dock contact ignored", client.get_state() == actionlib.GoalStatus.ACTIVE
+          and native_cmd[0] == (0., 0.) and last_cmd["linear"] == last_cmd["angular"] == 0.)
+    chassis.publish(contact)
+    result = wait_result(client, 2.)
+    check("fresh dock contact completes goal", result is not None and result.tracking_path_result == 1)
+    if os.environ.get("NAV_TEST_DOCK") == "1":
+        dock_panel.set()
+        client.send_goal(make_goal(10, [(1.40, 0., 0.)]))
+        rospy.sleep(.5)
+        check("panel alone cannot start approach", client.get_state() == actionlib.GoalStatus.ACTIVE
+              and native_cmd[0] == (0., 0.) and last_cmd["linear"] == last_cmd["angular"] == 0.)
+        contact.dock = False
+        chassis.publish(contact)
+        check("fresh off-dock feedback enables approach",
+              wait_until(lambda: last_cmd["linear"] > .02, timeout=1.))
+        rospy.sleep(rospy.get_param("/navtest/navtest/dock_contact_timeout") + .4)
+        check("contact timeout stops both outputs despite visible panel",
+              client.get_state() == actionlib.GoalStatus.ACTIVE and native_cmd[0] == (0., 0.)
+              and last_cmd["linear"] == last_cmd["angular"] == 0.)
+        contact.dock = True
+        chassis.publish(contact)
+        result = wait_result(client, 2.)
+        check("contact after dropout completes goal", result is not None and result.tracking_path_result == 1)
+        dock_panel.clear()
+        rospy.sleep(.5)
+    chassis.unregister()
 
     # 3) 原地旋转: 应出现正角速度; 然后取消
     last_cmd["angular"] = 0.0

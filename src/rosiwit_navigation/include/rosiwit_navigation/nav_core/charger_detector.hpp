@@ -22,7 +22,7 @@ struct ChargerDetectorConfig
   double intensity_threshold = 450.0;        // 反光板强度阈值 (旧 v2.yaml)
   double max_distance = 1.8;                 // 只检测该距离内 (旧 v2.yaml)
   double max_angle = 0.85;                   // 车头前向半角 (旧 v2.yaml)
-  int min_cluster_span = 15;                 // 连续点索引跨度 > 该值 (旧 >15)
+  int min_cluster_span = 15;                 // 有效反光点数减一须大于此值，漏束不计数
   double max_cluster_point_distance = 0.01;  // 相邻点弦长上限 (旧 0.01 m)
   // 激光通常前置于车体; 贴桩接触时反光板距激光约 0.15~0.25m, 不能按车体中心距离设置阈值.
   double min_range = 0.05;                   // 比这更近认为无效近场点信

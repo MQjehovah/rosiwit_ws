@@ -36,6 +36,9 @@ public:
     // IControllerStrategy接口实现
     bool initialize(const core::ControllerConfig& config) override;
     void setPath(const core::Path& path) override;
+    // Inclusive full-route indices. Only the coverage pivot executor advances legs.
+    void setCoverageLeg(size_t first, size_t last);
+    double remainingLegDistance() const;
     core::VelocityCommand computeVelocityCommand(
         const core::Pose2D& current_pose,
         const core::VelocityCommand& current_velocity) override;
@@ -67,7 +70,9 @@ private:
     
     // 状态标志
     bool initialized_;
-    bool goal_reached_;
+    size_t first_ = 0;
+    size_t last_ = 0;
+    std::vector<size_t> event_indices_;
     int rotate_dir_ = 0;   // pp rotate 方向锁存: 目标在正后方时避免 ±π 翻转导致左右摆
     core::TimedTrajectory trajectory_;
     std::vector<double> s_;
@@ -75,16 +80,10 @@ private:
     std::string diagnostics_;
     
     // 内部方法
-    size_t findLookaheadPoint(const core::Pose2D& current_pose);
     void rebuildArcLength();
     void projectToPath(const core::Pose2D& current_pose);
     core::Pose2D pointAtArc(double s) const;
     double eventArcAfter(double s_proj) const;
-    double calculateLookaheadDistance(double current_speed) const;
-    core::VelocityCommand purePursuitAlgorithm(
-        const core::Pose2D& current_pose,
-        const core::Pose2D& lookahead_point) const;
-    double normalizeAngle(double angle) const;
 };
 
 }  // namespace controllers

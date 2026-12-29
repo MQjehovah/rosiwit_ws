@@ -90,6 +90,7 @@ if [ -n "${NAV_TEST_CONFIG:-}" ]; then
     rosparam load "$NAV_TEST_CONFIG" /navtest/navtest || exit 2
 fi
 rosparam set /navtest/navtest/cmd_vel_topic /navtest/cmd_vel || exit 2
+rosparam set /navtest/navtest/chassis_info_topic /navtest/chassis_info || exit 2
 rosparam set /navtest/navtest/movebase_cmd_vel_topic /navtest/movebase_cmd_vel || exit 2
 if [ -n "${NAV_TEST_ACTION_THREADS:-}" ]; then
     rosparam set /navtest/navtest/movebase_action_threads "$NAV_TEST_ACTION_THREADS" || exit 2
