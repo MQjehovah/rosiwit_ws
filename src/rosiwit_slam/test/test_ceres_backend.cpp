@@ -100,7 +100,8 @@ TEST(CeresBackendTest, LoopClosureConstraint) {
     loop.to_kf = "2";
     loop.relative_pose.trans = Eigen::Vector3d(2, 0, 0);
     loop.relative_pose.rot = Eigen::Matrix3d::Identity();
-    loop.cov = 0.5;
+    // 两段里程计各 sigma=0.10m，强回环 sigma=0.05m，cov 传方差。
+    loop.cov = 0.05 * 0.05;
     backend.addConstraints({loop});
 
     ASSERT_TRUE(backend.optimize());
@@ -122,6 +123,8 @@ TEST(CeresBackendTest, AddedPoseConstraintBeforeKeyframe) {
     c.to_kf = "1";
     c.relative_pose.trans = Eigen::Vector3d(1, 0, 0);
     c.relative_pose.rot = Eigen::Matrix3d::Identity();
+    // 与单段里程计等方差，两条约束的折中解应在 0.75m 附近。
+    c.cov = 0.10 * 0.10;
     backend.addConstraints({c});
 
     KeyFrame kf0;
@@ -256,3 +259,42 @@ TEST(CeresBackendTest, PriorAnchorConstrainsSessionTrajectory) {
 }
 
 // namespace
+
+TEST(CeresBackendTest, WeakConflictingAndInvalidLoopsCannotOverrideOdometry) {
+    CeresBackend backend;
+    ASSERT_TRUE(backend.init("nonexistent.yaml"));
+    for (int i = 0; i < 2; ++i) {
+        KeyFrame kf;
+        kf.id = std::to_string(i);
+        kf.pose.trans.x() = .5 * i;
+        backend.addKeyFrame(kf);
+    }
+    Constraint c;
+    c.from_kf = "0";
+    c.to_kf = "1";
+    c.relative_pose.trans.x() = 1.;
+    backend.addConstraints({c});  // 原来测试的默认方差 1，残差超过 0.4m，应被剔除。
+    c.cov = 0.;
+    backend.addConstraints({c});
+    c.w_xx = c.w_yy = 10.;
+    c.m2d_x = std::numeric_limits<double>::quiet_NaN();
+    backend.addConstraints({c});
+    ASSERT_TRUE(backend.optimize());
+    std::vector<PoseStamped> poses;
+    ASSERT_TRUE(backend.getUpdatedPoses(poses));
+    ASSERT_EQ(2u, poses.size());
+    EXPECT_NEAR(.5, poses[1].trans.x(), 1e-5);
+    c = Constraint{};
+    c.from_kf = "0";
+    c.to_kf = "1";
+    c.relative_pose.trans.x() = .7;
+    c.cov = .5;
+    backend.addConstraints({c});
+    ASSERT_TRUE(backend.optimize());
+    ASSERT_TRUE(backend.getUpdatedPoses(poses));
+    EXPECT_NEAR(.5 + .2 / 51., poses[1].trans.x(), 1e-4);
+    ASSERT_TRUE(backend.rollbackLastOptimize());
+    ASSERT_TRUE(backend.optimize());
+    ASSERT_TRUE(backend.getUpdatedPoses(poses));
+    EXPECT_NEAR(.5, poses[1].trans.x(), 1e-5);
+}

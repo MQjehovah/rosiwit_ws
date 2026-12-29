@@ -193,6 +193,7 @@ TEST(RayCastingGridMapTest, DynamicObstacleClearedByLaterFreeRays) {
     cfg.min_height = 0.1;
     cfg.max_height = 2.0;
     cfg.min_misses = 2;
+    cfg.min_hits = 1;   // 此用例验证一次命中后的擦除逻辑
     cfg.dilate_radius = 0;
     cfg.close_radius = 0;
     cfg.min_component_cells = 1;
@@ -241,6 +242,7 @@ TEST(RayCastingGridMapTest, DynamicClearDisabledKeepsStaticObstacle) {
     cfg.min_height = 0.1;
     cfg.max_height = 2.0;
     cfg.min_misses = 2;
+    cfg.min_hits = 1;   // 此用例验证一次命中后的擦除逻辑
     cfg.dynamic_clear = false;
     cfg.dilate_radius = 0;
     cfg.close_radius = 0;
@@ -398,4 +400,31 @@ TEST(RayCastingGridMapTest, ElevatorCeilingNotObstacleWhenFloorInvisible) {
     EXPECT_GT(wall_cover(hx, -hy, hx, hy), 0.4);     // 东墙
     EXPECT_GT(wall_cover(-hx, hy, hx, hy), 0.4);     // 北墙
     EXPECT_GT(wall_cover(-hx, -hy, hx, -hy), 0.4);   // 南墙
+}
+
+TEST(RayCastingGridMapTest, MultiFrameThresholdCountsFramesAndIgnoresOutOfRangePoints) {
+    RayCastingGridMap gen;
+    GridMapConfig cfg;
+    cfg.resolution = .1;
+    cfg.max_range = 6.;
+    cfg.min_hits = 2;
+    cfg.min_component_cells = 1;
+    cfg.dilate_radius = cfg.close_radius = 0;
+    cfg.dynamic_clear = false;
+    Observation o;
+    o.origin.setZero();
+    o.cloud = makeWallScene();
+    o.cloud->push_back(mkPt(1000.f, 0.f, 1.f));
+    Observation invalid = o;
+    invalid.origin.x() = std::numeric_limits<double>::quiet_NaN();
+    GridInfo out;
+    ASSERT_TRUE(gen.buildFromObservations({o, invalid}, o.origin, cfg, out));
+    EXPECT_LT(out.width, 100);
+    EXPECT_EQ(cellValue(out, 3., 0.), -1);
+    ASSERT_TRUE(gen.buildFromObservations({o, o}, o.origin, cfg, out));
+    EXPECT_EQ(cellValue(out, 3., 0.), 100);
+    cfg.min_hits = 1;
+    cfg.occlusion_filter = false;
+    ASSERT_TRUE(gen.buildFromObservations({o}, o.origin, cfg, out));
+    EXPECT_EQ(cellValue(out, 3., 0.), 100);
 }

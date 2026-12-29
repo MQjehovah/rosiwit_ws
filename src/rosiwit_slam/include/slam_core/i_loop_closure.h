@@ -13,9 +13,13 @@ public:
     virtual void addPriorKeyFrames(const std::vector<KeyFrame>& /*kfs*/) {}
     virtual bool detect(PoseStamped& relative_pose, double& cov,
                         std::string& matched_kf_id) = 0;
-    /// 一次检测可返回多个互相一致的回环约束 (同一回访的不同候选). 默认不支持 (返回空),
-    /// 调用方退化为单结果 detect().
-    virtual std::vector<Constraint> detectConstraints(bool& /*any*/) { return {}; }
+    /// 默认适配只支持单结果的实现，调用方补齐当前帧 ID。
+    /// 多结果实现返回空表示已检测且无匹配，不能再调用 detect 重跑。
+    virtual std::vector<Constraint> detectConstraints(bool& any) {
+        Constraint c;
+        any = detect(c.relative_pose, c.cov, c.from_kf);
+        return any ? std::vector<Constraint>{c} : std::vector<Constraint>{};
+    }
     /// 建图结束前的批量回环精化: 所有时隔足够的邻近关键帧两两匹配, 鲁棒位姿图剔除不自洽的回环,
     /// 返回自洽的回环约束 (调用方交后端做最后一次优化). 默认不支持 (返回空).
     virtual std::vector<Constraint> detectConstraintsBatch() { return {}; }

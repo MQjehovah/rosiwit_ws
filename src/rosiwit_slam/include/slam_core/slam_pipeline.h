@@ -27,7 +27,7 @@ namespace rosiwit_slam {
 enum class PipelineMode { IDLE, MAPPING, LOCALIZATION };
 
 /// 后端任务 (建图线程的输入).
-enum class BackendTask { ADD_KF, MAP_SUBMAP, LOOP_CLOSURE, OPTIMIZE, STOP };
+enum class BackendTask { ADD_KF, MAP_SUBMAP, LOOP_CLOSURE, OPTIMIZE, STOP, MAPPING_FRAME };
 struct BackendItem {
     BackendTask task;
     KeyFrame kf;
@@ -47,7 +47,7 @@ struct AnchorState {
 /// 线程与队列都用 rosiwit_common 的基础层:
 ///   * 主队列 / 回环队列 = 有界 Channel (满时丢最旧, 与历史行为一致)
 ///   * 两条线程 = Thread (body 捕获 shared_ptr self, 保证放弃后状态仍活)
-///   * OPTIMIZE 不占队列: 原子标志 + 一条 "唤醒项", 队列空时才真正跑优化
+///   * OPTIMIZE 不占队列: 合并原子标志, 队列空时才真正跑优化
 class BackendWorker : public std::enable_shared_from_this<BackendWorker> {
 public:
     BackendWorker(std::shared_ptr<IBackend> backend,
@@ -67,7 +67,7 @@ public:
         m_last_autosave = std::chrono::steady_clock::now();
     }
     /// 建图结束、存图之前的批量回环精化 (在调用线程里同步执行, 一般是存图服务线程):
-    /// 等回环队列排空 -> 全部关键帧两两匹配 + 鲁棒位姿图 -> 自洽回环交后端做最后一次优化 ->
+    /// 等待后端与回环已提交任务处理完成 -> 全部关键帧两两匹配 + 鲁棒位姿图 -> 自洽回环交后端做最后一次优化 ->
     /// 修正位姿回写地图/回环库/锚点. 回环模块不支持批量精化时直接返回 false.
     bool refineAllLoops();
 
@@ -76,7 +76,9 @@ private:
     void runLoop(rosiwit_common::CancelToken token);
     void requestOptimize();
 
+    // 调用者持有 m_anchor_update_mu。
     void optimizeAndPublishAnchor();
+    std::atomic<uint64_t> m_backend_done{0}, m_loop_done{0};
 
     std::shared_ptr<IBackend>    m_backend;
     std::shared_ptr<IMapManager> m_map_mgr;

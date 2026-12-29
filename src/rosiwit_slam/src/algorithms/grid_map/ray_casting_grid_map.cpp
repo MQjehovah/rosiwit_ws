@@ -45,7 +45,7 @@ void traceFree(std::vector<int8_t>& data,
                 if (dynamic_clear) {
                     if (miss_stamp[idx] != obs_idx) {
                         miss_stamp[idx] = obs_idx;
-                        ++misses[idx];
+                        if (misses[idx] < 65535) ++misses[idx];
                     }
                     if (misses[idx] >= min_misses &&
                         static_cast<int>(misses[idx]) >
@@ -98,7 +98,11 @@ bool RayCastingGridMap::build(const CloudType::Ptr& cloud,
     o.origin = origin;
     o.cloud = cloud;
     obs.push_back(o);
-    return buildFromObservations(obs, origin, cfg, out);
+    // 合并后的 PCD 没有逐帧来源，不能靠重复计数重建独立帧证据。
+    // 多帧接口仍严格执行 min_hits，包括只收到一帧的情况。
+    GridMapConfig merged = cfg;
+    merged.min_hits = 1;
+    return buildFromObservations(obs, origin, merged, out);
 }
 
 bool RayCastingGridMap::buildFromObservations(const std::vector<Observation>& obs,
@@ -113,10 +117,17 @@ bool RayCastingGridMap::buildFromObservations(const std::vector<Observation>& ob
     double min_y = std::numeric_limits<double>::max(), max_y = std::numeric_limits<double>::lowest();
     double min_z = std::numeric_limits<double>::max();
     double max_z = std::numeric_limits<double>::lowest();
+    const double max_range2 = cfg.max_range > 0.0 ? cfg.max_range * cfg.max_range : -1.0;
+    const auto usable = [max_range2](const PointType& p, const Eigen::Vector3d& o) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return false;
+        const double dx = p.x - o.x(), dy = p.y - o.y();
+        return max_range2 < 0.0 || dx * dx + dy * dy <= max_range2;
+    };
     for (const auto& o : obs) {
-        if (!o.cloud) continue;
+        if (!o.cloud || !o.origin.allFinite()) continue;
+        const auto before = n_valid;
         for (const auto& p : o.cloud->points) {
-            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+            if (!usable(p, o.origin)) continue;
             ++n_valid;
             min_x = std::min(min_x, static_cast<double>(p.x));
             max_x = std::max(max_x, static_cast<double>(p.x));
@@ -125,18 +136,14 @@ bool RayCastingGridMap::buildFromObservations(const std::vector<Observation>& ob
             min_z = std::min(min_z, static_cast<double>(p.z));
             max_z = std::max(max_z, static_cast<double>(p.z));
         }
+        // 无有效射线的观测不可扩大地图范围或在地图中清出一个自由格。
+        if (n_valid == before) continue;
+        min_x = std::min(min_x, o.origin.x());
+        max_x = std::max(max_x, o.origin.x());
+        min_y = std::min(min_y, o.origin.y());
+        max_y = std::max(max_y, o.origin.y());
     }
     if (n_valid == 0) return false;
-    // 观测原点也要在范围内: 单个后端异常位姿会把地图范围拉到上千米,
-    // 0.05m 栅格随即触发降分辨率并拖垮后端. 这里不再让任意一个原点无限扩边.
-    for (const auto& o : obs) {
-        if (std::isfinite(o.origin.x()) && std::isfinite(o.origin.y())) {
-            min_x = std::min(min_x, o.origin.x());
-            max_x = std::max(max_x, o.origin.x());
-            min_y = std::min(min_y, o.origin.y());
-            max_y = std::max(max_y, o.origin.y());
-        }
-    }
     const double margin = 1.0;
     min_x -= margin; max_x += margin;
     min_y -= margin; max_y += margin;
@@ -148,10 +155,15 @@ bool RayCastingGridMap::buildFromObservations(const std::vector<Observation>& ob
     double res = std::max(1e-3, cfg.resolution);
     double span_x = std::max(max_x - min_x, res);
     double span_y = std::max(max_y - min_y, res);
-    double need = std::ceil(span_x / res) * std::ceil(span_y / res);
-    if (need > static_cast<double>(MAX_CELLS)) {
-        double scale = std::sqrt(need / static_cast<double>(MAX_CELLS));
-        res *= scale;
+    // 长条形地图放粗后，短边的向上取整和额外边界格也必须计入预算。
+    const auto cells = [&](double r) {
+        return (std::ceil(span_x / r) + 3.) * (std::ceil(span_y / r) + 3.);
+    };
+    if (!std::isfinite(cells(res))) return false;
+    if (cells(res) > MAX_CELLS) {
+        do {
+            res *= std::max(1.001, std::sqrt(cells(res) / MAX_CELLS));
+        } while (cells(res) > MAX_CELLS);
         std::cout << "[RayCast] WARN map too large, resolution coarsened "
                   << cfg.resolution << " -> " << res << std::endl;
     }
@@ -174,22 +186,15 @@ bool RayCastingGridMap::buildFromObservations(const std::vector<Observation>& ob
     std::vector<std::vector<ScanPoint>> scans(obs.size());
     std::vector<GroundModel> grounds(obs.size());
     for (size_t i = 0; i < obs.size(); ++i) {
-        if (!obs[i].cloud) continue;
+        if (!obs[i].cloud || !obs[i].origin.allFinite()) continue;
         CloudType::Ptr finite(new CloudType());
         finite->reserve(obs[i].cloud->size());
         // 超出 max_range 的点在射线循环里本来就会被跳过; 这里提前剔除, 否则个别几百米外的
         // 离群点会把 VoxelGrid 的体素索引范围撑爆 ("Leaf size is too small ... would overflow"),
         // PCL 1.8 此时直接返回空点云, 这一帧的整张自由空间就丢了 (v11 存图时出现过一次).
-        const double max_range2 = (cfg.max_range > 0.0) ? cfg.max_range * cfg.max_range : -1.0;
-        for (const auto& p : obs[i].cloud->points) {
-            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
-            if (max_range2 >= 0.0) {
-                const double ddx = p.x - obs[i].origin.x();
-                const double ddy = p.y - obs[i].origin.y();
-                if (ddx * ddx + ddy * ddy > max_range2) continue;
-            }
-            finite->push_back(p);
-        }
+        for (const auto& p : obs[i].cloud->points)
+            if (usable(p, obs[i].origin)) finite->push_back(p);
+        if (finite->empty()) continue;
         CloudType::Ptr down(new CloudType());
         pcl::VoxelGrid<PointType> vg;
         vg.setInputCloud(finite);
@@ -216,19 +221,23 @@ bool RayCastingGridMap::buildFromObservations(const std::vector<Observation>& ob
     std::vector<int8_t> data(static_cast<size_t>(width) * height, -1);
     // 动态障碍擦除: 按**观测帧**计票 (同一帧多条射线只算一次), 静态墙受
     // hits 保护, 瞬时障碍只有少量 hit, 会被后续自由观测清掉.
-    std::vector<uint16_t> misses(static_cast<size_t>(width) * height, 0);
-    std::vector<uint16_t> hits(static_cast<size_t>(width) * height, 0);
-    std::vector<int32_t> miss_stamp(static_cast<size_t>(width) * height, -1);
-    std::vector<int32_t> hit_stamp(static_cast<size_t>(width) * height, -1);
+    // 静态图默认不擦除，min_hits=1 时也无需跨帧计数。只分配启用功能所需的整图数组。
+    const int need_hits = std::max(1, std::min(cfg.min_hits, 65535));
+    const bool count_hits = cfg.dynamic_clear || need_hits > 1;
+    const size_t clear_cells = cfg.dynamic_clear ? data.size() : 0;
+    std::vector<uint16_t> misses(clear_cells, 0);
+    std::vector<uint16_t> hits(count_hits ? data.size() : 0, 0);
+    std::vector<int32_t> miss_stamp(clear_cells, -1);
+    std::vector<int32_t> hit_stamp(count_hits || cfg.occlusion_filter ? data.size() : 0, -1);
     // 2026-12-03: 同帧遮挡截断. "本帧已命中格" 直接用 hit_stamp == 当前帧号判断,
     // 不再另开一张整图大小的 frame_hit (0.05m 全图 70M 格, 每帧清零一次就是 3000+ 次 70MB memset).
     std::vector<size_t> order;
     const int need_misses = std::max(1, cfg.min_misses);
-    const double max_range2 = (cfg.max_range > 0.0) ? cfg.max_range * cfg.max_range : -1.0;
     int occupied_cells = 0;
     int cleared_cells = 0;
     long long rays = 0;
     for (size_t i = 0; i < obs.size(); ++i) {
+        if (scans[i].empty()) continue;
         const int32_t oi = static_cast<int32_t>(i);
         const Eigen::Vector3d& o = obs[i].origin;
         int oc = static_cast<int>((o.x() - origin_x) / res);
@@ -266,9 +275,14 @@ bool RayCastingGridMap::buildFromObservations(const std::vector<Observation>& ob
             if (h >= cfg.min_height && h <= cfg.max_height) {
                 int idx = cellIndex(col, row, width);
                 if (data[idx] != 100) { data[idx] = 100; occupied_cells++; }
-                if (hit_stamp[idx] != oi) { hit_stamp[idx] = oi; ++hits[idx]; }
-                misses[idx] = 0;          // 命中 = 重新确认障碍
-                miss_stamp[idx] = oi;     // 同一帧内的其他射线不再计 miss
+                if (!hit_stamp.empty() && hit_stamp[idx] != oi) {
+                    hit_stamp[idx] = oi;
+                    if (count_hits && hits[idx] < 65535) ++hits[idx];
+                }
+                if (cfg.dynamic_clear) {
+                    misses[idx] = 0;
+                    miss_stamp[idx] = oi;
+                }
             }
             ++rays;
         }
@@ -277,7 +291,6 @@ bool RayCastingGridMap::buildFromObservations(const std::vector<Observation>& ob
     // 2026-12-03: 占用要"有多帧证据"。舱壁几乎每帧都命中, 而从门口斜看进井道缝隙的
     // 墙后结构只有 1~2 个关键帧命中 —— 原来第一帧命中就写 100, 于是在边界外挂出
     // 0.3~0.4m 的大块"噪点"。低于 min_hits 的格子回退成 unknown (软代价), 不写 100。
-    const int need_hits = std::max(1, cfg.min_hits);
     int low_evidence = 0;
     if (need_hits > 1) {
         for (size_t i = 0; i < data.size(); ++i) {

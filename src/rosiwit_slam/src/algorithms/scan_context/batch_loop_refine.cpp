@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <fstream>
+#include <map>
 #include <sstream>
 
 #ifdef _OPENMP
@@ -17,6 +18,15 @@ namespace rosiwit_slam {
 
 namespace {
 
+int batchThreads(int requested) {
+#ifdef _OPENMP
+    return requested > 0 ? std::min(requested, omp_get_num_procs()) : omp_get_max_threads();
+#else
+    (void)requested;
+    return 1;
+#endif
+}
+
 double wrapPi(double a) {
     while (a > M_PI) a -= 2 * M_PI;
     while (a < -M_PI) a += 2 * M_PI;
@@ -24,20 +34,24 @@ double wrapPi(double a) {
 }
 
 void buildSubmap(const std::vector<BatchLoopKeyframe>& kfs, int c, int half, double fine_voxel,
-                 ScanMatcher2D::Points& fine, ScanMatcher2D::Points& coarse) {
-    const BatchLoopKeyframe& k = kfs[c];
-    const double cc = std::cos(k.yaw), sc = std::sin(k.yaw);
+                 ScanMatcher2D::Points& fine, ScanMatcher2D::Points& coarse,
+                 const std::vector<double>* poses = nullptr) {
+    // 复核优化后对齐率时，子图内部各帧也必须按待验轨迹拼接。
+    const auto x = [&](int i) { return poses ? (*poses)[3*i] : kfs[i].x; };
+    const auto y = [&](int i) { return poses ? (*poses)[3*i+1] : kfs[i].y; };
+    const auto yaw = [&](int i) { return poses ? (*poses)[3*i+2] : kfs[i].yaw; };
+    const double cc = std::cos(yaw(c)), sc = std::sin(yaw(c));
     const int lo = std::max(0, c - half), hi = std::min((int)kfs.size() - 1, c + half);
     for (int i = lo; i <= hi; ++i) {
         const BatchLoopKeyframe& r = kfs[i];
         if (r.fine.x.empty()) continue;
-        const double dx = r.x - k.x, dy = r.y - k.y;
+        const double dx = x(i) - x(c), dy = y(i) - y(c);
         const double ox = cc * dx + sc * dy, oy = -sc * dx + cc * dy;
-        ScanMatcher2D::appendTransformed(fine.x, fine.y, r.fine.x, r.fine.y, wrapPi(r.yaw - k.yaw), ox, oy);
-        ScanMatcher2D::appendTransformed(coarse.x, coarse.y, r.coarse.x, r.coarse.y, wrapPi(r.yaw - k.yaw), ox, oy);
+        ScanMatcher2D::appendTransformed(fine.x, fine.y, r.fine.x, r.fine.y, wrapPi(yaw(i) - yaw(c)), ox, oy);
+        if (!poses) ScanMatcher2D::appendTransformed(coarse.x, coarse.y, r.coarse.x, r.coarse.y, wrapPi(yaw(i) - yaw(c)), ox, oy);
     }
     ScanMatcher2D::decimate(fine.x, fine.y, fine_voxel);
-    ScanMatcher2D::decimate(coarse.x, coarse.y, 0.20);
+    if (!poses) ScanMatcher2D::decimate(coarse.x, coarse.y, 0.20);
 }
 
 // 2D 相对位姿残差 (高斯, 无鲁棒核): pred = R(-yaw_a)(p_b - p_a), dyaw = yaw_b - yaw_a - meas
@@ -101,25 +115,46 @@ void BatchLoopRefine::match(const std::vector<BatchLoopKeyframe>& kfs, const Bat
     // 远距匹配按对判断 (有的帧可能没有远距点); 只要配置了 far_radius 就准备远距子图
     const bool want_far = p.far_radius > 0.0 && p.far_radius > p.radius;
     const double radius = want_far ? p.far_radius : p.radius;
-    std::vector<std::pair<int, int>> pairs;
-    for (int i = 0; i < n; ++i) {
-        if (p.stride > 1 && i % p.stride != 0) continue;
-        for (int j = 0; j + p.gap <= i; ++j) {
-            if (p.stride > 1 && j % p.stride != 0) continue;
-            const double d = std::hypot(kfs[i].x - kfs[j].x, kfs[i].y - kfs[j].y);
-            if (d <= radius) pairs.emplace_back(i, j);
-        }
-    }
+    if (!(radius > 0.) || !std::isfinite(radius) || n < 2) return;
+    const int gap = std::max(1, p.gap), stride = std::max(1, p.stride);
     const auto t_start = std::chrono::steady_clock::now();
+    // 按半径分桶，只查相邻九格。保持 (i,j) 顺序，保证时间预算下结果可复现。
+    std::map<std::pair<double, double>, std::vector<int>> cells;
+    std::vector<std::pair<int, int>> pairs;
+    std::vector<unsigned char> needed(n);
+    std::vector<int> neighbors;
+    for (int i = 0; i < n; i += stride) {
+        const auto& k = kfs[i];
+        if (!std::isfinite(k.x) || !std::isfinite(k.y)) return;
+        const double cx = std::floor(k.x / radius), cy = std::floor(k.y / radius);
+        neighbors.clear();
+        for (int u = -1; u <= 1; ++u) for (int v = -1; v <= 1; ++v) {
+            const auto it = cells.find({cx + u, cy + v});
+            if (it == cells.end()) continue;
+            for (int j : it->second) {
+                if (i - j < gap) break;
+                if (std::hypot(k.x - kfs[j].x, k.y - kfs[j].y) <= radius)
+                    neighbors.push_back(j);
+            }
+        }
+        std::sort(neighbors.begin(), neighbors.end());
+        for (int j : neighbors) {
+            pairs.emplace_back(i, j);
+            needed[i] = needed[j] = 1;
+        }
+        cells[{cx, cy}].push_back(i);
+    }
+    if (pairs.empty()) return;
     std::vector<ScanMatcher2D::Points> sub_fine(n), sub_coarse(n);
-#pragma omp parallel for schedule(dynamic, 4)
-    for (int i = 0; i < n; ++i) buildSubmap(kfs, i, p.submap_half, p.submap_voxel, sub_fine[i], sub_coarse[i]);
+#pragma omp parallel for schedule(dynamic, 4) num_threads(batchThreads(p.threads))
+    for (int i = 0; i < n; ++i)
+        if (needed[i]) buildSubmap(kfs, i, p.submap_half, p.submap_voxel, sub_fine[i], sub_coarse[i]);
     const bool have_far = want_far;
     std::vector<ScanMatcher2D::Points> far_fine, far_coarse;
     if (have_far) {
         far_fine.resize(n); far_coarse.resize(n);
-#pragma omp parallel for schedule(dynamic, 4)
-        for (int i = 0; i < n; ++i) buildFarSubmap(kfs, i, p.far_half, far_fine[i], far_coarse[i]);
+#pragma omp parallel for schedule(dynamic, 4) num_threads(batchThreads(p.threads))
+        for (int i = 0; i < n; ++i) if (needed[i]) buildFarSubmap(kfs, i, p.far_half, far_fine[i], far_coarse[i]);
     }
     // 初始化为无效记录 (-1): 时间预算耗尽后未匹配的配对在 buildLoops/alignedPairCount 里被跳过
     out.assign(pairs.size(), BatchMatchRecord{});
@@ -143,10 +178,7 @@ void BatchLoopRefine::match(const std::vector<BatchLoopKeyframe>& kfs, const Bat
     fc.amb_tight = 0.80;
     fc.obs_min_drop = p.far_obs_min_drop;
     ScanMatcher2D far_matcher(fc);
-#ifdef _OPENMP
-    if (p.threads > 0) omp_set_num_threads(p.threads);
-#endif
-#pragma omp parallel for schedule(dynamic, 4)
+#pragma omp parallel for schedule(dynamic, 4) num_threads(batchThreads(p.threads))
     for (int q = 0; q < (int)pairs.size(); ++q) {
         if (p.time_budget_s > 0.0) {
             const double elapsed = std::chrono::duration<double>(
@@ -290,6 +322,14 @@ std::string BatchLoopRefine::solve(const std::vector<BatchLoopKeyframe>& kfs, co
                                    std::vector<BatchLoop>& loops, std::vector<double>& poses, bool* sane) {
     std::ostringstream log;
     const int n = (int)kfs.size();
+    if (sane) *sane = false;
+    poses.clear();
+    if (!n || p.iters < 1 || !(p.odom_yaw_deg > 0.) || !(p.odom_sigma > 0.) ||
+        !std::isfinite(p.drop_frac) || p.drop_frac < 0. || p.drop_frac > 1.)
+        return "invalid batch graph parameters";
+    for (const auto& l : loops)
+        if (l.active && (l.i < 0 || l.i >= n || l.j < 0 || l.j >= n || l.i == l.j))
+            return "invalid batch edge";
     poses.assign(3 * n, 0.0);
     for (int i = 0; i < n; ++i) { poses[3 * i] = kfs[i].x; poses[3 * i + 1] = kfs[i].y; poses[3 * i + 2] = kfs[i].yaw; }
     std::vector<double*> blocks(n);
@@ -298,7 +338,8 @@ std::string BatchLoopRefine::solve(const std::vector<BatchLoopKeyframe>& kfs, co
     const double inv_s = 1.0 / p.odom_sigma;
     size_t n_active = loops.size();
 
-    for (int it = 0; it < p.iters; ++it) {
+    // 最后一轮仍剔除边时，再求解一次保留下来的图。验收轨迹必须与输出边集一致。
+    for (int it = 0; it <= p.iters; ++it) {
         ceres::Problem problem;
         for (int i = 0; i < n; ++i) problem.AddParameterBlock(blocks[i], 3);
         problem.SetParameterBlockConstant(blocks[0]);
@@ -320,6 +361,9 @@ std::string BatchLoopRefine::solve(const std::vector<BatchLoopKeyframe>& kfs, co
         options.function_tolerance = 1e-10;
         ceres::Solver::Summary summary;
         ceres::Solve(options, &problem, &summary);
+        if (!summary.IsSolutionUsable() ||
+            !std::all_of(poses.begin(), poses.end(), [](double x) { return std::isfinite(x); }))
+            return "batch solve failed: " + summary.message;
         std::vector<BatchLoop*> act;
         for (BatchLoop& l : loops) if (l.active) { loopResidual(l, poses); act.push_back(&l); }
         std::sort(act.begin(), act.end(), [](const BatchLoop* a, const BatchLoop* b) { return a->resid > b->resid; });
@@ -327,7 +371,7 @@ std::string BatchLoopRefine::solve(const std::vector<BatchLoopKeyframe>& kfs, co
         for (const BatchLoop* l : act) s2 += l->resid * l->resid;
         const size_t max_drop = std::max<size_t>(3, (size_t)(p.drop_frac * act.size()));
         size_t n_drop = 0;
-        while (n_drop < max_drop && n_drop < act.size() && act[n_drop]->resid > p.resid_thr) { act[n_drop]->active = false; ++n_drop; }
+        while (it < p.iters && n_drop < max_drop && n_drop < act.size() && act[n_drop]->resid > p.resid_thr) { act[n_drop]->active = false; ++n_drop; }
         log << "iter " << it << ": solver " << (summary.IsSolutionUsable() ? "ok" : "FAILED")
             << " (" << summary.iterations.size() << " it, cost " << summary.initial_cost << " -> " << summary.final_cost
             << "), active loops " << n_active << ", residual rms " << std::sqrt(s2 / std::max<size_t>(1, act.size()))
@@ -349,8 +393,12 @@ std::string BatchLoopRefine::solve(const std::vector<BatchLoopKeyframe>& kfs, co
     if (sane) {
         double max_ds = 0.0, max_dth = 0.0;
         for (int i = 1; i < n; ++i) {
-            const double ds = std::hypot(poses[3 * i] - poses[3 * (i - 1)], poses[3 * i + 1] - poses[3 * (i - 1) + 1]) -
-                              std::hypot(kfs[i].x - kfs[i - 1].x, kfs[i].y - kfs[i - 1].y);
+            // 比较各自上一帧系下的位移向量。仅比较长度会漏掉等长侧滑或反向跳变。
+            const int a = 3 * (i - 1);
+            const double angle = poses[a + 2] - kfs[i - 1].yaw;
+            const double dx = kfs[i].x - kfs[i - 1].x, dy = kfs[i].y - kfs[i - 1].y;
+            const double ds = std::hypot(poses[a + 3] - poses[a] - (cos(angle)*dx - sin(angle)*dy),
+                                         poses[a + 4] - poses[a + 1] - (sin(angle)*dx + cos(angle)*dy));
             double dth = wrapPi(poses[3 * i + 2] - poses[3 * (i - 1) + 2] - wrapPi(kfs[i].yaw - kfs[i - 1].yaw));
             max_ds = std::max(max_ds, std::fabs(ds));
             max_dth = std::max(max_dth, std::fabs(dth));
@@ -359,7 +407,7 @@ std::string BatchLoopRefine::solve(const std::vector<BatchLoopKeyframe>& kfs, co
         // 通过了校验但地图纵向被压短 20+ 米. 正常精化把修正摊在整条轨迹上,
         // 单步只有几厘米, 收紧到 0.25m / 1deg; 超过说明有一段被撕开/带偏.
         *sane = max_ds <= 0.25 && max_dth <= 1.0 * M_PI / 180.0;
-        log << "strain: max step-length change " << max_ds << " m, max yaw-increment change "
+        log << "strain: max step-vector change " << max_ds << " m, max yaw-increment change "
             << max_dth * 180.0 / M_PI << " deg (limits 0.25m/1deg) -> "
             << (*sane ? "ok" : "NOT SANE, refine rejected") << "\n";
     }
@@ -385,9 +433,17 @@ std::string BatchLoopRefine::solve(const std::vector<BatchLoopKeyframe>& kfs, co
 size_t BatchLoopRefine::alignedPairCount(const std::vector<BatchLoopKeyframe>& kfs, const BatchLoopParams& p,
                                          const std::vector<BatchMatchRecord>& recs, const std::vector<double>& poses) {
     const int n = (int)kfs.size();
-    std::vector<ScanMatcher2D::Points> sub_fine(n), sub_coarse(n);
-#pragma omp parallel for schedule(dynamic, 4)
-    for (int i = 0; i < n; ++i) buildSubmap(kfs, i, p.submap_half, p.submap_voxel, sub_fine[i], sub_coarse[i]);
+    if (poses.size() != 3 * kfs.size()) return 0;
+    std::vector<unsigned char> needed(n);
+    for (const auto& r : recs)
+        if ((r.near_done || r.has_far) && r.i >= 0 && r.j >= 0 && r.i < n && r.j < n)
+            needed[r.i] = needed[r.j] = 1;
+    std::vector<ScanMatcher2D::Points> sub_fine(n);
+#pragma omp parallel for schedule(dynamic, 4) num_threads(batchThreads(p.threads))
+    for (int i = 0; i < n; ++i) if (needed[i]) {
+        ScanMatcher2D::Points unused;
+        buildSubmap(kfs, i, p.submap_half, p.submap_voxel, sub_fine[i], unused, &poses);
+    }
     const double inl = 0.10;
     size_t cnt = 0;
     for (const BatchMatchRecord& r : recs) {

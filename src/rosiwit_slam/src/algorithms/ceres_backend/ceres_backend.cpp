@@ -212,6 +212,11 @@ bool CeresBackend::init(const std::string& config_path) {
         std::cerr << "[CeresBackend] Failed to parse config: " << e.what() << std::endl;
         return false;
     }
+    if (!(loop_loss_scale_ > 0.) || !std::isfinite(loop_loss_scale_) ||
+        !(odom_sigma_m_ > 0.) || !std::isfinite(odom_sigma_m_)) {
+        std::cerr << "[CeresBackend] invalid loop loss scale or odometry sigma" << std::endl;
+        return false;
+    }
     std::cout << "[CeresBackend] rotation_residual_scale=" << rotation_residual_scale_
               << " m/rad, odom_sigma=" << odom_sigma_m_
               << " m, loop_loss_scale=" << loop_loss_scale_
@@ -259,6 +264,19 @@ void CeresBackend::addPriorPose(const std::string& id, const PoseStamped& pose) 
 void CeresBackend::addConstraints(const std::vector<Constraint>& constraints) {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     for (const auto& c : constraints) {
+        // 非法权重会让整个问题的代价变成 NaN，且下一次求解会重复吃到同一坏边。
+        if (c.from_kf.empty() || c.to_kf.empty() || c.from_kf == c.to_kf ||
+            !std::isfinite(c.w_xx)) continue;
+        if (c.w_xx > 0.) {
+            if (!std::isfinite(c.m2d_x) || !std::isfinite(c.m2d_y) ||
+                !std::isfinite(c.m2d_yaw) || !std::isfinite(c.w_xy) ||
+                !std::isfinite(c.w_yy) || !std::isfinite(c.w_yaw) ||
+                c.w_yy < 0. || c.w_yaw < 0. ||
+                c.w_xy * c.w_xy > c.w_xx * c.w_yy + 1e-9) continue;
+        } else if (!(c.cov > 0.) || !std::isfinite(1. / c.cov) || !std::isfinite(c.cov) ||
+                   !c.relative_pose.rot.allFinite() || !c.relative_pose.trans.allFinite()) {
+            continue;
+        }
         RelPoseConstraint rel;
         rel.from_kf = c.from_kf;
         rel.to_kf = c.to_kf;
@@ -371,7 +389,10 @@ bool CeresBackend::optimize() {
         constraints_.size() > last_success_before
             ? constraints_.size() - last_success_before : 0;
     // 本次优化的回滚点: 事务失败/地图管理器拒绝时, 位姿和约束集都回到这里.
-    const std::vector<RelPoseConstraint> constraints_before = constraints_;
+    // 快照只保存上次已提交的约束。任何一次失败都不能留下未提交的边。
+    has_snapshot_ = false;
+    std::vector<RelPoseConstraint> constraints_before(
+        constraints_.begin(), constraints_.begin() + last_success_before);
 
     std::vector<PoseStamped> before;
     before.reserve(N);
@@ -379,6 +400,7 @@ bool CeresBackend::optimize() {
 
     ceres::Solver::Summary summary;
     if (!build_and_solve(summary)) {
+        constraints_.resize(last_success_before);
         std::cerr << "[CeresBackend] Optimization failed: " << summary.message << std::endl;
         return false;
     }
@@ -473,8 +495,8 @@ bool CeresBackend::optimize() {
 
     last_success_constraints_ = constraints_.size();
     // 留回滚点: 地图管理器可能拒绝这次修正 (锚点跳变超限/匹配失败), 届时整体回到优化前
-    snapshot_poses_ = before;
-    snapshot_constraints_ = constraints_before;
+    snapshot_poses_ = std::move(before);
+    snapshot_constraints_ = std::move(constraints_before);
     snapshot_last_success_ = last_success_before;
     has_snapshot_ = true;
     num_optimizations_++;
@@ -813,14 +835,13 @@ void CeresBackend::addLoopConstraints(
         Eigen::Quaterniond q_rel(c.relative_pose.rot);
 
         if (c.w_xx > 0.0) {
-            // 部分可观测回环: 残差已按 sigma 归一化, Cauchy 尺度取 5 sigma
-            // 2026-12-18: 原来写的是 25.0 (25 sigma), 对坏回环几乎不降权; 改为 5.0
+            // 水平回环残差已按 sigma 归一化，核尺度由 mapping.backend.loop_loss_scale 控制。
             auto* cost2d = new ceres::AutoDiffCostFunction<RelativePose2DWeightedError, 3, 3, 4, 3, 4>(
                 new RelativePose2DWeightedError(c.m2d_x, c.m2d_y, c.m2d_yaw,
                                                 c.w_xx, c.w_xy, c.w_yy, c.w_yaw));
             // final_pass 也保留 Cauchy 核: 否则冲突回环在最后一次优化里会被硬拉,
             // 实测把轨迹拉偏 27m.
-            problem.AddResidualBlock(cost2d, new ceres::CauchyLoss(5.0),
+            problem.AddResidualBlock(cost2d, new ceres::CauchyLoss(loop_loss_scale_),
                                      from_blocks.first, from_blocks.second,
                                      to_blocks.first, to_blocks.second);
             continue;

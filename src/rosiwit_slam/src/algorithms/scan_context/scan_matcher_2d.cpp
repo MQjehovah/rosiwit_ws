@@ -29,17 +29,18 @@ struct Grid {
         NX = std::max(1, static_cast<int>((xmax - x0) / c) + 3);
         NY = std::max(1, static_cast<int>((ymax - y0) / c) + 3);
         std::vector<int> id(n);
-        std::vector<int> counts(static_cast<size_t>(NX) * NY + 1, 0);
+        starts.assign(static_cast<size_t>(NX) * NY + 1, 0);
         for (size_t i = 0; i < n; ++i) {
             int ix = static_cast<int>(std::floor((p.x[i] - x0) / c));
             int iy = static_cast<int>(std::floor((p.y[i] - y0) / c));
             ix = std::min(std::max(ix, 0), NX - 1);
             iy = std::min(std::max(iy, 0), NY - 1);
             id[i] = ix * NY + iy;
-            ++counts[id[i] + 1];
+            ++starts[id[i] + 1];
         }
-        starts.assign(counts.size(), 0);
-        for (size_t k = 1; k < counts.size(); ++k) starts[k] = starts[k - 1] + counts[k - 1];
+        // 第 k 格计数已经放在 k+1，累加后 [starts[k], starts[k+1]) 正好属于该格。
+        // 再错开一位会使相邻格写入区间重叠，正反向内点和 ICP 对应关系都会出错。
+        std::partial_sum(starts.begin(), starts.end(), starts.begin());
         gx.resize(n); gy.resize(n);
         std::vector<int> fill(starts.begin(), starts.end() - 1);
         for (size_t i = 0; i < n; ++i) {
@@ -48,55 +49,37 @@ struct Grid {
         }
     }
 
-    // 半径 r 内最近点距离, 没有返回 -1
-    inline double nearest(double px, double py, double r) const {
-        int cx = static_cast<int>(std::floor((px - x0) / c));
-        int cy = static_cast<int>(std::floor((py - y0) / c));
-        const int rc = std::max(1, static_cast<int>(std::ceil(r / c)));
-        double best = r * r;
-        for (int ox = -rc; ox <= rc; ++ox) {
-            const int ix = cx + ox;
-            if (ix < 0 || ix >= NX) continue;
-            for (int oy = -rc; oy <= rc; ++oy) {
-                const int iy = cy + oy;
-                if (iy < 0 || iy >= NY) continue;
-                const int cell = ix * NY + iy;
-                for (int k = starts[cell]; k < starts[cell + 1]; ++k) {
-                    const double dx = gx[k] - px, dy = gy[k] - py;
-                    const double d2 = dx * dx + dy * dy;
-                    if (d2 < best) best = d2;
-                }
-            }
-        }
-        return best < r * r ? std::sqrt(best) : -1.0;
-    }
-
     // 源点按 (Rz(th), t) 变换后落在 inlier 内的个数; acc 非空时累加 Procrustes 所需的和
     inline int score(const std::vector<float>& sx, const std::vector<float>& sy,
                      double ct, double st, double tx, double ty, double inl,
                      double* acc = nullptr) const {
         int cnt = 0;
         const double inl2 = inl * inl;
+        const double inv_cell = 1. / c;
         for (size_t i = 0; i < sx.size(); ++i) {
             const double px = ct * sx[i] - st * sy[i] + tx;
             const double py = st * sx[i] + ct * sy[i] + ty;
-            int cx = static_cast<int>(std::floor((px - x0) / c));
-            int cy = static_cast<int>(std::floor((py - y0) / c));
-            const int rc = std::max(1, static_cast<int>(std::ceil(inl / c)));
-            double best = inl2; double bx = 0.0, by = 0.0;
-            for (int ox = -rc; ox <= rc; ++ox) {
-                const int ix = cx + ox;
-                if (ix < 0 || ix >= NX) continue;
-                for (int oy = -rc; oy <= rc; ++oy) {
-                    const int iy = cy + oy;
-                    if (iy < 0 || iy >= NY) continue;
-                    const int cell = ix * NY + iy;
-                    for (int k = starts[cell]; k < starts[cell + 1]; ++k) {
-                        const double dx = gx[k] - px, dy = gy[k] - py;
-                        const double d2 = dx * dx + dy * dy;
-                        if (d2 < best) { best = d2; bx = gx[k]; by = gy[k]; }
+            // 在半径包围盒内按行连续访问。仅计数时首次命中即可退出；
+            // ICP 和均方根误差需要精确最近点，必须遍历全部候选。
+            const int lx = std::max(0, int(std::floor((px - inl - x0) * inv_cell)));
+            const int hx = std::min(NX - 1, int(std::floor((px + inl - x0) * inv_cell)));
+            const int ly = std::max(0, int(std::floor((py - inl - y0) * inv_cell)));
+            const int hy = std::min(NY - 1, int(std::floor((py + inl - y0) * inv_cell)));
+            if (lx > hx || ly > hy) continue;
+            double best = inl2, bx = 0., by = 0.;
+            for (int ix = lx; ix <= hx; ++ix) {
+                const int row = ix * NY;
+                const int end = starts[row + hy + 1];
+                for (int k = starts[row + ly]; k < end; ++k) {
+                    const double dx = gx[k] - px, dy = gy[k] - py;
+                    const double d2 = dx * dx + dy * dy;
+                    if (d2 < best) {
+                        best = d2;
+                        if (!acc) break;
+                        bx = gx[k]; by = gy[k];
                     }
                 }
+                if (!acc && best < inl2) break;
             }
             if (best < inl2) {
                 ++cnt;
@@ -233,9 +216,13 @@ MatchResult2D ScanMatcher2D::match(const Points& src_fine, const Points& src_coa
         double acc[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
         const int cnt = g.score(src_fine.x, src_fine.y, ct, st, tx, ty, inl, acc);
         if (cnt < 20) break;
-        const double dth = std::atan2(acc[1] - acc[2], acc[0] + acc[3]);
-        // 绕原点旋转 dth 后再平移: p'' = R(dth) p' + s',  s' = mean(b) - R(dth) mean(a)
+        // 刚体最小二乘先对两组对应点去中心。未去中心时，侧向平移会被吸收到 yaw。
         const double max_ = acc[7] / cnt, may = acc[8] / cnt;
+        const double sum_bx = acc[7] + acc[4], sum_by = acc[8] + acc[5];
+        const double cross = acc[1] - acc[2] - max_ * sum_by + may * sum_bx;
+        const double dot = acc[0] + acc[3] - max_ * sum_bx - may * sum_by;
+        if (std::hypot(cross, dot) < 1e-12) break;
+        const double dth = std::atan2(cross, dot);
         const double cd = std::cos(dth), sd = std::sin(dth);
         const double sx = acc[4] / cnt + max_ - (cd * max_ - sd * may);
         const double sy = acc[5] / cnt + may - (sd * max_ + cd * may);
@@ -259,13 +246,8 @@ MatchResult2D ScanMatcher2D::match(const Points& src_fine, const Points& src_coa
     {
         Grid gs;
         gs.build(src_fine, cfg_.cell);
-        int hit = 0;
-        const double cti = std::cos(-th), sti = std::sin(-th);
-        for (size_t i = 0; i < tgt_fine.size(); ++i) {
-            const double qx = tgt_fine.x[i] - tx, qy = tgt_fine.y[i] - ty;
-            const double px = cti * qx - sti * qy, py = sti * qx + cti * qy;
-            if (gs.nearest(px, py, inl) >= 0.0) ++hit;
-        }
+        const int hit = gs.score(tgt_fine.x, tgt_fine.y, ct, -st,
+                                 -(ct * tx + st * ty), st * tx - ct * ty, inl);
         r.inlier_rev = static_cast<double>(hit) / tgt_fine.size();
     }
     // ---- 5. 可观测性: 偏离最优时内点率的相对下降 (越大越可观测)

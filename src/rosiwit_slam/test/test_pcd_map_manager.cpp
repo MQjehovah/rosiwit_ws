@@ -577,3 +577,32 @@ int main(int argc, char** argv) {
     testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
 }
+
+TEST(PcdMapManagerTest, CorrectionsUseUniqueFrameTimesAndTheLatestMatchedAnchor) {
+    PcdMapManager mgr;
+    ASSERT_TRUE(mgr.init("nonexistent.yaml"));
+    for (int i = 0; i < 3; ++i) {
+        KeyFrame kf;
+        kf.id = std::to_string(i);
+        kf.pose.time = 1. + i;
+        kf.pose.trans.x() = i;
+        kf.cloud.reset(new CloudType);
+        kf.cloud->push_back(mkPt(1.f, 0.f, 0.f));
+        ASSERT_TRUE(mgr.addSubMap(kf));
+    }
+    PoseStamped a, b;
+    a.time = 1.;
+    b.time = 1.1;
+    b.trans.x() = .1;
+    EXPECT_FALSE(mgr.onBackendOptimized({a, b}));
+    b.time = 2.;
+    b.trans.x() = 1.3;
+    ASSERT_TRUE(mgr.onBackendOptimized({b, a}));
+    PoseStamped anchor;
+    ASSERT_TRUE(mgr.getCorrectionAnchor(anchor));
+    EXPECT_NEAR(.3, anchor.trans.x(), 1e-8);
+    std::vector<Observation> obs;
+    ASSERT_TRUE(mgr.getObservations(obs));
+    ASSERT_EQ(3u, obs.size());
+    EXPECT_NEAR(2.3, obs.back().origin.x(), 1e-8);
+}

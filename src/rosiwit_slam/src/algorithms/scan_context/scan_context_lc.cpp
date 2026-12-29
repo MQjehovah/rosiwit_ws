@@ -1,3 +1,4 @@
+#include "slam_core/keyframe_corrections.h"
 // src/algorithms/scan_context/scan_context_lc.cpp
 #include "algorithms/scan_context/scan_context_lc.h"
 #include <iostream>
@@ -220,14 +221,15 @@ void ScanContextLoopClosure::addKeyFrameLocked(const KeyFrame& kf, bool is_prior
     rec.pts_coarse = rec.pts_fine;
     ScanMatcher2D::decimate(rec.pts_coarse.x, rec.pts_coarse.y, 0.20);
     // 远距点 (批量精化用): 同一水平化点云, 去掉地面附近, 0.3 m 抽稀
-    if (m_batch_enabled) {
+    if (m_batch_enabled && m_batch.far_radius > m_batch.radius && !is_prior) {
         const double rmin = m_batch.far_range_min, rmax = m_batch.far_range_max;
         for (const auto& p : leveled->points) {
             if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
             const double r = std::hypot(static_cast<double>(p.x), static_cast<double>(p.y));
             if (r <= rmin || r > rmax || p.z < m_batch.far_zmin || p.z > m_batch.far_zmax) continue;
-            rec.pts_far.x.push_back(p.x);
-            rec.pts_far.y.push_back(p.y);
+            // 与近距子图一致，先移除世界 yaw，拼接时才不会再转一次。
+            rec.pts_far.x.push_back(static_cast<float>(cy * p.x - sy * p.y));
+            rec.pts_far.y.push_back(static_cast<float>(sy * p.x + cy * p.y));
         }
         ScanMatcher2D::decimate(rec.pts_far.x, rec.pts_far.y, 0.30);
     }
@@ -456,18 +458,20 @@ std::vector<Constraint> ScanContextLoopClosure::detectConstraints(bool& any) {
     std::lock_guard<std::mutex> lock(m_mutex);
     any = false;
     std::vector<Constraint> out;
-    if (m_keyframes.size() < static_cast<size_t>(m_min_keyframe_gap + 1)) return out;
+    if (m_keyframes.size() < 2 || m_keyframes.back().is_prior) return out;
 
     const size_t latest_idx = m_keyframes.size() - 1;
     const auto& latest = m_keyframes[latest_idx];
     if (!latest.has_descriptor || latest.pts_fine.x.size() < 30) return out;
-    const size_t cand_end = latest_idx - static_cast<size_t>(m_min_keyframe_gap);   // [0, cand_end)
+    const size_t gap = static_cast<size_t>(std::max(1, m_min_keyframe_gap));
 
     // === 1. 候选: 位姿附近全部历史帧 (空间) + RingKey 外观 top-N
     struct Candidate { size_t idx; double rk_dist; double pose_dist; bool spatial; };
     std::vector<Candidate> cands;
-    cands.reserve(cand_end);
-    for (size_t i = 0; i < cand_end; ++i) {
+    cands.reserve(latest_idx);
+    for (size_t i = 0; i < latest_idx; ++i) {
+        // 旧图与当前会话没有时间邻接关系。会话内包含恰好达到最小间隔的帧。
+        if (!m_keyframes[i].is_prior && latest_idx - i < gap) continue;
         if (!m_keyframes[i].has_descriptor || m_keyframes[i].pts_fine.x.size() < 30) continue;
         // 2026-12-18: 回环匹配只在水平面 (x/y/yaw) 上做, 距离门也必须只看 XY.
         // 原来用 3D norm 把 z 漂移算进去: 手持长包前端 z 漂了 -10m 后,
@@ -475,6 +479,11 @@ std::vector<Constraint> ScanContextLoopClosure::detectConstraints(bool& any) {
         // 导致同一段底部走廊/弯道两次经过始终无法闭合 (双层墙).
         const double pd = std::hypot(m_keyframes[i].pose.trans.x() - latest.pose.trans.x(),
                                      m_keyframes[i].pose.trans.y() - latest.pose.trans.y());
+        // 不让已知越界的外观候选挤占有限的匹配名额。
+        if (!std::isfinite(pd) || (m_odom_gate_m > 0.0 && pd > m_odom_gate_m)) {
+            ++m_gate_skipped;
+            continue;
+        }
         cands.push_back({i, 0.0, pd, m_spatial_loop_radius_m > 0.0 && pd <= m_spatial_loop_radius_m});
     }
     if (cands.empty()) {
@@ -486,19 +495,22 @@ std::vector<Constraint> ScanContextLoopClosure::detectConstraints(bool& any) {
     {
         std::vector<Candidate> near;
         for (const auto& c : cands) if (c.spatial) near.push_back(c);
-        std::sort(near.begin(), near.end(), [](const Candidate& a, const Candidate& b) { return a.pose_dist < b.pose_dist; });
         const size_t n_near = std::min(near.size(), static_cast<size_t>(std::max(0, m_max_spatial_candidates)));
+        std::partial_sort(near.begin(), near.begin() + n_near, near.end(),
+                          [](const Candidate& a, const Candidate& b) {
+            return a.pose_dist != b.pose_dist ? a.pose_dist < b.pose_dist : a.idx < b.idx;
+        });
         selected.assign(near.begin(), near.begin() + n_near);
     }
     {
         for (auto& c : cands) c.rk_dist = ScanContext::ringKeyDistance(m_keyframes[c.idx].desc.ring_key, latest.desc.ring_key);
-        std::sort(cands.begin(), cands.end(), [](const Candidate& a, const Candidate& b) {
-            if (a.rk_dist != b.rk_dist) return a.rk_dist < b.rk_dist;
-            return a.idx < b.idx;
-        });
         size_t num = std::max(1, static_cast<int>(cands.size() * m_candidate_ratio));
         num = std::min(num, cands.size());
         if (m_max_candidates > 0) num = std::min(num, static_cast<size_t>(m_max_candidates));
+        std::partial_sort(cands.begin(), cands.begin() + num, cands.end(), [](const Candidate& a, const Candidate& b) {
+            if (a.rk_dist != b.rk_dist) return a.rk_dist < b.rk_dist;
+            return a.idx < b.idx;
+        });
         for (size_t i = 0; i < num; ++i) {
             bool present = false;
             for (const auto& s : selected) if (s.idx == cands[i].idx) { present = true; break; }
@@ -525,7 +537,6 @@ std::vector<Constraint> ScanContextLoopClosure::detectConstraints(bool& any) {
     for (const auto& s : selected) {
         if (m_detected_loop_keys.count(loop_key(s.idx, latest_idx))) continue;
         const auto& C = m_keyframes[s.idx];
-        if (m_odom_gate_m > 0.0 && s.pose_dist > m_odom_gate_m) { ++m_gate_skipped; continue; }
         double desc_d = 0.0;
         if (!s.spatial) {
             desc_d = ScanContext::distance(C.desc, L.desc, nullptr);
@@ -831,28 +842,18 @@ void ScanContextLoopClosure::updatePoses(const std::vector<PoseStamped>& correct
     // 按时间戳逐帧回填, 不能因为 corrected 里有当前回环库还没有的帧就整批放弃:
     // 后端队列和回环队列是异步的, optimize 时回环库可能落后/领先若干帧;
     // 以前一旦遇到未命中就 return, 会导致旧帧位姿不更新, 与已重建的地图/anchor 不同系.
+    KeyframeCorrections index(corrected);
     size_t matched = 0;
-    bool any_valid_time = false;
-    for (const auto& c : corrected) {
-        if (c.time <= 1e-6) continue;
-        any_valid_time = true;
-        for (auto& rec : m_keyframes) {
-            if (rec.is_prior) continue;
-            if (std::fabs(rec.pose.time - c.time) < 1e-3) {
-                rec.pose = c;
-                rec.yaw = planarYaw(c.rot);
-                ++matched;
-                break;
-            }
+    for (auto& rec : m_keyframes) {
+        if (rec.is_prior) continue;
+        if (const auto* pose = index.take(rec.pose.time)) {
+            if (!pose->trans.allFinite() || !pose->rot.allFinite()) continue;
+            const double stamp = rec.pose.time;
+            rec.pose = *pose;
+            rec.pose.time = stamp;
+            rec.yaw = planarYaw(rec.pose.rot);
+            ++matched;
         }
-    }
-    if (matched == 0 && !any_valid_time && corrected.size() == m_keyframes.size()) {
-        // 时间戳全部无效时才退化为按顺序回填 (数量必须完全一致).
-        for (size_t i = 0; i < m_keyframes.size(); ++i) {
-            m_keyframes[i].pose = corrected[i];
-            m_keyframes[i].yaw = planarYaw(corrected[i].rot);
-        }
-        matched = corrected.size();
     }
     if (matched == 0) return;
 

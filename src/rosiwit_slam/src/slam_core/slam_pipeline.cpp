@@ -26,6 +26,11 @@
 namespace rosiwit_slam {
 
 namespace {
+// pop 时任务尚未执行，存图必须等待处理结束（含提前 continue 的路径）。
+struct CompletedTask {
+    std::atomic<uint64_t>& count;
+    ~CompletedTask() { ++count; }
+};
 bool validLocalizationPose(const PoseStamped& pose) {
     return std::isfinite(pose.time) && pose.time >= 0.0 &&
            pose.trans.allFinite() && pose.rot.allFinite();
@@ -95,11 +100,9 @@ void BackendWorker::push(BackendTask task, const KeyFrame& kf) {
         m_loop_queue.push(kf);   // 满时丢最旧 (Channel 内计数)
         return;
     }
-    // OPTIMIZE 合并成一个 pending 标志; 只在从"未置位"变"置位"时投一条唤醒项,
-    // 唤醒项本身不占语义 (worker 见到它只是继续循环, 队列空时再看标志).
+    // worker 最多 10ms 就会检查标志。唤醒项会挤掉关键帧，且可能重复置位。
     if (task == BackendTask::OPTIMIZE) {
-        if (m_optimize_requested.exchange(true)) return;
-        m_queue.push(BackendItem{BackendTask::OPTIMIZE, KeyFrame{}});
+        m_optimize_requested.store(true);
         return;
     }
     m_queue.push(BackendItem{task, kf});   // 满时丢最旧, 与历史行为一致
@@ -142,7 +145,11 @@ void BackendWorker::run(rosiwit_common::CancelToken token) {
         }
         auto item = m_queue.pop_for(std::chrono::milliseconds(10));
         if (item.has_value()) {
-            if (item->task == BackendTask::ADD_KF && m_backend) {
+            CompletedTask done{m_backend_done};
+            // 一个前端关键帧只占一个队列项，满队列时不会把位姿和点云拆开丢。
+            const bool frame = item->task == BackendTask::MAPPING_FRAME;
+            if (frame && m_map_mgr && !m_map_mgr->addSubMap(item->kf)) continue;
+            if ((frame || item->task == BackendTask::ADD_KF) && m_backend) {
                 KeyFrame kf = item->kf;
                 // 后端修正后, 新关键帧以原始前端位姿入队; 入图前叠加当前 frontier anchor,
                 // 与已修正的旧关键帧/地图保持在同一个修正坐标系里.
@@ -165,9 +172,9 @@ void BackendWorker::run(rosiwit_common::CancelToken token) {
                 }
             } else if (item->task == BackendTask::MAP_SUBMAP && m_map_mgr) {
                 m_map_mgr->addSubMap(item->kf);
-            } else if (item->task == BackendTask::OPTIMIZE) {
-                m_optimize_requested.store(true);
             }
+            // 只有已入图的关键帧才有资格触发闭环。耗时匹配仍由独立线程执行。
+            if (frame && m_loop) m_loop_queue.push(item->kf);
             continue;   // 有新任务先消费, 保证 ADD_KF/MAP_SUBMAP 不因一次长时间优化而积压
         }
         if (m_queue.closed()) break;
@@ -186,8 +193,10 @@ void BackendWorker::run(rosiwit_common::CancelToken token) {
                 prev_stats = st;
             }
         }
-        // 队列已空 (pop 超时): 这是唯一执行合并优化的地方
-        if (m_optimize_requested.exchange(false)) {
+        // 在锁内领取请求，存图线程也可以在批处理前完成尾部的在线优化。
+        if (m_optimize_requested.load()) {
+            std::lock_guard<std::mutex> frame_lock(m_anchor_update_mu);
+            if (!m_optimize_requested.exchange(false)) continue;
             std::cout << "[BackendWorker] optimize (coalesced request)" << std::endl;
             optimizeAndPublishAnchor();
         }
@@ -203,6 +212,7 @@ void BackendWorker::runLoop(rosiwit_common::CancelToken token) {
             if (m_loop_queue.closed()) break;
             continue;
         }
+        CompletedTask done{m_loop_done};
         if (!m_loop) continue;
 
         // 与 optimize/anchor 更新互斥: 回环关键帧与回环库里的旧关键帧必须处于同一修正系.
@@ -231,21 +241,9 @@ void BackendWorker::runLoop(rosiwit_common::CancelToken token) {
         // 一次检测可以给出多个互相一致的回环约束 (同一回访的不同候选), 全部交给后端.
         bool any = false;
         std::vector<Constraint> loop_constraints = m_loop->detectConstraints(any);
-        if (!any) {
-            PoseStamped rel_pose;
-            double cov = 0.0;
-            std::string matched_id;
-            if (m_loop->detect(rel_pose, cov, matched_id)) {
-                Constraint c;
-                c.from_kf = matched_id;
-                c.to_kf = kf->id;
-                c.relative_pose = rel_pose;
-                c.cov = cov;
-                loop_constraints.push_back(c);
-                any = true;
-            }
-        }
-        if (!any || !m_backend) continue;
+        if (!any || loop_constraints.empty() || !m_backend) continue;
+        for (auto& c : loop_constraints)
+            if (c.to_kf.empty()) c.to_kf = kf->id;
 
         m_backend->addConstraints(loop_constraints);
         // 只请求优化, 由主 backend worker 串行执行 Ceres/map rebuild.
@@ -254,7 +252,6 @@ void BackendWorker::runLoop(rosiwit_common::CancelToken token) {
 }
 
 void BackendWorker::optimizeAndPublishAnchor() {
-    std::lock_guard<std::mutex> frame_lock(m_anchor_update_mu);
     if (!m_backend) return;
     if (!m_backend->optimize()) return;
     std::vector<PoseStamped> corrected;
@@ -287,13 +284,24 @@ void BackendWorker::optimizeAndPublishAnchor() {
 }
 
 bool BackendWorker::refineAllLoops() {
-    if (!m_loop || !m_backend || !m_map_mgr) return false;
-    // 等回环队列排空: 回环线程把队列里的帧全部加进回环库 (有界等待, 超时也继续 ——
-    // 批量精化用的是回环库里现有关键帧, 少几帧尾部的帧不影响)
-    for (int i = 0; i < 600 && m_loop_queue.size() > 0; ++i)
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    // 与回环线程的加帧/检测、主后端线程的 optimize/anchor 更新互斥
+    if (!m_map_mgr) return false;
+    // 主队列完成后，最后一帧才进入回环队列。按此顺序分别取快照并等到处理结束。
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    const auto drain = [&](const auto& queue, const std::atomic<uint64_t>& done) {
+        const auto target = queue.stats().pushed;
+        while (done.load() + queue.stats().dropped_oldest < target) {
+            if (queue.closed() || std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return true;
+    };
+    if (!drain(m_queue, m_backend_done) || !drain(m_loop_queue, m_loop_done)) {
+        std::cerr << "[BackendWorker] incomplete keyframes, skip batch refinement" << std::endl;
+        return false;
+    }
     std::lock_guard<std::mutex> frame_lock(m_anchor_update_mu);
+    if (m_optimize_requested.exchange(false)) optimizeAndPublishAnchor();
+    if (!m_loop || !m_backend) return false;
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<Constraint> cons = m_loop->detectConstraintsBatch();
     if (cons.empty()) {
@@ -1100,20 +1108,13 @@ bool SlamPipeline::handleMapping(const SyncPackage& pkg, SlamOutput& out) {
             m_last_map_kf = kf.pose;
             m_have_map_kf = true;
             ++m_frame_count;
-            // 后端: 异步入队, 不阻塞前端
-            if (m_backend) pushBackendTask(BackendTask::ADD_KF, kf);
-            // 地图管理 + ScanContext/ICP 全部移到 backend worker:
-            // 前端 work 组只负责传感器/前端/TF, 不能被地图锁或 ICP 拖住.
-            if (m_map_mgr) pushBackendTask(BackendTask::MAP_SUBMAP, kf);
+            pushBackendTask(BackendTask::MAPPING_FRAME, kf);
             // 视觉松耦合: 关键帧注册 + 相邻关键帧 VO between 因子入图
             if (m_visual) {
                 m_visual->addKeyframe(kf.id, kf.timestamp);
                 std::vector<Constraint> vcs = m_visual->popBetweenConstraints();
                 if (!vcs.empty() && m_backend) m_backend->addConstraints(vcs);
             }
-
-            // 回环检测 + ICP 在 backend worker 中异步执行, 每 30 个关键帧检测一次.
-            if (m_loop) pushBackendTask(BackendTask::LOOP_CLOSURE, kf);
         }
     }
 

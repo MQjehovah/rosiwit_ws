@@ -1,3 +1,4 @@
+#include "slam_core/keyframe_corrections.h"
 #include "algorithms/pcd_map_manager/pcd_map_manager.h"
 #include "algorithms/grid_map/grid_map_factory.h"
 #include "algorithms/grid_map/grid_map_io.h"
@@ -662,59 +663,33 @@ bool PcdMapManager::onBackendOptimized(const std::vector<PoseStamped>& corrected
     // 而 submaps_ 是本地全部关键帧。按下标配对会把"第 i 个后端位姿"套到"第 i 个本地点云"上,
     // 一旦后端滞后几帧, 第 i 个其实不是同一帧 -> 整张图错位/旋转叠加。
     // 实机症状正是: 平时正常, **一触发重建就突然全糊、像全部旋转叠加**(重建前后 anchor 跳 5~36m)。
-    // 每个关键帧的 pose.time 唯一, 用时间戳匹配 (容差 0.2s)。
-    std::vector<int> kf_of_corr(corrected.size(), -1);
-    for (size_t i = 0; i < corrected.size(); ++i) {
-        int best = -1;
-        double best_dt = 1e9;
-        for (size_t j = 0; j < submaps_.size(); ++j) {
-            const double dt = std::fabs(submaps_[j].pose.time - corrected[i].time);
-            if (dt < best_dt) { best_dt = dt; best = static_cast<int>(j); }
+    KeyframeCorrections index(corrected);
+    std::vector<PoseStamped> used(submaps_.size());
+    size_t matched = 0, last_matched_kf = 0;
+    PoseStamped anchor_new = m_frontier_anchor_;
+    for (size_t j = 0; j < submaps_.size(); ++j) {
+        const auto& raw = submaps_[j].pose;
+        if (const auto* pose = index.take(raw.time)) {
+            if (!pose->trans.allFinite() || !pose->rot.allFinite()) return false;
+            used[j] = *pose;
+            used[j].time = raw.time;
+            anchor_new = poseMul(used[j], poseInv(raw));
+            last_matched_kf = j;
+            ++matched;
+        } else {
+            // 缺帧沿最近已对齐的前帧续接，不能用轨迹末端的修正搬移整段历史。
+            used[j] = matched ? poseMul(anchor_new, raw) : submaps_[j].world_pose;
         }
-        if (best >= 0 && best_dt <= 0.2) kf_of_corr[i] = best;
     }
-    // 匹配上的帧数太少 -> 说明本地/后端两套数据没法对齐, 宁可不重建也不能出错图
-    size_t matched = 0;
-    for (int v : kf_of_corr) if (v >= 0) ++matched;
     if (matched < 2) {
         std::cout << "[PcdMapManager] skip rebuild: only " << matched
                   << "/" << corrected.size() << " backend poses matched local keyframes by time"
                   << std::endl;
         return false;
     }
-
-    // 前沿锚点 A = G_last * P_last^{-1} (同一帧!), 供 pipeline 把之后的新位姿换到修正系
-    const int last_matched_kf = [&]() {
-        for (size_t i = corrected.size(); i-- > 0;)
-            if (kf_of_corr[i] >= 0) return kf_of_corr[i];
-        return -1;
-    }();
-    if (last_matched_kf < 0) return false;
-    // 取该帧在后端结果里的修正位姿 (used[] 还没填, 直接用 corrected)
-    PoseStamped last_corrected;
-    for (size_t i = 0; i < corrected.size(); ++i) {
-        if (kf_of_corr[i] == last_matched_kf) { last_corrected = corrected[i]; break; }
-    }
-    const PoseStamped& raw_last = submaps_[last_matched_kf].pose;
-    PoseStamped anchor_new = poseMul(last_corrected, poseInv(raw_last));
-
-    // 每个本地关键帧的最终位姿: 必须**全部**在修正坐标系里。
-    //   匹配上后端的帧 -> 用后端修正位姿 G;
-    //   后端还没消化的帧 -> 用 A ∘ P_raw (与 addSubMap 的增量累积同一套变换)。
-    // 以前未匹配的帧直接用 P_raw (odom 系), 与 G 混在一张图里 -> 重建后出现整体错位,
-    // 表现就是"一回环地图反而更差"(新旧两段各在一个坐标系里, 墙变成双线)。
-    std::vector<PoseStamped> used(submaps_.size());
-    size_t backfilled = 0;
-    for (size_t j = 0; j < submaps_.size(); ++j) {
-        used[j] = poseMul(anchor_new, submaps_[j].pose);
-        ++backfilled;
-    }
-    for (size_t i = 0; i < corrected.size(); ++i) {
-        if (kf_of_corr[i] >= 0) {
-            used[kf_of_corr[i]] = corrected[i];
-            if (backfilled > 0) --backfilled;
-        }
-    }
+    const auto& last_corrected = used[last_matched_kf];
+    const auto& raw_last = submaps_[last_matched_kf].pose;
+    const size_t backfilled = used.size() - matched;
 
     // 兜底: 相邻两帧之间的真实修正量不应有多大。超过阈值说明对齐/后端出了问题,
     // 保留上一次的锚点并告警, 避免把整张图瞬间平移旋转出去 (这才是"突然全糊"的直接表现)。
@@ -737,16 +712,12 @@ bool PcdMapManager::onBackendOptimized(const std::vector<PoseStamped>& corrected
     m_frontier_anchor_ = anchor_new;
     // 记录每个关键帧在当前修正坐标系下的位姿: 观测截断时最终栅格用完整 submaps_ 重建
     for (size_t j = 0; j < submaps_.size(); ++j) {
-        submaps_[j].world_pose = (j < used.size()) ? used[j]
-                                                   : poseMul(anchor_new, submaps_[j].pose);
+        submaps_[j].world_pose = used[j];
     }
 
     // 旧 observations_ 马上会被重建结果整体替换; 先释放, 降低长图全量重建的峰值内存.
     observations_.clear();
     observations_.shrink_to_fit();
-
-    // 尾部未匹配的本地帧用原始位姿占位 (见上)
-    (void)raw_last;
 
     // 流式体素累加: 不物化整张拼接点云 (35M 点 ≈ 1.7GB), 每个关键帧变换后直接累加,
     // 峰值内存省掉这一份; 结果与先拼接再体素滤波完全一致.
