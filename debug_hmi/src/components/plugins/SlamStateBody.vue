@@ -150,7 +150,7 @@ const coreError = computed(() => s.value?.coreError)
 
 const modeText = computed(() => {
   const m = s.value?.mode
-  if (m === 'localization') return '定位中'
+  if (m === 'localization') return '定位模式'
   if (m === 'mapping') return '建图中'
   if (m === 'idle') return '空闲'
   return m || '—'
