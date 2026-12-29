@@ -39,7 +39,7 @@ public:
   void reset() { cursor_ = 0; active_ = false; direction_ = 0; }
 
   bool step(const Path & path, const Pose2D & pose, double tolerance, double max_w,
-            double decel, double & w) {
+            double decel, double & w, double current_w = 0.0) {
     const auto & pts = path.points;
     w = 0;
     if (cursor_ + 1 >= pts.size()) return false;
@@ -69,11 +69,15 @@ public:
       direction_ = 0;
       return true;  // One zero-output cycle before tracking the outgoing segment.
     }
-    if (!direction_ || std::abs(error) < 3.0) direction_ = error < 0 ? -1 : 1;
+    direction_ = error < 0 ? -1 : 1;
     const double a = std::max(0.01, decel);
     const double lag = 0.15 * a;
-    w = direction_ * std::min({max_w, 1.8 * std::abs(error),
-                               std::sqrt(lag * lag + 2 * a * std::abs(error)) - lag});
+    const double mag = std::min({max_w, 1.8 * std::abs(error),
+                                 std::sqrt(lag * lag + 2 * a * std::abs(error)) - lag});
+    // 只有误差比例项会在执行滞后/减速窗口下过冲并反复反向 (原地左右摆头).
+    // 用实测角速度做阻尼制动, 过冲时先减速再回正.
+    const double damp = 0.45 * current_w;
+    w = std::clamp(direction_ * mag - damp, -max_w, max_w);
     return true;
   }
 

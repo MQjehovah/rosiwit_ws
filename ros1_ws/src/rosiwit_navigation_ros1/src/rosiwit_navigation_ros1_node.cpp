@@ -8761,7 +8761,8 @@ private:
     geometry_msgs::Twist cmd;
     const bool pivot = !(controller_strategy_ && controller_strategy_->supportsInPlaceRotation()) &&
       rotation_tracker_.step(current_core_path_, toCorePose(current_pose_),
-        movebase_rotate_tolerance_, max_velocity_theta_, max_accel_theta_, cmd.angular.z);
+        movebase_rotate_tolerance_, max_velocity_theta_, max_accel_theta_, cmd.angular.z,
+        current_velocity_.angular.z);
     if (!pivot) {
       cmd = computeVelocityCommand();
       if (sample_waiting_) { publishHardStop(false); return; }

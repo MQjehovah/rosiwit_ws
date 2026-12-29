@@ -48,6 +48,23 @@ TEST(PathRotationTracker, OvershootCorrectsAndCompletedPivotCannotRetrigger)
   EXPECT_TRUE(tracker.step(path, {0,0,.6}, .05, 1, 1, w));
 }
 
+TEST(PathRotationTracker, DampsOvershootUsingMeasuredYawRate)
+{
+  Path path;
+  path.points.emplace_back(Pose2D(0,0,0));
+  path.points.emplace_back(Pose2D(0,0,1));
+  path.points.emplace_back(Pose2D(.02,.02,1));
+  PathRotationTracker tracker;
+  double w = 0;
+  ASSERT_TRUE(tracker.step(path, {0,0,0}, .05, 1, 1, w));
+  double cold = 0.0;
+  double damped = 0.0;
+  ASSERT_TRUE(tracker.step(path, {0,0,1.12}, .05, 1, 1, cold, 0.0));
+  ASSERT_TRUE(tracker.step(path, {0,0,1.12}, .05, 1, 1, damped, 0.8));
+  EXPECT_LT(damped, cold);
+  EXPECT_LE(std::fabs(damped), 1.0);
+}
+
 TEST(PathRotationTracker, DenseTranslationIsNotAPivot)
 {
   Path path;
