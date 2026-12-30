@@ -30,6 +30,30 @@ double clamp01(double value)
 
 }  // namespace
 
+TerminalAdjustMotion planTerminalAdjustMotion(const Pose2D & current,
+                                               const Pose2D & goal)
+{
+  TerminalAdjustMotion out;
+  const double dx = goal.x - current.x;
+  const double dy = goal.y - current.y;
+  const double dist = std::hypot(dx, dy);
+  if (!std::isfinite(dist) || dist <= 1e-4) { return out; }
+  const double motion = std::atan2(dy, dx);
+  const double forward_heading = normalizeAngle(motion);
+  const double reverse_heading = normalizeAngle(motion + kPi);
+  const double err_forward = std::fabs(normalizeAngle(forward_heading - current.theta));
+  const double err_reverse = std::fabs(normalizeAngle(reverse_heading - current.theta));
+  const bool reverse = err_reverse + 0.35 < err_forward;
+  out.valid = true;
+  out.reverse = reverse;
+  out.robot_heading = reverse ? reverse_heading : forward_heading;
+  out.motion_heading = reverse ? normalizeAngle(out.robot_heading + kPi)
+                               : out.robot_heading;
+  out.distance = dist;
+  out.turn_angle = normalizeAngle(out.robot_heading - current.theta);
+  return out;
+}
+
 void ActionTask::reset()
 {
   status_ = ActionTaskStatus::IDLE;
@@ -134,8 +158,12 @@ ActionTaskStatus ActionTask::update(const Pose2D & pose, double now,
     case ActionKind::NAVIGATE:
     case ActionKind::FOLLOW_PATH:
       // A pivot about an offset axle can move the reported base position.
-      // Resume translation if final alignment moved us out of tolerance.
-      if (command_.kind == ActionKind::NAVIGATE && !xy_reached) rotating_ = false;
+      // Keep completing the final yaw first, then resume translation if the
+      // finished alignment left us outside the requested XY tolerance.
+      if (command_.kind == ActionKind::NAVIGATE && !xy_reached &&
+          rotationDone(pose)) {
+        rotating_ = false;
+      }
       if (!rotating_) {
         progress_ = clamp01(path_progress);
         if (xy_reached) {

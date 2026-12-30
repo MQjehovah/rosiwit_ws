@@ -54,6 +54,23 @@ struct ActionTaskCommand
   double back_distance = 0.0;    // BACK_OFF: 倒车距离 (m)
 };
 
+// Rotate -> straight -> rotate-back terminal correction geometry.  When the
+// start and end headings are equal, the lever-arm translation of an offset
+// axle cancels between the two pivots and the net base displacement equals
+// the straight leg along the travel heading.
+struct TerminalAdjustMotion
+{
+  bool valid = false;
+  bool reverse = false;
+  double robot_heading = 0.0;
+  double motion_heading = 0.0;
+  double distance = 0.0;
+  double turn_angle = 0.0;
+};
+
+TerminalAdjustMotion planTerminalAdjustMotion(const Pose2D & current,
+                                               const Pose2D & goal);
+
 class ActionTask
 {
 public:

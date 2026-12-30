@@ -2551,6 +2551,7 @@ private:
                            double speed)
   {
     task_active_ = true;
+    resetTerminalAdjustment(/*reset_attempts=*/true);
     recovery_attempts_ = 0;
     action_speed_ = speed > 0.01 ? speed : movebase_default_speed_;
     if (action_speed_ > max_velocity_x_) {
@@ -7210,6 +7211,7 @@ private:
     // 恢复期间禁止周期重规划, 否则会打断 backoff/rotate 并再次报 Start in obstacle.
     if (recovery_stage_ != RecoveryStage::NONE) return;
     if (!is_navigating_ || is_paused_ || m_need_initial_rotate_ || planning_active_) return;
+    if (terminalAdjustmentActive()) return;
     // A pose discontinuity must not reactivate the previous map's goal.
     if (pose_jump_pending_.load()) return;
     // 只有"规划到目标点"的任务会周期重规划; 跟踪固定路径/旋转/倒车不重规划.
@@ -8826,6 +8828,267 @@ private:
     }
   };
 
+  bool terminalAdjustmentActive() const
+  {
+    return terminal_adjust_phase_ != TerminalAdjustPhase::OFF;
+  }
+
+  void resetTerminalAdjustment(bool reset_attempts)
+  {
+    terminal_adjust_phase_ = TerminalAdjustPhase::OFF;
+    terminal_adjust_phase_since_ = ros::Time();
+    if (reset_attempts) { terminal_adjust_attempts_ = 0; }
+  }
+
+  bool beginTerminalAdjustment()
+  {
+    if (!task_active_ || action_task_.kind() != core::ActionKind::NAVIGATE ||
+        goal_pose_.header.frame_id.empty()) {
+      return false;
+    }
+    if (terminal_adjust_attempts_ >= 5) {
+      ROS_WARN("[nav] terminal correction retry budget exhausted");
+      return false;
+    }
+    const core::Pose2D p = toCorePose(current_pose_);
+    const core::Pose2D g = toCorePose(goal_pose_);
+    const double dist = p.distanceTo(g);
+    if (!std::isfinite(dist) || dist > 0.45) {
+      ROS_WARN("[nav] terminal correction target too far (%.2fm)", dist);
+      return false;
+    }
+    ++terminal_adjust_attempts_;
+    terminal_adjust_phase_ = TerminalAdjustPhase::SETTLE_START;
+    terminal_adjust_phase_since_ = ros::Time::now();
+    ROS_INFO("[nav] final yaw aligned, %.2fm XY residual -> terminal correction attempt %d",
+             dist, terminal_adjust_attempts_);
+    return true;
+  }
+
+  bool armTerminalAdjustmentMove()
+  {
+    const core::Pose2D p = toCorePose(current_pose_);
+    const core::Pose2D g = toCorePose(goal_pose_);
+    const core::TerminalAdjustMotion plan = core::planTerminalAdjustMotion(p, g);
+    if (!plan.valid) {
+      return false;
+    }
+    terminal_adjust_origin_ = p;
+    terminal_adjust_drive_start_ = p;
+    terminal_adjust_final_yaw_ = p.theta;
+    terminal_adjust_motion_heading_ = plan.motion_heading;
+    terminal_adjust_robot_heading_ = plan.robot_heading;
+    terminal_adjust_drive_sign_ = plan.reverse ? -1 : 1;
+    terminal_adjust_distance_ = plan.distance;
+    terminal_adjust_phase_ = TerminalAdjustPhase::ROTATE_TO_TRAVEL;
+    terminal_adjust_phase_since_ = ros::Time::now();
+    ROS_INFO("[nav] terminal correction: %.2fm, %s heading %.1fdeg (turn %.1fdeg)",
+             plan.distance, plan.reverse ? "reverse" : "forward",
+             plan.robot_heading * 57.2957795, plan.turn_angle * 57.2957795);
+    return true;
+  }
+
+  double terminalAdjustRotationCommand(double target, double current) const
+  {
+    const double err = normalizeAngle(target - current);
+    if (std::fabs(err) < 0.015) { return 0.0; }
+    const double dt = 1.0 / std::max(1.0, controller_frequency_);
+    const double brake = core::angularBrakeLimit(
+        std::fabs(err), max_accel_theta_, dt);
+    const double mag = std::min({0.8, max_velocity_theta_,
+                                 1.5 * std::fabs(err), brake});
+    return std::copysign(std::max(0.0, mag), err);
+  }
+
+  void abortTerminalAdjustment(const char * why)
+  {
+    ROS_WARN("[nav] terminal correction failed: %s", why);
+    resetTerminalAdjustment(/*reset_attempts=*/false);
+    publishHardStop();
+    if (task_active_) {
+      failTask(movebase::RESULT_NO_PROGRESS, "FAILED_FINAL_ADJUST");
+    } else {
+      setGoalStatus("FAILED_FINAL_ADJUST");
+      stopNavigation();
+    }
+  }
+
+  void terminalAdjustmentStep()
+  {
+    const ros::Time now = ros::Time::now();
+    const double elapsed = terminal_adjust_phase_since_.isZero()
+      ? 0.0 : (now - terminal_adjust_phase_since_).toSec();
+    const auto zero = geometry_msgs::Twist();
+    const auto finish_tick = [&]() {
+      recordActionTraveled();
+      if (task_active_) {
+        action_task_.noteMotion(toCorePose(current_pose_), ros::Time::now().toSec());
+        publishActionOutputs();
+      }
+    };
+    switch (terminal_adjust_phase_) {
+      case TerminalAdjustPhase::OFF:
+        return;
+
+      case TerminalAdjustPhase::SETTLE_START: {
+        if (elapsed < 0.35) {
+          publishCommand(zero);
+          finish_tick();
+          return;
+        }
+        const core::Pose2D p = toCorePose(current_pose_);
+        const core::Pose2D g = toCorePose(goal_pose_);
+        const double goal_yaw = yawFromQuat(goal_pose_.pose.orientation);
+        const double yaw_err = std::fabs(normalizeAngle(goal_yaw - p.theta));
+        if (p.distanceTo(g) <= goal_tolerance_xy_ &&
+            yaw_err <= goal_tolerance_yaw_) {
+          resetTerminalAdjustment(/*reset_attempts=*/false);
+          publishCommand(zero);
+          finish_tick();
+          return;
+        }
+        if (!armTerminalAdjustmentMove()) {
+          abortTerminalAdjustment("no correction geometry");
+          return;
+        }
+        publishCommand(zero);
+        finish_tick();
+        return;
+      }
+
+      case TerminalAdjustPhase::ROTATE_TO_TRAVEL: {
+        if (elapsed > 12.0) {
+          abortTerminalAdjustment("rotate-to-travel timeout");
+          return;
+        }
+        const double yaw = yawFromQuat(current_pose_.pose.orientation);
+        geometry_msgs::Twist cmd;
+        cmd.angular.z = terminalAdjustRotationCommand(
+            terminal_adjust_robot_heading_, yaw);
+        if (std::fabs(cmd.angular.z) < 1e-6) {
+          publishCommand(zero);
+          terminal_adjust_phase_ = TerminalAdjustPhase::SETTLE_TO_DRIVE;
+          terminal_adjust_phase_since_ = now;
+          finish_tick();
+          return;
+        }
+        publishCommand(cmd);
+        finish_tick();
+        return;
+      }
+
+      case TerminalAdjustPhase::SETTLE_TO_DRIVE: {
+        if (elapsed < 0.25) {
+          publishCommand(zero);
+          finish_tick();
+          return;
+        }
+        const core::Pose2D p = toCorePose(current_pose_);
+        const core::Pose2D g = toCorePose(goal_pose_);
+        const double yaw = yawFromQuat(current_pose_.pose.orientation);
+        const double motion = normalizeAngle(
+            yaw + (terminal_adjust_drive_sign_ < 0 ? M_PI : 0.0));
+        const double along = (g.x - terminal_adjust_origin_.x) * std::cos(motion) +
+                             (g.y - terminal_adjust_origin_.y) * std::sin(motion);
+        if (!std::isfinite(along) || along <= 0.002) {
+          abortTerminalAdjustment("non-positive correction travel");
+          return;
+        }
+        terminal_adjust_motion_heading_ = motion;
+        terminal_adjust_distance_ = std::min(along, 0.45);
+        terminal_adjust_drive_start_ = p;
+        terminal_adjust_phase_ = TerminalAdjustPhase::DRIVE;
+        terminal_adjust_phase_since_ = now;
+        publishCommand(zero);
+        finish_tick();
+        return;
+      }
+
+      case TerminalAdjustPhase::DRIVE: {
+        if (elapsed > 10.0) {
+          abortTerminalAdjustment("straight correction timeout");
+          return;
+        }
+        const core::Pose2D p = toCorePose(current_pose_);
+        const double c = std::cos(terminal_adjust_motion_heading_);
+        const double s = std::sin(terminal_adjust_motion_heading_);
+        const double progress =
+          (p.x - terminal_adjust_drive_start_.x) * c +
+          (p.y - terminal_adjust_drive_start_.y) * s;
+        const double remaining = terminal_adjust_distance_ - progress;
+        if (remaining <= 0.004) {
+          publishCommand(zero);
+          terminal_adjust_phase_ = TerminalAdjustPhase::ROTATE_FINAL;
+          terminal_adjust_phase_since_ = now;
+          finish_tick();
+          return;
+        }
+        geometry_msgs::Twist cmd;
+        const double speed = std::min(
+            0.10, std::max(0.025,
+              0.8 * std::sqrt(2.0 * std::max(0.05, max_accel_x_) *
+                              std::max(0.0, remaining))));
+        cmd.linear.x = terminal_adjust_drive_sign_ * speed;
+        publishCommand(cmd);
+        finish_tick();
+        return;
+      }
+
+      case TerminalAdjustPhase::ROTATE_FINAL: {
+        if (elapsed > 12.0) {
+          abortTerminalAdjustment("rotate-to-final-yaw timeout");
+          return;
+        }
+        const double yaw = yawFromQuat(current_pose_.pose.orientation);
+        geometry_msgs::Twist cmd;
+        cmd.angular.z = terminalAdjustRotationCommand(
+            terminal_adjust_final_yaw_, yaw);
+        if (std::fabs(cmd.angular.z) < 1e-6) {
+          publishCommand(zero);
+          terminal_adjust_phase_ = TerminalAdjustPhase::SETTLE_FINAL;
+          terminal_adjust_phase_since_ = now;
+          finish_tick();
+          return;
+        }
+        publishCommand(cmd);
+        finish_tick();
+        return;
+      }
+
+      case TerminalAdjustPhase::SETTLE_FINAL: {
+        if (elapsed < 0.35) {
+          publishCommand(zero);
+          finish_tick();
+          return;
+        }
+        const core::Pose2D p = toCorePose(current_pose_);
+        const core::Pose2D g = toCorePose(goal_pose_);
+        const double goal_yaw = yawFromQuat(goal_pose_.pose.orientation);
+        const double yaw_err = std::fabs(normalizeAngle(goal_yaw - p.theta));
+        if (p.distanceTo(g) <= goal_tolerance_xy_ &&
+            yaw_err <= goal_tolerance_yaw_) {
+          ROS_INFO("[nav] terminal correction complete: residual %.3fm",
+                   p.distanceTo(g));
+          resetTerminalAdjustment(/*reset_attempts=*/false);
+          goal_still_since_ = ros::Time();
+          publishCommand(zero);
+          finish_tick();
+          return;
+        }
+        if (terminal_adjust_attempts_ < 5) {
+          ++terminal_adjust_attempts_;
+          if (armTerminalAdjustmentMove()) {
+            publishCommand(zero);
+            finish_tick();
+            return;
+          }
+        }
+        abortTerminalAdjustment("residual outside goal tolerance");
+        return;
+      }
+    }
+  }
+
   void controlLoop(const ros::TimerEvent &)
   {
     ControlTickGuard tick_guard(this);
@@ -9027,6 +9290,11 @@ private:
       ROS_INFO("[rosiwit_navigation_ros1] safety obstacle cleared, resuming task");
     }
 
+    if (terminalAdjustmentActive()) {
+      terminalAdjustmentStep();
+      return;
+    }
+
     // ---- 阻塞兜底: 安全层持续停住 / 有指令但底盘不动 -> 等待或恢复 ----
     const bool safety_stopped = safety_enabled_ && !last_cmd_input_zero_ &&
       (last_safety_scale_ <= 0.01 || last_safety_state_ == "CLEARANCE_STOP");
@@ -9139,9 +9407,17 @@ private:
       }
       const double controller_progress =
         controller_strategy_ ? controller_strategy_->getProgress() : 0.0;
+      const bool was_final_rotating = navigate && action_task_.rotating();
       const core::ActionTaskStatus task_status = action_task_.update(
         toCorePose(current_pose_), ros::Time::now().toSec(),
         xy_reached, controller_progress, stopped);
+      if (was_final_rotating && navigate && !action_task_.rotating() &&
+          !xy_reached && task_status == core::ActionTaskStatus::RUNNING) {
+        if (beginTerminalAdjustment()) {
+          publishHardStop();
+          return;
+        }
+      }
       if (navigate && xy_reached && !stopped && !action_task_.rotating() &&
           task_status == core::ActionTaskStatus::RUNNING) {
         publishCommand(geometry_msgs::Twist());
@@ -9691,6 +9967,7 @@ private:
     goal_snapped_ = false;
     goal_still_since_ = ros::Time();
     final_rotate_since_ = ros::Time();
+    resetTerminalAdjustment(/*reset_attempts=*/false);
     edge_side_ = 0;
     if (planning_active_ || async_plan_future_.valid()) {
       planning_active_ = false;
@@ -10406,6 +10683,27 @@ private:
   ros::Time final_rotate_since_;
   ros::Time goal_still_since_;
   double best_rotate_error_ = 0;
+
+  // Final-pose correction after a pivot about an offset wheel axle moved the
+  // reported base position out of tolerance.  A pure rotation followed by a
+  // straight translation and an equal opposite rotation has a net base
+  // displacement along the travel heading independent of the axle offset:
+  // rotate -> drive -> rotate back returns to the original heading while
+  // cancelling the pivot lever-arm translation.
+  enum class TerminalAdjustPhase {
+    OFF, SETTLE_START, ROTATE_TO_TRAVEL, SETTLE_TO_DRIVE,
+    DRIVE, ROTATE_FINAL, SETTLE_FINAL
+  };
+  TerminalAdjustPhase terminal_adjust_phase_ = TerminalAdjustPhase::OFF;
+  ros::Time terminal_adjust_phase_since_;
+  core::Pose2D terminal_adjust_origin_;
+  core::Pose2D terminal_adjust_drive_start_;
+  double terminal_adjust_motion_heading_ = 0.0;
+  double terminal_adjust_robot_heading_ = 0.0;
+  double terminal_adjust_final_yaw_ = 0.0;
+  double terminal_adjust_distance_ = 0.0;
+  int terminal_adjust_drive_sign_ = 1;
+  int terminal_adjust_attempts_ = 0;
   double movebase_rotate_tolerance_ = 0.05;
   std::vector<geometry_msgs::Point> movebase_footprint_;
 

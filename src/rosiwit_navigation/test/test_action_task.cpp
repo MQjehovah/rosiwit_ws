@@ -99,6 +99,63 @@ TEST(ActionTask, NavigationNeedsPositionAndStandstillAfterFinalPivot)
   EXPECT_EQ(task.update(pose(1,0,0), 5, true, 1, true), ActionTaskStatus::SUCCEEDED);
 }
 
+TEST(ActionTask, FinalPivotContinuesWhenXyDriftsMidTurn)
+{
+  ActionTask task;
+  task.configure(testConfig());
+  ActionTaskCommand command;
+  command.kind = ActionKind::NAVIGATE;
+  command.final_rotate = true;
+  command.final_yaw = 2.0;
+
+  ASSERT_TRUE(task.start(command, pose(0.0, 0.0, 0.0), 0.0));
+  EXPECT_EQ(task.update(pose(1.0, 0.0, 0.0), 1.0, true, 1.0, false),
+            ActionTaskStatus::RUNNING);
+  ASSERT_TRUE(task.rotating());
+
+  // A long final pivot around an offset axle moves the reported base pose
+  // out of the XY tolerance before the requested yaw is reached.  Keep
+  // aligning the final yaw; only resume translation after alignment is done.
+  EXPECT_EQ(task.update(pose(1.10, 0.05, 1.0), 2.0, false, 1.0, false),
+            ActionTaskStatus::RUNNING);
+  EXPECT_TRUE(task.rotating());
+
+  // Once the final yaw is reached outside tolerance, hand control back for
+  // position correction instead of declaring success or spinning again.
+  EXPECT_EQ(task.update(pose(1.10, 0.05, 2.0), 3.0, false, 1.0, true),
+            ActionTaskStatus::RUNNING);
+  EXPECT_FALSE(task.rotating());
+}
+
+TEST(TerminalAdjustMotion, PicksReverseForNearbyGoalBehindFinalYaw)
+{
+  const Pose2D current(-3.543, -3.140, -85.0 * M_PI / 180.0);
+  const Pose2D goal(-3.49188, -3.0005, -85.0 * M_PI / 180.0);
+  const TerminalAdjustMotion plan = planTerminalAdjustMotion(current, goal);
+  ASSERT_TRUE(plan.valid);
+  EXPECT_TRUE(plan.reverse);
+  EXPECT_NEAR(plan.distance, std::hypot(goal.x - current.x, goal.y - current.y), 1e-9);
+  EXPECT_NEAR(plan.turn_angle, -25.0 * M_PI / 180.0, 0.05);
+  EXPECT_NEAR(plan.motion_heading, std::atan2(goal.y - current.y, goal.x - current.x), 1e-9);
+}
+
+TEST(TerminalAdjustMotion, PrefersForwardWhenGoalIsAhead)
+{
+  const Pose2D current(0.0, 0.0, 0.0);
+  const Pose2D goal(0.20, 0.02, 0.0);
+  const TerminalAdjustMotion plan = planTerminalAdjustMotion(current, goal);
+  ASSERT_TRUE(plan.valid);
+  EXPECT_FALSE(plan.reverse);
+  EXPECT_NEAR(plan.robot_heading, std::atan2(0.02, 0.20), 1e-9);
+  EXPECT_NEAR(plan.turn_angle, std::atan2(0.02, 0.20), 1e-9);
+}
+
+TEST(TerminalAdjustMotion, RejectsCoincidentPose)
+{
+  const Pose2D p(1.0, 2.0, 0.5);
+  EXPECT_FALSE(planTerminalAdjustMotion(p, p).valid);
+}
+
 TEST(ActionTask, Rotate180UsesShortestDirection)
 {
   ActionTask task;
