@@ -1,0 +1,31 @@
+<launch>
+  <!-- 顶视鱼眼辅助平面 VO (默认观测用；不直接改核心)。
+       现场必须先标定 base_footprint <- camera_optical 外参和 ceiling_z（base 系天花板高度）。
+       启用融合: 在 SLAM 配置中把 global.input.use_vo_odom 置 true（默认 false）。 -->
+  <arg name="image_topic" default="/camera_fisheye/image_raw"/>
+  <arg name="info_topic" default="/camera_fisheye/camera_info"/>
+  <arg name="out_topic" default="/slam/fisheye_vo_odom"/>
+  <!-- 以下默认值仅用于占位启动；现场必须用标定结果覆盖。 -->
+  <arg name="camera_xyz" default="0.0,0.0,1.5"/>
+  <arg name="camera_quat_xyzw" default="0.0,0.0,0.0,1.0"/>
+  <arg name="ceiling_z" default="3.0"/>
+  <node pkg="rosiwit_slam_ros1" type="vo_fisheye_node.py"
+        name="vo_fisheye" output="screen"
+        respawn="true" respawn_delay="5">
+    <param name="image_topic" value="$(arg image_topic)"/>
+    <param name="info_topic" value="$(arg info_topic)"/>
+    <param name="out_topic" value="$(arg out_topic)"/>
+    <param name="camera_xyz" type="str" value="$(arg camera_xyz)"/>
+    <param name="camera_quat_xyzw" type="str" value="$(arg camera_quat_xyzw)"/>
+    <param name="ceiling_z" value="$(arg ceiling_z)"/>
+    <param name="process_width" value="640"/>
+    <param name="max_features" value="350"/>
+    <param name="min_inliers" value="25"/>
+    <param name="inlier_thresh_m" value="0.08"/>
+    <param name="min_range" value="0.8"/>
+    <param name="max_range" value="12.0"/>
+    <param name="use_glare_mask" value="true"/>
+    <param name="glare_threshold" value="215.0"/>
+    <param name="log_interval" value="30"/>
+  </node>
+</launch>

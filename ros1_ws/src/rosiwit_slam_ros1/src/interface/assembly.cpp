@@ -441,6 +441,18 @@ void Ros1SlamInterface::initSub() {
         std::cout << "[ros1_slam] vo odom disabled (global.input.use_vo_odom=false)"
                   << std::endl;
     }
+    // 顶视鱼眼辅助 VO: 独立开关和独立话题, 不依赖 use_vo_odom。
+    fisheye_vo_topic_.clear();
+    if (engine_.useFisheyeVo() && !engine_.fisheyeVoOdomTopic().empty()) {
+        fisheye_vo_topic_ = engine_.fisheyeVoOdomTopic();
+        fisheye_vo_sub_ = nh_.subscribe<geometry_msgs::PoseWithCovarianceStamped>(
+            fisheye_vo_topic_, 50, &Ros1SlamInterface::voOdomCB, this);
+        std::cout << "[ros1_slam] fisheye vo subscribed: " << fisheye_vo_topic_
+                  << std::endl;
+    } else {
+        std::cout << "[ros1_slam] fisheye vo disabled (global.input.use_fisheye_vo=false)"
+                  << std::endl;
+    }
 
     // 2026-12-02: 关键帧局部地图 —— 载图时必须保留关键帧点云 (否则只有位姿,
     // provider 拿不到点 -> 目标为空 -> 无法匹配)。默认关 (旧内存优化)。

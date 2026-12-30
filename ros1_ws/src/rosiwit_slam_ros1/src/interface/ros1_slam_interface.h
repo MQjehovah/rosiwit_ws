@@ -623,6 +623,8 @@ private:
     // 视觉里程计 (可选): vo_odom_topic 配置了才订阅
     ros::Subscriber vo_odom_sub_;
     std::string vo_odom_topic_;
+    ros::Subscriber fisheye_vo_sub_;
+    std::string fisheye_vo_topic_;
     int vo_msg_count_ = 0;
     // 2026-12-02: 关键帧局部地图需要载图时保留每个关键帧的点云 (否则只有位姿)。
     // 由 ROS 参数 keep_keyframe_clouds 控制, 默认 false (旧内存优化)。

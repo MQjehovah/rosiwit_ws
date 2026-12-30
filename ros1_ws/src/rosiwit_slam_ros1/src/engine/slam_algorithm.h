@@ -123,9 +123,12 @@ public:
     bool isDebug() const { return cfg_.is_debug; }
     bool useTf() const { return cfg_.use_tf; }
 
-    /// 下视地面 3DoF VO 相对里程开关 (global.input.use_vo_odom / vo_odom_topic)。
+    /// 外部 VO 相对观测开关 (global.input.use_vo_odom / vo_odom_topic)。
     bool useVoOdom() const { return vo_odom_enabled_; }
     const std::string& voOdomTopic() const { return vo_odom_topic_; }
+    /// 顶视鱼眼辅助 VO 独立开关 (global.input.use_fisheye_vo / fisheye_vo_topic)。
+    bool useFisheyeVo() const { return fisheye_vo_enabled_; }
+    const std::string& fisheyeVoOdomTopic() const { return fisheye_vo_topic_; }
 
     /// 可选输入是否启用 (由核心 YAML 决定); 订阅由 SlamRosNode 负责
     bool useVo() const { return vo_enabled_; }
@@ -440,6 +443,8 @@ private:
     bool vo_enabled_ = false;
     bool vo_odom_enabled_ = false;
     std::string vo_odom_topic_ = "/slam/vo_odom";
+    bool fisheye_vo_enabled_ = false;
+    std::string fisheye_vo_topic_ = "/slam/fisheye_vo_odom";
     bool absolute_enabled_ = false;
     mutable std::mutex calib_mutex_;
     rosiwit_slam::OnlineTimeCalibrator online_time_calib_;

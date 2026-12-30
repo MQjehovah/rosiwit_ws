@@ -34,8 +34,10 @@ global:
     imu_acc_max: 20.0               # 加速度模长上限 (m/s²)
     use_odom: true                  # 轮速输入。定位是否融合由 localization.odom_mode 控制
     odom_topic: /odom               # 轮式里程计话题
-    use_vo_odom: false              # 订阅下视地面 VO，相应策略见 motion_quality.ground_vo
-    vo_odom_topic: /slam/vo_odom    # 地面相对里程计话题
+    use_vo_odom: false              # 外部 VO 相对观测默认关；相应策略见 motion_quality.ground_vo
+    vo_odom_topic: /slam/vo_odom    # 外部相对里程计话题
+    use_fisheye_vo: false           # 顶视鱼眼辅助 VO 独立开关（标定验证后启动 vo_fisheye.launch 再开）
+    fisheye_vo_topic: /slam/fisheye_vo_odom  # 顶视鱼眼相对里程计话题
 
     # 建图前端的地面观测与状态限幅
     ground_vz_sigma: 0.02           # 地面法向速度观测噪声 (m/s)
