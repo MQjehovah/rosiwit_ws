@@ -139,25 +139,8 @@ TYPE_KIND = {
     "sensor_msgs/CompressedImage": KIND_IMAGE,
 }
 
-ALLOWED_SERVICES = set(
-    [
-        "/relocation",
-        "/localization/relocalize",
-        "/localization/set_initial_pose",
-        "/slam/mode_switch",
-        "/slam/dump_recorder",
-        "/stop_map_operation",
-        "/switch_map",
-        "/localization/switch_map",
-        "/update_map_operation",
-        "/start_task",
-        "/finish_task",
-        "/nav/charge",
-        "/task/list",
-        "/task/start",
-    ]
-)
-
+# 通用传输层：不维护服务白名单 / 业务逻辑。任何 ROS 服务都由前端插件按需调用，
+# bridge 只负责把 JSON 参数转成请求并回传响应（后续新增业务功能只改前端）。
 MAX_RAW_JSON = 300000
 
 
@@ -1630,8 +1613,6 @@ class RosSource(object):
         from rospy import ServiceProxy
         from rosbridge_library.internal.message_conversion import populate_instance, extract_values
 
-        if name not in ALLOWED_SERVICES:
-            raise RuntimeError("service not allowed: %s" % name)
         args = json.loads(args_json or "{}")
         cls = rosservice.get_service_class_by_name(name)
         req = populate_instance(args, cls._request_class())
