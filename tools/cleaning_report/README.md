@@ -1,0 +1,37 @@
+# 清洁覆盖测试图复现
+
+基线为 5c132891。脚本只读取或生成离线试验数据，不启动机器人。交付包内的 raw/ 可直接用于绘图，不需要 ROS。重新计算路线需要此仓库的完整源码以及 Linux 的 CMake、G++、GTest 和 Eigen3。
+
+## 重新导出
+
+在仓库根目录执行。导出器复用 test_cleaning_routes.cpp 的 Room 夹具与真实算法库，不需要修改业务代码。
+
+```bash
+set -e
+B=build/nav
+cmake -S src/rosiwit_navigation -B "$B" -DCMAKE_BUILD_TYPE=Release -G "Unix Makefiles"
+cmake --build "$B" -j4
+ctest --test-dir "$B" --output-on-failure
+g++ -O2 -std=c++17 $(sed -n 's/^CXX_INCLUDES = //p' "$B/CMakeFiles/test_cleaning_routes.dir/flags.make") \
+    tools/cleaning_report/export.cpp "$B/librosiwit_navigation.a" -lgtest -pthread -o "$B/export_cleaning"
+"$B/export_cleaning" raw
+```
+
+指标文件 raw/metrics.csv 中 base 只跑基准方向，best 的预算为 2000 ms。variant 为 -1 时该次规划无解，不输出路径文件。budget_reached 表示下一个候选因预算停止，基准模式的 1 符合预期。
+
+- grid.csv 是从 y 最小到最大的地图行，分辨率 0.05 m，原点 (0, 0)。0 未刷、50 已刷、100 障碍、-1 区域外或未知。
+- path.csv 记录驱动轴位姿及到达该点的边。leg 为 -1 起点、0 转场、1 边环、2 扫线、3 换行。work 是该边的刷洗预测，pass 是累计开刷次数，pivot 为原地转向事件。
+- brush.csv 记录刷盘中心和开刷段编号。plot.py 逐段独立重建栅格，并校验新增面积和重复面积。
+- rows 的 trace.csv 记录理想轨迹回放角度和 pending。时间为插值步长累计值。ros1_checks.txt 是已有隔离试验日志的状态切换及检查项摘录，ctest.txt 是本次核心测试结果。
+
+## 生成 PNG 与 PDF
+
+Python 环境需要 numpy、matplotlib 和 reportlab。示例使用 Windows 字体，可换用包含所需中文字形的 TrueType 字体。路径中的 raw 为导出结果目录。绘图脚本会覆盖同名 PNG，建议新版本使用独立目录。图文注释与本次基准绑定，修改算法后需要按新结果复审图注、Markdown 和数值断言。
+
+```powershell
+python tools/cleaning_report/plot.py raw docs/dev/cleaning-planner C:/Windows/Fonts/msyh.ttc C:/Windows/Fonts/msyhbd.ttc
+Copy-Item raw/metrics.csv docs/dev/cleaning-planner/metrics.csv
+python tools/cleaning_report/pdf.py docs/dev/navigation-cleaning-route-planner.md output/pdf/cleaning-route-planner.pdf C:/Windows/Fonts/Deng.ttf C:/Windows/Fonts/Dengb.ttf
+```
+
+设计文档见 [区域覆盖规划器](../../docs/dev/navigation-cleaning-route-planner.md)。
