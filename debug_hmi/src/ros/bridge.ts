@@ -122,23 +122,6 @@ export interface TopicStatData {
   total_dropped?: number
 }
 
-export interface MapInfoData {
-  id: number
-  name: string
-  uuid: string
-  origin_x: number
-  origin_y: number
-  resolution: number
-  map_yaml: string
-  current: boolean
-}
-
-export interface MapListData {
-  maps: MapInfoData[]
-  current_map: string
-  error: string
-}
-
 export interface RawData {
   topic: string
   type: string
@@ -226,7 +209,6 @@ export class BridgeClient {
   private statListeners = new Set<(stat: TopicStatData) => void>()
   private rawListeners = new Set<(raw: RawData) => void>()
   private topicWaiters: Array<Waiter<TopicInfoData[]>> = []
-  private mapWaiters: Array<Waiter<MapListData>> = []
   private serviceWaiters = new Map<string, Waiter<any>>()
   readonly stats = new Map<string, { count: number; lastSize: number; lastTime: number }>()
   /** 客户端帧预算：积压超过该数量时丢弃最旧帧，避免弱网把 UI 拖死 */
@@ -496,25 +478,6 @@ export class BridgeClient {
       max_points: opts.max ?? 0,
       range_radius: opts.rangeRadius ?? 0,
       refresh,
-    })
-  }
-
-  /** 请求设备地图列表（/opt/xzrobot/database.db）。 */
-  getMaps(timeout = 8000): Promise<MapListData> {
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const i = this.mapWaiters.indexOf(waiter)
-        if (i >= 0) this.mapWaiters.splice(i, 1)
-        reject(new Error('获取地图列表超时'))
-      }, timeout)
-      const waiter: Waiter<MapListData> = { resolve, reject, timer }
-      this.mapWaiters.push(waiter)
-      if (!this.sendCommand({ action: 10 })) {
-        clearTimeout(timer)
-        const i = this.mapWaiters.indexOf(waiter)
-        if (i >= 0) this.mapWaiters.splice(i, 1)
-        reject(new Error('发送失败'))
-      }
     })
   }
 
@@ -954,29 +917,6 @@ export class BridgeClient {
       if (waiter) {
         clearTimeout(waiter.timer)
         waiter.resolve(topics)
-      }
-      return
-    }
-
-    if (msg.maps) {
-      const list: MapListData = {
-        maps: (msg.maps.maps || []).map((m: any) => ({
-          id: Number(m.id) || 0,
-          name: m.name || '',
-          uuid: m.uuid || '',
-          origin_x: Number(m.origin_x) || 0,
-          origin_y: Number(m.origin_y) || 0,
-          resolution: Number(m.resolution) || 0.05,
-          map_yaml: m.map_yaml || '',
-          current: !!m.current,
-        })),
-        current_map: msg.maps.current_map || '',
-        error: msg.maps.error || '',
-      }
-      const waiter = this.mapWaiters.shift()
-      if (waiter) {
-        clearTimeout(waiter.timer)
-        waiter.resolve(list)
       }
       return
     }

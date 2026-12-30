@@ -13,7 +13,6 @@ import {
   type RosStatus,
   type SubscribeOptions,
 } from './debugRos'
-import type { MapInfoData } from './bridge'
 import type { CloudData, GridData } from './decode'
 import { startTunnelTokenRefresh } from './tunnelAuth'
 import { floatIntensityColors } from './decode'
@@ -39,6 +38,17 @@ import {
 const LAN_URL = 'ws://192.168.1.100:9100'
 /** 远程隧道地址（来自 .env.local，通常带 token，不写进源码） */
 export const TUNNEL_URL = import.meta.env.VITE_TUNNEL_URL || import.meta.env.VITE_BRIDGE_URL || ''
+
+export interface MapInfoData {
+  id: number
+  name: string
+  uuid: string
+  origin_x: number
+  origin_y: number
+  resolution: number
+  map_yaml: string
+  current: boolean
+}
 
 export interface UrlPreset {
   label: string
@@ -1858,13 +1868,47 @@ export async function relocate(mapName: string, x: number, y: number, theta: num
   })
 }
 
+function parseCommonServiceBody(res: any): any {
+  const raw = res && typeof res === 'object' && 'response' in res ? res.response : res
+  if (typeof raw === 'string') {
+    try {
+      return JSON.parse(raw)
+    } catch {
+      return null
+    }
+  }
+  return raw && typeof raw === 'object' ? raw : null
+}
+
 export async function refreshMaps(): Promise<void> {
   if (state.mapsLoading) return
   state.mapsLoading = true
   try {
-    const res = await bridge.getMaps()
-    state.maps = res.maps
-    state.mapsError = res.error
+    // 前端业务逻辑：通过通用服务 /map/list 获取地图列表，不再由 bridge 读 sqlite。
+    const res = await ros.callService('/map/list', { request: '' }, 8000)
+    const body = parseCommonServiceBody(res)
+    if (!body || body.success === false) {
+      throw new Error(body?.message || '读取地图列表失败')
+    }
+    const data = Array.isArray(body.data) ? body.data : []
+    const current = state.slam.map_name || ''
+    state.maps = data
+      .filter((m: any) => m && m.uuid)
+      .map((m: any) => {
+        const origin = Array.isArray(m.origin) ? m.origin : [0, 0, 0]
+        const uuid = String(m.uuid)
+        return {
+          id: Number(m.id) || 0,
+          name: m.name || '',
+          uuid,
+          origin_x: Number(origin[0]) || 0,
+          origin_y: Number(origin[1]) || 0,
+          resolution: Number(m.resolution) || 0.05,
+          map_yaml: `/opt/xzrobot/maps/${uuid}/map.yaml`,
+          current: !!m.name && m.name === current,
+        }
+      })
+    state.mapsError = ''
   } catch (e) {
     state.mapsError = (e as Error).message
   } finally {

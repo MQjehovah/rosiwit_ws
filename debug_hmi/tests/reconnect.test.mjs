@@ -107,7 +107,7 @@ async function connectAndHello(bridge) {
 }
 
 {
-  // 新命令：SET_CACHE / GET_MAPS
+  // 新命令：SET_CACHE
   const bridge = new BridgeClient('ws://test/')
   bridge.autoReconnect = false
   const ws = await connectAndHello(bridge)
@@ -115,24 +115,6 @@ async function connectAndHello(bridge) {
   const cmds = decodeCommands(ws)
   const cacheCmd = cmds.find((c) => c.action === 11)
   assert(cacheCmd && cacheCmd.stream === '/scan' && cacheCmd.keep_cache === true, 'SET_CACHE payload')
-
-  const p = bridge.getMaps()
-  const mapsFrame = Envelope.encode(
-    Envelope.create({
-      maps: {
-        current_map: 'demo',
-        maps: [
-          { id: 1, name: 'demo', uuid: 'u1', origin_x: -1, origin_y: 2, resolution: 0.05, map_yaml: '/maps/u1/map.yaml', current: true },
-        ],
-      },
-    }),
-  ).finish()
-  const data = mapsFrame.buffer.slice(mapsFrame.byteOffset, mapsFrame.byteOffset + mapsFrame.byteLength)
-  ws.readyState = 1
-  if (ws.onmessage) ws.onmessage({ data })
-  const list = await p
-  assert(list.current_map === 'demo' && list.maps.length === 1, 'GET_MAPS response parsed')
-  assert(list.maps[0].origin_x === -1 && list.maps[0].current === true, 'map metadata parsed')
   bridge.disconnect()
 }
 

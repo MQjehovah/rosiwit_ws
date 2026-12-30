@@ -80,7 +80,6 @@ ENV_STAT = 13
 ENV_RAW = 14
 ENV_SERVICE = 15
 ENV_IMAGE = 16
-ENV_MAPS = 17
 
 ACTION_SUBSCRIBE = 0
 ACTION_UNSUBSCRIBE = 1
@@ -92,7 +91,6 @@ ACTION_RAW_SUBSCRIBE = 6
 ACTION_RAW_UNSUBSCRIBE = 7
 ACTION_PUBLISH_TWIST = 8
 ACTION_SET_NAV_GOAL = 9   # 2026-12-02: RViz "2D Nav Goal" 远程版 (x/y/yaw 复用 7/8/9 字段)
-ACTION_GET_MAPS = 10
 ACTION_SET_CACHE = 11
 NAV_GOAL_TOPIC = "/move_base_simple/goal"   # 与 RViz 默认一致; 导航节点 rviz_goal_topic 订阅它
 
@@ -426,25 +424,6 @@ def encode_stat(topic, count, age_ms, size, total_bytes=0, rate_hz=0.0,
         + pb_uint(10, total_dropped)
     )
     return envelope(ENV_STAT, frame)
-
-
-def encode_maps(maps, current_map, error=""):
-    frame = b""
-    for m in maps:
-        item = (
-            pb_uint(1, m.get("id", 0))
-            + pb_string(2, m.get("name", ""))
-            + pb_string(3, m.get("uuid", ""))
-            + pb_double(4, m.get("origin_x", 0.0))
-            + pb_double(5, m.get("origin_y", 0.0))
-            + pb_float(6, m.get("resolution", 0.05))
-            + pb_string(7, m.get("map_yaml", ""))
-            + pb_bool(8, m.get("current", False))
-        )
-        frame += pb_message(1, item)
-    frame += pb_string(2, current_map or "")
-    frame += pb_string(3, error or "")
-    return envelope(ENV_MAPS, frame)
 
 
 def encode_raw(topic, typ, text, stamp):
@@ -1625,31 +1604,6 @@ class RosSource(object):
             raise RuntimeError("getTopicTypes failed: %s" % msg)
         return state
 
-    def get_maps(self):
-        import sqlite3
-        root = "/opt/xzrobot"
-        db = os.path.join(root, "database.db")
-        con = sqlite3.connect(db, timeout=5)
-        rows = con.execute(
-            "select id,name,uuid,originX,originY,resolution from map order by id"
-        ).fetchall()
-        con.close()
-        current = CACHE.slam.get("map_name", "") if CACHE.slam else ""
-        maps = []
-        for mid, name, uuid, ox, oy, res in rows:
-            yaml_path = os.path.join(root, "maps", uuid, "map.yaml")
-            maps.append({
-                "id": int(mid),
-                "name": name or "",
-                "uuid": uuid or "",
-                "origin_x": float(ox or 0.0),
-                "origin_y": float(oy or 0.0),
-                "resolution": float(res or 0.05),
-                "map_yaml": yaml_path,
-                "current": (name == current),
-            })
-        return maps, current
-
     def type_of(self, topic):
         t = now()
         if t - self.types_at > 5.0:
@@ -1904,20 +1858,6 @@ class DemoSource(object):
 
     def raw_subscribe(self, topic, cb):
         raise RuntimeError("raw subscribe not available in demo mode")
-
-    def get_maps(self):
-        current = CACHE.slam.get("map_name", "demo") if CACHE.slam else "demo"
-        return ([{
-            "id": 1,
-            "name": current,
-            "uuid": "demo",
-            "origin_x": self.ox,
-            "origin_y": self.oy,
-            "resolution": self.res,
-            "map_yaml": "/opt/xzrobot/maps/demo/map.yaml",
-            "current": True,
-        }], current)
-
 
 # --------------------------------------------------------------------------- ws
 
@@ -2346,8 +2286,6 @@ class BridgeWS(websocket.WebSocketHandler):
                 self._service(self.client, service, args_json, request_id)
             elif action == ACTION_GET_TOPICS:
                 self._topics(self.client)
-            elif action == ACTION_GET_MAPS:
-                self._maps(self.client)
             elif action == ACTION_SET_CACHE:
                 if stream.startswith("/"):
                     set_cache_pin(stream, keep_cache)
@@ -2468,18 +2406,6 @@ class BridgeWS(websocket.WebSocketHandler):
                 client.send(encode_topics(topics))
             except Exception as e:
                 client.send(encode_error("get_topics: %s" % e))
-
-        t = threading.Thread(target=run)
-        t.daemon = True
-        t.start()
-
-    def _maps(self, client):
-        def run():
-            try:
-                maps, current = SOURCE.get_maps()
-                client.send(encode_maps(maps, current))
-            except Exception as e:
-                client.send(encode_maps([], "", "get_maps: %s" % e))
 
         t = threading.Thread(target=run)
         t.daemon = True

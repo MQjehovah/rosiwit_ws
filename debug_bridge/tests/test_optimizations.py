@@ -22,31 +22,6 @@ import debug_bridge as db  # noqa: E402
 
 
 class OptimizationsTest(unittest.TestCase):
-    def test_encode_maps_roundtrip_metadata(self):
-        maps = [{
-            "id": 13,
-            "name": "scan_20261218_v7",
-            "uuid": "1797625446465",
-            "origin_x": -40.02,
-            "origin_y": -14.07,
-            "resolution": 0.05,
-            "map_yaml": "/opt/xzrobot/maps/1797625446465/map.yaml",
-            "current": True,
-        }]
-        frame = db.encode_maps(maps, "scan_20261218_v7")
-        env = db.pb_decode(frame)
-        body = db.pb_decode(env[db.ENV_MAPS])
-        self.assertEqual(body[2], b"scan_20261218_v7")
-        item = db.pb_decode(body[1])
-        self.assertEqual(item[1], 13)
-        self.assertEqual(item[2], b"scan_20261218_v7")
-        self.assertEqual(item[3], b"1797625446465")
-        self.assertAlmostEqual(item[4], -40.02, places=5)
-        self.assertAlmostEqual(item[5], -14.07, places=5)
-        self.assertAlmostEqual(item[6], 0.05, places=5)
-        self.assertEqual(item[7], b"/opt/xzrobot/maps/1797625446465/map.yaml")
-        self.assertEqual(item[8], 1)
-
     def test_encode_stat_has_perf_fields(self):
         frame = db.encode_stat("/scan", 10, 20, 100, 1000, 5.0, 3, 12.5, 4096, 7)
         env = db.pb_decode(frame)
