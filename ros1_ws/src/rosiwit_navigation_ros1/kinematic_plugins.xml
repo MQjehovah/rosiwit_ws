@@ -1,0 +1,6 @@
+<library path="lib/libwater_pickup_constraint">
+  <class name="cleaning/WaterPickup" type="rosiwit_navigation::cleaning::WaterPickupPlugin"
+         base_class_type="rosiwit_navigation::core::KinematicConstraint">
+    <description>Ordered brush and trailing pickup sweep constraint</description>
+  </class>
+</library>

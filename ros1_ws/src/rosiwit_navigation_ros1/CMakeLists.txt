@@ -14,7 +14,7 @@ endif()
 find_package(catkin REQUIRED COMPONENTS
     roscpp nav_msgs geometry_msgs sensor_msgs std_msgs
     tf tf2 tf2_ros tf2_geometry_msgs std_srvs visualization_msgs
-    actionlib actionlib_msgs xzrobot_ros_dependency
+    actionlib actionlib_msgs pluginlib xzrobot_ros_dependency
     base_local_planner costmap_converter dynamic_reconfigure message_generation)
 
 # ---- TEB (vendored): 源码在 vendor/teb_local_planner ----
@@ -22,7 +22,7 @@ find_package(catkin REQUIRED COMPONENTS
 #   msg / dynamic_reconfigure 在本包生成, 因此命名空间是 rosiwit_navigation_ros1。
 set(TEB_VENDOR_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../../vendor/teb_local_planner)
 
-add_message_files(FILES CoveragePermit.msg MotionFeedback.msg)
+add_message_files(FILES CoveragePermit.msg MotionFeedback.msg KinematicRequest.msg)
 add_message_files(
     DIRECTORY ${TEB_VENDOR_DIR}/msg
     FILES
@@ -40,7 +40,7 @@ generate_dynamic_reconfigure_options(
 catkin_package(
     CATKIN_DEPENDS roscpp nav_msgs geometry_msgs sensor_msgs std_msgs
                    tf tf2 tf2_ros tf2_geometry_msgs std_srvs visualization_msgs
-                   actionlib actionlib_msgs xzrobot_ros_dependency
+                   actionlib actionlib_msgs pluginlib xzrobot_ros_dependency
                    base_local_planner costmap_converter dynamic_reconfigure message_runtime)
 
 # ==================== 算法核心 (源码共享, 独立开发, 此处内联构建) ====================
@@ -57,6 +57,15 @@ add_subdirectory(${TEB_VENDOR_DIR} ${CMAKE_CURRENT_BINARY_DIR}/teb_vendor)
 #   movebase_protocol.cpp  — robot_movebase action 报文解析 (纯 C++, 可单测)
 #   movebase_interface.cpp — action 服务端 + 旧话题适配 (ROS 侧)
 # 行为状态机不在这里, 在算法核心 core::ActionTask。
+add_library(water_pickup_constraint SHARED src/water_pickup_plugin.cpp)
+target_include_directories(water_pickup_constraint PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_navigation/plugins
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_navigation/include
+    ${catkin_INCLUDE_DIRS})
+target_link_libraries(water_pickup_constraint ${catkin_LIBRARIES})
+install(TARGETS water_pickup_constraint LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION})
+install(FILES kinematic_plugins.xml DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})
+
 add_executable(rosiwit_navigation_ros1_node
     src/rosiwit_navigation_ros1_node.cpp
     src/teb_local_controller.cpp
@@ -100,7 +109,7 @@ install(TARGETS rear_inspection_node RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DE
 # (action: NaviCmdActionAction.h). 没有下面这行时, 并行构建 (-j) 不保证
 # "先由 xzrobot_ros_dependency 生成头文件、再编译本节点", 干净构建会偶发
 # fatal error: xzrobot_ros_dependency/NaviCmdActionAction.h: No such file or directory
-add_dependencies(rosiwit_navigation_ros1_node ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+add_dependencies(rosiwit_navigation_ros1_node water_pickup_constraint ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
 # TEB vendored 的头文件直接 include 宿主包生成的消息/配置头, 必须先就绪
 add_dependencies(rosiwit_navigation_ros1_node ${PROJECT_NAME}_generate_messages_cpp ${PROJECT_NAME}_gencfg)
 

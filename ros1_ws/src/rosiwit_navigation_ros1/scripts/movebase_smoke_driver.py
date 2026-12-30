@@ -44,6 +44,7 @@ base_heading = [0.]
 confined = os.environ.get("NAV_TEST_CONFINED", "")
 freeze_pose = threading.Event()
 rear_obstacle = threading.Event()
+pickup_obstacle = threading.Event()
 map_name = ["floor_A"]
 slam_recovering = threading.Event()
 slam_paused = threading.Event()
@@ -198,6 +199,9 @@ def start_odom():
                     slam.publish(info)
                 if scan_enabled.is_set():
                     scan.ranges = wall_ranges if edge_wall.is_set() else free_ranges
+                    if pickup_obstacle.is_set():
+                        scan.ranges = [.84/math.cos((i-180)*math.pi/180.) if abs(i-180)<40 else 4.
+                                       for i in range(361)]
                     if confined in ("turn", "aisle"):
                         scan.ranges = confined_scan(x, y, yaw)
                     if dock_panel.is_set():
@@ -474,6 +478,82 @@ def stress(rounds, client, second, cancel_pub, map_pub):
 
 
 
+def pickup_test(client, mode):
+    from rosiwit_navigation_ros1.msg import CoveragePermit, KinematicRequest
+    request = [None]
+    phases = []
+    runout_start = [None]
+    permission = rospy.Publisher("/navtest/nav/coverage_permit", CoveragePermit, queue_size=1)
+
+    def on_request(msg):
+        if not phases or phases[-1] != msg.phase:
+            phases.append(msg.phase)
+            print("process", msg.phase, msg.pending, msg.reason)
+        if msg.phase == "DRAIN" and runout_start[0] is None:
+            runout_start[0] = base_position[0]
+            if mode == "obstacle":
+                pickup_obstacle.set()
+        request[0] = msg
+
+    listener = rospy.Subscriber("/navtest/nav/kinematic_request", KinematicRequest, on_request)
+    rospy.sleep(.6)
+    if mode == "follow":
+        client.send_goal(make_goal(3, [(i*.1,0.,0.) for i in range(26)]))
+    else:
+        client.send_goal(make_goal(20, [(-1.,-.5,0.),(4.,-.5,0.),(4.,1.5,0.),(-1.,1.5,0.)]))
+    deadline = time.time()+38.
+    while time.time()<deadline and client.get_state() in (0,1):
+        msg = request[0]
+        if msg is not None:
+            permit = CoveragePermit()
+            permit.header.frame_id = "base_footprint"
+            permit.header.stamp = rospy.Time.now()
+            permit.valid = True
+            permit.primary_pass = permit.wet_pass = msg.primary_requested
+            permit.recovery_pass = msg.secondary_requested
+            if msg.phase == "DRAIN" and mode == "stale":
+                # Drop the business heartbeat during a real pending sweep.
+                rospy.sleep(.05)
+                continue
+            if msg.phase == "DRAIN" and mode == "blocked":
+                # Do not acknowledge a shutoff that has not occurred.
+                permit.primary_pass = permit.wet_pass = True
+            permission.publish(permit)
+        rospy.sleep(.05)
+    if client.get_state() not in (0,1):
+        client.wait_for_result(rospy.Duration(1.))
+    result = client.get_result()
+    if result is None:
+        client.cancel_goal()
+        client.wait_for_result(rospy.Duration(2.))
+    code = None if result is None else result.tracking_path_result
+    if mode == "invalid":
+        check("uncalibrated plugin rejects cleaning", code is not None and code < 0 and not phases, str(code))
+    elif mode == "follow":
+        wait_until(lambda: "IDLE" in phases, timeout=1.)
+        check("fixed route shuts off before endpoint",
+              "WORK" in phases and "TRANSIT" in phases[phases.index("WORK")+1:]
+              and "DRAIN" not in phases, str(phases))
+        check("respects endpoint and collects before success", code == 1
+              and request[0] is not None and request[0].pending == 0
+              and 2.30 < base_position[0][0] <= 2.55, str((code,base_position[0])))
+    else:
+        check("automatically requested runout", "WORK" in phases and "DRAIN" in phases, str(phases))
+        origin = runout_start[0] or base_position[0]
+        distance = math.hypot(base_position[0][0]-origin[0],base_position[0][1]-origin[1])
+        if mode in ("blocked", "obstacle", "stale"):
+            check("no runout on missing shutoff or blocked path", distance < .09 and code == -16, str((distance,code)))
+        else:
+            check("runout covers trailing brush edge", .85 <= distance < 1.2, str(distance))
+            check("coverage succeeds after collection", code == 1 and request[0] is not None
+                  and request[0].pending == 0, str(code))
+    rospy.sleep(.25)
+    check("both output topics stopped", native_cmd[0] == (0.,0.) and
+          last_cmd["linear"] == last_cmd["angular"] == 0.)
+    # Keep the ROS connection alive until rospy shuts down its reader.
+    return 1 if failures else 0
+
+
 def confined_test(client):
     if confined != "aisle":
         freeze_pose.set()
@@ -530,6 +610,8 @@ def main():
         print("[FAIL] action server 未出现: " + ACTION)
         return 2
     check("action server 可用", True, ACTION)
+    if os.environ.get("NAV_TEST_PICKUP"):
+        return pickup_test(client, os.environ["NAV_TEST_PICKUP"])
     if confined:
         return confined_test(client)
     if os.environ.get("NAV_TEST_DISK") == "1":

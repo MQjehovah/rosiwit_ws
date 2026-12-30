@@ -354,6 +354,26 @@ drive_load_feedback: false         # 业务层提供归一化负载，1 表示�
 drive_adaptive_limits: false       # 使用已标定的偏航、地速或负载反馈
 clean_feedback_required: false     # 启用后覆盖任务要求业务层 nav/coverage_permit 授权
 clean_feedback_timeout: 0.5        # s
+# 清洁运动学插件。完成铰接臂、摆角及坐标标定，接入业务授权后改为 "cleaning/WaterPickup"。
+cleaning_kinematic_plugin: ""
+cleaning_constrain_follow_path: true  # 对 clean 模式 App 固定路径也约束，终点由业务预留沥水段
+cleaning_runout_speed: 0.12          # m/s，自动覆盖收尾速度上限
+cleaning_runout_timeout: 20.0        # s，业务确认或收尾超时后停车并返回未完成
+water_pickup:
+  mount: hinged                     # hinged 铰接，fixed 刚性
+  base_link_x: 0.0                  # base_link 在驱动轴坐标系的平移，要求两坐标系同向
+  base_link_y: 0.0
+  brush_width: 0.50                 # m，有效刷洗宽度
+  brush_x: 0.30                     # 以下工具中心位置相对 base_link，前正左正
+  brush_y: 0.0
+  bar_width: 0.81                   # m，有效收水宽度
+  bar_x: -0.30                      # 零摆角时水扒中心，待实测
+  bar_y: 0.0
+  arm: 0.0                          # m，铰点到水扒中心，铰接模式必须标定
+  swing_limit: 0.0                  # rad，铰接模式必须标定机械摆角上限
+  measured_joint: false             # true 使用业务 nav/coverage_offset，false 按被动铰接模型估计
+  margin: 0.01                      # m，每侧预留收水宽度
+# 下列为未加载插件时的独立统计参数，插件开启时统计与约束共用上述几何。
 coverage_recovery_width: 0.0       # 0 禁用收水估算
 coverage_recovery_x: 0.0
 coverage_recovery_y: 0.0

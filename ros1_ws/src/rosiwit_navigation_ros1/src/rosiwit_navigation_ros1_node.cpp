@@ -89,6 +89,7 @@
 #include "rosiwit_navigation/nav_core/edge_cleaning.hpp"
 #include "rosiwit_navigation/nav_core/edge_transitions.hpp"
 #include "rosiwit_navigation/nav_core/confined_navigation.hpp"
+#include "constraint_host.hpp"
 #include "rosiwit_navigation/nav_core/path_centering.hpp"
 #include <xzrobot_ros_dependency/SlamInfo.h>
 #include <xzrobot_ros_dependency/VirtualObstacles.h>
@@ -681,6 +682,23 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     pnh_.param("coverage_resweep_dirt", coverage_config_.resweep_dirt, false);
     pnh_.param("clean_feedback_required", clean_required_, false);
     pnh_.param("clean_feedback_timeout", clean_timeout_, 0.5);
+    constraint_.load(nh_,pnh_,robot_frame_);
+    pnh_.param("cleaning_constrain_follow_path",constrain_follow_,true);
+    if (constraint_.ready()) {
+      const auto g=constraint_->geometry();
+      coverage_sweep_width_=coverage_config_.tool_width=g.brush_width;
+      coverage_config_.tool_offset_x=g.brush_x;
+      coverage_config_.tool_offset_y=g.brush_y;
+      coverage_config_.recovery_width=g.bar_width;
+      coverage_config_.recovery_x=g.bar_x;
+      coverage_config_.recovery_y=g.bar_y;
+      coverage_config_.recovery_arm=g.arm;
+      const double k=constraint_->curvatureLimit();
+      if (coverage_config_.max_turn_curvature<=0 || coverage_config_.max_turn_curvature>k)
+        coverage_config_.max_turn_curvature=k;
+      clean_required_=true;
+      swing_feedback_=g.measured_joint;
+    }
     pnh_.param("drive_track", track_, 0.0);
     pnh_.param("drive_wheel_limit", wheel_limit_, 0.0);
     pnh_.param("drive_wheel_dynamics", wheel_dynamics_, false);
@@ -838,6 +856,18 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
   pnh_.param<int>("localization_no_score_policy", localization_no_score_policy_, 1);
   pnh_.param<bool>("localization_teleop_bypass", localization_teleop_bypass_, true);
   pnh_.param<bool>("edge_cleaning_enabled", edge_cleaning_enabled_, false);
+    if (constraint_.ready() && configured_footprint_.size()>=3) {
+      auto body=core::footprintBounds(configured_footprint_,{});
+      const auto tools=constraint_->envelope();
+      for (const auto & q:tools) {
+        body.min_x=std::min(body.min_x,q.first);
+        body.max_x=std::max(body.max_x,q.first);
+        body.min_y=std::min(body.min_y,q.second);
+        body.max_y=std::max(body.max_y,q.second);
+      }
+      process_envelope_={{body.min_x,body.min_y},{body.max_x,body.min_y},
+                         {body.max_x,body.max_y},{body.min_x,body.max_y}};
+    }
     edge_config_.body = configured_footprint_;
     pnh_.param("edge_predictive", edge_config_.predictive, false);
     edge_config_.tool_x = coverage_config_.tool_offset_x;
@@ -1512,7 +1542,7 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     tools_.brushing = m->primary_pass;
     tools_.spraying = m->wet_pass;
     tools_.collecting = m->recovery_pass;
-    if (!tools_.valid || !tools_.brushing) coverage_grid_.breakSweep();
+    if (!tools_.valid || (!tools_.brushing && !tools_.collecting)) coverage_grid_.breakSweep();
     if (load_feedback_ && m->valid && m->load_ratio >= 0)
       load_monitor_.observe(clean_received_.toSec(), 0, 0, m->load_ratio, 0, 1.0);
   }
@@ -2726,6 +2756,33 @@ private:
     tick_scan_ready_ = true;
   }
 
+  void projectProcessCommand(geometry_msgs::Twist & cmd)
+  {
+    if (constraint_.active() && !teleopActive() && cmd.linear.x>0 &&
+        !constraint_->accepts(toCoreVelocity(cmd))) {
+      // Constrain curvature after independent v/w shaping. Never add motion
+      // to a turn/stop, and never replace a detour without a swept map check.
+      const auto pose=toCorePose(current_pose_);
+      core::Costmap local{};
+      if (currentLiveGrid(local)) {
+        const double cap=cmd.linear.x*constraint_->curvatureLimit()*.99;
+        const double w=std::clamp(cmd.angular.z,-cap,cap);
+        for (double scale:{1.,.75,.50,.25,0.}) {
+          auto candidate=cmd;
+          candidate.angular.z=scale*w;
+          if (!constraint_->accepts(toCoreVelocity(candidate))) continue;
+          core::Path arc;
+          for (int i=0;i<=8;++i) {
+            const double t=.1*i, a=candidate.angular.z*t, d=candidate.linear.x*t;
+            arc.points.emplace_back(core::Pose2D(pose.x+d*std::cos(pose.theta+.5*a),
+              pose.y+d*std::sin(pose.theta+.5*a),pose.theta+a));
+          }
+          if (pathFootprintClear(arc,nullptr,nullptr,&local)) { cmd=candidate; break; }
+        }
+      }
+    }
+  }
+
   void publishCommand(const geometry_msgs::Twist & cmd_in, bool limit_clearance = false,
                       bool bypass_safety = false)
   {
@@ -2778,6 +2835,11 @@ private:
     }
     core::VelocityCommand shaped =
       next.shape(toCoreVelocity(cmd), dt);
+    if (constraint_.active()) {
+      auto request=toRosTwist(shaped);
+      projectProcessCommand(request);
+      shaped=toCoreVelocity(request);
+    }
     if (wheel_dynamics_) {
       auto request = toRosTwist(shaped);
       wheels.project(track_, wheel_limit_, wheel_accel_, wheel_jerk_, dt,
@@ -2837,6 +2899,40 @@ private:
         last_safety_hard_stop_ = true;
         last_safety_state_ = "SAMPLE_BLOCKED";
         last_safety_scale_ = 0;
+      }
+    }
+    // Final veto sees the actual output, including shaper history, CBF,
+    // clearance and wheel limits. It may only remove motion.
+    if (constraint_.active() && !teleopActive() && !constraint_->accepts(toCoreVelocity(out))) {
+      ROS_WARN_THROTTLE(.5,"[constraint] veto v=%.3f w=%.3f kmax=%.3f joint=%.3f pending=%zu",
+        out.linear.x,out.angular.z,constraint_->curvatureLimit(),constraint_->jointAngle(),
+        constraint_->pending());
+      if (constraint_blocked_.isZero()) constraint_blocked_=now;
+      out=geometry_msgs::Twist();
+      last_safety_hard_stop_=true;
+      last_safety_state_="KINEMATIC_STOP";
+      last_safety_scale_=0;
+    } else if (constraint_.active() && (out.linear.x || out.angular.z)) {
+      constraint_blocked_=ros::Time();
+    }
+    if (constraint_.active() && (out.linear.x || out.angular.z)) {
+      // Include the wider pickup assembly even on an App-supplied route.
+      core::Costmap local{};
+      core::Path arc;
+      auto p=toCorePose(current_pose_);
+      arc.points.emplace_back(p);
+      for (int i=0;i<6;++i) {
+        const double a=p.theta+.05*out.angular.z;
+        p.x+=.1*out.linear.x*std::cos(a);
+        p.y+=.1*out.linear.x*std::sin(a);
+        p.theta+=.1*out.angular.z;
+        arc.points.emplace_back(p);
+      }
+      if (!currentLiveGrid(local) || !pathFootprintClear(arc,nullptr,nullptr,&local)) {
+        out=geometry_msgs::Twist();
+        last_safety_hard_stop_=true;
+        last_safety_scale_=0;
+        last_safety_state_="PROCESS_FOOTPRINT_STOP";
       }
     }
     if (coverage_active_ && (out.linear.x || out.angular.z)) {
@@ -3550,6 +3646,9 @@ private:
     }
     // 段路径也做一次 ESDF 居中 + 足迹复核: 之前只有 A*/Hybrid 的规划结果做,
     // app 直接下发的 FOLLOW_PATH 分段会绕过, 窄门/贴墙段存在风险.
+    const bool constrained_path=constraint_.active() ||
+      (constraint_.enabled() && constrain_follow_ && motion_profile_=="clean");
+    if (constrained_path) constraint_.start();
     // FOLLOW_PATH did not necessarily run a global plan. Never inherit a
     // prior task's cleared start, dynamic obstacle snapshot or old map.
     core::Costmap follow_map;
@@ -3591,6 +3690,12 @@ private:
       }
     }
 
+    if (constrained_path) {
+      if (!constraint_.ready() || !constraint_.plan(core_path,{},std::max(.15,goal_tolerance_xy_))) {
+        failTask(movebase::RESULT_PLAN_FAILED,"FAILED_CONSTRAINT_PLAN");
+        return;
+      }
+    }
     // 速度剖面: 曲率/角速度/加减速 (参数同速度整形器), 写回 velocity_x.
     const core::TimedTrajectory profile = applySpeedProfile(
         core_path, action_speed_ > 0.01 ? action_speed_ : max_velocity_x_);
@@ -4020,6 +4125,9 @@ private:
 
   void clearActionState()
   {
+    constraint_.stop();
+    process_pose_stamp_=ros::Time();
+    constraint_blocked_=ros::Time();
     final_rotate_since_ = ros::Time();
     if (coverage_active_) { stopCoverageInternal(); }
     coverage_state_ = "IDLE";
@@ -4175,6 +4283,11 @@ private:
   // server is only an output adapter; behaviour/state lives in ActionTask.
   void finishTask(int result_code, const std::string & status = "SUCCEEDED")
   {
+    if (result_code==movebase::RESULT_SUCCESS && status=="SUCCEEDED" &&
+        constraint_.active() && constraint_->pending()) {
+      finishTask(movebase::RESULT_NO_PROGRESS,"FAILED_UNCOLLECTED");
+      return;
+    }
     if (action_interface_active_ && mb_ && mb_->hasGoal(action_goal_.request_id)) {
       mb_->succeed(action_goal_.request_id, actionOutcome(result_code));
     }
@@ -4345,6 +4458,10 @@ private:
       if (!fallback_to_path) { failTask(result_code, status); }
       return false;
     };
+    if (constraint_.enabled() && !constraint_.ready()) {
+      failTask(movebase::RESULT_PLAN_FAILED,"FAILED_CONSTRAINT_CONFIG");
+      return true;  // terminal rejection; do not fall through to an unconstrained App path
+    }
     if (!coverage_controller_ || !(coverage_max_speed_ > 0) ||
         !(coverage_sweep_width_ > 0) || !(clean_timeout_ > 0) ||
         (swing_feedback_ && !(coverage_config_.recovery_width > 0)) ||
@@ -4417,6 +4534,12 @@ private:
       if (configured_footprint_.size() < 3) {
         coverage_config_.half_width = coverage_config_.front = coverage_config_.rear = robot_radius_;
       }
+      for (const auto & p:process_envelope_) {
+        half_width=std::max(half_width,std::fabs(p.second));
+        coverage_config_.front=std::max(coverage_config_.front,p.first);
+        coverage_config_.rear=std::max(coverage_config_.rear,-p.first);
+      }
+      coverage_config_.half_width=half_width;
       coverage_config_.robot_inset = half_width;
       ROS_INFO("[coverage] robot_inset=%.2f m, sweep_width=%.2f m (footprint half-width)",
                coverage_config_.robot_inset, coverage_config_.sweep_width);
@@ -4458,6 +4581,7 @@ private:
 
     coverage_route_.clear();
     coverage_active_ = true;
+    constraint_.start();
     coverage_state_ = "COVERING";
     coverage_last_plan_ = ros::Time(0);
     coverage_last_progress_ = ros::Time::now();
@@ -4627,11 +4751,16 @@ private:
           failTask(movebase::RESULT_PERCEPTION_TIMEOUT,"FAILED_SQUEEGEE");
         return;
       }
+      if (constraint_.active()) tools_.swing=constraint_->jointAngle();
       tools_.stamp = now.toSec();
       tools_.feedback_stamp = clean_received_.toSec();
       coverage_grid_.updateTools(pose, tools_);
     } else {
       coverage_grid_.updateCovered(pose);
+    }
+    if (constraint_.draining()) {
+      executeRunout(pose);
+      return;
     }
     if (!coverage_route_.empty()) {
       // Keep edge following and obstruction checks on the same leg as tracking.
@@ -4698,7 +4827,9 @@ private:
     }
     if (!retry_pending_ && stats.coverageRate() >= coverage_complete_rate_ &&
         stats.uncovered > 0) {
-      coverage_grid_.markAllUncoveredBlocked();
+      // Unwashed cells can still be traversable during collection.
+      // Defer final classification until the pickup path has finished.
+      if (!constraint_.active()) coverage_grid_.markAllUncoveredBlocked();
       finishCoverage();
       return;
     }
@@ -4737,7 +4868,7 @@ private:
       no_motion;
     if (path_done || replan_due) {
       coveragePlanTick();
-      if (!coverage_active_ || !inspection_wait_.isZero()) { return; }
+      if (!coverage_active_ || constraint_.draining() || !inspection_wait_.isZero()) { return; }
     }
     if (coverage_future_.valid() && coverage_route_.empty()) {
       publishHardStop();
@@ -4759,7 +4890,7 @@ private:
         if ((now - coverage_last_progress_).toSec() > coverage_retry_timeout_) {
           ROS_WARN("[coverage] %.0fs 内没有进展, 把剩余未覆盖标为不可达",
                    coverage_retry_timeout_);
-          coverage_grid_.markAllUncoveredBlocked();
+          if (!constraint_.active()) coverage_grid_.markAllUncoveredBlocked();
           finishCoverage();
         } else {
           coverage_state_ = "WAITING_OBSTACLE";
@@ -5131,7 +5262,7 @@ private:
           // 到这时确实没有可执行的路线: 标掉不可达的格子后收尾.
           // 以前这里"若还有可达未覆盖就继续等", 而 buildRoute 又生成不出行段,
           // 结果永远在 WAITING_OBSTACLE 空转 (实测卡在 98%).
-          coverage_grid_.markUnreachable(pose);
+          if (!constraint_.active()) coverage_grid_.markUnreachable(pose);
           coverage_state_ = "WAITING_OBSTACLE";
           finishCoverage();
         } else {
@@ -5284,6 +5415,17 @@ private:
       return;
     }
 
+    if (constraint_.active()) {
+      std::vector<bool> work;
+      for (const auto leg:coverage_legs_)
+        work.push_back(leg==core::CleaningLeg::Sweep || leg==core::CleaningLeg::Edge);
+      if (!constraint_.plan(path,work,.15)) {
+        ROS_WARN("[coverage] no collectible pass: %s",constraint_->reason().c_str());
+        publishHardStop();
+        failTask(movebase::RESULT_PLAN_FAILED,"FAILED_CONSTRAINT_PLAN");
+        return;
+      }
+    }
     coverage_last_plan_ = now;
     coverage_cursor_ = 0;
     coverage_obstruction_pending_ = false;
@@ -5393,10 +5535,58 @@ private:
     }
   }
 
+  // Receding-horizon runout. Each candidate must collect all outstanding
+  // samples, stay inside this job and clear both the local and global maps.
+  void executeRunout(const core::Pose2D & pose)
+  {
+    if (!constraint_->pending()) {
+      publishHardStop();
+      if (std::fabs(current_velocity_.linear.x)<.025 &&
+          std::fabs(current_velocity_.angular.z)<.05) finishCoverage();
+      return;
+    }
+    coverage_state_="DRAINING";
+    const auto map=buildStartClearedCostmap(pose,0.,false,true);
+    for (const auto & path:constraint_->runouts()) {
+      const auto & pts=path.points;
+      if (pts.size()<2 || !pathFootprintClear(path,nullptr,nullptr,&map)) continue;
+      bool clear=true;
+      for (size_t i=1;i<pts.size();++i) {
+        if (!coverage_grid_.contains(pts[i].pose) ||
+            !coverage_grid_.sweptClear(pts[i-1].pose,pts[i].pose)) { clear=false; break; }
+      }
+      if (!clear) continue;
+      const double ds=pose.distanceTo(pts[1].pose);
+      if (ds<1e-6) continue;
+      const double k=normalizeAngle(pts[1].pose.theta-pose.theta)/ds;
+      geometry_msgs::Twist cmd;
+      cmd.linear.x=std::min({action_speed_,constraint_.speed(),
+        std::max(.04,pose.distanceTo(pts.back().pose)*.8)});
+      cmd.angular.z=cmd.linear.x*k;
+      if (!constraint_->accepts(toCoreVelocity(cmd))) continue;
+      current_path_=toRosPath(path,map_frame_,ros::Time::now());
+      path_pub_.publish(current_path_);
+      publishCommand(cmd,true);
+      recordActionTraveled();
+      publishActionOutputs();
+      return;
+    }
+    ROS_WARN_THROTTLE(1.,"[coverage] runout unavailable at (%.2f,%.2f,%.2f) pending=%zu",
+                      pose.x,pose.y,pose.theta,constraint_->pending());
+    coverage_state_="DRAIN_BLOCKED";
+    publishHardStop();
+    publishActionOutputs();
+  }
+
   void finishCoverage()
   {
     if (!coverage_active_) { return; }
     publishHardStop();
+    if (constraint_.active() && !constraint_.draining()) {
+      constraint_.drain();
+      coverage_state_="DRAIN_WAIT";
+      return;
+    }
     if (coverage_config_.post_pass_inspection && !retry_pending_ &&
         coverage_grid_.cleaningStats().unresolved) {
       const auto now=ros::Time::now();
@@ -7126,8 +7316,9 @@ private:
     const double res = cm.resolution;
     const bool from_fallback = strict_snapshot || last_plan_used_fallback_.load();
     const double sample_step = std::min(0.05, res);
-    const core::Footprint & check_fp =
-      (from_fallback || planner_footprint_.size() < 3) ? configured_footprint_ : planner_footprint_;
+    const core::Footprint & check_fp = strict_snapshot && constraint_.active() && !process_envelope_.empty()
+      ? process_envelope_ : ((from_fallback || planner_footprint_.size() < 3)
+      ? configured_footprint_ : planner_footprint_);
     const double fp_tol = from_fallback ? 0.0 : std::min(0.02, 0.5 * res);
     const core::Footprint check_fp_tol = insetFootprint(check_fp, fp_tol);
     const std::vector<std::pair<double, double>> samples =
@@ -8780,6 +8971,35 @@ private:
       return;
     }
 
+    if (constraint_.active()) {
+      const auto now=ros::Time::now();
+      const auto pose=toCorePose(current_pose_);
+      const double elapsed=(now-process_pose_stamp_).toSec();
+      const bool gap=!process_pose_stamp_.isZero() &&
+        (constraint_->pending() || tools_.brushing || tools_.spraying) &&
+        (elapsed<0 || pose.distanceTo(process_pose_)>max_velocity_x_*elapsed+.10 ||
+         std::fabs(normalizeAngle(pose.theta-process_pose_.theta))>max_velocity_theta_*elapsed+.15);
+      process_pose_=pose;
+      process_pose_stamp_=now;
+      if (gap) {
+        publishHardStop();
+        failTask(movebase::RESULT_NO_PROGRESS,"FAILED_KINEMATIC_POSE_GAP");
+        return;
+      }
+      const int state=constraint_.update(toCorePose(current_pose_),tools_,clean_received_,
+                                        swing_stamp_,clean_timeout_);
+      const bool stalled=!constraint_blocked_.isZero() &&
+        (ros::Time::now()-constraint_blocked_).toSec()>2.;
+      if (state<=0 || stalled) {
+        publishHardStop();
+        if (state<0 || stalled) {
+          ROS_WARN("[constraint] stopped, reason=%s pending=%zu",constraint_->reason().c_str(),
+                   constraint_->pending());
+          failTask(movebase::RESULT_NO_PROGRESS,"FAILED_KINEMATIC_CONSTRAINT");
+        }
+        return;
+      }
+    }
     // ---- 安全等待态: 障碍仍在触发区内就保持硬停, 不跑控制器 ----
     if (safety_waiting_ && recovery_stage_ == RecoveryStage::NONE) {
       if (safetyWaitBlocked()) {
@@ -9550,6 +9770,11 @@ private:
   // ---- 成员 ----
   ros::NodeHandle nh_;
   ros::NodeHandle pnh_;
+  rosiwit_navigation_ros1::ConstraintHost constraint_;
+  bool constrain_follow_=true;
+  core::Footprint process_envelope_;
+  ros::Time constraint_blocked_,process_pose_stamp_;
+  core::Pose2D process_pose_;
 
   // Heavy costmap work (4M-grid copy / inflation / layer update) runs on this
   // worker; the ROS spinner only runs control + sensor callbacks.

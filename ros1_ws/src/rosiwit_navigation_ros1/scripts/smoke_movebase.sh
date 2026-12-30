@@ -95,6 +95,22 @@ rosparam set /navtest/navtest/movebase_cmd_vel_topic /navtest/movebase_cmd_vel |
 if [ -n "${NAV_TEST_ACTION_THREADS:-}" ]; then
     rosparam set /navtest/navtest/movebase_action_threads "$NAV_TEST_ACTION_THREADS" || exit 2
 fi
+if [ -n "${NAV_TEST_PICKUP:-}" ]; then
+    rosparam set /navtest/navtest/cleaning_kinematic_plugin cleaning/WaterPickup || exit 2
+    rosparam set /navtest/navtest/coverage_complete_rate 0.045 || exit 2
+    rosparam set /navtest/navtest/coverage_headland_width 0.0 || exit 2
+    rosparam set /navtest/navtest/cleaning_runout_timeout 14.0 || exit 2
+    case "$NAV_TEST_PICKUP" in
+        fixed|follow|blocked|obstacle|stale)
+            rosparam set /navtest/navtest/water_pickup/mount fixed || exit 2 ;;
+        hinged)
+            # Synthetic calibration only, never loaded by a deployment.
+            rosparam set /navtest/navtest/water_pickup/arm 0.25 || exit 2
+            rosparam set /navtest/navtest/water_pickup/swing_limit 0.52 || exit 2 ;;
+        invalid) ;;
+        *) echo "NAV_TEST_PICKUP expects fixed, hinged, follow, blocked, obstacle, stale or invalid"; exit 2 ;;
+    esac
+fi
 case "${NAV_TEST_CONFINED:-}" in
     turn|blocked)
         # Shorten the private simulation's watchdog deadlines only.

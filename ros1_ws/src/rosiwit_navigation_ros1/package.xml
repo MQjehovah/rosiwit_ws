@@ -34,4 +34,8 @@
   <!-- teb_local_planner 已 vendored 进 src/rosiwit_navigation/thirdparty/teb_local_planner -->
 
   <test_depend>gtest</test_depend>
+  <depend>pluginlib</depend>
+  <export>
+    <rosiwit_navigation_ros1 plugin="${prefix}/kinematic_plugins.xml"/>
+  </export>
 </package>
