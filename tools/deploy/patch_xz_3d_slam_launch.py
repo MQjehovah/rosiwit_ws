@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""把反光贴板对节点加进设备的 xz_3d_slam.launch，并把核心节点名改为 rosiwit_slam。
+"""把反光板绝对定位节点加进设备的 xz_3d_slam.launch，并把核心节点名改为 rosiwit_slam。
 
 幂等：已经改过就只做校验；备份只在第一次创建（不会被二次运行覆盖）。
 
@@ -16,13 +16,11 @@ P = '/opt/ros/melodic/share/xz_3d_slam/launch/xz_3d_slam.launch'
 BAK = P + '.bak-20261211'
 
 BLOCK = """
-  <!-- 反光贴板对绝对约束 (pair-aware, 2026-12-11):
-       间距编码定身份, 不枚举组合; 发布 /absolute_pose。
-       关闭: roslaunch ... start_reflector:=false
-       回滚到旧盲配准: 把 include 指回 reflector.launch -->
+  <!-- 反光板绝对定位 (标定后提供 /absolute_pose):
+       关闭: roslaunch ... start_reflector:=false -->
   <arg name="start_reflector" default="true" />
-  <arg name="reflector_config" default="$(find rosiwit_slam_ros1)/config/reflector_pair.yaml" />
-  <include if="$(arg start_reflector)" file="$(find rosiwit_slam_ros1)/launch/reflector_pair.launch">
+  <arg name="reflector_config" default="$(find rosiwit_slam_ros1)/config/reflector.yaml" />
+  <include if="$(arg start_reflector)" file="$(find rosiwit_slam_ros1)/launch/reflector.launch">
     <arg name="config" value="$(arg reflector_config)" />
   </include>
 """
@@ -43,12 +41,12 @@ def main():
         s = f.read()
     original = s
 
-    if 'reflector_pair.launch' not in s:
+    if 'reflector.launch' not in s:
         if '</launch>' not in s:
             print('ERROR: no </launch> in %s' % P)
             return 1
         s = s.replace('</launch>', BLOCK + '\n</launch>')
-        print('+ added reflector_pair include')
+        print('+ added reflector include')
 
     if 'vo_ground.launch' not in s:
         if '</launch>' not in s:

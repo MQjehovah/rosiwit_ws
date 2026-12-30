@@ -239,7 +239,7 @@ localization:
   # ── 2.5  观测采纳、健康监测与平滑
   # 健康分级应满足 lost_fitness < degraded_fitness < credible_fitness。单帧采纳、重定位和工作图写入各有独立门限。
   accept:
-    mode: 0                         # 0 按覆盖率判定，1 允许低覆盖率帧参与残差和多帧仲裁
+    mode: 1                         # 0 按覆盖率判定，1 允许低覆盖率帧参与残差和多帧仲裁
     min_coverage: 0.6               # 单帧采纳的最低覆盖率
     residual_margin: 0.10           # 低覆盖率仲裁的残差改善量
     consistent_frames: 2            # 仲裁要求的连续一致帧数

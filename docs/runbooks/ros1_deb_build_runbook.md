@@ -121,10 +121,10 @@ sha256 `c333339ee1942fbc1cde7a34d96a5678f6cda5655411a096cefca52596a53f76`，提�
 | `lib/rosiwit_slam_ros1/{rosiwit_slam_ros1_node, repair_map_grid, map_cleanup, map_convert, bag_stitch_map, vo_rgbd_node}` | 6 个原生可执行 |
 | `lib/rosiwit_slam_ros1/{load_saved_map.py, reflector_absolute_node.py, reflector_map_config.py, planar_vo.py, vo_ground_node.py, synthetic_publisher.py}` | 6 个 Python（装真实源文件，不是 devel 里的转发脚本）；`planar_vo.py` 是 `vo_ground_node.py` 导入的模块，`reflector_map_config.py` 是反光贴按地图加载的公共模块 |
 | `share/rosiwit_slam_ros1/package.xml` | 漏了 `xzrobot_start.py` 会报 `ResourceNotFound`，SLAM 起不来 |
-| `share/rosiwit_slam_ros1/launch/*`（8 个） | `legacy_dev`、`reflector`、`reflector_calib`、`reflector_observe`、`rosiwit_slam`、`slam_simulation`、`vo_ground`、`xz_3d_slam`。**不带 `reflector_pair.launch`**——它归 `xzrobot-reflector-pair` 插件包，两个包都带的话后装的 `dpkg -i` 报 `trying to overwrite` |
-| `share/rosiwit_slam_ros1/config/*`（6 个） | `default.yaml`、`reflector.yaml`、`reflector_observe.yaml`、`reflector_pair_14004361.yaml`、`simulation.yaml`、`warning_code.json` |
+| `share/rosiwit_slam_ros1/launch/*`（8 个） | `legacy_dev`、`reflector`、`reflector_calib`、`rosiwit_slam`、`slam_simulation`、`vo_fisheye`、`vo_ground`、`xz_3d_slam` |
+| `share/rosiwit_slam_ros1/config/*`（4 个） | `default.yaml`、`reflector.yaml`、`simulation.yaml`、`warning_code.json` |
 
-不带：`share/scripts/` 的开发工具脚本（`reflector_pairs.py`、`reflector_observe_node.py` 走插件包）、maintainer scripts（只装文件）、
+不带：`share/scripts/` 的开发工具脚本、maintainer scripts（只装文件）、
 `bench_matcher` 等没有 install 规则的可执行。
 
 `Depends`：`ros-melodic-roscpp, ros-melodic-rospy, ros-melodic-tf2-ros, ros-melodic-pcl-ros, ros-melodic-cv-bridge,
@@ -137,7 +137,7 @@ libgomp1, libgoogle-glog0v5, libc6, ros-melodic-xz-3d-slam, ros-melodic-xzrobot-
 | 检查 | 防的是 |
 |---|---|
 | 全新 arm64 容器 `dpkg -i --force-depends` | 包本身装不上（镜像里没有厂商包，所以强制依赖；设备上 `dpkg -i` 才做真实依赖检查） |
-| `rospack find`、`package.xml`、文件数（share 15 = 1 + 8 + 6；bin 12 = 6 原生 + 6 Python）、`reflector_pair.launch` 没带 | 漏文件、带上归别的包所有的文件 |
+| `rospack find`、`package.xml`、文件数（share 13 = 1 + 8 + 4；bin 12 = 6 原生 + 6 Python） | 漏文件、多带文件 |
 | 每个原生文件 `readelf` 为 `AArch64` | 混进 x86 产物 |
 | `ldd` 无 `not found`、没有库从 deb/镜像之外解析；打印 NEEDED 数与 RPATH/RUNPATH | 漏打自带的库、借了构建工作区的库 |
 | 不再 NEEDED 外部 `libfast_gicp.so` | 核心编进了 vendored fast_gicp |
@@ -158,7 +158,6 @@ libgomp1, libgoogle-glog0v5, libc6, ros-melodic-xz-3d-slam, ros-melodic-xzrobot-
 | 本机脚本跑了十分钟左右就没了、没有 deb、`dist/build_<版本>.log` 停在轮询行 | 调用方超时把本机脚本杀了——服务器构建不受影响，用 `--resume` 接上（§3.2） |
 | `--resume` 时提示源码清单不在、重新导出 | WSL 的 `/tmp` 被清空（无会话时实例被停掉，下次启动 systemd 清 `/tmp`）。脚本会自动重导并比对 `source_sha256`；正常现象 |
 | 验证里 `unexpected external soname (0.1.23 did not need it): lib…` | 核心新链了系统库：查清哪个库、设备上有没有（`ldconfig -p`、`dpkg -S`）；有就加进 `ALLOWED_NEW` 和 `Depends` 后 `--repack`，没有就改构建让它不链 |
-| 设备上 `dpkg -i` 报 `trying to overwrite '…/launch/reflector_pair.launch'` | 包里带了归插件包的文件（已从打包清单排除，别加回来） |
 | `fatal error: fast_gicp/gicp/fast_gicp.hpp: No such file` | 源码包里没带 fast_gicp：导出路径应是 `vendor/fast_gicp`（2026-12-12 前是 `ros1_ws/src/fast_gicp`） |
 | 清理旧工作区时 `rm: 权限不够` | 构建/打包容器以 root 写文件。借容器删：`docker rm <build_name>; docker run --rm -v /tmp/<build_name>:/w xzrobot_ros_compile:1.0.3-ceres find /w -mindepth 1 -delete && rmdir /tmp/<build_name>`。一个工作区约 75 MB（0.1.24 实测） |
 | 取回后 md5 对不上 | 传输不完整，重取；以服务器 `/tmp/<name>/out/manifest_<版本>.txt` 为准 |
@@ -175,8 +174,7 @@ libgomp1, libgoogle-glog0v5, libc6, ros-melodic-xz-3d-slam, ros-melodic-xzrobot-
 3. **运行时依赖**：核心 CMake 的 `find_package(... QUIET)` 里新增"构建镜像里有就链"的可选依赖，出来的库会多一个 NEEDED，
    设备上没有节点就起不来。验证的闭包检查会报出来；到设备上 `dpkg -s` 核过再加进 `Depends`。Python 节点新 `import` 的第三方模块同理。
 4. **节点名**：冒烟认的 `/rosiwit_slam` 来自 launch 文件（2026-12-11 起由 `xz_3d_slam` 改成 `rosiwit_slam`），改了要同步 `smoke_node.sh`。
-5. **文件归属**：`share/rosiwit_slam_ros1/` 下别的包也会装文件（现在是 `reflector_pair.launch`）。整目录拷贝前先在设备上 `dpkg -S` 看一眼，
-   归别人的不加进这个 deb，并登记到 `OWNED_BY_OTHERS`。
+5. **文件归属**：`share/rosiwit_slam_ros1/` 下如果存在别的包安装的文件，整目录拷贝前先在设备上 `dpkg -S` 看一眼，归别人的不加进这个 deb。
 6. **新加的校验逻辑先用真实样本跑**：`bash -n` 只查语法，查不出匹配写错（2026-12-20 的 `Depends` 空格假失败就是这么来的）。
 7. 文档（本手册和 `SKILL.md`）的判据、注释一起改。
 

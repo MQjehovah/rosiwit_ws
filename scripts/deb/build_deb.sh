@@ -146,7 +146,7 @@ have=$(md5sum "$DEST/$DEB" | cut -c1-32)
 (cd "$DEST" && sha256sum -c "$META/SHA256SUMS" --quiet) || { echo "deb sha256 mismatch against SHA256SUMS" >&2; exit 1; }
 grep -h -E '_RESULT' "$META/verify_${VER}.log" "$META/smoke_${VER}.log"
 if grep -q -E '\[FAIL\]|fail=[1-9]' "$META/verify_${VER}.log" "$META/smoke_${VER}.log"; then echo "verification / smoke log has failures" >&2; exit 1; fi
-echo "files in deb: $(wc -l < "$META/deb_files.txt")   (0.1.23 had 26; since then: -libfast_gicp.so [compiled into librosiwit_slam.so], +planar_vo.py +vo_ground_node.py +vo_ground.launch +reflector_pair_14004361.yaml, launch/reflector_pair.launch not shipped [xzrobot-reflector-pair])"
+echo "files in deb: $(wc -l < "$META/deb_files.txt")   (0.1.23 had 26; since then: -libfast_gicp.so [compiled into librosiwit_slam.so], +planar_vo.py +vo_ground_node.py +vo_ground.launch +reflector.yaml)"
 echo "deb:   $DEST/$DEB ($(stat -c %s "$DEST/$DEB") bytes, md5 $have)"
 echo "arch:  $(dpkg-deb --field "$DEST/$DEB" Architecture)   version: $(dpkg-deb --field "$DEST/$DEB" Version)"
 echo "depends: $(dpkg-deb --field "$DEST/$DEB" Depends)"

@@ -25,9 +25,6 @@ SOPHUS_SRC=${SOPHUS_SRC:-/tmp/arm_build12/sophus}      # headers only exist in t
 # vendor/fast_gicp replaces ros1_ws/src/fast_gicp since the 2026-12-12 vendor split: the core compiles it
 # into librosiwit_slam.so (src/rosiwit_slam/CMakeLists.txt: ROSIWIT_FAST_GICP_DIR = <repo>/vendor/fast_gicp).
 SRC_DIRS="src/rosiwit_slam src/rosiwit_common ros1_ws/src/rosiwit_slam_ros1 ros1_ws/src/xzrobot_ros_dependency vendor/fast_gicp"
-# launch/reflector_pair.launch belongs to xzrobot-reflector-pair (scripts/deb/reflector_pair/build_deb.sh
-# installs the same path) and is therefore not shipped in this deb. The rule lives in the inner scripts
-# below (the heredocs are quoted, so a variable defined here would not reach them).
 log() { echo "[$(date +%F' '%T)] $*"; }
 need_image() { docker image inspect "$IMG" >/dev/null 2>&1 || { echo "docker image missing: $IMG" >&2; exit 2; }; }
 
@@ -59,19 +56,11 @@ for f in rosiwit_slam_ros1_node repair_map_grid map_cleanup map_convert bag_stit
   need "$DBIN/$f"; cp -a "$DBIN/$f" "$R$BIN/$f"
 done
 # Python executables: the real sources, laid out like an install space (devel only holds relays into the source tree).
-# reflector_pairs.py / reflector_observe_node.py have install rules too, but ship in their own deb
-# (xzrobot-reflector-pair, scripts/deb/reflector_pair/build_deb.sh).
 for f in load_saved_map.py reflector_absolute_node.py reflector_map_config.py planar_vo.py vo_ground_node.py; do install -m 755 "$S/scripts/$f" "$R$BIN/$f"; done
 install -m 755 "$S/test/synthetic_publisher.py" "$R$BIN/synthetic_publisher.py"
 # share: package.xml (without it xzrobot_start.py dies with ResourceNotFound), launch, config.
-# launch/reflector_pair.launch belongs to xzrobot-reflector-pair (it installs the same path): not shipped
-# here, otherwise dpkg -i of whichever package comes second fails with "trying to overwrite".
 cp -a "$S/package.xml" "$R$SHR/"
-mkdir -p "$R$SHR/launch"
-for f in "$S"/launch/*; do
-  [ "$(basename "$f")" = reflector_pair.launch ] && continue
-  cp -a "$f" "$R$SHR/launch/"
-done
+cp -a "$S/launch" "$R$SHR/"
 cp -a "$S/config" "$R$SHR/"
 find "$R" -name __pycache__ -type d -prune -exec rm -rf {} +
 chmod -R u=rwX,go=rX "$R/opt"
@@ -118,10 +107,8 @@ ok() { echo "  [ OK ] $*"; }; bad() { echo "  [FAIL] $*"; fail=1; }
 step() { echo; echo "== $*"; }
 LIBS="/opt/ros/melodic/lib/librosiwit_slam.so /opt/ros/melodic/lib/librosiwit_common.so /opt/ros/melodic/lib/librosiwit_slam_ros1_lib.so"
 BIN=/opt/ros/melodic/lib/rosiwit_slam_ros1; SHR=/opt/ros/melodic/share/rosiwit_slam_ros1; SRC=/src
-# Files this deb must ship under lib/rosiwit_slam_ros1 (6 native + 6 python executables) and must NOT ship:
-# launch/reflector_pair.launch belongs to xzrobot-reflector-pair (same path in that deb).
+# Files this deb must ship under lib/rosiwit_slam_ros1 (6 native + 6 python executables).
 EXP_BIN="rosiwit_slam_ros1_node repair_map_grid map_cleanup map_convert bag_stitch_map vo_rgbd_node load_saved_map.py reflector_absolute_node.py reflector_map_config.py synthetic_publisher.py planar_vo.py vo_ground_node.py"
-OWNED_BY_OTHERS="launch/reflector_pair.launch"
 
 step "dpkg -i (dependencies forced: the vendor packages named in Depends are not in this image)"
 if dpkg -i --force-depends "$DEB" >/tmp/dpkg_i.log 2>&1; then ok "dpkg -i --force-depends"; else bad "dpkg -i"; cat /tmp/dpkg_i.log; fi
@@ -135,13 +122,10 @@ p=$(rospack find rosiwit_slam_ros1 2>/dev/null || true)
 for f in $LIBS; do [ -s "$f" ] || bad "not installed: $f"; done
 for f in $EXP_BIN; do [ -s "$BIN/$f" ] || bad "not installed: $BIN/$f"; done
 n_shr=$(find "$SHR" -type f 2>/dev/null | wc -l); n_bin=$(find "$BIN" -type f 2>/dev/null | wc -l)
-# share: package.xml + every file of the source launch/ (minus the ones another package owns) and config/;
+# share: package.xml + every file of the source launch/ and config/;
 # bin: 6 native + 6 python executables
-exp_shr=$(( 1 + $(ls "$SRC/launch" | grep -v -x reflector_pair.launch | wc -l) + $(ls "$SRC/config" | wc -l) ))
+exp_shr=$(( 1 + $(ls "$SRC/launch" | wc -l) + $(ls "$SRC/config" | wc -l) ))
 [ "$n_shr" = "$exp_shr" ] && ok "$n_shr files under share/ (= package.xml + launch/ + config/ of the sources)" || bad "$n_shr files under share/ (expected $exp_shr): $(find "$SHR" -type f 2>/dev/null | tr '\n' ' ')"
-for f in $OWNED_BY_OTHERS; do
-  [ -e "$SHR/$f" ] && bad "$SHR/$f is shipped, but xzrobot-reflector-pair owns that path (dpkg -i of the second package fails with 'trying to overwrite')" || ok "$f not shipped (owned by xzrobot-reflector-pair)"
-done
 exp_bin=$(echo $EXP_BIN | wc -w)
 [ "$n_bin" = "$exp_bin" ] && ok "$n_bin files under lib/rosiwit_slam_ros1/ (6 native + 6 python executables)" || bad "$n_bin files under lib/rosiwit_slam_ros1/ (expected $exp_bin): $(find "$BIN" -type f 2>/dev/null | tr '\n' ' ')"
 
@@ -223,7 +207,7 @@ fi
 find "$BIN" -name '*.pyc' -delete 2>/dev/null; find "$BIN" -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null   # py_compile leftovers
 
 step "packaged data files are byte-identical to the sources; no CRLF"
-if (cd "$SRC" && { ls launch/* | grep -v '/reflector_pair.launch$' | xargs md5sum; md5sum package.xml config/*; }) | (cd "$SHR" && md5sum -c --quiet); then ok "package.xml, launch/* (minus reflector_pair.launch), config/* identical to the build sources"; else bad "packaged data files differ from the sources"; fi
+if (cd "$SRC" && { ls launch/* | xargs md5sum; md5sum package.xml config/*; }) | (cd "$SHR" && md5sum -c --quiet); then ok "package.xml, launch/*, config/* identical to the build sources"; else bad "packaged data files differ from the sources"; fi
 n=$(grep -rlIU $'\r' "$SHR" "$BIN" 2>/dev/null | wc -l)
 [ "$n" = 0 ] && ok "0 files contain CR" || bad "$n files contain CR: $(grep -rlIU $'\r' "$SHR" "$BIN" 2>/dev/null | tr '\n' ' ')"
 
