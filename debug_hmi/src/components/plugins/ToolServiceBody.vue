@@ -70,6 +70,7 @@ const SERVICE_OPTIONS = [
     name: '/task/start',
     template: '{\n  "request": "{\\"task_id\\":1,\\"map_name\\":\\"\\"}"\n}',
   },
+  { name: '/device/manual', template: '{\n  "request": "{\\"mode\\":0}"\n}' },
 ]
 
 const serviceName = ref(SERVICE_OPTIONS[0].name)

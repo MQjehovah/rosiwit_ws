@@ -45,6 +45,29 @@
     </div>
 
     <div class="common-section">
+      <div class="common-title">手动 / 自动</div>
+      <div class="tool-grid2">
+        <button
+          class="btn"
+          :disabled="serviceBusy"
+          title="调用通用服务 /device/manual，mode=0 切换手动模式"
+          @click="doSetManualMode(0)"
+        >
+          切换手动
+        </button>
+        <button
+          class="btn"
+          :disabled="serviceBusy"
+          title="调用通用服务 /device/manual，mode=1 切换自动模式"
+          @click="doSetManualMode(1)"
+        >
+          切换自动
+        </button>
+      </div>
+      <p v-if="modeError" class="tool-note warn-text">{{ modeError }}</p>
+    </div>
+
+    <div class="common-section">
       <div class="common-title">定位 / 目标点</div>
       <div class="tool-row">
         <button
@@ -157,6 +180,7 @@ const tasks = ref<CommonTask[]>([])
 const selectedTaskId = ref('')
 const tasksLoading = ref(false)
 const tasksError = ref('')
+const modeError = ref('')
 const selectedTask = computed(
   () => tasks.value.find((t) => taskKey(t) === selectedTaskId.value) || null,
 )
@@ -277,6 +301,25 @@ async function doReturnStation(): Promise<void> {
   if (!window.confirm('调用服务 /nav/charge 让机器人返回工作站？')) return
   try {
     await callService('/nav/charge', { request: '' })
+  } catch {
+    /* 已写入日志 */
+  }
+}
+
+async function doSetManualMode(mode: 0 | 1): Promise<void> {
+  if (serviceBusy.value) return
+  const label = mode === 0 ? '手动' : '自动'
+  if (!window.confirm(`调用服务 /device/manual 切换到${label}模式？`)) return
+  try {
+    const res = await callService('/device/manual', { request: JSON.stringify({ mode }) }, 10000)
+    const body = parseCommonResponse(res)
+    if (body && body.success === false) {
+      modeError.value = body.message || `切换${label}模式失败`
+      pushLog('error', modeError.value)
+    } else {
+      modeError.value = ''
+      pushLog('info', `已请求切换${label}模式`)
+    }
   } catch {
     /* 已写入日志 */
   }
