@@ -8,7 +8,7 @@
 namespace fs=std::filesystem;
 void check(bool ok, const std::string &msg) { if (!ok) throw std::runtime_error(msg); }
 
-void dump(const fs::path &dir, std::ofstream &summary, std::string scene, int budget) {
+void dump(const fs::path &dir, std::ofstream &summary, std::string scene, int budget, bool compact=false) {
   const bool rows=scene=="rows", strip=scene=="strip";
   const bool bar=rows || scene=="fixed" || scene=="hinged";
   const int w=rows?5:strip?6:8, h=rows?2:strip?3:bar?6:4;
@@ -27,10 +27,14 @@ void dump(const fs::path &dir, std::ofstream &summary, std::string scene, int bu
   ProcessGeometry g;
   g.brush_width=.5; g.bar_width=.81; g.brush_x=.3; g.bar_x=-.3;
   if(scene=="hinged" || rows) { g.arm=.25;g.swing_limit=.52; }
+  if(compact) {
+    check(rows,"700 mm fixture only applies to the rows replay");
+    g.brush_x=.20; g.bar_x=-.26; g.bar_width=.70;
+  }
   cleaning::WaterPickup pickup(g);
   WorkPreview preview;
   if(bar){
-    r.cfg.tool_offset_x=.3;r.cfg.recovery_x=-.3;r.cfg.recovery_width=.81;
+    r.cfg.tool_offset_x=g.brush_x;r.cfg.recovery_x=g.bar_x;r.cfg.recovery_width=g.bar_width;
     r.cfg.recovery_arm=g.arm;
     if(!rows)r.cfg.headland_width=1;
     preview=pickup.workPreview();
@@ -117,11 +121,16 @@ void dump(const fs::path &dir, std::ofstream &summary, std::string scene, int bu
 }
 
 int main(int argc,char**argv) {
-  if(argc!=2)return 2;
+  const bool compact=argc==3 && std::string(argv[2])=="--rows-700";
+  if(argc!=2 && !compact)return 2;
   fs::create_directories(argv[1]);
   std::ofstream f(fs::path(argv[1])/"metrics.csv");
   f.exceptions(std::ios::badbit|std::ios::failbit);
   f<<"scene,width,height,inset,uncovered_m2,variant,candidates,new_m2,overlap_m2,transit_m,pivots,starts,seconds,length_m,planning_ms,budget_reached\n"<<std::setprecision(10);
+  if(compact) {
+    dump(argv[1],f,"rows",2000,true);
+    return 0;
+  }
   for(auto scene:{"room","island","body","margin","strip","fixed","hinged","rows"})
     for(int ms:{0,2000})dump(argv[1],f,scene,ms);
 }

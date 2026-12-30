@@ -22,7 +22,9 @@ w,h=A4
 pad=37
 W=w-2*pad
 c=Canvas(str(output),pagesize=A4,pageCompression=1)
-c.setTitle("面向清洁的区域覆盖规划器 | 设计与测试说明")
+biz=md.stem=="navigation-cleaning-business-design"
+headline="面向清洁业务的导航系统设计" if biz else "面向清洁的区域覆盖规划器"
+c.setTitle(headline+" | 设计与测试说明")
 c.setAuthor("ROSIWIT Navigation")
 pages=re.split(r'^## ',md.read_text(encoding='utf8'),flags=re.M)[1:]
 def label(x,y,msg,size=10,fg=ink,font='R',right=False):
@@ -66,6 +68,7 @@ def block(s,scale):
                     ('TOPPADDING',(0,0),(-1,-1),5*scale),('BOTTOMPADDING',(0,0),(-1,-1),5*scale),
                     ('LEFTPADDING',(0,0),(-1,-1),7),('RIGHTPADDING',(0,0),(-1,-1),7)]))
         return t
+    if biz and s.startswith('['):return para('随附材料    /    ' + '    ·    '.join(re.findall(r'\[(.*?)\]',s)),9.4,gray)
     if s.startswith('['):return para("随附材料    /    原始数据、绘图脚本、水扒接口和独立测试图",9.4,gray)
     return para(s,10.35*scale)
 
@@ -74,19 +77,19 @@ for idx,page in enumerate(pages,1):
     title=line[4:]
     start=h-108
     if idx==1:
-        title="面向清洁的区域覆盖规划器"
+        title=headline
         start-=16
     c.bookmarkPage(str(idx))
     c.addOutlineEntry(line,str(idx))
     label(pad,h-35,"ROSIWIT    /    NAVIGATION",9,teal,'B')
-    label(w-pad,h-35,"清洁导航    /    设计与测试说明      5c132891",9,gray,'R',True)
+    label(w-pad,h-35,"业务导航    /    设计评审      261a5b27" if biz else "清洁导航    /    设计与测试说明      5c132891",9,gray,'R',True)
     c.setFillColor(color(teal))
     c.rect(pad,h-51,28,2.3,fill=1,stroke=0)
     label(pad,h-85,title,23 if idx==1 else 20,ink,'B')
     if idx==1: label(pad,h-106,"应用范围  /  偏心差速清洁机器人     ·     规划、控制、业务联动与验收",10.5,gray)
     groups=content.strip().split('\n\n')
     for i in range(36):
-        scale=1.06-i*.01
+        scale=(1.15 if biz else 1.06)-i*.01
         items=[block(s.strip(),scale) for s in groups if s.strip()]
         heights=[p.wrap(W,h)[1] for p in items]
         available=start-57-sum(heights)
@@ -101,7 +104,7 @@ for idx,page in enumerate(pages,1):
         y-=gap
     c.setStrokeColor(color('#CCD8DF'))
     c.line(pad,43,w-pad,43)
-    label(pad,25,"区域覆盖规划器    /    算法测试与隔离仿真",8.5,gray)
+    label(pad,25,"清洁业务与导航接口    /    现状、目标与验收" if biz else "区域覆盖规划器    /    算法测试与隔离仿真",8.5,gray)
     label(w-pad,25,"%02d    /    %02d"%(idx,len(pages)),9,teal,'B',True)
     c.showPage()
 c.save()

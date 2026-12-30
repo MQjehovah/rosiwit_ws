@@ -46,3 +46,29 @@ python tools/cleaning_report/pdf.py docs/dev/navigation-cleaning-route-planner.m
 p1.cpp 输出 turns.csv、turn_path.csv、boundary.csv、adaptive.csv。换行测试 0 是默认停转，1 允许半圆，2 允许连续曲率，3 在模式 2 上叠加示例铰接模型的曲率上限。其余工具约束没有注入此组，适合隔离几何问题。贴边场景按 0 至 5 依次表示双门框、内凹角、外凸角、无支撑墙端、前景障碍和障碍贴近车体。自适应测试的 difference 为 -1 时表示未提供样本。上述探针不向设备下发指令。
 
 本次补充的 test_cleaning_p1.txt 含 11 个既有算法用例的运行记录。它属于 48 组 CTest 中的一组。用例通过不代表全部 P1 需求已实现。
+
+## 双刷盘和 700 mm 水扒回放
+
+[清洁业务导航设计 PDF](../../output/pdf/cleaning-business-design.pdf) 与 [五行动态回放](../../output/sweep-replay/sweeps.mp4) 使用新的设备尺寸。旧版 810 mm 数据留作历史对照。刷盘直径各 250 mm，盘心相对 base_link 为前 200 mm、左右各 125 mm。水扒回正中心后 260 mm。算例假定驱动轴与 base_link 重合、铰接臂长 250 mm、单侧限角 0.52 rad，未模拟实机外壳、吸水能力或滑移。
+
+沿用上方编译方式生成 export_cleaning，再在仓库根目录执行以下命令。新版参数只生成 rows 场景，使用独立目录以免覆盖旧实验。默认导出仍保持旧尺寸。代码已附新版轨迹，可直接跳到 Python 步骤。
+
+```bash
+"$B/export_cleaning" "$B/rows700" --rows-700
+cp "$B/rows700/rows_best_trace.csv" output/sweep-replay/rows_best_trace.csv
+```
+
+Python 需要 numpy、Pillow，生成视频需要 PATH 中有带 libx264 的 FFmpeg。按顺序执行以下命令。PDF 的 Markdown 源文件遵循仓库约定，仅保留在本机 docs/dev 下，重新排版另需 reportlab。
+
+```powershell
+py -3.12 tools/cleaning_report/replay.py output/sweep-replay/rows_best_trace.csv output/sweep-replay C:/Windows/Fonts/msyh.ttc C:/Windows/Fonts/msyhbd.ttc
+ffmpeg -loglevel error -y -i output/sweep-replay/sweeps.mp4 -filter_complex "fps=8,scale=864:-2:flags=lanczos,split[a][b];[a]palettegen=max_colors=128[p];[b][p]paletteuse=dither=bayer:bayer_scale=4" -loop 0 output/sweep-replay/sweeps.gif
+py -3.12 -B tools/cleaning_report/check_sweeps.py output/sweep-replay/rows_best_trace.csv output/sweep-replay/areas.csv C:/Windows/Fonts/msyh.ttc C:/Windows/Fonts/msyhbd.ttc
+python tools/cleaning_report/pdf.py docs/dev/navigation-cleaning-business-design.md output/pdf/cleaning-business-design.pdf C:/Windows/Fonts/Deng.ttf C:/Windows/Fonts/Dengb.ttf
+```
+
+rows_best_trace.csv 为现有单圆盘规划器的开刷窗口、轨迹、摆角和未收记录。replay.py 以两个圆盘扫掠，重新计算每格的最后刷洗和水扒穿越时间。可选 --diameter、--spacing、--stagger、--brush-y 单位为米，直径与横距相加应为 0.5。更改参数后请用独立输出目录。改变水扒或铰接几何需要同步修改 C++ 夹具和 Python 常量并重导轨迹。
+
+areas.csv 每行对应一帧，时间单位为秒，面积单位为平方米。brush_m2 和 bar_m2 分别是区内累计并集，waiting_m2 是刷后仍待水扒扫过的面积，recovered_m2 为已通过的刷洗面积。真实出水与有效吸水仍需业务反馈。末帧保持 1.6 秒，不重复记账。
+
+check_sweeps.py 只核验本次标准场景，检查每个转向采样没有区内待收格、逐帧面积相符、累计并集单调，并用两个重合大盘复算旧单圆近似。提供字体参数时同时生成 comparison.png。
