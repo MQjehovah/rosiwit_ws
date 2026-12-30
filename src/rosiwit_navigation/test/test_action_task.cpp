@@ -9,6 +9,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <limits>
 
 #include "rosiwit_navigation/nav_core/action_task.hpp"
 
@@ -154,6 +155,23 @@ TEST(TerminalAdjustMotion, RejectsCoincidentPose)
 {
   const Pose2D p(1.0, 2.0, 0.5);
   EXPECT_FALSE(planTerminalAdjustMotion(p, p).valid);
+}
+
+TEST(GoalAcceptance, AcceptsUnreachableSnappedGoalWithinTolerance)
+{
+  // Requested goal was in an obstacle and the planner snapped the endpoint
+  // 0.27m away: reaching that snapped endpoint is accepted instead of
+  // spinning forever.
+  EXPECT_TRUE(snappedGoalErrorAcceptable(true, 0.27, 0.06, 0.50));
+  EXPECT_TRUE(snappedGoalErrorAcceptable(true, 0.06, 0.06, 0.50));
+  EXPECT_TRUE(snappedGoalErrorAcceptable(true, 0.15, 0.06, 0.10));
+  // Do not accept a non-snapped goal that is outside normal tolerance.
+  EXPECT_FALSE(snappedGoalErrorAcceptable(false, 0.10, 0.06, 0.50));
+  // Even a snapped endpoint must stay within snap tolerance + goal tolerance.
+  EXPECT_FALSE(snappedGoalErrorAcceptable(true, 0.17, 0.06, 0.10));
+  EXPECT_FALSE(snappedGoalErrorAcceptable(true, 0.57, 0.06, 0.50));
+  EXPECT_FALSE(snappedGoalErrorAcceptable(true, std::numeric_limits<double>::quiet_NaN(),
+                                          0.06, 0.50));
 }
 
 TEST(ActionTask, Rotate180UsesShortestDirection)

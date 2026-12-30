@@ -9385,12 +9385,20 @@ private:
       const bool xy_reached = !current_path_.poses.empty() && isGoalReached();
       const bool navigate = action_task_.kind() == core::ActionKind::NAVIGATE;
       // A snapped endpoint may be reachable while the requested goal is not.
-      // Never chain the next task from an out-of-tolerance substitute.
-      if (navigate && xy_reached && goal_snapped_ &&
-          toCorePose(current_pose_).distanceTo(toCorePose(goal_pose_)) > goal_tolerance_xy_) {
-        ROS_WARN("[nav] reached snapped endpoint outside requested XY tolerance");
-        failTask(movebase::RESULT_PLAN_FAILED, "FAILED_GOAL_TOLERANCE");
-        return;
+      // Accept the substitute only when its error from the requested goal is
+      // within the planner's snap tolerance; otherwise keep the strict guard.
+      if (navigate && xy_reached && goal_snapped_) {
+        const double goal_err = toCorePose(current_pose_).distanceTo(toCorePose(goal_pose_));
+        if (!core::snappedGoalErrorAcceptable(true, goal_err, goal_tolerance_xy_,
+                                              planner_goal_tolerance_)) {
+          ROS_WARN("[nav] reached snapped endpoint outside requested XY tolerance (%.2fm)",
+                   goal_err);
+          failTask(movebase::RESULT_PLAN_FAILED, "FAILED_GOAL_TOLERANCE");
+          return;
+        }
+        ROS_INFO_THROTTLE(1.0,
+          "[nav] reached snapped endpoint %.2fm from requested goal (within %.2fm); accepting arrival",
+          goal_err, goal_tolerance_xy_ + planner_goal_tolerance_);
       }
       // Require low measured velocity on distinct odometry samples before
       // handing the base to the next action, including after a final pivot.
@@ -9465,12 +9473,25 @@ private:
           final_rotate_since_ = now;
           best_rotate_error_ = error;
         }
-        if (!safety_stopped &&
-            action_task_.kind() != core::ActionKind::ROTATE && final_rotate_timeout_ > 0 &&
+        if (action_task_.kind() != core::ActionKind::ROTATE && final_rotate_timeout_ > 0 &&
             (now-final_rotate_since_).toSec() > final_rotate_timeout_) {
-          ROS_WARN("[nav] final yaw stalled, remaining error %.3f rad",error);
-          failTask(movebase::RESULT_NO_PROGRESS,"FAILED_FINAL_YAW");
-          return;
+          const double goal_err =
+            toCorePose(current_pose_).distanceTo(toCorePose(goal_pose_));
+          if (navigate && goal_snapped_ &&
+              core::snappedGoalErrorAcceptable(true, goal_err, goal_tolerance_xy_,
+                                                planner_goal_tolerance_)) {
+            ROS_WARN("[nav] unreachable snapped goal: final yaw stalled (%.1fdeg), "
+                     "pose error %.2fm within %.2fm; accepting arrival",
+                     error * 57.2957795, goal_err,
+                     goal_tolerance_xy_ + planner_goal_tolerance_);
+            finishTask(movebase::RESULT_SUCCESS);
+            return;
+          }
+          if (!safety_stopped) {
+            ROS_WARN("[nav] final yaw stalled, remaining error %.3f rad",error);
+            failTask(movebase::RESULT_NO_PROGRESS,"FAILED_FINAL_YAW");
+            return;
+          }
         }
         publishRotationStep();
         return;

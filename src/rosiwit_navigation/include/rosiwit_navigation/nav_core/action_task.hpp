@@ -71,6 +71,13 @@ struct TerminalAdjustMotion
 TerminalAdjustMotion planTerminalAdjustMotion(const Pose2D & current,
                                                const Pose2D & goal);
 
+// A snapped endpoint comes from an unreachable requested goal.  Accept the
+// reached substitute when its distance from the requested goal stays within
+// the larger of normal goal tolerance and the planner's snap tolerance.
+bool snappedGoalErrorAcceptable(bool goal_snapped, double xy_error,
+                                double goal_tolerance,
+                                double planner_goal_tolerance);
+
 class ActionTask
 {
 public:

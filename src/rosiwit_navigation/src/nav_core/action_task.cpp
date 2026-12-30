@@ -54,6 +54,16 @@ TerminalAdjustMotion planTerminalAdjustMotion(const Pose2D & current,
   return out;
 }
 
+bool snappedGoalErrorAcceptable(bool goal_snapped, double xy_error,
+                                double goal_tolerance,
+                                double planner_goal_tolerance)
+{
+  if (!goal_snapped || !std::isfinite(xy_error)) { return false; }
+  const double limit = std::max(0.0, goal_tolerance) +
+                       std::max(0.0, planner_goal_tolerance);
+  return xy_error <= limit;
+}
+
 void ActionTask::reset()
 {
   status_ = ActionTaskStatus::IDLE;
