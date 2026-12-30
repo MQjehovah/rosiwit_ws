@@ -302,6 +302,106 @@ TEST(PurePursuit, PivotHoldsDirectionAcrossPiAndSettlesBeforeRelease)
   EXPECT_TRUE(coverageTurnStep(-0.02, 0.02, -1).settled);
 }
 
+TEST(PurePursuit, SharpCornerWithoutCoLocatedPivotIsLegBoundary)
+{
+  namespace core = rosiwit_navigation::core;
+  Path path;
+  auto add = [&](double x, double y, double th) {
+    PathPoint pp;
+    pp.pose = Pose2D(x, y, th);
+    pp.velocity_x = 0.5;
+    path.points.push_back(pp);
+  };
+  for (int i = 0; i <= 20; ++i) { add(0.05 * i, 0.0, 0.0); }
+  for (int i = 0; i < 20; ++i) { add(0.95 - 0.05 * i, 0.0, M_PI); }
+  EXPECT_TRUE(core::turnEvent(Pose2D(1.0, 0.0, 0.0), Pose2D(0.95, 0.0, M_PI)));
+  EXPECT_TRUE(core::turnEvent(Pose2D(0.0, 0.0, -M_PI / 2),
+                              Pose2D(0.05, 0.0, 0.0)));
+  EXPECT_FALSE(core::turnEvent(Pose2D(0.0, 0.0, 0.0),
+                               Pose2D(0.05 * std::cos(0.14), 0.05 * std::sin(0.14), 0.14)));
+  ASSERT_EQ(core::coverageLegEnd(path, 0), 20u);
+  ASSERT_EQ(core::coverageLegEnd(path, 21), 40u);
+}
+
+TEST(PurePursuit, SharpReverseCornerCompletesWithOffsetAxle)
+{
+  namespace core = rosiwit_navigation::core;
+  auto cfg = makeConfig();
+  cfg.max_accel_theta = cfg.max_accel_x = 0.8;
+  cfg.max_linear_velocity = 0.4;
+  cfg.min_lookahead_distance = 0.3;
+  cfg.control_dt = 0.1;
+  cfg.xy_goal_tolerance = 0.15;
+  Path path;
+  auto add = [&](double x, double y, double th) {
+    PathPoint pp;
+    pp.pose = Pose2D(x, y, th);
+    pp.velocity_x = 0.5;
+    path.points.push_back(pp);
+  };
+  for (int i = 0; i <= 20; ++i) { add(0.05 * i, 0.0, 0.0); }
+  for (int i = 0; i < 20; ++i) { add(0.95 - 0.05 * i, 0.0, M_PI); }
+  PurePursuitController c;
+  ASSERT_TRUE(c.initialize(cfg));
+  c.setPath(path);
+  size_t last = core::coverageLegEnd(path, 0);
+  c.setCoverageLeg(0, last);
+  // Axle offset: base origin circles around the fixed axle while rotating.
+  const double axle_offset = 0.13;
+  Pose2D pose(0.0, 0.0, 0.0);
+  auto circle_center = [&](const Pose2D & p) {
+    return std::make_pair(p.x - axle_offset * std::cos(p.theta),
+                          p.y - axle_offset * std::sin(p.theta));
+  };
+  VelocityCommand actual{}, delayed{};
+  int hold = 0, direction = 0, turns = 0;
+  bool rotating = false;
+  double rotated = 0.0;
+  for (int tick = 0; tick < 500 && !c.isGoalReached(pose); ++tick) {
+    VelocityCommand cmd{};
+    if (hold > 0) {
+      --hold;
+    } else if (rotating || (last + 1 < path.size() &&
+               c.remainingLegDistance() <= 0.10 &&
+               pose.distanceTo(path.points[last].pose) <= 0.10 &&
+               actual.linear_x < 0.12)) {
+      rotating = true;
+      const double err = std::remainder(path.points[last + 1].pose.theta - pose.theta,
+                                        2 * M_PI);
+      const auto step = core::coverageTurnStep(err, actual.angular_z, direction);
+      if (step.settled) {
+        size_t first = last + 1;
+        last = core::coverageLegEnd(path, first);
+        c.setCoverageLeg(first, last);
+        ++turns;
+        rotating = false;
+        direction = 0;
+        hold = 2;
+      } else {
+        if (step.direction) direction = step.direction;
+        cmd.angular_z = step.direction * std::min({1.0, 2 * std::fabs(err),
+          core::angularBrakeLimit(err, cfg.max_accel_theta, cfg.control_dt)});
+      }
+    } else {
+      cmd = c.computeVelocityCommand(pose, actual);
+    }
+    actual.linear_x += std::clamp(delayed.linear_x - actual.linear_x, -0.08, 0.08);
+    actual.angular_z += std::clamp(delayed.angular_z - actual.angular_z, -0.08, 0.08);
+    delayed = cmd;
+    const auto center = circle_center(pose);
+    const double nx = center.first + actual.linear_x * std::cos(pose.theta) * 0.1;
+    const double ny = center.second + actual.linear_x * std::sin(pose.theta) * 0.1;
+    pose.theta += 0.1 * actual.angular_z;
+    rotated += std::fabs(actual.angular_z) * 0.1;
+    pose.x = nx + axle_offset * std::cos(pose.theta);
+    pose.y = ny + axle_offset * std::sin(pose.theta);
+  }
+  EXPECT_EQ(turns, 1);
+  EXPECT_TRUE(c.isGoalReached(pose))
+      << pose.x << " " << pose.y << " " << pose.theta << " " << c.getDiagnostics();
+  EXPECT_LT(rotated, 2.5 * M_PI);
+}
+
 TEST(PurePursuit, SerpentineWithDelayedDifferentialDrive)
 {
   namespace core = rosiwit_navigation::core;

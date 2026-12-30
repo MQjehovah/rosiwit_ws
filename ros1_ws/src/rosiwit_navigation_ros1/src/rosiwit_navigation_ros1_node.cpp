@@ -8837,6 +8837,10 @@ private:
   {
     terminal_adjust_phase_ = TerminalAdjustPhase::OFF;
     terminal_adjust_phase_since_ = ros::Time();
+    // Terminal correction can take longer than final_rotate_timeout_. Do not
+    // leave the previous final-yaw timer armed for the next rotation.
+    final_rotate_since_ = ros::Time();
+    best_rotate_error_ = 0.0;
     if (reset_attempts) { terminal_adjust_attempts_ = 0; }
   }
 
@@ -8860,6 +8864,8 @@ private:
     ++terminal_adjust_attempts_;
     terminal_adjust_phase_ = TerminalAdjustPhase::SETTLE_START;
     terminal_adjust_phase_since_ = ros::Time::now();
+    final_rotate_since_ = ros::Time();
+    best_rotate_error_ = 0.0;
     ROS_INFO("[nav] final yaw aligned, %.2fm XY residual -> terminal correction attempt %d",
              dist, terminal_adjust_attempts_);
     return true;
@@ -8875,7 +8881,9 @@ private:
     }
     terminal_adjust_origin_ = p;
     terminal_adjust_drive_start_ = p;
-    terminal_adjust_final_yaw_ = p.theta;
+    terminal_adjust_final_yaw_ = core::terminalAdjustTargetYaw(
+        !goal_pose_.header.frame_id.empty(),
+        yawFromQuat(goal_pose_.pose.orientation), p.theta);
     terminal_adjust_motion_heading_ = plan.motion_heading;
     terminal_adjust_robot_heading_ = plan.robot_heading;
     terminal_adjust_drive_sign_ = plan.reverse ? -1 : 1;
@@ -8940,8 +8948,10 @@ private:
         const core::Pose2D g = toCorePose(goal_pose_);
         const double goal_yaw = yawFromQuat(goal_pose_.pose.orientation);
         const double yaw_err = std::fabs(normalizeAngle(goal_yaw - p.theta));
+        const double yaw_tol = core::terminalYawTolerance(
+            goal_tolerance_yaw_, movebase_goal_yaw_tolerance_);
         if (p.distanceTo(g) <= goal_tolerance_xy_ &&
-            yaw_err <= goal_tolerance_yaw_) {
+            yaw_err <= yaw_tol) {
           resetTerminalAdjustment(/*reset_attempts=*/false);
           publishCommand(zero);
           finish_tick();
@@ -9065,8 +9075,10 @@ private:
         const core::Pose2D g = toCorePose(goal_pose_);
         const double goal_yaw = yawFromQuat(goal_pose_.pose.orientation);
         const double yaw_err = std::fabs(normalizeAngle(goal_yaw - p.theta));
+        const double yaw_tol = core::terminalYawTolerance(
+            goal_tolerance_yaw_, movebase_goal_yaw_tolerance_);
         if (p.distanceTo(g) <= goal_tolerance_xy_ &&
-            yaw_err <= goal_tolerance_yaw_) {
+            yaw_err <= yaw_tol) {
           ROS_INFO("[nav] terminal correction complete: residual %.3fm",
                    p.distanceTo(g));
           resetTerminalAdjustment(/*reset_attempts=*/false);

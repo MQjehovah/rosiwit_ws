@@ -64,6 +64,24 @@ bool snappedGoalErrorAcceptable(bool goal_snapped, double xy_error,
   return xy_error <= limit;
 }
 
+double terminalYawTolerance(double goal_tolerance_yaw,
+                            double task_goal_yaw_tolerance)
+{
+  const double nav_tol = std::isfinite(goal_tolerance_yaw)
+      ? std::max(0.0, goal_tolerance_yaw) : 0.0;
+  const double task_tol = std::isfinite(task_goal_yaw_tolerance)
+      ? std::max(0.0, task_goal_yaw_tolerance) : 0.0;
+  if (nav_tol <= 0.0) { return task_tol; }
+  if (task_tol <= 0.0) { return nav_tol; }
+  return std::min(nav_tol, task_tol);
+}
+
+double terminalAdjustTargetYaw(bool goal_valid, double goal_yaw,
+                               double fallback_yaw)
+{
+  return (goal_valid && std::isfinite(goal_yaw)) ? goal_yaw : fallback_yaw;
+}
+
 void ActionTask::reset()
 {
   status_ = ActionTaskStatus::IDLE;

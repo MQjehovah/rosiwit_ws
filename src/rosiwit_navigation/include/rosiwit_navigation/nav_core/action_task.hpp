@@ -78,6 +78,17 @@ bool snappedGoalErrorAcceptable(bool goal_snapped, double xy_error,
                                 double goal_tolerance,
                                 double planner_goal_tolerance);
 
+// Terminal correction must use the same (or stricter) yaw acceptance as the
+// action task, otherwise it can declare completion while the task still sees
+// an out-of-tolerance final heading and immediately fails on the stale timer.
+double terminalYawTolerance(double goal_tolerance_yaw,
+                            double task_goal_yaw_tolerance);
+
+// Rotate back to the requested goal heading after a terminal correction move,
+// falling back to the start heading only when no valid goal yaw is available.
+double terminalAdjustTargetYaw(bool goal_valid, double goal_yaw,
+                               double fallback_yaw);
+
 class ActionTask
 {
 public:

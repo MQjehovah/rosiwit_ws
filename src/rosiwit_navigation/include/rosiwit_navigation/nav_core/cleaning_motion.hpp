@@ -142,8 +142,16 @@ inline bool freshCommand(uint64_t generation, uint64_t current, int64_t start_ms
 }
 
 // Geometry only. A speed of zero may be a normal braking sample.
+// Coverage rows/headland corners can also be emitted as a short step with a
+// sharp heading change instead of a co-located pivot point. Treat those as
+// leg boundaries so the rotation executor handles them in place; otherwise
+// PurePursuit chases a lookahead point across the cusp and can spin forever,
+// especially around an offset drive axle.
 inline bool turnEvent(const Pose2D & a, const Pose2D & b) {
-  return a.distanceTo(b) < 1e-3 && std::fabs(std::remainder(b.theta-a.theta,2*M_PI)) > 1e-3;
+  const double d = a.distanceTo(b);
+  const double dyaw = std::fabs(std::remainder(b.theta - a.theta, 2*M_PI));
+  if (d < 1e-3) { return dyaw > 1e-3; }
+  return d < 0.10 && dyaw > 1.0;
 }
 
 // Last point of the translating leg, before any co-located yaw change.

@@ -174,6 +174,17 @@ TEST(GoalAcceptance, AcceptsUnreachableSnappedGoalWithinTolerance)
                                           0.06, 0.50));
 }
 
+TEST(TerminalAdjustTarget, UsesStrictestYawToleranceAndGoalYaw)
+{
+  EXPECT_DOUBLE_EQ(terminalYawTolerance(0.10, 0.05), 0.05);
+  EXPECT_DOUBLE_EQ(terminalYawTolerance(0.05, 0.10), 0.05);
+  EXPECT_DOUBLE_EQ(terminalYawTolerance(-0.10, 0.05), 0.05);
+  EXPECT_DOUBLE_EQ(terminalAdjustTargetYaw(true, -1.486, -1.40), -1.486);
+  EXPECT_DOUBLE_EQ(terminalAdjustTargetYaw(false, -1.486, -1.40), -1.40);
+  EXPECT_DOUBLE_EQ(terminalAdjustTargetYaw(
+      true, std::numeric_limits<double>::quiet_NaN(), -1.40), -1.40);
+}
+
 TEST(ActionTask, Rotate180UsesShortestDirection)
 {
   ActionTask task;
