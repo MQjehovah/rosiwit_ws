@@ -79,6 +79,141 @@ def backproject_to_ground(uvs, K, R_bc, t_bc,
     return out
 
 
+def mei_undistort_normalized(u, v, K, dist):
+    """Pixel -> undistorted normalized image point using MEI radial-tangential model.
+
+    K = (fx, fy, cx, cy), dist = [k1, k2, p1, p2] (skew is assumed zero, which
+    matches the frozen fisheye calibration).
+    """
+    fx, fy, cx, cy = [float(x) for x in K]
+    if len(dist) < 4:
+        return None
+    k1, k2, p1, p2 = [float(x) for x in dist[:4]]
+    if fx <= 0.0 or fy <= 0.0:
+        return None
+    u = float(u)
+    v = float(v)
+    if not (_finite(u) and _finite(v)):
+        return None
+    xd = (u - cx) / fx
+    yd = (v - cy) / fy
+    x = xd
+    y = yd
+    residual = 1e9
+    for _ in range(50):
+        r2 = x * x + y * y
+        radial = 1.0 + k1 * r2 + k2 * r2 * r2
+        x_hat = x * radial + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x)
+        y_hat = y * radial + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y
+        ex = xd - x_hat
+        ey = yd - y_hat
+        residual = max(abs(ex), abs(ey))
+        if residual < 1e-13:
+            break
+        drad_dx = 2.0 * k1 * x + 4.0 * k2 * r2 * x
+        drad_dy = 2.0 * k1 * y + 4.0 * k2 * r2 * y
+        j11 = radial + x * drad_dx + 2.0 * p1 * y + 6.0 * p2 * x
+        j12 = x * drad_dy + 2.0 * p1 * x + 2.0 * p2 * y
+        j21 = y * drad_dx + 2.0 * p1 * x + 2.0 * p2 * y
+        j22 = radial + y * drad_dy + 6.0 * p1 * y + 2.0 * p2 * x
+        det = j11 * j22 - j12 * j21
+        if not _finite(det) or abs(det) < 1e-14:
+            return None
+        x += (j22 * ex - j12 * ey) / det
+        y += (-j21 * ex + j11 * ey) / det
+        if not (_finite(x) and _finite(y)):
+            return None
+    if residual > 1e-7:
+        return None
+    return (x, y)
+
+
+def mei_unproject_ray(uv, K, xi, dist):
+    """Pixel -> unit ray in camera optical frame, or None on invalid input."""
+    mx_my = mei_undistort_normalized(uv[0], uv[1], K, dist)
+    if mx_my is None:
+        return None
+    mx, my = mx_my
+    q = mx * mx + my * my
+    a = 1.0 - xi * xi
+    z = 1.0
+    if abs(xi) >= 1e-9:
+        if a <= 1e-12:
+            return None
+        s = 1.0 + q * a
+        if s < 0.0:
+            return None
+        z = (1.0 - xi * math.sqrt(s)) / a
+    n = math.sqrt(mx * mx + my * my + z * z)
+    if n < 1e-12 or not _finite(n):
+        return None
+    return (mx / n, my / n, z / n)
+
+
+def mei_project_ray(p_cam, K, xi, dist):
+    """Camera-frame 3D point -> pixel using MEI model, or None if behind/outside."""
+    px, py, pz = float(p_cam[0]), float(p_cam[1]), float(p_cam[2])
+    if not (_finite(px) and _finite(py) and _finite(pz)):
+        return None
+    r = math.sqrt(px * px + py * py + pz * pz)
+    if r < 1e-12:
+        return None
+    denom = pz + xi * r
+    if not _finite(denom) or denom <= 1e-9:
+        return None
+    mx = px / denom
+    my = py / denom
+    fx, fy, cx, cy = [float(x) for x in K]
+    if len(dist) < 4:
+        return None
+    k1, k2, p1, p2 = [float(x) for x in dist[:4]]
+    r2 = mx * mx + my * my
+    radial = 1.0 + k1 * r2 + k2 * r2 * r2
+    xd = mx * radial + 2.0 * p1 * mx * my + p2 * (r2 + 2.0 * mx * mx)
+    yd = my * radial + p1 * (r2 + 2.0 * my * my) + 2.0 * p2 * mx * my
+    u = fx * xd + cx
+    v = fy * yd + cy
+    if not (_finite(u) and _finite(v)):
+        return None
+    return (u, v)
+
+
+def backproject_mei_to_plane(uvs, K, xi, dist, R_bc, t_bc, plane_z,
+                             min_range=0.5, max_range=12.0):
+    """Project fisheye pixels onto a horizontal plane z=plane_z in base frame.
+
+    R_bc/t_bc describe base <- camera optical transform. Returns one entry per
+    input pixel: (x, y) on the plane or None if the ray is invalid/out of range.
+    """
+    if len(t_bc) < 3 or len(R_bc) < 3:
+        return [None for _ in uvs]
+    out = []
+    tx, ty, tz = float(t_bc[0]), float(t_bc[1]), float(t_bc[2])
+    pz = float(plane_z)
+    for uv in uvs:
+        ray = mei_unproject_ray(uv, K, xi, dist)
+        if ray is None:
+            out.append(None)
+            continue
+        rx = R_bc[0][0] * ray[0] + R_bc[0][1] * ray[1] + R_bc[0][2] * ray[2]
+        ry = R_bc[1][0] * ray[0] + R_bc[1][1] * ray[1] + R_bc[1][2] * ray[2]
+        rz = R_bc[2][0] * ray[0] + R_bc[2][1] * ray[1] + R_bc[2][2] * ray[2]
+        if not (_finite(rx) and _finite(ry) and _finite(rz)) or abs(rz) < 1e-6:
+            out.append(None)
+            continue
+        s = (pz - tz) / rz
+        if not _finite(s) or s <= 0.0 or s < min_range or s > max_range:
+            out.append(None)
+            continue
+        px = tx + s * rx
+        py = ty + s * ry
+        if not (_finite(px) and _finite(py)):
+            out.append(None)
+            continue
+        out.append((px, py))
+    return out
+
+
 def _fit_from_pairs(P, Q, idx):
     """Closed-form 2D rigid fit P ~= R(theta) Q + t on selected indices."""
     n = float(len(idx))
