@@ -802,7 +802,26 @@ export function setDisplayCache(id: string, enabled: boolean): void {
 // -------------------------------------------------------------- plugins
 
 const PLUGINS_KEY = 'hmi.plugins.v1'
+const LEGACY_COMMON_PLUGIN_IDS = [
+  'plugin-relocate',
+  'plugin-initialpose',
+  'plugin-navgoal',
+  'plugin-control',
+  'plugin-maps',
+]
 const PLUGIN_DEFS: PluginItem[] = [
+  {
+    id: 'plugin-common',
+    kind: 'common',
+    title: '常用功能',
+    topic: '',
+    enabled: true,
+    dock: 'left',
+    x: 16,
+    y: 16,
+    w: 340,
+    h: 420,
+  },
   {
     id: 'plugin-service',
     kind: 'service',
@@ -810,8 +829,8 @@ const PLUGIN_DEFS: PluginItem[] = [
     topic: '',
     enabled: true,
     dock: 'left',
-    x: 16,
-    y: 16,
+    x: 24,
+    y: 24,
     w: 320,
     h: 420,
   },
@@ -822,70 +841,10 @@ const PLUGIN_DEFS: PluginItem[] = [
     topic: '',
     enabled: true,
     dock: 'left',
-    x: 24,
-    y: 24,
-    w: 320,
-    h: 360,
-  },
-  {
-    id: 'plugin-initialpose',
-    kind: 'initialpose',
-    title: '初始位姿',
-    topic: '/initialpose',
-    enabled: true,
-    dock: 'left',
     x: 32,
     y: 32,
-    w: 300,
-    h: 180,
-  },
-  {
-    id: 'plugin-relocate',
-    kind: 'relocate',
-    title: '重定位',
-    topic: '/relocation',
-    enabled: true,
-    dock: 'left',
-    x: 40,
-    y: 40,
-    w: 300,
-    h: 180,
-  },
-  {
-    id: 'plugin-navgoal',
-    kind: 'navgoal',
-    title: '导航目标点',
-    topic: '/move_base_simple/goal',
-    enabled: true,
-    dock: 'left',
-    x: 48,
-    y: 48,
-    w: 300,
-    h: 180,
-  },
-  {
-    id: 'plugin-control',
-    kind: 'control',
-    title: '导航 / 建图控制',
-    topic: '',
-    enabled: true,
-    dock: 'left',
-    x: 56,
-    y: 56,
     w: 320,
-    h: 260,
-  },
-  {
-    id: 'plugin-maps',
-    kind: 'maps',
-    title: '地图管理',
-    topic: '/switch_map',
-    enabled: true,
-    dock: 'left',
-    x: 64,
-    y: 64,
-    w: 340,
-    h: 300,
+    h: 360,
   },
   {
     id: 'plugin-cache',
@@ -894,8 +853,8 @@ const PLUGIN_DEFS: PluginItem[] = [
     topic: '',
     enabled: true,
     dock: 'left',
-    x: 72,
-    y: 72,
+    x: 40,
+    y: 40,
     w: 340,
     h: 260,
   },
@@ -958,6 +917,17 @@ function loadPlugins(): PluginItem[] {
     if (!Array.isArray(parsed)) return out
     for (const item of out) {
       let saved = parsed.find((x: any) => x && x.id === item.id)
+      // 旧版 重定位 / 初始位姿 / 导航目标点 / 导航建图控制 / 地图管理 合并为 plugin-common,
+      // 迁移已有布局与开关 (任一旧插件启用则新插件启用)。
+      if (!saved && item.id === 'plugin-common') {
+        const legacy = LEGACY_COMMON_PLUGIN_IDS
+          .map((id) => parsed.find((x: any) => x && x.id === id))
+          .filter(Boolean)
+        if (legacy.length) {
+          const layout = legacy.find((x: any) => x.dock === 'canvas') || legacy[0]
+          saved = { ...layout, enabled: legacy.some((x: any) => x.enabled === true) }
+        }
+      }
       // 旧版“定位状态 / SLAM 状态 / 匹配透视”三个插件合并为 plugin-slam，迁移已有布局/开关
       if (!saved && item.id === 'plugin-slam') {
         const legacyIds = ['plugin-slamstate', 'plugin-match', 'plugin-status']
@@ -1038,8 +1008,7 @@ export function setPluginEnabled(id: string, enabled: boolean): void {
   const p = state.plugins.find((x) => x.id === id)
   if (!p) return
   p.enabled = enabled
-  if (!enabled && (p.kind === 'initialpose' || p.kind === 'relocate' || p.kind === 'navgoal') &&
-      state.poseTool === p.kind) {
+  if (!enabled && p.kind === 'common' && state.poseTool) {
     cancelPoseTool()
   }
   if (!isToolPluginKind(p.kind)) applyPluginSubscription(p)

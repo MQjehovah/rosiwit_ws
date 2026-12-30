@@ -49,7 +49,7 @@ const size = reactive({ w: 0, h: 0 })
 const canvasPlugins = computed(() => state.plugins.filter((p) => p.dock === 'canvas'))
 
 function autoHeight(p: PluginItem): boolean {
-  return !!p.collapsed || p.kind === 'relocate' || p.kind === 'initialpose' || p.kind === 'navgoal'
+  return !!p.collapsed || p.kind === 'common'
 }
 
 let observer: ResizeObserver | null = null

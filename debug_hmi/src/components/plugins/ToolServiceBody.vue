@@ -62,6 +62,9 @@ const SERVICE_OPTIONS = [
   { name: '/localization/relocalize', template: '{}' },
   { name: '/localization/set_initial_pose', template: '{}' },
   { name: '/update_map_operation', template: '{}' },
+  { name: '/start_task', template: '{}' },
+  { name: '/finish_task', template: '{}' },
+  { name: '/nav/charge', template: '{\n  "request": ""\n}' },
 ]
 
 const serviceName = ref(SERVICE_OPTIONS[0].name)

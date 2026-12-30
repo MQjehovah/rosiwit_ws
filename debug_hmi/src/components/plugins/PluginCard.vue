@@ -44,14 +44,9 @@
       <code v-if="plugin.topic">{{ plugin.topic }}</code>
     </div>
     <ResourceMonitorBody v-else-if="plugin.kind === 'resources'" />
+    <ToolCommonBody v-else-if="plugin.kind === 'common'" />
     <ToolServiceBody v-else-if="plugin.kind === 'service'" />
     <ToolDriveBody v-else-if="plugin.kind === 'drive'" />
-    <ToolPoseBody
-      v-else-if="plugin.kind === 'initialpose' || plugin.kind === 'relocate' || plugin.kind === 'navgoal'"
-      :tool="asPoseTool(plugin.kind)"
-    />
-    <ToolControlBody v-else-if="plugin.kind === 'control'" />
-    <ToolMapsBody v-else-if="plugin.kind === 'maps'" />
     <ToolCacheBody v-else-if="plugin.kind === 'cache'" />
     <div v-else-if="plugin.kind === 'status' && !state.slamTime" class="pc-empty">
       等待 {{ plugin.topic }}…
@@ -190,18 +185,16 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { state, togglePluginCollapsed, type PluginItem } from '../../ros/app'
-import { isToolPluginKind, type PoseTool } from '../../ros/poseTool'
+import { isToolPluginKind } from '../../ros/poseTool'
 import { robotStateLabel } from '../../ros/robotShadow'
 import SlamStateBody from './SlamStateBody.vue'
 import CombinedSlamBody from './CombinedSlamBody.vue'
 import MatchProbeBody from './MatchProbeBody.vue'
 import NavDebugBody from './NavDebugBody.vue'
 import ResourceMonitorBody from './ResourceMonitorBody.vue'
+import ToolCommonBody from './ToolCommonBody.vue'
 import ToolServiceBody from './ToolServiceBody.vue'
 import ToolDriveBody from './ToolDriveBody.vue'
-import ToolPoseBody from './ToolPoseBody.vue'
-import ToolControlBody from './ToolControlBody.vue'
-import ToolMapsBody from './ToolMapsBody.vue'
 import ToolCacheBody from './ToolCacheBody.vue'
 
 const props = defineProps<{ plugin: PluginItem; mode: 'sidebar' | 'canvas' }>()
@@ -214,10 +207,6 @@ const emit = defineEmits<{
 }>()
 
 const isTool = computed(() => isToolPluginKind(props.plugin.kind))
-
-function asPoseTool(kind: PluginItem['kind']): PoseTool {
-  return kind === 'relocate' || kind === 'navgoal' ? kind : 'initialpose'
-}
 
 const nowTick = ref(Date.now())
 let tickTimer: number | null = null

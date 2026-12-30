@@ -18,8 +18,11 @@ assert(typeof poseTool.movePluginOrder === 'function', 'movePluginOrder is expor
 assert(Array.isArray(poseTool.TOOL_PLUGIN_ORDER), 'TOOL_PLUGIN_ORDER is exported')
 
 if (typeof poseTool.isToolPluginKind === 'function') {
-  for (const kind of ['service', 'drive', 'initialpose', 'relocate', 'navgoal', 'control', 'maps', 'cache']) {
+  for (const kind of ['common', 'service', 'drive', 'cache']) {
     assert(poseTool.isToolPluginKind(kind) === true, `tool kind recognized: ${kind}`)
+  }
+  for (const kind of ['initialpose', 'relocate', 'navgoal', 'control', 'maps']) {
+    assert(poseTool.isToolPluginKind(kind) === false, `legacy fragmented kind removed: ${kind}`)
   }
   for (const kind of ['device', 'slam', 'nav', 'resources']) {
     assert(poseTool.isToolPluginKind(kind) === false, `data plugin kind is not tool: ${kind}`)
@@ -27,13 +30,12 @@ if (typeof poseTool.isToolPluginKind === 'function') {
 }
 
 if (Array.isArray(poseTool.TOOL_PLUGIN_ORDER)) {
-  assert(poseTool.TOOL_PLUGIN_ORDER[0] === 'service', 'generic service call is the first tool plugin')
+  assert(poseTool.TOOL_PLUGIN_ORDER[0] === 'common', 'common functions is the first tool plugin')
   assert(
-    poseTool.TOOL_PLUGIN_ORDER.indexOf('drive') === 1 &&
-      poseTool.TOOL_PLUGIN_ORDER.indexOf('initialpose') === 2 &&
-      poseTool.TOOL_PLUGIN_ORDER.indexOf('relocate') === 3 &&
-      poseTool.TOOL_PLUGIN_ORDER.indexOf('navgoal') === 4,
-    'device control, /initialpose, /relocation and nav goal are separate tool plugins',
+    poseTool.TOOL_PLUGIN_ORDER.indexOf('service') === 1 &&
+      poseTool.TOOL_PLUGIN_ORDER.indexOf('drive') === 2 &&
+      poseTool.TOOL_PLUGIN_ORDER.indexOf('cache') === 3,
+    'common functions consolidate pose, map, control and task helpers; generic service/drive/cache remain',
   )
 }
 

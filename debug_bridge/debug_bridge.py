@@ -150,6 +150,9 @@ ALLOWED_SERVICES = set(
         "/switch_map",
         "/localization/switch_map",
         "/update_map_operation",
+        "/start_task",
+        "/finish_task",
+        "/nav/charge",
     ]
 )
 

@@ -1,15 +1,6 @@
 // 调试 HMI 工具插件：插件分类、地图点选提示 / 确认文案、插件顺序调整（纯函数，可单测）。
 
-export const TOOL_PLUGIN_ORDER = [
-  'service',
-  'drive',
-  'initialpose',
-  'relocate',
-  'navgoal',
-  'control',
-  'maps',
-  'cache',
-] as const
+export const TOOL_PLUGIN_ORDER = ['common', 'service', 'drive', 'cache'] as const
 
 export type ToolPluginKind = (typeof TOOL_PLUGIN_ORDER)[number]
 export type PoseTool = 'initialpose' | 'relocate' | 'navgoal'
