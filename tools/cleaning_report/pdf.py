@@ -55,8 +55,9 @@ def block(s,scale):
         if "键名" in s:fmt=[.443,.157,.40]
         if "阶段" in rows[0][0] and len(rows[0])==3:fmt=[.195,.212,.593]
         if "规划输出" in rows[0][0]:fmt=[.30,.35,.35]
-        if "条件" in rows[0][0]:fmt=[.29,.15,.20,.36]
+        if "条件" in rows[0][0] and len(rows[0])==4:fmt=[.29,.15,.20,.36]
         if "事项" in rows[0][0]:fmt=[.18,.25,.57]
+        if "能力" in rows[0][0]:fmt=[.15,.42,.43]
         cells=[[para(v.strip(),9.25*scale,ink if i else '#FFFFFF',not i) for v in row] for i,row in enumerate(rows)]
         t=Table(cells,colWidths=[v*W for v in fmt])
         t.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),color(ink)),

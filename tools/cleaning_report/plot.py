@@ -252,3 +252,77 @@ txt(f,.633,.342,"实际执行按待回收记录决定停止位置。",11,navy)
 txt(f,.633,.272,"橙点为铰点，虚线为摆动后的水扒。",11,navy)
 txt(f,.633,.202,"仿真臂长 0.25 m，实机需要重新标定。",11,navy)
 save(f,"08-geometry")
+
+# P1 probes are separate from the default route tests.
+turns=np.loadtxt(raw/"turns.csv",delimiter=",",skiprows=1)
+arc=np.loadtxt(raw/"turn_path.csv",delimiter=",",skiprows=1)
+assert turns[:,2].tolist()==[0,8,8,0] and turns[:,3].tolist()==[17,1,1,17]
+f=canvas("09","换行对照   /   加入收水曲率上限后，8 个连续换行全部回退",
+         "8 × 6 m，无障碍，边带 1 m。放大同一对相邻扫线的连接处，坐标单位为米。仅对照几何生成器。",6.65)
+for i,lab in enumerate(["默认停转","半圆换行","连续曲率换行","加入曲率上限"]):
+    x=.06+i*.236
+    txt(f,x,.712,lab,13,green,True)
+    txt(f,x,.646,"%d 段弧线   /   %d 次原地转向"%(turns[i,2],turns[i,3]),10.2)
+    a=f.add_axes([x,.186,.186,.411])
+    p=arc[arc[:,0]==i]
+    k=np.flatnonzero((p[:,4]==2)&(p[:,1]>7.86)&(p[:,2]<2.2))[0]
+    end=k+np.flatnonzero((p[k:,4]==2)&(p[k:,2]>2.55)&(p[k:,1]<7.43))[0]
+    pts=p[k-11:end+1]
+    a.plot(pts[:,1],pts[:,2],color=navy,lw=2)
+    idx=(pts[:,4]!=2)
+    q=pts[np.where(idx)[0][0]-1:np.where(idx)[0][-1]+1]
+    a.plot(q[:,1],q[:,2],color=orange if i in [0,3] else green,lw=3,marker="o" if i in [0,3] else None,ms=2)
+    for yy,xx,sign in ((2.125,7.68,1),(2.575,7.61,-1)):
+        a.annotate("",xy=(xx+.12*sign,yy),xytext=(xx,yy),
+                   arrowprops=dict(arrowstyle="-|>",color=navy,mutation_scale=13))
+    a.set(xlim=(7.45,8.55),ylim=(1.94,2.78),xticks=[7.5,8,8.5],yticks=[2.,2.35,2.7],aspect="equal")
+    a.grid(True,lw=.55,c="#DCE6EC")
+    a.tick_params(labelsize=8,colors=gray)
+    for sp in a.spines.values():sp.set_color("#A3B4C3")
+    txt(f,x,.177,"全程 %.2f m"%turns[i,6],11,gray)
+txt(f,.06,.089,"首对行距 0.45 m，半圆曲率约 4.44 /m。该铰接模型的示例上限为 1.875 /m，不能靠降低车速解决。",11.5,navy,True)
+save(f,"09-turns")
+
+edge=list(csv.DictReader((raw/"boundary.csv").open()))
+f=canvas("10","贴边指令   /   对称墙面产生镜像转向，失去可靠墙面时停止",
+         "直接调用 followBoundary，输入左右镜像的合成扫描点。采用 500 mm 刷盘和 40 mm 车体最小间隙。",6.5)
+rows=["双门框","内凹角","外凸角","无支撑墙端","前景障碍","障碍贴近车体"]
+for k,v in enumerate(["v","w"]):
+    x=.142+k*.465
+    txt(f,x,.679,"线速度  /  m/s" if not k else "角速度  /  rad/s",12,green,True)
+    a=f.add_axes([x,.15,.335,.485])
+    for side,c,y in [("1",green,-.16),("-1",blue,.16)]:
+        values=[float(r[v]) for r in edge if r["side"]==side]
+        a.barh(np.arange(6)+y,values,height=.27,color=c,label="左墙" if side=="1" else "右墙")
+        for j,num in enumerate(values):
+            if num:a.text(num+(1 if num>0 else -1)*(.004 if not k else .018),j+y,("%g"%num),size=8,color=c,ha="left" if num>0 else "right",va="center")
+            elif side=="1":a.text(.004 if not k else .02,j,"0",va="center",fontsize=10,color=gray)
+    a.set_xlim((-.005,.185) if not k else (-.55,.55))
+    a.axvline(0,color=gray,lw=.75)
+    a.set_yticks(np.arange(6),labels=rows if not k else [""]*6,fontproperties=font)
+    a.invert_yaxis()
+    a.spines[:].set_visible(False)
+    a.tick_params(length=0,labelsize=10,colors=gray,pad=7)
+    a.grid(axis="x",alpha=.2)
+f.legend(handles=[Patch(fc=green,label="左墙"),Patch(fc=blue,label="右墙")],loc="lower center",
+         bbox_to_anchor=(.5,.012),ncol=2,frameon=False,prop=FontProperties(fname=str(regular),size=11))
+txt(f,.945,.68,"单帧候选指令，未验证完整回接。",9.5,gray,False,"right")
+save(f,"10-boundary")
+
+slip=np.loadtxt(raw/"adaptive.csv",delimiter=",",skiprows=1)
+f=canvas("11","打滑反馈   /   触发限幅后，即使反馈中断也不会立即放开",
+         "10 Hz 合成输入，偏航角速度残差 0.8 rad/s，试验阈值 0.25 rad/s。图中纵轴为限幅比例，不是实测车速。",6.15)
+a=f.add_axes([.09,.177,.855,.47])
+a.axvspan(2,3.2,fc="#FFE4B1");a.axvspan(3.2,4.8,fc="#DCE6EF")
+for k,lab,c in [(2,"线速度",green),(3,"角速度",blue),(4,"加速度",orange),(5,"置信度",gray)]:
+    a.plot(slip[:,0],slip[:,k],color=c,lw=2.2 if k!=5 else 1.5,ls="-" if k!=5 else "--",label=lab)
+a.set(xlim=(0,14),ylim=(-.04,1.08),yticks=[0,.25,.5,.75,1])
+a.set_yticklabels(["0","25%","50%","75%","100%"])
+a.set_xlabel("时间  /  s",fontproperties=font,fontsize=10.5)
+a.spines[["top","right","left"]].set_visible(False)
+a.grid(axis="y",lw=.6,alpha=.35)
+a.tick_params(labelsize=10,colors=gray)
+for t,lab in [(2.6,"高残差"),(4,"断流"),(9.5,"恢复正常输入，缓慢解除限制")]:
+    a.text(t,1.15,lab,fontproperties=font,color=navy,fontsize=10,ha="center")
+a.legend(loc="upper right",bbox_to_anchor=(1.02,-.15),ncol=4,frameon=False,prop=FontProperties(fname=str(regular),size=10))
+save(f,"11-adaptive")

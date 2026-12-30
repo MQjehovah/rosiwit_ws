@@ -15,6 +15,10 @@ ctest --test-dir "$B" --output-on-failure
 g++ -O2 -std=c++17 $(sed -n 's/^CXX_INCLUDES = //p' "$B/CMakeFiles/test_cleaning_routes.dir/flags.make") \
     tools/cleaning_report/export.cpp "$B/librosiwit_navigation.a" -lgtest -pthread -o "$B/export_cleaning"
 "$B/export_cleaning" raw
+g++ -O2 -std=c++17 $(sed -n 's/^CXX_INCLUDES = //p' "$B/CMakeFiles/test_cleaning_routes.dir/flags.make") \
+    tools/cleaning_report/p1.cpp "$B/librosiwit_navigation.a" -lgtest -pthread -o "$B/p1_probe"
+"$B/p1_probe" raw
+"$B/test_cleaning_p1"
 ```
 
 指标文件 raw/metrics.csv 中 base 只跑基准方向，best 的预算为 2000 ms。variant 为 -1 时该次规划无解，不输出路径文件。budget_reached 表示下一个候选因预算停止，基准模式的 1 符合预期。
@@ -35,3 +39,10 @@ python tools/cleaning_report/pdf.py docs/dev/navigation-cleaning-route-planner.m
 ```
 
 设计文档见 [区域覆盖规划器](../../docs/dev/navigation-cleaning-route-planner.md)。
+
+
+## P1 专项
+
+p1.cpp 输出 turns.csv、turn_path.csv、boundary.csv、adaptive.csv。换行测试 0 是默认停转，1 允许半圆，2 允许连续曲率，3 在模式 2 上叠加示例铰接模型的曲率上限。其余工具约束没有注入此组，适合隔离几何问题。贴边场景按 0 至 5 依次表示双门框、内凹角、外凸角、无支撑墙端、前景障碍和障碍贴近车体。自适应测试的 difference 为 -1 时表示未提供样本。上述探针不向设备下发指令。
+
+本次补充的 test_cleaning_p1.txt 含 11 个既有算法用例的运行记录。它属于 48 组 CTest 中的一组。用例通过不代表全部 P1 需求已实现。
