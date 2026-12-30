@@ -88,7 +88,7 @@ public:
   // Negative means terminate, zero means brake and wait for acknowledgement.
   int update(const rosiwit_navigation::core::Pose2D & pose,
              const rosiwit_navigation::core::ToolFeedback & f,ros::Time stamp,
-             ros::Time joint_stamp,double freshness) {
+             ros::Time joint_stamp,double freshness,bool work_allowed) {
     if (!active_) return 1;
     const auto now=ros::Time::now();
     if (overdue() || now<epoch_) return -1;
@@ -98,7 +98,7 @@ public:
     if (fresh) {
       if (!plugin_->observe({pose,now.toSec(),f.swing,f.brushing || f.spraying,f.collecting})) return -1;
       // Confirm collection before requesting the first brush pass.
-      const bool work=f.collecting && planned_ && !draining() && plugin_->primaryAllowed();
+      const bool work=work_allowed && f.collecting && planned_ && !draining() && plugin_->primaryAllowed();
       if (work!=primary_) { primary_=work; requested_=now; }
       notify(draining()?"DRAIN":(primary_?"WORK":"TRANSIT"),primary_);
       if (stamp>requested_ && f.collecting && f.brushing==primary_ && (!f.spraying || primary_)) {

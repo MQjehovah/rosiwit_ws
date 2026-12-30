@@ -664,6 +664,8 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     pnh_.param("coverage_order_budget_ms", coverage_config_.order_budget_ms, 20.);
     pnh_.param("coverage_compensate_tool", coverage_config_.compensate_tool, false);
     pnh_.param("coverage_async_plan", coverage_async_, false);
+    pnh_.param("coverage_cleaning_routes", coverage_config_.cleaning_routes, false);
+    pnh_.param("coverage_route_budget_ms", coverage_config_.route_budget_ms, 250.);
     pnh_.param("coverage_edge_side", coverage_edge_side_, 0);
     pnh_.param("edge_supervision", edge_supervision_, false);
     pnh_.param("edge_boundary_transitions", edge_transitions_, false);
@@ -4497,6 +4499,10 @@ private:
                coverage_resolution_, info.resolution);
     }
 
+    action_speed_ = action_cmd_.speed > 0.01 ? action_cmd_.speed : coverage_max_speed_;
+    action_speed_ = std::min({action_speed_, coverage_max_speed_, max_velocity_x_});
+    coverage_config_.planning_speed=action_speed_;
+    coverage_config_.planning_yaw_rate=max_velocity_theta_;
     coverage_config_.sweep_width = coverage_sweep_width_;
     coverage_config_.turn_radius = coverage_turn_radius_;
     double headland_width = coverage_headland_width_;
@@ -4598,8 +4604,6 @@ private:
     coverage_has_target_ = false;
     last_clean_area_ = 0.0;
 
-    action_speed_ = action_cmd_.speed > 0.01 ? action_cmd_.speed : coverage_max_speed_;
-    action_speed_ = std::min({action_speed_, coverage_max_speed_, max_velocity_x_});
     if (coverage_controller_) {
       coverage_controller_->setVelocityLimit(action_speed_, max_velocity_theta_);
       coverage_controller_->reset();
@@ -5220,21 +5224,24 @@ private:
       ROS_INFO_THROTTLE(2.0, "[coverage] plan obstacles=%zu (moving=%zu) clearance=%.2fm",
                         plan_points.size(), live_points.size(), plan_clearance);
     }
+    core::WorkPreview preview;
+    if (constraint_.active() && coverage_config_.cleaning_routes && !coverage_future_.valid())
+      preview=constraint_->workPreview();
     if (!coverage_async_) {
-      have_route = plan_grid.buildRoute(pose,route,&legs,&order_report_) && route.size() >= 2;
+      have_route = plan_grid.buildRoute(pose,route,&legs,&order_report_,preview) && route.size() >= 2;
     } else if (!coverage_future_.valid()) {
       const auto epoch = coverage_epoch_;
       const auto revision = layout_revision_.load();
       coverage_state_ = "PLANNING";
       try {
         coverage_future_ = std::async(std::launch::async,
-          [grid=plan_grid,
+          [grid=std::move(plan_grid),preview=std::move(preview),
            pose,epoch,revision]() mutable {
             CoveragePlan plan;
             plan.start = pose;
             plan.epoch = epoch;
             plan.revision = revision;
-            plan.ok = grid.buildRoute(pose,plan.route,&plan.legs,&plan.order);
+            plan.ok = grid.buildRoute(pose,plan.route,&plan.legs,&plan.order,preview);
             return plan;
           });
       } catch (...) {
@@ -5315,7 +5322,8 @@ private:
       return true;
     };
     bool start_trimmed = false;
-    if (route.size() >= 4 && legs.size() == route.size()) {
+    // Do not discard the initial working rows selected by the cleaning planner.
+    if (!coverage_config_.cleaning_routes && route.size() >= 4 && legs.size() == route.size()) {
       const double first_hd = std::atan2(route[1].y - route[0].y,
                                          route[1].x - route[0].x);
       if (std::fabs(normalizeAngle(first_hd - pose.theta)) > 0.60) {
@@ -5501,6 +5509,16 @@ private:
        << "\"retry_cells\":" << quality.retries << ","
        << "\"verified_cells\":" << quality.verified << ","
        << "\"unresolved_cells\":" << quality.unresolved << ","
+       << "\"route_variant\":" << order_report_.variant << ","
+       << "\"route_candidates\":" << order_report_.candidates << ","
+       << "\"route_ms\":" << order_report_.planning_ms << ","
+       << "\"planned_new_m2\":" << order_report_.cleaning.new_area << ","
+       << "\"planned_overlap_m2\":" << order_report_.cleaning.overlap_area << ","
+       << "\"planned_transit_m\":" << order_report_.cleaning.transit_m << ","
+       << "\"planned_pivots\":" << order_report_.cleaning.pivots << ","
+       << "\"planned_starts\":" << order_report_.cleaning.starts << ","
+       << "\"planned_seconds\":" << order_report_.cleaning.seconds << ","
+       << "\"route_budget_reached\":" << order_report_.budget_reached << ","
        << "\"order_groups\":" << order_report_.partitions << ","
        << "\"order_ms\":" << order_report_.elapsed_ms << ","
        << "\"order_cost\":" << order_report_.cost << ","
@@ -8986,8 +9004,14 @@ private:
         failTask(movebase::RESULT_NO_PROGRESS,"FAILED_KINEMATIC_POSE_GAP");
         return;
       }
-      const int state=constraint_.update(toCorePose(current_pose_),tools_,clean_received_,
-                                        swing_stamp_,clean_timeout_);
+      // A coincident pivot and the next sweep share a position. Nearest
+      // station can already point to the new row while we're still rotating.
+      const bool at_turn=cov_next_turn_<coverage_route_.size() &&
+        pose.distanceTo(coverage_route_[cov_next_turn_])<.15;
+      const bool work_allowed=!coverage_active_ || (!coverage_route_.empty() &&
+        !cov_rot_engaged_ && !at_turn && now>=cov_rot_hold_until_ && now>=cov_backoff_until_);
+      const int state=constraint_.update(pose,tools_,clean_received_,swing_stamp_,
+                                        clean_timeout_,work_allowed);
       const bool stalled=!constraint_blocked_.isZero() &&
         (ros::Time::now()-constraint_blocked_).toSec()>2.;
       if (state<=0 || stalled) {

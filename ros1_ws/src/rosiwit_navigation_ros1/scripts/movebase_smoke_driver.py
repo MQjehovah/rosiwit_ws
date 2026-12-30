@@ -479,16 +479,26 @@ def stress(rounds, client, second, cancel_pub, map_pub):
 
 
 def pickup_test(client, mode):
+    import json
     from rosiwit_navigation_ros1.msg import CoveragePermit, KinematicRequest
     request = [None]
     phases = []
     runout_start = [None]
+    plans = []
+    unsafe_work = []
+
+    def on_status(msg):
+        status = json.loads(msg.data)
+        if status.get("route_candidates", 0) > 0:
+            plans.append(status)
     permission = rospy.Publisher("/navtest/nav/coverage_permit", CoveragePermit, queue_size=1)
 
     def on_request(msg):
         if not phases or phases[-1] != msg.phase:
             phases.append(msg.phase)
             print("process", msg.phase, msg.pending, msg.reason)
+            if msg.phase == "WORK" and abs(last_cmd["angular"]) > .1 and abs(last_cmd["linear"]) < .01:
+                unsafe_work.append(last_cmd["angular"])
         if msg.phase == "DRAIN" and runout_start[0] is None:
             runout_start[0] = base_position[0]
             if mode == "obstacle":
@@ -496,12 +506,13 @@ def pickup_test(client, mode):
         request[0] = msg
 
     listener = rospy.Subscriber("/navtest/nav/kinematic_request", KinematicRequest, on_request)
+    status_listener = rospy.Subscriber("/navtest/clean_part_status", String, on_status)
     rospy.sleep(.6)
     if mode == "follow":
         client.send_goal(make_goal(3, [(i*.1,0.,0.) for i in range(26)]))
     else:
         client.send_goal(make_goal(20, [(-1.,-.5,0.),(4.,-.5,0.),(4.,1.5,0.),(-1.,1.5,0.)]))
-    deadline = time.time()+38.
+    deadline = time.time()+(85. if mode == "rows" else 55.)
     while time.time()<deadline and client.get_state() in (0,1):
         msg = request[0]
         if msg is not None:
@@ -538,6 +549,14 @@ def pickup_test(client, mode):
               and request[0] is not None and request[0].pending == 0
               and 2.30 < base_position[0][0] <= 2.55, str((code,base_position[0])))
     else:
+        if rospy.get_param("/navtest/navtest/coverage_cleaning_routes", False):
+            check("planner evaluates collectible work", bool(plans)
+                  and plans[0]["planned_new_m2"] > 0 and plans[0]["planned_starts"] > 0,
+                  str([(p["route_variant"],p["route_candidates"]) for p in plans[:1]]))
+        if mode == "rows":
+            check("resumes brushing on next row", phases.count("WORK") >= 2
+                  and "TRANSIT" in phases[phases.index("WORK")+1:], str(phases))
+        check("no early brush request during pivot", not unsafe_work, str(unsafe_work))
         check("automatically requested runout", "WORK" in phases and "DRAIN" in phases, str(phases))
         origin = runout_start[0] or base_position[0]
         distance = math.hypot(base_position[0][0]-origin[0],base_position[0][1]-origin[1])

@@ -328,7 +328,9 @@ coverage_overlap: 0.0
 coverage_turn_radius: 0.0          # 换行横向间距的一半上限，0 禁用弧形换行
 coverage_headland_width: 1.0   # 大区域边环宽度 m（小区域自动关闭）；中心线距边界 0.5m，覆盖车体半宽 0.338m+安全余量（与 App 清洁路径边界一致）
 coverage_skip_rows: false
-coverage_async_plan: false
+coverage_async_plan: true         # 在独立快照上生成完整路线，控制线程保持停车并检查反馈
+coverage_cleaning_routes: true    # 比较扫线方向、进场顺序及收水余量，优先新增清洁面积
+coverage_route_budget_ms: 250.0   # 候选之间检查时间，至少完整计算原方向一次，0 只算原方向
 coverage_smooth_turns: false
 coverage_max_turn_curvature: 0.0   # 1/m，0 不额外约束
 coverage_optimize_order: false

@@ -8,7 +8,16 @@
 
 namespace rosiwit_navigation { namespace core {
 
+struct CleaningEstimate {
+  double new_area=0, overlap_area=0, transit_m=0, seconds=0;
+  size_t pivots=0, starts=0;
+};
+
 struct OrderReport {
+  CleaningEstimate cleaning;
+  int variant=-1, candidates=0;
+  bool budget_reached=false;
+  double planning_ms=0;
   size_t partitions = 0;
   double elapsed_ms = 0, cost = 0;
   bool selected = false, timeout = false, fallback = false;

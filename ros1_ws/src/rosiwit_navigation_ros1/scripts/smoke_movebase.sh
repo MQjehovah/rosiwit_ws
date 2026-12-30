@@ -103,12 +103,15 @@ if [ -n "${NAV_TEST_PICKUP:-}" ]; then
     case "$NAV_TEST_PICKUP" in
         fixed|follow|blocked|obstacle|stale)
             rosparam set /navtest/navtest/water_pickup/mount fixed || exit 2 ;;
-        hinged)
+        hinged|rows)
+            if [ "$NAV_TEST_PICKUP" = rows ]; then
+                rosparam set /navtest/navtest/coverage_complete_rate 0.23 || exit 2
+            fi
             # Synthetic calibration only, never loaded by a deployment.
             rosparam set /navtest/navtest/water_pickup/arm 0.25 || exit 2
             rosparam set /navtest/navtest/water_pickup/swing_limit 0.52 || exit 2 ;;
         invalid) ;;
-        *) echo "NAV_TEST_PICKUP expects fixed, hinged, follow, blocked, obstacle, stale or invalid"; exit 2 ;;
+        *) echo "NAV_TEST_PICKUP expects fixed, hinged, rows, follow, blocked, obstacle, stale or invalid"; exit 2 ;;
     esac
 fi
 case "${NAV_TEST_CONFINED:-}" in

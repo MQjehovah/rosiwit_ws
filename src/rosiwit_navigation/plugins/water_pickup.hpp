@@ -157,12 +157,38 @@ public:
     observed_=allowed_=failed_=false;
     reason_.clear();
   }
+  core::WorkPreview workPreview() const override {
+    WaterPickup seed(*this);
+    seed.reset();
+    seed.observed_=observed_;
+    seed.previous_=previous_;
+    return [seed=std::move(seed)](const core::Path & path,std::vector<bool> & work,double tol) {
+      WaterPickup trial(seed);
+      std::vector<size_t> indices;
+      if (!trial.schedule(path,work,tol,&indices)) return false;
+      work.resize(indices.size());
+      for (size_t i=0;i<indices.size();++i) work[i]=trial.canStart(indices[i]);
+      return std::find(work.begin(),work.end(),true)!=work.end();
+    };
+  }
   bool plan(const core::Path & path,const std::vector<bool> & working,double tolerance) override {
+    return schedule(path,working,tolerance,nullptr);
+  }
+private:
+  bool canStart(size_t at) const {
+    for (size_t i=at;i<stations_.size() &&
+         stations_[i].distance-stations_[at].distance<=.10;++i)
+      if (!stations_[i].work) return false;
+    return true;
+  }
+  bool schedule(const core::Path & path,const std::vector<bool> & working,double tolerance,
+                std::vector<size_t> * indices) {
     stations_.clear(); cursor_=0; allowed_=false;
     const auto & pts=path.points;
     if (!valid() || failed_ || pts.size()<2 || (!working.empty() && working.size()!=pts.size()) ||
         !std::isfinite(tolerance) || tolerance<0.) return fault("invalid_plan");
     stations_.push_back({pts.front().pose,0,false,observed_?previous_.joint_angle:0.});
+    if (indices) indices->push_back(0);
     double length=0.;
     for (size_t i=1;i<pts.size();++i) {
       const auto & a=pts[i-1].pose;
@@ -179,6 +205,7 @@ public:
         const double joint=articulate(prev.pose,p,prev.joint);
         stations_.push_back({p,length+d*j/n,work,joint,forward});
       }
+      if (indices) indices->push_back(stations_.size()-1);
       length+=d;
     }
     // Do not use a pivot, a reverse or an endpoint inside the stopping
@@ -192,6 +219,7 @@ public:
     if (!usable) return fault("no_collectible_pass");
     return true;
   }
+public:
   bool observe(const ProcessSample & input) override {
     ProcessSample sample=input;
     if (!g_.measured_joint) sample.joint_angle=observed_ ? previous_.joint_angle : 0.;
@@ -248,9 +276,7 @@ public:
       allowed_=s.work && best<.12 && std::fabs(wrap(s.pose.theta-p.theta))<.20;
       // Request shutoff before the edge of a feasible interval. The actual
       // primary/recovery acknowledgement still controls motion and history.
-      for (size_t i=cursor_;allowed_ && i<stations_.size() &&
-          stations_[i].distance-s.distance<=.10;++i)
-        if (!stations_[i].work) allowed_=false;
+      allowed_=allowed_ && canStart(cursor_);
       // A dry approach may have left the joint against a mechanical stop.
       // Check feasibility from the observed state before enabling the tool.
       if (allowed_ && !sample.primary) {

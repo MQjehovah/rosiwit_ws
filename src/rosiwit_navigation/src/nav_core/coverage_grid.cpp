@@ -36,6 +36,9 @@ bool CoverageGrid::initialize(const CostmapGridInfo & info,
                               const CoverageConfig & config)
 {
   retries_ = 0;
+  if (config.cleaning_routes && (!std::isfinite(config.route_budget_ms+config.planning_speed+
+      config.planning_yaw_rate) || config.route_budget_ms<0 || config.planning_speed<=0 ||
+      config.planning_yaw_rate<=0)) return ready_=false;
   if (!std::isfinite(info.resolution + config.recovery_arm + config.front +
                      config.rear + config.half_width + config.max_turn_curvature) ||
       config.front < 0 || config.rear < 0 || config.half_width < 0 ||
@@ -1037,23 +1040,125 @@ bool CoverageGrid::sweptClear(const Pose2D & a, const Pose2D & b) const
 }
 
 bool CoverageGrid::buildRoute(const Pose2D & pose, std::vector<Pose2D> & route,
-                              std::vector<CleaningLeg> * legs, OrderReport * report) const
+                              std::vector<CleaningLeg> * legs, OrderReport * report,
+                              const WorkPreview & preview) const
 {
-  OrderReport result;
-  bool ok = buildRouteImpl(pose,route,legs,config_.joint_order,result);
-  if (!ok && result.selected) {
-    // Never keep a cheaper ordering that failed the full swept body check.
-    result.selected = false;
-    result.fallback = true;
-    ok = buildRouteImpl(pose,route,legs,false,result);
+  using Clock = std::chrono::steady_clock;
+  const auto start=Clock::now();
+  auto elapsed=[&] { return std::chrono::duration<double,std::milli>(Clock::now()-start).count(); };
+  OrderReport best;
+  route.clear();
+  if (legs) legs->clear();
+  const double budget=std::clamp(config_.route_budget_ms,0.,2000.);
+  const double width=std::max(.001,config_.tool_width);
+  int evaluated=0;
+  bool expired=false;
+  double best_cost=std::numeric_limits<double>::infinity();
+  double baseline_area=0.;
+  // bit 0: perpendicular sweep, bit 1: opposite entry, bit 2: longer
+  // straight runouts in the headland. Always evaluate the legacy route.
+  for (int variant : {0,4,1,5,2,3,6,7}) {
+    if (variant && !config_.cleaning_routes) break;
+    if ((variant&4) && (!preview || config_.headland_width<=0)) continue;
+    if (variant && elapsed()>=budget) { expired=true; break; }
+    OrderReport candidate;
+    std::vector<Pose2D> path;
+    std::vector<CleaningLeg> labels;
+    bool ok=buildRouteImpl(pose,path,&labels,config_.joint_order && !(variant&2),candidate,variant);
+    if (!ok && candidate.selected) {
+      candidate.selected=false;
+      candidate.fallback=true;
+      ok=buildRouteImpl(pose,path,&labels,false,candidate,variant);
+    }
+    if (!ok) continue;
+    if (config_.cleaning_routes && !estimateRoute(pose,path,labels,preview,candidate.cleaning))
+      continue;
+    ++evaluated;
+    const auto & m=candidate.cleaning;
+    // Never reduce the baseline productive area. Price small gains against
+    // the time required to recover scattered misses (including approaches).
+    // A few rim pixels must not double the number of pivots on a long strip.
+    if (evaluated==1) baseline_area=m.new_area;
+    if (m.new_area<baseline_area) continue;
+    const double speed=std::max(.05,config_.planning_speed);
+    const double recovered=(m.new_area-baseline_area)/(width*speed);
+    const double cost=m.seconds + (.4*m.transit_m+.5*m.overlap_area/width)/speed +
+      m.starts-12.*recovered;
+    if (cost>=best_cost) continue;
+    best_cost=cost;
+    best=candidate;
+    best.variant=variant;
+    route.swap(path);
+    if (legs) legs->swap(labels);
   }
-  if (report) *report = result;
-  return ok;
+  best.candidates=evaluated;
+  best.planning_ms=elapsed();
+  best.budget_reached=expired;
+  if (report) *report=best;
+  return !route.empty();
+}
+
+bool CoverageGrid::estimateRoute(const Pose2D & pose, const std::vector<Pose2D> & route,
+    const std::vector<CleaningLeg> & legs, const WorkPreview & preview, CleaningEstimate & out) const
+{
+  if (legs.size()!=route.size() || route.empty()) return false;
+  Path path;
+  std::vector<bool> work;
+  path.points.reserve(route.size()+1);
+  work.reserve(route.size()+1);
+  path.points.emplace_back(pose);
+  work.push_back(false);
+  for (size_t i=0;i<route.size();++i) {
+    const double ds=route[i].distanceTo(path.points.back().pose);
+    path.points.emplace_back(route[i]);
+    path.points.back().velocity_x=ds<.001 ? 0. : 1.;
+    work.push_back(ds>=.001 && (legs[i]==CleaningLeg::Sweep || legs[i]==CleaningLeg::Edge));
+  }
+  // Plugin returns permissions at stations rather than incoming edges.
+  if (preview && (!preview(path,work,.15) || work.size()!=path.size())) return false;
+  std::vector<size_t> seen(cells_.size());
+  size_t added=0, repeated=0;
+  const double res=info_.resolution, radius=.5*config_.tool_width;
+  const double v=std::max(.05,config_.planning_speed), w=std::max(.05,config_.planning_yaw_rate);
+  const double offset=std::hypot(config_.tool_offset_x,config_.tool_offset_y);
+  bool active=false;
+  for (size_t i=1;i<path.size();++i) {
+    const auto & a=path.points[i-1].pose;
+    const auto & b=path.points[i].pose;
+    const double ds=a.distanceTo(b), angle=std::remainder(b.theta-a.theta,2*M_PI);
+    const bool brush=ds>=.001 && (preview ? work[i-1] : work[i]);
+    out.seconds+=std::max(ds/v,std::fabs(angle)/w);
+    if (ds<.001 && std::fabs(angle)>.05) { ++out.pivots; out.seconds+=.5; }
+    if (!brush) { active=false; out.transit_m+=ds; continue; }
+    if (!active) { ++out.starts; active=true; }
+    const int steps=std::max(1,static_cast<int>(std::ceil((ds+offset*std::fabs(angle))/res)));
+    for (int k=0;k<=steps;++k) {
+      const double t=double(k)/steps, h=a.theta+t*angle;
+      const double x=a.x+t*(b.x-a.x)+config_.tool_offset_x*std::cos(h)-config_.tool_offset_y*std::sin(h);
+      const double y=a.y+t*(b.y-a.y)+config_.tool_offset_x*std::sin(h)+config_.tool_offset_y*std::cos(h);
+      const double cx=(x-info_.origin.position.x)/res-.5,cy=(y-info_.origin.position.y)/res-.5;
+      const double r=radius/res;
+      const int x0=std::max(0,int(std::ceil(cx-r))),x1=std::min(int(info_.width)-1,int(std::floor(cx+r)));
+      const int y0=std::max(0,int(std::ceil(cy-r))),y1=std::min(int(info_.height)-1,int(std::floor(cy+r)));
+      for (int my=y0;my<=y1;++my) for (int mx=x0;mx<=x1;++mx) {
+        if ((mx-cx)*(mx-cx)+(my-cy)*(my-cy)>r*r) continue;
+        const int n=index(mx,my);
+        if (seen[n]==out.starts || dynamic_[n] ||
+            (cells_[n]!=CoverageCell::UNCOVERED && cells_[n]!=CoverageCell::COVERED)) continue;
+        if (cells_[n]==CoverageCell::UNCOVERED && !seen[n]) ++added;
+        else if (cells_[n]==CoverageCell::COVERED || seen[n]) ++repeated;
+        seen[n]=out.starts;
+      }
+    }
+  }
+  out.new_area=added*res*res;
+  out.overlap_area=repeated*res*res;
+  return added>0;
 }
 
 bool CoverageGrid::buildRouteImpl(const Pose2D & pose, std::vector<Pose2D> & route,
                                   std::vector<CleaningLeg> * legs, bool optimize,
-                                  OrderReport & report) const
+                                  OrderReport & report, int variant) const
 {
   route.clear();
   if (legs) legs->clear();
@@ -1357,7 +1462,7 @@ bool CoverageGrid::buildRouteImpl(const Pose2D & pose, std::vector<Pose2D> & rou
       }
     }
     if (x1 < x0 || y1 < y0) { continue; }
-    const bool along_x = (x1 - x0) >= (y1 - y0);
+    const bool along_x = ((x1 - x0) >= (y1 - y0)) != bool(variant&1);
     // 车心留边: 行线/端点都要离区域边界留一点, 否则控制超调一步就出界
     // (实测 4x3 区域行末冲到 x=2.62, 边界 2.0, 每次行末都 OUT_OF_AREA 卡住).
     // 清扫盘半径 sweep/2 >= 留边, 所以留边不吃覆盖面积.
@@ -1434,12 +1539,13 @@ bool CoverageGrid::buildRouteImpl(const Pose2D & pose, std::vector<Pose2D> & rou
         for (int step = 0; step <= std::max(sx1-sx0,sy1-sy0) && !need; ++step) {
           const int x = sx0+step*dx, y = sy0+step*dy;
           if (cells_[index(x,y)] == CoverageCell::UNCOVERED) { need = true; break; }
-          if (!config_.resweep_dirt || quality_.empty()) continue;
+          if (!config_.cleaning_routes && (!config_.resweep_dirt || quality_.empty())) continue;
           for (int offset = -half; offset <= half; ++offset) {
             const int xx = along_x ? x : x+offset, yy = along_x ? y+offset : y;
             if (!cellInBounds(xx,yy)) continue;
             const int ii = index(xx,yy);
-            if ((quality_[ii]&Retried) && cells_[ii] == CoverageCell::UNCOVERED) {
+            if ((config_.cleaning_routes || (quality_[ii]&Retried)) && reach[ii] &&
+                cells_[ii] == CoverageCell::UNCOVERED) {
               need = true;
               break;
             }
@@ -1813,7 +1919,7 @@ bool CoverageGrid::buildRouteImpl(const Pose2D & pose, std::vector<Pose2D> & rou
         strokes.push_back(std::make_pair(cellToWorld(sw.mx0, sw.my0),
                                          cellToWorld(sw.mx1, sw.my1)));
       }
-      if (reversed) {
+      if (reversed != bool(variant&2)) {
         std::reverse(strokes.begin(), strokes.end());
         for (auto & st : strokes) { std::swap(st.first, st.second); }
       }
@@ -1874,6 +1980,22 @@ bool CoverageGrid::buildRouteImpl(const Pose2D & pose, std::vector<Pose2D> & rou
     }
     for (auto st : strokes) {
       if (!report.selected && config_.compensate_tool) st=prepare(st);
+      if (variant&4) {
+        // Use available headland for recovery before pivoting. The plugin
+        // still determines the last permissible brush position on this leg.
+        const double h=std::atan2(st.second.y-st.first.y,st.second.x-st.first.x);
+        const double cap=std::min(headland,std::max(0.,config_.tool_offset_x-
+          config_.recovery_x+.5*config_.tool_width+.10));
+        const auto end=st.second;
+        for (double d=res;d<=cap;d+=res) {
+          Pose2D next(end.x+d*std::cos(h),end.y+d*std::sin(h),h);
+          int x,y;
+          if (!worldToCell(next.x,next.y,x,y) ||
+              dist[index(x,y)]<std::max(.15,config_.front) ||
+              !centerLineClear(st.second,next) || !sweptClear(st.second,next)) break;
+          st.second=next;
+        }
+      }
       bool arc_done = false;
       if (std::hypot(st.first.x - prev.x, st.first.y - prev.y) > 0.5 * res) {
         arc_done = (!report.selected || std::cos(st.first.theta-prev_heading)<-.9988) && appendArcTurn(prev, st.first, prev_heading);

@@ -1,5 +1,6 @@
 #pragma once
 #include "rosiwit_navigation/nav_core/types.hpp"
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -20,9 +21,14 @@ struct ProcessGeometry {
   bool measured_joint=false;
 };
 
+// A detached predictor for a planning worker. The in/out mask describes
+// the work permitted at each route pose. It never mutates the live task.
+using WorkPreview = std::function<bool(const Path &,std::vector<bool> &,double)>;
+
 class KinematicConstraint {
 public:
   virtual ~KinematicConstraint() = default;
+  virtual WorkPreview workPreview() const = 0;
   virtual bool valid() const = 0;
   virtual ProcessGeometry geometry() const = 0;
   virtual Footprint envelope() const = 0;

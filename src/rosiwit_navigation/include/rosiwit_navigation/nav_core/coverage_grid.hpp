@@ -18,6 +18,7 @@
 
 #include "rosiwit_navigation/nav_core/types.hpp"
 #include "rosiwit_navigation/nav_core/coverage_order.hpp"
+#include "rosiwit_navigation/nav_core/kinematic_constraint.hpp"
 
 namespace rosiwit_navigation
 {
@@ -46,6 +47,8 @@ struct CoverageConfig
   bool skip_rows = false;         // compare adjacent and odd/even connections
   bool smooth_turns = false, optimize_order = false, compensate_tool = false;
   bool joint_order = false;
+  bool cleaning_routes = false;
+  double route_budget_ms=250., planning_speed=.4, planning_yaw_rate=1.;
   double order_budget_ms = 20.;
   double max_turn_curvature = 0;
   // Conservative axle-frame box containing the chassis footprint.
@@ -186,7 +189,8 @@ public:
   /// "一次出完整 route, 再交给控制器" 架构.
   /// 返回 false = 没有剩余需要扫的行段.
   bool buildRoute(const Pose2D & pose, std::vector<Pose2D> & route,
-                  std::vector<CleaningLeg> * legs = nullptr, OrderReport * report = nullptr) const;
+                  std::vector<CleaningLeg> * legs = nullptr, OrderReport * report = nullptr,
+                  const WorkPreview & preview = {}) const;
   // 把 seed 所在的未覆盖连通块整体标成 BLOCKED (A* 规划失败时用).
   size_t markComponentBlocked(const Pose2D & seed);
 
@@ -209,7 +213,10 @@ public:
 
 private:
   bool buildRouteImpl(const Pose2D &, std::vector<Pose2D> &,
-                      std::vector<CleaningLeg> *, bool, OrderReport &) const;
+                      std::vector<CleaningLeg> *, bool, OrderReport &, int variant) const;
+  bool estimateRoute(const Pose2D &, const std::vector<Pose2D> &,
+                     const std::vector<CleaningLeg> &, const WorkPreview &,
+                     CleaningEstimate &) const;
   enum Quality : uint8_t { Pending = 1, Collected = 2, Wet = 4, Dirt = 8,
                            Retried = 16, Verified = 32, NeedsInspection = 64,
                            AwaitingBrush = 128 };
