@@ -1327,6 +1327,39 @@ bool CoverageGrid::buildRouteImpl(const Pose2D & pose, std::vector<Pose2D> & rou
         cur = nb;
       }
     }
+    // A disconnected headland arc can be walked from either end. The greedy
+    // nearest-neighbour walk picks a direction locally and may turn the body
+    // through a wall corner; pick the direction whose sharp turns satisfy the
+    // same swept-footprint check used to validate the final route.
+    const auto badSharpTurns = [&](const std::vector<std::pair<int, int>> & seg) {
+      if (seg.size() < 3) { return size_t{0}; }
+      const auto world = [&](size_t k) {
+        return cellToWorld(seg[k].first, seg[k].second);
+      };
+      Pose2D p0 = world(0), p1 = world(1);
+      double previous_heading = std::atan2(p1.y - p0.y, p1.x - p0.x);
+      size_t bad = 0;
+      for (size_t k = 2; k < seg.size(); ++k) {
+        const Pose2D a = world(k - 1), b = world(k);
+        const double heading = std::atan2(b.y - a.y, b.x - a.x);
+        if (std::fabs(std::remainder(heading - previous_heading, 2.0 * M_PI)) > 0.2) {
+          Pose2D from = a;
+          Pose2D to = b;
+          from.theta = previous_heading;
+          to.theta = heading;
+          if (!sweptClear(from, to)) { ++bad; }
+        }
+        previous_heading = heading;
+      }
+      return bad;
+    };
+    for (auto & seg : ring_segs) {
+      const size_t forward_bad = badSharpTurns(seg);
+      if (forward_bad == 0) { continue; }
+      auto reversed = seg;
+      std::reverse(reversed.begin(), reversed.end());
+      if (badSharpTurns(reversed) < forward_bad) { seg.swap(reversed); }
+    }
   }
 
   // ---- 3) 单元分解: x-monotone (Boustrophedon / Choset) ----

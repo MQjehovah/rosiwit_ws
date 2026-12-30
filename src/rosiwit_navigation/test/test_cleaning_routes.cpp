@@ -212,4 +212,46 @@ TEST(CleaningRoutes, FullRowChangeDrainsBeforePivotAndRestarts) {
     EXPECT_GE(starts,3u);
   }
 }
+
+TEST(CleaningRoutes, SplitHeadlandTurnsChooseSweptClearDirection) {
+  CostmapGridInfo info;
+  info.width=160; info.height=180; info.resolution=.05;
+  info.origin.position.x=-5.0; info.origin.position.y=-7.5;
+  std::vector<int8_t> map(static_cast<size_t>(info.width)*info.height, 0);
+  const auto markObstacle=[&](double x,double y) {
+    const int ix=static_cast<int>(std::floor((x-info.origin.position.x)/info.resolution));
+    const int iy=static_cast<int>(std::floor((y-info.origin.position.y)/info.resolution));
+    if (ix>=0 && iy>=0 && ix<static_cast<int>(info.width) && iy<static_cast<int>(info.height))
+      map[static_cast<size_t>(iy)*info.width+ix]=100;
+  };
+  // A wall cell tight to the lower-left headland corner rejects the wrong turn direction.
+  markObstacle(-4.13,-6.42);
+  CoverageConfig cfg;
+  cfg.sweep_width=.5; cfg.tool_width=.5; cfg.headland_width=1.0;
+  cfg.front=.644; cfg.rear=.262; cfg.half_width=.338; cfg.robot_inset=.338;
+  cfg.center_inset=0.0; cfg.obstacle_dilation=.1;
+  cfg.cleaning_routes=true; cfg.route_budget_ms=250.0;
+  cfg.planning_speed=.4; cfg.planning_yaw_rate=1.0;
+  const std::vector<Pose2D> polygon={{0.96746,-6.4421,0.0},{-3.88739,-6.65777,0.0},
+                                     {-4.03124,-0.18766,0.0},{0.787651,-0.0798264,0.0}};
+  CoverageGrid grid;
+  ASSERT_TRUE(grid.initialize(info,polygon,cfg));
+  grid.updateStaticObstacles(map);
+  // An unmapped return on the left headland splits the ring near the start and
+  // makes the greedy contour walker traverse the long remaining arc the other way.
+  const std::vector<Pose2D> obstacles={{-2.6945,-4.5959,0.0}};
+  grid.updateDynamicObstacles(obstacles,0.907);
+  const Pose2D start{-3.4951456,-2.9624146,-1.49724};
+  grid.clearDynamicAround(start,0.18);
+  std::vector<Pose2D> path; std::vector<CleaningLeg> legs; OrderReport report;
+  ASSERT_TRUE(grid.buildRoute(start,path,&legs,&report));
+  ASSERT_GE(path.size(),2u);
+  ASSERT_EQ(path.size(),legs.size());
+  Pose2D previous=start;
+  for (const auto & p:path) {
+    ASSERT_TRUE(grid.sweptClear(previous,p));
+    previous=p;
+  }
+  EXPECT_GE(report.candidates,1);
+}
 } // namespace

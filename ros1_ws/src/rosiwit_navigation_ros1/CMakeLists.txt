@@ -146,6 +146,13 @@ if(CATKIN_ENABLE_TESTING)
         target_link_libraries(test_movebase_protocol rosiwit_navigation)
     endif()
 
+    catkin_add_gtest(test_planner_config test/test_planner_config.cpp)
+    if(TARGET test_planner_config)
+        target_include_directories(test_planner_config PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/rosiwit_navigation/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    endif()
+
     # navi_cmd=3 多段: 段起始朝向 / 连接路径拼接去重
     catkin_add_gtest(test_follow_path_sequence
         test/test_follow_path_sequence.cpp)

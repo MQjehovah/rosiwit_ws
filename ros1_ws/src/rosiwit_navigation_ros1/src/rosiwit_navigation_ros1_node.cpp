@@ -90,6 +90,7 @@
 #include "rosiwit_navigation/nav_core/edge_transitions.hpp"
 #include "rosiwit_navigation/nav_core/confined_navigation.hpp"
 #include "constraint_host.hpp"
+#include "planner_config.hpp"
 #include "rosiwit_navigation/nav_core/path_centering.hpp"
 #include <xzrobot_ros_dependency/SlamInfo.h>
 #include <xzrobot_ros_dependency/VirtualObstacles.h>
@@ -988,15 +989,11 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
   {
     planner_strategy_ = nav_core::NavigationFactory::createPlanner(planner_name_);
     if (planner_strategy_) {
-      core::PlannerConfig cfg;
-      cfg.name = planner_name_;
-      cfg.resolution = 0.05;
-      cfg.max_iterations = planner_max_iterations_;
-      cfg.timeout = planner_timeout_;
-      cfg.allow_reverse = planner_allow_reverse_;
-      cfg.max_reverse_distance = planner_max_reverse_distance_;
-      cfg.start_relax_radius = planning_start_relax_radius_;
-      cfg.goal_tolerance = planner_goal_tolerance_;
+      const core::PlannerConfig cfg = rosiwit_navigation_ros1::makePlannerConfig(
+          planner_name_, planner_allow_reverse_, planner_max_iterations_,
+          planner_timeout_, planner_max_reverse_distance_,
+          planning_start_relax_radius_, planner_turn_step_deg_,
+          planner_goal_tolerance_, planner_heuristic_weight_);
       planner_strategy_->initialize(cfg);
       planner_strategy_->setInflationRadius(inflation_radius_);
       planner_strategy_->setRobotRadius(robot_radius_);
@@ -1015,15 +1012,11 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     // The async planner receives its snapshot only on the planning worker.
     async_planner_ = nav_core::NavigationFactory::createPlanner(planner_name_);
     if (async_planner_) {
-      core::PlannerConfig acfg;
-      acfg.name = planner_name_;
-      acfg.resolution = 0.05;
-      acfg.max_iterations = planner_max_iterations_;
-      acfg.timeout = planner_timeout_;
-      acfg.allow_reverse = planner_allow_reverse_;
-      acfg.max_reverse_distance = planner_max_reverse_distance_;
-      acfg.start_relax_radius = planning_start_relax_radius_;
-      acfg.goal_tolerance = planner_goal_tolerance_;
+      const core::PlannerConfig acfg = rosiwit_navigation_ros1::makePlannerConfig(
+          planner_name_, planner_allow_reverse_, planner_max_iterations_,
+          planner_timeout_, planner_max_reverse_distance_,
+          planning_start_relax_radius_, planner_turn_step_deg_,
+          planner_goal_tolerance_, planner_heuristic_weight_);
       async_planner_->initialize(acfg);
       async_planner_->setInflationRadius(inflation_radius_);
       async_planner_->setRobotRadius(robot_radius_);
@@ -1039,16 +1032,12 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
     // normal planner so recovery cannot change the main navigation policy.
     recovery_planner_ = nav_core::NavigationFactory::createPlanner("hybrid_astar");
     if (recovery_planner_) {
-      core::PlannerConfig rcfg;
-      rcfg.name = "hybrid_astar";
-      rcfg.resolution = 0.05;
-      rcfg.max_iterations = planner_max_iterations_;
-      rcfg.timeout = planner_timeout_ > 0.0 ?
-        std::min(planner_timeout_, 2.0) : 2.0;
-      rcfg.allow_reverse = true;
-      rcfg.reverse_only = true;
-      rcfg.start_relax_radius = recovery_start_relax_radius_;
-      rcfg.goal_tolerance = planner_goal_tolerance_;
+      const core::PlannerConfig rcfg = rosiwit_navigation_ros1::makePlannerConfig(
+          "hybrid_astar", true, planner_max_iterations_,
+          planner_timeout_ > 0.0 ? std::min(planner_timeout_, 2.0) : 2.0,
+          planner_max_reverse_distance_, recovery_start_relax_radius_,
+          planner_turn_step_deg_, planner_goal_tolerance_,
+          planner_heuristic_weight_, true);
       ROS_INFO("[rosiwit_navigation_ros1] recovery planner config: reverse_only=%d "
                "start_relax_radius=%.2f timeout=%.2f",
                static_cast<int>(rcfg.reverse_only),
@@ -1484,19 +1473,16 @@ pnh_.param<double>("scan_self_x_min", scan_self_x_min_, -0.45);
       if (!next) {
         ROS_WARN("[rosiwit_navigation_ros1] planner '%s' not found", planner.c_str());
       } else {
-        core::PlannerConfig acfg;
-        acfg.name = planner;
-        acfg.resolution = 0.05;
-        acfg.max_iterations = planner_max_iterations_;
-        acfg.timeout = planner_timeout_;
-        acfg.allow_reverse = allow_reverse;
-        acfg.max_reverse_distance = planner_max_reverse_distance_;
-        acfg.start_relax_radius = planning_start_relax_radius_;
-        acfg.turn_step_deg = planner_turn_step_deg_;
-        acfg.goal_tolerance = planner_goal_tolerance_;
+        const core::PlannerConfig acfg = rosiwit_navigation_ros1::makePlannerConfig(
+            planner, allow_reverse, planner_max_iterations_, planner_timeout_,
+            planner_max_reverse_distance_, planning_start_relax_radius_,
+            planner_turn_step_deg_, planner_goal_tolerance_,
+            planner_heuristic_weight_);
         next->initialize(acfg);
         next->setInflationRadius(inflation_radius_);
         next->setRobotRadius(robot_radius_);
+        next->setInscribedRadius(robot_radius_);
+        next->setCostScalingFactor(inflation_cost_scaling_factor_);
         if (next->supportsFootprint() && !configured_footprint_.empty()) {
           next->setRobotFootprint(planner_footprint_);
         }
