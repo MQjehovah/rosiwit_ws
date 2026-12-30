@@ -153,6 +153,8 @@ ALLOWED_SERVICES = set(
         "/start_task",
         "/finish_task",
         "/nav/charge",
+        "/task/list",
+        "/task/start",
     ]
 )
 

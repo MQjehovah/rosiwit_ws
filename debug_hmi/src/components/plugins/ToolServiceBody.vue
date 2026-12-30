@@ -65,6 +65,11 @@ const SERVICE_OPTIONS = [
   { name: '/start_task', template: '{}' },
   { name: '/finish_task', template: '{}' },
   { name: '/nav/charge', template: '{\n  "request": ""\n}' },
+  { name: '/task/list', template: '{\n  "request": ""\n}' },
+  {
+    name: '/task/start',
+    template: '{\n  "request": "{\\"task_id\\":1,\\"map_name\\":\\"\\"}"\n}',
+  },
 ]
 
 const serviceName = ref(SERVICE_OPTIONS[0].name)

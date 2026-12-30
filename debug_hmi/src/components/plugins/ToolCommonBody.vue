@@ -2,11 +2,33 @@
   <div class="tool-body common-body">
     <div class="common-section">
       <div class="common-title">任务</div>
+      <div class="tool-row">
+        <select v-model="selectedTaskId" class="tool-select tool-grow">
+          <option value="">选择任务…</option>
+          <option v-for="t in tasks" :key="taskKey(t)" :value="taskKey(t)">
+            {{ taskLabel(t) }}
+          </option>
+        </select>
+        <button
+          class="btn tiny"
+          :disabled="tasksLoading || serviceBusy"
+          title="调用通用服务 /task/list"
+          @click="doRefreshTasks"
+        >
+          {{ tasksLoading ? '读取中…' : '刷新' }}
+        </button>
+      </div>
+      <div v-if="selectedTask" class="tool-meta">
+        地图：{{ taskMapName(selectedTask) || '—' }} · 模式：{{ selectedTask.mode || '—' }} · 速度：{{
+          selectedTask.walk_speed_level || '—'
+        }}
+      </div>
+      <p v-if="tasksError" class="tool-note warn-text">{{ tasksError }}</p>
       <div class="tool-grid2">
         <button
           class="btn"
-          :disabled="serviceBusy"
-          title="调用通用服务 /start_task"
+          :disabled="!selectedTask || serviceBusy"
+          title="调用通用服务 /task/start，启动选中的任务"
           @click="doStartTask"
         >
           开始任务
@@ -117,7 +139,81 @@ const POSE_NOTES: Record<PoseTool, string> = {
   navgoal: '选择后在地图上点击位置并拖动朝向，松开鼠标弹出确认框，确认才下发导航目标点 /move_base_simple/goal。',
 }
 
+interface TaskMap {
+  name?: string
+}
+
+interface CommonTask {
+  id?: number | string
+  name?: string
+  mode?: string
+  cycle?: number
+  edgewise_flag?: number
+  walk_speed_level?: string
+  map?: TaskMap[]
+}
+
+const tasks = ref<CommonTask[]>([])
+const selectedTaskId = ref('')
+const tasksLoading = ref(false)
+const tasksError = ref('')
+const selectedTask = computed(
+  () => tasks.value.find((t) => taskKey(t) === selectedTaskId.value) || null,
+)
+
 const serviceBusy = computed(() => state.servicePending || state.status !== 'open')
+
+function taskKey(t: CommonTask): string {
+  return String(t.id ?? '')
+}
+
+function taskMapName(t: CommonTask): string {
+  const first = Array.isArray(t.map) ? t.map.find((m) => m && m.name) : undefined
+  return first?.name || ''
+}
+
+function taskLabel(t: CommonTask): string {
+  const map = taskMapName(t)
+  return `${t.name || `任务 ${taskKey(t)}`}${map ? ` · ${map}` : ''}${t.mode ? ` · ${t.mode}` : ''}`
+}
+
+function parseCommonResponse(res: any): any {
+  const raw = res && typeof res === 'object' && 'response' in res ? res.response : res
+  if (typeof raw === 'string') {
+    try {
+      return JSON.parse(raw)
+    } catch {
+      return null
+    }
+  }
+  return raw && typeof raw === 'object' ? raw : null
+}
+
+async function doRefreshTasks(): Promise<void> {
+  if (tasksLoading.value || state.status !== 'open') return
+  tasksLoading.value = true
+  tasksError.value = ''
+  try {
+    const res = await callService('/task/list', { request: '' }, 15000)
+    const body = parseCommonResponse(res)
+    if (!body || body.success === false) {
+      throw new Error(body?.message || '读取任务列表失败')
+    }
+    const data = Array.isArray(body.data) ? body.data : []
+    tasks.value = data.filter((t: any) => t && t.id !== undefined && t.id !== null)
+    if (
+      selectedTaskId.value &&
+      !tasks.value.some((t) => taskKey(t) === selectedTaskId.value)
+    ) {
+      selectedTaskId.value = ''
+    }
+  } catch (e) {
+    tasksError.value = (e as Error).message
+    pushLog('error', `读取任务列表失败：${tasksError.value}`)
+  } finally {
+    tasksLoading.value = false
+  }
+}
 const activePoseTool = computed(() =>
   state.estimating && state.poseTool ? state.poseTool : null,
 )
@@ -143,10 +239,34 @@ function togglePose(tool: PoseTool): void {
 }
 
 async function doStartTask(): Promise<void> {
-  if (serviceBusy.value) return
-  if (!window.confirm('调用服务 /start_task 开始任务？')) return
+  const task = selectedTask.value
+  if (!task || serviceBusy.value) return
+  const mapName = taskMapName(task)
+  const payload = {
+    cycle: task.cycle ?? 1,
+    edgewise_flag: task.edgewise_flag ?? 0,
+    mode: task.mode ?? '',
+    name: task.name ?? '',
+    walk_speed_level: task.walk_speed_level ?? 'high',
+    map_name: mapName,
+    type: 2,
+    terminal: 1,
+    task_id: task.id,
+  }
+  const text = `调用服务 /task/start 开始任务「${task.name || taskKey(task)}」？\n地图：${
+    mapName || '无'
+  }\n模式：${task.mode || '—'}`
+  if (!window.confirm(text)) return
   try {
-    await callService('/start_task', {})
+    const res = await callService('/task/start', { request: JSON.stringify(payload) }, 20000)
+    const body = parseCommonResponse(res)
+    if (body && body.success === false) {
+      tasksError.value = body.message || '开始任务失败'
+      pushLog('error', `开始任务失败：${tasksError.value}`)
+    } else {
+      tasksError.value = ''
+      pushLog('info', `已请求开始任务：${task.name || taskKey(task)}`)
+    }
   } catch {
     /* 已写入日志 */
   }
@@ -197,7 +317,10 @@ async function doSwitchMap(): Promise<void> {
 watch(
   () => state.status,
   (s) => {
-    if (s === 'open') void doRefreshMaps()
+    if (s === 'open') {
+      void doRefreshMaps()
+      void doRefreshTasks()
+    }
   },
   { immediate: true },
 )
