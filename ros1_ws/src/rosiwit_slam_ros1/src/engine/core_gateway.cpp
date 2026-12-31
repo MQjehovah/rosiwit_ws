@@ -180,13 +180,26 @@ bool SlamAlgorithm::loadLocalizationMapData(const rosiwit_slam::MapData& data,
     return true;
 }
 
+namespace {
+int pipelineModeCode(const std::string& mode) {
+    if (mode == "mapping") return 1;
+    if (mode == "localization") return 2;
+    return 0;
+}
+}  // namespace
+
 bool SlamAlgorithm::setCorePipelineMode(const std::string& mode, int wait_ms) {
     if (!lockExcl(core_excl_mu_, wait_ms, "setPipelineMode")) return false;
     std::lock_guard<std::timed_mutex> excl(core_excl_mu_, std::adopt_lock);
     std::lock_guard<std::mutex> lk(core_mu_);
     // 进建图 = 新会话: 丢掉积压输入, 别让新前端一启动就吃一整段历史 IMU。
     if (mode == "mapping") discardPendingInput();
-    return algo_raw_ && algo_raw_->setPipelineMode(mode);
+    const bool ok = algo_raw_ && algo_raw_->setPipelineMode(mode);
+    // 切图期间 core_mu_ 常被装载/重建长持: pipelineMode() 走缓存回退。这里必须同步
+    // 更新缓存，否则切图刚结束的 20ms 心跳会把缓存的旧 "idle" 当成真实状态，
+    // updateModeFromCore() 进而清空刚切好的 map_name/map_area。
+    if (ok) cached_pipeline_mode_.store(pipelineModeCode(mode), std::memory_order_relaxed);
+    return ok;
 }
 
 void SlamAlgorithm::cancelCoreMapLoad() {
@@ -448,6 +461,7 @@ bool SlamAlgorithm::resetCore() {
     // 旧实现切模式时会删掉建图/定位实例; 我们重建核心模块达到同样效果。
     const bool ok = algo_raw_->resetForNewMapping(config_path_);
     if (ok && mount_valid_) applyMountToCore();   // 重建后重新注入安装外参
+    if (ok) cached_pipeline_mode_.store(0, std::memory_order_relaxed);
     std::cout << "[slam_algo] resetCore -> " << (ok ? "ok" : "unsupported/failed") << std::endl;
     return ok;
 }
@@ -456,11 +470,9 @@ std::string SlamAlgorithm::pipelineMode() const {
     // 20ms 心跳调用: 结构操作长持 core_mu_ 时用缓存值, 不能把 io 线程卡住.
     std::unique_lock<std::mutex> core_lk(core_mu_, std::try_to_lock);
     if (core_lk.owns_lock()) {
-        const std::string m = algo_raw_ ? algo_raw_->getPipelineMode() : std::string();
-        int code = 0;
-        if (m == "mapping") code = 1;
-        else if (m == "localization") code = 2;
-        cached_pipeline_mode_.store(code, std::memory_order_relaxed);
+        std::string m = algo_raw_ ? algo_raw_->getPipelineMode() : std::string();
+        if (m != "mapping" && m != "localization") m = "idle";
+        cached_pipeline_mode_.store(pipelineModeCode(m), std::memory_order_relaxed);
         return m;
     }
     switch (cached_pipeline_mode_.load(std::memory_order_relaxed)) {

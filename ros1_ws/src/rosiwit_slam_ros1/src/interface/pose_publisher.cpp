@@ -130,7 +130,9 @@ void Ros1SlamInterface::publishCurrPose() {
         }
     }
 
-    bool publish_info = true;
+    // idle/FREE 状态不发布 /slam/info（此时没有有效地图/位姿，发出去只会得到空 map_name/
+    // 零位姿，干扰订阅端判断）；定位/建图模式照常发布。
+    bool publish_info = (slam_mode_ != SlamMode::FREE);
     if (slam_mode_ == SlamMode::LOCALIZATION) {
         const PoseTickResult r = publishLocalizationPose(out, have_out);
         if (r == PoseTickResult::DropTick) return;
