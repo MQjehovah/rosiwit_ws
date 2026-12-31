@@ -436,12 +436,28 @@ localization:
     enter_travel_m: 2.0             # 确认走廊所需的沿弱轴累计位移
     ratio_exit: 0.15                # 平移特征值比恢复门限
     exit_frames: 10                 # 退出走廊所需连续帧数
+    exit_verify_s: 1.5              # 恢复可观后保留原轴，连续可信配准达到此时长再退出，0 关闭
     lost_patience_scale: 3.0        # 走廊内判丢等待帧数倍率
     max_step_m: 3.0                 # 超过此位移的跳变不计入行程
     sigma_axis_enter: 0.0           # 沿轴标准差门限，0 关闭
     base_only_target: true          # 退化期间只用底图目标
     block_map_write: true           # 退化时阻止写入工作图与会话子图
     slip_write_guard: "apply"       # 独立的打滑写图保护
+
+    # 仅用当前局部目标与扫描的几何信息，左右墙各分三层。无需反光贴。
+    fingerprint:
+      mode: "observe"               # off 关闭，observe 仅记录，apply 在 legacy 下融合（多假设只记录）
+      bin_m: 0.10                   # 纵向分桶宽度
+      window_m: 12.0                # 前后各取 12 m
+      radius_m: 3.0                 # 沿轴搜索半径，边界峰拒绝
+      low_z: 0.55                   # 地图系高度分界，计算范围 0.15 至 2.5 m
+      high_z: 1.35
+      min_overlap: 0.45             # 两帧有效观测重叠比例
+      min_score: 0.65               # 几何相似度下限
+      min_margin: 0.12              # 主峰与独立次峰最小分差
+      min_baseline_m: 0.35          # 两次确认间最小纵向位移
+      period_s: 0.25                # 最小采样间隔
+      max_step_m: 0.10              # 单次纵向修正上限
 
     # legacy 模式下的局部重定位
     relock_enabled: true            # 启用后台沿轴搜索

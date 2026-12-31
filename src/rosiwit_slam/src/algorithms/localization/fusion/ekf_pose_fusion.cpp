@@ -385,7 +385,11 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
     // directional (2026-12-05 改为完整协方差): K = P (P+R)⁻¹, 增益在 K 自己的特征基里限幅,
     // 后验 P⁺ = G P G 保留交叉项 (trans_cov_update.h). P 为对角且与 R 同轴时, 与旧的逐方向
     // 标量增益 (directional_update.h) 数值一致; 完整协方差下还能表达"沿廊不准、横向准".
-    const bool dir_mode = (m_cfg.trans_update_mode == 1 || m_cfg.trans_update_mode == 2);
+    // Explicit axis replacement must suppress this component of the 3D
+    // observation even in the default coordinate-wise update mode.
+    const bool directional = m_cfg.trans_update_mode == 1 ||
+        (m_axis_hold && m_axis_hold_dir.head<2>().squaredNorm() > 1e-12);
+    const bool dir_mode = directional || m_cfg.trans_update_mode == 2;
     TransUpdateResult tres;
     bool use_dir = false;
     bool axis_hold = false;
@@ -418,11 +422,11 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
             m_axis_hold ||
             (m_cfg.degenerate_trans_ratio > 0.0 && res.trans_ratio >= 0.0 &&
              res.trans_ratio < m_cfg.degenerate_trans_ratio);
-        axis_hold = (m_cfg.trans_update_mode == 1) && hold_requested &&
+        axis_hold = directional && hold_requested &&
                     weak_dir.squaredNorm() > 1e-12;
         tres = transCovUpdate(m_Pt, R_trans, e_trans, m_cfg.gain_trans, m_cfg.trans_cov_floor,
                               axis_hold, weak_dir);
-        use_dir = (m_cfg.trans_update_mode == 1) && tres.ok;
+        use_dir = directional && tres.ok;
     }
     // ---- 卡方门控 ----
     double chi2 = 0.0;

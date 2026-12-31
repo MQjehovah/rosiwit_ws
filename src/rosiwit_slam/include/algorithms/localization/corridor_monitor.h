@@ -38,6 +38,7 @@ struct CorridorConfig {
     // "不知道自己在哪" (sigma_axis 大) 才判退化 —— 避免墙密的小房间里 ratio 低
     // 但绝对精度仍然很好时误入走廊模式。<=0 = 只看 ratio (旧行为)。
     double sigma_axis_enter = 0.0;
+    double exit_verify_s = 0.0;   // 连续可信观测窗口，0 保留原退出条件
 };
 
 struct CorridorInput {
@@ -47,12 +48,18 @@ struct CorridorInput {
     Eigen::Vector3d weak_dir = Eigen::Vector3d::UnitX();   // 弱方向 (世界系, 3D)
     double time = 0.0;
     Eigen::Vector3d pos = Eigen::Vector3d::Zero();  // 世界系位姿 (累计位移用)
+    bool   exit_observation_ok = false;
+    bool   axis_verified = false;
+    bool   axis_conflict = false;
     bool   abs_anchor = false;                   // 本帧拿到绝对观测 (反光板/重定位)
     double sigma_axis = -1.0;                    // 弱方向标准差 (m); <0 = 未计算
 };
 
 struct CorridorOutput {
     CorridorState state = CorridorState::Normal;
+    bool   axis_valid = false;
+    bool   verifying_exit = false;
+    bool   exit_failed = false;
     bool   entered = false;        // 本次 update 刚进入 Corridor
     bool   exited = false;         // 本次 update 刚回到 Normal
     bool   degenerate = false;     // 本帧方向性退化
@@ -71,6 +78,8 @@ public:
         m_have_prev = false;
         m_prev_pos.setZero();
         m_dir = Eigen::Vector2d(1.0, 0.0);
+        m_axis_valid = false;
+        resetExit();
         m_travel = 0.0;
         m_since_anchor = 0.0;
         m_deg_frames = 0;
@@ -81,6 +90,7 @@ public:
     /// 只清累计量与计数, 保留当前状态 —— 仍处在退化区时不要因为一次重锁
     /// 就重新打开写图/联合目标 (否则随后 2m 的退化段又会被自证写进去)。
     void onAnchor() {
+        resetExit();
         m_have_prev = false;
         m_travel = 0.0;
         m_since_anchor = 0.0;
@@ -91,20 +101,23 @@ public:
     CorridorOutput update(const CorridorInput& in) {
         CorridorOutput out;
         out.state = m_state;
+        out.axis_valid = m_axis_valid;
         out.dir_x = m_dir.x();
         out.dir_y = m_dir.y();
         out.axis_travel = m_travel;
         out.since_anchor_m = m_since_anchor;
 
         if (!m_cfg.enabled) return out;
-        // 非有限输入: 整帧忽略 (状态/累计都不动), 不猜。
-        if (!in.pos.allFinite() || !in.weak_dir.allFinite() || !std::isfinite(in.trans_ratio)) {
+        // 非有限输入不能用于连续验证。
+        if (!in.pos.allFinite() || !in.weak_dir.allFinite() || !std::isfinite(in.trans_ratio) ||
+            !std::isfinite(in.time)) {
+            m_good_frames = 0;
+            resetExit();
             return out;
         }
 
         // ---- 弱轴: 投到地面; 竖直/无效时沿用上一次有效方向 ----
         const Eigen::Vector2d wd(in.weak_dir.x(), in.weak_dir.y());
-        if (in.trans_valid && wd.norm() >= m_cfg.min_dir_xy) m_dir = wd.normalized();
 
         // ---- 单帧位移 ----
         Eigen::Vector3d dp = Eigen::Vector3d::Zero();
@@ -117,7 +130,10 @@ public:
 
         // 未测得平移可观测性: 不能把默认 ratio=1 当成"已恢复", 也不能用占位弱轴发起重锁.
         // 这种帧既不算退化也不算恢复, 并打断连续恢复计数.
+        if (teleport) m_axis_valid = false;
         if (!in.trans_valid) {
+            resetExit();
+            out.axis_valid = m_axis_valid;
             m_good_frames = 0;
             m_deg_frames = 0;   // 未知帧打断"连续退化"计数
             if (teleport) {
@@ -133,6 +149,38 @@ public:
                                  in.sigma_axis >= m_cfg.sigma_axis_enter);
         const bool recovered = in.converged && in.trans_ratio >= m_cfg.ratio_exit;
         out.degenerate = degenerate;
+        // 恢复可观时弱特征向量可能旋转 90 度，出口仍须验证原走廊轴。
+        if (degenerate && wd.norm() >= m_cfg.min_dir_xy) {
+            m_dir = wd.normalized();
+            m_axis_valid = true;
+        }
+        const bool verify = m_cfg.exit_verify_s > 0 && m_state == CorridorState::Corridor;
+        const bool checking = verify && recovered && !teleport && in.exit_observation_ok && !in.abs_anchor;
+        if (!checking || in.time <= m_exit_last || in.time - m_exit_last > 1.) {
+            if (verify) m_good_frames = 0;
+            resetExit();
+        }
+        bool can_exit = !verify;
+        if (checking) {
+            if (!m_checking) m_exit_start = in.time;
+            m_checking = true;
+            m_exit_last = in.time;
+            // A late first conflict cannot immediately force LOST. If features
+            // disappear, two full windows of clean 3D recovery can replace it.
+            if (in.axis_conflict) {
+                if (!m_conflict) m_conflict_start = in.time;
+                m_conflict = true;
+                m_verified = false;
+            }
+            else if (in.axis_verified) { m_verified = true; m_conflict = false; }
+            const bool elapsed = in.time - m_exit_start >= m_cfg.exit_verify_s;
+            if (m_conflict && !in.axis_conflict && in.time - m_conflict_start >= 2*m_cfg.exit_verify_s)
+                m_conflict = false;
+            can_exit = !m_conflict && (m_verified || elapsed);
+            out.verifying_exit = true;
+            // 仅持续到窗口结束且再次确认的冲突才交给原有恢复流程。
+            out.exit_failed = in.axis_conflict && in.time - m_conflict_start >= m_cfg.exit_verify_s;
+        }
 
         if (teleport) {
             // 跳变 (重定位/换图/丢帧后恢复): 之前的累计不再代表连续行驶。
@@ -155,7 +203,7 @@ public:
             const Eigen::Vector2d net = (in.pos - m_origin).head<2>();
             m_travel = std::max(m_travel, std::fabs(net.dot(m_dir)));
             m_since_anchor = std::max(m_since_anchor, net.norm());
-        } else if (recovered) {
+        } else if (recovered && (!verify || checking)) {
             ++m_good_frames;
             m_deg_frames = 0;
             m_since_anchor = 0.0;   // 可观帧 = 一次"锚机会"
@@ -189,7 +237,7 @@ public:
                 out.entered = true;
             }
         }
-        if (m_state != CorridorState::Normal && m_good_frames >= m_cfg.exit_frames) {
+        if (can_exit && m_state != CorridorState::Normal && m_good_frames >= m_cfg.exit_frames) {
             m_state = CorridorState::Normal;
             m_travel = 0.0;
             m_since_anchor = 0.0;
@@ -198,6 +246,12 @@ public:
             out.exited = true;
         }
 
+        if (m_state == CorridorState::Normal && !degenerate) m_axis_valid = false;
+        if (out.exited) {
+            out.verifying_exit = false;
+            resetExit();
+        }
+        out.axis_valid = m_axis_valid;
         out.state = m_state;
         out.degenerate_frames = m_deg_frames;
         out.axis_travel = m_travel;
@@ -212,6 +266,9 @@ public:
     double sinceAnchor() const { return m_since_anchor; }
 
 private:
+    void resetExit() { m_checking = m_conflict = m_verified = false; }
+    bool m_axis_valid = false, m_checking = false, m_conflict = false, m_verified = false;
+    double m_exit_start = 0, m_exit_last = -1e9, m_conflict_start = 0;
     CorridorConfig m_cfg{};
     CorridorState m_state = CorridorState::Normal;
     bool m_have_prev = false;

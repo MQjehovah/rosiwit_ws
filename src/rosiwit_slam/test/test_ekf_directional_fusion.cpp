@@ -244,6 +244,31 @@ TEST(EkfFusionDirectional, AxisHoldDoesNotDragStationaryPose) {
 
 // 显式指定保持轴: 纵向 belief 管理走廊轴时, 即使匹配协方差的弱特征方向不同,
 // 也必须沿 belief 轴保持; 不能让 3D 匹配沿该轴的错位解落进位姿。
+TEST(EkfFusionDirectional, ExplicitReplacementInDefaultMode) {
+    EkfPoseFusion f;
+    f.configure(makeCfg(0));
+    f.reset(makePose(0,0,0,0));
+    f.setAlongAxisHold(true);
+    f.setAlongAxisHoldAxis(Eigen::Vector3d::UnitX());
+    MatchResult r;
+    r.converged=true;
+    r.trans_ratio=.5;
+    r.fitness=.9;
+    const auto cov=makeRotatedCovVar(.03);
+    f.onMatch(makePose(.30,.08,0,.1),cov,r);
+    const auto before=f.predict(.1);
+    EXPECT_NEAR(before.trans.x(),0.,1e-7);
+    EXPECT_GT(before.trans.y(),0.);
+    f.onAxisObservation(Eigen::Vector3d::UnitX(),-.8,.15,.1);
+    const auto after=f.predict(.1);
+    EXPECT_LT(after.trans.x(),0.);
+    EXPECT_GE(after.trans.x(),-.100001);
+    f.setAlongAxisHold(false);
+    f.setAlongAxisHoldAxis(Eigen::Vector3d::Zero());
+    f.onMatch(makePose(.1,.08,0,.2),cov,r);
+    EXPECT_GT(f.predict(.2).trans.x(),after.trans.x());
+}
+
 TEST(EkfFusionDirectional, ExplicitAxisHoldOverridesCovWeakDir) {
     Eigen::Vector3d weak, strong;
     const auto cov = makeRotatedCovVar(0.30, &weak, &strong);   // weak=(1,1)/sqrt2

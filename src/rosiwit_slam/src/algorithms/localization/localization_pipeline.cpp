@@ -561,7 +561,30 @@ bool LocalizationPipeline::init(const std::string& config_path) {
             m_body_fixed_mode = slipMode(getv<std::string>(mq,"body_fixed_guard","off"));
             m_slip_limit = std::max(.05, getv<double>(mq,"max_axis_error_m",.5));
         }
+        m_fp_mode = SlipMode::Off;
+        m_fp.cfg = {};
         if (auto cc = loc["corridor"]) {
+            const double verify = getv<double>(cc, "exit_verify_s", 0.);
+            ccfg.exit_verify_s = std::isfinite(verify) ? std::clamp(verify, 0., 10.) : 0.;
+            if (auto fp = cc["fingerprint"]) {
+                m_fp_mode = slipMode(getv<std::string>(fp, "mode", "off"));
+                auto& c = m_fp.cfg;
+                c.bin_m = getv<double>(fp, "bin_m", c.bin_m);
+                c.window_m = getv<double>(fp, "window_m", c.window_m);
+                c.radius_m = getv<double>(fp, "radius_m", c.radius_m);
+                c.low_z = getv<double>(fp, "low_z", c.low_z);
+                c.high_z = getv<double>(fp, "high_z", c.high_z);
+                c.min_score = getv<double>(fp, "min_score", c.min_score);
+                c.min_overlap = getv<double>(fp, "min_overlap", c.min_overlap);
+                c.min_margin = getv<double>(fp, "min_margin", c.min_margin);
+                c.min_baseline_m = getv<double>(fp, "min_baseline_m", c.min_baseline_m);
+                c.period_s = getv<double>(fp, "period_s", c.period_s);
+                c.max_step_m = getv<double>(fp, "max_step_m", c.max_step_m);
+                if (!c.valid()) {
+                    diag::log('W', "LocPipeline", "invalid corridor.fingerprint settings, disabling");
+                    m_fp_mode = SlipMode::Off;
+                }
+            }
             ccfg.enabled          = getv<bool>(cc, "enabled", ccfg.enabled);
             ccfg.ratio_enter      = getv<double>(cc, "ratio_enter", ccfg.ratio_enter);
             ccfg.suspect_frames   = getv<int>(cc, "suspect_frames", ccfg.suspect_frames);
@@ -995,7 +1018,8 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         }
     }
     // ---- 走廊反光贴地标 (corridor.reflector_landmark, 默认关) ----
-    if (auto lm = loc["corridor"] && loc["corridor"]["reflector_landmark"]) {
+    if (const auto cc = loc["corridor"]) {
+        if (const auto lm = cc["reflector_landmark"]) {
             m_landmark_cfg.enabled        = getv<bool>(lm, "enabled", m_landmark_cfg.enabled);
             m_landmark_cfg.shadow         = getv<bool>(lm, "shadow", m_landmark_cfg.shadow);
             m_landmark_cfg.gain           = getv<double>(lm, "gain", m_landmark_cfg.gain);
@@ -1057,6 +1081,7 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
                 getv<double>(lm, "joint_vote_tol_m", m_landmark_cfg.joint_vote_tol_m);
             m_landmark_cfg.joint_min_margin =
                 getv<int>(lm, "joint_min_margin", m_landmark_cfg.joint_min_margin);
+        }
     }
     // 快照只在 enabled 时构建 (shadow 也需要快照才能统计)。
     m_maintainer_cfg.dynamic_enabled = m_dynamic_removal_cfg.enabled;
@@ -4625,6 +4650,8 @@ void LocalizationPipeline::resetCorridorState() {
     m_suspect_since = -1;
     m_last_probe = -1e9;
     m_axis_confirmation = {};
+    m_fp.reset();
+    m_fp_target.reset();
     m_quality.reset();
     m_budget = m_shadow_budget = {};
     m_slip_block.store(m_guard_mode == SlipMode::Apply);
@@ -4847,6 +4874,8 @@ void LocalizationPipeline::adoptPoseRelock(const PoseStamped& pose, const char* 
     m_budget = m_shadow_budget = {};
     m_slip_block.store(m_guard_mode == SlipMode::Apply);
     m_axis_confirmation = {};
+    m_fp.reset();
+    m_fp_target.reset();
     if (m_corridor_worker) m_corridor_worker->cancel();
     m_out_lim_bypass = true;
     m_match_consensus.reset();
@@ -5920,6 +5949,12 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
     }
 
     MatchResult res;
+    // Prepare deskewed first returns at most once per scan, on demand.
+    std::shared_ptr<const BeamRays> frame_beams;
+    const auto beams_for_frame = [&]() {
+        if (!frame_beams && f.beams) frame_beams = prepareBeams(f, deskew_model);
+        return frame_beams;
+    };
     PoseStamped raw_structure;
     bool use_raw_tilt = false;
     bool raw_pure = false;
@@ -6110,7 +6145,7 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
         if (auto* gicp = dynamic_cast<GicpMatcher*>(m_matcher.get())) {
             BeamRays world;
             if (m_beam_visibility && f.beams) {
-                const auto beams = prepareBeams(f, deskew_model);
+                const auto beams = beams_for_frame();
                 if (beams) world = toWorld(*beams, guess_m.rot, guess_m.trans);
             }
             const bool stale = m_maintainer && m_cached_target_rev != m_maintainer->targetRevision();
@@ -6637,6 +6672,7 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
     m_abs_strong = false;
     m_abs_tracking = false;
     bool abs_weak_conflict = false;
+    bool abs_used_this_frame = false;
     // 长走廊 multi_hypothesis: 在 2D/融合之前，把 3D 匹配的纵向分量按"可观+有区分度"证据
     // 更新进 belief (不直接改位姿; 位置修正在融合块用 onAxisObservation 有界注入).
     belief_snapshot = m_corridor_belief;
@@ -7088,6 +7124,7 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                     }
                 }
                 if (abs_applied) {
+                    abs_used_this_frame = true;
                     ++m_abs_apply_n;
                     // 电梯窗口内实际作用的 2D 辅助观测: 跟踪级也算"本帧有证据", 已锁定时不因 3D 弱判丢
                     // (E09: 低解释度时保留相对传播并带不确定度); 但它不是强锚, 不能当锁定证据.
@@ -7681,6 +7718,37 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
             landmark_learn_allowed = true;
         }
     }
+    // Local XYZ only. No session target, prior-only pose or simultaneous absolute update.
+    corridor_fp::Observation fingerprint;
+    const bool corridor_match = accepted && use_raw_tilt && res.converged &&
+        res.trans_observability_valid && !reanchor_applied_this_frame && !correction_failed &&
+        !body.block_write && !m_elevator_active.load() && !m_elevator_lock.load() &&
+        m_has_cached_target && m_cached_target &&
+        (!m_maintainer || m_cached_target_rev == m_maintainer->targetRevision());
+    if (m_fp_mode != SlipMode::Off && m_corridor_out.state != CorridorState::Normal) {
+        if (corridor_match && !m_cached_target_joint && m_corridor_out.axis_valid && match_scan &&
+            m_status == LOCALIZED &&
+            !m_abs_strong && !m_abs_tracking && !abs_used_this_frame && !abs_weak_conflict) {
+            if (m_fp_target != m_cached_target) {
+                m_fp.reset();
+                m_fp_target = m_cached_target;
+            }
+            if (m_fp.due(f.end_time)) {
+                const auto rays = beams_for_frame();
+                fingerprint = m_fp.observe(m_cached_target->points, match_scan->points,
+                    out_pose.trans, raw_structure.rot, {m_corridor_out.dir_x, m_corridor_out.dir_y, 0.},
+                    f.end_time, rays.get());
+            }
+        } else {
+            m_fp.discardViews();
+        }
+    }
+    const bool fp_replace = fingerprint.confirmed && m_fp_mode == SlipMode::Apply &&
+        m_corridor_estimator_mode == CorridorLongitudinalMode::Legacy &&
+        !(have_landmark && !m_landmark_cfg.shadow);
+    const auto& fp_axis = fingerprint.axis;
+    const double fp_position = fp_axis.dot(out_pose.trans) + fingerprint.result.offset;
+    bool fp_used = false;
     if (accepted) {
         const bool belief_active_fusion =
             m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
@@ -7706,8 +7774,10 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                 const bool multihyp_axis_hold =
                     m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
                     (m_corridor_out.state != CorridorState::Normal || belief_active_fusion);
-                m_fusion->setAlongAxisHold(multihyp_axis_hold);
-                if (belief_active_fusion) {
+                m_fusion->setAlongAxisHold(multihyp_axis_hold || fp_replace);
+                if (fp_replace) {
+                    m_fusion->setAlongAxisHoldAxis(fp_axis);
+                } else if (belief_active_fusion) {
                     m_fusion->setAlongAxisHoldAxis(
                         Eigen::Vector3d(m_corridor_belief.axisX(), m_corridor_belief.axisY(), 0.0));
                 } else {
@@ -7751,6 +7821,20 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                 }
             }
             const FusionDiag fdg = m_fusion ? m_fusion->diag() : FusionDiag{};
+            if (accepted && fp_replace) {
+                const double cap = m_fp.cfg.max_step_m;
+                if (!m_fusion || m_fusion->name() == "direct") {
+                    out_pose.trans += fp_axis * std::clamp(fingerprint.result.offset, -cap, cap);
+                    fp_used = true;
+                } else if (fdg.dir_gain_weak >= 0.) {
+                    // Signature was measured at the registration pose, not at the filter prior.
+                    const double residual = fp_position - fp_axis.dot(m_fusion->predict(out_pose.time).trans);
+                    if (std::isfinite(residual) && std::abs(residual) <= m_fp.cfg.radius_m) {
+                        m_fusion->onAxisObservation(fp_axis, residual, fingerprint.result.sigma, cap);
+                        fp_used = true;
+                    }
+                }
+            }
             // 沿弱轴 landmark: 在匹配观测之后、predict 之前做标量更新 (不 reset)。
             if (accepted && have_landmark && !m_landmark_cfg.shadow) {
                 if (!m_fusion || m_fusion->name() == "direct") {
@@ -8016,7 +8100,32 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
         // 绝对锚 (反光板/大修正) 在上面的 absolute 块里已经 resetCorridorState(),
         // 走到这里状态必然是 Normal, 不需要再标记 abs_anchor。
         ci.abs_anchor = false;
+        ci.exit_observation_ok = accepted && corridor_match &&
+            (!m_cached_target_joint || !m_corridor_base_only) && res.fitness >= m_monitor_cfg.degraded_fitness;
+        const double remaining = std::abs(fp_position - fp_axis.dot(out_pose.trans));
+        ci.axis_verified = fp_used && remaining <= .15;
+        ci.axis_conflict = fp_used && remaining > .35;
+        if (!accepted) m_fp.discardViews();
+        const bool was_verifying = m_corridor_out.verifying_exit;
         m_corridor_out = m_corridor.update(ci);
+        if (fp_used || (!was_verifying && m_corridor_out.verifying_exit)) {
+            ++m_corridor_pose_version;
+            m_axis_confirmation = {};
+            if (m_corridor_worker) m_corridor_worker->cancel();
+        }
+        if (fingerprint.sampled) {
+            const auto& r = fingerprint.result;
+            std::ostringstream os;
+            os << "[corridor_fp] " << r.reason << " offset=" << r.offset
+               << " score=" << r.score << " second=" << r.second << " overlap=" << r.overlap
+               << " support=" << r.support << " confirmed=" << fingerprint.confirmed
+               << " used=" << fp_used << " exit_verify=" << m_corridor_out.verifying_exit;
+            diag::log('I', "LocPipeline", os.str());
+        }
+        if (m_corridor_out.exited) {
+            m_fp.reset();
+            m_fp_target.reset();
+        }
         if (m_corridor_out.state == CorridorState::Normal) m_suspect_since = -1;
         else if (m_suspect_since < 0) m_suspect_since = f.end_time;
         if (m_corridor_out.entered || m_corridor_out.exited) {
@@ -8599,7 +8708,10 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                                        res.converged && !inconsistent;
         const int lost_patience = effectiveLostPatience(
             m_monitor_cfg.lost_patience, corridor_coasting, m_corridor_lost_patience_scale);
-        if (bridge_isolate) m_unhealthy_streak = std::max(m_unhealthy_streak, lost_patience);
+        if (m_corridor_out.exit_failed)
+            diag::log('W', "LocPipeline", "corridor exit: repeated longitudinal conflict, requesting recovery");
+        if (bridge_isolate || m_corridor_out.exit_failed)
+            m_unhealthy_streak = std::max(m_unhealthy_streak, lost_patience);
         if (m_unhealthy_streak >= lost_patience) {
             const bool was_lost = (m_status == LOST);
             m_status = LOST;
@@ -8720,7 +8832,7 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
         !inconsistent && !seed_failed && !bridgeForbidden(corridor_weak_hold).any()) {
         frame_obs.trusted = true;
         m_bridge_last_write = static_cast<bool>(frame_obs.area);
-        rays_write = prepareBeams(f, deskew_model);
+        rays_write = beams_for_frame();
         MapUpdateWorker::Job job{MapUpdateWorker::Kind::Localized, out_pose, scan_map, m_last_match};
         job.obs = frame_obs;
         job.rays = rays_write;
@@ -9152,6 +9264,8 @@ std::string LocalizationPipeline::debugStatsJson() {
     const CorridorState corridor = m_corridor_out.state;
     const double axis_travel = m_corridor_out.axis_travel;
     const double since_anchor = m_corridor_out.since_anchor_m;
+    const bool verifying_exit = m_corridor_out.verifying_exit;
+    const bool exit_failed = m_corridor_out.exit_failed;
     const bool have_maintainer = static_cast<bool>(m_maintainer);
 
     auto statusName = [](Status s) {
@@ -9338,6 +9452,8 @@ std::string LocalizationPipeline::debugStatsJson() {
     w.beginObject("corridor");
     w.str("state", corridorName(corridor));                      // Normal | Suspect | Corridor
     w.str("mode", corridorLongitudinalModeName(m_corridor_estimator_mode));
+    w.boolean("verifying_exit", verifying_exit);
+    w.boolean("exit_failed", exit_failed);
     w.boolean("in_long_corridor", corridor == CorridorState::Corridor);
     w.boolean("base_only_target", corridorBaseOnlyActive());
     w.num("axis_travel_m", axis_travel);

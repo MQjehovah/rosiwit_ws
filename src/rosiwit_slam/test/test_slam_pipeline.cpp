@@ -869,7 +869,9 @@ struct LocalizationTestAccess {
             "localization:\n"
             "  motion_quality: {mode: apply, ground_vo: observe, max_axis_error_m: 0.4}\n"
             "  corridor: {slip_write_guard: apply, block_map_write: false, slip_belief: observe,\n"
-            "             relock_stall_probe: apply, relock_axis_evidence: observe}\n"
+            "             relock_stall_probe: apply, relock_axis_evidence: observe,\n"
+            "             fingerprint: {mode: apply, min_baseline_m: 0.42},\n"
+            "             reflector_landmark: {enabled: false, max_step_m: 0.07}}\n"
             "  pipeline: {matcher: pp_icp, local_map: radius_submap, relocalizer: none,\n"
             "             map_maintainer: overlay, motion_prior: imu_ekf, pose_fusion: eskf}\n"
             "  maintainer: {shadow: false}\n";
@@ -880,6 +882,9 @@ struct LocalizationTestAccess {
         EXPECT_EQ(loc->m_slip_belief,SlipMode::Observe);
         EXPECT_EQ(loc->m_corridor_relock_cfg.stall,SlipMode::Apply);
         EXPECT_EQ(loc->m_corridor_relock_cfg.axis,SlipMode::Observe);
+        EXPECT_EQ(loc->m_fp_mode,SlipMode::Apply);
+        EXPECT_DOUBLE_EQ(loc->m_fp.cfg.min_baseline_m,.42);
+        EXPECT_DOUBLE_EQ(loc->m_landmark_cfg.max_step_m,.07);
         EXPECT_DOUBLE_EQ(loc->m_slip_limit,.4);
         loc->resetCorridorState();
         EXPECT_FALSE(loc->m_corridor_block_write);

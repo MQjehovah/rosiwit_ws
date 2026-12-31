@@ -26,6 +26,7 @@
 #include "algorithms/localization/hypothesis/hypothesis_manager.h"
 #include "algorithms/localization/smoother/fixed_lag_smoother.h"
 #include "algorithms/localization/corridor_monitor.h"
+#include "algorithms/localization/landmark/corridor_fingerprint.h"
 #include "algorithms/localization/corridor_relock.h"
 #include "algorithms/localization/corridor_longitudinal_belief.h"
 #include "algorithms/localization/elevator_2d_gate.h"   // localization.elevator.mode 解析 (纯函数)
@@ -377,6 +378,9 @@ private:
         return m_slip_belief == SlipMode::Apply ? m_corridor_belief.modePosition() :
                                                  m_corridor_belief.mean();
     }
+    SlipMode m_fp_mode = SlipMode::Off;
+    corridor_fp::Tracker m_fp;
+    CloudType::Ptr m_fp_target;
     CorridorMonitor     m_corridor;
     CorridorOutput      m_corridor_out;
     double              m_corridor_lost_patience_scale = 3.0;
