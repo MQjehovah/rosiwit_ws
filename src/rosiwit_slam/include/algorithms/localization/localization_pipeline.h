@@ -411,7 +411,7 @@ private:
     std::atomic<bool> m_body_fixed_block{false};
     std::atomic<size_t> m_body_candidates{0}, m_body_background{0}, m_body_removed{0};
     std::unique_ptr<VoxelVisibilityFilter> m_dynamic_filter;
-    // 沿弱轴 landmark 连续跟踪 (experimental.corridor_landmark, 默认关):
+    // 沿弱轴 landmark 连续跟踪 (corridor.reflector_landmark, 默认关):
     // 每帧一维观测 -> 只挪沿轴分量; 不 reset 先验/融合/子图, 不重锚。
     LandmarkAxisConfig m_landmark_cfg;
     std::unique_ptr<LandmarkAxisTracker> m_landmark_tracker;

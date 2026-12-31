@@ -185,6 +185,36 @@ inline void migrateSitePaths(const YAML::Node& factory, YAML::Node& site, SiteCo
     for (const char* key : {"working_map_save_min", "working_grid", "working_grid_generator",
                             "working_grid_resolution", "working_grid_min_height", "working_grid_max_height"})
         move("pipeline", "maintainer", key);
+    // 2026-12-31: 走廊反光贴地标从 experimental.corridor_landmark 挪到 corridor.reflector_landmark.
+    // 旧现场配置自动迁移；若新旧同时存在，新键优先，旧键只补新键缺的子键。
+    if (defaults["corridor"] && defaults["corridor"].IsMap() &&
+        defaults["corridor"]["reflector_landmark"] &&
+        current["experimental"] && current["experimental"].IsMap() &&
+        current["experimental"]["corridor_landmark"]) {
+        const YAML::Node legacy = current["experimental"]["corridor_landmark"];
+        const bool had_new = current["corridor"] && current["corridor"].IsMap() &&
+                             current["corridor"]["reflector_landmark"];
+        if (!loc["corridor"]) {
+            loc["corridor"] = YAML::Node(YAML::NodeType::Map);
+        }
+        if (loc["corridor"].IsMap()) {
+            if (!loc["corridor"]["reflector_landmark"]) {
+                loc["corridor"]["reflector_landmark"] = legacy;
+            } else if (legacy.IsMap() && loc["corridor"]["reflector_landmark"].IsMap()) {
+                for (const auto& kv : legacy) {
+                    const auto k = kv.first.as<std::string>();
+                    if (!loc["corridor"]["reflector_landmark"][k]) {
+                        loc["corridor"]["reflector_landmark"][k] = kv.second;
+                    }
+                }
+            }
+            loc["experimental"].remove("corridor_landmark");
+            if (!loc["experimental"].size()) loc.remove("experimental");
+            report.notes.push_back(
+                std::string("localization.experimental.corridor_landmark -> corridor.reflector_landmark") +
+                (had_new ? " (new key wins)" : ""));
+        }
+    }
 }
 
 // A stage may still supply its own value instead of inheriting the shared one.

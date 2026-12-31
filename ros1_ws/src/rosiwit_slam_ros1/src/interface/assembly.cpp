@@ -109,10 +109,10 @@ Ros1SlamInterface::Ros1SlamInterface(ros::NodeHandle& nh, ros::NodeHandle& pnh,
             const YAML::Node pc = yc["localization"]["planar_constraint"];
             if (pc["enabled"]) planar_constraint_enabled_ = pc["enabled"].as<bool>();
         }
-        // 2026-12-21: 长走廊强度 landmark (experimental.corridor_landmark): 2D 激光高强点透传给核心.
-        if (yc["localization"] && yc["localization"]["experimental"] &&
-            yc["localization"]["experimental"]["corridor_landmark"]) {
-            const YAML::Node lm = yc["localization"]["experimental"]["corridor_landmark"];
+        // 2026-12-31: 长走廊强度 landmark (corridor.reflector_landmark): 2D 激光高强点透传给核心.
+        if (yc["localization"] && yc["localization"]["corridor"] &&
+            yc["localization"]["corridor"]["reflector_landmark"]) {
+            const YAML::Node lm = yc["localization"]["corridor"]["reflector_landmark"];
             if (lm["enabled"]) corridor_landmark_enabled_ = lm["enabled"].as<bool>();
             if (lm["use_scan2d"]) corridor_landmark_scan2d_ = lm["use_scan2d"].as<bool>();
             if (lm["scan2d_intensity_min"]) {

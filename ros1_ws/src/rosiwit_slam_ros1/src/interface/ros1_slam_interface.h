@@ -555,7 +555,7 @@ private:
     double switch_seed_x_ = 0.0, switch_seed_y_ = 0.0, switch_seed_yaw_ = 0.0;
     double switch_seed_wall_ = 0.0;
     std::uint64_t switch_seed_gen_ = 0;
-    // ---- 长走廊不标定强度 landmark 的 2D 激光输入 (experimental.corridor_landmark) ----
+    // ---- 长走廊不标定强度 landmark 的 2D 激光输入 (corridor.reflector_landmark) ----
     bool corridor_landmark_enabled_ = false;
     bool corridor_landmark_scan2d_ = false;
     double corridor_landmark_scan2d_intensity_min_ = 200.0;

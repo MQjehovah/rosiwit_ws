@@ -397,8 +397,8 @@ TEST(AbsoluteAnchorTest, WeakAxisFusionConvergesGraduallyFromConsistentObservati
 TEST(AbsoluteAnchorTest, SelfLearnedLandmarksConfirmAndAnchorLongitudinalDrift) {
     const CloudType::Ptr map = makeCorridor();
     const std::string extra =
-        "  experimental:\n"
-        "    corridor_landmark:\n"
+        "  corridor:\n"
+        "    reflector_landmark:\n"
         "      enabled: true\n"
         "      shadow: false\n"
         "      use_intensity_landmarks: true\n"

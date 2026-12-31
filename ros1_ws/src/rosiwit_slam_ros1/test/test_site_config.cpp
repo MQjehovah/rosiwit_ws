@@ -562,7 +562,9 @@ TEST(SiteConfig, RealFactoryAndRealSiteConfigApplyCleanly) {
     EXPECT_FALSE(merged["localization"]["session_map"]["enabled"].as<bool>());
     EXPECT_FALSE(merged["localization"]["submap"]);
     EXPECT_EQ(merged["localization"]["accept"]["mode"].as<int>(), 1);
-    EXPECT_TRUE(merged["localization"]["experimental"]["corridor_landmark"]["enabled"].as<bool>());
+    EXPECT_TRUE(merged["localization"]["corridor"]["reflector_landmark"]["enabled"].as<bool>());
+    EXPECT_FALSE(merged["localization"]["experimental"] &&
+                 merged["localization"]["experimental"]["corridor_landmark"]);
     // 写成 YAML (核心读的那份) 再读回来, 覆盖值不变、没提到的键仍是出厂值
     const std::string out = dir + "/effective.yaml";
     std::string error;

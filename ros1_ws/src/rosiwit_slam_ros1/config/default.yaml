@@ -473,6 +473,48 @@ localization:
     belief_consistency_m: 0.8       # 3D 纵向观测与后验一致性窗口 (m)
     belief_release_frames: 10       # 解除保持所需的连续可观测且一致的帧数
 
+    # 走廊反光贴强度地标 (不用标定；自学习 map 系 landmark 云)
+    reflector_landmark:
+      enabled: false
+      shadow: true                  # 只记录结果，不施加修正
+      gain: 0.35                    # 沿轴修正增益
+      max_step_m: 0.15              # 单帧沿轴修正上限
+      max_offset_m: 2.5             # 允许的最大偏移
+      sigma_scale: 1.0              # 观测噪声缩放系数
+      bin_m: 0.10                   # 沿轴投影分箱宽度
+      window_m: 25.0                # 以当前位姿为中心的窗口 (单侧)
+      use_intensity: true           # 地图没有反射率时自动退回占用通道
+      intensity_weight: 0.55        # 强度特征权重
+      search_radius_m: 3.0          # 沿轴匹配搜索范围
+      min_score: 0.45               # 最低 ZNCC
+      min_margin: 0.12              # 主峰 - 次峰 (排除 ±0.5m)
+      min_overlap: 0.35             # 最小重叠比例
+      min_input_points: 5           # 输入点数下限
+      min_sig_points: 5             # 有效特征点数下限
+      use_intensity_landmarks: true  # 用实时高强回波自学习 map 系 landmark 云
+      use_scan3d: true              # 使用三维点云
+      scan3d_intensity_min: 200.0   # 三维点云最低反射强度
+
+      # 地标学习与确认
+      learn_min_fitness: 0.70       # 学习地标的最低匹配分数
+      learn_voxel_m: 0.35           # landmark 去重体素 (m)
+      learn_min_hits: 3             # 至少被独立帧观测多少次才确认可用 (防单帧噪点)
+      learn_conflict_m: 0.30        # 现有地图观测与位姿冲突超过此值时不继续学习
+      learn_max_axis_sigma_m: 0.35  # 允许学习的沿轴标准差上限
+      max_landmark_points: 20000    # 地标点数上限
+      min_landmark_points: 8        # 匹配所需的最少地标点数
+      confirm_frames: 2             # 施加修正前所需连续确认帧数
+      confirm_timeout_s: 0.8        # 观测间隔超过此值重新确认
+      confirm_consistency_m: 0.25   # 相邻帧偏移一致容差 (m)
+      min_match_landmarks: 2        # 最少匹配地标数
+      match_lateral_tol_m: 0.5      # 横向匹配容差
+      match_cluster_m: 0.25         # 偏移聚类距离
+      match_inlier_m: 0.30          # 内点判定距离
+      joint_vote_tol_m: 0.10        # 联合投票容差
+      joint_min_margin: 1           # 联合投票的最小票差
+      use_scan2d: true              # ROS1 层透传 2D 激光 /scan 高强回波
+      scan2d_intensity_min: 200.0   # 2D 激光反光贴阈值 (现场反光贴饱和 1000)
+
   # ── 2.10  会话子图 · 内存窗口、写入与锚定
   session_map:
     enabled: true                   # 统一控制会话子图
@@ -558,7 +600,7 @@ localization:
     working_grid_min_height: 0.1    # 地面以上 (m)
     working_grid_max_height: 2.0    # 派生栅格的障碍最高高度
 
-  # ── 2.12  实验功能 · 动态点剔除与走廊地标
+  # ── 2.12  实验功能 · 动态点剔除
   experimental:
     dynamic_removal:                # 动态剔除只作用于扫描点
       enabled: false                # 启用动态剔除
@@ -567,47 +609,6 @@ localization:
       voxel: 0.3                    # 与 maintainer.voxel 一致
       max_removed_ratio: 0.6        # 删除比例超限时保留本帧原始点云
       log_interval_s: 2.0           # [dynfilter] 统计日志节流
-
-    corridor_landmark:              # 走廊地标匹配，可独立于走廊检测配置
-      enabled: false
-      shadow: true                  # 只记录结果，不施加修正
-      gain: 0.35                    # 沿轴修正增益
-      max_step_m: 0.15              # 单帧沿轴修正上限
-      max_offset_m: 2.5             # 允许的最大偏移
-      sigma_scale: 1.0              # 观测噪声缩放系数
-      bin_m: 0.10                   # 沿轴投影分箱宽度
-      window_m: 25.0                # 以当前位姿为中心的窗口 (单侧)
-      use_intensity: true           # 地图没有反射率时自动退回占用通道
-      intensity_weight: 0.55        # 强度特征权重
-      search_radius_m: 3.0          # 沿轴匹配搜索范围
-      min_score: 0.45               # 最低 ZNCC
-      min_margin: 0.12              # 主峰 - 次峰 (排除 ±0.5m)
-      min_overlap: 0.35             # 最小重叠比例
-      min_input_points: 5           # 输入点数下限
-      min_sig_points: 5             # 有效特征点数下限
-      use_intensity_landmarks: true  # 用实时高强回波自学习 map 系 landmark 云
-      use_scan3d: true              # 使用三维点云
-      scan3d_intensity_min: 200.0   # 三维点云最低反射强度
-
-      # 地标学习与确认
-      learn_min_fitness: 0.70       # 学习地标的最低匹配分数
-      learn_voxel_m: 0.35           # landmark 去重体素 (m)
-      learn_min_hits: 3             # 至少被独立帧观测多少次才确认可用 (防单帧噪点)
-      learn_conflict_m: 0.30        # 现有地图观测与位姿冲突超过此值时不继续学习
-      learn_max_axis_sigma_m: 0.35  # 允许学习的沿轴标准差上限
-      max_landmark_points: 20000    # 地标点数上限
-      min_landmark_points: 8        # 匹配所需的最少地标点数
-      confirm_frames: 2             # 施加修正前所需连续确认帧数
-      confirm_timeout_s: 0.8        # 观测间隔超过此值重新确认
-      confirm_consistency_m: 0.25   # 相邻帧偏移一致容差 (m)
-      min_match_landmarks: 2        # 最少匹配地标数
-      match_lateral_tol_m: 0.5      # 横向匹配容差
-      match_cluster_m: 0.25         # 偏移聚类距离
-      match_inlier_m: 0.30          # 内点判定距离
-      joint_vote_tol_m: 0.10        # 联合投票容差
-      joint_min_margin: 1           # 联合投票的最小票差
-      use_scan2d: true              # ROS1 层透传 2D 激光 /scan 高强回波
-      scan2d_intensity_min: 200.0   # 2D 激光反光贴阈值 (现场反光贴饱和 1000)
 
   # ── 2.13  备用定位算法 · 仅 global.modules.localization 选 gicp_localization 时生效
   gicp_localization:

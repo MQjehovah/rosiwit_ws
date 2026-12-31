@@ -993,7 +993,9 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
             m_dynamic_removal_cfg.max_removed_ratio = getv<double>(dr, "max_removed_ratio", m_dynamic_removal_cfg.max_removed_ratio);
             m_dynamic_removal_cfg.log_interval_s   = getv<double>(dr, "log_interval_s", m_dynamic_removal_cfg.log_interval_s);
         }
-        if (auto lm = exp["corridor_landmark"]) {
+    }
+    // ---- 走廊反光贴地标 (corridor.reflector_landmark, 默认关) ----
+    if (auto lm = loc["corridor"] && loc["corridor"]["reflector_landmark"]) {
             m_landmark_cfg.enabled        = getv<bool>(lm, "enabled", m_landmark_cfg.enabled);
             m_landmark_cfg.shadow         = getv<bool>(lm, "shadow", m_landmark_cfg.shadow);
             m_landmark_cfg.gain           = getv<double>(lm, "gain", m_landmark_cfg.gain);
@@ -1055,7 +1057,6 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
                 getv<double>(lm, "joint_vote_tol_m", m_landmark_cfg.joint_vote_tol_m);
             m_landmark_cfg.joint_min_margin =
                 getv<int>(lm, "joint_min_margin", m_landmark_cfg.joint_min_margin);
-        }
     }
     // 快照只在 enabled 时构建 (shadow 也需要快照才能统计)。
     m_maintainer_cfg.dynamic_enabled = m_dynamic_removal_cfg.enabled;
