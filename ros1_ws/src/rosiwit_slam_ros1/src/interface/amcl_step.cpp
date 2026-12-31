@@ -535,8 +535,15 @@ void Ros1SlamInterface::amclStep() {
     const Xz3dPose cp = currentPoseSnapshot();
     const double dxy = std::hypot(e.x - cp.x, e.y - cp.y);
     const double dyaw = std::fabs(amclNormAngle(e.yaw - cp.yaw));
-    if (wall - amcl_last_log_wall_ >= 1.0) {
+    // 2D 线启用后常驻后台维护；门控关闭且没有向核心投递任何 2D 观测时不再按 1Hz 打日志，
+    // 避免 [ndt]/[amcl] 后台状态刷屏干扰定位分析。进入梯控窗口或确实产生注入时仍保留诊断。
+    const bool amcl_window_active =
+        (phase != Elevator2dPhase::Off) || feed_ok;
+    const std::uint64_t feed_sent_now = amcl_feed_sent_.load();
+    const bool feed_changed = (feed_sent_now != amcl_last_logged_feed_);
+    if ((amcl_window_active || feed_changed) && wall - amcl_last_log_wall_ >= 1.0) {
         amcl_last_log_wall_ = wall;
+        amcl_last_logged_feed_ = feed_sent_now;
         std::ostringstream os;
         os << tag << " gate=" << phaseName(phase) << " area_type=" << amcl_area_type_
            << " lift(cur_floor/reach/valid)=" << lift_is_current_floor_.load() << "/"

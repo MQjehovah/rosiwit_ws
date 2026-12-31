@@ -535,6 +535,7 @@ private:
     double amcl_last_feed_wall_ = 0.0;
     double amcl_last_update_wall_ = 0.0;
     double amcl_last_log_wall_ = 0.0;
+    std::uint64_t amcl_last_logged_feed_ = 0;   // 上次打日志时的 2D 投递计数 (无窗口/无投递不刷屏)
     std::atomic<bool> amcl_job_busy_{false};
     std::atomic<double> amcl_pose_pub_wall_{0.0};   // tick 写: 最近一次发布定位位姿的墙钟时刻
     std::mutex amcl_odom_mu_;
