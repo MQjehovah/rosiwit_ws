@@ -38,6 +38,8 @@ public:
 
     void reset(const PoseStamped& pose) override;
     void resetRelative() override;
+    // 已经由多帧仲裁确认的坐标修正。保持帧末之后的 IMU 传播和机体系速度。
+    void reanchorPose(const PoseStamped& pose);
 
     void onImu(const IMUSample& s) override;
     void setGyroBias(const V3D& b) override { m_gyro_bias = b; }

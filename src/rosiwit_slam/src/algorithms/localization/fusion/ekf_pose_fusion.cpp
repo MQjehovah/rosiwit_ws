@@ -96,6 +96,37 @@ void EkfPoseFusion::reset(const PoseStamped& pose) {
     }
 }
 
+void EkfPoseFusion::reanchorPose(const PoseStamped& pose) {
+    if (!covers(pose.time)) {
+        reset(pose);
+        return;
+    }
+    // 与延迟观测同一时刻求刚体变换，但不再按观测协方差衰减已落地的修正。
+    const PoseStamped from = predict(pose.time);
+    const Eigen::Matrix3d D = pose.rot * from.rot.transpose();
+    m_p = (pose.trans + D * (m_p - from.trans)).eval();
+    m_R = Eigen::Quaterniond(D * m_R).normalized().toRotationMatrix();
+    m_theta = rotToRpy(m_R);
+    m_Pt = (D * m_Pt * D.transpose()).eval();
+    if (pose.time > m_hist.back().first) {
+        // 外推锚点不可插到 IMU 历史尾部之后，否则下一批 IMU 会重复积分。
+        const auto tail = m_hist.back();
+        reanchorHistory(tail.first, tail.second, m_p, m_R);
+        m_anchor_time = std::max(m_anchor_time, pose.time);
+    } else {
+        reanchorHistory(pose.time, from, pose.trans, pose.rot);
+    }
+    // 跨坐标变更的差分不代表真实速度、轮滑或陀螺漂移。
+    m_have_last_match = m_lv_have_prev = m_have_prev_match = false;
+    m_last_match_time = -1.;
+    m_last_displacement = -1.;
+    m_axis_hold = false;
+    m_axis_hold_dir.setZero();
+    m_anchor_yaw_next = false;
+    m_P_theta_bg = 0.;
+    resetRelative();
+}
+
 void EkfPoseFusion::resetRelative() {
     m_have_rel_prev = false;
     m_rel_prev_state_R = m_R;

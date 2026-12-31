@@ -14,6 +14,7 @@
 // 写法上适配本工具链: PointType 是 pcl::PointXYZINormal (没有 (x,y,z) 构造), googletest 较旧
 // (没有 TempDir, 夹具构造函数里不能用 ASSERT_*). (test_localization_pipeline.cpp 正因前两点编不过.)
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -392,12 +393,15 @@ TEST(AbsoluteAnchorTest, WeakAxisFusionConvergesGraduallyFromConsistentObservati
     EXPECT_NEAR(e.trans.y(), 1.5, 0.05);
 }
 
-// 自学习强度 landmark: 仅确认后的 landmark 参与匹配; 确认后的沿轴观测需要连续帧一致,
-// 能把模拟的沿廊偏差渐进拉回, 且单帧修正受 max_step_m 约束不跳.
-TEST(AbsoluteAnchorTest, SelfLearnedLandmarksConfirmAndAnchorLongitudinalDrift) {
+// 纯平行墙缺乏纵向约束。静止重看同一组贴纸不能建立绝对地标。
+TEST(AbsoluteAnchorTest, StationaryReflectorsCannotBootstrapFromParallelWalls) {
     const CloudType::Ptr map = makeCorridor();
     const std::string extra =
         "  corridor:\n"
+        "    ratio_enter: 2.0\n"
+        "    suspect_frames: 1\n"
+        "    enter_travel_m: 0.0\n"
+        "    relock_enabled: false\n"
         "    reflector_landmark:\n"
         "      enabled: true\n"
         "      shadow: false\n"
@@ -423,12 +427,7 @@ TEST(AbsoluteAnchorTest, SelfLearnedLandmarksConfirmAndAnchorLongitudinalDrift) 
         "  local_map:\n    radius: 20.0\n"
         "  pose_fusion: eskf\n"
         "  fusion:\n    trans_update_mode: 1\n"
-        "  global:\n    relocation_fitness: 0.80\n"
-        "  corridor:\n"
-        "    ratio_enter: 2.0\n"
-        "    suspect_frames: 1\n"
-        "    enter_travel_m: 0.0\n"
-        "    relock_enabled: false\n";
+        "  global:\n    relocation_fitness: 0.80\n";
     const std::string cfg = writeFiles("lm_confirm", map, extra, "radius_submap", "gicp");
     ASSERT_FALSE(cfg.empty());
     LocalizationPipeline lp;
@@ -436,7 +435,7 @@ TEST(AbsoluteAnchorTest, SelfLearnedLandmarksConfirmAndAnchorLongitudinalDrift) 
     lp.setMap("/tmp/rosiwit_test_absolute_anchor_lm_confirm.pcd");
     lp.setInitPose(makePose(5.0, 1.5, 0.0, 0.0));
 
-    // 足够多帧让贴纸累计确认 (learn_min_hits=2) 并进入走廊弱轴模式.
+    // 连续八帧无视角变化，即使超过 learn_min_hits 也不能用于绝对纠偏。
     for (int i = 0; i < 8; ++i) {
         LidarFrame f;
         f.cloud = corridorScanWithReflectors(0.0f);
@@ -448,7 +447,7 @@ TEST(AbsoluteAnchorTest, SelfLearnedLandmarksConfirmAndAnchorLongitudinalDrift) 
     ASSERT_TRUE(lp.getPose(before));
     EXPECT_NEAR(before.trans.x(), 5.0, 0.05);
 
-    // 反光贴在车体系整体 +0.4m -> 估计位姿沿廊偏 +0.4, 应被拉回约 4.6.
+    // 反光贴在车体系整体 +0.4m，静止重复观测不应拉动车体。
     double prev_x = before.trans.x();
     double max_step = 0.0;
     for (int i = 0; i < 20; ++i) {
@@ -462,9 +461,82 @@ TEST(AbsoluteAnchorTest, SelfLearnedLandmarksConfirmAndAnchorLongitudinalDrift) 
         max_step = std::max(max_step, std::fabs(e.trans.x() - prev_x));
         prev_x = e.trans.x();
     }
-    EXPECT_LE(max_step, 0.18) << "确认后的 landmark 单帧修正也不能跳";
-    EXPECT_LT(prev_x, 4.85) << "确认后的 landmark 应把沿廊偏差拉回";
-    EXPECT_GT(prev_x, 4.35);
+    EXPECT_LE(max_step, 0.05) << "没有独立地标时不能跟随反光组跳变";
+    EXPECT_NEAR(prev_x, before.trans.x(), .05);
+}
+
+TEST(AbsoluteAnchorTest, SelfLearnedLandmarksConfirmAndAnchorLongitudinalDrift) {
+    const std::string extra =
+        "    strong_sigma: 0.10\n"
+        "  odom_mode: fuse\n"
+        "  local_map:\n    radius: 20.0\n"
+        "  pose_fusion: eskf\n"
+        "  fusion:\n    trans_update_mode: 1\n"
+        "  corridor:\n"
+        "    ratio_enter: 2.0\n"
+        // 将进入走廊安排在可信观测结束后，让同一序列覆盖学习、失去强锚和恢复。
+        "    suspect_frames: 23\n"
+        "    enter_travel_m: 0.0\n"
+        "    relock_enabled: false\n"
+        "    reflector_landmark:\n"
+        "      enabled: true\n"
+        "      shadow: false\n"
+        "      use_intensity_landmarks: true\n"
+        "      learn_min_fitness: 0.5\n"
+        "      learn_min_hits: 2\n"
+        "      learn_voxel_m: 0.35\n"
+        "      min_match_landmarks: 2\n"
+        "      confirm_frames: 2\n"
+        "      max_offset_m: 0.8\n"
+        "      scan3d_intensity_min: 150.0\n";
+    const auto cfg = writeFiles("lm_travel", makeCorridor(), extra, "radius_submap", "gicp");
+    LocalizationPipeline lp;
+    ASSERT_TRUE(lp.init(cfg));
+    ASSERT_TRUE(lp.setMap("/tmp/rosiwit_test_absolute_anchor_lm_travel.pcd"));
+    lp.setInitPose(makePose(5., 1.5, 0., 0.));
+    double prev_x = 5.;
+    constexpr int frames = 80;
+    for (int i = 1; i <= frames; ++i) {
+        LidarFrame f;
+        f.start_time = (i - 1) * .1;
+        f.end_time = i * .1;
+        for (int j = 1; j <= 10; ++j) {
+            IMUSample imu;
+            imu.time = f.start_time + .01 * j;
+            lp.onImu(imu);
+            if (j % 5 == 0) {
+                auto wheel = makePose(.5 * imu.time, 0., 0., 0.);
+                wheel.time = imu.time;
+                lp.onOdom(wheel);
+            }
+        }
+        // 前半段有可信绝对观测，沿走廊以 0.5m/s 行进，跨视角学习固定贴纸。
+        const double travel = .5 * f.end_time;
+        if (i <= 25) {
+            auto anchor = makePose(5. + travel, 1.5, 0., 0.);
+            anchor.time = f.end_time;
+            lp.onAbsolute(anchor, trustedAbsCov(), true);
+        }
+        // 轮速持续报前进，33～40 帧车体实际未动，累计 0.4 m 纵向误差。
+        const double slipped = .05 * std::clamp(i - 32, 0, 8);
+        f.cloud = corridorScan();
+        for (float x : {-3.8f, -1.7f, -.2f, 3.2f, 5.8f})
+            for (float y : {-1.5f, 1.5f})
+                for (float z : {.4f, .6f, .8f}) {
+                    auto p = mkPoint(x - travel + slipped, y, z);
+                    p.intensity = 1000.f;
+                    f.cloud->push_back(p);
+                }
+        lp.onLidar(f);
+        PoseStamped pose;
+        ASSERT_TRUE(lp.getPose(pose));
+        if (i == 40) EXPECT_GT(pose.trans.x() - (5. + travel - slipped), .30);
+        if (i == 32) EXPECT_NEAR(pose.trans.x(), 5. + travel, .1);
+        EXPECT_LE(std::abs(pose.trans.x() - prev_x), .18);
+        prev_x = pose.trans.x();
+    }
+    const double uncorrected = 5. + .05 * frames;
+    EXPECT_NEAR(prev_x, uncorrected - .40, .10) << "已跨视角确认的贴纸应逐步消除空转误差";
 }
 
 // 静止状态下的 bounded recovery 不应接受 180° 翻转的对称别名.

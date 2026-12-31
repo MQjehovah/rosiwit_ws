@@ -447,6 +447,8 @@ private:
     uint64_t m_corridor_epoch = 0;
     uint64_t m_corridor_pose_version = 0;
     void tryApplyCorridorRelock(double now);
+    bool applyCorridorOffset(double now, const CorridorRelockResult& result);
+    void syncProbeAnchor(const PoseStamped& pose);
     void maybeSubmitCorridorRelock(const CloudType::Ptr& scan, double now);
     /// 重置走廊状态机 + relock 提交节流 (换图 / 位姿注入 / 绝对重锚时调用)。
     void resetCorridorState();
@@ -455,7 +457,8 @@ private:
     /// 重锚到给定位姿 (走廊重锁 / 大绝对修正共用): 重置先验/融合/子图/平滑器/
     /// 多假设。走廊状态不由这里改: 沿轴重锁调用 onAnchor() 保留走廊, 绝对重锚
     /// 调用 resetCorridorState() 完整重置。tag 用于日志。
-    void adoptPoseRelock(const PoseStamped& pose, const char* tag);
+    void adoptPoseRelock(const PoseStamped& pose, const char* tag, bool preserve_motion = false);
+    void anchorEstimators(const PoseStamped& pose, bool preserve_motion);
 
     // 雷达 -> IMU 外参 (init 时从 global.extrinsics 读; 旧位置根节点 r_il/t_il 不再读)。
     // 建图前端在内部做了这个变换, 定位路径没有; 实机雷达前倾 43 度时,

@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 #include "slam_core/slam_pipeline.h"
 #include "algorithms/localization/localization_pipeline.h"
+#include "algorithms/localization/fusion/ekf_pose_fusion.h"
+#include "algorithms/localization/motion_prior/constant_velocity_prior.h"
 #include "algorithms/localization/local_map/beam_visibility.h"
 #include "slam_core/slam_factory.h"
 #include "slam_core/map_files.h"
@@ -738,6 +740,120 @@ struct LocalizationTestAccess {
         return r;
     }
     // 直接喂桥接状态机 (不经 onLidar): 开关关着时只旁算。
+    static void verifyMovingCorridorRelock() {
+        const auto root = wmMkRoot();
+        ASSERT_FALSE(root.empty());
+        const auto cfg = root + "/test.yaml";
+        wmWriteConfig(cfg, "");
+        auto loc = wmPipe(cfg);
+        ASSERT_TRUE(loc);
+        ASSERT_TRUE(loc->setMapData(wmMapData(root + "/map", {5.f, 6.f})));
+        loc->m_status = ILocalization::LOCALIZED;
+        loc->m_prior = std::make_unique<ConstantVelocityPrior>();
+        PoseStamped p;
+        p.trans.x() = 5.;
+        p.time = 1.;
+        loc->m_prior->onMatch(p);
+        p.trans.x() += .05;
+        p.time = 1.1;
+        loc->m_prior->onMatch(p);
+        loc->m_pose = p;
+        loc->m_on_submap = loc->m_have_submap_anchor = true;
+        loc->m_session_map.reset(p, p.time);
+        loc->m_anchor_weak_streak = 5;
+        const auto epoch = loc->m_submap_epoch.load();
+        const auto predicted = loc->m_prior->predict(1.2);
+        ASSERT_GT(predicted.trans.x(), p.trans.x());
+        CorridorRelockResult r;
+        r.offset_along = .8;
+        r.weak_dir = V3D(1., 0., .01);
+        r.target_rev = loc->m_maintainer->targetRevision();
+        loc->m_elevator_lock.store(true);
+        EXPECT_FALSE(loc->applyCorridorOffset(1.2, r));
+        loc->m_elevator_lock.store(false);
+        loc->m_reanchor_rollback.valid = true;
+        EXPECT_FALSE(loc->applyCorridorOffset(1.2, r));
+        loc->clearReanchorRollback();
+        ASSERT_TRUE(loc->applyCorridorOffset(1.2, r));
+        EXPECT_NEAR(loc->m_pose.trans.x(), predicted.trans.x() + .8, 1e-8);
+        EXPECT_NEAR(loc->m_pose.trans.z(), p.trans.z(), 1e-8);
+        EXPECT_DOUBLE_EQ(loc->m_pose.time, 1.2);
+        EXPECT_FALSE(loc->m_session_map.active());
+        EXPECT_FALSE(loc->m_on_submap);
+        EXPECT_FALSE(loc->m_have_submap_anchor);
+        EXPECT_GT(loc->m_submap_epoch.load(), epoch);
+        EXPECT_EQ(loc->m_anchor_weak_streak, 0);
+        EXPECT_FALSE(loc->m_out_lim_bypass);
+    }
+
+    static void verifyRejectedRollback() {
+        const auto root = wmMkRoot();
+        ASSERT_FALSE(root.empty());
+        const auto cfg = root + "/test.yaml";
+        wmWriteConfig(cfg, "");
+        auto loc = wmPipe(cfg);
+        ASSERT_TRUE(loc);
+        ASSERT_TRUE(loc->setMapData(wmMapData(root + "/map", {5.f, 6.f})));
+        struct Reject : IScanMatcher {
+            std::string name() const override { return "reject"; }
+            void setTarget(const CloudType::Ptr&) override {}
+            bool match(const CloudType::Ptr&, const PoseStamped& guess, MatchResult& res) override {
+                res.pose = guess;
+                return false;
+            }
+        };
+        loc->m_matcher = std::make_unique<Reject>();
+        loc->m_prior = std::make_unique<ConstantVelocityPrior>();
+        loc->m_fusion = std::make_unique<EkfPoseFusion>();
+        PoseStamped p;
+        p.trans.x() = 5.;
+        p.time = 1.;
+        loc->m_initialized.store(true);
+        loc->m_status = ILocalization::LOCALIZED;
+        loc->m_pose = p;
+        loc->m_prior->reset(p);
+        loc->m_fusion->reset(p);
+        loc->m_out_lim_prev = p;
+        loc->m_out_lim_valid = true;
+        loc->m_out_lim_bypass = false;
+        loc->m_out_v_max = 2.;
+        loc->m_accept_cfg.consistent_frames = 1;
+        loc->m_guard_mode = SlipMode::Off;
+        loc->m_reanchor_rollback.valid = true;
+        loc->m_reanchor_rollback.time = p.time;
+        loc->m_reanchor_rollback.applied_correction(0, 3) = .8;
+        loc->m_reanchor_rollback.base_before = .5;
+        loc->m_reanchor_rollback.base_after = .9;
+        loc->m_reanchor_rollback_active.store(true);
+        loc->m_reanchor_valid = true;
+        loc->m_reanchor_result.converged = true;
+        loc->m_reanchor_input = loc->m_reanchor_result.pose = p;
+        loc->m_reanchor_base_before = .1;
+        loc->m_reanchor_base_after = .1;
+        loc->m_reanchor_captured = std::chrono::steady_clock::now().time_since_epoch().count();
+        loc->m_reanchor_gen = loc->m_global_generation.load();
+        loc->m_reanchor_segment = loc->m_probe_segment.load();
+        loc->m_reanchor_target_rev = loc->m_maintainer->targetRevision();
+        const auto version = loc->m_corridor_pose_version;
+        LidarFrame frame;
+        frame.cloud = p4RoomScan();
+        frame.start_time = 1.;
+        frame.end_time = 1.1;
+        loc->onLidar(frame);
+        ASSERT_FALSE(loc->m_reanchor_rollback.valid);
+        EXPECT_GT(loc->m_corridor_pose_version, version);
+        EXPECT_NEAR(loc->m_pose.trans.x(), 4.8, 1e-6) << "发布限速";
+        EXPECT_NEAR(loc->m_prior->predict(1.1).trans.x(), 4.2, 1e-6);
+        EXPECT_NEAR(loc->m_fusion->predict(1.1).trans.x(), 4.2, 1e-6);
+        EXPECT_NEAR(loc->m_deskew_prev_pose.trans.x(), 4.2, 1e-6);
+        for (int i = 2; i <= 5; ++i) {
+            frame.start_time = frame.end_time;
+            frame.end_time = 1. + .1*i;
+            loc->onLidar(frame);
+        }
+        EXPECT_NEAR(loc->m_pose.trans.x(), 4.2, 1e-6) << "拒配帧不得把回滚冲掉";
+    }
+
     static void verifyProbeBoundaries() {
         const auto root = wmMkRoot();
         ASSERT_FALSE(root.empty());
@@ -2669,6 +2785,12 @@ TEST(LocalizationPipeline, RelocalizerEnvironmentExcludesUnmatchablePoints) {
 }
 TEST(LocalizationPipeline, BackgroundTargetIsSwappedOnlyWhenNotOlder) {
     LocalizationTestAccess::verifySpareSwapRule();
+}
+TEST(LocalizationPipeline, MovingCorridorRelockClosesPreviousSession) {
+    LocalizationTestAccess::verifyMovingCorridorRelock();
+}
+TEST(LocalizationPipeline, RejectedScanRollbackMovesBothEstimatorsAndLimitsPublication) {
+    LocalizationTestAccess::verifyRejectedRollback();
 }
 TEST(LocalizationPipeline, BaseSupportExpiresAndCannotCrossSegments) {
     LocalizationTestAccess::verifyProbeBoundaries();

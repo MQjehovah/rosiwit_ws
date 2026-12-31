@@ -815,3 +815,34 @@ TEST(MotionQuality, AsynchronousStripWindowUsesInterpolatedWheelEndpoints) {
     EXPECT_NEAR(d, .215, 1e-8);
     EXPECT_FALSE(q.wheelProjection(makePose(0, 0, 0, .7), 1.11, V3D::UnitX(), d));
 }
+
+TEST(EkfFusionDirectional, ConfirmedReanchorPreservesMotionOnBothSidesOfScan) {
+    for (const double stamp : {1.15, 1.34}) {
+        EkfPoseFusion f;
+        f.configure(makeCfg(1));
+        f.reset(makePose(2., -5., 0., 1.));
+        for (int i = 0; i <= 30; ++i) {
+            IMUSample imu;
+            imu.time = 1. + .01*i;
+            imu.gyro.z() = .4;
+            f.onImu(imu);
+            if (i % 5 == 0) f.onOdom(makePose(.005*i, 0., .004*i, imu.time));
+        }
+        const auto old = f.predict(stamp);
+        const auto tail = f.predict(1.30);
+        const auto early = f.predict(1.10);
+        const auto anchor = makePose(4., 7., -.5, stamp);
+        const M3D D = anchor.rot * old.rot.transpose();
+        f.reanchorPose(anchor);
+        EXPECT_TRUE(f.predict(stamp).trans.isApprox(anchor.trans, 1e-8));
+        EXPECT_TRUE(f.predict(stamp).rot.isApprox(anchor.rot, 1e-8));
+        for (const auto& p : {early, tail}) {
+            const auto shifted = f.predict(p.time);
+            EXPECT_TRUE(shifted.trans.isApprox(anchor.trans + D * (p.trans - old.trans), 1e-8));
+            EXPECT_TRUE(shifted.rot.isApprox(D * p.rot, 1e-8));
+        }
+        f.reanchorPose(old);
+        EXPECT_TRUE(f.predict(1.30).trans.isApprox(tail.trans, 1e-8));
+        EXPECT_TRUE(f.predict(1.30).rot.isApprox(tail.rot, 1e-8));
+    }
+}

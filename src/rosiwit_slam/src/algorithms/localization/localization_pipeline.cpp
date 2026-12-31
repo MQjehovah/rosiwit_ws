@@ -4641,19 +4641,7 @@ void LocalizationPipeline::tryApplyCorridorRelock(double now) {
                       " tilt=" + std::to_string(g.tilt_deg));
         return;
     }
-    // 只应用纵向平移 + 绕当前车体位置的 yaw: 整体平移地图后采纳结论不变 (L01).
-    PoseStamped np;
-    np.time = now;
-    Eigen::Vector3d weak = r.weak_dir;
-    if (!weak.allFinite() || weak.head<2>().norm() < 1e-6) weak = Eigen::Vector3d::UnitX();
-    weak.normalize();
-    np.trans = m_pose.trans + weak * r.offset_along;
-    const Eigen::Matrix3d Rz =
-        Eigen::AngleAxisd(r.yaw_deg * M_PI / 180.0, Eigen::Vector3d::UnitZ())
-            .toRotationMatrix();
-    np.rot = Rz * m_pose.rot;
-    if (m_maintainer && m_maintainer->targetRevision() != r.target_rev) return;
-    adoptPoseRelock(np, "corridor-relock");
+    if (!applyCorridorOffset(now, r)) return;
     // 重锁算一次锚, 但机器大概率仍在走廊里: 保留 Corridor 状态, 只清累计量。
     // 若像绝对重锚那样整体 reset 成 Normal, 随后 ~10 帧 + 2m 的退化段会重新
     // 打开写图/联合目标, 自证问题又回来 (2026-11-30 复核)。
@@ -4666,6 +4654,29 @@ void LocalizationPipeline::tryApplyCorridorRelock(double now) {
               "corridor relock applied: along=" + std::to_string(r.offset_along) +
                   " yaw=" + std::to_string(r.yaw_deg) +
                   " fit=" + std::to_string(r.fitness_refined));
+}
+
+bool LocalizationPipeline::applyCorridorOffset(double now, const CorridorRelockResult& r) {
+    // 后台解是沿走廊的增量。上一帧输出还没包含 (last, now] 的运动。
+    if (!m_prior || m_reanchor_rollback.valid || m_elevator_active.load() ||
+        m_elevator_lock.load() || m_elevator_2d_primary.load() ||
+        m_elevator_phase.load() != static_cast<int>(ElevatorHandoverPhase::Off) ||
+        !std::isfinite(now) || !r.weak_dir.allFinite() || r.weak_dir.head<2>().norm() < 1e-6 ||
+        !std::isfinite(r.offset_along) || !std::isfinite(r.yaw_deg)) return false;
+    PoseStamped np;
+    {
+        std::lock_guard<std::mutex> lk(m_prior_mu);
+        np = m_prior->predict(now);
+    }
+    if (!np.trans.allFinite() || !np.rot.allFinite()) return false;
+    np.time = now;
+    planarizePose(np);
+    np.trans.head<2>() += r.weak_dir.head<2>().normalized() * r.offset_along;
+    const M3D Rz = Eigen::AngleAxisd(r.yaw_deg * M_PI / 180., V3D::UnitZ()).toRotationMatrix();
+    np.rot = Rz * np.rot;
+    if (m_maintainer && m_maintainer->targetRevision() != r.target_rev) return false;
+    adoptPoseRelock(np, "corridor-relock", true);
+    return true;
 }
 
 void LocalizationPipeline::resetCorridorBelief() {
@@ -4949,7 +4960,51 @@ void LocalizationPipeline::resetIntensityLandmarks() {
     m_ext_landmark_scans.clear();
 }
 
-void LocalizationPipeline::adoptPoseRelock(const PoseStamped& pose, const char* tag) {
+void LocalizationPipeline::anchorEstimators(const PoseStamped& pose, bool preserve_motion) {
+    {
+        std::lock_guard<std::mutex> lk(m_prior_mu);
+        if (m_prior) {
+            if (preserve_motion && dynamic_cast<EkfMotionPrior*>(m_prior.get()))
+                m_prior->onAnchor(pose);
+            else
+                m_prior->resetPose(pose);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(m_fusion_mu);
+        if (m_fusion) {
+            auto* ekf = dynamic_cast<EkfPoseFusion*>(m_fusion.get());
+            if (preserve_motion && ekf) ekf->reanchorPose(pose);
+            else m_fusion->reset(pose);
+            m_fusion->setChi2Bypass(m_maha_bypass_frames);
+        }
+    }
+}
+
+void LocalizationPipeline::syncProbeAnchor(const PoseStamped& pose) {
+    // 子图已在新坐标中，回滚快照和桥接状态仍须保留。禁止再用旧参考做差分或沿轴重锁。
+    ++m_corridor_pose_version;
+    if (m_corridor_worker) m_corridor_worker->cancel();
+    m_axis_confirmation = {};
+    m_corridor.onAnchor();
+    resetCorridorBelief();
+    m_weak_abs_filter.reset();
+    m_fp.reset();
+    m_fp_target.reset();
+    resetReflectorTracking();
+    m_match_consensus.reset();
+    m_smoother.reset(pose);
+    m_have_submap_anchor = false;
+    m_last_accepted = pose;
+    m_have_last_accepted = true;
+    m_coast_count = 0;
+    m_corr_prev_valid = m_escape_prev_valid = false;
+    m_consistent_cnt = m_escape_cnt = 0;
+    m_maha_bypass_frames = 5;
+    anchorEstimators(pose, true);
+}
+
+void LocalizationPipeline::adoptPoseRelock(const PoseStamped& pose, const char* tag, bool preserve_motion) {
     // 重锚公共路径 (走廊沿轴重锁 / 大绝对修正): 位姿与它依赖的所有状态一起换掉。
     ++m_corridor_pose_version;   // 旧重锁任务的结果不能再作用于新位姿参考
     if (m_maintainer) m_maintainer->noteTrackingInterrupted();
@@ -4960,7 +5015,7 @@ void LocalizationPipeline::adoptPoseRelock(const PoseStamped& pose, const char* 
     m_fp.reset();
     m_fp_target.reset();
     if (m_corridor_worker) m_corridor_worker->cancel();
-    m_out_lim_bypass = true;
+    m_out_lim_bypass = !preserve_motion;  // 走廊增量修正仍受对外输出限速约束
     m_match_consensus.reset();
     // 重锚改变了位姿参考; 旧的自学习 landmark 是基于旧位姿投出来的, 继续用会把错位
     // 地图当成锚, 立即拉回重锚前的位置. 清空后按新位姿重新确认/学习.
@@ -4978,27 +5033,13 @@ void LocalizationPipeline::adoptPoseRelock(const PoseStamped& pose, const char* 
     m_strong_anchor_frames = 0;
     m_corr_prev_valid = false;
     m_consistent_cnt = 0;
-    {
-        std::lock_guard<std::mutex> prior_lk(m_prior_mu);
-        if (m_prior) m_prior->resetPose(m_pose);
-    }
-    {
-        std::lock_guard<std::mutex> fk(m_fusion_mu);
-        if (m_fusion) {
-            m_fusion->reset(m_pose);
-            m_fusion->setChi2Bypass(m_maha_bypass_frames);
-        }
-    }
+    anchorEstimators(m_pose, preserve_motion);
     {
         std::lock_guard<std::mutex> lk(m_session_map_mu);
-        if (m_session_map.active()) {
-            settleSubmap(SettleReason::Untrusted, m_pose);   // 回桩/重置: 先把子图证据归账, 再关图
-            m_session_map.deactivate();
-        }
+        if (m_session_map.active()) settleSubmap(SettleReason::Untrusted, m_pose);
     }
-    m_reanchor_arbiter.reset();
-    m_base_credible_streak = 0;
-    clearReanchorRollback();
+    // 关闭旧子图也要退出桥接，清除窗口锚和在途联合目标的代次。
+    resetSessionMap();
     m_smoother.reset(m_pose);
     m_hyp.reset(m_pose);
     m_hyp_ambiguous_prev = false;
@@ -7511,11 +7552,6 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                         std::lock_guard<std::mutex> lk(m_session_map_mu);
                         m_session_map.reset(out_pose, now_s);
                     }
-                    m_maha_bypass_frames = 5;
-                    {
-                        std::lock_guard<std::mutex> fk(m_fusion_mu);
-                        if (m_fusion) m_fusion->setChi2Bypass(m_maha_bypass_frames);
-                    }
                     reanchor_applied_this_frame = true;
                     bumpSubmapEpoch();
                     if (m_cached_target_joint) m_has_cached_target = false;   // 不能把位姿拉回修正前
@@ -7829,7 +7865,12 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
             }
         }
     };
-    if (accepted) {
+    if (reanchor_applied_this_frame) {
+        // 已确认修正/回滚是参考系切换。不能用普通匹配增益再缩小一次，
+        // 也不能让本帧的拒配兜底从旧滤波状态覆盖回滚结果。
+        out_pose.time = f.end_time;
+        syncProbeAnchor(out_pose);
+    } else if (accepted) {
         const bool belief_active_fusion =
             m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
             m_corridor_belief.active();
@@ -8001,7 +8042,7 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
     }
     // An independently confirmed absolute strip sequence can bridge a missed
     // registration. Never override a stale/chi-square rejection by the filter.
-    if (rejected_before_fusion && correction.source == CorridorCorrection::Source::Reflector) {
+    if (!reanchor_applied_this_frame && rejected_before_fusion && correction.source == CorridorCorrection::Source::Reflector) {
         std::lock_guard<std::mutex> fk(m_fusion_mu);
         if (auto* ekf = dynamic_cast<EkfPoseFusion*>(m_fusion.get()); ekf && ekf->covers(out_pose.time))
             apply_axis();
@@ -8052,7 +8093,7 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
     // 被拒帧的对外位姿必须和高频预测同源. coast 重锚只改匹配初值 guess, 不能把
     // 帧输出冻结在最后一次接受位姿上: 否则 10Hz 帧输出与 20Hz ESKF 预测在连续拒帧时
     // 分叉, /curr_localization_pose 与 /slam/info 会在旧位姿和预测位姿之间来回跳.
-    if (!accepted) {
+    if (!accepted && !reanchor_applied_this_frame) {
         if (m_fusion && m_fusion->name() != "direct") {
             PoseStamped fp;
             {
@@ -8144,6 +8185,9 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
     // 匹配在两个对齐之间振荡时, 单帧位姿跳变可达 ±15m —— 直通导航会让导航
     // 看到"瞬移"而急停/窜车 (实机: 机器人被吓跑)。这里把超物理上限的位姿变化
     // 按上限速度滑移输出; 合法跳变 (种子/有界恢复/换图) 走 m_out_lim_bypass 旁路。
+    // 限速只服务对外输出。过渡位姿不对应扫描采集位置，不得用于写图或重锚。
+    const PoseStamped tracking_pose = out_pose;
+    bool output_limited = false;
     if (m_out_lim_bypass) {
         m_out_lim_bypass = false;
         m_out_lim_valid = false;
@@ -8152,9 +8196,9 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
         const double dtl = out_pose.time - m_out_lim_prev.time;
         if (dtl > 1e-3 && dtl < 0.5) {
             const double v = (out_pose.trans - m_out_lim_prev.trans).norm() / dtl;
-            if (limitPoseStep(m_out_lim_prev, m_out_v_max, m_out_wz_max, out_pose,
-                              m_base_r_valid ? &m_base_r : nullptr) &&
-                v > m_out_v_max) {
+            output_limited = limitPoseStep(m_out_lim_prev, m_out_v_max, m_out_wz_max, out_pose,
+                                           m_base_r_valid ? &m_base_r : nullptr);
+            if (output_limited && v > m_out_v_max) {
                 static double s_lv = 0.0;
                 if (out_pose.time - s_lv > 2.0) {
                     s_lv = out_pose.time;
@@ -8180,16 +8224,16 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
         ci.trans_valid = res.trans_observability_valid;
         ci.weak_dir = res.trans_weak_dir;
         ci.time = f.end_time;
-        ci.pos = out_pose.trans;
-        if (m_fusion_cfg.lever_valid) ci.pos -= out_pose.rot * m_fusion_cfg.lever_arm;
+        ci.pos = tracking_pose.trans;
+        if (m_fusion_cfg.lever_valid) ci.pos -= tracking_pose.rot * m_fusion_cfg.lever_arm;
         ci.sigma_axis = res.trans_sigma_axis;
         // 绝对锚 (反光板/大修正) 在上面的 absolute 块里已经 resetCorridorState(),
         // 走到这里状态必然是 Normal, 不需要再标记 abs_anchor。
         ci.abs_anchor = false;
-        ci.exit_observation_ok = accepted && corridor_match &&
+        ci.exit_observation_ok = !output_limited && accepted && corridor_match &&
             (!m_cached_target_joint || !m_corridor_base_only) && res.fitness >= m_monitor_cfg.degraded_fitness;
         const double remaining = std::abs(axis_position - correction.axis.dot(out_pose.trans));
-        ci.axis_verified = axis_used && correction.absolute() && remaining <= .15;
+        ci.axis_verified = !output_limited && axis_used && correction.absolute() && remaining <= .15;
         ci.axis_conflict = correction.fresh_conflict || (axis_used && correction.absolute() && remaining > .35);
         if (!accepted) m_fp.discardViews();
         const bool was_verifying = m_corridor_out.verifying_exit;
@@ -8243,7 +8287,8 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
             diag::log('I', "LocPipeline", "corridor mode OFF (observability recovered / anchor)");
         }
         // 走廊里每 period / 每 min_travel 提交一次后台沿轴搜索 (只做一维)
-        maybeSubmitCorridorRelock(match_scan, f.end_time);
+        if (!output_limited && !reanchor_applied_this_frame && !m_reanchor_rollback.valid)
+            maybeSubmitCorridorRelock(match_scan, f.end_time);
     }
     // 退化帧禁止自更新写图: 错位姿的扫描会把"错走廊"固化成自洽错图, 比漂移更危险。
     if (m_quality_enabled) {
@@ -8278,7 +8323,8 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
         (m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
          m_corridor_belief.active());
     const bool corridor_write_ok =
-        !body.block_write && !m_slip_block.load() && !(m_corridor_block_write && corridor_weak_hold);
+        !output_limited && !reanchor_applied_this_frame && !body.block_write && !m_slip_block.load() &&
+        !(m_corridor_block_write && corridor_weak_hold);
     m_frame_perf->mark(2);     // post 子阶段: 输出限速 之后
     // ---- 子图窗口锚 (2026-11-25) ----
     // 判据都不看点数(对接工位只有 ~200 点但位姿是对的):
@@ -8291,7 +8337,8 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
     const double innov_t = (res.pose.trans - guess.trans).norm();
     const double anchor_lag = m_have_submap_anchor
         ? (guess.trans - m_submap_anchor.trans).norm() : -1.0;
-    updateTargetAnchor(guess, res, accepted, innov_t, anchor_lag);
+    if (!reanchor_applied_this_frame && !output_limited)
+        updateTargetAnchor(guess, res, accepted, innov_t, anchor_lag);
     // [ObsProbe] 方向可观测性 (2026-11-25): gicp 首次真正算出 λmin/λmax 与退化方向数.
     // 与 anchor_hold 无关, 只要 ROSIWIT_LOC_PROBE=1 就每 20 帧打一条, 用于现场标定
     // degeneracy_ratio_soft / anchor eig 门限 (以前 gicp 不填, 日志里恒为 1.000/0).
@@ -8460,9 +8507,9 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
     CloudType::Ptr scan_write;
     // 这一帧的观测身份 (2026-12-27): 采集时分配 —— 扫描序号、计票单位 (视角号按连续局部运动在这里
     // 生成, 不在地图更新线程上按任务位姿重新生成)。每一帧都分配, 不管过没过写图门。
-    obs_ledger::ObservationRef frame_obs = makeFrameObservation(out_pose, f.end_time, false);
+    obs_ledger::ObservationRef frame_obs = makeFrameObservation(tracking_pose, f.end_time, false);
     std::shared_ptr<const BeamRays> rays_write;     // 写图门放行时才计算
-    if (!body.block_write && (m_maintainer || m_session_map_enabled) && res.converged) {
+    if (!output_limited && !body.block_write && (m_maintainer || m_session_map_enabled) && res.converged) {
         // ★写图用融合输出位姿 (与发布/闭环一致): res.pose 在弱观测区是谷底自由量,
         //   按它写入会把棘轮/侧偏烙进子图与 w 账本 (2026-11-26 扇形根因)。
         // 写图点云和光束表复用同一预测，防止把地图校正误当成帧内平移。
@@ -8473,7 +8520,7 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
 
     // 大变化区 (2026-12-27, P4): 桥接状态机 (开关关着时只旁算)。要在写图门之前: 新写门与判丢都读它的决策。
     m_bridge_last_write = false;
-    if (m_reanchor_rollback.valid || reanchor_applied_this_frame) {
+    if (output_limited || m_reanchor_rollback.valid || reanchor_applied_this_frame) {
         m_have_prev_out = false;
         m_bridge_motion_ok = false;
     } else if (m_maintainer) {
@@ -8533,7 +8580,7 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
             const bool forbidden_clear = !bridgeForbidden(corridor_weak_hold).any();
             verified_pass = m_policy.canWriteVerifiedFrame(forbidden_clear, true, !bd.over_budget, quality_verified);
         }
-        const bool wg_pass = !body.block_write && (origin_pass || verified_pass);
+        const bool wg_pass = corridor_write_ok && (origin_pass || verified_pass);
         write_pending = wg_pass;
         if (verified_pass && !origin_pass) frame_obs.area = m_bridge_stable.area;
         // [write_gate] 诊断 (5s 限频): 直接看是哪一组卡住
@@ -8938,7 +8985,7 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
             if (m_ever_localized && scan && !scan->empty() && m_local_map) {
                 // 只在 LOCALIZED 时探测: 桥接必须 LOCALIZED; LOST 时 CPU 要留给全局重定位,
                 // 且目标此时只剩工作图, 本帧 fitness 本身就能说明问题。
-                if (m_status.load() == LOCALIZED && !body.block_write && !m_slip_block.load()) {
+                if (m_status.load() == LOCALIZED && !output_limited && !body.block_write && !m_slip_block.load()) {
                     submitBaseProbe(scan, out_pose);   // 1Hz; 上一份还在算时自动跳过
                 }
 
@@ -9098,7 +9145,8 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                         // 错位姿的扫描污染子图, 联合目标随即自证错位姿 (高 fitness
                         // 锁死在错误位置)。恢复 accepted+fitness 门; 重新引入需
                         // 改用 LIO 位姿注册 + 可靠性判据 (ROLL 原设计)。
-                        settleSubmap(SettleReason::LeavingCoverage, out_pose);   // 2026-12-02 C4: 先交出离开覆盖的帧
+                        if (!output_limited && !reanchor_applied_this_frame)
+                            settleSubmap(SettleReason::LeavingCoverage, out_pose);
                          // 大变化区 (2026-12-27, P4): 桥接开关打开、状态机在准备或局部桥接时, 全局没被接受但运动一致、
                          // 位姿稳、分数过桥接门槛的帧也进子图的临时层 (桥接设计 6.1: 允许新点进入受限的临时层)。
                          // 这些关键帧采集时没过写图门 (trusted = false), 日后结算也不入长期工作图。
@@ -9258,7 +9306,7 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
         }
     }
     // 去畸变起点: 帧末才更新 (写图路径的 prepareScan 还在上面用本帧的起点)。
-    m_deskew_prev_pose = out_pose;
+    m_deskew_prev_pose = tracking_pose;
     m_deskew_prev_valid = true;
 }
 
