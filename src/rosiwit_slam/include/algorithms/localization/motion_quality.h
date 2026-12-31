@@ -160,6 +160,21 @@ public:
         std::lock_guard<std::mutex> lock(mu);
         wheel.clear(); gyro.clear(); vo.clear(); anchors.clear(); status={}; live={};
     }
+    // Project odometer displacement between the two reflector views onto
+    // the map axis. Both inputs refer to the tracking sensor, including lever arm.
+    bool wheelProjection(const PoseStamped& from, double t, const V3D& axis, double& distance) const {
+        std::lock_guard<std::mutex> lock(mu);
+        const int i=before(wheel,from.time), j=before(wheel,t);
+        double x,y,yaw;
+        if (i<0 || j<=i || from.time-wheel[i].t>.04 || t-wheel[j].t>.04 ||
+            !delta(wheel,i,j,x,y,yaw) || std::abs(yaw)>.25) return false;
+        const M3D base = from.rot * mount.transpose();
+        const auto turn = Eigen::AngleAxisd(yaw,V3D::UnitZ()).toRotationMatrix();
+        const V3D d = base * (Eigen::AngleAxisd(.5*yaw,V3D::UnitZ()) * V3D(x,y,0.) +
+                              (turn - M3D::Identity()) * mount * lever);
+        distance = axis.dot(d);
+        return std::isfinite(distance) && std::abs(axis.dot(base.col(0)))>.85;
+    }
     void onStructure(const PoseStamped& raw, bool strong) {
         std::lock_guard<std::mutex> lock(mu);
         push(anchors,sample(raw,lever,raw.rot*mount.transpose(),mounted && strong));

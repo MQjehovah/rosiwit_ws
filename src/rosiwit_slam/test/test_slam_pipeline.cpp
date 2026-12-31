@@ -861,6 +861,38 @@ struct LocalizationTestAccess {
         loc->m_bridge.onReanchored();                                        // 重新独立定位
         EXPECT_EQ(loc->m_bridge.stage(), bridge::Stage::Trusted);
     }
+    static void verifyReflectorSwitches() {
+        const auto root = wmMkRoot();
+        ASSERT_FALSE(root.empty());
+        const auto config = root + "/strip.yaml";
+        std::ofstream(config) <<
+            "localization:\n"
+            "  corridor:\n"
+            "    fingerprint: {mode: off}\n"
+            "    reflector_landmark: {enabled: true, shadow: false, use_scan2d: false,\n"
+            "      relative_enabled: true, slip_guard: false, joint_geometry: false,\n"
+            "      min_landmark_points: 2, view_baseline_m: 0.28, relative_window_s: 0.5}\n"
+            "  pipeline: {matcher: pp_icp, local_map: radius_submap, relocalizer: none,\n"
+            "             map_maintainer: none, motion_prior: imu_ekf, pose_fusion: eskf}\n";
+        auto loc = wmPipe(config);
+        ASSERT_TRUE(loc);
+        ASSERT_TRUE(loc->m_landmark_tracker);
+        ASSERT_TRUE(loc->m_intensity_landmarks);
+        EXPECT_EQ(loc->m_fp_mode, SlipMode::Off);
+        const auto& c = loc->m_landmark_cfg;
+        EXPECT_TRUE(c.relative_enabled);
+        EXPECT_FALSE(c.slip_guard);
+        EXPECT_FALSE(c.shadow);
+        EXPECT_FALSE(c.joint_geometry);
+        EXPECT_DOUBLE_EQ(c.view_baseline_m,.28);
+        EXPECT_DOUBLE_EQ(c.relative_window_s,.5);
+        loc->onIntensityLandmarks({{1,1,0,500,1}},1.);
+        EXPECT_TRUE(loc->m_ext_landmark_scans.empty());
+        loc->m_reflector_slip_stamp.store(10.);
+        loc->resetCorridorState();
+        EXPECT_LT(loc->m_reflector_slip_stamp.load(),0.);
+    }
+
     static void verifySlipSwitches() {
         const auto root = wmMkRoot();
         ASSERT_FALSE(root.empty());
@@ -2529,6 +2561,9 @@ TEST(LocalizationPipeline, NewWriteGateNeedsBothSwitches) {
 }
 TEST(LocalizationPipeline, BridgeSwitchFollowsDecisions) {
     LocalizationTestAccess::verifyBridgeSwitchFollowsDecisions();
+}
+TEST(LocalizationPipeline, ReflectorSwitchesAreIndependent) {
+    LocalizationTestAccess::verifyReflectorSwitches();
 }
 TEST(LocalizationPipeline, SlipGuardAndObserverAreIndependent) {
     LocalizationTestAccess::verifySlipSwitches();

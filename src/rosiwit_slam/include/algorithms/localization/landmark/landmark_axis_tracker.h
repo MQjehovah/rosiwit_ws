@@ -50,6 +50,13 @@ struct LandmarkAxisConfig {
     // 联合投票: 每个簇对候选偏移投票, 取票数最多且领先次峰 >= joint_min_margin 的偏移.
     double joint_vote_tol_m = 0.10;         // 投票容差 (m)
     int    joint_min_margin = 1;            // 最高票 - 次高票 (主峰与次峰分离 > match_inlier_m)
+    bool relative_enabled = true;       // 短时相对运动，不建绝对锚
+    bool slip_guard = true;             // 仅连续打滑证据允许降低轮速权重
+    bool joint_geometry = true;         // 与几何指纹交叉消歧
+    double height_tol_m = .30;
+    double view_baseline_m = .20;
+    double relative_window_s = .40;
+    double slip_threshold_m = .07;
     LongitudinalSignatureConfig signature;
 };
 
@@ -82,7 +89,14 @@ inline bool landmarkLearningGate(bool pose_along_confident, bool landmark_attemp
     return r != "no_unique_match" && r != "offset";
 }
 
+struct ReflectorPeak {
+    double offset, spread, first_s;
+    int votes;
+};
+
 struct AxisObservation {
+    // Retain tied hypotheses for sequence and geometry checks, never apply a tie directly.
+    std::vector<ReflectorPeak> peaks;
     bool   valid = false;
     Eigen::Vector3d axis = Eigen::Vector3d::UnitX();
     double offset = 0.0;             // 沿轴修正量 (m)
@@ -140,7 +154,7 @@ public:
         const double tol = std::max(0.01, cfg.confirm_consistency_m);
         const double timeout = std::max(0.05, cfg.confirm_timeout_s);
         bool consistent = false;
-        if (m_valid && t >= m_t && (t - m_t) <= timeout) {
+        if (m_valid && t > m_t && (t - m_t) <= timeout) {
             if (std::fabs(offset - m_prev) <= tol) consistent = true;
         }
         m_streak = consistent ? (m_streak + 1) : 1;

@@ -39,7 +39,7 @@
 #include "algorithms/localization/local_map/stable_structure_verifier.h"
 #include "algorithms/localization/dynamic/voxel_visibility_filter.h"
 #include "algorithms/localization/dynamic/body_fixed_guard.h"
-#include "algorithms/localization/landmark/landmark_axis_tracker.h"
+#include "algorithms/localization/landmark/reflector_tracking.h"
 #include "algorithms/localization/landmark/intensity_landmark_map.h"
 #include "slam_core/i_map_store.h"
 
@@ -422,7 +422,12 @@ private:
     // 不标定强度 landmark: 定位置信时把 2D/3D 高强回波按当前位姿累积到 map 系,
     // 退化走廊里与当前高强扫描做沿弱轴 1D 签名相关; 无人工标定/不写缓存文件。
     std::unique_ptr<IntensityLandmarkMap> m_intensity_landmarks;
-    LandmarkOffsetConsistency m_landmark_consistency;
+    ReflectorSequence m_landmark_consistency;
+    ReflectorMotion m_reflector_motion;
+    V3D m_reflector_axis = V3D::Zero();
+    std::atomic<double> m_reflector_slip_stamp{-1e9};
+    PoseStamped m_last_landmark_learning;
+    void resetReflectorTracking();
     mutable std::mutex m_ext_landmark_mu;
     struct ExtIntensityScan {
         double stamp = -1.0;

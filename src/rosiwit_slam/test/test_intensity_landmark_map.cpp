@@ -6,7 +6,7 @@
 #include <vector>
 
 #include "algorithms/localization/landmark/intensity_landmark_map.h"
-#include "algorithms/localization/landmark/landmark_axis_tracker.h"
+#include "algorithms/localization/landmark/reflector_tracking.h"
 
 using namespace rosiwit_slam;
 
@@ -436,3 +436,260 @@ TEST(IntensityLandmark, ReprojectPointCompensatesMeasurementTimePose) {
     EXPECT_NEAR(rel.y, 0.0, 1e-5);
     EXPECT_DOUBLE_EQ(rel.stamp, 1.0);
 }
+
+namespace {
+using Markers = std::vector<IntensityLandmarkPoint>;
+PoseStamped stripPose(double t, double x, double yaw = 0.) {
+    PoseStamped p;
+    p.time = t;
+    p.trans.x() = x;
+    p.rot = Eigen::AngleAxisd(yaw, V3D::UnitZ()).toRotationMatrix();
+    return p;
+}
+Markers stripsAt(const Markers& world, const PoseStamped& p) {
+    auto local = world;
+    for (auto& q : local) {
+        const V3D x = p.rot.transpose() * (V3D(q.x, q.y, q.z) - p.trans);
+        q.x = x.x();
+        q.y = x.y();
+        q.z = x.z();
+    }
+    return local;
+}
+const Markers walls = {{2.f, 1.f, .3f, 500.f}, {4.f, -1.3f, 1.f, 600.f}};
+const V3D along = V3D::UnitX();
+
+TEST(ReflectorTrack, LidarExtrinsicsAndHeightSeparation) {
+    Eigen::Matrix4f tf = Eigen::Matrix4f::Identity();
+    tf.block<3, 3>(0, 0) = Eigen::AngleAxisf(float(M_PI_2), Eigen::Vector3f::UnitZ()).toRotationMatrix();
+    tf(0, 3) = .1f;
+    tf(2, 3) = .3f;
+    const auto p = lidarReflectorInBody({1, 0, 0, 500, 1.5}, tf);
+    EXPECT_NEAR(p.x, .1, 1e-5);
+    EXPECT_NEAR(p.y, 1., 1e-5);
+    EXPECT_NEAR(p.z, .3, 1e-5);
+    EXPECT_DOUBLE_EQ(p.stamp, 1.5);
+    IntensityLandmarkMap m;
+    m.addWorldScan({p, p, {.1f, 1.f, 1.f, 700.f, 1.5}});
+    EXPECT_EQ(m.size(), 2u);
+    m.addWorldScan({p});
+    EXPECT_EQ(m.confirmedCount(2), 0u);
+    auto cfg = sparseCfg();
+    cfg.min_match_landmarks = 2;
+    auto map = walls;
+    map[1].z += .8;
+    EXPECT_FALSE(LandmarkAxisTracker(cfg).observeSparse(walls, identityPose(), map, along).valid);
+}
+
+TEST(ReflectorTrack, RelativeTranslationAndRotationAreIndependentOfMapOrigin) {
+    MotionQuality wheel;
+    ReflectorMotion m;
+    LandmarkAxisConfig cfg;
+    ReflectorDelta d;
+    for (int i = 0; i <= 5; ++i) {
+        auto p = stripPose(.1 * i, 12. + .08 * i, .025 * i);
+        d = m.update(stripsAt(walls, stripPose(.1 * i, .05 * i, .025 * i)), p, along, cfg, wheel);
+        if (d.valid) break;
+    }
+    ASSERT_TRUE(d.valid);
+    EXPECT_EQ(d.pairs, 2);
+    EXPECT_NEAR(d.distance, .2, 1e-5);
+    EXPECT_NEAR(d.offset, -.12, 1e-5);
+    EXPECT_FALSE(d.wheel_ok);
+    EXPECT_FALSE(d.slipping);
+}
+
+TEST(ReflectorTrack, OneStripRequiresPersistentSlipAndNeverVerifiesExit) {
+    MotionQuality wheel;
+    wheel.setMount(V3D::Zero(), M3D::Identity(), V3D::UnitZ());
+    ReflectorMotion m;
+    LandmarkAxisConfig cfg;
+    cfg.enabled = true;
+    cfg.shadow = false;
+    cfg.relative_window_s = .38;
+    ReflectorDelta d;
+    for (int i = 0; i < 10; ++i) {
+        auto p = stripPose(.1 * i, .05 * i);
+        wheel.onWheel(p);
+        d = m.update({walls.front()}, p, along, cfg, wheel);
+        if (i == 4) {
+            EXPECT_TRUE(d.wheel_ok);
+            EXPECT_FALSE(d.slipping);
+            EXPECT_FALSE(d.valid);
+        }
+    }
+    ASSERT_TRUE(d.valid);
+    EXPECT_TRUE(d.slipping);
+    EXPECT_TRUE(d.stationary);
+    EXPECT_NEAR(d.wheel, .20, 1e-6);
+    EXPECT_NEAR(d.offset, -.20, 1e-6);
+    auto choice = selectCorridorCorrection({}, {}, false, {}, false, d, cfg, along, true);
+    EXPECT_TRUE(choice.active());
+    EXPECT_FALSE(choice.absolute());
+    EXPECT_LE(choice.cap, .03);
+    EXPECT_FALSE(selectCorridorCorrection({}, {}, false, {}, false, d, cfg, along, false).active());
+    cfg.shadow = true;
+    EXPECT_FALSE(selectCorridorCorrection({}, {}, false, {}, false, d, cfg, along, true).active());
+}
+
+TEST(ReflectorTrack, AmbiguousTrackMissingViewAndTimeJumpCannotCorrect) {
+    MotionQuality wheel;
+    ReflectorMotion m;
+    LandmarkAxisConfig cfg;
+    for (double t : {.0, .1, .2, .3, .4}) {
+        Markers ambiguous = {{2.f, 1.f, .3f, 400.f}, {2.3f, 1.f, .3f, 400.f}};
+        if (t == .1)
+            for (auto& p : ambiguous) p.x -= .15f;
+        EXPECT_FALSE(m.update(ambiguous, stripPose(t, 0.), along, cfg, wheel).valid);
+    }
+    EXPECT_FALSE(m.update(walls, stripPose(1., 0.), along, cfg, wheel).valid);
+    EXPECT_FALSE(m.update(walls, stripPose(.9, 0.), along, cfg, wheel).valid);
+    EXPECT_FALSE(m.update(walls, stripPose(1.3, 0.), along, cfg, wheel).valid);
+}
+
+TEST(ReflectorTrack, SequentialSingleStripsResolveSpacingButSameStripCannot) {
+    auto cfg = sparseCfg();
+    cfg.min_match_landmarks = 2;
+    cfg.max_offset_m = 2.5;
+    LandmarkAxisTracker t(cfg);
+    ReflectorSequence s;
+    auto view = [&](int k, double time, double x) {
+        auto p = stripPose(time, x);
+        auto a = t.observeSparse(stripsAt({walls[k]}, stripPose(time, x + .35)), p, walls, along);
+        EXPECT_FALSE(a.valid);
+        return s.confirm(a, p, along, cfg);
+    };
+    EXPECT_FALSE(view(0, 1., 0.));
+    EXPECT_FALSE(view(0, 1.4, .4));
+    EXPECT_TRUE(view(1, 1.8, .8));
+    EXPECT_FALSE(view(1, 2., 1.));
+}
+
+TEST(ReflectorTrack, RepeatedSequenceNeedsIndependentGeometryAndBaseline) {
+    auto cfg = sparseCfg();
+    cfg.min_match_landmarks = 2;
+    cfg.max_offset_m = 2.5;
+    LandmarkAxisTracker t(cfg);
+    ReflectorSequence s;
+    auto map = walls;
+    for (auto p : walls) {
+        p.x += 1.5f;
+        map.push_back(p);
+    }
+    corridor_fp::Observation g;
+    g.sampled = true;
+    g.axis = -along;
+    g.result.alternatives = {-.35, 1.4};
+    auto confirm = [&](double time, double x, bool joint) {
+        auto pose = stripPose(time, x);
+        auto a = t.observeSparse(stripsAt(walls, stripPose(time, x + .35)), pose, map, along);
+        EXPECT_FALSE(a.valid);
+        EXPECT_STREQ(a.reason, "no_unique_match");
+        const bool ok = s.confirm(a, pose, along, cfg, joint ? &g : nullptr);
+        if (ok) EXPECT_NEAR(a.offset, .35, .01);
+        return ok;
+    };
+    EXPECT_FALSE(confirm(1., 0., false));
+    EXPECT_FALSE(confirm(1.4, .3, false));
+    s.reset();
+    EXPECT_FALSE(confirm(2., 0., true));
+    EXPECT_FALSE(confirm(2.2, 0., true));
+    EXPECT_TRUE(confirm(2.5, .35, true));
+}
+
+TEST(ReflectorTrack, SingleMovingObjectDoesNotPullStationaryRobot) {
+    MotionQuality wheel;
+    wheel.setMount(V3D::Zero(), M3D::Identity(), V3D::UnitZ());
+    ReflectorMotion m;
+    LandmarkAxisConfig cfg;
+    cfg.relative_window_s = .38;
+    for (int i = 0; i < 10; ++i) {
+        const auto p = stripPose(.1 * i, 0.);
+        wheel.onWheel(p);
+        const auto r =
+            m.update(stripsAt({walls.front()}, stripPose(.1 * i, .04 * i)), p, along, cfg, wheel);
+        EXPECT_FALSE(r.valid);
+        EXPECT_FALSE(r.slipping);
+    }
+}
+
+TEST(ReflectorTrack, FilteredStartPoseAndReverseTravel) {
+    MotionQuality wheel;
+    ReflectorMotion m;
+    LandmarkAxisConfig cfg;
+    m.update(walls, stripPose(1., .4), along, cfg, wheel);
+    m.commitStart(stripPose(1., 0.));
+    ReflectorDelta d;
+    for (int i = 1; i <= 5; ++i) {
+        const auto p = stripPose(1. + .1 * i, -.04 * i);
+        d = m.update(stripsAt(walls, p), p, along, cfg, wheel);
+        if (d.valid) break;
+    }
+    ASSERT_TRUE(d.valid);
+    EXPECT_LT(d.distance, 0.);
+    EXPECT_NEAR(d.offset, 0., 1e-5);
+}
+
+TEST(ReflectorTrack, VerticalStripAndMovingCartAreNotIndependentAnchors) {
+    auto cfg = sparseCfg();
+    cfg.min_match_landmarks = 2;
+    Markers tall = {{2.f, 1.f, .3f, 500.f}, {2.f, 1.f, 1.2f, 500.f}};
+    auto a = LandmarkAxisTracker(cfg).observeSparse(tall, identityPose(), tall, along);
+    EXPECT_FALSE(a.valid);
+    EXPECT_EQ(a.score, 1.);
+    MotionQuality wheel;
+    wheel.setMount(V3D::Zero(), M3D::Identity(), V3D::UnitZ());
+    ReflectorMotion single, cart;
+    cfg.relative_window_s = .38;
+    for (int i = 0; i < 10; ++i) {
+        const auto p = stripPose(.1 * i, 0.);
+        wheel.onWheel(p);
+        auto r = single.update(tall, p, along, cfg, wheel);
+        EXPECT_FALSE(r.valid);
+        EXPECT_LE(r.pairs, 1);
+        r = cart.update(stripsAt(walls, stripPose(.1 * i, .04 * i)), p, along, cfg, wheel);
+        EXPECT_FALSE(r.valid);
+        EXPECT_FALSE(r.slipping);
+    }
+}
+
+TEST(ReflectorTrack, InconsistentMiddleViewRestartsConfirmation) {
+    ReflectorSequence sequence;
+    LandmarkAxisConfig cfg;
+    cfg.confirm_frames = 3;
+    AxisObservation obs;
+    obs.valid = true;
+    for (int i = 0; i < 3; ++i) {
+        obs.offset = i == 1 ? .8 : .1;
+        EXPECT_FALSE(sequence.confirm(obs, stripPose(1. + i * .2, .2 * i), along, cfg));
+    }
+}
+
+TEST(ReflectorTrack, ExactlyOneObservationAndShadowIsolation) {
+    LandmarkAxisConfig cfg;
+    cfg.enabled = true;
+    cfg.shadow = false;
+    AxisObservation lm;
+    lm.valid = true;
+    lm.offset = .4;
+    lm.sigma = .09;
+    lm.axis = along;
+    corridor_fp::Observation geo;
+    geo.confirmed = geo.result.valid = true;
+    geo.axis = -along;
+    geo.result.offset = -.42;
+    geo.result.sigma = .17;
+    ReflectorDelta delta;
+    delta.valid = true;
+    delta.pairs = 2;
+    auto select = [&]() {
+        return selectCorridorCorrection(geo, {}, true, lm, true, delta, cfg, along, true);
+    };
+    EXPECT_EQ(select().source, CorridorCorrection::Source::Reflector);
+    geo.result.offset = .6;
+    EXPECT_TRUE(select().conflict);
+    EXPECT_FALSE(select().active());
+    cfg.shadow = true;
+    EXPECT_EQ(select().source, CorridorCorrection::Source::Geometry);
+}
+}  // namespace

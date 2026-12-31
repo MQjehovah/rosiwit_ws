@@ -492,8 +492,15 @@ localization:
 
     # 走廊反光贴强度地标 (不用标定；自学习 map 系 landmark 云)
     reflector_landmark:
-      enabled: false
-      shadow: true                  # 只记录结果，不施加修正
+      enabled: true                 # 开启高强回波跟踪，无需额外地图文件
+      shadow: true                  # 只观测；false 才参与纵向融合、打滑降权和出口验证
+      relative_enabled: true        # 追踪同一批反光贴的短时相对位移
+      slip_guard: true              # 连续两个相对位移窗口与轮速不符时短暂降权
+      joint_geometry: true          # 两路都应用时，几何峰与反光贴序列交叉消歧
+      height_tol_m: 0.30            # 不同高度的贴分开关联
+      view_baseline_m: 0.20         # 独立学习视角、绝对地标确认的最小位移
+      relative_window_s: 0.40       # 每个跟踪窗口至少 3 帧
+      slip_threshold_m: 0.07        # 窗口内反光贴和轮速纵向位移差下限
       gain: 0.35                    # 沿轴修正增益
       max_step_m: 0.15              # 单帧沿轴修正上限
       max_offset_m: 2.5             # 允许的最大偏移
@@ -519,8 +526,8 @@ localization:
       learn_conflict_m: 0.30        # 现有地图观测与位姿冲突超过此值时不继续学习
       learn_max_axis_sigma_m: 0.35  # 允许学习的沿轴标准差上限
       max_landmark_points: 20000    # 地标点数上限
-      min_landmark_points: 8        # 匹配所需的最少地标点数
-      confirm_frames: 2             # 施加修正前所需连续确认帧数
+      min_landmark_points: 2        # 匹配所需的最少地标点数
+      confirm_frames: 2             # 绝对地标至少需要两帧和足够的视角变化
       confirm_timeout_s: 0.8        # 观测间隔超过此值重新确认
       confirm_consistency_m: 0.25   # 相邻帧偏移一致容差 (m)
       min_match_landmarks: 2        # 最少匹配地标数

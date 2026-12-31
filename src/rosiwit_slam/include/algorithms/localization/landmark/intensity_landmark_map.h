@@ -54,8 +54,8 @@ inline IntensityLandmarkPoint reprojectLandmarkPoint(
 
 class IntensityLandmarkMap {
 public:
-    explicit IntensityLandmarkMap(double voxel_m = 0.15, size_t max_points = 20000)
-        : m_voxel(voxel_m > 1e-3 ? voxel_m : 0.15),
+    explicit IntensityLandmarkMap(double voxel_m = 0.15, size_t max_points = 20000, double height_tol_m = .30)
+        : m_height_tol(height_tol_m), m_voxel(voxel_m > 1e-3 ? voxel_m : 0.15),
           m_max_points(max_points > 0 ? max_points : 20000) {}
 
     void clear() {
@@ -76,6 +76,17 @@ public:
         for (int h : m_hits)
             if (h >= need) ++n;
         return n;
+    }
+
+    std::vector<IntensityLandmarkPoint> confirmedNear(int min_hits, const Eigen::Vector3d& center,
+                                                       double radius) const {
+        std::vector<IntensityLandmarkPoint> out;
+        for (size_t i = 0; i < m_pts.size(); ++i) {
+            if (m_hits[i] < min_hits) continue;
+            const double x = m_pts[i].x - center.x(), y = m_pts[i].y - center.y();
+            if (x*x + y*y <= radius*radius) out.push_back(m_pts[i]);
+        }
+        return out;
     }
 
     std::vector<IntensityLandmarkPoint> confirmedPoints(int min_hits) const {
@@ -141,6 +152,7 @@ public:
                     const auto it = grid.find(pack(ix + dx, iy + dy));
                     if (it == grid.end()) continue;
                     for (int ci : it->second) {
+                        if (std::abs(clusters[ci].sz / clusters[ci].n - p.z) > m_height_tol) continue;
                         const double ddx = clusters[ci].ax - p.x;
                         const double ddy = clusters[ci].ay - p.y;
                         const double d2 = ddx * ddx + ddy * ddy;
@@ -260,6 +272,7 @@ private:
                 if (it == m_index.end()) continue;
                 for (size_t idx : it->second) {
                     const auto& q = m_pts[idx];
+                    if (std::abs(q.z - p.z) > m_height_tol) continue;
                     const double ddx = static_cast<double>(q.x) - p.x;
                     const double ddy = static_cast<double>(q.y) - p.y;
                     const double d2 = ddx * ddx + ddy * ddy;
@@ -275,14 +288,24 @@ private:
         if (best >= 0) {
             const size_t bi = static_cast<size_t>(best);
             auto& q = m_pts[bi];
+            if (p.stamp > 0. && p.stamp <= q.stamp) return false;
+            q.stamp = p.stamp;
             const int h = m_hits[bi];
             const double w = 1.0 / static_cast<double>(std::min(h + 1, 8));
+            const auto old_key = pack(cell(q.x),cell(q.y));
             q.x = static_cast<float>(q.x + w * (p.x - q.x));
             q.y = static_cast<float>(q.y + w * (p.y - q.y));
             q.z = static_cast<float>(q.z + w * (p.z - q.z));
             if (p.intensity > q.intensity) q.intensity = p.intensity;
             m_spread2[bi] = (static_cast<double>(h) * m_spread2[bi] + best_d2) /
                             static_cast<double>(h + 1);
+            const auto new_key = pack(cell(q.x),cell(q.y));
+            if (old_key != new_key) {
+                auto& indices = m_index[old_key];
+                indices.erase(std::remove(indices.begin(), indices.end(), bi), indices.end());
+                if (indices.empty()) m_index.erase(old_key);
+                m_index[new_key].push_back(bi);
+            }
             ++m_hits[bi];
             return false;
         }
@@ -303,6 +326,7 @@ private:
                static_cast<uint64_t>(static_cast<uint32_t>(iy));
     }
 
+    double m_height_tol;
     double m_voxel = 0.15;
     size_t m_max_points = 20000;
     std::vector<IntensityLandmarkPoint> m_pts;

@@ -91,7 +91,7 @@ AxisObservation LandmarkAxisTracker::observeSparse(
     out.map_points = static_cast<int>(std::min<size_t>(map_pts.size(), 1000000000u));
     out.scan_points = static_cast<int>(std::min<size_t>(body_pts.size(), 1000000000u));
     if (!m_cfg.enabled) { out.reason = "disabled"; return out; }
-    if (body_pts.empty() || map_pts.empty()) return out;
+    if (body_pts.empty() || map_pts.empty() || !pose.trans.allFinite() || !pose.rot.allFinite()) return out;
     Eigen::Vector3d axis(axis_in.x(), axis_in.y(), 0.0);
     if (!axis.allFinite() || axis.norm() < 0.2) { out.reason = "axis"; return out; }
     axis.normalize();
@@ -129,6 +129,7 @@ AxisObservation LandmarkAxisTracker::observeSparse(
                 const auto it = grid.find(cell_key(ix + dx, iy + dy));
                 if (it == grid.end()) continue;
                 for (int ci : it->second) {
+                    if (std::abs(clusters[ci].sz / clusters[ci].n - w.z()) > m_cfg.height_tol_m) continue;
                     const double ddx = clusters[ci].ax - w.x();
                     const double ddy = clusters[ci].ay - w.y();
                     const double d2 = ddx * ddx + ddy * ddy;
@@ -140,6 +141,7 @@ AxisObservation LandmarkAxisTracker::observeSparse(
             Cluster c;
             c.ax = w.x(); c.ay = w.y();
             hit = static_cast<int>(clusters.size());
+            if (clusters.size() >= 128) { out.reason = "clutter"; return out; }
             clusters.push_back(c);
             grid[cell_key(ix, iy)].push_back(hit);
         }
@@ -177,7 +179,7 @@ AxisObservation LandmarkAxisTracker::observeSparse(
     const double min_offset_gate = m_cfg.max_offset_m > 0.0 ? m_cfg.max_offset_m : 0.0;
 
     // 3) map landmark -> (s, l)，按观测簇的包围盒预筛
-    struct MapSL { double s, l; };
+    struct MapSL { double s, l, z; };
     std::vector<MapSL> mpts;
     mpts.reserve(map_pts.size());
     for (const auto& mp : map_pts) {
@@ -186,7 +188,7 @@ AxisObservation LandmarkAxisTracker::observeSparse(
         const double l = mp.x * perp.x() + mp.y * perp.y();
         if (s < min_s - search_range - 1e-6 || s > max_s + search_range + 1e-6) continue;
         if (l < min_l - lat_tol - 1e-6 || l > max_l + lat_tol + 1e-6) continue;
-        mpts.push_back({s, l});
+        if (std::isfinite(mp.z)) mpts.push_back({s, l, mp.z});
     }
     if (mpts.empty()) { out.reason = "no_match"; return out; }
 
@@ -194,12 +196,16 @@ AxisObservation LandmarkAxisTracker::observeSparse(
     struct Cand { double d; int mi; };
     std::vector<std::vector<Cand>> cands(clusters.size());
     std::vector<double> all_d;
+    const double center_l = perp.dot(pose.trans);
     for (size_t i = 0; i < clusters.size(); ++i) {
         for (size_t j = 0; j < mpts.size(); ++j) {
-            if (std::fabs(mpts[j].l - cl[i]) > lat_tol) continue;
+            if (std::fabs(mpts[j].l - cl[i]) > lat_tol ||
+                (mpts[j].l-center_l)*(cl[i]-center_l) < 0 ||
+                std::abs(mpts[j].z - clusters[i].sz/clusters[i].n) > m_cfg.height_tol_m) continue;
             const double d = mpts[j].s - cs[i];
             if (std::fabs(d) > search_range) continue;
             cands[i].push_back({d, static_cast<int>(j)});
+            if (all_d.size() >= 2048) { out.reason = "clutter"; return out; }
             all_d.push_back(d);
         }
         std::sort(cands[i].begin(), cands[i].end(),
@@ -217,7 +223,7 @@ AxisObservation LandmarkAxisTracker::observeSparse(
             size_t j = i + 1;
             double sum = all_d[i];
             int cnt = 1;
-            while (j < all_d.size() && all_d[j] - all_d[j - 1] <= htol) {
+            while (j < all_d.size() && all_d[j] - all_d[i] <= htol) {
                 sum += all_d[j];
                 ++j;
                 ++cnt;
@@ -228,7 +234,7 @@ AxisObservation LandmarkAxisTracker::observeSparse(
     }
 
     // 6) 联合投票：每个观测簇在 vote_tol 内投给最近的候选偏移；map landmark 一对一。
-    struct Vote { int votes = 0; double h = 0.0; double offset = 0.0; double spread = 0.0; };
+    struct Vote { int votes = 0; double h = 0.0; double offset = 0.0; double spread = 0.0; double first_s = 0.; };
     auto eval = [&](double h) -> Vote {
         struct Pick { double ad; double d; int mi; };
         std::vector<Pick> picks;
@@ -261,15 +267,27 @@ AxisObservation LandmarkAxisTracker::observeSparse(
         double sum = 0.0;
         double sum2 = 0.0;
         int cnt = 0;
+        double first_s = std::numeric_limits<double>::max();
+        std::vector<int> accepted_map;
         for (const auto& p : picks) {
             if (used_map[static_cast<size_t>(p.mi)]) continue;
             used_map[static_cast<size_t>(p.mi)] = 1;
+            // Different height returns of one vertical strip can discriminate
+            // the pattern, but cannot independently confirm the translation.
+            const auto& m = mpts[p.mi];
+            if (std::any_of(accepted_map.begin(), accepted_map.end(), [&](int i) {
+                    const double ds = m.s - mpts[i].s, dl = m.l - mpts[i].l;
+                    return ds*ds + dl*dl < cm*cm;
+                })) continue;
+            accepted_map.push_back(p.mi);
+            first_s = std::min(first_s, m.s);
             sum += p.d;
             sum2 += p.d * p.d;
             ++cnt;
         }
         Vote v;
         v.votes = cnt;
+        v.first_s = first_s;
         v.h = h;
         if (cnt > 0) {
             const double mean = sum / static_cast<double>(cnt);
@@ -281,8 +299,10 @@ AxisObservation LandmarkAxisTracker::observeSparse(
     };
 
     Vote best;
+    std::vector<Vote> votes;
     for (double h : hyps) {
         const Vote v = eval(h);
+        votes.push_back(v);
         if (v.votes > best.votes ||
             (v.votes == best.votes && v.votes > 0 && v.spread < best.spread - 1e-12)) {
             best = v;
@@ -297,12 +317,14 @@ AxisObservation LandmarkAxisTracker::observeSparse(
 
     // 7) 次高峰：与主峰中心分离超过 peak_sep 的其他假设中的最高票数
     int second = 0;
-    for (double h : hyps) {
+    for (const auto& v : votes) {
+        const double h = v.h;
+        if (v.votes == best.votes && (min_offset_gate <= 0 || std::abs(v.offset) <= min_offset_gate))
+            out.peaks.push_back({v.offset, v.spread, v.first_s, v.votes});
         if (std::fabs(h - best.h) <= peak_sep ||
             std::fabs(h - best.offset) <= peak_sep) {
             continue;
         }
-        const Vote v = eval(h);
         if (v.votes > second) second = v.votes;
     }
 

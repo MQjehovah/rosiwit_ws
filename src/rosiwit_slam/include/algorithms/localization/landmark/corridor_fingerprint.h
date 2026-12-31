@@ -30,6 +30,7 @@ struct Config {
 };
 
 struct Result {
+    std::vector<double> alternatives;  // Local maxima only, never a measurement by themselves.
     const char* reason = "empty";
     bool valid = false;
     double offset = 0, score = 0, second = 0, overlap = 0, sigma = 0;
@@ -226,7 +227,18 @@ inline Result match(const Profile& map, const Profile& scan, const Config& cfg, 
                 return fail("side_conflict");
         }
     }
-    if (out.score - out.second < cfg.min_margin) return fail("ambiguous");
+    if (out.score - out.second < cfg.min_margin) {
+        for (int k = 1; k < 2*r; ++k) {
+            const auto& p = peaks[k];
+            const double score = p.both.score();
+            if (p.overlap < cfg.min_overlap || p.both.support < 6 || !(p.lanes & (p.lanes-1)) ||
+                (p.last-p.first)*cfg.bin_m < 1. || score < cfg.min_score ||
+                out.score-score >= cfg.min_margin || score <= peaks[k-1].both.score() ||
+                score <= peaks[k+1].both.score()) continue;
+            out.alternatives.push_back((k-r)*cfg.bin_m);
+        }
+        return fail("ambiguous");
+    }
     const double l = peaks[best + r - 1].both.score(), h = peaks[best + r + 1].both.score();
     const double curvature = 2 * out.score - l - h;
     if (curvature < .02) return fail("flat");

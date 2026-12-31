@@ -1017,9 +1017,18 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
             m_dynamic_removal_cfg.log_interval_s   = getv<double>(dr, "log_interval_s", m_dynamic_removal_cfg.log_interval_s);
         }
     }
-    // ---- 走廊反光贴地标 (corridor.reflector_landmark, 默认关) ----
+    // ---- 走廊反光贴地标 (缺省关闭，默认 YAML 开启观察) ----
+    m_landmark_cfg = {};
     if (const auto cc = loc["corridor"]) {
         if (const auto lm = cc["reflector_landmark"]) {
+            auto& l = m_landmark_cfg;
+            l.relative_enabled = getv<bool>(lm,"relative_enabled",l.relative_enabled);
+            l.slip_guard = getv<bool>(lm,"slip_guard",l.slip_guard);
+            l.joint_geometry = getv<bool>(lm,"joint_geometry",l.joint_geometry);
+            l.height_tol_m = getv<double>(lm,"height_tol_m",l.height_tol_m);
+            l.view_baseline_m = getv<double>(lm,"view_baseline_m",l.view_baseline_m);
+            l.relative_window_s = getv<double>(lm,"relative_window_s",l.relative_window_s);
+            l.slip_threshold_m = getv<double>(lm,"slip_threshold_m",l.slip_threshold_m);
             m_landmark_cfg.enabled        = getv<bool>(lm, "enabled", m_landmark_cfg.enabled);
             m_landmark_cfg.shadow         = getv<bool>(lm, "shadow", m_landmark_cfg.shadow);
             m_landmark_cfg.gain           = getv<double>(lm, "gain", m_landmark_cfg.gain);
@@ -1081,6 +1090,20 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
                 getv<double>(lm, "joint_vote_tol_m", m_landmark_cfg.joint_vote_tol_m);
             m_landmark_cfg.joint_min_margin =
                 getv<int>(lm, "joint_min_margin", m_landmark_cfg.joint_min_margin);
+            if (!(l.height_tol_m>=.05 && l.height_tol_m<=1. && l.view_baseline_m>=.1 &&
+                  l.view_baseline_m<=1. && l.relative_window_s>=.20 && l.relative_window_s<=1. &&
+                  l.slip_threshold_m>=.03 && l.slip_threshold_m<=.5 && l.max_step_m>0 &&
+                  l.max_step_m<=.5 && l.max_offset_m>0 && l.max_offset_m<=10 &&
+                  l.gain>0 && l.gain<=1 && l.confirm_consistency_m>0 && l.confirm_consistency_m<=.5 &&
+                  l.confirm_timeout_s>0 && l.confirm_timeout_s<=5 && l.match_cluster_m>=.03 &&
+                  l.match_cluster_m<=1. && l.joint_vote_tol_m>0 && l.joint_vote_tol_m<=.5 &&
+                  l.learn_voxel_m>=.03 && l.learn_voxel_m<=1. && l.scan2d_intensity_min>0 &&
+                  l.scan3d_intensity_min>0 && l.sigma_scale>0 && l.sigma_scale<=10)) {
+                diag::log('W',"LocPipeline","invalid corridor.reflector_landmark settings, disabling");
+                l.enabled=false;
+            }
+            l.min_match_landmarks = std::max(2,l.min_match_landmarks);
+            l.learn_min_hits = std::max(2,l.learn_min_hits);
         }
     }
     // 快照只在 enabled 时构建 (shadow 也需要快照才能统计)。
@@ -1407,12 +1430,14 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
         }
     }
     // 长走廊强度 landmark 沿轴跟踪 (默认关): 无状态、纯内存, 不写任何缓存文件。
+    m_landmark_tracker.reset();
+    m_intensity_landmarks.reset();
     if (m_landmark_cfg.enabled) {
         m_landmark_tracker = std::make_unique<LandmarkAxisTracker>(m_landmark_cfg);
         if (m_landmark_cfg.use_intensity_landmarks) {
             m_intensity_landmarks = std::make_unique<IntensityLandmarkMap>(
                 m_landmark_cfg.learn_voxel_m,
-                static_cast<size_t>(std::max(1, m_landmark_cfg.max_landmark_points)));
+                static_cast<size_t>(std::max(1, m_landmark_cfg.max_landmark_points)), m_landmark_cfg.height_tol_m);
         }
         diag::log('I', "LocPipeline",
                   std::string("corridor landmark tracker enabled (shadow=") +
@@ -3741,13 +3766,19 @@ void LocalizationPipeline::onOdom(const PoseStamped& odom) {
     m_wheel_stamp.store(odom.time);
     if (m_independent_motion) m_raw_motion.onOdom(odom);
     // 单一开关: localization.odom_mode: fuse. none 时既不给运动先验, 也不给融合层.
-    if (m_quality_enabled) m_quality.onWheel(odom);
+    if (m_quality_enabled || (m_landmark_cfg.enabled && m_landmark_cfg.relative_enabled))
+        m_quality.onWheel(odom);
     if (!m_odom_fuse) return;
     if (m_body_fixed_mode != SlipMode::Off) m_body_fixed.onOdom(odom);
     WheelAid aid;
     if (m_quality_mode == SlipMode::Apply) {
         const bool ground = m_ground_mode == SlipMode::Apply;
         aid = m_quality.at(odom.time, ground).aid(ground);
+    }
+    const double slip_age = odom.time - m_reflector_slip_stamp.load();
+    if (slip_age >= 0 && slip_age <= .45) {
+        aid.enabled = true;
+        aid.weight = std::min(aid.weight, .20);
     }
     {
         std::lock_guard<std::mutex> prior_lk(m_prior_mu);
@@ -4663,7 +4694,7 @@ void LocalizationPipeline::resetCorridorState() {
     m_match_consensus.reset();
     m_weak_abs_filter.reset();
     resetCorridorBelief();
-    m_landmark_consistency.reset();
+    resetReflectorTracking();
     m_strong_anchor_frames = 0;
 }
 
@@ -4843,7 +4874,15 @@ void LocalizationPipeline::updateCorridorBeliefAfterMatch(const MatchResult& res
     }
 }
 
+void LocalizationPipeline::resetReflectorTracking() {
+    m_landmark_consistency.reset();
+    m_reflector_motion.reset();
+    m_reflector_axis.setZero();
+    m_reflector_slip_stamp.store(-1e9);
+}
+
 void LocalizationPipeline::resetIntensityLandmarks() {
+    m_last_landmark_learning = {};
     m_landmark_static_loaded = false;
     if (m_intensity_landmarks) {
         m_intensity_landmarks->clear();
@@ -4861,7 +4900,7 @@ void LocalizationPipeline::resetIntensityLandmarks() {
             }
         }
     }
-    m_landmark_consistency.reset();
+    resetReflectorTracking();
     std::lock_guard<std::mutex> lk(m_ext_landmark_mu);
     m_ext_landmark_scans.clear();
 }
@@ -7508,216 +7547,6 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
     // 非 ground_plane 的平面约束仍在这里做 (scan_plane 等需要融合前的观测);
     // ground_plane 在融合后对最终输出做 (见下方输出限速之前).
     if (m_planar_cfg.mode != "ground_plane") m_planar.apply(out_pose, scan, ground_scan);
-    // ---- 长走廊强度 landmark (2026-12-21): 不标定, 2D/3D 高强回波自学习沿轴 landmark ----
-    //   学习: 定位置信 (LOCALIZED+accepted+fitness>=learn_min_fitness) 时把当前帧 3D 高强点
-    //         和 2D 激光透传高强点 (已在 lidar 系) 按 out_pose 投到 map 系, 邻域去重累积。
-    //   匹配 (先匹配再学习, 避免当前帧自匹配偏移恒为 0): 退化走廊 (Corridor) + accepted 时,
-    //         当前高强回波聚类后与自学习 landmark 云在弱轴做稀疏关联 (横向按墙、沿轴 ±search),
-    //         只取唯一候选/多簇一致偏移 -> 沿弱轴 AxisObservation; shadow 只记日志。
-    AxisObservation landmark_obs;
-    bool have_landmark = false;
-    std::vector<IntensityLandmarkPoint> landmark_learn_pts;
-    bool landmark_learn_allowed = false;
-    if (m_landmark_tracker) {
-        std::vector<IntensityLandmarkPoint> body_pts;
-        const float ith3 = static_cast<float>(m_landmark_cfg.scan3d_intensity_min);
-        if (m_landmark_cfg.use_scan3d && scan) {
-            for (const auto& p : scan->points) {
-                if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
-                    !std::isfinite(p.intensity) || p.intensity < ith3) {
-                    continue;
-                }
-                IntensityLandmarkPoint lp;
-                lp.x = p.x; lp.y = p.y; lp.z = p.z; lp.intensity = p.intensity;
-                body_pts.push_back(lp);
-            }
-        }
-        // 2D 高强点: 取最近一帧不晚于 3D 帧末的扫描; 每条光束按自己的测量时间戳
-        // (header.stamp + i*time_increment) 找对应时刻位姿, 先投到 map 系再换到本帧
-        // 帧末体坐标系, 与去畸变后的 3D 点在同一时间基准下聚类/匹配/学习.
-        std::vector<IntensityLandmarkPoint> scan2d_pts;
-        double scan2d_stamp = -1.0;
-        {
-            std::lock_guard<std::mutex> lk(m_ext_landmark_mu);
-            for (auto it = m_ext_landmark_scans.begin(); it != m_ext_landmark_scans.end();) {
-                if (it->stamp < f.end_time - 0.35) {
-                    it = m_ext_landmark_scans.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-            int best_idx = -1;
-            double best_stamp = -1.0;
-            for (size_t i = 0; i < m_ext_landmark_scans.size(); ++i) {
-                const auto& s = m_ext_landmark_scans[i];
-                if (s.stamp > f.end_time + 1e-6) continue;   // 未来帧留给下一帧
-                if (best_stamp < 0.0 || s.stamp > best_stamp) {
-                    best_stamp = s.stamp;
-                    best_idx = static_cast<int>(i);
-                }
-            }
-            if (best_idx >= 0) {
-                scan2d_stamp = m_ext_landmark_scans[static_cast<size_t>(best_idx)].stamp;
-                scan2d_pts = m_ext_landmark_scans[static_cast<size_t>(best_idx)].pts;
-                m_ext_landmark_scans.erase(
-                    m_ext_landmark_scans.begin(),
-                    m_ext_landmark_scans.begin() + best_idx + 1);
-            }
-        }
-        if (m_landmark_cfg.use_scan2d && !scan2d_pts.empty() && scan2d_stamp > 0.0) {
-            const float ith2 = static_cast<float>(m_landmark_cfg.scan2d_intensity_min);
-            for (const auto& p : scan2d_pts) {
-                if (!std::isfinite(p.intensity) || p.intensity < ith2) continue;
-                double tp = (p.stamp > 1e-6) ? p.stamp : scan2d_stamp;
-                if (!std::isfinite(tp)) tp = scan2d_stamp;
-                if (tp > out_pose.time) tp = out_pose.time;
-                PoseStamped pose_tp = out_pose;
-                bool have_tp_pose = false;
-                if (m_fusion && m_fusion->name() != "direct") {
-                    std::lock_guard<std::mutex> fk(m_fusion_mu);
-                    const PoseStamped pp = m_fusion->predict(tp);
-                    if (pp.time > 0.0 && pp.trans.allFinite() && pp.rot.allFinite()) {
-                        pose_tp = pp;
-                        have_tp_pose = true;
-                    }
-                }
-                if (!have_tp_pose && m_prior) {
-                    std::lock_guard<std::mutex> prior_lk(m_prior_mu);
-                    const PoseStamped pp = m_prior->predict(tp);
-                    if (pp.trans.allFinite() && pp.rot.allFinite()) {
-                        pose_tp = pp;
-                        have_tp_pose = true;
-                    }
-                }
-                IntensityLandmarkPoint q = p;
-                if (have_tp_pose) {
-                    q = reprojectLandmarkPoint(p, pose_tp, out_pose);
-                }
-                body_pts.push_back(q);
-            }
-        }
-        Eigen::Vector3d axis(res.trans_weak_dir.x(), res.trans_weak_dir.y(), 0.0);
-        const bool weak_mode = (m_corridor.state() != CorridorState::Normal);
-        if (weak_mode && (!axis.allFinite() || axis.norm() <= 0.2)) {
-            axis = Eigen::Vector3d(m_corridor_out.dir_x, m_corridor_out.dir_y, 0.0);
-        }
-        bool landmark_obs_attempted = false;
-        bool landmark_raw_valid = false;
-        if (weak_mode && axis.allFinite() && axis.norm() > 0.2) {
-            axis.normalize();
-            if (m_landmark_cfg.use_intensity_landmarks && m_intensity_landmarks) {
-                const int min_hits = std::max(1, m_landmark_cfg.learn_min_hits);
-                const size_t confirmed_n = m_intensity_landmarks->confirmedCount(min_hits);
-                if (confirmed_n >= static_cast<size_t>(
-                                      std::max(1, m_landmark_cfg.min_landmark_points))) {
-                    const std::vector<IntensityLandmarkPoint> confirmed_map =
-                        m_intensity_landmarks->confirmedPoints(min_hits);
-                    landmark_obs = m_landmark_tracker->observeSparse(
-                        body_pts, out_pose, confirmed_map, axis);
-                    landmark_obs_attempted = true;
-                } else {
-                    landmark_obs.reason = "no_landmark_map";
-                    landmark_obs.scan_points = static_cast<int>(body_pts.size());
-                    landmark_obs.map_points = static_cast<int>(confirmed_n);
-                }
-            } else if (!m_landmark_cfg.use_intensity_landmarks && m_cached_target &&
-                       !m_cached_target->empty()) {
-                landmark_obs = m_landmark_tracker->observe(match_scan, out_pose,
-                                                           m_cached_target, axis);
-                landmark_obs_attempted = true;
-            }
-            landmark_raw_valid = landmark_obs.valid;
-            int lm_streak = 0;
-            if (landmark_raw_valid) {
-                // 匹配被拒帧也要能输出沿轴锚点: 不仅看 accepted, 看走廊弱轴是否仍存在.
-                have_landmark = m_landmark_consistency.update(
-                    out_pose.time, landmark_obs.offset, landmark_obs.sigma,
-                    m_landmark_cfg, &lm_streak);
-            }
-            // 单帧歧义/漏检不立即清空确认状态: 由 confirm_timeout_s 超时自然重置,
-            // 否则密贴/稀疏环境下有效帧被偶发 no_unique_match 打断, 连续性确认永远攒不够.
-            // multi_hypothesis: 纵向由 belief 统一管理, intensity landmark 只保留观测/日志,
-            // 不再重复注入沿轴 (避免两个纵向滤波器相互拉扯; 掉头错峰时也不按错位姿学习新 landmark).
-            if (m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
-                m_corridor_belief.active()) {
-                have_landmark = false;
-            }
-            const double now = out_pose.time;
-            if (now - m_landmark_last_log_s >= 1.0) {
-                m_landmark_last_log_s = now;
-                std::ostringstream os;
-                if (landmark_raw_valid) {
-                    os << "[landmark] off=" << landmark_obs.offset
-                       << " sigma=" << landmark_obs.sigma
-                       << " matches=" << landmark_obs.score
-                       << " amb=" << landmark_obs.second
-                       << " ov=" << landmark_obs.overlap
-                       << " streak=" << lm_streak << "/"
-                       << std::max(1, m_landmark_cfg.confirm_frames)
-                       << " applied=" << (have_landmark ? 1 : 0)
-                       << " map=" << (m_intensity_landmarks
-                                          ? m_intensity_landmarks->confirmedCount(
-                                                m_landmark_cfg.learn_min_hits)
-                                          : 0)
-                       << "/" << (m_intensity_landmarks ? m_intensity_landmarks->size() : 0)
-                       << " scan=" << body_pts.size()
-                       << (m_landmark_cfg.shadow ? " shadow=1" : " shadow=0");
-                } else {
-                    os << "[landmark] INVALID reason=" << landmark_obs.reason
-                       << " score=" << landmark_obs.score
-                       << " second=" << landmark_obs.second
-                       << " ov=" << landmark_obs.overlap
-                       << " off=" << landmark_obs.offset
-                       << " map_pts=" << landmark_obs.map_points
-                       << " map=" << (m_intensity_landmarks
-                                          ? m_intensity_landmarks->confirmedCount(
-                                                m_landmark_cfg.learn_min_hits)
-                                          : 0)
-                       << "/" << (m_intensity_landmarks ? m_intensity_landmarks->size() : 0)
-                       << " scan_pts=" << landmark_obs.scan_points
-                       << " min_score=" << m_landmark_cfg.signature.min_score
-                       << " min_margin=" << m_landmark_cfg.signature.min_margin;
-                }
-                diag::log('I', "LocPipeline", os.str());
-            }
-        } else {
-            m_landmark_consistency.reset();
-        }
-        // 先匹配后学习: 只用既有 map 做观测, 再把当前高强点并入 map.
-        // 可靠性门: 判丢/不一致帧不学; 与已有地图明显冲突不学; 已经在歧义中的区域不继续加稠.
-        // 纵向位姿置信门: 走廊弱轴无法由 3D 观测约束时，只有 2D 绝对弱轴/landmark 锚定
-        // 或匹配器给出小纵向 sigma 才允许学习，避免把当前漂移烙进 landmark 地图.
-        const int lm_min_hits = std::max(1, m_landmark_cfg.learn_min_hits);
-        const size_t lm_confirmed =
-            m_intensity_landmarks ? m_intensity_landmarks->confirmedCount(lm_min_hits) : 0;
-        // 地图还没有足够 landmark 时处于 bootstrap 阶段: 没有可匹配锚点, 必须允许从
-        // 当前定位置信帧开始建图; 地图成型后再用纵向置信门防止把弱轴漂移烙进地图.
-        const bool lm_bootstrap =
-            lm_confirmed < static_cast<size_t>(std::max(1, m_landmark_cfg.min_landmark_points));
-        const bool pose_along_confident =
-            lm_bootstrap ||
-            landmarkLearningPoseConfident(weak_mode, m_abs_strong, have_landmark,
-                                          res.trans_sigma_axis,
-                                          m_landmark_cfg.learn_max_axis_sigma_m);
-        bool allow_learn = m_intensity_landmarks && !m_landmark_static_loaded &&
-                           m_status == LOCALIZED && accepted &&
-                           res.fitness >= m_landmark_cfg.learn_min_fitness &&
-                           !body_pts.empty() && m_inconsistent_streak == 0 &&
-                           m_unhealthy_streak == 0 &&
-                           !abs_weak_conflict &&
-                           !(m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
-                             m_corridor_belief.active());
-        if (allow_learn) {
-            allow_learn = landmarkLearningGate(
-                pose_along_confident, landmark_obs_attempted, landmark_raw_valid,
-                landmark_obs.offset, m_landmark_cfg.learn_conflict_m, landmark_obs.reason);
-        }
-        if (allow_learn) {
-            // 延迟到融合/位姿修正完成后再用最终位姿写入地图.
-            landmark_learn_pts = body_pts;
-            landmark_learn_allowed = true;
-        }
-    }
     // Local XYZ only. No session target, prior-only pose or simultaneous absolute update.
     corridor_fp::Observation fingerprint;
     const bool corridor_match = accepted && use_raw_tilt && res.converged &&
@@ -7743,12 +7572,185 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
             m_fp.discardViews();
         }
     }
-    const bool fp_replace = fingerprint.confirmed && m_fp_mode == SlipMode::Apply &&
-        m_corridor_estimator_mode == CorridorLongitudinalMode::Legacy &&
-        !(have_landmark && !m_landmark_cfg.shadow);
-    const auto& fp_axis = fingerprint.axis;
-    const double fp_position = fp_axis.dot(out_pose.trans) + fingerprint.result.offset;
-    bool fp_used = false;
+    AxisObservation landmark_obs;
+    ReflectorDelta relative;
+    bool have_landmark = false;
+    std::vector<IntensityLandmarkPoint> landmark_learn_pts;
+    const bool weak_mode = m_corridor_out.state != CorridorState::Normal;
+    const bool legacy = m_corridor_estimator_mode == CorridorLongitudinalMode::Legacy;
+    const bool safe_view = m_status == LOCALIZED && m_has_cached_target && !m_cached_target_joint &&
+                           !m_on_submap && !m_reanchor_rollback.valid && !reanchor_applied_this_frame &&
+                           !correction_failed &&
+                           (!m_maintainer || m_cached_target_rev == m_maintainer->targetRevision()) &&
+                           !body.block_write && !m_elevator_active.load() && !m_elevator_lock.load() &&
+                           !m_elevator_2d_primary.load() && !m_hyp.ambiguous() && !abs_weak_conflict;
+    const bool independent = !m_abs_tracking && !m_abs_strong && !abs_used_this_frame;
+    const bool track = weak_mode && m_corridor_out.axis_valid && safe_view && independent;
+    const auto& lc = m_landmark_cfg;
+    const bool separated =
+        m_last_landmark_learning.time < 0 ||
+        (out_pose.time > m_last_landmark_learning.time &&
+         (out_pose.trans - m_last_landmark_learning.trans).head<2>().norm() >= lc.view_baseline_m);
+    // No bootstrap exception. High 3D fitness on parallel walls is insufficient.
+    const bool can_learn =
+        m_intensity_landmarks && !m_landmark_static_loaded && separated && safe_view && accepted &&
+        use_raw_tilt && res.converged && !m_inconsistent_streak && !m_unhealthy_streak &&
+        !m_slip_block.load() && res.fitness >= lc.learn_min_fitness &&
+        (m_abs_strong || (!weak_mode && corridor_match && res.trans_ratio >= m_structure_ratio &&
+                          landmarkLearningPoseConfident(true, false, false, res.trans_sigma_axis,
+                                                        lc.learn_max_axis_sigma_m)));
+    if (m_landmark_tracker && !track) resetReflectorTracking();
+    if (m_landmark_tracker && (track || can_learn)) {
+        std::vector<IntensityLandmarkPoint> body_pts;
+        const float ith3 = static_cast<float>(m_landmark_cfg.scan3d_intensity_min);
+        if (lc.use_scan3d && scan) {
+            for (const auto& p : scan->points) {
+                if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+                    !std::isfinite(p.intensity) || p.intensity < ith3) {
+                    continue;
+                }
+                IntensityLandmarkPoint lp;
+                lp.x = p.x;
+                lp.y = p.y;
+                lp.z = p.z;
+                lp.intensity = p.intensity;
+                lp.stamp = f.end_time;
+                body_pts.push_back(lp);
+                if (body_pts.size() > 4096) break;
+            }
+        }
+        // 2D 高强点: 取最近一帧不晚于 3D 帧末的扫描; 每条光束按自己的测量时间戳
+        // (header.stamp + i*time_increment) 找对应时刻位姿, 先投到 map 系再换到本帧
+        // 帧末体坐标系, 与去畸变后的 3D 点在同一时间基准下聚类/匹配/学习.
+        std::vector<IntensityLandmarkPoint> scan2d_pts;
+        double scan2d_stamp = -1.0;
+        {
+            std::lock_guard<std::mutex> lk(m_ext_landmark_mu);
+            for (auto it = m_ext_landmark_scans.begin(); it != m_ext_landmark_scans.end();) {
+                if (it->stamp < f.end_time - 0.35) {
+                    it = m_ext_landmark_scans.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            int best_idx = -1;
+            double best_stamp = -1.0;
+            for (size_t i = 0; i < m_ext_landmark_scans.size(); ++i) {
+                const auto& s = m_ext_landmark_scans[i];
+                if (s.stamp > f.end_time + 1e-6 ||
+                    std::any_of(s.pts.begin(), s.pts.end(),
+                                [&](const auto& p) { return p.stamp > f.end_time + 1e-6; }))
+                    continue;  // 未来帧留给下一帧
+                if (best_stamp < 0.0 || s.stamp > best_stamp) {
+                    best_stamp = s.stamp;
+                    best_idx = static_cast<int>(i);
+                }
+            }
+            if (best_idx >= 0) {
+                scan2d_stamp = m_ext_landmark_scans[static_cast<size_t>(best_idx)].stamp;
+                scan2d_pts = m_ext_landmark_scans[static_cast<size_t>(best_idx)].pts;
+                m_ext_landmark_scans.erase(m_ext_landmark_scans.begin(),
+                                           m_ext_landmark_scans.begin() + best_idx + 1);
+            }
+        }
+        if (lc.use_scan2d && !scan2d_pts.empty() && scan2d_pts.size() <= 4096 && scan2d_stamp > 0.) {
+            // ROS passes lidar-frame points. Use one trajectory for both endpoints:
+            // the GICP innovation is not part of the intra-scan motion.
+            std::lock_guard<std::mutex> fk(m_fusion_mu);
+            auto* ekf = dynamic_cast<EkfPoseFusion*>(m_fusion.get());
+            const bool covered = ekf && ekf->covers(f.end_time);
+            const PoseStamped end = covered ? ekf->predict(f.end_time) : out_pose;
+            for (const auto& p : scan2d_pts) {
+                if (!std::isfinite(p.intensity) || p.intensity < lc.scan2d_intensity_min) continue;
+                const double tp = p.stamp > 0 ? p.stamp : scan2d_stamp;
+                if (!std::isfinite(tp) || tp > f.end_time + 1e-6 || f.end_time - tp > .35) continue;
+                auto q = lidarReflectorInBody(p, m_lidar_to_imu);
+                if (covered && ekf->covers(tp)) {
+                    q = reprojectLandmarkPoint(q, ekf->predict(tp), end);
+                } else if (deskew_model.valid && deskew_model.span_ms > 0. &&
+                           (f.end_time - tp) * 1000. <= deskew_model.span_ms) {
+                    PointType u{}, v{};
+                    u.x = q.x;
+                    u.y = q.y;
+                    u.z = q.z;
+                    u.curvature = static_cast<float>(deskew_model.span_ms - (f.end_time - tp) * 1000.);
+                    deskewPoint(deskew_model, u, v);
+                    q.x = v.x;
+                    q.y = v.y;
+                    q.z = v.z;
+                } else if (f.end_time - tp > .02)
+                    continue;
+                q.stamp = f.end_time;
+                body_pts.push_back(q);
+            }
+        }
+        if (track) {
+            V3D axis(m_corridor_out.dir_x, m_corridor_out.dir_y, 0.);
+            if (axis.dot(m_reflector_axis) < 0.) axis = -axis;
+            // Keep one projection basis for the entire matching window.
+            if (axis.dot(m_reflector_axis) > .995)
+                axis = m_reflector_axis;
+            else {
+                resetReflectorTracking();
+                m_reflector_axis = axis;
+            }
+            if (lc.relative_enabled) {
+                relative = m_reflector_motion.update(body_pts, out_pose, axis, lc, m_quality);
+            }
+            if (body_pts.size() > 4096) {
+                landmark_obs.reason = "clutter";
+            } else if (lc.use_intensity_landmarks && m_intensity_landmarks && !body_pts.empty()) {
+                const auto targets = m_intensity_landmarks->confirmedNear(
+                    lc.learn_min_hits, out_pose.trans,
+                    lc.signature.window_m + lc.signature.search_radius_m);
+                if (int(targets.size()) >= lc.min_landmark_points) {
+                    landmark_obs = m_landmark_tracker->observeSparse(body_pts, out_pose, targets, axis);
+                } else {
+                    landmark_obs.reason = "no_landmark_map";
+                    landmark_obs.map_points = static_cast<int>(targets.size());
+                }
+            } else if (!lc.use_intensity_landmarks && m_cached_target && match_scan) {
+                landmark_obs = m_landmark_tracker->observe(match_scan, out_pose, m_cached_target, axis);
+            } else {
+                landmark_obs.reason = "no_input";
+            }
+            // Shadow data must never change an active source's decisions.
+            const bool joint = lc.joint_geometry && (m_fp_mode == SlipMode::Apply ||
+                                                     (lc.shadow && m_fp_mode == SlipMode::Observe));
+            if (!body_pts.empty() || !lc.use_intensity_landmarks)
+                have_landmark = m_landmark_consistency.confirm(landmark_obs, out_pose, axis, lc,
+                                                               joint ? &fingerprint : nullptr);
+        }
+        // Ordinary learning is outside the corridor. A strong absolute
+        // observation can also start a new trusted segment.
+        if (can_learn && !body_pts.empty() && body_pts.size() <= 4096)
+            landmark_learn_pts = std::move(body_pts);
+    }
+    const auto correction =
+        legacy ? selectCorridorCorrection(fingerprint, m_fp.cfg, m_fp_mode == SlipMode::Apply, landmark_obs,
+                                          have_landmark, relative, lc, m_reflector_axis,
+                                          m_corridor_out.degenerate && !m_corridor_out.verifying_exit &&
+                                              res.trans_observability_valid &&
+                                              res.trans_ratio < m_structure_ratio)
+               : CorridorCorrection{};
+    const bool replace_axis = correction.active();
+    const double axis_position = correction.axis.dot(out_pose.trans) + correction.offset;
+    bool axis_used = false;
+    const bool rejected_before_fusion = !accepted;
+    auto apply_axis = [&]() {
+        const double cap = correction.cap;
+        if (!m_fusion || m_fusion->name() == "direct") {
+            out_pose.trans += correction.axis * std::clamp(correction.gain * correction.offset, -cap, cap);
+            axis_used = true;
+        } else {
+            const double residual =
+                axis_position - correction.axis.dot(m_fusion->predict(out_pose.time).trans);
+            if (std::isfinite(residual) && std::abs(residual) <= correction.limit) {
+                m_fusion->onAxisObservation(correction.axis, residual, correction.sigma, cap);
+                axis_used = true;
+            }
+        }
+    };
     if (accepted) {
         const bool belief_active_fusion =
             m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
@@ -7774,9 +7776,9 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                 const bool multihyp_axis_hold =
                     m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
                     (m_corridor_out.state != CorridorState::Normal || belief_active_fusion);
-                m_fusion->setAlongAxisHold(multihyp_axis_hold || fp_replace);
-                if (fp_replace) {
-                    m_fusion->setAlongAxisHoldAxis(fp_axis);
+                m_fusion->setAlongAxisHold(multihyp_axis_hold || replace_axis);
+                if (replace_axis) {
+                    m_fusion->setAlongAxisHoldAxis(correction.axis);
                 } else if (belief_active_fusion) {
                     m_fusion->setAlongAxisHoldAxis(
                         Eigen::Vector3d(m_corridor_belief.axisX(), m_corridor_belief.axisY(), 0.0));
@@ -7821,33 +7823,9 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                 }
             }
             const FusionDiag fdg = m_fusion ? m_fusion->diag() : FusionDiag{};
-            if (accepted && fp_replace) {
-                const double cap = m_fp.cfg.max_step_m;
-                if (!m_fusion || m_fusion->name() == "direct") {
-                    out_pose.trans += fp_axis * std::clamp(fingerprint.result.offset, -cap, cap);
-                    fp_used = true;
-                } else if (fdg.dir_gain_weak >= 0.) {
-                    // Signature was measured at the registration pose, not at the filter prior.
-                    const double residual = fp_position - fp_axis.dot(m_fusion->predict(out_pose.time).trans);
-                    if (std::isfinite(residual) && std::abs(residual) <= m_fp.cfg.radius_m) {
-                        m_fusion->onAxisObservation(fp_axis, residual, fingerprint.result.sigma, cap);
-                        fp_used = true;
-                    }
-                }
-            }
-            // 沿弱轴 landmark: 在匹配观测之后、predict 之前做标量更新 (不 reset)。
-            if (accepted && have_landmark && !m_landmark_cfg.shadow) {
-                if (!m_fusion || m_fusion->name() == "direct") {
-                    const double step = std::max(
-                        -m_landmark_cfg.max_step_m,
-                        std::min(m_landmark_cfg.max_step_m,
-                                 m_landmark_cfg.gain * landmark_obs.offset));
-                    out_pose.trans += landmark_obs.axis * step;
-                } else {
-                    m_fusion->onAxisObservation(landmark_obs.axis, landmark_obs.offset,
-                                                landmark_obs.sigma, m_landmark_cfg.max_step_m);
-                }
-            }
+            if (accepted && replace_axis &&
+                (!m_fusion || m_fusion->name()=="direct" || fdg.dir_gain_weak>=0.))
+                apply_axis();
             // eskf: 下游看到的位姿改用融合输出 (单帧修正有界)
             if (m_fusion && m_fusion->name() != "direct") {
                 out_pose = m_fusion->predict(out_pose.time);
@@ -7943,27 +7921,12 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
             m_have_last_accepted = true;
         }
     }
-    // 匹配被拒帧没有上面 accepted 段的融合输出; 时序确认后的沿轴 landmark 观测
-    // 仍必须经融合限幅后体现在本帧输出位姿, 不能只更新内部状态.
-    if (!accepted && have_landmark && !m_landmark_cfg.shadow) {
-        if (!m_fusion || m_fusion->name() == "direct") {
-            const double step = std::max(
-                -m_landmark_cfg.max_step_m,
-                std::min(m_landmark_cfg.max_step_m,
-                         m_landmark_cfg.gain * landmark_obs.offset));
-            out_pose.trans += landmark_obs.axis * step;
-            std::lock_guard<std::mutex> prior_lk(m_prior_mu);
-            if (m_prior) m_prior->onAnchor(out_pose);
-        } else {
-            {
-                std::lock_guard<std::mutex> fk(m_fusion_mu);
-                m_fusion->onAxisObservation(landmark_obs.axis, landmark_obs.offset,
-                                            landmark_obs.sigma, m_landmark_cfg.max_step_m);
-                out_pose = m_fusion->predict(out_pose.time);
-            }
-            std::lock_guard<std::mutex> prior_lk(m_prior_mu);
-            if (m_prior) m_prior->onAnchor(out_pose);
-        }
+    // An independently confirmed absolute strip sequence can bridge a missed
+    // registration. Never override a stale/chi-square rejection by the filter.
+    if (rejected_before_fusion && correction.source == CorridorCorrection::Source::Reflector) {
+        std::lock_guard<std::mutex> fk(m_fusion_mu);
+        if (auto* ekf = dynamic_cast<EkfPoseFusion*>(m_fusion.get()); ekf && ekf->covers(out_pose.time))
+            apply_axis();
     }
     // multi_hypothesis: 匹配被拒帧也要把 belief 纵向后验经融合限幅体现在输出上,
     // 否则姿态/横向还在但沿轴预测会自由漂移.
@@ -8032,8 +7995,50 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
     }
     // 学习用最终融合/锚定后的位姿写入 map（不再用融合前原始匹配位姿），
     // 避免弱轴方向上的漂移被烘进自学习 landmark 地图.
-    if (accepted && landmark_learn_allowed && m_intensity_landmarks && !landmark_learn_pts.empty()) {
-        m_intensity_landmarks->addBodyScan(landmark_learn_pts, out_pose);
+    if (track && lc.relative_enabled) {
+        if (accepted && !correction.conflict && !(axis_used && correction.absolute()))
+            m_reflector_motion.commitStart(out_pose);
+        else
+            m_reflector_motion.reset();
+    }
+    if (accepted && !landmark_learn_pts.empty() && !correction.conflict && !relative.slipping &&
+        (m_last_landmark_learning.time < 0 ||
+         (out_pose.trans - m_last_landmark_learning.trans).head<2>().norm() >= lc.view_baseline_m)) {
+        // Compare against previously confirmed anchors before merging a
+        // newly trusted view. Do not drag an established group along with a pose jump.
+        const auto local = m_intensity_landmarks->confirmedNear(
+            lc.learn_min_hits, out_pose.trans, lc.signature.window_m + lc.signature.search_radius_m);
+        bool consistent = true;
+        V3D u(res.trans_weak_dir.x(), res.trans_weak_dir.y(), 0.);
+        if (int(local.size()) >= lc.min_landmark_points && u.allFinite() && u.norm() > .2) {
+            const auto check = m_landmark_tracker->observeSparse(landmark_learn_pts, out_pose, local, u);
+            consistent = landmarkLearningGate(true, true, check.valid, check.offset, lc.learn_conflict_m,
+                                              check.reason) &&
+                         std::string(check.reason) != "clutter";
+        }
+        if (consistent) {
+            m_intensity_landmarks->addBodyScan(landmark_learn_pts, out_pose);
+            m_last_landmark_learning = out_pose;
+        }
+    }
+    if (legacy && track && !lc.shadow && lc.slip_guard && relative.slipping && m_corridor_out.degenerate &&
+        !correction.conflict && accepted && m_odom_fuse && res.trans_observability_valid &&
+        res.trans_ratio < m_structure_ratio)
+        m_reflector_slip_stamp.store(f.end_time);
+    if (m_landmark_tracker && track &&
+        (relative.pairs || have_landmark || correction.conflict ||
+         f.end_time - m_landmark_last_log_s >= 1.)) {
+        m_landmark_last_log_s = f.end_time;
+        std::ostringstream os;
+        os << "[landmark] " << landmark_obs.reason << " offset=" << landmark_obs.offset
+           << " votes=" << landmark_obs.score << " second=" << landmark_obs.second
+           << " confirmed=" << have_landmark << " shadow=" << lc.shadow << " tracks=" << relative.pairs
+           << " measured=" << relative.distance << " wheel_ok=" << relative.wheel_ok
+           << " wheel=" << relative.wheel << " stationary=" << relative.stationary
+           << " slip=" << relative.slipping << " conflict=" << correction.conflict
+           << " absolute_used=" << (axis_used && correction.source == CorridorCorrection::Source::Reflector)
+           << " relative_used=" << (axis_used && correction.source == CorridorCorrection::Source::Relative);
+        diag::log('I', "LocPipeline", os.str());
     }
     m_frame_perf->mark(1);     // post 子阶段: 子图探测 / 位姿融合 / 先验更新 之后
     // ground_plane 作用在**最终输出**位姿上 (融合/绝对观测之后), 保证发布出去的就是
@@ -8102,13 +8107,13 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
         ci.abs_anchor = false;
         ci.exit_observation_ok = accepted && corridor_match &&
             (!m_cached_target_joint || !m_corridor_base_only) && res.fitness >= m_monitor_cfg.degraded_fitness;
-        const double remaining = std::abs(fp_position - fp_axis.dot(out_pose.trans));
-        ci.axis_verified = fp_used && remaining <= .15;
-        ci.axis_conflict = fp_used && remaining > .35;
+        const double remaining = std::abs(axis_position - correction.axis.dot(out_pose.trans));
+        ci.axis_verified = axis_used && correction.absolute() && remaining <= .15;
+        ci.axis_conflict = correction.conflict || (axis_used && correction.absolute() && remaining > .35);
         if (!accepted) m_fp.discardViews();
         const bool was_verifying = m_corridor_out.verifying_exit;
         m_corridor_out = m_corridor.update(ci);
-        if (fp_used || (!was_verifying && m_corridor_out.verifying_exit)) {
+        if (axis_used || (!was_verifying && m_corridor_out.verifying_exit)) {
             ++m_corridor_pose_version;
             m_axis_confirmation = {};
             if (m_corridor_worker) m_corridor_worker->cancel();
@@ -8119,10 +8124,11 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
             os << "[corridor_fp] " << r.reason << " offset=" << r.offset
                << " score=" << r.score << " second=" << r.second << " overlap=" << r.overlap
                << " support=" << r.support << " confirmed=" << fingerprint.confirmed
-               << " used=" << fp_used << " exit_verify=" << m_corridor_out.verifying_exit;
+               << " used=" << (axis_used && correction.source==CorridorCorrection::Source::Geometry) << " exit_verify=" << m_corridor_out.verifying_exit;
             diag::log('I', "LocPipeline", os.str());
         }
         if (m_corridor_out.exited) {
+            resetReflectorTracking();
             m_fp.reset();
             m_fp_target.reset();
         }
@@ -9452,6 +9458,10 @@ std::string LocalizationPipeline::debugStatsJson() {
     w.beginObject("corridor");
     w.str("state", corridorName(corridor));                      // Normal | Suspect | Corridor
     w.str("mode", corridorLongitudinalModeName(m_corridor_estimator_mode));
+    w.str("reflector_mode", !m_landmark_cfg.enabled ? "off" : m_landmark_cfg.shadow ? "observe" : "apply");
+    w.boolean("reflector_relative", m_landmark_cfg.enabled && m_landmark_cfg.relative_enabled);
+    const double slip_age = pose.time - m_reflector_slip_stamp.load();
+    w.boolean("reflector_wheel_downweight", slip_age >= 0 && slip_age <= .45);
     w.boolean("verifying_exit", verifying_exit);
     w.boolean("exit_failed", exit_failed);
     w.boolean("in_long_corridor", corridor == CorridorState::Corridor);
@@ -9691,7 +9701,7 @@ std::string LocalizationPipeline::poseFusionDiagnostics() const {
 void LocalizationPipeline::onIntensityLandmarks(
         const std::vector<IntensityLandmarkPoint>& pts, double stamp) {
     if (!m_landmark_cfg.enabled) return;
-    if (pts.empty() || !std::isfinite(stamp)) return;
+    if (!m_landmark_cfg.use_scan2d || pts.empty() || pts.size()>4096 || !std::isfinite(stamp)) return;
     std::lock_guard<std::mutex> lk(m_ext_landmark_mu);
     ExtIntensityScan scan;
     scan.stamp = stamp;
