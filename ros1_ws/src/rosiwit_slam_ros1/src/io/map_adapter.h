@@ -14,7 +14,7 @@ namespace map_adapter {
 bool loadMapData(const std::string& path, rosiwit_slam::MapData& out,
                  bool keep_keyframe_clouds = false);
 // keep_keyframe_clouds=true: 保留每个关键帧的点云 (扩展建图保存时需要把旧关键帧
-// 原样写回 xzmap; 定位/切图不需要, 默认丢点云省内存)。
+// 原样写回 xzmap，定位/切图按 YAML 选择，默认释放以节省内存)。
 
 /// 整段地图写盘的互斥护栏 (xzmap + pgm/yaml + 缩略图 全部包住)。
 /// 与 loadMapData / saveMapData 用的是同一把**递归**锁, 所以内部嵌套加锁是安全的;

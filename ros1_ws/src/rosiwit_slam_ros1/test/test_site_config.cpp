@@ -98,6 +98,34 @@ TEST(SiteConfig, FactoryDefaultDeclaresExternalConfigPath) {
               "/opt/xzrobot/configs/rosiwit_slam/config.yaml");
 }
 
+TEST(SiteConfig, KeyframeCloudRetentionIsIndependentOfMatching) {
+    const std::string factory = std::string(ROSIWIT_ROS1_CONFIG_DIR) + "/default.yaml";
+    const YAML::Node defaults = YAML::LoadFile(factory)["localization"]["local_map"];
+    EXPECT_FALSE(defaults["keep_keyframe_clouds"].as<bool>());
+    EXPECT_FALSE(defaults["use_map_keyframes"].as<bool>());
+
+    Fixture fx;
+    const std::string site = fx.dir + "/config.yaml";
+    for (bool keep : {false, true}) {
+        for (bool use : {false, true}) {
+            std::ostringstream yaml;
+            yaml << std::boolalpha << "localization:\n  local_map:\n"
+                 << "    keep_keyframe_clouds: " << keep << "\n"
+                 << "    use_map_keyframes: " << use << "\n";
+            writeFile(site, yaml.str());
+            YAML::Node merged;
+            SiteConfigReport report;
+            ASSERT_TRUE(loadEffectiveConfig(factory, site, merged, report));
+            EXPECT_TRUE(report.rejected.empty());
+            EXPECT_TRUE(report.unknownKeys.empty());
+            const YAML::Node local = merged["localization"]["local_map"];
+            EXPECT_EQ(local["keep_keyframe_clouds"].as<bool>(), keep);
+            EXPECT_EQ(local["use_map_keyframes"].as<bool>(), use);
+        }
+    }
+    std::remove(site.c_str());
+}
+
 TEST(SiteConfig, FactoryExternalConfigKeyOverridesDefaultLocation) {
     Fixture fx;
     writeFile(fx.factory,

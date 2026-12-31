@@ -181,7 +181,8 @@ localization:
   map_store_leaf: 0.3               # 体素存储的叶节点边长
   local_map:
     voxel_resolution: 0.3           # 局部目标体素边长
-    use_map_keyframes: false        # 使用地图已有关键帧
+    keep_keyframe_clouds: false     # 定位载图时保留 .xzmap 各帧点云，增加内存占用
+    use_map_keyframes: false        # 使用真实关键帧匹配，需另开 keep_keyframe_clouds
     radius: 60.0                    # radius_submap 的裁剪半径
     cell_size: 10.0                 # 空间索引单元边长
     max_keyframes: 24               # keyframe_submap 的关键帧数上限

@@ -75,13 +75,21 @@ Ros1SlamInterface::Ros1SlamInterface(ros::NodeHandle& nh, ros::NodeHandle& pnh,
               << " is_debug=" << (is_debug_ ? 1 : 0)
               << " use_tf=" << (use_tf_ ? 1 : 0) << std::endl;
 
-    // 实时栅格 (T2): 数据源 = 核心的全局地图; 只在建图模式真的去算。
-    // 栅格参数由核心持有, 这一层不再镜像一份 (S3)。本层只从 YAML 读两个
-    // **接口自己的**参数: 存图分辨率 + 实时图分辨率 + 平面约束开关。
+    // 接口层与核心共用合并后的 YAML，包含载图策略及发布设置。
     std::string yaml = engine_.configPath();
     if (yaml.empty()) yaml = ros::package::getPath("rosiwit_slam_ros1") + "/config/default.yaml";
     try {
         const YAML::Node yc = YAML::LoadFile(yaml);
+        if (yc["localization"] && yc["localization"]["local_map"]) {
+            const YAML::Node local = yc["localization"]["local_map"];
+            keep_keyframe_clouds_ = local["keep_keyframe_clouds"].as<bool>(false);
+            if (keep_keyframe_clouds_) {
+                ROS_INFO("[ros1_slam] localization.local_map.keep_keyframe_clouds=true");
+            } else if (local["use_map_keyframes"].as<bool>(false)) {
+                ROS_WARN("[ros1_slam] use_map_keyframes=true but keep_keyframe_clouds=false; "
+                         "xzmap keyframe clouds will be discarded during localization map loading");
+            }
+        }
         const YAML::Node grid = (yc["mapping"] && yc["mapping"]["grid"])
                                     ? yc["mapping"]["grid"] : YAML::Node();
         if (grid && grid["resolution"]) {
@@ -452,17 +460,6 @@ void Ros1SlamInterface::initSub() {
     } else {
         std::cout << "[ros1_slam] fisheye vo disabled (global.input.use_fisheye_vo=false)"
                   << std::endl;
-    }
-
-    // 2026-12-02: 关键帧局部地图 —— 载图时必须保留关键帧点云 (否则只有位姿,
-    // provider 拿不到点 -> 目标为空 -> 无法匹配)。默认关 (旧内存优化)。
-    {
-        bool keep = keep_keyframe_clouds_;
-        nh_.param<bool>("keep_keyframe_clouds", keep, keep);
-        ros::NodeHandle pnh("~");
-        pnh.param<bool>("keep_keyframe_clouds", keep, keep);
-        keep_keyframe_clouds_ = keep;
-        if (keep) std::cout << "[ros1_slam] keep_keyframe_clouds=1 (keyframe local map)" << std::endl;
     }
 
     // 引擎的输入钩子: 复刻旧的 get_imu_data_/get_laser_data_ 门控

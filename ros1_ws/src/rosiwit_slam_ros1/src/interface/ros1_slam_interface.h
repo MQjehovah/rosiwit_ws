@@ -627,8 +627,7 @@ private:
     ros::Subscriber fisheye_vo_sub_;
     std::string fisheye_vo_topic_;
     int vo_msg_count_ = 0;
-    // 2026-12-02: 关键帧局部地图需要载图时保留每个关键帧的点云 (否则只有位姿)。
-    // 由 ROS 参数 keep_keyframe_clouds 控制, 默认 false (旧内存优化)。
+    // localization.local_map.keep_keyframe_clouds 仅控制定位载图，扩展建图始终保留点云。
     bool keep_keyframe_clouds_ = false;
     std::string lift_state_, lift_type_;   // 旧实现存字段; 核心没有对应接口 -> 不生效
     ros::Time scan_window_start_;

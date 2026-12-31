@@ -131,8 +131,7 @@ bool loadMapData(const std::string& path, rosiwit_slam::MapData& out,
         world->clear();
         pcl::transformPointCloud(*kf.cloud, *world, T);
         *global += *world;
-        // 关键帧点云只用于累加全球图, 之后不再常驻 (2026-11-29 内存优化);
-        // 扩展建图要原样写回旧关键帧, 这时保留 (keep_keyframe_clouds)。
+        // 定位按配置保留点云，扩展建图始终保留以便原样写回旧关键帧。
         if (!keep_keyframe_clouds) out.keyframes.back().cloud.reset();
     }
     // 单块连续点云 + 懒建 KD 树: 不再把 6M 点拆成几百万个体素小对象.
