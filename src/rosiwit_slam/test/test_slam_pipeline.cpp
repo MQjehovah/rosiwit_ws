@@ -738,6 +738,122 @@ struct LocalizationTestAccess {
         return r;
     }
     // 直接喂桥接状态机 (不经 onLidar): 开关关着时只旁算。
+    static void verifyProbeBoundaries() {
+        const auto root = wmMkRoot();
+        ASSERT_FALSE(root.empty());
+        const auto cfg = root + "/test.yaml";
+        wmWriteConfig(cfg, "");
+        auto loc = wmPipe(cfg);
+        ASSERT_TRUE(loc);
+        ASSERT_TRUE(loc->setMapData(wmMapData(root + "/map", {5.f, 6.f})));
+        using Clock = std::chrono::steady_clock;
+        const auto now = Clock::now();
+        const auto rev = loc->m_maintainer->targetRevision();
+        loc->m_monitor_cfg.degraded_fitness = 0.7;
+        const auto can_drop = [&] { return loc->baseCanCarry(loc->freshBaseSupport()); };
+        loc->m_base_support = {0.2, 0.99, now.time_since_epoch().count(), rev};
+        EXPECT_FALSE(can_drop()) << "未采纳的高分候选不能取代当前位姿";
+        loc->m_base_support.before = 0.9;
+        EXPECT_TRUE(can_drop());
+        // 后台刚发布时无需等下一次激光，超时也不能冻结在旧高分。
+        EXPECT_NE(loc->debugStatsJson().find("\"fitness_base\": 0.9"), std::string::npos);
+        loc->m_base_support.target_rev = rev + 1;
+        EXPECT_FALSE(can_drop());
+        loc->m_base_support.target_rev = rev;
+        loc->m_base_support.captured = (now - std::chrono::seconds(10)).time_since_epoch().count();
+        EXPECT_FALSE(can_drop());
+        EXPECT_NE(loc->debugStatsJson().find("\"fitness_base\": null"), std::string::npos);
+        loc->m_base_support.captured = (now + std::chrono::seconds(10)).time_since_epoch().count();
+        EXPECT_FALSE(can_drop());
+        loc->m_base_support.captured = now.time_since_epoch().count();
+        loc->m_base_credible_streak = 2;
+        loc->m_reanchor_valid = true;
+        const auto old = loc->m_probe_segment.load();
+        loc->advanceProbeSegment();
+        EXPECT_NE(old, loc->m_probe_segment.load());
+        EXPECT_EQ(0, loc->m_base_credible_streak);
+        EXPECT_FALSE(loc->m_reanchor_valid);
+        EXPECT_FALSE(can_drop());
+        EXPECT_LT(loc->freshBaseSupport().after, 0.);
+    }
+
+    static void verifyCorridorTarget() {
+        const auto root = wmMkRoot();
+        ASSERT_FALSE(root.empty());
+        const auto cfg = root + "/test.yaml";
+        wmWriteConfig(cfg, "");
+        auto loc = wmPipe(cfg);
+        ASSERT_TRUE(loc);
+        ASSERT_TRUE(loc->setMapData(wmMapData(root + "/map", {5.f, 6.f})));
+        loc->m_status = ILocalization::LOCALIZED;
+        loc->m_on_submap = true;
+        loc->m_corridor_base_only = true;
+        loc->m_cached_target_joint = true;
+        loc->m_cached_epoch = loc->m_submap_epoch.load();
+        EXPECT_TRUE(loc->wantsJointTarget());
+        EXPECT_TRUE(loc->sessionTargetCurrent());
+        loc->bumpSubmapEpoch();
+        EXPECT_FALSE(loc->sessionTargetCurrent());
+        loc->m_cached_epoch = loc->m_submap_epoch.load();
+        CorridorConfig c;
+        c.enabled = true;
+        c.suspect_frames = 3;
+        c.enter_travel_m = 0.5;
+        c.ratio_enter = 0.06;
+        loc->m_corridor.configure(c);
+        loc->m_corridor.reset();
+        CorridorInput in;
+        in.converged = in.trans_valid = true;
+        in.trans_ratio = 0.02;
+        in.weak_dir = Eigen::Vector3d::UnitX();
+        for (int i = 0; i <= 6; ++i) {
+            in.time = i * 0.1;
+            in.pos = Eigen::Vector3d(i * 0.2, 0., 0.);
+            loc->m_corridor.update(in);
+        }
+        ASSERT_EQ(CorridorState::Corridor, loc->m_corridor.state());
+        EXPECT_FALSE(loc->wantsJointTarget());
+        EXPECT_FALSE(loc->sessionTargetCurrent());
+        loc->m_cached_target_joint = false;
+        loc->updateSnapshotLocked(-1., 0., false);
+        auto js = loc->debugStatsJson();
+        EXPECT_NE(js.find("\"target_source\": \"working_map\""), std::string::npos);
+        EXPECT_NE(js.find("\"submap_bridge_active\": true"), std::string::npos);
+        loc->m_corridor_base_only = false;
+        EXPECT_TRUE(loc->wantsJointTarget());
+        loc->m_on_submap = false;
+        loc->m_cached_target_joint = true;
+        EXPECT_FALSE(loc->sessionTargetCurrent());
+        loc->updateSnapshotLocked(-1., 0., false);
+        js = loc->debugStatsJson();
+        EXPECT_NE(js.find("\"target_source\": \"joint\""), std::string::npos);
+        EXPECT_NE(js.find("\"submap_bridge_active\": false"), std::string::npos);
+    }
+
+    static void verifyAnchorBootstrap() {
+        const auto root = wmMkRoot();
+        ASSERT_FALSE(root.empty());
+        const auto cfg = root + "/test.yaml";
+        wmWriteConfig(cfg, "");
+        auto loc = wmPipe(cfg);
+        ASSERT_TRUE(loc);
+        loc->m_local_map_cfg.anchor_hold = true;
+        loc->m_local_map_cfg.anchor_max_lag = 1.;
+        PoseStamped guess;
+        guess.trans.x() = 32.;
+        MatchResult r;
+        loc->updateTargetAnchor(guess, r, false, 32., -1.);
+        EXPECT_FALSE(loc->m_have_submap_anchor);
+        r.pose = guess;
+        r.fitness = 1.;
+        r.converged = true;
+        loc->updateTargetAnchor(guess, r, true, 0., -1.);
+        ASSERT_TRUE(loc->m_have_submap_anchor);
+        guess.trans.x() += 2.;
+        loc->updateTargetAnchor(guess, r, false, 2., 2.);
+        EXPECT_DOUBLE_EQ(34., loc->m_submap_anchor.trans.x());
+    }
+
     static void verifyBridgeShadow() {
         const std::string root = wmMkRoot();
         ASSERT_FALSE(root.empty());
@@ -753,7 +869,7 @@ struct LocalizationTestAccess {
         const auto w0 = loc->m_maintainer->version();
         const size_t kf0 = loc->m_session_map.keyframes();
         const int status0 = loc->m_status.load();
-        loc->m_fitness_base.store(0.90);                         // 旁算不能作废探测值 (开关打开时进准备才会作废)
+        loc->m_base_support.before = 0.90;                         // 旁算不能作废探测值 (开关打开时进准备才会作废)
         double t = 0.0;
         for (int i = 0; i < 10; ++i) loc->runBridge(p4Res(0.90), true, scan, pose, t += 0.1, false);
         EXPECT_EQ(loc->m_bridge.stage(), bridge::Stage::Trusted);
@@ -778,7 +894,7 @@ struct LocalizationTestAccess {
         EXPECT_EQ(loc->m_status.load(), status0) << "不改状态";
         EXPECT_EQ(loc->m_session_map.keyframes(), kf0) << "不碰子图";
         EXPECT_EQ(loc->m_maintainer->version().weight, w0.weight) << "不写账本";
-        EXPECT_DOUBLE_EQ(loc->m_fitness_base.load(), 0.90) << "不作废探测值 (旁算用时间下限)";
+        EXPECT_DOUBLE_EQ(loc->m_base_support.before, 0.90) << "不作废探测值 (旁算用时间下限)";
         EXPECT_NE(loc->debugStatsJson().find("\"bridge\""), std::string::npos);
         EXPECT_NE(loc->debugStatsJson().find("\"stage\": \"local_bridging\""), std::string::npos);
         EXPECT_NE(loc->debugStatsJson().find("\"enabled\": false"), std::string::npos);
@@ -1122,21 +1238,22 @@ struct LocalizationTestAccess {
         loc->runBridge(p4Res(0.45), false, scan, pose, t += 0.1, false);
         for (int i = 0; i < 3; ++i) loc->runBridge(p4Res(0.95), true, scan, pose, t += 0.1, false);
         ASSERT_EQ(loc->m_bridge.stage(), bridge::Stage::LocalBridging);
-        const double now_ns = static_cast<double>(std::chrono::steady_clock::now().time_since_epoch().count());
-        loc->m_bridge_probe_floor_ns.store(0);                 // 这里只测年龄算法本身
-        loc->m_fitness_base.store(0.40);                       // 低于 lost_fitness (测试配置里 <= 0.5)
-        loc->m_fitness_base_t.store(now_ns - 1.0e10);          // 10 s 前 (纳秒)
+        using Clock = std::chrono::steady_clock;
+        const auto now = Clock::now();
+        loc->m_bridge_probe_floor_ns.store(0);
+        loc->m_base_support = {0.40, -1., (now - std::chrono::seconds(10)).time_since_epoch().count(),
+                               loc->m_maintainer->targetRevision()};
         for (int i = 0; i < 10; ++i) loc->runBridge(p4Res(0.97), true, scan, pose, t += 0.1, false);
         EXPECT_DOUBLE_EQ(loc->m_bridge_last.global_bad_s, 0.0) << "停更 10 s: 不计";
-        loc->m_fitness_base_t.store(now_ns);                    // 刚发布
+        loc->m_base_support.captured = now.time_since_epoch().count();                    // 刚发布
         for (int i = 0; i < 10; ++i) loc->runBridge(p4Res(0.97), true, scan, pose, t += 0.1, false);
         EXPECT_NEAR(loc->m_bridge_last.global_bad_s, .1, 1e-6) << "同一探测值只计一次";
         // 时间下限: 进入准备之前发布的高分不算 “回升”
         loc->m_bridge.onReanchored();
-        loc->m_fitness_base.store(0.95);
+        loc->m_base_support.before = 0.95;
         loc->runBridge(p4Res(0.45), false, scan, pose, t += 0.1, false);   // 进入准备 (记下时间下限)
         ASSERT_EQ(loc->m_bridge.stage(), bridge::Stage::Prepare);
-        loc->m_fitness_base_t.store(static_cast<double>(loc->m_bridge_probe_floor_ns.load()) - 1.0);
+        loc->m_base_support.captured = loc->m_bridge_probe_floor_ns.load() - 1;
         for (int i = 0; i < 8; ++i) loc->runBridge(p4Res(0.40), true, scan, pose, t += 0.1, false);   // 不是有效帧、也不算回升
         EXPECT_EQ(loc->m_bridge.stage(), bridge::Stage::Prepare) << "变化前的旧高分不拉回可信跟踪";
     }
@@ -2552,6 +2669,15 @@ TEST(LocalizationPipeline, RelocalizerEnvironmentExcludesUnmatchablePoints) {
 }
 TEST(LocalizationPipeline, BackgroundTargetIsSwappedOnlyWhenNotOlder) {
     LocalizationTestAccess::verifySpareSwapRule();
+}
+TEST(LocalizationPipeline, BaseSupportExpiresAndCannotCrossSegments) {
+    LocalizationTestAccess::verifyProbeBoundaries();
+}
+TEST(LocalizationPipeline, CorridorTargetIsIndependentOfBridgeRequest) {
+    LocalizationTestAccess::verifyCorridorTarget();
+}
+TEST(LocalizationPipeline, RejectedMatchCannotBootstrapTargetAnchor) {
+    LocalizationTestAccess::verifyAnchorBootstrap();
 }
 TEST(LocalizationPipeline, BridgeShadowDecidesWithoutChangingBehavior) {
     LocalizationTestAccess::verifyBridgeShadow();

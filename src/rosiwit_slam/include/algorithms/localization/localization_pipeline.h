@@ -404,6 +404,10 @@ private:
     void updateCorridorBeliefAfterMatch(const MatchResult& res, const PoseStamped& guess,
                                         const CloudType::Ptr& scan, bool accepted, double now);
     bool corridorBaseOnlyActive() const;
+    bool wantsJointTarget() const;
+    bool sessionTargetCurrent() const;
+    void updateTargetAnchor(const PoseStamped& guess, const MatchResult& res, bool accepted,
+                            double innovation, double lag);
     // 沿轴重锁 (Step 3): 后台 worker + 单槽结果; 只做一维搜索, 输出修正量。
     std::unique_ptr<CorridorRelockWorker> m_corridor_worker;
     CorridorRelockConfig m_corridor_relock_cfg;
@@ -623,14 +627,25 @@ private:
     uint64_t m_probe_target_gen = 0;
     uint64_t m_probe_target_rev = 0;
     std::atomic<uint64_t> m_probe_segment{1};
+    bool m_probe_base_only = false;   // 跟踪线程：上次处理重锚时的走廊目标模式
     uint64_t m_reanchor_segment = 0;
     uint64_t m_reanchor_target_rev = 0;
     int64_t m_reanchor_captured = 0;
     Eigen::Vector3d m_probe_target_center = Eigen::Vector3d::Zero();
     double m_probe_target_built_s = -1.0;
-    std::atomic<double> m_fitness_base{-1.0};        // 后台写, 跟踪线程读 (<0 = 未算)
-    std::atomic<double> m_fitness_base_after{-1.0};  // 纯底图 GICP 优化后得分 (诊断对比)
-    std::mutex m_reanchor_mu;                        // 重锚提案 (后台写/帧边界采纳)
+    // 同一次纯底图探测的全部证据。与提案同锁发布，禁止混用不同扫描的分数和采集时间。
+    struct BaseSupport {
+        double before = -1.0;
+        double after = -1.0;
+        int64_t captured = 0;  // steady_clock ticks
+        uint64_t target_rev = 0;
+        double age_s = 0.;
+    };
+    BaseSupport m_base_support;
+    BaseSupport freshBaseSupport();
+    void advanceProbeSegment();
+    bool baseCanCarry(const BaseSupport& support) const;
+    std::mutex m_reanchor_mu;
     MatchResult m_reanchor_result;                   // 探测的配准结果 (fitness/协方差)
     PoseStamped m_reanchor_input;                    // 探测的输入位姿 (算世界系修正量)
     double m_reanchor_base_before = -1.0;            // 当前位姿在纯底图上的基线分
@@ -686,7 +701,7 @@ private:
     // 防止首帧跳变把点云写岔成两层(机器人侧新增, 锚定切换路径由 zip-up 即时搬移, 不再使用)
     int    m_soft_land_frames = 0;
     // ---- 子图桥接模式 ----
-    bool m_on_submap = false;             // true = 目标=工作图∪子图, 边建图边定位
+    bool m_on_submap = false;             // 桥接请求；实际匹配目标看 m_cached_target_joint
     // 桥接支持的连续计数: weak = 底图支撑 < monitor.degraded_fitness 的连续 1Hz tick;
     // ok = 支撑恢复的连续帧。名字沿用旧字段 (debugStatsJson 兼容), 语义已改为"底图支撑"。
     int    m_anchor_weak_streak = 0;
@@ -719,9 +734,6 @@ private:
     // S1b 换图代: 每次换图 +1; 队列里带旧代号的任务直接丢弃。
     std::atomic<uint64_t> m_map_gen{0};
     std::atomic<size_t> m_stale_jobs{0};
-    // 2026-12-02 审计 C-I4: fitness_base 的时间戳 (稳态钟, 秒)。后台探测被占满时值会冻结,
-    // 桥接态下冻结在高值 -> 误判"已锚定" -> AnchoredIdle 把联合目标塌成 1 帧。
-    std::atomic<double> m_fitness_base_t{0.0};
     std::atomic<size_t> m_flush_kfs_n{0}; // 已并回账本的关键帧数 (诊断)
     // ---- 子图结算 (2026-12-01): 唯一入口 settleSubmap(reason) ----
     // 原来"结算"散落两处 (离开覆盖的 25 tick 计数 + 锚定计时), 谁都不负责
@@ -768,12 +780,7 @@ private:
     int    m_settle_keep_kfs = 30;          // 锚回底图周期结算时保留的最近关键帧数 (桥接窗口)
     /// 服务/换图线程调用: 加锁清空子图, 并退出子图桥接模式
     void resetSessionMap() {
-        // 先作废重锚提案再拿子图锁: 采纳路径是 (m_reanchor_mu -> m_session_map_mu),
-        // 反过来锁会形成 ABBA 死锁。
-        {
-            std::lock_guard<std::mutex> rk(m_reanchor_mu);
-            m_reanchor_valid = false;   // 换图后旧提案作废
-        }
+        advanceProbeSegment();   // 包括在途探测；先释放提案锁再拿子图锁
         std::lock_guard<std::mutex> lk(m_session_map_mu);
         m_session_map.deactivate();
         m_anchor_since_s = -1.0;
@@ -781,8 +788,7 @@ private:
         bumpSubmapEpoch();
         m_have_submap_anchor = false;   // 换图/重置后子图窗口锚必须重来
         m_on_submap = false;
-        m_reanchor_arbiter.reset();
-        m_base_credible_streak = 0;
+        if (m_cached_target_joint) m_has_cached_target = false;
         clearReanchorRollback();
         m_escape_cnt = 0;               // 换图后逃逸候选作废
         m_escape_prev_valid = false;
@@ -816,6 +822,9 @@ private:
     PoseStamped m_snapshot_pose;
     Eigen::Matrix<double, 6, 6> m_snapshot_cov = Eigen::Matrix<double, 6, 6>::Identity();
     MatchResult m_snapshot_match;
+    bool m_snapshot_joint = false;
+    bool m_snapshot_bridge = false;
+    size_t m_snapshot_target_points = 0;
     bool m_snapshot_valid = false;
     bool m_snapshot_from_2d = false;
     double m_snapshot_abs_time = -1.0;

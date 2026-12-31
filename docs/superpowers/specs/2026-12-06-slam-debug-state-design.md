@@ -59,7 +59,7 @@
     "pose": { "x_m": 1.2, "y_m": 3.4, "z_m": 0, "yaw_deg": 91.2 },
     "switches": {                        // 实际生效值
       "session_submap": true,           // localization.session_map.enabled
-      "submap_bridge_active": false,    // 当前匹配目标 = 底图 ∪ 子图
+      "submap_bridge_active": false,    // 桥接请求，实际目标见 match.target_source
       "self_update": true,              // 配了地图维护器且不是影子模式
       "self_update_shadow": false,
       "map_maintainer": "overlay",      // none | overlay | ...
@@ -69,7 +69,7 @@
       "relocalizer": "fpfh_ransac", "absolute": true
     },
     "match": {
-      "fitness": 0.934, "fitness_base": 0.912,   // 当前帧匹配度 / 后台算的底图基线; <0 输出 null
+      "fitness": 0.934, "fitness_base": 0.912,   // 当前帧匹配度 / 最新有效的纯底图支撑，缺失或过期为 null
       "visible_points": 15234, "correspondences": 14000, "inliers": 13120,
       "static_support": 0.81,           // 位姿被已确认结构支撑的比例
       "degenerate": false,
@@ -105,6 +105,17 @@
 ```
 
 约定：子系统不存在时对应对象为 `{}`；`null` 只表示"没有值 / 非有限"；核心给的状态块解析不了时输出 `"core_error"` 说明，顶层仍合法。
+
+现场判断子图是否参与配准时，联合查看以下两项。`switches.submap_bridge_active` 表示跟踪线程是否请求子图桥接，`match.target_source` 表示匹配目标的来源。
+
+| 桥接请求 | 目标来源 | 现场含义 |
+| --- | --- | --- |
+| false | working_map | 常规纯底图匹配 |
+| true | working_map | 联合目标尚未就绪，或走廊强制使用纯底图 |
+| true | joint | 使用工作图和会话子图联合匹配 |
+| false | joint | 刚退出桥接，等待后台换回纯底图。这一帧的联合匹配分数不能用于认定已锚回底图 |
+
+位姿、`match.fitness` 和目标来源随定位帧一起刷新。`match.fitness_base` 由后台独立发布，表示探测输入位姿的纯底图支撑。尚未采纳的候选优化分数不能替代它。切换跟踪段、底图目标版本变化或探测超时后，旧分数失效。出现 `null` 时先检查扫描是否持续到达、打滑和随车遮挡保护是否生效，再检查探测线程。
 
 旧键名对照：`fit`→`match.fitness`、`on_submap`→`switches.submap_bridge_active`、`corridor`(数字)→`corridor.state`(单词)、
 `ctravel`→`corridor.axis_travel_m`、`canchor`→`corridor.since_anchor_m`、`w_support`→`match.static_support`、

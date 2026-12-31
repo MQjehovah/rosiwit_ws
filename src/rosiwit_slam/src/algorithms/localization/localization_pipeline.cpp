@@ -1610,6 +1610,36 @@ CloudType::Ptr filterBaseProbeDead(const std::shared_ptr<const IMapMaintainer::D
 }
 }  // namespace
 
+LocalizationPipeline::BaseSupport LocalizationPipeline::freshBaseSupport() {
+    BaseSupport sample;
+    {
+        std::lock_guard<std::mutex> lk(m_reanchor_mu);
+        sample = m_base_support;
+    }
+    if (sample.captured <= 0 || !std::isfinite(sample.before) || sample.before < 0. ||
+        (m_maintainer && sample.target_rev != m_maintainer->targetRevision())) return {};
+    using Clock = std::chrono::steady_clock;
+    sample.age_s = std::chrono::duration<double>(
+        Clock::now().time_since_epoch() - Clock::duration(sample.captured)).count();
+    if (sample.age_s < 0. || sample.age_s > m_bridge.params().probe_stale_s) return {};
+    return sample;
+}
+
+void LocalizationPipeline::advanceProbeSegment() {
+    // 与 worker 的 current() + 发布互斥。上一段的可信连击也不能跨打滑/遮挡累计。
+    std::lock_guard<std::mutex> lk(m_reanchor_mu);
+    ++m_probe_segment;
+    m_base_support = {};
+    m_reanchor_valid = false;
+    m_base_credible_streak = 0;
+    m_reanchor_arbiter.reset();
+}
+
+bool LocalizationPipeline::baseCanCarry(const BaseSupport& support) const {
+    // after 可能只是尚未确认的另一处局部最优，不能据此放弃现有子图。
+    return support.before >= m_monitor_cfg.degraded_fitness && support.captured > 0;
+}
+
 void LocalizationPipeline::submitBaseProbe(const CloudType::Ptr& scan, const PoseStamped& pose) {
     if (!scan || scan->empty() || !m_probe_matcher) return;
     bool expected = false;
@@ -1622,7 +1652,7 @@ void LocalizationPipeline::submitBaseProbe(const CloudType::Ptr& scan, const Pos
     job.segment = m_probe_segment.load();
     job.target_rev = m_maintainer ? m_maintainer->targetRevision() : 0;
     job.voxel = m_maintainer_cfg.voxel > 0.0 ? m_maintainer_cfg.voxel : 0.3;
-    job.solve = m_on_submap;   // 只有桥接需要 GICP 探测/重锚; OPEN 只算覆盖率
+    job.solve = wantsJointTarget();   // 纯底图走廊只探测覆盖率，不另跑一次无纵向约束的 GICP
     if (m_maintainer) job.dead = m_maintainer->unmatchableSnapshot();   // 判死 ∪ 退出匹配 (2026-12-27)
     if (m_executor) {
         rosiwit_common::JobOptions opt;
@@ -1676,7 +1706,7 @@ void LocalizationPipeline::runBaseProbeJob(const BaseProbeJob& job) {
         base_crop = filterBaseProbeDead(job.dead, base_crop, job.voxel);
         if (!base_crop || base_crop->size() < 100) {
             std::lock_guard<std::mutex> publish(m_reanchor_mu);
-            if (current()) m_fitness_base.store(-1.0);
+            if (current()) { m_base_support = {}; m_reanchor_valid = false; }
             return;
         }
         pcl::KdTreeFLANN<PointType> kdtree;
@@ -1694,9 +1724,7 @@ void LocalizationPipeline::runBaseProbeJob(const BaseProbeJob& job) {
         std::lock_guard<std::mutex> publish(m_reanchor_mu);
         if (!current()) return;
         const double cov = cs.total > 0 ? cs.coverage : -1.0;
-        m_fitness_base.store(cov);
-        m_fitness_base_after.store(-1.0);
-        m_fitness_base_t.store(job.captured);
+        m_base_support = {cov, -1., job.captured, job.target_rev};
         // 已退出桥接但仍在重锚回滚观察窗内: 发布当前位姿的纯底图覆盖率,
         // 让下一轮确认及时发现"修正后其实更差"并回滚 (不跑 GICP, 不触发新修正).
         if (m_reanchor_rollback_active.load()) {
@@ -1739,8 +1767,8 @@ void LocalizationPipeline::runBaseProbeJob(const BaseProbeJob& job) {
             m_probe_target_valid = false;
             std::lock_guard<std::mutex> publish(m_reanchor_mu);
             if (!current()) return;
-            m_fitness_base.store(-1.0);
-            m_fitness_base_after.store(-1.0);
+            m_base_support = {};
+            m_reanchor_valid = false;
             return;
         }
         m_probe_matcher->setTarget(base_crop);
@@ -1771,14 +1799,11 @@ void LocalizationPipeline::runBaseProbeJob(const BaseProbeJob& job) {
             if (cs.total > 0) base_before_meas = cs.coverage;
         }
     }
-    const double ts = static_cast<double>(job.captured);
     MatchResult pr;
     if (!m_probe_matcher->match(job.scan, job.pose, pr)) {
         std::lock_guard<std::mutex> publish(m_reanchor_mu);
         if (!current()) return;
-        m_fitness_base.store(base_before_meas >= 0.0 ? base_before_meas : -1.0);
-        m_fitness_base_after.store(-1.0);
-        if (base_before_meas >= 0.0) m_fitness_base_t.store(ts);
+        m_base_support = {base_before_meas, -1., job.captured, job.target_rev};
         // 发布无效观测: 跟踪线程据此清掉未确认的多帧累计 (不确定时保持不动).
         m_reanchor_result = MatchResult();
         m_reanchor_result.converged = false;
@@ -1797,10 +1822,8 @@ void LocalizationPipeline::runBaseProbeJob(const BaseProbeJob& job) {
     if (!current()) return;
     const double base_before = base_before_meas;
     // 诚实指标: 永远只对底图评分 (工作图, 不含子图 / 不自证). fitness_base 表示
-    // **当前位姿**在底图上的支撑; 优化后得分单独存 m_fitness_base_after.
-    m_fitness_base.store(base_before);
-    m_fitness_base_after.store(pr.fitness);
-    m_fitness_base_t.store(base_before >= 0 ? ts : 0.);
+    // 当前位姿的支撑与优化后的候选得分分开，按同一次扫描发布。
+    m_base_support = {base_before, pr.fitness, job.captured, job.target_rev};
     // 无论得分是否达到旧绝对线, 都把观测交给跟踪线程的多帧仲裁:
     //   - 收益不足/退化/异常 -> Hold (并清空未确认状态)
     //   - 连续确认有小修正 -> 对齐子图; 大修正 -> 丢弃重建
@@ -2193,7 +2216,7 @@ void LocalizationPipeline::resetBridgeState() {
     m_raw_motion.reset();
     m_hidden_points.store(0);
     m_frozen_stable = stable_verify::FrozenStable{};
-    ++m_probe_segment;
+    advanceProbeSegment();
     {
         std::lock_guard<std::mutex> lk(m_bridge_diag_mu);
         m_bridge_last = bridge::Decision{};
@@ -2247,16 +2270,11 @@ void LocalizationPipeline::runBridge(const MatchResult& res, bool accepted, cons
     fa.accepted = accepted;
     fa.on_joint_target = m_cached_target_joint;
     fa.fitness_joint = res.fitness;
-    {
-        std::lock_guard<std::mutex> lock(m_reanchor_mu);
-        const auto captured = static_cast<int64_t>(m_fitness_base_t.load());
-        if (captured > 0 && captured >= m_bridge_probe_floor_ns.load()) {
-            fa.fitness_base = m_fitness_base.load();
-            fa.probe_id = static_cast<uint64_t>(captured);
-            fa.fitness_base_age_s = std::chrono::duration<double>(
-                std::chrono::steady_clock::now().time_since_epoch() -
-                std::chrono::steady_clock::duration(captured)).count();
-        }
+    const auto probe = freshBaseSupport();
+    if (probe.captured > 0 && probe.captured >= m_bridge_probe_floor_ns.load()) {
+        fa.fitness_base = probe.before;
+        fa.probe_id = static_cast<uint64_t>(probe.captured);
+        fa.fitness_base_age_s = probe.age_s;
     }
     // 短窗运动一致性与来自可信锚点的累计复核分别计算。
     fa.motion_consistent = true;
@@ -2390,21 +2408,13 @@ void LocalizationPipeline::runBridge(const MatchResult& res, bool accepted, cons
     if (d.prepare_joint && !m_on_submap &&
         m_session_map_enabled && m_status.load() != LOST) {
         m_on_submap = true;
-        m_fitness_base.store(-1.0);        // 与 1 Hz 入口的副作用相同 (2026-12-02 C-I4: 进桥接时作废旧口径的探测值)
-        m_fitness_base_after.store(-1.0);
-        m_reanchor_arbiter.reset();
-        m_base_credible_streak = 0;
-        m_last_joint_target_req = -1.0e9;  // 下一帧立刻请求联合目标
-        {
-            std::lock_guard<std::mutex> lk(m_reanchor_mu);
-            ++m_probe_segment;
-            m_reanchor_valid = false;
-        }
+        advanceProbeSegment();
+        m_last_joint_target_req = -1.0e9;
         m_have_submap_anchor = false;
         std::cout << "[submap_state] OPEN->BRIDGING cause=bridge_controller(" << bridge::stageName(stage)
                   << ") pts=" << m_session_map.sizeCached() << std::endl;
     } else if (stage == bridge::Stage::Trusted && m_on_submap) {
-        ++m_probe_segment;
+        advanceProbeSegment();
         m_on_submap = false;
         m_have_submap_anchor = false;
         requestTargetBuild(out_pose, false);
@@ -2666,15 +2676,15 @@ void LocalizationPipeline::updateSnapshotLocked(double stamp, double wall, bool 
     // ★桥接态显示对工作图本体的支撑 (2026-11-26 实机: 桥接后联合目标 fitness 0.93
     //   而只对底图的评分只有 0.156 —— 位姿相对真实地图已错, 界面却显示"定位正常")。
     //   子图只补目标, 不参与判据: 对外报的匹配度 = 对真实地图的匹配度。
-    const double fitness_base_snap = m_fitness_base.load();
-    const double probe_age = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch() -
-        std::chrono::steady_clock::duration(static_cast<int64_t>(m_fitness_base_t.load()))).count();
-    const bool fresh = probe_age >= 0. && probe_age <= m_bridge.params().probe_stale_s;
+    const auto support = freshBaseSupport();
+    m_snapshot_joint = m_cached_target_joint;
+    m_snapshot_bridge = m_on_submap;
+    m_snapshot_target_points = m_has_cached_target && m_cached_target ? m_cached_target->size() : 0;
     m_snapshot_confidence =
         m_elevator_2d_primary.load()
             ? (m_snapshot_2d_fresh ? 0.95 : 0.0)
             : ((m_on_submap || m_cached_target_joint)
-                ? (fresh && fitness_base_snap >= 0. ? fitness_base_snap : 0.)
+                ? (std::max(0., support.before))
                 : m_last_match.fitness);
     m_snapshot_valid = m_initialized.load() && (!m_elevator_2d_primary.load() || m_snapshot_2d_fresh);
 }
@@ -3036,8 +3046,6 @@ void LocalizationPipeline::resetMapTrackingState() {
     }
     m_last_overlay_rev = 0;
     m_last_target_rev = 0;
-    m_fitness_base.store(-1.0);
-    m_fitness_base_after.store(-1.0);
     resetMapTilt();
     m_out_lim_bypass = true;
     m_elevator_lock.store(false);
@@ -3083,6 +3091,10 @@ void LocalizationPipeline::resetMapTrackingState() {
         m_recovery_needed = 0;
         m_snapshot_valid = false;
         m_snapshot_confidence = 0.0;
+        m_snapshot_pose = PoseStamped{};
+        m_snapshot_match = MatchResult{};
+        m_snapshot_joint = m_snapshot_bridge = false;
+        m_snapshot_target_points = 0;
     }
     m_has_cached_target = false;
     resetSessionMap();
@@ -4260,8 +4272,7 @@ CloudType::Ptr LocalizationPipeline::buildTarget(const PoseStamped& pose,
     // 走廊退化帧: 只用工作图 (底图 + 已提交的静态结构), **不把会话子图放进目标**。
     // 子图是"自己刚走过时写进去的点": 沿廊不可观测时, 它会把位姿往回对齐 (自证),
     // 表现为一直回撤。禁写 (block_map_write) 只挡了写, 挡不住读。
-    const bool base_only = corridorBaseOnlyActive();
-    if (!base_only && m_on_submap && m_status.load() == LOCALIZED) {
+    if (wantsJointTarget()) {
         if (w) w->clear();          // 联合目标 (底图∪子图) 没有 w 通道, 也没有旁算通道: 诊断量报未知
         if (qual) *qual = TargetQual{};
         return buildJointTarget(pose);
@@ -4674,6 +4685,33 @@ bool LocalizationPipeline::corridorBaseOnlyActive() const {
              m_corridor.state() == CorridorState::Suspect) ||
             (m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
              m_corridor_belief.active()));
+}
+
+bool LocalizationPipeline::wantsJointTarget() const {
+    return m_on_submap && m_status.load() == LOCALIZED && !corridorBaseOnlyActive();
+}
+
+bool LocalizationPipeline::sessionTargetCurrent() const {
+    // 从联合切回纯底图的异步过渡期，旧目标既不能写子图，也不能给自己作证。
+    return !m_cached_target_joint ||
+        (wantsJointTarget() && m_cached_epoch == m_submap_epoch.load());
+}
+
+void LocalizationPipeline::updateTargetAnchor(const PoseStamped& guess, const MatchResult& res,
+                                               bool accepted, double innovation, double lag) {
+    if (!m_local_map_cfg.anchor_hold) return;
+    const bool eig_ok = !res.has_hessian ||
+        res.smallest_eig_ratio >= m_local_map_cfg.anchor_min_eig_ratio;
+    const bool verified = accepted && res.converged && eig_ok && std::isfinite(innovation) &&
+        res.pose.rot.allFinite() && res.fitness >= m_local_map_cfg.anchor_min_fitness &&
+        (m_accept_cfg.max_trans_innov <= 0.0 || innovation <= m_accept_cfg.max_trans_innov);
+    if (verified) {
+        m_submap_anchor = res.pose;
+        m_have_submap_anchor = true;
+    } else if (m_have_submap_anchor && lag > m_local_map_cfg.anchor_max_lag) {
+        m_submap_anchor = guess;
+    }
+    // 首帧未通过时保持无锚，窗口直接跟随预测，不能把空目标的默认原点当作锚。
 }
 
 void LocalizationPipeline::resetCorridorState() {
@@ -5551,6 +5589,7 @@ bool LocalizationPipeline::processLidar(const LidarFrame& f, CloudType::Ptr* bod
         if (m_scan_watermark - f.end_time <= kScanTimeout ||
             !(aligned(m_imu_stamp.load()) || aligned(m_wheel_stamp.load()) ||
               (m_has_abs && aligned(m_abs_time)))) return false;
+        advanceProbeSegment();   // 单调钟仍连续，但回放已经切到另一段扫描
         m_out_lim_valid = m_have_prev_out = m_deskew_prev_valid = false;
         m_match_consensus.reset();
         m_pose.time = f.end_time;
@@ -5857,8 +5896,7 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
     m_body_background = body.background;
     m_body_removed = body.removed;
     if (m_body_fixed_block.exchange(body.block_write) != body.block_write) {
-        ++m_probe_segment;
-        m_reanchor_arbiter.reset();
+        advanceProbeSegment();
         if (m_maintainer) m_maintainer->noteTrackingInterrupted();
         diag::log('I',"LocPipeline","body_fixed block_write="+std::to_string(body.block_write)+
                   " cells="+std::to_string(body.candidates)+" background="+std::to_string(body.background)+
@@ -6054,6 +6092,7 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
             reject_reason = accepted ? "accepted" : "coverage";
         }
         m_has_cached_target = false;
+        m_cached_target_joint = false;
     } else {
         m_hyp_ambiguous_prev = false;
         // 局部地图缓存: 位姿小幅移动(或全图)且**叠加层未变**时复用, 避免每帧重建
@@ -6077,18 +6116,15 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
         applyStoreBatches();
         applyEligibilityChanges();
 
-        // 1) 帧边界切换 (OPEN / BRIDGING 共用): 只接受与当前模式一致的目标。
-        //    模式已变 (进/出桥接) -> 丢弃 spare, 继续用旧目标, 本帧按新模式重新请求;
-        //    这样切换永远不阻塞跟踪线程。
-        //    走廊模式 (base_only): 联合目标一律不接 (spare 里也不接 joint)。
+        // 接收后台结果、同步兜底与请求重建必须使用同一目标模式。
         const bool base_only = corridorBaseOnlyActive();
+        const bool want_joint = wantsJointTarget();
         if (m_target_ready) {
             std::lock_guard<std::mutex> lk(m_target_mu);
             const bool epoch_ok = !m_spare_joint || m_spare_epoch == m_submap_epoch.load();
             const bool rev_ok = m_spare_rev == maint_rev &&
                 spareShouldReplace(m_has_cached_target, m_spare_rev, m_cached_target_rev);
-            if (m_spare_valid && m_matcher_spare && m_spare_joint == m_on_submap && epoch_ok && rev_ok &&
-                !(base_only && m_spare_joint)) {
+            if (m_spare_valid && m_matcher_spare && m_spare_joint == want_joint && epoch_ok && rev_ok) {
                 m_matcher.swap(m_matcher_spare);
                 m_cached_target = m_spare_target;
                 m_cached_target_w = std::move(m_spare_target_w);
@@ -6105,19 +6141,15 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
             m_target_ready = false;
         }
 
-        // 2) 请求新目标 (后台建, 帧边界切)
-        if (base_only) {
-            // 走廊: 只用工作图。目标模式切过来时同步重建一次; 之后按 cache_move /
-            // 账本版本滚动 (子图不参与, 所以不会被"自己刚走过的点"往回拉)。
-            const bool far = m_has_cached_target &&
-                (target_center.trans - m_cached_target_pose.trans).norm() >=
-                    m_local_map_cfg.cache_move;
-            const bool stale = m_has_cached_target && (maint_rev != m_cached_target_rev);
-            if (!m_has_cached_target || m_cached_target_joint || far || stale) {
-                rebuild_target = true;
-            }
-        } else if (m_on_submap) {
-            // 桥接: 联合目标 = 底图∪子图。★绝不在这里同步建 (2026-11-29 实车:
+        // 退化或未定位时立即停止读联合目标。正常桥接滚动淘汰关键帧只需后台刷新；
+        // 重锚、回滚或丢弃子图则在变更处直接作废旧缓存。
+        if (m_cached_target_joint && (base_only || m_status.load() != LOCALIZED ||
+            (!want_joint && m_cached_epoch != m_submap_epoch.load()))) {
+            m_has_cached_target = false;
+            m_cached_target_joint = false;
+        }
+        if (want_joint) {
+            // 桥接: 仅在目标完全失效时同步兜底 (2026-11-29 实车:
             //   每 5 帧同步重建 400~800ms -> 丢帧率 15~50%)。子图是局部补丁,
             //   目标滞后 1~2s 完全够用, 后台按 m_submap_target_refresh_s 周期重建。
             if (!m_has_cached_target) {
@@ -6127,7 +6159,7 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                 requestTargetBuild(target_center, true);
             }
         } else {
-            // OPEN: 现有异步缓存逻辑 (按 cache_move / 账本版本重建)
+            // OPEN 与走廊共用纯底图滚动缓存。只在目标失效时同步，移动/版本更新走后台。
             if (m_local_map_name == "global") {
                 rebuild_target = false;             // matcher 自带全图 (usesStore)
             } else if (!m_has_cached_target) {
@@ -6166,8 +6198,8 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                 m_cached_target_pose = target_center;
                 m_cached_target_rev = maint_rev;  // 构建期间的资格变化必须留给下一帧刷新
                 m_has_cached_target = true;
-                m_cached_target_joint =
-                    base_only ? false : (m_on_submap && m_status.load() == LOCALIZED);
+                m_cached_target_joint = want_joint;
+                if (want_joint) m_last_joint_target_req = f.end_time;
                 m_cached_epoch = m_submap_epoch.load();
                 applyTargetToMatcher(*m_matcher, target, m_cached_target_w, m_cached_target_qual);
             }
@@ -7255,13 +7287,21 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
         (f.end_time < m_reanchor_rollback.time || f.end_time - m_reanchor_rollback.time > 15.);
     const auto pending_motion = m_guard_mode == SlipMode::Apply ?
         m_quality.at(f.end_time,m_ground_mode == SlipMode::Apply) : MotionEvidence{};
-    const bool unsafe_probe = m_guard_mode == SlipMode::Apply &&
+    // 走廊纯底图与普通桥接使用不同探测方式，旧段的修正不能越界。
+    const bool probe_base_only = corridorBaseOnlyActive();
+    if (m_probe_base_only != probe_base_only) {
+        m_probe_base_only = probe_base_only;
+        if (m_on_submap || m_reanchor_rollback.valid) advanceProbeSegment();
+    }
+    const bool unsafe_probe = body.block_write || (m_guard_mode == SlipMode::Apply &&
         (m_slip_block.load() || !pending_motion.wheel_ok || !pending_motion.gyro_ok ||
          pending_motion.yaw_slip || pending_motion.structure_slip ||
-         pending_motion.longitudinal_slip || pending_motion.lateral_slip);
+         pending_motion.longitudinal_slip || pending_motion.lateral_slip));
     if (!correction_failed && (m_on_submap || m_reanchor_rollback.valid)) {
         MatchResult prop;
         PoseStamped in_pose;
+        int64_t prop_captured = 0;
+        uint64_t prop_rev = 0;
         double prop_before = -1.0;
         double prop_after = -1.0;
         bool have = false;
@@ -7272,6 +7312,8 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                 (!m_maintainer || m_reanchor_target_rev == m_maintainer->targetRevision()) &&
                 std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch() -
                     std::chrono::steady_clock::duration(m_reanchor_captured)).count() <= m_bridge.params().probe_stale_s) {
+                prop_captured = m_reanchor_captured;
+                prop_rev = m_reanchor_target_rev;
                 prop = m_reanchor_result;
                 in_pose = m_reanchor_input;
                 prop_before = m_reanchor_base_before;
@@ -7364,12 +7406,10 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                             m_on_submap = m_reanchor_rollback.was_on_submap;
                             m_have_submap_anchor = false;
                             m_last_joint_target_req = -1.0e9;
-                            ++m_submap_epoch;   // 旧联合目标作废
-                            ++m_probe_segment;
-                            m_fitness_base.store(-1.);
-                            m_fitness_base_after.store(-1.);
+                            ++m_submap_epoch;
+                            if (m_cached_target_joint) m_has_cached_target = false;
+                            advanceProbeSegment();
                             m_have_prev_out = false;
-                            m_reanchor_arbiter.reset();
                             clearReanchorRollback();
                             reanchor_applied_this_frame = true;
                             rolled_back = true;
@@ -7399,7 +7439,7 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
             //   先制造一次"修正"才能退出桥接. 否则位姿已经正确但收益不足的机器人
             //   会永远留在 BRIDGING, 写图门一直关闭.
             const bool credible_now = baseSupportCredible(ob, bridgeCredibleBar());
-            if (credible_now) {
+            if (credible_now && !rolled_back) {
                 ++m_base_credible_streak;
             } else {
                 m_base_credible_streak = 0;
@@ -7408,10 +7448,8 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                 m_base_credible_streak >= gate.confirm_frames) {
                 m_on_submap = false;
                 m_have_submap_anchor = false;
-                m_base_credible_streak = 0;
-                m_reanchor_arbiter.reset();
                 m_bridge.onReanchored();   // 大变化区: 纯底图连续支撑 = 独立的全局支持确认
-                ++m_probe_segment;
+                advanceProbeSegment();
                 { std::lock_guard<std::mutex> lock(m_bridge_diag_mu); m_bridge_last = m_bridge.last(); }
                 requestTargetBuild(out_pose, false);
                 std::cout << "[submap_state] BRIDGING->OPEN cause=base_credible_streak base_before="
@@ -7448,11 +7486,6 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                     prop.pose = out_pose;   // 结果位姿同步成当前时刻 (下游写图/健康判定用)
                     res = prop;
                     accepted = true;
-                    // 修正已落地: 诚实指标立即反映修正后的底图支撑, 避免下一轮探测前
-                    // 仍按旧的低 base_before 计入不健康.
-                    m_fitness_base.store(ob.base_after);
-                    m_fitness_base_after.store(ob.base_after);
-                    m_fitness_base_t.store(std::chrono::steady_clock::now().time_since_epoch().count());
                     const double now_s = (res.pose.time > 0.0) ? res.pose.time : f.end_time;
                     if (dec.action == ReanchorAction::kAlignSubmap) {
                         // 小修正: 段级出口修正把整段关键帧漂移按序号线性摊平.
@@ -7484,17 +7517,21 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                         if (m_fusion) m_fusion->setChi2Bypass(m_maha_bypass_frames);
                     }
                     reanchor_applied_this_frame = true;
-                    bumpSubmapEpoch();   // 旧联合目标不能再把位姿/子图拉回修正前
+                    bumpSubmapEpoch();
+                    if (m_cached_target_joint) m_has_cached_target = false;   // 不能把位姿拉回修正前
 
                     const bool exit_now = (ob.base_after >= m_monitor_cfg.credible_fitness);
-                    // Only a later, independent probe can confirm this correction.
-                    ++m_probe_segment;
+                    // 已落地才允许使用 after；保持原扫描时间，不能把修正伪装成一次新观测。
+                    advanceProbeSegment();
+                    {
+                        std::lock_guard<std::mutex> lk(m_reanchor_mu);
+                        m_base_support = {ob.base_after, ob.base_after, prop_captured, prop_rev};
+                    }
                     { std::lock_guard<std::mutex> lock(m_bridge_diag_mu); m_bridge_last = m_bridge.last(); }
                     m_have_prev_out = false;
                     if (exit_now) {
                         m_on_submap = false;
                         m_have_submap_anchor = false;
-                        m_reanchor_arbiter.reset();
                         requestTargetBuild(out_pose, false);
                         std::cout << "[submap_state] BRIDGING->OPEN cause=probe_reanchor base_before="
                                   << ob.base_before << " base_after=" << ob.base_after
@@ -8187,13 +8224,7 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                 m_last_corridor_submit_t = -1.0e9;
                 m_last_corridor_submit_travel = 0.0;
             }
-            // multi_hypothesis: belief 保持期间 base_only 目标模式不变 (走廊退出但纵向
-            // 仍由 belief 管理), 不强制重建目标, 避免换目标引起 3D 匹配局部峰漂移.
-            const bool keep_target =
-                m_corridor_out.exited &&
-                m_corridor_estimator_mode == CorridorLongitudinalMode::MultiHypothesis &&
-                m_corridor_belief.active();
-            if (!keep_target) m_has_cached_target = false;   // 目标模式变了: 下一帧按新模式重建
+            // 纯底图缓存跨出入口仍可复用，联合目标由下一帧按实际模式拦截。
             m_weak_abs_filter.reset();
         }
         // 单帧跳变/锚把 axis_travel 清零时, 旧提交里程基准也必须清 (L02).
@@ -8231,8 +8262,7 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
         m_quality.publish(report,s);
         const bool block = m_guard_mode == SlipMode::Apply && s.blocked;
         if (m_slip_block.exchange(block) != block) {
-            ++m_probe_segment;
-            m_reanchor_arbiter.reset();
+            advanceProbeSegment();
             if (m_maintainer) m_maintainer->noteTrackingInterrupted();
             if (block) {
                 std::lock_guard<std::mutex> lk(m_session_map_mu);
@@ -8261,21 +8291,7 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
     const double innov_t = (res.pose.trans - guess.trans).norm();
     const double anchor_lag = m_have_submap_anchor
         ? (guess.trans - m_submap_anchor.trans).norm() : -1.0;
-    if (m_local_map_cfg.anchor_hold) {
-        const bool eig_ok = !res.has_hessian ||
-            res.smallest_eig_ratio >= m_local_map_cfg.anchor_min_eig_ratio;
-        const bool verified = accepted && res.converged && eig_ok &&
-            res.fitness >= m_local_map_cfg.anchor_min_fitness &&
-            (m_accept_cfg.max_trans_innov <= 0.0 || innov_t <= m_accept_cfg.max_trans_innov);
-        // 强制跟随只把窗口中心拉回"预测位姿"(不动位姿本身), 保证锚点不会永久跑空.
-        const bool forced = anchor_lag > m_local_map_cfg.anchor_max_lag;
-        if (!m_have_submap_anchor || verified) {
-            m_submap_anchor = res.pose;
-            m_have_submap_anchor = true;
-        } else if (forced) {
-            m_submap_anchor = guess;
-        }
-    }
+    updateTargetAnchor(guess, res, accepted, innov_t, anchor_lag);
     // [ObsProbe] 方向可观测性 (2026-11-25): gicp 首次真正算出 λmin/λmax 与退化方向数.
     // 与 anchor_hold 无关, 只要 ROSIWIT_LOC_PROBE=1 就每 20 帧打一条, 用于现场标定
     // degeneracy_ratio_soft / anchor eig 门限 (以前 gicp 不填, 日志里恒为 1.000/0).
@@ -8368,8 +8384,9 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
     //     - 正常小修正 + 姿态合理 -> 刚性对齐;
     //     - 大修正/倾斜异常 -> 丢弃子图重建, 不把错图拖偏;
     //     - 本帧刚做过 base probe 重锚/回滚的不再重复搬移.
-    if (m_on_submap && !m_reanchor_rollback.valid && m_session_map.active() && !reanchor_applied_this_frame &&
-        m_cached_target_joint && m_cached_epoch == m_submap_epoch.load()) {
+    // 禁写也包括搬移/丢弃已有几何。走廊状态在本帧匹配后可能已切换。
+    if (corridor_write_ok && !m_reanchor_rollback.valid && m_session_map.active() &&
+        !reanchor_applied_this_frame && m_cached_target_joint && sessionTargetCurrent()) {
         // 只用最终平面化输出位姿的 yaw+平移修正子图: solver 的 roll/pitch 不进入
         // 子图 (这是大角度坏子图的根因), 所以不需要再按倾斜角卡帧.
         Eigen::Matrix4d Cstep = planarReanchorCorrection(guess, out_pose);
@@ -8403,10 +8420,8 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
         } else if (step == SubmapStepAction::kDropRebuild) {
             // 丢弃子图是破坏性操作: 纯底图必须能撑住跟踪 (至少达到降级线),
             // 否则在弱底图区会把唯一的跟踪源丢掉.
-            const bool base_can_carry =
-                std::max(m_fitness_base.load(), m_fitness_base_after.load()) >=
-                m_monitor_cfg.degraded_fitness;
-            if (base_can_carry) {
+            const auto support = freshBaseSupport();
+            if (baseCanCarry(support)) {
                 {
                     std::lock_guard<std::mutex> lk(m_session_map_mu);
                     m_session_map.reset(out_pose, f.end_time);
@@ -8414,17 +8429,18 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                 m_have_submap_anchor = false;
                 m_last_joint_target_req = -1.0e9;
                 // 子图已被丢弃重建, 旧快照/未确认提案全部作废.
-                m_reanchor_arbiter.reset();
+                advanceProbeSegment();
                 clearReanchorRollback();
                 bumpSubmapEpoch();
+                m_has_cached_target = false;
                 std::cout << "[submap_state] BRIDGING drop_submap cause=large_correction"
                           << " corr_m=" << corr_m << " corr_deg=" << corr_deg
                           << " accepted=" << (accepted ? 1 : 0)
                           << std::endl;
             } else {
                 std::cout << "[submap_state] BRIDGING hold_drop cause=weak_base"
-                          << " base=" << m_fitness_base.load()
-                          << " base_after=" << m_fitness_base_after.load() << std::endl;
+                          << " base=" << support.before
+                          << " base_after=" << support.after << std::endl;
             }
         }
     }
@@ -8544,7 +8560,7 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                           << " | fit_all=" << cov_honest
                           << " bar=" << m_policy.c.write_min_fitness
                           << " fit=" << res.fitness
-                          << " base_fit=" << m_fitness_base.load()
+                          << " base_fit=" << freshBaseSupport().before
                           << " corr_m=" << corr_m << " corr_deg=" << corr_deg
                           << " rmse=" << res.rmse
                           << " inl=" << res.inliers << " sup=" << res.w_support
@@ -8697,8 +8713,9 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
     // ★桥接态位姿可信度由工作图裁决 (2026-11-26): 子图只补目标, 不参与判据。
     //   桥接中对工作图本体的覆盖率低于 lost_fitness 同样算不健康 ->
     //   lost_patience 帧后 LOST -> 退出桥接 -> 网格恢复 (只对工作图)。
-    const double fitness_base_now = m_fitness_base.load();
-    const double fitness_base_after = m_fitness_base_after.load();
+    const auto health_probe = freshBaseSupport();
+    const double fitness_base_now = health_probe.before;
+    const double fitness_base_after = health_probe.after;
     // 当前位姿支撑低, 但纯底图优化后能恢复 (base_after >= lost) 时不算不健康:
     // 多帧确认/修正需要时间, 不能在修正落地前就按 LOST 处理.
     // 大变化区 (2026-12-27, P4): 桥接开关打开、状态机处在准备或局部桥接且本帧不隔离时, 底图低分累计的是全局不确定度
@@ -8707,13 +8724,7 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                              (m_bridge_last.stage == bridge::Stage::LocalBridging ||
                               m_bridge_last.stage == bridge::Stage::Prepare) &&
                              !m_bridge_last.isolate;
-    const double base_probe_age_s = m_fitness_base_t.load() > 0
-        ? std::chrono::duration<double>(
-              std::chrono::steady_clock::now().time_since_epoch() -
-              std::chrono::steady_clock::duration(
-                  static_cast<int64_t>(m_fitness_base_t.load()))).count()
-        : 1e9;
-    const bool base_probe_fresh = fitness_base_now >= 0.0 && base_probe_age_s <= 3.0;
+    const bool base_probe_fresh = fitness_base_now >= 0.0;
     // 底图支撑不足不能只在桥接态(m_on_submap)才生效: 子图/会话地图一旦
     // 以错误位姿开图并持续写入, 会抬高 joint fitness 自我确认，掩盖底图
     // 已经锚不住的事实，导致永远不进入 LOST / 全局重定位。这里对
@@ -8779,7 +8790,7 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                               << " err=" << m_bridge_last.err_est_m << " unv=" << m_bridge_last.unverified_m << "m/"
                               << m_bridge_last.unverified_s << "s -> LOST" << std::endl;
                     clearReanchorRollback();
-                    ++m_probe_segment;
+                    advanceProbeSegment();
                     m_on_submap = false;
                     dropCachedTarget();   // 作废旧联合目标: 恢复只能对可信地图重新捕获, 不能对着自证的子图原地重锁
                 } else if (m_bridge_enabled && m_bridge.stage() != bridge::Stage::Trusted) {
@@ -8822,7 +8833,7 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                 m_status = LOCALIZED;
                 if (m_maintainer) m_maintainer->noteTrackingInterrupted();   // 进入定位态 (启动 / 重定位 / 失锁恢复): 变化学习的访问按重启处理
                 m_bridge.onReanchored();   // 大变化区: 重新独立定位 = 可信跟踪
-                ++m_probe_segment;
+                advanceProbeSegment();
                 { std::lock_guard<std::mutex> lock(m_bridge_diag_mu); m_bridge_last = m_bridge.last(); }
                 m_have_prev_out = false;   // 位姿参考换了: 下一帧的运动对照重新起算
                 m_ever_localized = true;   // 只有真正定位成功过, 才允许开会话地图
@@ -8927,10 +8938,8 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
             if (m_ever_localized && scan && !scan->empty() && m_local_map) {
                 // 只在 LOCALIZED 时探测: 桥接必须 LOCALIZED; LOST 时 CPU 要留给全局重定位,
                 // 且目标此时只剩工作图, 本帧 fitness 本身就能说明问题。
-                if (m_status.load() == LOCALIZED) {
+                if (m_status.load() == LOCALIZED && !body.block_write && !m_slip_block.load()) {
                     submitBaseProbe(scan, out_pose);   // 1Hz; 上一份还在算时自动跳过
-                } else {
-                    m_fitness_base.store(-1.0);
                 }
 
                 // ★LOST 退出桥接: 桥接的目标含本会话子图, 而全局重定位只能靠
@@ -8951,8 +8960,6 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                     std::cout << "[anchor] LOST -> leave bridging (target = working map only)"
                               << std::endl;
                 }
-            } else {
-                m_fitness_base.store(-1.0);
             }
             // ★机器人侧新增: 子图↔先验一致性观测 (只测不改)。必须在 m_session_map_mu
             // 作用域之外调用(函数内部自己加锁, 非递归 mutex 二次加锁 = 死锁; 实机踩过)。
@@ -8984,8 +8991,11 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                 //         (见上面"采纳后台探测重锚提案"块)。
                 //   anchorOk(accepted/inliers/eig/w_support) 只留给写图门槛, 不再参与
                 //   桥接决策 —— 那套混合了接受门/EKF 内部判定, 是之前逻辑不清的原因。
-                const bool support_ok = (res.fitness >= m_monitor_cfg.degraded_fitness);
-                if (support_ok) {
+                const bool can_assess_base = m_status.load() == LOCALIZED && !m_cached_target_joint &&
+                    corridor_write_ok && !corridorBaseOnlyActive();
+                if (!can_assess_base) {
+                    m_anchor_ok_streak = m_anchor_weak_streak = 0;
+                } else if (res.fitness >= m_monitor_cfg.degraded_fitness) {
                     ++m_anchor_ok_streak;
                     m_anchor_weak_streak = 0;
                 } else {
@@ -8997,22 +9007,14 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                     // ★必须确认子图机制已启用: session_map.enabled=false 时没有子图,
                     //   切桥接 = 目标变成空云, 匹配直接失效 (overlay-only 模式的灾难)。
                     // 大变化区 (2026-12-27, P4): 桥接开关打开时由状态机逐帧决定进入与退出, 这里的 1 Hz 判定不再用。
-                    if (m_session_map_enabled && !m_reanchor_rollback.valid && !m_bridge_enabled && !m_on_submap && m_ever_localized &&
+                    if (m_session_map_enabled && !m_reanchor_rollback.valid && !m_bridge_enabled && !m_on_submap &&
+                        m_ever_localized &&
                         m_anchor_weak_streak >= m_anchor_patience &&
-                        m_session_map.sizeCached() > 3000 &&   // 空子图不接管 (目标会被空云顶替)
-                        m_status.load() != LOST) {
+                        m_session_map.sizeCached() > 3000) {   // 空子图不接管
                         m_on_submap = true;
-                        m_fitness_base.store(-1.0);   // 2026-12-02 C-I4: 进桥接时作废旧口径的探测值
-                        m_fitness_base_after.store(-1.0);
-                        m_reanchor_arbiter.reset();
-                        m_base_credible_streak = 0;
+                        advanceProbeSegment();
                         clearReanchorRollback();
-                        m_last_joint_target_req = -1.0e9;   // 下一帧立刻请求联合目标
-                        {
-                            std::lock_guard<std::mutex> lk(m_reanchor_mu);
-                            ++m_probe_segment;
-                            m_reanchor_valid = false;   // 不用进入前的旧提案
-                        }
+                        m_last_joint_target_req = -1.0e9;
                         // 不丢旧目标: 继续用底图目标, 后台建好联合目标后帧边界切换
                         // (同步重建一次 400~800ms, 正是 2026-11-29 丢帧的根因)。
                         m_have_submap_anchor = false;  // 子图窗口锚按联合目标重来
@@ -9024,6 +9026,7 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                     }
                 }
 
+                const double sm_fb = freshBaseSupport().before;   // 在子图锁外取同一次探测
                 int  session_map_active = 0;
                 size_t session_map_size = 0;
                 int  session_map_age = 0;
@@ -9065,17 +9068,9 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                         // 跨过 0.85 单帧就会持续写入错误子图并自我确认。
                         const double sm_cov_honest =
                             (res.fitness_all >= 0.0) ? res.fitness_all : res.fitness;
-                        double sm_fb = m_fitness_base.load();
-                        {
-                            const double age_s = std::chrono::duration<double>(
-                                std::chrono::steady_clock::now().time_since_epoch() -
-                                std::chrono::steady_clock::duration(
-                                    static_cast<int64_t>(m_fitness_base_t.load()))).count();
-                            if (sm_fb >= 0.0 && age_s > 3.0) sm_fb = -1.0;
-                        }
                         const bool sm_base_credible =
                             sm_fb >= m_monitor_cfg.credible_fitness;
-                        if (!m_session_map.active() && !m_on_submap &&
+                        if (!m_session_map.active() && !m_on_submap && !m_cached_target_joint &&
                             m_status.load() == LOCALIZED &&
                             res.fitness >= m_monitor_cfg.credible_fitness &&
                             sm_cov_honest >= m_monitor_cfg.credible_fitness &&
@@ -9098,9 +9093,7 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                             (corr_m <= m_sm_write_corr_m && corr_deg <= m_sm_write_corr_deg);
                         // 旧联合目标还含修正前子图时, 位姿可能被它拉回; 这段时间
                         // 不能把扫描写进刚对齐/重建的子图, 否则会重新锚回旧坐标.
-                        const bool submap_write_fresh =
-                            !m_on_submap || !m_cached_target_joint ||
-                            m_cached_epoch == m_submap_epoch.load();
+                        const bool submap_write_fresh = sessionTargetCurrent();
                         // 2026-11-26: 回退异常学习模式 —— 桥接时无条件注册会让
                         // 错位姿的扫描污染子图, 联合目标随即自证错位姿 (高 fitness
                         // 锁死在错误位置)。恢复 accepted+fitness 门; 重新引入需
@@ -9148,11 +9141,11 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                         // ★"锚回底图"的准确判据: 桥接态 (m_on_submap) 下 res.fitness 是
                         //   **联合目标**的支撑度, 不代表底图锚定, 不能拿它结算。优先用
                         //   后台底图探测 fitness_base; 没有探测值时退回"非桥接 + 联合即底图"。
-                        // 2026-12-02 C-I4: 探测值超过 3 s 未更新 -> 已在上面置为 -1
+                        // 退出桥接时可能还在等纯底图目标，旧联合分数不可作为结算兜底。
                         const double fb = sm_fb;
                         // 结算用判据: 优先后台底图探测 (桥接态下联合 fitness 是自证)
                         const bool anchor_settle = m_policy.baseAnchored(
-                            m_status.load() == LOCALIZED, corridor_write_ok, m_on_submap,
+                            m_status.load() == LOCALIZED, corridor_write_ok, m_on_submap || m_cached_target_joint,
                             fb, res.fitness);
                         const size_t n_kf = m_session_map.keyframes();
                         if (m_session_flush_anchor_s > 0.0 && anchor_settle && n_kf > 1) {
@@ -9203,8 +9196,7 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                 if (ss < 0.0) qs << "n/a"; else qs << ss;
                 qs << " anchor_age=" << anchor_age
                    << " persistency_pts=" << persistency_pts
-                   << " fitness_base=" << (m_fitness_base.load() >= 0.0
-                                               ? m_fitness_base.load() : -1.0)
+                   << " fitness_base=" << sm_fb
                    << " novel_votes=" << (m_maintainer ? m_maintainer->lastNovelVotes() : 0)
                    << " novel_commits=" << (m_maintainer ? m_maintainer->lastNovelCommitted() : 0)
                    << " state="
@@ -9290,13 +9282,25 @@ std::string LocalizationPipeline::debugStatsJson() {
     // 2026-12-06 重写 (/slam/debug/state): 带格式、键名全称、状态用单词、布尔 true/false、
     // "没有的值"输出 null。字段说明见 docs/superpowers/specs/2026-12-06-slam-debug-state-design.md。
     // 以前是手拼的一行压缩 JSON (fit / tratio / canchor ...), 现场没法直接看, NaN 还会写出非法 JSON。
-    // 这是 1Hz 的诊断出口: 跟踪线程写的状态在这里不加锁逐字段读 (与原实现相同), 不进跟踪路径。
+    // 匹配结果、位姿和目标来源取自同一帧快照。底图探测独立发布，断流时也必须过期。
     size_t sm_size = 0;
     {
         std::lock_guard<std::mutex> lk(m_session_map_mu);
         sm_size = m_session_map.size();
     }
-    const size_t tgt_pts = m_cached_target ? m_cached_target->size() : 0;
+    size_t tgt_pts;
+    bool joint, bridging;
+    MatchResult lm;
+    PoseStamped pose;
+    {
+        std::lock_guard<std::mutex> lk(m_snapshot_mu);
+        lm = m_snapshot_match;
+        pose = m_snapshot_pose;
+        tgt_pts = m_snapshot_target_points;
+        joint = m_snapshot_joint;
+        bridging = m_snapshot_bridge;
+    }
+    const double base = freshBaseSupport().before;
     const FusionDiag fd = fusionDiag();
     bool reanchor_valid = false;
     {
@@ -9309,8 +9313,6 @@ std::string LocalizationPipeline::debugStatsJson() {
         last_save_error = m_save_last_err;
     }
     const Status status = m_status.load();
-    const MatchResult lm = m_last_match;
-    const PoseStamped pose = m_pose;
     const CorridorState corridor = m_corridor_out.state;
     const double axis_travel = m_corridor_out.axis_travel;
     const double since_anchor = m_corridor_out.since_anchor_m;
@@ -9386,7 +9388,7 @@ std::string LocalizationPipeline::debugStatsJson() {
     }
     w.beginObject("switches");
     w.boolean("session_submap", m_session_map_enabled);
-    w.boolean("submap_bridge_active", m_on_submap);              // 当前匹配目标 = 底图 ∪ 子图
+    w.boolean("submap_bridge_active", bridging);                 // 桥接请求，与本帧实际目标分别报告
     w.boolean("self_update", have_maintainer && !m_maintainer_cfg.shadow);
     w.boolean("self_update_shadow", have_maintainer && m_maintainer_cfg.shadow);
     w.str("map_maintainer", m_maintainer_name);
@@ -9417,7 +9419,7 @@ std::string LocalizationPipeline::debugStatsJson() {
 
     w.beginObject("match");
     w.num("fitness", lm.fitness);                                // 当前帧匹配度
-    numOrNull("fitness_base", m_fitness_base.load());            // 背景基线 (后台算)
+    numOrNull("fitness_base", base);                             // 最新有效的纯底图支撑
     w.integer("visible_points", lm.visible);
     w.integer("correspondences", lm.correspondences);
     w.integer("inliers", lm.inliers);
@@ -9431,7 +9433,7 @@ std::string LocalizationPipeline::debugStatsJson() {
     w.value(lm.trans_weak_dir.y());
     w.endArray();
     numOrNull("trans_sigma_axis_m", lm.trans_sigma_axis);        // 沿弱方向的不确定度
-    w.str("target_source", m_on_submap ? "joint" : "working_map");
+    w.str("target_source", joint ? "joint" : "working_map");
     w.integer("target_points", static_cast<long long>(tgt_pts));
     w.integer("session_map_points", static_cast<long long>(sm_size));
     w.num("residual", lm.residual);
