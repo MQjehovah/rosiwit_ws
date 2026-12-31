@@ -440,7 +440,11 @@ private:
     };
     std::deque<ExtIntensityScan> m_ext_landmark_scans;
     bool m_landmark_static_loaded = false;
+    bool m_landmarks_dirty = false;
+    double m_last_landmark_save_attempt_s = -1e9;
+    double m_landmark_last_cache_log_s = -1e9;
     double m_landmark_last_log_s = 0.0;
+    void flushIntensityLandmarks(bool force = false);
     double m_last_corridor_submit_t = -1.0e9;
     double m_last_corridor_submit_travel = 0.0;
     // 走廊段/位姿参考版本: 退出走廊、人工设位、其它重锚后, 在途重锁结果作废 (L03).

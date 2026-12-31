@@ -1511,6 +1511,8 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
 }
 
 LocalizationPipeline::~LocalizationPipeline() {
+    // 退出前把尚未落盘的 corridor landmark 缓存写入磁盘 (静态 .landmarks 只读不动)。
+    flushIntensityLandmarks(true);
     // 走廊重锁 worker 只用自己的 matcher + 共享点云快照, 最先停。
     if (m_corridor_worker) {
         m_corridor_worker->stop();
@@ -3189,6 +3191,7 @@ bool LocalizationPipeline::setMap(const std::string& map_name) {
         return false;
     }
     // ---- 提交点：新地图已完整加载并通过校验，此后不再有失败返回 ----
+    flushIntensityLandmarks(true);   // 旧图的自学习 landmark 在切图前落盘
     m_map_path = map_name;
     m_working_map_rejected.store(load_rejected.load());
     m_working_map_needs_rewrite.store(load_needs_rewrite.load());
@@ -3381,6 +3384,7 @@ bool LocalizationPipeline::setMapData(const MapData& data) {
         return false;
     }
     // ---- 提交点：新地图已完整加载并通过校验，此后不再有失败返回 ----
+    flushIntensityLandmarks(true);   // 旧图的自学习 landmark 在切图前落盘
     m_map_path = map_path;
     m_working_map_rejected.store(load_rejected.load());
     m_working_map_needs_rewrite.store(load_needs_rewrite.load());
@@ -4937,8 +4941,13 @@ void LocalizationPipeline::resetReflectorTracking() {
 }
 
 void LocalizationPipeline::resetIntensityLandmarks() {
+    // 判丢/重定位/重锚前先保存当前会话学到的 landmark; 否则 LOST 会把
+    // 走廊反光贴地图清空, 重锁后永远停在 no_landmark_map, 错锁拉不回来。
+    if (m_landmarks_dirty) flushIntensityLandmarks(true);
     m_last_landmark_learning = {};
     m_landmark_static_loaded = false;
+    m_landmarks_dirty = false;
+    m_last_landmark_save_attempt_s = -1e9;
     if (m_intensity_landmarks) {
         m_intensity_landmarks->clear();
         if (!m_map_path.empty()) {
@@ -4952,12 +4961,64 @@ void LocalizationPipeline::resetIntensityLandmarks() {
                               std::to_string(m_intensity_landmarks->confirmedCount(
                                   std::max(1, m_landmark_cfg.learn_min_hits))) +
                               ")");
+            } else {
+                const std::string cache_path = landmarkCachePath(m_map_path);
+                if (m_intensity_landmarks->loadFile(cache_path)) {
+                    diag::log('I', "LocPipeline",
+                              std::string("loaded cached landmark map ") + cache_path +
+                                  " (pts=" + std::to_string(m_intensity_landmarks->size()) +
+                                  ", confirmed=" +
+                                  std::to_string(m_intensity_landmarks->confirmedCount(
+                                      std::max(1, m_landmark_cfg.learn_min_hits))) +
+                                  ", continue learning)");
+                }
             }
         }
     }
     resetReflectorTracking();
     std::lock_guard<std::mutex> lk(m_ext_landmark_mu);
     m_ext_landmark_scans.clear();
+}
+
+void LocalizationPipeline::flushIntensityLandmarks(bool force) {
+    if (!m_intensity_landmarks || m_landmark_static_loaded || !m_landmarks_dirty ||
+        m_map_path.empty())
+        return;
+    const double now = std::chrono::duration<double>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (!force && now - m_last_landmark_save_attempt_s < 5.0) return;
+    m_last_landmark_save_attempt_s = now;
+    const std::string cache_path = landmarkCachePath(m_map_path);
+    const std::string tmp_path = cache_path + ".tmp";
+    if (!m_intensity_landmarks->saveFile(tmp_path)) {
+        std::remove(tmp_path.c_str());
+        if (now - m_landmark_last_cache_log_s >= 30.0) {
+            m_landmark_last_cache_log_s = now;
+            diag::log('W', "LocPipeline",
+                      std::string("failed to save landmark cache ") + cache_path);
+        }
+        return;
+    }
+    if (std::rename(tmp_path.c_str(), cache_path.c_str()) != 0) {
+        std::remove(tmp_path.c_str());
+        if (now - m_landmark_last_cache_log_s >= 30.0) {
+            m_landmark_last_cache_log_s = now;
+            diag::log('W', "LocPipeline",
+                      std::string("failed to replace landmark cache ") + cache_path);
+        }
+        return;
+    }
+    m_landmarks_dirty = false;
+    if (now - m_landmark_last_cache_log_s >= 30.0) {
+        m_landmark_last_cache_log_s = now;
+        diag::log('I', "LocPipeline",
+                  std::string("saved landmark cache ") + cache_path +
+                      " (pts=" + std::to_string(m_intensity_landmarks->size()) +
+                      ", confirmed=" +
+                      std::to_string(m_intensity_landmarks->confirmedCount(
+                          std::max(1, m_landmark_cfg.learn_min_hits))) +
+                      ")");
+    }
 }
 
 void LocalizationPipeline::anchorEstimators(const PoseStamped& pose, bool preserve_motion) {
@@ -7684,16 +7745,12 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
         m_last_landmark_learning.time < 0 ||
         (out_pose.time > m_last_landmark_learning.time &&
          (out_pose.trans - m_last_landmark_learning.trans).head<2>().norm() >= lc.view_baseline_m);
-    // No bootstrap exception. High 3D fitness on parallel walls is insufficient.
-    const bool can_learn =
+    const bool learn_preconditions =
         m_intensity_landmarks && !m_landmark_static_loaded && separated && safe_view && accepted &&
         use_raw_tilt && res.converged && !m_inconsistent_streak && !m_unhealthy_streak &&
-        !m_slip_block.load() && res.fitness >= lc.learn_min_fitness &&
-        (m_abs_strong || (!weak_mode && corridor_match && res.trans_ratio >= m_structure_ratio &&
-                          landmarkLearningPoseConfident(true, false, false, res.trans_sigma_axis,
-                                                        lc.learn_max_axis_sigma_m)));
+        !m_slip_block.load() && res.fitness >= lc.learn_min_fitness;
     if (m_landmark_tracker && !track) resetReflectorTracking();
-    if (m_landmark_tracker && (track || can_learn)) {
+    if (m_landmark_tracker && (track || learn_preconditions)) {
         std::vector<IntensityLandmarkPoint> body_pts;
         const float ith3 = static_cast<float>(m_landmark_cfg.scan3d_intensity_min);
         if (lc.use_scan3d && scan) {
@@ -7823,8 +7880,23 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                 have_landmark = m_landmark_consistency.confirm(landmark_obs, out_pose, axis, lc,
                                                                joint ? &fingerprint : nullptr);
         }
-        // Ordinary learning is outside the corridor. A strong absolute
-        // observation can also start a new trusted segment.
+        // 走廊弱轴没有静态反光贴地图时必须能自举, 否则升级/重启后永远停在
+        // no_landmark_map; 有地图后由下方 landmarkLearningGate 的冲突门保护.
+        const size_t lm_confirmed =
+            m_intensity_landmarks ? m_intensity_landmarks->confirmedCount(
+                                        std::max(1, lc.learn_min_hits)) : 0;
+        const bool lm_bootstrap =
+            lm_confirmed < static_cast<size_t>(std::max(1, lc.min_landmark_points));
+        const bool pose_along_confident =
+            lm_bootstrap ||
+            landmarkLearningPoseConfident(weak_mode, m_abs_strong, have_landmark,
+                                          res.trans_sigma_axis, lc.learn_max_axis_sigma_m);
+        const bool geometry_ok =
+            m_abs_strong ||
+            (!weak_mode && corridor_match && res.trans_ratio >= m_structure_ratio) ||
+            (weak_mode && (lm_bootstrap || have_landmark || pose_along_confident));
+        const bool can_learn =
+            learn_preconditions && geometry_ok && pose_along_confident;
         if (can_learn && !body_pts.empty() && body_pts.size() <= 4096)
             landmark_learn_pts = std::move(body_pts);
     }
@@ -8139,6 +8211,8 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
         if (consistent) {
             m_intensity_landmarks->addBodyScan(landmark_learn_pts, out_pose);
             m_last_landmark_learning = out_pose;
+            m_landmarks_dirty = true;
+            flushIntensityLandmarks();
         }
     }
     if (legacy && track && !lc.shadow && lc.slip_guard && relative.slipping && m_corridor_out.degenerate &&

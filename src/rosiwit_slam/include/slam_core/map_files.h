@@ -43,6 +43,13 @@ inline std::string landmarkMapPath(const std::string& map_path) {
     return base + ".landmarks";
 }
 
+/// 定位会话自学习 landmark 缓存: 与底图同目录, 后缀 .landmarks.cache。
+/// 静态 .landmarks 存在时只读加载; 不存在时可读写该缓存, 使走廊反光贴地图
+/// 在重启/丢定位/重定位后不丢失, 并允许继续增量学习。
+inline std::string landmarkCachePath(const std::string& map_path) {
+    return landmarkMapPath(map_path) + ".cache";
+}
+
 /// 工作图是否"不比底图旧" (加载时用工作图的判据)。
 ///
 /// 2026-12-02 现场修复: 原来拿 map_id (= <base>, 无后缀) 去 stat —— 磁盘上只有
