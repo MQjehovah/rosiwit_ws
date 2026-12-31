@@ -164,16 +164,40 @@ public:
     // the map axis. Both inputs refer to the tracking sensor, including lever arm.
     bool wheelProjection(const PoseStamped& from, double t, const V3D& axis, double& distance) const {
         std::lock_guard<std::mutex> lock(mu);
-        const int i=before(wheel,from.time), j=before(wheel,t);
-        double x,y,yaw;
-        if (i<0 || j<=i || from.time-wheel[i].t>.04 || t-wheel[j].t>.04 ||
-            !delta(wheel,i,j,x,y,yaw) || std::abs(yaw)>.25) return false;
+        const int i = before(wheel, from.time), j = before(wheel, t);
+        if (i < 0 || j <= i || t - wheel[j].t > .04) return false;
+        double x, y, yaw;
+        if (!delta(wheel, i, j, x, y, yaw)) return false;
+        // Interpolate both boundaries in the odometer frame. Rounding both
+        // down can turn asynchronous scan timing into apparent wheel slip.
+        auto endpoint = [&](int k, double stamp, Sample& out) {
+            out = wheel[k];
+            if (stamp <= out.t + 1e-6) return true;
+            const int a = k + 1 < int(wheel.size()) ? k : k - 1;
+            double dx, dy, da;
+            if (!delta(wheel, a, a + 1, dx, dy, da)) return false;
+            const auto& lo = wheel[a];
+            const auto& hi = wheel[a + 1];
+            const double f = (stamp - lo.t) / (hi.t - lo.t);
+            if (f > 2.) return false;
+            out.x = lo.x + f * (hi.x - lo.x);
+            out.y = lo.y + f * (hi.y - lo.y);
+            out.yaw = lo.yaw + f * da;
+            return true;
+        };
+        Sample start, end;
+        if (!endpoint(i, from.time, start) || !endpoint(j, t, end)) return false;
+        yaw = wrap(end.yaw - start.yaw);
+        if (std::abs(yaw) > .25) return false;
+        const double h = start.yaw + .5 * yaw;
+        x = std::cos(h) * (end.x - start.x) + std::sin(h) * (end.y - start.y);
+        y = -std::sin(h) * (end.x - start.x) + std::cos(h) * (end.y - start.y);
         const M3D base = from.rot * mount.transpose();
-        const auto turn = Eigen::AngleAxisd(yaw,V3D::UnitZ()).toRotationMatrix();
-        const V3D d = base * (Eigen::AngleAxisd(.5*yaw,V3D::UnitZ()) * V3D(x,y,0.) +
+        const auto turn = Eigen::AngleAxisd(yaw, V3D::UnitZ()).toRotationMatrix();
+        const V3D d = base * (Eigen::AngleAxisd(.5 * yaw, V3D::UnitZ()) * V3D(x, y, 0.) +
                               (turn - M3D::Identity()) * mount * lever);
         distance = axis.dot(d);
-        return std::isfinite(distance) && std::abs(axis.dot(base.col(0)))>.85;
+        return std::isfinite(distance) && std::abs(axis.dot(base.col(0))) > .85;
     }
     void onStructure(const PoseStamped& raw, bool strong) {
         std::lock_guard<std::mutex> lock(mu);

@@ -57,6 +57,9 @@ struct LandmarkAxisConfig {
     double view_baseline_m = .20;
     double relative_window_s = .40;
     double slip_threshold_m = .07;
+    double min_wall_span_m = 1.5;
+    bool multiscale_slip = true;
+    double evidence_memory_s = 1.2;
     LongitudinalSignatureConfig signature;
 };
 

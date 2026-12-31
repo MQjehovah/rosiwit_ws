@@ -507,11 +507,15 @@ TEST(ReflectorTrack, OneStripRequiresPersistentSlipAndNeverVerifiesExit) {
     cfg.enabled = true;
     cfg.shadow = false;
     cfg.relative_window_s = .38;
+    ReflectorWalls support(along);
+    Markers surface;
+    for(int i=-6;i<=6;++i) surface.push_back({2.f+.5f*i,1.f,.5f,20.f});
+    support.build(surface,surface,identityPose(),200.);
     ReflectorDelta d;
     for (int i = 0; i < 10; ++i) {
         auto p = stripPose(.1 * i, .05 * i);
         wheel.onWheel(p);
-        d = m.update({walls.front()}, p, along, cfg, wheel);
+        d = m.update({walls.front()}, p, along, cfg, wheel, &support);
         if (i == 4) {
             EXPECT_TRUE(d.wheel_ok);
             EXPECT_FALSE(d.slipping);
@@ -693,3 +697,176 @@ TEST(ReflectorTrack, ExactlyOneObservationAndShadowIsolation) {
     EXPECT_EQ(select().source, CorridorCorrection::Source::Geometry);
 }
 }  // namespace
+
+TEST(ReflectorTrack, CoMovingCartDoesNotProveWheelSpin) {
+    const Markers cart = {{1.f, 1.2f, .4f, 700.f}, {1.6f, 1.2f, .4f, 700.f}};
+    LandmarkAxisConfig cfg;
+    MotionQuality wheel;
+    wheel.setMount(V3D::Zero(), M3D::Identity(), V3D::UnitZ());
+    ReflectorMotion m;
+    int bad = 0;
+    for (int i = 0; i < 50; ++i) {
+        auto p = stripPose(.1 * i, .05 * i);
+        wheel.onWheel(p);
+        const auto d = m.update(cart, p, along, cfg, wheel);
+        bad += d.valid || d.slipping;
+    }
+    EXPECT_EQ(bad, 0);
+}
+
+TEST(ReflectorTrack, MissingWheelDoesNotStartStationaryRobot) {
+    MotionQuality wheel;
+    ReflectorMotion m;
+    LandmarkAxisConfig cfg;
+    int bad = 0;
+    for (int i = 0; i < 20; ++i) {
+        auto points = stripsAt(walls, stripPose(.1 * i, .03 * i));
+        const auto d = m.update(points, stripPose(.1 * i, 0.), along, cfg, wheel);
+        bad += d.valid || d.slipping;
+    }
+    EXPECT_EQ(bad, 0);
+}
+
+TEST(ReflectorTrack, SlowSlipAndReversal) {
+    LandmarkAxisConfig cfg;
+    for (double speed : {.38, .46, .5, -.38, -.5}) {
+        MotionQuality wheel;
+        wheel.setMount(V3D::Zero(), M3D::Identity(), V3D::UnitZ());
+        ReflectorMotion m;
+        int detected = 0;
+        for (int i = 0; i < 81; ++i) {
+            auto p = stripPose(.1 * i, std::copysign(.05 * i, speed));
+            wheel.onWheel(p);
+            const auto d =
+                m.update(stripsAt(walls, stripPose(p.time, .1 * i * speed)), p, along, cfg, wheel);
+            detected += d.slipping;
+        }
+        EXPECT_EQ(detected > 0, std::abs(speed) < .50) << speed;
+    }
+}
+
+TEST(ReflectorTrack, AsynchronousAbsoluteSourcesMustAgreeBeforeReleasing) {
+    LandmarkAxisConfig cfg;
+    cfg.enabled = true;
+    cfg.shadow = false;
+    CorridorEvidence memory;
+    corridor_fp::Observation g;
+    AxisObservation a;
+    auto step = [&](double t, double x, double predicted, bool geo, double offset) {
+        g.confirmed = g.result.valid = geo;
+        g.axis = -along;
+        g.result.offset = -offset;
+        g.result.sigma = .15;
+        a.valid = !geo;
+        a.axis = along;
+        a.offset = offset;
+        a.sigma = .10;
+        auto choice = selectCorridorCorrection(g, {}, true, a, !geo, {}, cfg, along, false);
+        memory.check(choice, g, a, !geo, stripPose(t, x), predicted * along, cfg);
+        memory.commit(x * along);
+        return choice;
+    };
+    EXPECT_TRUE(step(1., 0., 0., true, .55).active());
+    auto opposed = step(1.2, .1, .1, false, -.5);
+    EXPECT_TRUE(opposed.fresh_conflict);
+    EXPECT_FALSE(opposed.active());
+    EXPECT_FALSE(memory.needsRelock());
+    EXPECT_TRUE(step(1.6, .3, .3, true, .55).conflict);
+    EXPECT_TRUE(memory.needsRelock());
+    EXPECT_TRUE(step(1.9, .45, .45, false, .54).active());
+    EXPECT_FALSE(memory.needsRelock());
+    const auto close = step(2.1, .55, .55, true, .37);
+    EXPECT_TRUE(close.active());
+    EXPECT_LT(close.cap, .10);
+    // A stale prior, or an observer, cannot veto a new confirmation.
+    EXPECT_TRUE(step(4., 1., 1., false, -.6).active());
+    cfg.shadow = true;
+    EXPECT_TRUE(step(4.2, 1.1, 1.1, true, .7).active());
+}
+
+TEST(ReflectorTrack, PollingIsNotConfirmationAndCorrectionsAreNotTravel) {
+    LandmarkAxisConfig cfg;
+    cfg.enabled = true;
+    cfg.shadow = false;
+    CorridorEvidence history;
+    corridor_fp::Observation g;
+    g.confirmed = g.result.valid = true;
+    g.axis = along;
+    g.result.offset = .45;
+    AxisObservation a;
+    CorridorCorrection choice;
+    history.check(choice, g, a, false, stripPose(1., 0.), V3D::Zero(), cfg);
+    history.commit(.10 * along);
+    g = {};
+    a.axis = along;
+    a.valid = true;
+    a.offset = .35;
+    history.check(choice, g, a, true, stripPose(1.2, .2), .2 * along, cfg);
+    EXPECT_FALSE(choice.conflict);
+    history.commit(.2 * along);
+    a.offset = -.6;
+    history.check(choice, g, a, true, stripPose(1.3, .25), .25 * along, cfg);
+    EXPECT_TRUE(choice.fresh_conflict);
+    history.commit(.25 * along);
+    history.check(choice, g, a, false, stripPose(1.7, .45), .45 * along, cfg);
+    EXPECT_TRUE(choice.conflict);
+    EXPECT_FALSE(choice.fresh_conflict);
+    EXPECT_FALSE(history.needsRelock());
+}
+
+TEST(ReflectorTrack, NoSingleStripWithoutLiveAndReferenceWallSupport) {
+    ReflectorWalls support(along);
+    Markers surface;
+    for (int i = -6; i <= 6; ++i) surface.push_back({2.f + i * .5f, 1.f, .4f, 20.f});
+    support.build(surface, walls, identityPose(), 200.);
+    EXPECT_FALSE(support.supports({2., 1., .4}));
+    MotionQuality wheel;
+    wheel.setMount(V3D::Zero(), M3D::Identity(), V3D::UnitZ());
+    ReflectorMotion m;
+    LandmarkAxisConfig cfg;
+    for (int i = 0; i < 30; ++i) {
+        auto p = stripPose(.1 * i, .05 * i);
+        wheel.onWheel(p);
+        const auto d = m.update({walls.front()}, p, along, cfg, wheel, &support);
+        EXPECT_FALSE(d.slipping);
+        EXPECT_FALSE(d.valid);
+    }
+}
+
+TEST(ReflectorTrack, ShortDropoutIsBridgedButTeleportRestartsHistory) {
+    MotionQuality wheel;
+    ReflectorMotion m;
+    LandmarkAxisConfig cfg;
+    for (int i = 0; i <= 4; ++i) {
+        auto p = stripPose(.1 * i, .05 * i);
+        auto d = m.update(i == 2 ? Markers{} : stripsAt(walls, p), p, along, cfg, wheel);
+        EXPECT_EQ(d.valid, i == 4);
+    }
+    for (int i = 0; i <= 4; ++i) {
+        auto p = stripPose(1. + .1 * i, .05 * i + (i >= 2 ? 2. : 0.));
+        EXPECT_FALSE(m.update(stripsAt(walls, p), p, along, cfg, wheel).valid);
+    }
+}
+
+TEST(ReflectorTrack, OneSpikeAfterCleanTravelIsNotPersistentSlip) {
+    ReflectorSlip slip;
+    for (int i = 0; i < 16; ++i) {
+        const double actual = i == 10 ? .04 : .201;
+        EXPECT_EQ(slip.update(.5 * i, .5 * i + .4, .2, actual, .07, true), 0);
+    }
+}
+
+TEST(ReflectorTrack, SlipEvidenceCannotCrossReversalOrInconsistentNoise) {
+    ReflectorSlip slip;
+    for (int i = 0; i < 40; ++i) {
+        const double sign = i % 2 ? 1. : -1.;
+        EXPECT_EQ(slip.update(.5 * i, .5 * i + .4, .2, .2 + .05 * sign, .07, true), 0);
+    }
+    slip.reset();
+    for (int i = 0; i < 40; ++i) {
+        const double sign = i % 2 ? 1. : -1.;
+        EXPECT_EQ(slip.update(.5 * i, .5 * i + .4, .2 * sign, .05 * sign, .07, true), 0);
+    }
+    slip.reset();
+    for (int i = 0; i < 40; ++i) EXPECT_EQ(slip.update(.5 * i, .5 * i + .4, .2, .15, .07, false), 0);
+}

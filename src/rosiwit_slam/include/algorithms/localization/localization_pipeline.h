@@ -424,6 +424,7 @@ private:
     std::unique_ptr<IntensityLandmarkMap> m_intensity_landmarks;
     ReflectorSequence m_landmark_consistency;
     ReflectorMotion m_reflector_motion;
+    CorridorEvidence m_corridor_evidence;
     V3D m_reflector_axis = V3D::Zero();
     std::atomic<double> m_reflector_slip_stamp{-1e9};
     PoseStamped m_last_landmark_learning;

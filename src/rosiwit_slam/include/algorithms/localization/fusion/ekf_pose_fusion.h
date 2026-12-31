@@ -53,6 +53,9 @@ public:
                  const Eigen::Matrix<double, 6, 6>& cov,
                  const MatchResult& res) override;
 
+    // Bounded displacement correction over [from,to]. No absolute pose information.
+    bool onAxisDisplacement(double from, double to, const V3D& axis, double residual,
+                            double gain, double cap, bool correct_velocity);
     void onAxisObservation(const Eigen::Vector3d& axis, double offset,
                            double sigma, double max_step) override;
 
@@ -70,6 +73,7 @@ public:
     void onWheel(const PoseStamped& odom, const WheelAid& aid);
 private:
     double m_last_vo = -1;
+    double m_last_displacement = -1;
     static void yawOf(const Eigen::Matrix3d& R, double& yaw);
     static Eigen::Matrix3d yawToRot(double yaw);
     /// 延迟观测用: 历史插值, t ∈ [front, back] 时返回该时刻的滤波器状态

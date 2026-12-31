@@ -78,6 +78,7 @@ void EkfPoseFusion::reset(const PoseStamped& pose) {
     m_have_rel_prev = false;
     m_rel_prev_state_R = Eigen::Matrix3d::Identity();
     m_last_vo = -1;
+    m_last_displacement = -1;
     m_have_prev_match = false;
     m_odom_slip_weight = 1.0;
     m_diag = FusionDiag{};
@@ -674,6 +675,52 @@ void EkfPoseFusion::onMatch(const PoseStamped& pose,
     m_have_prev_match = comparable && vel_allowed;
     m_prev_match_pose = pose;
     m_prev_match_odom = m_last_odom;
+}
+
+bool EkfPoseFusion::onAxisDisplacement(double from, double to, const V3D& axis, double residual,
+                                       double gain, double cap, bool correct_velocity) {
+    const double dt = to - from;
+    if (!m_valid || !covers(to) || !(dt >= .18 && dt <= 1.3) || to < m_anchor_time - 1e-6 ||
+        from < m_last_displacement - 1e-6 || !axis.allFinite() || std::abs(axis.z()) > 1e-6 ||
+        std::abs(axis.norm() - 1.) > 1e-4 || !std::isfinite(residual) || std::abs(residual) > .5 ||
+        !(gain > 0 && gain <= 1 && cap > 0 && cap <= .25))
+        return false;
+
+    // Spread the incremental drift over the measurement interval, leaving
+    // the origin and its absolute covariance untouched. The history can be
+    // shorter than the window because matching retains only the recent tail.
+    const double step = std::clamp(gain * residual, -cap, cap);
+    const V3D shift = axis * step;
+    double dv = 0.;
+    if (correct_velocity && std::abs(to - m_time) <= .2) {
+        V3D forward = V3D::UnitX();
+        if (m_cfg.lever_valid) forward = m_cfg.r_base_lidar.transpose() * forward.eval();
+        const double proj = axis.dot(m_R * forward);
+        // A mean displacement error must never launch a stopped robot or
+        // reverse its velocity. Limit feedback to wheel over-reporting.
+        if (std::abs(proj) > .85 && m_v.x() * proj * step < 0.)
+            dv = std::clamp(step / (dt * proj), -std::min(.12, std::abs(m_v.x())),
+                            std::min(.12, std::abs(m_v.x())));
+    }
+    // predict() extrapolates using the new velocity beyond the history tail.
+    // Compensate the extrapolated portion once, without moving older states.
+    const double future = m_last_imu_time > 0. ? std::clamp(to - m_last_imu_time, 0., .2) : 0.;
+    V3D tail_shift = shift;
+    if (future > 0. && dv != 0.) {
+        V3D dv_sensor(dv, 0., 0.);
+        if (m_cfg.lever_valid) dv_sensor = m_cfg.r_base_lidar.transpose() * dv_sensor.eval();
+        const M3D end = Eigen::AngleAxisd(m_gyro_z * future, V3D::UnitZ()) * m_R;
+        tail_shift -= bodyStep(m_R, end, dv_sensor, future, false, V3D::Zero());
+    }
+    m_p += tail_shift;
+    m_v.x() += dv;
+    for (auto& e : m_hist) {
+        if (e.first <= from) continue;
+        const double span = std::max(.001, to - future - from);
+        e.second.trans += std::min(1., (e.first - from) / span) * tail_shift;
+    }
+    m_last_displacement = to;
+    return true;
 }
 
 void EkfPoseFusion::onAxisObservation(const Eigen::Vector3d& axis, double offset,

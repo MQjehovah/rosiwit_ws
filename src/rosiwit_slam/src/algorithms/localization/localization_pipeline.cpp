@@ -1029,6 +1029,9 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
             l.view_baseline_m = getv<double>(lm,"view_baseline_m",l.view_baseline_m);
             l.relative_window_s = getv<double>(lm,"relative_window_s",l.relative_window_s);
             l.slip_threshold_m = getv<double>(lm,"slip_threshold_m",l.slip_threshold_m);
+            l.multiscale_slip = getv<bool>(lm,"multiscale_slip",l.multiscale_slip);
+            l.min_wall_span_m = getv<double>(lm,"min_wall_span_m",l.min_wall_span_m);
+            l.evidence_memory_s = getv<double>(lm,"evidence_memory_s",l.evidence_memory_s);
             m_landmark_cfg.enabled        = getv<bool>(lm, "enabled", m_landmark_cfg.enabled);
             m_landmark_cfg.shadow         = getv<bool>(lm, "shadow", m_landmark_cfg.shadow);
             m_landmark_cfg.gain           = getv<double>(lm, "gain", m_landmark_cfg.gain);
@@ -1090,7 +1093,9 @@ m_global_cfg.bbs_mount_roll_deg = getv<double>(gc, "bbs_mount_roll_deg", m_globa
                 getv<double>(lm, "joint_vote_tol_m", m_landmark_cfg.joint_vote_tol_m);
             m_landmark_cfg.joint_min_margin =
                 getv<int>(lm, "joint_min_margin", m_landmark_cfg.joint_min_margin);
-            if (!(l.height_tol_m>=.05 && l.height_tol_m<=1. && l.view_baseline_m>=.1 &&
+            if (!(l.min_wall_span_m>=.8 && l.min_wall_span_m<=10. &&
+                  l.evidence_memory_s>=0. && l.evidence_memory_s<=3. &&
+                  l.height_tol_m>=.05 && l.height_tol_m<=1. && l.view_baseline_m>=.1 &&
                   l.view_baseline_m<=1. && l.relative_window_s>=.20 && l.relative_window_s<=1. &&
                   l.slip_threshold_m>=.03 && l.slip_threshold_m<=.5 && l.max_step_m>0 &&
                   l.max_step_m<=.5 && l.max_offset_m>0 && l.max_offset_m<=10 &&
@@ -4878,6 +4883,7 @@ void LocalizationPipeline::resetReflectorTracking() {
     m_landmark_consistency.reset();
     m_reflector_motion.reset();
     m_reflector_axis.setZero();
+    m_corridor_evidence.reset();
     m_reflector_slip_stamp.store(-1e9);
 }
 
@@ -4988,8 +4994,13 @@ void LocalizationPipeline::maybeSubmitCorridorRelock(const CloudType::Ptr& scan,
     const bool normal = m_corridor_out.state == CorridorState::Corridor &&
         corridorRelockSubmitDue(now, m_corridor_out.axis_travel, m_last_corridor_submit_t,
                                 m_last_corridor_submit_travel, m_corridor_relock_cfg);
-    if (!normal && !stallProbeDue(now, m_suspect_since, std::max(m_last_probe,m_last_corridor_submit_t),
-                                  m_corridor_relock_cfg)) return;
+    const bool verify_conflict =
+        m_corridor_evidence.needsRelock() &&
+        now - std::max(m_last_probe, m_last_corridor_submit_t) >= m_corridor_relock_cfg.period_s;
+    if (!normal && !verify_conflict &&
+        !stallProbeDue(now, m_suspect_since, std::max(m_last_probe, m_last_corridor_submit_t),
+                       m_corridor_relock_cfg))
+        return;
     if (m_maintainer && m_cached_target_rev != m_maintainer->targetRevision()) return;
     CorridorRelockJob job;
     job.scan = scan;
@@ -7586,6 +7597,15 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                            !m_elevator_2d_primary.load() && !m_hyp.ambiguous() && !abs_weak_conflict;
     const bool independent = !m_abs_tracking && !m_abs_strong && !abs_used_this_frame;
     const bool track = weak_mode && m_corridor_out.axis_valid && safe_view && independent;
+    // Use the IMU-propagated frame end for relative tracking. A bad or
+    // rejected registration may neither supply rotation nor reset a good track.
+    PoseStamped motion_pose = guess;
+    if (track && m_landmark_tracker) {
+        std::lock_guard<std::mutex> fk(m_fusion_mu);
+        auto* ekf = dynamic_cast<EkfPoseFusion*>(m_fusion.get());
+        if (ekf && ekf->covers(f.end_time)) motion_pose = ekf->predict(f.end_time);
+        motion_pose.time = f.end_time;
+    }
     const auto& lc = m_landmark_cfg;
     const bool separated =
         m_last_landmark_learning.time < 0 ||
@@ -7695,7 +7715,16 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
                 m_reflector_axis = axis;
             }
             if (lc.relative_enabled) {
-                relative = m_reflector_motion.update(body_pts, out_pose, axis, lc, m_quality);
+                ReflectorWalls walls(axis);
+                if (!body_pts.empty() && body_pts.size() <= 4096 && scan && m_cached_target)
+                    walls.build(m_cached_target->points, scan->points, motion_pose,
+                                lc.scan3d_intensity_min);
+                relative = m_reflector_motion.update(body_pts, motion_pose, axis, lc, m_quality, &walls);
+                if (relative.valid) {
+                    // Express the motion target at the registration pose used by
+                    // the common selector. The endpoint stays prediction-independent.
+                    relative.offset += axis.dot(motion_pose.trans - out_pose.trans);
+                }
             }
             if (body_pts.size() > 4096) {
                 landmark_obs.reason = "clutter";
@@ -7726,13 +7755,17 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
         if (can_learn && !body_pts.empty() && body_pts.size() <= 4096)
             landmark_learn_pts = std::move(body_pts);
     }
-    const auto correction =
-        legacy ? selectCorridorCorrection(fingerprint, m_fp.cfg, m_fp_mode == SlipMode::Apply, landmark_obs,
-                                          have_landmark, relative, lc, m_reflector_axis,
-                                          m_corridor_out.degenerate && !m_corridor_out.verifying_exit &&
-                                              res.trans_observability_valid &&
-                                              res.trans_ratio < m_structure_ratio)
-               : CorridorCorrection{};
+    auto correction = legacy ? selectCorridorCorrection(
+                                   fingerprint, m_fp.cfg, m_fp_mode == SlipMode::Apply, landmark_obs,
+                                   have_landmark, relative, lc, m_reflector_axis,
+                                   m_corridor_out.degenerate && !m_corridor_out.verifying_exit &&
+                                       res.trans_observability_valid && res.trans_ratio < m_structure_ratio)
+                             : CorridorCorrection{};
+    if (track && legacy && m_fp_mode == SlipMode::Apply) {
+        m_corridor_evidence.check(correction, fingerprint, landmark_obs, have_landmark, out_pose,
+                                  motion_pose.trans, lc);
+    } else
+        m_corridor_evidence.reset();
     const bool replace_axis = correction.active();
     const double axis_position = correction.axis.dot(out_pose.trans) + correction.offset;
     bool axis_used = false;
@@ -7746,8 +7779,16 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
             const double residual =
                 axis_position - correction.axis.dot(m_fusion->predict(out_pose.time).trans);
             if (std::isfinite(residual) && std::abs(residual) <= correction.limit) {
-                m_fusion->onAxisObservation(correction.axis, residual, correction.sigma, cap);
-                axis_used = true;
+                if (correction.source == CorridorCorrection::Source::Relative) {
+                    auto* ekf = dynamic_cast<EkfPoseFusion*>(m_fusion.get());
+                    axis_used =
+                        ekf && ekf->onAxisDisplacement(relative.from, out_pose.time, correction.axis,
+                                                       residual, correction.gain, cap,
+                                                       lc.slip_guard && relative.slipping && m_odom_fuse);
+                } else {
+                    m_fusion->onAxisObservation(correction.axis, residual, correction.sigma, cap);
+                    axis_used = true;
+                }
             }
         }
     };
@@ -7995,8 +8036,9 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
     }
     // 学习用最终融合/锚定后的位姿写入 map（不再用融合前原始匹配位姿），
     // 避免弱轴方向上的漂移被烘进自学习 landmark 地图.
+    m_corridor_evidence.commit(out_pose.trans);
     if (track && lc.relative_enabled) {
-        if (accepted && !correction.conflict && !(axis_used && correction.absolute()))
+        if (!correction.conflict && !(axis_used && correction.absolute()))
             m_reflector_motion.commitStart(out_pose);
         else
             m_reflector_motion.reset();
@@ -8035,7 +8077,9 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
            << " confirmed=" << have_landmark << " shadow=" << lc.shadow << " tracks=" << relative.pairs
            << " measured=" << relative.distance << " wheel_ok=" << relative.wheel_ok
            << " wheel=" << relative.wheel << " stationary=" << relative.stationary
-           << " slip=" << relative.slipping << " conflict=" << correction.conflict
+           << " slip=" << relative.slipping << " scale=" << relative.slip_scale
+           << " suspect_group=" << relative.suspect_group << " conflict=" << correction.conflict
+           << " relock=" << m_corridor_evidence.needsRelock()
            << " absolute_used=" << (axis_used && correction.source == CorridorCorrection::Source::Reflector)
            << " relative_used=" << (axis_used && correction.source == CorridorCorrection::Source::Relative);
         diag::log('I', "LocPipeline", os.str());
@@ -8109,11 +8153,11 @@ void LocalizationPipeline::processOrderedLidar(const LidarFrame& f, bool& confir
             (!m_cached_target_joint || !m_corridor_base_only) && res.fitness >= m_monitor_cfg.degraded_fitness;
         const double remaining = std::abs(axis_position - correction.axis.dot(out_pose.trans));
         ci.axis_verified = axis_used && correction.absolute() && remaining <= .15;
-        ci.axis_conflict = correction.conflict || (axis_used && correction.absolute() && remaining > .35);
+        ci.axis_conflict = correction.fresh_conflict || (axis_used && correction.absolute() && remaining > .35);
         if (!accepted) m_fp.discardViews();
         const bool was_verifying = m_corridor_out.verifying_exit;
         m_corridor_out = m_corridor.update(ci);
-        if (axis_used || (!was_verifying && m_corridor_out.verifying_exit)) {
+        if ((axis_used && correction.absolute()) || (!was_verifying && m_corridor_out.verifying_exit)) {
             ++m_corridor_pose_version;
             m_axis_confirmation = {};
             if (m_corridor_worker) m_corridor_worker->cancel();

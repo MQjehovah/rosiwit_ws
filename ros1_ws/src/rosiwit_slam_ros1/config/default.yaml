@@ -500,7 +500,10 @@ localization:
       height_tol_m: 0.30            # 不同高度的贴分开关联
       view_baseline_m: 0.20         # 独立学习视角、绝对地标确认的最小位移
       relative_window_s: 0.40       # 每个跟踪窗口至少 3 帧
-      slip_threshold_m: 0.07        # 窗口内反光贴和轮速纵向位移差下限
+      slip_threshold_m: 0.07        # 短窗口内反光贴和轮速纵向位移差下限
+      multiscale_slip: true         # 叠加中长窗口，检测持续的同向小偏差
+      min_wall_span_m: 1.5          # 单侧多贴须有墙面支持且沿轴跨度至少达到此值
+      evidence_memory_s: 1.2        # 异步绝对观测交叉检查时长，0 仅同帧检查
       gain: 0.35                    # 沿轴修正增益
       max_step_m: 0.15              # 单帧沿轴修正上限
       max_offset_m: 2.5             # 允许的最大偏移

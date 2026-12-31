@@ -777,3 +777,41 @@ TEST(MotionQuality, YawSlipAndImuGapAffectBothConsumers) {
     prior.onOdom(makePose(.084,0,0,1.42));
     EXPECT_EQ(prior.odomRejected(),0);
 }
+
+TEST(EkfFusionDirectional, RelativeDisplacementDoesNotCollapseAbsolutePosition) {
+    EkfPoseFusion f;
+    f.configure(makeCfg(0));
+    f.reset(makePose(0, 0, 0, 1));
+    for (int i = 0; i <= 25; ++i) {
+        IMUSample imu;
+        imu.time = 1. + .02 * i;
+        imu.gyro.setZero();
+        f.onImu(imu);
+        f.onOdom(makePose(i * .01, 0., 0., imu.time));
+    }
+    const auto start = f.predict(1.);
+    const auto view = f.predict(1.4);
+    const auto tail = f.predict(1.5);
+    Eigen::Matrix<double, 6, 6> before, after;
+    ASSERT_TRUE(f.getCov(before));
+    ASSERT_TRUE(f.onAxisDisplacement(1., 1.4, V3D::UnitX(), -.22, .5, .08, true));
+    EXPECT_TRUE(f.getCov(after));
+    EXPECT_TRUE(before.isApprox(after, 1e-12));
+    EXPECT_NEAR(f.predict(1.).trans.x(), start.trans.x(), 1e-8);
+    EXPECT_NEAR(f.predict(1.4).trans.x() - view.trans.x(), -.08, 1e-8);
+    EXPECT_NEAR(f.predict(1.5).trans.x() - tail.trans.x(), -.08, 1e-8);
+    EXPECT_LT(f.predict(1.5).vel.x(), tail.vel.x());
+    EXPECT_GE(f.predict(1.5).vel.x(), 0.);
+    EXPECT_FALSE(f.onAxisDisplacement(1., 1.4, V3D::UnitX(), -.22, .5, .08, true));
+    EXPECT_FALSE(f.onAxisDisplacement(1.4, 2.5, V3D::UnitX(), -.22, .5, .08, true));
+}
+
+TEST(MotionQuality, AsynchronousStripWindowUsesInterpolatedWheelEndpoints) {
+    MotionQuality q;
+    q.setMount(V3D::Zero(), M3D::Identity(), V3D::UnitZ());
+    for (int i = 0; i <= 10; ++i) q.onWheel(makePose(.05 * i, 0, 0, .1 * i));
+    double d = 0.;
+    EXPECT_TRUE(q.wheelProjection(makePose(0, 0, 0, .08), .51, V3D::UnitX(), d));
+    EXPECT_NEAR(d, .215, 1e-8);
+    EXPECT_FALSE(q.wheelProjection(makePose(0, 0, 0, .7), 1.11, V3D::UnitX(), d));
+}
